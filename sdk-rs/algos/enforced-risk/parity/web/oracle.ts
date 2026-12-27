@@ -270,6 +270,7 @@ let maintainer: Web;
 let closedTrade: Web;
 let owner: Web;
 let marketEntry: Web;
+let planned: Web;
 let settingsAtom: unknown;
 let diagnosticLogAtom: unknown;
 let createStore: () => { set: (atom: unknown, update: unknown) => void };
@@ -664,6 +665,147 @@ const FAMILIES: Record<string, Family> = {
   'web.closedTrade': { cases: 400, run: (rng) => closedTradeCase(rng) },
   // a replacement that shows late, in parts, too small, or goes again, beside a cancel often refused (TEAL-1087)
   'web.lateReplacement': { cases: 400, run: (rng) => maintainerCase(rng, ['hyperliquid', 'bitrue'], LATE_KINDS) },
+  // 400 cases of 50 commands: until the web gate runs on the crate and its TypeScript goes (TEAL-657)
+  'web.plannedStops': { cases: 400, run: (rng) => plannedStopsCase(rng) },
+};
+
+// --- planned stops: commands in any order, on the page state the web holds -------------------------------------
+
+const PLANNED_COMMANDS = 50;
+const PLANNED_KINDS = [
+  'reconcile',
+  'reconcile',
+  'reconcile',
+  'reconcile',
+  'reconcile',
+  'reconcile',
+  'hold',
+  'hold',
+  'hold',
+  'confirmed',
+  'clear',
+  'latch',
+  'latch',
+] as const;
+const PLANNED_ACCOUNTS = [ACCOUNT, 'other'];
+const PLANNED_SYMBOLS = [SYMBOL, 'OTHER'];
+const SENDS = ['s1', 's2', 's3'];
+
+const plannedCommand = (rng: Rng) => ({
+  kind: rng.pick(PLANNED_KINDS),
+  account: rng.pick(PLANNED_ACCOUNTS),
+  symbol: rng.pick(PLANNED_SYMBOLS),
+  side: rng.pick(['long', 'short'] as const),
+  price: rng.int(1, 5_000) / 10,
+  // hold
+  venue: rng.pick(VENUES),
+  sideOpen: rng.pick([false, false, false, true, undefined]),
+  opening: rng.chance(0.15),
+  onStopSide: !rng.chance(0.15),
+  // latch
+  sendId: rng.pick(SENDS),
+  autoStopLatch: rng.chance(0.3),
+  // reconcile
+  observation: {
+    open: rng.pick([true, true, false, undefined]),
+    fullyStopped: rng.chance(0.2),
+    covered: rng.chance(0.35),
+    coverKnown: rng.chance(0.7),
+    reducingStopRests: rng.chance(0.5),
+    sending: rng.chance(0.25),
+    autoStop: rng.chance(0.25),
+    heldSends: SENDS.filter(() => rng.chance(0.3)),
+  },
+});
+type PlannedCommand = ReturnType<typeof plannedCommand>;
+
+/** The real gate's `holdStopAsPlanned`, on a store that shows the side as drawn. */
+const holdPlanned = (command: PlannedCommand): string => {
+  const { account, symbol, side, sideOpen } = command;
+  const contracts = sideOpen ? 1 : 0;
+  const positions = [
+    { symbol, side: side === 'long' ? PositionSide.Long : PositionSide.Short, contracts, notional: contracts },
+  ];
+  const engine = { name: command.venue, store: { loaded: { positions: sideOpen !== undefined }, positions } };
+  const entry = side === 'long' ? OrderSide.Buy : OrderSide.Sell;
+  world.ledger = { sends: command.opening ? [{ sendId: 'opening', symbol, side: entry }] : [], journals: [] };
+  try {
+    const held = (gate.holdStopAsPlanned as unknown as (input: unknown) => boolean)({
+      accountName: account,
+      symbol,
+      market: { isSpot: false },
+      binding: { assertCurrent: () => undefined, getEngine: () => engine },
+      side: side === 'long' ? OrderSide.Sell : OrderSide.Buy,
+      price: command.price,
+      onStopSide: command.onStopSide,
+    });
+    return held ? 'hold' : 'send';
+  } catch (error) {
+    if ((error as { outcome?: unknown }).outcome !== 'notSent') throw error;
+    return 'refuseWrongSide';
+  } finally {
+    world.ledger = { sends: [], journals: [] };
+  }
+};
+
+const applyPlanned = (command: PlannedCommand): string | null => {
+  const { kind, account, symbol, side, price, observation } = command;
+  const call = (name: string, ...args: unknown[]) =>
+    (planned[name] as unknown as (...a: unknown[]) => unknown)(account, symbol, side, ...args);
+  if (kind === 'hold') return holdPlanned(command);
+  if (kind === 'confirmed') call('noteBracketConfirmed');
+  else if (kind === 'clear') call('clearPlannedStop');
+  else if (kind === 'latch') call('latchUnconfirmedStop', command.sendId, price, undefined, command.autoStopLatch);
+  else {
+    const { heldSends, ...seen } = observation;
+    const holdsSend = (ids: ReadonlySet<string>) => heldSends.some((id) => ids.has(id));
+    call('reconcilePlannedStop', { ...seen, holdsSend });
+  }
+  return null;
+};
+
+/** What the trader has after each command: the planned stops, the closed sides and the warnings on screen. */
+const plannedStopsCase = (rng: Rng) => {
+  const input = drawn({ commands: Array.from({ length: PLANNED_COMMANDS }, () => plannedCommand(rng)) });
+  settle({ enabled: true }, undefined, T0);
+  getDefaultStore().set(
+    settingsAtom as never,
+    ((settings: { trade?: object }) => ({
+      ...settings,
+      trade: { ...settings.trade, enforcedRiskPlannedStops: {} },
+    })) as never,
+  );
+  (planned.forgetPlannedStopState as unknown as () => void)();
+  world.toasts.clear();
+  const sides = PLANNED_ACCOUNTS.flatMap((account) =>
+    PLANNED_SYMBOLS.flatMap((symbol) => (['long', 'short'] as const).map((side) => ({ account, symbol, side }))),
+  );
+  const steps = input.commands.map((command) => {
+    world.warnings = [];
+    const result = applyPlanned(command);
+    const heldWarnings = world.warnings.map(
+      ({ message }) => (decodeMessage(message) as { params?: { held?: unknown } } | null)?.params?.held,
+    );
+    return {
+      result,
+      warned: heldWarnings.filter((held) => held !== undefined),
+      sides: sides.map(({ account, symbol, side }) => {
+        const shown = (kind: string) => world.toasts.has(`enforced-risk-${kind}:${account}\0${symbol}\0${side}`);
+        const stops = (planned.readPlannedStops as unknown as (a: string, s: string) => Record<string, number>)(
+          account,
+          symbol,
+        );
+        const latched = (planned.latchedSides as unknown as (a: string) => { symbol: string; side: string }[])(account);
+        return {
+          planned: stops[side] ?? null,
+          latched: latched.some((latch) => latch.symbol === symbol && latch.side === side),
+          heldWarning: shown('held-stop-open'),
+          latchWarning: shown('unconfirmed-stop'),
+        };
+      }),
+    };
+  });
+  return { input, output: steps };
 };
 
 // --- the maintainer: seeded events on a clock ----------------------------------------------------------------
@@ -1686,7 +1828,7 @@ const main = async () => {
   Object.defineProperty(globalThis.navigator, 'locks', { value: undefined, configurable: true });
   (i18nController as unknown as { getInstance: () => unknown }).getInstance = () => recorder;
   const load = (name: string) => import(join(ORDER_DIR, `${name}.ts`)) as Promise<Web>;
-  [state, gate, opening, exclusion, record, maintainer, closedTrade, owner, marketEntry] = await Promise.all(
+  [state, gate, opening, exclusion, record, maintainer, closedTrade, owner, marketEntry, planned] = await Promise.all(
     [
       'enforcedRiskAutoStopState',
       'enforcedRiskGate',
@@ -1697,6 +1839,7 @@ const main = async () => {
       'autoStopClosedTrade',
       'ownerBinding',
       'marketEntryStopSupport',
+      'enforcedRiskPlannedStops',
     ].map(load),
   );
   settingsAtom = ((await import(join(NX, 'apps/web/src/atoms/settings.atoms.ts'))) as { appSettingsAtom: unknown })

@@ -6,13 +6,8 @@ The one implementation of enforced risk mode and the Auto SL maintainer's policy
 the engine only through `safe-cex-algos`' account port (`port.rs` builds the
 policy book from an `AlgoStore`). The hosted server links it for the DELEGATED
 resident's Auto SL maintainer (TEAL-835, off by default; `hosts/server/DESIGN.md`
-"Resident Auto SL"). The web's planned-stop host uses `WasmPlannedStops` from the
-standalone `planned_stop_policy` wasm for hold decisions and page state; which venues
-carry a stop on a resting entry it reads from the shared TypeScript core. The browser
-loads the policy independently of venue engines, and its files are carried and
-hash-pinned with the Bybit family. The host applies effects to settings and
-notifications. Wiring the full risk gate into the venue wasm and deleting the remaining
-TypeScript happen in later TEAL-657 rows.
+"Resident Auto SL"). Wiring it into the venue wasm and deleting the TypeScript
+happen in later TEAL-657 rows.
 
 | Module                                                                                  | TypeScript it ports                                                                                      |
 | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
@@ -113,8 +108,9 @@ CI runs it on every SDK PR in `.github/workflows/nx-integration.yml`, against NX
 overlaid, through `harness/run-all-checks.mjs` like every CI cargo test. Elsewhere its checks are `#[ignore]`d,
 and run without `ENFORCED_RISK_NX_ROOT` they fail rather than pass. There is one test per family, and the
 maintainer family runs as four shards (`ENFORCED_RISK_PARITY_SHARD=k/n` in the oracle) so each stays under the
-120 s per-test cap. `web.restingEntryStop` is the same maintainer drawn around resting entries. `web.coinbase` is the maintainer on Coinbase alone, whose venue refuses half the cancels; each of its shards must still move, shrink, clear and take back a stop. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. The
-oracle's stderr and the full divergent cases go to files under `target/tmp/enforced-risk-web-parity/`, never to
+120 s per-test cap. `web.restingEntryStop` is the same maintainer drawn around resting entries. `web.coinbase` is the maintainer on Coinbase alone, whose venue refuses half the cancels; each of its shards must still move, shrink, clear and take back a stop. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. `web.plannedStops`
+runs 20,000 random commands (400 cases of 50) through the web's planned-stop rules and `host/planned_stops.rs`,
+comparing the planned stops, closed sides and warnings on screen after each. The oracle's stderr and the full divergent cases go to files under `target/tmp/enforced-risk-web-parity/`, never to
 the log, because CI runs in a public mirror's job and the oracle is private NX code. The log
 lists every divergent case with where and how it first differs, never the values, so two runs can be compared. The shared core resolves
 from the checkout that holds this crate, so that checkout needs its own `yarn install` as well as the NX one:

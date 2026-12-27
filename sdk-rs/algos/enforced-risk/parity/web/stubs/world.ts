@@ -27,6 +27,10 @@ export interface World {
   infos: { at: number; message: string }[];
   answer: (kind: Send['kind']) => Answer;
   current: boolean;
+  /** `ledgerOf`'s answer: no send is in flight unless a case puts one there. */
+  ledger: { sends: Record<string, unknown>[]; journals: Record<string, unknown>[] };
+  /** The keyed toasts on screen, by `toastId`. */
+  toasts: Map<string, string>;
   /** `enforcedRiskGate.ts`'s, set once the oracle has loaded the module. */
   placementAmountOf: (order: Order, nativeSize: number) => number | undefined;
 }
@@ -40,6 +44,8 @@ export const world: World = {
   infos: [],
   answer: () => ({}),
   current: true,
+  ledger: { sends: [], journals: [] },
+  toasts: new Map(),
   placementAmountOf: () => {
     throw new Error('the web gate is not loaded');
   },

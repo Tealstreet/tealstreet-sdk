@@ -22,6 +22,10 @@ use safe_cex_enforced_risk::host::opening::{
     decide_enforced_risk_opening, past_max_loss_alone,
 };
 use safe_cex_enforced_risk::host::owned_record::{merge_auto_stop_owned, read_auto_stop_owned};
+use safe_cex_enforced_risk::host::planned_stops::{
+    HoldDecision, PlannedStopEffect, PlannedStopObservation, PlannedStopTracker, SideKey,
+    decide_hold,
+};
 use safe_cex_enforced_risk::host::state::{
     AutoStopState, HostPosition, is_full_slot_stop, is_full_stop, is_loss_stop_for, stop_row_id,
     stop_trigger_of,
@@ -45,7 +49,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 18] = [
+const FAMILIES: [&str; 19] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -64,6 +68,7 @@ const FAMILIES: [&str; 18] = [
     "web.blofinSlot",
     "web.coinbaseEntryStop",
     "web.lateReplacement",
+    "web.plannedStops",
 ];
 
 fn side_of(wire: &Wire) -> PositionSide {
@@ -390,8 +395,122 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
         | "web.coinbase"
         | "web.coinbaseEntryStop" => Replay::new(input).run(),
         "web.closedTrade" => Replay::new(input).run_closed_trade(input.get("notes")),
+        "web.plannedStops" => planned_stops(input.get("commands")),
         _ => return None,
     })
+}
+
+/// One side as the host shows it: the synced planned stop and the two warnings, moved only by the effects.
+#[derive(Default)]
+struct ShownSide {
+    planned: Option<f64>,
+    held_warning: bool,
+    latch_warning: bool,
+}
+
+/// The oracle's commands on the crate's tracker, with its effects applied as a host does. It goes with the web's
+/// TypeScript when the web gate moves to the crate (TEAL-657).
+fn planned_stops(commands: &Wire) -> Wire {
+    let mut tracker = PlannedStopTracker::new();
+    // in the oracle's order, which is not the keys' own
+    let sides: Vec<SideKey> = [ACCOUNT, "other"]
+        .into_iter()
+        .flat_map(|account| [SYMBOL, "OTHER"].map(|symbol| (account, symbol)))
+        .flat_map(|(account, symbol)| {
+            [PositionSide::Long, PositionSide::Short]
+                .map(|side| SideKey::new(account, symbol, side))
+        })
+        .collect();
+    let mut shown: BTreeMap<SideKey, ShownSide> = sides
+        .iter()
+        .map(|key| (key.clone(), ShownSide::default()))
+        .collect();
+    let step = |command: &Wire| {
+        let key: SideKey = command.read();
+        let price = command.get("price").num();
+        let side = shown.get_mut(&key).expect("a drawn side");
+        let mut result = Wire::Null;
+        let mut warned = Vec::new();
+        let effects = match command.get("kind").str() {
+            "hold" => {
+                let decision = decide_hold(
+                    command.get("venue").str(),
+                    command.maybe("sideOpen"),
+                    tracker.is_latched(&key) || command.get("opening").is_true(),
+                    command.get("onStopSide").is_true(),
+                );
+                if decision == HoldDecision::Hold {
+                    side.planned = Some(price);
+                    tracker.note_stop_held(key.clone(), price);
+                }
+                result = Wire::of(&decision);
+                Vec::new()
+            }
+            "confirmed" => {
+                tracker.note_bracket_confirmed(&key);
+                Vec::new()
+            }
+            "clear" => {
+                side.planned = None;
+                tracker.planned_stop_cleared(&key)
+            }
+            "latch" => {
+                tracker.latch_unconfirmed_stop(key.clone(), command.get("sendId").str());
+                side.latch_warning = true;
+                Vec::new()
+            }
+            "reconcile" => tracker.reconcile(
+                &key,
+                &command.get("observation").read::<PlannedStopObservation>(),
+            ),
+            other => panic!("unknown command {other}"),
+        };
+        for effect in effects {
+            match effect {
+                PlannedStopEffect::RetirePlannedStop => side.planned = None,
+                PlannedStopEffect::WarnHeldNotPlaced { held } => {
+                    side.held_warning = true;
+                    warned.push(Wire::of(&held));
+                }
+                PlannedStopEffect::DismissHeldWarning => side.held_warning = false,
+                PlannedStopEffect::ReleaseLatch => side.latch_warning = false,
+            }
+        }
+        let latched: BTreeSet<SideKey> = [ACCOUNT, "other"]
+            .into_iter()
+            .flat_map(|account| {
+                tracker
+                    .latched_sides(account)
+                    .into_iter()
+                    .map(|(symbol, side)| SideKey {
+                        account: account.to_string(),
+                        symbol,
+                        side,
+                    })
+            })
+            .collect();
+        let after = sides
+            .iter()
+            .map(|key| {
+                let side = &shown[key];
+                object(vec![
+                    (
+                        "planned",
+                        side.planned.map_or(Wire::Null, |price| Wire::of(&price)),
+                    ),
+                    ("latched", Wire::Bool(latched.contains(key))),
+                    ("heldWarning", Wire::Bool(side.held_warning)),
+                    ("latchWarning", Wire::Bool(side.latch_warning)),
+                ])
+            })
+            .collect();
+        object(vec![
+            ("result", result),
+            ("warned", Wire::Arr(warned)),
+            ("sides", Wire::Arr(after)),
+        ])
+    };
+    Wire::Arr(commands.arr().iter().map(step).collect())
 }
 
 fn placement_amount(input: &Wire) -> Wire {
@@ -1472,6 +1591,7 @@ web_family! {
     web_late_replacement_1 => "web.lateReplacement", shard 1 of 4;
     web_late_replacement_2 => "web.lateReplacement", shard 2 of 4;
     web_late_replacement_3 => "web.lateReplacement", shard 3 of 4;
+    web_planned_stops => "web.plannedStops";
 }
 
 #[test]
