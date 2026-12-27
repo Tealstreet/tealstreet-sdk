@@ -195,12 +195,12 @@ fn definitive_trigger_replacement_refusal_keeps_rejection_wording() -> Result {
             command: 905,
             id: "123".into(),
             price: Some(125.),
-            amount: None,
+            amount: Some(8.),
         }),
     );
     let cancel = requests(&mut engine).pop().ok_or("missing cancel")?;
     assert_eq!(cancel.method, Method::Delete);
-    // Nothing is left to put back, so the refusal itself is the terminal (TEAL-866).
+    // All 5 filled, so 3 of the new 8 are placed and nothing is left to put back: the refusal is the terminal (TEAL-866).
     reply(
         &mut engine,
         &cancel,
