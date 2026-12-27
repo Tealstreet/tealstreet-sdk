@@ -66,9 +66,9 @@ and both legs; `102123`/`102122` (band) and `102051` (a move past the stop) left
 the entry, its price and both legs as they were. The read-back must show both
 legs' triggers as stored, and each present leg's execution price (`tpOrderPrice`/
 `slOrderPrice`) and trigger reference (`tpTriggerPriceType`/`slTriggerPriceType`)
-wherever the stored order knew them, read from the order or its first
-`attachAlgoOrders` entry as the census reads them; otherwise the accepted edit
-stays unconfirmed. Legacy TS
+wherever the stored order knew them, read from the order or else the
+`attachAlgoOrders` entry holding that leg (BloFin may list TP and SL as separate
+entries), as the census reads them; otherwise the accepted edit stays unconfirmed. Legacy TS
 cancelled and re-placed such an entry, which lost it to any of those refusals;
 this is a deliberate parity exception.
 
@@ -77,7 +77,10 @@ An attached leg's own trigger is edited through its level: `amend-order` with
 order is refused every time with `102136` ("Please update the app to the latest version."),
 siblings or not, tighter or looser, and nothing moves (live 2026-12-27 on DOGE-USDT, TEAL-1252).
 BloFin names the level (`attachTpslId`) in the pending list, order detail and the orders channel;
-the level's trigger type, execution price and other leg stay as they were. VENUE_STATE does not
+the level's trigger type, execution price and other leg stay as they were, and the read-back
+checks each leg's trigger and stored type. `102067` ("filled, triggered, canceled or does not
+exist") refuses this edit alone: on any other amend, the amend-tpsl that drops one leg above all,
+it is Unknown and nothing more is sent, since the stop may have fired. VENUE_STATE does not
 carry the id, on purpose: a page and its server update at different times, and a page refuses
 every write on a version it cannot read. A frame-fed page reads the order first instead.
 

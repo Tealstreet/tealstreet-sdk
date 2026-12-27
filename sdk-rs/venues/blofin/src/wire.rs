@@ -413,6 +413,21 @@ pub fn attached_level<'a>(levels: &'a [Attachment<'_>], sl: bool) -> Option<&'a 
     held.next().is_none().then_some(&*level.attach_tpsl_id)
 }
 
+/// The attached level holding a stop (`sl`) or a take-profit, since BloFin may list TP and SL as
+/// separate levels; the first level when none holds it.
+pub fn attached_leg<'l, 'a>(levels: &'l [Attachment<'a>], sl: bool) -> Option<&'l Attachment<'a>> {
+    levels
+        .iter()
+        .find(|level| {
+            if sl {
+                level.sl_trigger_price.0 > 0.0
+            } else {
+                level.tp_trigger_price.0 > 0.0
+            }
+        })
+        .or(levels.first())
+}
+
 pub fn nullable_text<'de, D: Deserializer<'de>>(d: D) -> Result<Str<'de>, D::Error> {
     Ok(Option::<Str<'de>>::deserialize(d)?.unwrap_or_default())
 }
