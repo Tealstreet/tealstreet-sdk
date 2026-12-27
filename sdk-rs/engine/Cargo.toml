@@ -26,6 +26,8 @@ plan-element-reports = ["http-plans"]
 http-mutation-barriers = ["http-plans"]
 # Streamed serial Plans are linked only by adopting families.
 serial-plans = ["http-plans"]
+# Hold a cancel's success until an already-gone order's status is read (TEAL-1262); adopters only.
+gone-orders = []
 # Venue-condition waits for Preflights and serial Plans, linked only by adopters.
 condition-waits = ["serial-plans"]
 # One venue-declared FIFO, release-paced REST domain (Hyperliquid, Coinbase); adopters only.

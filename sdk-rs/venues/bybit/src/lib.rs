@@ -3515,6 +3515,28 @@ impl Venue for BybitLinear {
         self.reconcile_ordinary(cx);
     }
 
+    /// By order id Bybit answers any status, up to the last 500 closed orders
+    /// (docs/v5/order/open-order).
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.select_category(self.category_for(&read.symbol));
+        let query = sign::Query::new()
+            .str("category", self.paths.category)
+            .str("symbol", &read.symbol)
+            .str("orderId", &read.id);
+        self.send_read(
+            cx,
+            Rest::get("/v5/order/realtime", query).signed(),
+            Then::Account(account::Request::GoneOrder {
+                token: read.token,
+                id: read.id,
+            }),
+        );
+    }
+
     fn refreshes_orders(&self) -> bool {
         !self.variant.is_hyro()
     }

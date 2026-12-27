@@ -372,7 +372,7 @@ fn an_entry_already_gone_is_read_back_before_its_legs() {
         &entry_row("FILLED", "1.0000", SETTLED).replace("eb\"", "es\""),
     ));
     assert!(h.requests.is_empty());
-    assert!(h.done[0].is_ok(), "{:?}", h.done);
+    assert!(failure(&h).contains("already filled"), "{}", failure(&h));
 }
 
 #[test]

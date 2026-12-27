@@ -2693,6 +2693,52 @@ async fn a_slice_that_filled_before_its_cancel_is_not_told_left_open() {
         .await;
 }
 
+/// The engine's own answers for a slice its venue found already gone (TEAL-1262): proven filled
+/// is quiet, never proven is told as unconfirmed, and neither is placed or cancelled again.
+#[tokio::test(start_paused = true)]
+async fn a_slice_its_venue_found_gone_is_told_only_when_nothing_proves_its_end() {
+    use safe_cex_engine::error::{GONE_ORDER_TEXT, already_filled, closed_unconfirmed};
+    use safe_cex_engine::write_plan::{Element, ElementOutcome, ElementResult};
+    LocalSet::new()
+        .run_until(async {
+            for proven in [true, false] {
+                let (port, cx, factory) = resting_limit_slice(true).await;
+                let error = if proven {
+                    already_filled("BTCUSDT", None)
+                } else {
+                    closed_unconfirmed("BTCUSDT", GONE_ORDER_TEXT, false)
+                };
+                port.fail.set(true);
+                port.fail_outcome.set(error.outcome);
+                let error = Box::new(error);
+                *port.fail_elements.borrow_mut() = Some(vec![ElementOutcome {
+                    element: Element {
+                        index: 0,
+                        client_order_id: None,
+                        role: None,
+                    },
+                    result: if proven {
+                        ElementResult::NotSent { error: Some(error) }
+                    } else {
+                        ElementResult::Unknown { error }
+                    },
+                }]);
+                let id = factory.active_twaps("a")[0]["id"].clone();
+                factory.handle("twap:stop", &id.to_string(), &cx).unwrap();
+                settle().await;
+                tokio::time::advance(Duration::from_secs(60)).await;
+                settle().await;
+                assert_eq!(cancelled_ids(&port).len(), 1, "never cancelled again");
+                let told = errors(&port);
+                assert_eq!(told.len(), usize::from(!proven), "{told:?}");
+                if !proven {
+                    assert!(told[0].to_string().contains("couldn’t confirm"), "{told:?}");
+                }
+            }
+        })
+        .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unanswered_slice_cancel_is_bounded_and_told() {
     LocalSet::new()

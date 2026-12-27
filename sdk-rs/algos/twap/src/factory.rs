@@ -749,9 +749,9 @@ impl Inner {
 
     /// Cancel every slice not known to have ended. Rows the store lists go in one cancel in
     /// the venue's form; a lost row goes alone, by symbol, because a by-id cancel naming it
-    /// is refused whole (Binance, Bybit, Hyperliquid, OKX) and would strand the rest. No
-    /// refusal proves an order gone (a venue's not-found code is `Satisfied(Cancel)` and
-    /// succeeds), so every order left uncancelled is told, per element. Bounded; never resent.
+    /// is refused whole (Binance, Bybit, Hyperliquid, OKX) and would strand the rest. Only
+    /// `OrderGone` proves an order ended, so every other order left uncancelled is told, per
+    /// element. Bounded; never resent.
     fn cancel_slices(
         inner: &Rc<Self>,
         cx: &AlgoCx,

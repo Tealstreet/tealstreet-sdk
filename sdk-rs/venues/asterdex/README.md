@@ -241,9 +241,14 @@ including those only their cancel reply linked, ending in "and N more". The casc
 Entries placed before this change and split entries (above the lot maximum)
 have no link and keep today's behaviour.
 
+**Already gone.** `-2011` "Unknown order" does not say whether the order filled, so a plain
+cancel ends as the order's own status says (`GET order`, weight 1; TEAL-1262, "A cancel that finds its order already gone" in `sdk-rs/README.md`). A linked
+entry's read-back above serves as that read.
+
 **Residual.** An unfilled linked entry whose store row carries no client ID,
 cancelled elsewhere first, answers `-2011` with no row to read the link from,
-so the command succeeds without naming its legs, as BingX's ruling 5 accepts.
+so a command whose entry proves cancelled succeeds without naming its legs, as BingX's
+ruling 5 accepts.
 Aster's order rows always carry `clientOrderId`, so this needs a row that lost
 it. Software outside this SDK that places a reduce-only conditional order on
 the opposite side with the exact linked leg ID would have that order cancelled;

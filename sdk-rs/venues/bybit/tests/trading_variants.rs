@@ -634,6 +634,18 @@ fn managed_unproven_create_batch_reports_redacted_child_shape_without_values() {
 }
 /// D2: an absent-order answer is no Cancelled transition; the engine's one
 /// reconcile order read decides. Answer it (empty: the rows are gone).
+/// Answers the status read of one order a cancel found gone (TEAL-1262).
+fn answer_gone(h: &mut Harness, id: &str, status: &str) {
+    let read = h.take(&format!("orderId={id}"));
+    h.reply(
+        read.id,
+        200,
+        &format!(
+            r#"{{"retCode":0,"result":{{"list":[{{"category":"linear","symbol":"BTCUSDT","orderId":"{id}","orderStatus":"{status}","orderType":"Limit","side":"Buy","price":"100","qty":"1","cumExecQty":"0","leavesQty":"0"}}]}}}}"#
+        ),
+    );
+}
+
 fn answer_reconcile(h: &mut Harness) {
     assert!(h.has_request("/v5/order/realtime"), "one reconcile read");
     while h.has_request("/v5/order/realtime") {
@@ -3023,6 +3035,9 @@ fn ordinary_gateway_already_gone_text_cannot_authorize_cancellation_effects() {
             status,
             &format!(r#"{{"retCode":{code},"retMsg":"order not exists or too late to cancel"}}"#),
         );
+        if status == 200 {
+            answer_gone(&mut h, "kept", "Cancelled");
+        }
         observed.push((
             status,
             code,
@@ -3337,6 +3352,10 @@ fn managed_cancel_benign_native_refusal_keeps_valid_target_echoes() {
         h.engine.store().order("one").is_some(),
         "no local Cancelled transition"
     );
+    for id in ["one", "two"] {
+        assert!(h.result(99).is_none(), "one status read per order");
+        answer_gone(&mut h, id, "Cancelled");
+    }
     answer_reconcile(&mut h);
     assert!(h.engine.store().order("one").is_none());
     assert!(h.engine.store().order("two").is_none());
@@ -3489,6 +3508,8 @@ fn managed_cancel_code_reply(body: &str, accepted: bool) {
     });
     h.respond("/v5/order/cancel-batch", 200, body);
     if accepted {
+        assert!(h.result(104).is_none(), "held until the order's status");
+        answer_gone(&mut h, "kept", "Cancelled");
         assert_eq!(
             h.engine.store().order("kept"),
             Some(&before),
@@ -5537,6 +5558,8 @@ fn managed_cancel_batch_anonymous_already_gone_row_waits_for_reconciliation() {
     let mut h = managed_cancel_pair(
         r#"{"retCode":0,"result":{"list":[{"orderId":"one"},{"orderId":"","orderLinkId":""}]},"retExtInfo":{"list":[{"code":0,"msg":"OK"},{"code":110001,"msg":"order not exists"}]}}"#,
     );
+    assert!(h.result(120).is_none(), "held until the order's status");
+    answer_gone(&mut h, "two", "Cancelled");
     assert_eq!(h.result(120), Some(&Ok("[]".into())));
     assert!(h.engine.store().order("one").is_none());
     assert!(
@@ -5603,6 +5626,7 @@ fn managed_single_cancel_batch_already_gone_empty_list_is_satisfied_after_a_fres
             ids: vec!["one".into()],
         });
         h.respond("/v5/order/cancel-batch", 200, &format!(r#"{{"retCode":0,"result":{{"list":[]}},"retExtInfo":{{"list":[{{"code":{code},"msg":"order does not exist"}}]}}}}"#));
+        answer_gone(&mut h, "one", "Cancelled");
         assert_eq!(h.result(122), Some(&Ok("[]".into())));
         assert_eq!(
             h.engine.store().order("one").unwrap().status,
@@ -7812,6 +7836,8 @@ fn hyro_v1_already_gone_chase_cancel_is_satisfied_without_resending() {
         200,
         r#"{"retCode":110001,"retMsg":"already filled"}"#,
     );
+    assert!(h.result(992).is_none(), "held until the order's status");
+    answer_gone(&mut h, "chase-gone", "Cancelled");
     assert!(h.result(992).expect("cancel completes").is_ok());
     assert!(!h.unknown.contains(&992));
     assert!(!h.has_request("/v5/order/cancel"));

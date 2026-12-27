@@ -5,7 +5,7 @@ use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Released, Row, SatisfiedIntent, Verdict,
     WriteFact,
 };
-use safe_cex_engine::error::ErrorCause;
+use safe_cex_engine::error::{ErrorCause, GONE_ORDER_TEXT, closed_unconfirmed};
 use safe_cex_engine::log::Level;
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::plan::{SerialCall, SerialPolicy, Slot};
@@ -267,6 +267,12 @@ const ABSENT_LEGS_KEPT: usize = 256;
 const CONTRADICTED_PLACEMENT: &str =
     "OKX refused this order but named its ID. Check your open orders before trying again.";
 impl TradingState {
+    /// The instrument and algo family of a placed order whose row has not arrived.
+    pub(crate) fn acknowledged_route(&self, id: &str) -> Option<(String, bool)> {
+        let order = self.acknowledged.get(id)?;
+        Some((order.inst_id.clone(), order.algo))
+    }
+
     /// Every linked leg placement this ended job never created: the steps it left
     /// unsent, and its current one when that was refused or never sent.
     fn remember_absent_legs(&mut self, steps: &VecDeque<Step>, current_absent: bool) {
@@ -340,6 +346,8 @@ struct Job {
     cancelling_regular: Vec<String>,
     /// Ids cancelled from a kept copy, whose row a snapshot dropped (TEAL-289).
     lost: Vec<String>,
+    /// The order ids this plain cancel was asked for, leg suffixes kept.
+    named: Vec<String>,
 }
 /// An entry cancelled with zero fill takes its standalone TP/SL legs with it.
 struct Cascade {
@@ -1029,6 +1037,7 @@ impl Okx {
                         .filter(|(_, order)| order.symbol == symbol)
                         .map(|(id, _)| id.clone()),
                 );
+                cx.cancel_targets(command, ids.clone());
                 (command, self.plan_cancel(cx, ids))
             }
             Command::AmendOrder {
@@ -1913,6 +1922,7 @@ impl Okx {
         result.cascade = cascade;
         result.cancelling_regular = cancelling_regular;
         result.lost = lost;
+        result.named = ids;
         result.cancel_report.unconfirmed = unlinked;
         result.cancel_report.unlinked = unlinked_entries;
         Ok(result)
@@ -3433,6 +3443,14 @@ impl Okx {
                 &requested,
             );
             job.effective |= acks.iter().any(|a| matches!(a.s_code, "" | "0"));
+            // 51400 covers a fill too: each such order's own status decides (TEAL-1262).
+            for (ack, target) in acks.iter().zip(&requested) {
+                if ack.s_code == "51400" {
+                    for id in job.named.iter().filter(|id| native_id(id) == target.id()) {
+                        cx.cancel_found_gone(request.command, id, None);
+                    }
+                }
+            }
             // Cancelled or absent at OKX (51400): a kept copy ends; a read relists it if live.
             let ended: Vec<&str> = job
                 .lost
@@ -4000,13 +4018,21 @@ fn cancel_outcomes(
                     Released::Response(response),
                     Some(&native(ack.s_code, ack.s_msg.as_ref())),
                 );
-                let result = if matches!(ack.s_code, "" | "0")
-                    || verdict == Verdict::Satisfied(SatisfiedIntent::Cancel)
-                {
+                let result = if matches!(ack.s_code, "" | "0") {
                     ElementResult::Applied {
                         effect: AppliedEffect::Cancel,
                         target_order_id: Some(target.id().into()),
                         position_key: None,
+                    }
+                } else if verdict == Verdict::Satisfied(SatisfiedIntent::Cancel) {
+                    // This row is seen only when the command failed over another order, so
+                    // nothing asked whether this one was cancelled or filled.
+                    ElementResult::Unknown {
+                        error: Box::new(
+                            closed_unconfirmed("", GONE_ORDER_TEXT, false)
+                                .venue_code(ack.s_code)
+                                .venue_message(ack.s_msg.as_ref()),
+                        ),
                     }
                 } else {
                     let mut error = VenueError::new(format!(
@@ -4520,6 +4546,7 @@ fn job(steps: Vec<Step>, finish: Finish) -> Job {
         brackets: Vec::new(),
         cancelling_regular: Vec::new(),
         lost: Vec::new(),
+        named: Vec::new(),
     }
 }
 /// `Some(true)` when cancelling `order`, the SL leg of a two-leg OKX algo whose
@@ -4583,10 +4610,10 @@ fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
         )
     }
 }
-fn is_algo(kind: OrderType) -> bool {
+pub(crate) fn is_algo(kind: OrderType) -> bool {
     !matches!(kind, OrderType::Limit | OrderType::Market)
 }
-fn native_id(id: &str) -> &str {
+pub(crate) fn native_id(id: &str) -> &str {
     id.strip_suffix("_sl")
         .or_else(|| id.strip_suffix("_tp"))
         .or_else(|| id.strip_suffix("_tsl"))

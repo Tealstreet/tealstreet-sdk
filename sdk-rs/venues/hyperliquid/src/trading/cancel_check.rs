@@ -3,6 +3,7 @@
 //! filled. Until it does, the cancel's outcome is unknown, so a caller never places a filled
 //! order again (TEAL-1262).
 use super::*;
+use safe_cex_engine::error::{already_filled, closed_unconfirmed};
 use safe_cex_engine::request_context::PendingCancel;
 use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
 
@@ -45,39 +46,8 @@ impl Job {
     }
 }
 
-fn filled_error(order: &Order, amount: Option<(f64, f64)>) -> VenueError {
-    let symbol = &order.symbol;
-    let message = match amount {
-        Some((filled, size)) => format!(
-            "Your {symbol} order had already filled ({filled} of {size}) before the cancel, so it was not cancelled."
-        ),
-        None => format!(
-            "Your {symbol} order had already filled before the cancel, so it was not cancelled."
-        ),
-    };
-    let mut error = VenueError::new(message)
-        .kind(ErrorKind::Rejected)
-        .outcome(Outcome::Rejected);
-    error.cause_code = Some(safe_cex_engine::error::ErrorCause::OrderGone);
-    error.presents = true;
-    error
-}
-
-fn unknown_error(order: &Order, triggered: bool) -> VenueError {
-    let closed = if triggered {
-        "had already triggered"
-    } else {
-        "was already closed"
-    };
-    let mut error = VenueError::new(format!(
-        "Your {} order {closed} when the cancel arrived (Hyperliquid: Order was never placed, already canceled, or filled), and whether it filled is not confirmed yet. Check your fills before placing it again.",
-        order.symbol
-    ))
-    .kind(ErrorKind::Rejected)
-    .outcome(Outcome::Unknown);
-    error.presents = true;
-    error
-}
+/// HL's words stay in the message: readers matching them still see the order ended.
+const SAID: &str = "Hyperliquid: Order was never placed, already canceled, or filled";
 
 impl Hyperliquid {
     /// Holds a plain cancel whose orders HL called already gone until their final status is
@@ -213,9 +183,9 @@ impl Hyperliquid {
         let mut errors = Vec::new();
         for row in &gone.rows {
             let error = match row.ended {
-                Some(Ended::Filled(amount)) => filled_error(&row.order, amount),
-                Some(Ended::Triggered) => unknown_error(&row.order, true),
-                Some(Ended::Unread) | None => unknown_error(&row.order, false),
+                Some(Ended::Filled(amount)) => already_filled(&row.order.symbol, amount),
+                Some(Ended::Triggered) => closed_unconfirmed(&row.order.symbol, SAID, true),
+                Some(Ended::Unread) | None => closed_unconfirmed(&row.order.symbol, SAID, false),
                 Some(Ended::Cancelled) => {
                     let cancelled = ElementResult::Applied {
                         effect: AppliedEffect::Cancel,

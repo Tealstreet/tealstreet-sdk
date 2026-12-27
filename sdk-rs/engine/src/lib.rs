@@ -23,6 +23,8 @@ pub mod execution_group;
 mod execution_rows;
 pub mod fence;
 pub mod fresh_positions;
+#[cfg(feature = "gone-orders")]
+pub mod gone_order;
 pub mod history;
 pub mod history_output;
 mod id_map;

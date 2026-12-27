@@ -896,7 +896,66 @@ fn cancel_all_also_deletes_untriggered_stops_by_id() {
     );
     let all = take_method(&mut h, Method::Delete, "/orders?market=");
     h.respond(all, 200, r#"{"message":"cancel requests queued"}"#);
+    answer_closed(&mut h, "123", "USER_CANCELED", "2");
     assert!(h.result(12).is_ok());
+}
+/// Answers the read of a gone order's own closed row (TEAL-1262).
+fn answer_closed(h: &mut Harness, id: &str, reason: &str, remaining: &str) {
+    let read = take_method(h, Method::Get, "/orders-history?status=CLOSED");
+    h.respond(
+        read,
+        200,
+        &format!(
+            r#"{{"results":[{{"id":"{id}","status":"CLOSED","size":"2","remaining_size":"{remaining}","cancel_reason":"{reason}"}}]}}"#
+        ),
+    );
+}
+#[test]
+fn an_already_closed_order_ends_as_its_own_row_says() {
+    use safe_cex_engine::{ErrorCause, Outcome};
+    // The pair names `b` closed; the single answers not found.
+    for pair in [true, false] {
+        for (reason, remaining, outcome) in [
+            ("USER_CANCELED", "2", None),
+            ("", "0", Some(Outcome::Rejected)),
+            ("", "1", Some(Outcome::Unknown)),
+        ] {
+            let mut h = private();
+            let ids: &[&str] = if pair { &["a", "b"] } else { &["b"] };
+            h.command(Command::CancelOrders {
+                command: 12,
+                ids: ids.iter().map(|id| (*id).into()).collect(),
+            });
+            if pair {
+                let cancel = h.take("/orders/batch");
+                h.respond(cancel, 200, r#"{"results":[{"id":"a","status":"QUEUED_FOR_CANCELLATION"},{"id":"b","status":"ALREADY_CLOSED"}]}"#);
+            } else {
+                let cancel = h.take("/orders/b");
+                h.respond(
+                    cancel,
+                    400,
+                    r#"{"error":"ORDER_ID_NOT_FOUND","message":"order not found"}"#,
+                );
+            }
+            answer_closed(&mut h, "b", reason, remaining);
+            if outcome == Some(Outcome::Unknown) {
+                assert!(h.failures.is_empty(), "asked again inside the bound");
+                h.timer(h.now + 5_000.);
+            }
+            let Some(outcome) = outcome else {
+                assert_eq!(h.result(12), Ok("[]"));
+                continue;
+            };
+            let error = &h.failures[0];
+            // Beside a cancelled order, a filled one leaves the command unknown.
+            let whole = if pair { Outcome::Unknown } else { outcome };
+            assert_eq!(error.outcome, Some(whole), "{}", error.message);
+            assert_eq!(
+                error.cause_code == Some(ErrorCause::OrderGone),
+                whole == Outcome::Rejected
+            );
+        }
+    }
 }
 
 /// The untriggered SELL stop of `with_untriggered_stop`, edited to trigger at 91.
@@ -3654,12 +3713,8 @@ fn ordinary_paradex_place_amend_and_cancel_keep_the_master_wire_and_outcomes() {
         400,
         r#"{"error":"ORDER_ID_NOT_FOUND","message":"order not found"}"#,
     );
+    answer_closed(&mut h, "ordinary", "USER_CANCELED", "2");
     assert_eq!(h.result(32), Ok("[]"));
-    assert!(
-        !h.pending
-            .iter()
-            .any(|request| request.url.contains("/orders-history"))
-    );
     let (mut h, _) = amendment_account(AMEND_ROW);
     amend(&mut h, 33, Some(101.), Some(3.));
     let request = take_method(&mut h, Method::Put, "/orders/123");

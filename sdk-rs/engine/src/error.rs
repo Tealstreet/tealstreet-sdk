@@ -1448,6 +1448,50 @@ fn stop_ended_text(
     }
 }
 
+/// What the error for an unconfirmed gone order says of the venue's answer. The chaser matches it.
+pub const GONE_ORDER_TEXT: &str = "Order not found: already canceled or filled";
+
+fn their_order(symbol: &str) -> String {
+    if symbol.is_empty() {
+        return "Your order".to_owned();
+    }
+    format!("Your {symbol} order")
+}
+
+/// The refusal for an order proven to have filled before its cancel.
+pub fn already_filled(symbol: &str, amount: Option<(f64, f64)>) -> VenueError {
+    let amount = amount
+        .map(|(filled, size)| format!(" ({filled} of {size})"))
+        .unwrap_or_default();
+    let order = their_order(symbol);
+    let mut error = VenueError::new(format!(
+        "{order} had already filled{amount} before the cancel, so it was not cancelled."
+    ))
+    .kind(ErrorKind::Rejected)
+    .outcome(Outcome::Rejected);
+    error.cause_code = Some(ErrorCause::OrderGone);
+    error.presents = true;
+    error
+}
+
+/// The error for a gone order nothing proves cancelled or filled. `said` is the venue's name
+/// and words.
+pub fn closed_unconfirmed(symbol: &str, said: &str, triggered: bool) -> VenueError {
+    let closed = if triggered {
+        "had already triggered"
+    } else {
+        "was already closed"
+    };
+    let order = their_order(symbol);
+    let mut error = VenueError::new(format!(
+        "{order} {closed} when the cancel arrived ({said}), and whether it filled is not confirmed yet. Check your fills before placing it again."
+    ))
+    .kind(ErrorKind::Rejected)
+    .outcome(Outcome::Unknown);
+    error.presents = true;
+    error
+}
+
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {

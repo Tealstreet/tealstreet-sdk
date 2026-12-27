@@ -2098,6 +2098,55 @@ async fn a_binance_requote_whose_fills_cannot_be_read_places_nothing() {
     .await;
 }
 
+/// A requote whose cancel found the order gone (TEAL-1262), filled or never proven, reads
+/// the venue's fills: a filled order ends the chase, an unfilled one is replaced, and an
+/// unreadable one places nothing.
+#[tokio::test(start_paused = true)]
+async fn a_requote_whose_order_was_gone_reads_its_fills_before_replacing() {
+    use safe_cex_engine::error::{GONE_ORDER_TEXT, already_filled, closed_unconfirmed};
+    let filled = || already_filled("BTCUSDT", Some((1.0, 1.0)));
+    let unknown = || closed_unconfirmed("BTCUSDT", GONE_ORDER_TEXT, false);
+    let errors: [&dyn Fn() -> VenueError; 2] = [&filled, &unknown];
+    for error in errors {
+        for (fills, placed) in [
+            (Ok(r#"[{"orderId":"o1","qty":1}]"#), 1),
+            (Ok("[]"), 2),
+            (Err("read failed"), 1),
+        ] {
+            let error = error();
+            local(async move {
+                let port = FakePort::new("okx");
+                accept_with_fills(&port, fills);
+                let _chase = start(&port, BUY_ONE);
+                settle(1100).await;
+                let mut inner = std::mem::replace(
+                    &mut *port.responder.borrow_mut(),
+                    Box::new(|_| Ok("[]".into())),
+                );
+                let refused = error.clone();
+                *port.responder.borrow_mut() = Box::new(move |command| match command {
+                    Command::CancelOrders { .. } | Command::CancelOrdersWithSymbols { .. } => {
+                        Err(refused.clone())
+                    }
+                    other => inner(other),
+                });
+                port.set_ticker(101.0, 101.5);
+                settle(3_000).await;
+                assert_eq!(port.placements().len(), placed, "{error:?} {fills:?}");
+                assert!(
+                    !port
+                        .errors()
+                        .iter()
+                        .any(|e| e.contains("couldn’t be cancelled")),
+                    "{:?}",
+                    port.errors()
+                );
+            })
+            .await;
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_fills_read_names_the_symbol_and_starts_near_the_chase() {
     local(async {

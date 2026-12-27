@@ -865,6 +865,12 @@ fn cancels_in_batches_and_treats_an_order_already_gone_as_canceled() {
     // D2: an absent-order row is no local Cancelled transition; the one
     // reconcile order read decides.
     assert_eq!(store.order(other).unwrap().status, OrderStatus::Open);
+    assert!(h.result(14).is_none(), "held until the order's status");
+    h.respond(
+        &format!("orderId={other}"),
+        200,
+        &format!(r#"{{"retCode":0,"result":{{"list":[{{"category":"linear","symbol":"BTCUSDT","orderId":"{other}","orderStatus":"Cancelled","orderType":"Limit","side":"Buy","price":"100","qty":"1","cumExecQty":"0","leavesQty":"0"}}]}}}}"#),
+    );
     assert_eq!(h.result(14), Some(&Ok("[]".to_owned())));
     assert!(h.has_request("/v5/order/realtime"), "one reconcile read");
     while h.has_request("/v5/order/realtime") {

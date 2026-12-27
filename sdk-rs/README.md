@@ -603,6 +603,28 @@ case; their command errors stay untyped. Backpack's REST error schema likewise
 has no documented dedicated code, so its new mapping uses documented stream
 expiry reasons only. No speculative code or message-substring mapping is added.
 
+### A cancel that finds its order already gone (TEAL-1262)
+
+"Order not found" proves only that an order is not open: it may have filled. A venue with the
+engine feature `gone-orders` names such an order with `Cx::cancel_found_gone` before it completes
+a plain cancel, and the engine (`engine/src/gone_order.rs`) holds that success until the venue's
+own status of the order says how it ended:
+
+- cancelled, expired or refused by the venue: the cancel succeeds;
+- filled: it is `Rejected` with `ORDER_GONE`, "already filled". Beside another order the same
+  command did cancel, the whole is Unknown and `elements` says which was which;
+- triggered, unreadable or not shown in time: Unknown, "check your fills". Nothing is guessed.
+
+An answer that already proves the end is passed as `end` and costs no read. Otherwise the venue
+answers `Venue::read_gone_order` with `Cx::gone_order_read`: one read at a time per engine, asked
+again after 400 ms, all inside 5 s per command or the caller's own deadline if sooner. A cancel-all
+of many gone orders therefore never sends one read per order at once.
+
+Edits and stop moves that cancel first are never held: they settle their own cancel. A command that
+fails for another reason ends at once without reads, so the venue must record its gone rows as
+Unknown (`closed_unconfirmed`), never as applied. Wired: AsterDEX, BingX, Bybit, Kraken futures, OKX
+and Paradex. Hyperliquid has its own read (`trading/cancel_check.rs`) with the same words.
+
 ## Independent cascade cleanup (TEAL-362)
 
 After a venue proves an entry cancelled without a fill, managed cascade calls can

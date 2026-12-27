@@ -1128,6 +1128,19 @@ fn cancel_packet(actions: &[Action]) -> HttpRequest {
         })
         .expect("one independent cancel")
 }
+fn status_read(actions: &[Action]) -> HttpRequest {
+    let reads: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Http(r) if r.method == Method::Get && r.url.contains("/trade/order?") => {
+                Some(r.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reads.len(), 1, "one read of the gone order's own status");
+    reads[0].clone()
+}
 fn order_reads(actions: &[Action]) -> Vec<HttpRequest> {
     actions
         .iter()
@@ -1170,7 +1183,7 @@ fn absent_cancel_keeps_the_row_until_a_fresh_managed_reconciliation_read() {
         "absent cancel requires one fresh-owner reconciliation"
     );
     assert_eq!(reads[0].timeout_ms, Some(20_000));
-    assert_eq!(ids(&actions), Vec::<String>::new());
+    let status = status_read(&actions);
     let done = respond(
         &mut e,
         &reads[0],
@@ -1180,6 +1193,14 @@ fn absent_cancel_keeps_the_row_until_a_fresh_managed_reconciliation_read() {
     );
     assert!(e.store().orders().is_empty());
     assert!(failures(&done).is_empty());
+    let done = respond(
+        &mut e,
+        &status,
+        START + 3.,
+        200,
+        r#"{"code":0,"data":{"order":{"orderId":"old","status":"CANCELLED"}}}"#,
+    );
+    assert_eq!(ids(&done), Vec::<String>::new());
 }
 // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at
 // packages/safe-cex/src/__tests__/reference/bingx/bingx.exchange.ts:940-962.
@@ -1674,10 +1695,22 @@ fn missing_order_cancel_uses_the_existing_primary_read_and_symbol_fence() {
             "{body}: {:?}",
             failures(&actions)
         );
-        assert_eq!(ids(&actions), Vec::<String>::new());
         assert_eq!(
             e.store().order("old").unwrap().status,
             safe_cex_engine::model::OrderStatus::Open
+        );
+        let done = respond(
+            &mut e,
+            &status_read(&actions),
+            START + 2.,
+            200,
+            r#"{"code":0,"data":{"order":{"orderId":"old","status":"FILLED"}}}"#,
+        );
+        let error = failures(&done)[0];
+        assert_eq!(error.outcome, Some(Outcome::Rejected));
+        assert_eq!(
+            error.cause_code,
+            Some(safe_cex_engine::ErrorCause::OrderGone)
         );
         assert_fence_clears_only_on_the_primary_snapshot(&mut e, &actions);
     }

@@ -2451,6 +2451,9 @@ struct IoCore {
     /// Each retried read's latest Error time and digit-normalised text, by call site.
     retried_failures: HashMap<&'static str, (f64, String)>,
     exchange_cancels: crate::exchange_cancel::Reported,
+    /// Cancels whose success waits for how an already-gone order ended (TEAL-1262).
+    #[cfg(feature = "gone-orders")]
+    gone_orders: crate::gone_order::GoneOrders,
     #[cfg(feature = "managed-sockets")]
     socket_driver: crate::socket_driver::Driver,
     #[cfg(feature = "managed-sockets")]
@@ -2740,6 +2743,8 @@ impl Default for IoCore {
             delivered_slot: None,
             retried_failures: HashMap::new(),
             exchange_cancels: Default::default(),
+            #[cfg(feature = "gone-orders")]
+            gone_orders: Default::default(),
             #[cfg(feature = "managed-sockets")]
             socket_driver: Default::default(),
             #[cfg(feature = "managed-sockets")]
@@ -3661,6 +3666,11 @@ impl<P> Cx<'_, P> {
         self.core().command_progress(command, receipts)
     }
 
+    #[cfg(feature = "gone-orders")]
+    pub(crate) fn gone_orders(&mut self) -> &mut crate::gone_order::GoneOrders {
+        &mut self.io.core.gone_orders
+    }
+
     /// `Notice::PlacementNativeId`; nothing is sent when an identity is empty.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn placement_native_id(
@@ -4307,6 +4317,37 @@ impl crate::engine::CoreCx<'_> {
         &mut self.io.core.exchange_cancels
     }
 
+    #[cfg(feature = "gone-orders")]
+    pub(crate) fn gone_orders(&mut self) -> &mut crate::gone_order::GoneOrders {
+        &mut self.io.core.gone_orders
+    }
+
+    /// The terminal a held cancel owes. Its physical write ended when it was held.
+    #[cfg(feature = "gone-orders")]
+    pub(crate) fn publish_gone_cancel(
+        &mut self,
+        command: CommandId,
+        result: Result<String, VenueError>,
+    ) {
+        let unknown =
+            matches!(&result, Err(error) if error.outcome == Some(crate::Outcome::Unknown));
+        self.io.core.actions.push(Action::Notice(match result {
+            Ok(result) => Notice::CommandDone { command, result },
+            Err(error) => Notice::CommandFailed { command, error },
+        }));
+        if unknown {
+            self.event(
+                Level::Warn,
+                unknown_outcome::OUTCOME_UNKNOWN,
+                unknown_outcome::UNKNOWN_OUTCOME_TEXT,
+                vec![
+                    ("command", command.into()),
+                    ("outcome", Value::StaticStr("unknown")),
+                ],
+            );
+        }
+    }
+
     /// [`Self::notice_error`] whose event also carries `fields`, first.
     #[inline(never)]
     pub(crate) fn notice_error_with(
@@ -4603,6 +4644,13 @@ impl crate::engine::CoreCx<'_> {
         if let Some(timer) = self.io.core.request_contexts.independent_timer(command) {
             self.io.core.actions.push(Action::ClearTimer { timer });
         }
+        #[cfg(feature = "gone-orders")]
+        let gone_deadline = {
+            let bound = self.now + crate::gone_order::GONE_BOUND_MS;
+            // The caller's own wait may end sooner.
+            let wait = self.io.core.command_waits.stamp(command);
+            wait.map_or(bound, |(_, at)| at.min(bound))
+        };
         self.io.finish_command_wait(command);
         self.io.retire_http_command(command);
         if !self.io.core.request_contexts.finish(command) {
@@ -4671,6 +4719,20 @@ impl crate::engine::CoreCx<'_> {
         }
         #[cfg(not(feature = "order-locks"))]
         let _ = write_sealed;
+        #[cfg(feature = "gone-orders")]
+        let result = match result {
+            Ok(result) => match self.gone_orders().hold(command, result, gone_deadline) {
+                // Published by `settle_gone_orders`, inside the bound.
+                Ok(()) => {
+                    self.io.entry_completed(command);
+                    return Ok(());
+                }
+                Err(result) => Ok(result),
+            },
+            Err(error) => Err(error),
+        };
+        #[cfg(feature = "gone-orders")]
+        self.gone_orders().forget(command);
         let notice = match result {
             Ok(result) => Notice::CommandDone { command, result },
             Err(error) => {
@@ -5299,6 +5361,18 @@ pub trait Venue {
         false
     }
 
+    /// Read one gone order's own final status and answer `Cx::gone_order_read` with the
+    /// read's token, whatever happens to the read. Called outside any command entry, one
+    /// order at a time (`crate::gone_order`).
+    #[cfg(feature = "gone-orders")]
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Self::Pending>,
+        read: crate::gone_order::GoneRead,
+    ) {
+        cx.gone_order_read(read.token, None);
+    }
+
     /// A `RefreshOrders` ask at a source whose reads prove no cover
     /// (`refreshes_orders` false): read soon if it can, bounding its own rate.
     /// It opens no epoch, grants no authority, and the ask is answered at once.
@@ -5860,6 +5934,9 @@ pub struct Engine<V: Venue> {
     ack_timer: Option<(TimerId, f64)>,
     #[cfg(feature = "order-locks")]
     reconcile_timer: Option<(TimerId, f64)>,
+    /// The next status read or bound of a held cancel.
+    #[cfg(feature = "gone-orders")]
+    gone_timer: Option<(TimerId, f64)>,
     /// Set while dispatching released commands, which must not be held again.
     releasing: bool,
     /// Frame-fed: the data source's market table, between ingested frames.
@@ -6041,6 +6118,8 @@ impl<V: Venue> Engine<V> {
             ack_timer: None,
             #[cfg(feature = "order-locks")]
             reconcile_timer: None,
+            #[cfg(feature = "gone-orders")]
+            gone_timer: None,
             releasing: false,
             ingest: Default::default(),
             #[cfg(feature = "order-locks")]
@@ -7043,6 +7122,18 @@ impl<V: Venue> Engine<V> {
             self.flush_preflight_readiness(now);
             return;
         }
+        #[cfg(feature = "gone-orders")]
+        if let Event::TimerFired { timer } = &event
+            && self.gone_timer.is_some_and(|(own, _)| own == *timer)
+        {
+            self.gone_timer = None;
+            self.finish_event_scope(now);
+            if self.venue.cancel_needs_stored_order() {
+                self.release_held(now);
+            }
+            self.flush_preflight_readiness(now);
+            return;
+        }
         if let Event::TimerFired { timer } = &event
             && self.ack_timer.is_some_and(|(own, _)| own == *timer)
         {
@@ -7667,6 +7758,10 @@ impl<V: Venue> Engine<V> {
                     action: action.clone(),
                 }
                 .write_intent();
+                #[cfg(feature = "gone-orders")]
+                if action == VenueAction::CancelAccountOrders {
+                    cx.gone_orders().targets(command, None);
+                }
                 cx.io.core.request_contexts.dispatch = Some((command, intent));
                 cx.io.core.request_contexts.dispatch_class =
                     crate::request_budget::RequestClass::venue_action(&action);
@@ -7774,6 +7869,26 @@ impl<V: Venue> Engine<V> {
                 } else {
                     command
                 };
+                #[cfg(feature = "gone-orders")]
+                match &command {
+                    Command::CancelOrders { command, ids } => {
+                        let ids = ids.iter().map(|id| (id.clone(), String::new())).collect();
+                        cx.gone_orders().targets(*command, Some(ids));
+                    }
+                    Command::CancelOrdersWithSymbols {
+                        command, orders, ..
+                    } => {
+                        let ids = orders
+                            .iter()
+                            .map(|order| (order.id.clone(), order.symbol.clone()))
+                            .collect();
+                        cx.gone_orders().targets(*command, Some(ids));
+                    }
+                    Command::CancelSymbolOrders { command, .. } => {
+                        cx.gone_orders().targets(*command, None);
+                    }
+                    _ => {}
+                }
                 // AGT-120: legs on an order that can only reduce would outlive the position,
                 // so the whole command is refused before any lock, fence or venue sees it.
                 if let Command::PlaceOrders { command, orders } = &command
@@ -8227,6 +8342,8 @@ impl<V: Venue> Engine<V> {
             }
             self.io.core.command_waits.carry(outer);
         }
+        #[cfg(feature = "gone-orders")]
+        self.read_gone_orders(now);
         self.process_socket_work(now);
         self.io.core.http_delivery = delivery;
         self.io.core.command_entry = entry;
@@ -8241,6 +8358,38 @@ impl<V: Venue> Engine<V> {
         #[cfg(feature = "order-locks")]
         self.reconcile_uncertain(now);
         self.restore_shared_tickers(false, now);
+    }
+
+    /// Publish settled cancels, ask the venue for the next gone order's status and re-arm
+    /// the wake-up. Runs with no delivery, command entry or order-read authority.
+    #[cfg(feature = "gone-orders")]
+    #[inline(never)]
+    fn read_gone_orders(&mut self, now: f64) {
+        use crate::gone_order::Step;
+        let next = loop {
+            let mut cx = Cx {
+                now,
+                store: &mut self.store,
+                io: &mut self.io,
+            };
+            cx.core().settle_gone_orders();
+            match cx.gone_orders().step(now) {
+                Step::Read(read) => self.venue.read_gone_order(&mut cx, read),
+                Step::Wait(at) => break Some(at),
+                Step::Idle => break None,
+            }
+        };
+        if self.gone_timer.map(|(_, at)| at) == next {
+            return;
+        }
+        if let Some((timer, _)) = self.gone_timer.take() {
+            self.io.core.actions.push(Action::ClearTimer { timer });
+        }
+        if let Some(at_ms) = next {
+            let timer = TimerId(self.io.next());
+            self.io.core.actions.push(Action::SetTimer { timer, at_ms });
+            self.gone_timer = Some((timer, at_ms));
+        }
     }
 
     /// Ask the venue once for each due uncertain-write reconcile read, then
