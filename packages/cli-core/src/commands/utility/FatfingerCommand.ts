@@ -1,3 +1,4 @@
+import { commaNumberHint } from '../../order/orderNumber';
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 
@@ -46,9 +47,9 @@ export class FatfingerCommand extends BaseCommand {
       return this.success();
     }
 
-    const contracts = parseFloat(a1);
+    const contracts = this.parseOrderNumber(a1);
     if (!Number.isFinite(contracts) || contracts <= 0) {
-      this.printError(ctx, `Invalid contract size '${a1}' — must be a positive number`);
+      this.printError(ctx, `Invalid contract size '${a1}': ${commaNumberHint(a1) ?? 'must be a positive number'}`);
       return this.error('Invalid size');
     }
     const symbolArg = this.getArg(ctx, 2);

@@ -63,11 +63,8 @@ export class LeverageCommand extends TradingBaseCommand {
     }
 
     // Set path
-    if (!/^\d+(?:\.\d+)?$/.test(arg)) {
-      return this.error(`Invalid leverage: '${arg}' — must be a positive number`);
-    }
-    const leverage = parseFloat(arg);
-    if (!Number.isFinite(leverage) || leverage <= 0) {
+    const leverage = this.parseOrderNumber(arg);
+    if (!/^\d/.test(arg) || arg.endsWith('.') || !Number.isFinite(leverage) || leverage <= 0) {
       return this.error(`Invalid leverage: '${arg}' — must be a positive number`);
     }
     if (!exchange.setLeverage) {
