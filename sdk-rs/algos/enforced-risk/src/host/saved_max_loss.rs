@@ -107,7 +107,7 @@ impl AutoStopState {
                 .is_some()
     }
 
-    /// TS: withSavedMaxLoss. The book with the max loss as saved.
+    /// TS: withSavedMaxLoss. The book with the max loss as saved, and any learned band (TEAL-643).
     fn with_saved_max_loss(
         &self,
         book: &Book,
@@ -120,10 +120,11 @@ impl AutoStopState {
         let max_loss = &policy.max_loss;
         let frozen =
             self.frozen_max_loss_of(account, symbol, max_loss, include_resting, Some(&currency));
-        Book {
+        let saved = Book {
             frozen_max_loss: Some(self.without_unshown_trades(frozen, book, account, symbol)),
             ..book.clone()
-        }
+        };
+        self.with_learned_auto_stop_band(saved, account, symbol)
     }
 
     /// TS: withFrozenMaxLoss. TS default: `includeResting` false. While auto stop loss is on, the book with each

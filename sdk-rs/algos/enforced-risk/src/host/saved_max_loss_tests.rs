@@ -392,6 +392,17 @@ fn the_next_trade_saves_its_currency() {
     assert_eq!(coin.record()["currency"], "BTC");
 }
 
+// TEAL-643: 1% from 59,800, the farthest the venue takes; the saved number alone would stop far past it
+#[test]
+fn a_saved_number_alone_stays_inside_the_band_the_venue_taught() {
+    let mut coin = past(100.0, 0.01);
+    assert!(coin.placed().is_some_and(|at| at < 59_000.0));
+    let mut coin = past(100.0, 0.01);
+    let state = &mut coin.scene.state;
+    state.learn_auto_stop_band(ACCOUNT, SYMBOL, PositionSide::Long, 100.0);
+    near(coin.placed(), 59_202.0);
+}
+
 // TEAL-1162: the stop is cancelled while only the saved number gives a price
 #[test]
 fn a_cancelled_stop_is_never_placed_again_farther_than_the_last_one() {

@@ -380,6 +380,23 @@ floor lies past the liquidation buffer, answers `liquidation` and is not sized
 down. An add too large for its max loss at the floor is a `noFit` first and is
 capped as usual.
 
+### Auto SL distance refusals
+
+A stop the venue refuses for its distance (`auto_stop_refused_for_distance`) is
+re-priced as the web's TEAL-643 maintainer does (TEAL-971). The refused price is
+held, warned `autoMoveFailed`, for a backoff doubling from 10 s to 180 s with its
+own recheck, then sent again. A refusal that teaches a nearer band
+(`auto_stop_move_after_refusal`, bps from the reference) lifts the first-stop
+backoff and re-plans the same `SidePass`, at most `MAX_REPRICES_PER_PASS` (4)
+times, recording `repricedToBand`. On a host that reads before a first stop (TEAL-1002),
+a re-priced first stop waits on a new orders read, as the refused one used its own up. The band lives in `AutoStopState` per
+account, symbol and side and rides every book through `with_frozen_max_loss`, so
+the gate prices inside it too. It is memory only. The band, the refused prices and the
+last sent price are forgotten when a pass finds the side flat, when Auto SL stops
+managing it, or when its symbol holds nothing on complete positions and current orders
+lists, since a filled stop leaves no side for a pass to see flat. The web maintainer family answers some writes
+with distance refusals, so the two hosts are held together.
+
 ### A resting entry's max loss
 
 While only entries rest on a side, their own stops keep the max loss the entry was placed at; a balance
