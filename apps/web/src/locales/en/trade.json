@@ -3360,7 +3360,10 @@
     "exchange-cancel-reason-delisted": "The market was delisted.",
     "exchange-cancel-reason-liquidated": "Your position was liquidated.",
     "exchange-cancel-reason-vault-withdrawal": "Its margin was needed for a vault withdrawal.",
-    "exchange-cancel-reason-other": "Reason: {{reason}}"
+    "exchange-cancel-reason-other": "Reason: {{reason}}",
+    "full-stop-flat-take-profit": "Take profit not placed: there is no open position on this side yet.",
+    "full-stop-flat-trailing-stop": "Trailing stop not placed: there is no open position on this side yet.",
+    "full-stop-position-unconfirmed": "Order not placed: your position couldn't be confirmed. Check Positions before trying again."
   },
   "module-draft-marker": "(draft)",
   "module-draft-uncommitted": "A connected app has uncommitted changes to this module. They are not live on any device until it commits them.",
