@@ -10,7 +10,7 @@ use crate::messages::{AutoStopUnavailableParams, AutoStopUnavailableReason, Mess
 use crate::types::Literal;
 
 /// Every `exchangeMetadata` key in safe-cex `exchangeMetadata.ts`, pinned to the TS source.
-const KNOWN_VENUES: [&str; 50] = [
+pub(crate) const KNOWN_VENUES: [&str; 50] = [
     "asterdex",
     "backpack",
     "bybit",

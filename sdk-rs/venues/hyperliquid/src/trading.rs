@@ -1291,7 +1291,7 @@ impl Hyperliquid {
             // venue decides, since losing an entry never adds risk.
             let gated = self.unconfirmed_builder(self.trading.active.as_ref().unwrap());
             let read = gated
-                && (self.check_builder(cx)
+                && (self.check_builder(cx, true)
                     || (self.user().is_none() && self.options.key.is_some()));
             let job = self.trading.active.as_mut().unwrap();
             if read {
@@ -1766,7 +1766,7 @@ impl Hyperliquid {
             .active
             .as_ref()
             .is_some_and(|job| job.builder_read == ApprovalRead::Pending);
-        if waiting && self.account.builder_approved != Some(true) && !self.check_builder(cx) {
+        if waiting && self.account.builder_approved != Some(true) && !self.check_builder(cx, true) {
             if let Some(job) = self.trading.active.as_mut() {
                 job.builder_read = ApprovalRead::Unreadable;
             }

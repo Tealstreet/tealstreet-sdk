@@ -26,6 +26,7 @@ mod signing;
 pub(crate) use settings::SettingsConflict;
 use signing::AccountSigner;
 mod flowstack_cap;
+pub mod partner_accounts;
 mod proof_queue;
 mod resident_budget;
 mod retention;
@@ -1599,6 +1600,8 @@ pub struct Registry {
     proof_queues: proof_queue::ProofQueues,
     resident_budget: resident_budget::Budget,
     flowstack_cap: flowstack_cap::FlowstackCap,
+    /// Told of each account after it is published; the router's heartbeat reads it.
+    pub partner_accounts: partner_accounts::PartnerAccounts,
     parked: Mutex<HashMap<String, Parked>>,
     /// Only an init carrying an explicit Delegated choice (`claimDelegated`) lifts one.
     /// Lock order: `accounts` before this.
@@ -1967,7 +1970,7 @@ pub fn engine_options(init: &InitPayload, public_only: bool) -> Value {
             options.insert(field.into(), true.into());
         }
     }
-    // As `isUsableBuilder`: an unusable builder falls back to the default.
+    // An unusable builder falls back to the default; an explicit 0 fee is usable.
     // The registry parses `feeTenthsBps` as u32, so it must go out as an integer.
     if let Some(builder) = init
         .hyperliquid_builder
@@ -2071,6 +2074,18 @@ pub fn build_fingerprint(init: &InitPayload) -> String {
         _ => Map::new(),
     };
     settings::canonicalize_tuning(&mut fields, init);
+    // naming the engine's own default builder changes nothing it is built from (TEAL-965)
+    if fields.get("hyperliquidBuilder").is_some_and(|builder| {
+        builder["address"]
+            .as_str()
+            .zip(builder["feeTenthsBps"].as_u64())
+            .is_some_and(|(address, fee)| {
+                let testnet = init.testnet == Some(true);
+                safe_cex_venues::is_default_hyperliquid_builder(testnet, address, fee)
+            })
+    }) {
+        fields.remove("hyperliquidBuilder");
+    }
     fields.insert("venue".into(), init.exchange_name.clone().into());
     if matches!(
         init.exchange_name.as_str(),
@@ -2183,7 +2198,7 @@ fn usable_builder(builder: &crate::envelope::HyperliquidBuilder) -> bool {
         && address.starts_with(b"0x")
         && address[2..].iter().all(u8::is_ascii_hexdigit)
         && builder.fee_tenths_bps.fract() == 0.0
-        && builder.fee_tenths_bps > 0.0
+        && builder.fee_tenths_bps >= 0.0
         && builder.fee_tenths_bps <= f64::from(u32::MAX)
 }
 
@@ -2199,6 +2214,7 @@ impl Registry {
             proof_queues: Default::default(),
             resident_budget: Default::default(),
             flowstack_cap: Default::default(),
+            partner_accounts: Default::default(),
             parked: Mutex::default(),
             delegated_bars: Mutex::default(),
             released_twaps: ReleasedTwaps::default(),
@@ -2243,6 +2259,15 @@ impl Registry {
 
     pub fn with_flowstack_limits(mut self, limits: crate::config::FlowstackLimits) -> Self {
         self.flowstack_cap = flowstack_cap::FlowstackCap::new(limits);
+        self
+    }
+
+    /// See `DESIGN.md` "Open addresses of partner sessions".
+    pub fn with_partner_accounts(
+        mut self,
+        partner_accounts: partner_accounts::PartnerAccounts,
+    ) -> Self {
+        self.partner_accounts = partner_accounts;
         self
     }
 
@@ -3092,6 +3117,7 @@ impl Registry {
                 return Err(error.into());
             }
         };
+        self.partner_accounts.watch(&account, init);
         if let Some(retired) = attempt.retired_resident.take() {
             self.dispose_for(
                 &retired,
@@ -7923,8 +7949,11 @@ pub(crate) mod tests {
             options.contains(r#""feeTenthsBps":10}"#),
             "the fee must serialize as an integer: {options}"
         );
+        // An explicit 0 is a rate, not a missing one (TEAL-927).
+        let options = engine_options(&init(&good, 0.0), false).to_string();
+        assert!(options.contains(r#""feeTenthsBps":0}"#), "{options}");
         for (address, fee) in [
-            (good.as_str(), 0.0),
+            (good.as_str(), -10.0),
             (good.as_str(), f64::NAN),
             (good.as_str(), f64::INFINITY),
             (good.as_str(), 10.5),
@@ -7936,6 +7965,34 @@ pub(crate) mod tests {
                     .get("hyperliquidBuilder")
                     .is_none()
             );
+        }
+    }
+
+    /// Missing is not 0: only a fee the client sent may set one (TEAL-927).
+    #[test]
+    fn a_missing_builder_or_fee_never_becomes_a_zero_fee() {
+        let init = |builder: Option<serde_json::Value>| {
+            let mut init = json!({"accountName": "a", "exchangeName": "hyperliquid"});
+            if let Some(builder) = builder {
+                init["hyperliquidBuilder"] = builder;
+            }
+            serde_json::from_value::<InitPayload>(init)
+        };
+        for absent in [None, Some(serde_json::Value::Null)] {
+            let options = engine_options(&init(absent).unwrap(), false);
+            assert!(options.get("hyperliquidBuilder").is_none(), "{options}");
+        }
+        let address = format!("0x{}", "a".repeat(40));
+        let sent = init(Some(json!({"address": address, "feeTenthsBps": 0}))).unwrap();
+        assert_eq!(
+            engine_options(&sent, false)["hyperliquidBuilder"]["feeTenthsBps"],
+            0
+        );
+        for unset in [
+            json!({"address": address}),
+            json!({"address": address, "feeTenthsBps": null}),
+        ] {
+            assert!(init(Some(unset.clone())).is_err(), "{unset}");
         }
     }
 
@@ -8406,6 +8463,105 @@ pub(crate) mod tests {
                     Arc::ptr_eq(&same, &account),
                     "unchanged settings still share the live account"
                 );
+            })
+            .await;
+    }
+
+    const DEFAULT_BUILDER: &str = "0xea629e1e8534B82f704A818643F2DAF38cB7Fd4d";
+    const TESTNET_BUILDER: &str = "0x76676949EA8f83A3a461AdfefD9a8C35d8e41fba";
+
+    fn hyperliquid_init(venue: &str, builder: Option<(&str, f64)>) -> InitPayload {
+        InitPayload {
+            account_name: "acct".into(),
+            exchange_name: venue.into(),
+            key: format!("0x{}", "1".repeat(40)),
+            hyperliquid_signer_address: Some(format!("0x{}", "2".repeat(40))),
+            hyperliquid_builder: builder.map(|(address, fee_tenths_bps)| {
+                crate::envelope::HyperliquidBuilder {
+                    address: address.into(),
+                    fee_tenths_bps,
+                }
+            }),
+            ..InitPayload::default()
+        }
+    }
+
+    // TEAL-965: naming the engine's own default builder is the same setting as naming none. An explicit
+    // 0 is a rate of its own (TEAL-927), and any other rate or wallet differs.
+    #[test]
+    fn naming_the_default_builder_is_the_same_as_naming_none() {
+        let other = format!("0x{}", "4".repeat(40));
+        for venue in HYPERLIQUID_VENUES {
+            for (testnet, default, elsewhere) in [
+                (false, DEFAULT_BUILDER, TESTNET_BUILDER),
+                (true, TESTNET_BUILDER, DEFAULT_BUILDER),
+            ] {
+                for mode in ["cosigned", "delegated"] {
+                    let fingerprint = |builder: Option<(&str, f64)>| {
+                        admission::admission_fingerprint(&InitPayload {
+                            testnet: Some(testnet),
+                            signing_mode: Some(mode.into()),
+                            ..hyperliquid_init(venue, builder)
+                        })
+                    };
+                    let missing = fingerprint(None);
+                    let lowercase = default.to_ascii_lowercase();
+                    for same in [default, lowercase.as_str()] {
+                        let named = fingerprint(Some((same, 10.0)));
+                        assert!(
+                            same_handover_settings(&missing, &named),
+                            "{venue} {testnet} {mode} {same}"
+                        );
+                    }
+                    for differs in [
+                        (default, 0.0),
+                        (default, 5.0),
+                        (default, 11.0),
+                        (other.as_str(), 10.0),
+                        (elsewhere, 10.0),
+                    ] {
+                        let named = fingerprint(Some(differs));
+                        assert!(
+                            !same_handover_settings(&missing, &named),
+                            "{venue} {testnet} {mode} {differs:?}"
+                        );
+                        assert_eq!(differing_fields(&missing, &named), ["hyperliquidBuilder"]);
+                    }
+                }
+            }
+        }
+    }
+
+    // TEAL-965: an init that names the default builder joins the parked resident built without one, and
+    // the other way round. The controls are still refused, and nothing is disposed.
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_resident_takes_an_init_that_only_spells_out_the_default_builder() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let named = Some((DEFAULT_BUILDER, 10.0));
+                for venue in HYPERLIQUID_VENUES {
+                    for (built, joins) in [(None, named), (named, None)] {
+                        let registry = registry();
+                        let link = SignerLink::new(7, Arc::new(|_| true));
+                        let init = hyperliquid_init(venue, built);
+                        let (account, mut algos) = held_account_for_init(Some(link), &init);
+                        register(&registry, &account);
+                        registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                        assert!(account.live_holders_besides(0).is_empty(), "parked");
+                        for differs in [(DEFAULT_BUILDER, 0.0), (DEFAULT_BUILDER, 5.0)] {
+                            let init = hyperliquid_init(venue, Some(differs));
+                            assert!(registry.rebuild_refusal("u", &init, false, 8).is_some());
+                        }
+                        let init = hyperliquid_init(venue, joins);
+                        assert_eq!(registry.rebuild_refusal("u", &init, false, 8), None);
+                        let joined = registry
+                            .obtain("u", &init, false, 8, None, Arc::new(|_| true))
+                            .await
+                            .unwrap();
+                        assert!(Arc::ptr_eq(&joined, &account), "{venue} {built:?}");
+                        assert!(algos.try_recv().is_err(), "never disposed");
+                    }
+                }
             })
             .await;
     }

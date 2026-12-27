@@ -14,7 +14,7 @@ function makeExchange(): ExchangeLike {
     name: 'binance',
     store: {
       markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+        { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
       ],
       tickers: [{ symbol: 'BTCUSDT', last: 50000, bid: 49995, ask: 50005 }],
       orders: [],
