@@ -376,7 +376,8 @@ legs are never matched by price, size or order-ID adjacency.
   same links write the same bytes and stop. A leg that settles, or becomes pending, wins by
   its revision; a tie stays pending.
 - **One account.** A record sealed for another scope is refused before any of
-  it is read; the host drops a record the engine refuses, but leaves a newer build's.
+  it is read; the host drops a record it or the engine cannot read, says so once and starts a fresh one,
+  but leaves a newer build's.
 - **Fail closed.** Another version, malformed JSON, links outside the 768-row
   bounds or an invalid link applies nothing, and the account behaves as before.
 - **Removed only when closed.** A bracket leaves once its entry and every leg the entry

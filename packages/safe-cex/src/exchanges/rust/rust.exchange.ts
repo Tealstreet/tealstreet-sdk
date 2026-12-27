@@ -951,6 +951,8 @@ export class RustEngineExchange extends BaseExchange {
   /** This page engine's account scope for restart state; undefined keeps none. */
   private restartScope?: string;
   private restartStateSaved?: string;
+  /** Why the last save failed, so one HTTP handoff or full storage is logged once. */
+  private restartSaveError?: string;
   private restartRestore?: RestartRestore & { at: number };
   private sourceBaseline = false;
   /** The page write engine's own baseline: it takes frames the UI rejected for display (TEAL-290). */
@@ -3800,9 +3802,13 @@ export class RustEngineExchange extends BaseExchange {
     if (!host || !scope) return;
     try {
       this.restartStateSaved = saveRestartState(host, scope, this.restartStateSaved);
+      this.restartSaveError = undefined;
     } catch (error) {
       // A restarted engine then names this account's bracket legs instead of cancelling them.
       this.restartStateSaved = undefined;
+      const reason = String(error);
+      if (reason === this.restartSaveError) return;
+      this.restartSaveError = reason;
       diagnosticConsole.warn(`${this.name} bracket links not saved for a restart`, error);
     }
   }

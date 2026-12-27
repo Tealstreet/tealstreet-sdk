@@ -2606,6 +2606,23 @@ fn an_order_missing_from_the_list_is_closed_only_by_a_later_complete_read() {
     assert_eq!(placed_count(&mut placed.h), 0);
 }
 
+/// Links restored for orders that closed while no engine ran: this one never saw
+/// them listed, and the next complete read after it started proves them closed.
+#[test]
+fn restored_links_of_orders_closed_before_this_engine_leave_the_record() {
+    let mut placed = Placed::new('b');
+    let record = placed.h.engine.export_restart_state(SCOPE).unwrap();
+    let mut h = Harness::new(None);
+    h.engine.store_mut().set_orders(vec![]);
+    assert_eq!(h.engine.restore_restart_state(SCOPE, &record), Ok(()));
+    // The start's own read may have been sent before the links were known.
+    let started = h.now;
+    orders_read(&mut h, started + 100., started);
+    assert_eq!(placed_count(&mut h), 3);
+    orders_read(&mut h, started + 300., started + 200.);
+    assert_eq!(placed_count(&mut h), 0);
+}
+
 /// A second bracket, as another tab of the same account would write it.
 fn other_bracket() -> Harness {
     let other = Placed::new('b');

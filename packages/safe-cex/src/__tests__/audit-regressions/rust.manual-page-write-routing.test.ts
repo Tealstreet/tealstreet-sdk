@@ -7,6 +7,7 @@ import { RustEngineExchange, setWasmEngineLoader } from '../../exchanges/rust/ru
 import { FrameStore } from '../../store/frameStore';
 import { createCancelTelemetry, setTelemetrySink } from '../../telemetry';
 import { OrderSide, OrderType } from '../../types';
+import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { consumerFrame } from '../cutover/consumerFrame';
 import { applyReferenceFixture } from '../cutover/referenceFixture';
 import { engineCapabilities } from '../fixtures/engineCapabilities';
@@ -27,6 +28,7 @@ type Fake = {
   offsets: Array<number | undefined>;
   /** Commands already sent at each export of the account's bracket links. */
   exports: number[];
+  exportError?: string;
 };
 
 let lastModule: WasmEngineModule | undefined;
@@ -97,6 +99,7 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
     snapshotFrame: frame,
     takeFrame: frame,
     exportRestartState: () => {
+      if (fake.exportError) throw new Error(fake.exportError);
       fake.exports.push(fake.commands.length);
       return new Uint8Array([fake.commands.length]);
     },
@@ -214,6 +217,27 @@ describe('manual page writes never fall back to the hosted RPC', () => {
     const placed = await exchange.placeOrders([order]).catch((error: unknown) => error);
     expect(placed).toMatchObject({ message: 'placement refused' });
     expect(placed).not.toHaveProperty('bracketLinks');
+    vi.unstubAllGlobals();
+  });
+
+  it('logs bracket links it cannot save once per HTTP handoff, not on every save (TEAL-501)', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('localStorage', { length: 0, getItem: () => null, setItem: () => {}, removeItem: () => {} });
+    const warn = vi.spyOn(diagnosticConsole, 'warn').mockImplementation(() => {});
+    const notSaved = () => warn.mock.calls.filter(([message]) => String(message).includes('links not saved')).length;
+    const fake = fakeEngine({ venue: 'bingx' });
+    ({ exchange } = mirrorWith(fake, undefined, undefined, 'bingx'));
+    await flush();
+    await vi.advanceTimersByTimeAsync(80_000);
+    for (const handoff of [1, 2]) {
+      fake.exportError = 'HTTP group handoff cannot be interrupted';
+      await exchange.cancelOrders([]).catch(() => {});
+      await exchange.cancelOrders([]).catch(() => {});
+      expect(notSaved()).toBe(handoff);
+      fake.exportError = undefined;
+      await exchange.cancelOrders([]).catch(() => {});
+      expect(notSaved()).toBe(handoff);
+    }
     vi.unstubAllGlobals();
   });
 

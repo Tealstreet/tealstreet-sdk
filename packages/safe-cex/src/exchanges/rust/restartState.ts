@@ -1,6 +1,8 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 
+import { diagnosticConsole } from '../../utils/diagnosticRedaction';
+
 /**
  * Venue state an account's page engines keep in this browser's localStorage
  * (TEAL-501), across restarts, tabs and a closed browser. Only BingX keeps any:
@@ -51,6 +53,12 @@ const format = (record: string): string => `${Date.now()}\n${record}`;
 const parse = (value: string | null): Stored | undefined => {
   const [, used, record] = /^(\d+)\n(.*)$/.exec(value ?? '') ?? [];
   return used === undefined ? undefined : { used: Number(used), record };
+};
+
+/** Remove a record no engine can read, so it is said once and the next save starts a fresh one. */
+const dropUnreadable = (store: Storage, key: string, refusal: string): void => {
+  store.removeItem(key);
+  diagnosticConsole.warn(`Stored bracket links are unreadable (${refusal}); starting a fresh one`);
 };
 
 const sharesLinks = (host: RestartStateHost): boolean => host.restartLinks?.()?.droppedOpen !== undefined;
@@ -108,10 +116,15 @@ export const restoreRestartState = (host: RestartStateHost, scope: string): Rest
   const key = STORAGE_PREFIX + scope;
   let stored: Stored | undefined;
   let earlier: string | null | undefined;
+  let unreadable: string | undefined;
   const session = area('sessionStorage');
   try {
+    const value = store.getItem(key);
+    stored = parse(value);
+    if (value !== null && !stored) unreadable = 'malformed';
+    if (unreadable) dropUnreadable(store, key, unreadable);
     dropUnused(store);
-    stored = parse(store.getItem(key));
+    if (store.getItem(key) === null) stored = undefined;
     // The tab's own record, from before tabs shared one, moves over once.
     earlier = session?.getItem(key);
   } catch {
@@ -120,9 +133,12 @@ export const restoreRestartState = (host: RestartStateHost, scope: string): Rest
   // An account removed and added again starts with nothing.
   const removed = stored?.record === '';
   const records = removed ? [] : [stored?.record, earlier].filter((text): text is string => Boolean(text));
-  const refused = records.map((text) => take(host, scope, text)).filter((result) => result !== undefined);
+  const results = records.map((text) => ({ text, refused: take(host, scope, text) }));
+  const refused = results.flatMap((result) => result.refused ?? []);
+  if (unreadable) refused.push({ refusal: unreadable });
   try {
-    if (stored?.record && refused.some(({ refusal }) => refusal !== 'version')) store.removeItem(key);
+    const refusal = stored?.record && results.find(({ text }) => text === stored?.record)?.refused?.refusal;
+    if (refusal && refusal !== 'version') dropUnreadable(store, key, refusal);
     if (earlier) {
       if (!removed) saveRestartState(host, scope);
       session?.removeItem(key);
@@ -130,7 +146,8 @@ export const restoreRestartState = (host: RestartStateHost, scope: string): Rest
   } catch {
     /* Storage is full or refused: the tab's record stays for the next engine. */
   }
-  if (records.length > refused.length) return { outcome: 'restored', restored: host.restartLinks?.()?.held ?? 0 };
+  if (results.some((result) => !result.refused))
+    return { outcome: 'restored', restored: host.restartLinks?.()?.held ?? 0 };
   if (!refused.length) return { outcome: 'none', restored: 0 };
   return { outcome: 'refused', restored: 0, ...refused[0] };
 };
@@ -147,7 +164,11 @@ export const saveRestartState = (host: RestartStateHost, scope: string, seen?: s
   const value = store.getItem(key);
   const stored = parse(value);
   if (stored?.record === '' && stored.used >= (startedAt.get(host) ?? 0)) return seen;
-  if (stored?.record && value !== seen && take(host, scope, stored.record)?.refusal === 'version') return seen;
+  if (value !== null && value !== seen && stored?.record !== '') {
+    const refusal = stored ? take(host, scope, stored.record)?.refusal : 'malformed';
+    if (refusal === 'version') return seen;
+    if (refusal) dropUnreadable(store, key, refusal);
+  }
   const record = host.exportRestartState(scope);
   if (!record) return seen;
   const text = toBase64(record);

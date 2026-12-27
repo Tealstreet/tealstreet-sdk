@@ -7,6 +7,7 @@ import {
   restoreRestartState,
   saveRestartState,
 } from '../exchanges/rust/restartState';
+import { diagnosticConsole } from '../utils/diagnosticRedaction';
 
 const DAY = 24 * 60 * 60 * 1000;
 const START = Date.UTC(2026, 11, 26);
@@ -69,6 +70,7 @@ describe('restart state', () => {
   });
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
   /** What a new engine on this account starts with. */
@@ -154,6 +156,38 @@ describe('restart state', () => {
     browser.setItem(otherKey, `${START}\n%%not base64`);
     expect(restoreRestartState(engine(), other)).toEqual({ outcome: 'refused', restored: 0, refusal: 'malformed' });
     expect(browser.getItem(otherKey)).toBeNull();
+  });
+
+  it.each([
+    ['not base64', `${START}\n%%`],
+    ['not a stored value', 'garbage'],
+    ['another account', `${START}\n${btoa(JSON.stringify({ scope: 'other', version: 2, links: ['x'], removed: [] }))}`],
+  ])('starts a fresh record when the stored one is unreadable (%s), and says so once', (_, unreadable) => {
+    const warn = vi.spyOn(diagnosticConsole, 'warn').mockImplementation(() => {});
+    const host = engine('a');
+    let seen = saveRestartState(host, scope);
+    browser.setItem(KEY, unreadable);
+    for (let frame = 0; frame < 3; frame += 1) seen = saveRestartState(host, scope, seen);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toMatch(/unreadable \((malformed|account)\); starting a fresh one/);
+    expect(held(next().host)).toEqual(['a']);
+
+    // The same as an engine starts.
+    browser.setItem(KEY, unreadable);
+    expect(next().restore).toMatchObject({ outcome: 'refused', restored: 0 });
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(browser.getItem(KEY)).toBeNull();
+  });
+
+  it('says once that a record is unreadable even while the fresh one cannot be stored', () => {
+    const warn = vi.spyOn(diagnosticConsole, 'warn').mockImplementation(() => {});
+    browser.setItem(KEY, 'garbage');
+    vi.spyOn(browser, 'setItem').mockImplementation(() => {
+      throw new Error('quota exceeded');
+    });
+    for (let frame = 0; frame < 3; frame += 1)
+      expect(() => saveRestartState(engine('a'), scope)).toThrow('quota exceeded');
+    expect(warn).toHaveBeenCalledTimes(1);
   });
 
   it("leaves a newer build's record alone", () => {
