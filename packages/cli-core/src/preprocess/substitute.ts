@@ -7,6 +7,7 @@ import { buildSubstituteOperandResolver, tryEvalMathToken } from './math';
 import { evaluateLiveVarSource } from './reactiveVars';
 import { resolveTrackedVar } from './trackedVars';
 import type { PreprocessContext } from './types';
+import { parseOrderNumber } from '../order/orderNumber';
 import { POSITION_PRICE_ANCHORS, TICKER_PRICE_ANCHORS, isAnchorOffsetToken, isRoeToken } from '../order/orderTokens';
 
 /**
@@ -324,10 +325,10 @@ export function substituteTokens(
       const base = resolvePriceAnchor(tok, ctx);
       const next = tokens[i + 1];
       if (next.endsWith('%')) {
-        const pct = parseFloat(next.slice(0, -1));
+        const pct = parseOrderNumber(next.slice(0, -1));
         out.push(String(base + base * (pct / 100)));
       } else {
-        out.push(String(add(base, parseFloat(next))));
+        out.push(String(add(base, parseOrderNumber(next))));
       }
       i++;
       continue;
@@ -565,7 +566,7 @@ function resolveRoePrice(tok: string, ctx: PreprocessContext): number {
     throw new Error(`${tok}: leverage not available on ${ctx.symbol}, cannot convert ROE to a price`);
   }
 
-  const roe = parseFloat(tok.slice('$roe'.length));
+  const roe = parseOrderNumber(tok.slice('$roe'.length));
   if (!Number.isFinite(roe)) {
     throw new Error(`${tok}: not a usable ROE percentage`);
   }
