@@ -177,6 +177,16 @@ it('a page candle read is bounded: a short markets wait and a candle command dea
   expect(built[0].commands.find((command) => command.op === 'fetchCandles')).toMatchObject({ timeoutMs: 25_000 });
 });
 
+// TEAL-943: unnamed, this second public engine streamed every ticker to answer candle reads.
+it('a page candle source names no ticker, so it streams none', async () => {
+  vi.useFakeTimers();
+  const { exchange, built } = fixture(['ok']);
+  await settle(exchange.fetchOHLCV(opts));
+  expect(built[0].commands.filter((command) => command.op === 'setTickerInterest')).toMatchObject([
+    { op: 'setTickerInterest', symbols: [] },
+  ]);
+});
+
 // TEALSTREET-NEXT-ED8/E74: the read's own 20 s deadline matched the engine's 20 s candle request
 // budget, which starts at issuance, so the host's generic "This action timed out after 20000 ms"
 // always won and discarded the engine's account of where the request was stuck.

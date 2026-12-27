@@ -17,7 +17,13 @@ You also need the address of an exchange server and an access token it accepts.
 Connect a Hyperliquid account and place a limit order:
 
 ```ts
-import { type BaseExchange, createCosignedClient, OrderSide, OrderType } from '@tealstreet/cosigned-client';
+import {
+  type BaseExchange,
+  createCosignedClient,
+  OrderSide,
+  OrderType,
+  type PartialFill,
+} from '@tealstreet/cosigned-client';
 import { hyperliquid } from '@tealstreet/cosigned-client/hyperliquid';
 
 export async function connect(server: {
@@ -31,15 +37,22 @@ export async function connect(server: {
     url: server.url,
     getToken: server.getToken,
     venues: [hyperliquid],
-    onConnection: (connected) => console.log(connected ? 'connected' : 'reconnecting'),
+    onConnection: (connected, problem) => console.log(connected ? 'connected' : (problem?.message ?? 'reconnecting')),
+    onOrderRoute: (open) => console.log(open ? 'orders can get through' : 'orders are blocked'),
     onSignIssue: ({ reason }) => console.warn('signing problem:', reason),
   });
-  const { exchange, ready } = await client.addAccount({
+  const { exchange, ready, keyUnchecked } = await client.addAccount({
     accountName: 'Main',
     exchangeName: 'hyperliquid',
     options: { applicationId: server.wallet, key: server.apiWallet, secret: server.apiWalletKey },
+    onCurrent: (current) => console.log(current ? 'up to date' : 'positions and orders may be old'),
   });
+  if (keyUnchecked) console.warn(keyUnchecked);
   exchange.on('error', (message: string) => console.error(message));
+  exchange.on('warning', (message: string, partialFill?: PartialFill) => {
+    if (partialFill) console.warn(`${partialFill.symbol}: ${partialFill.filled} of ${partialFill.amount} filled`);
+    else console.warn(message);
+  });
   await ready; // the server's first snapshot is in exchange.store
   return { client, exchange };
 }
@@ -59,7 +72,16 @@ export async function buyLimit(exchange: BaseExchange, symbol: string, amount: n
 - `exchange.store` holds `markets`, `tickers`, `balance`, `positions` and `orders`. Call
   `exchange.store.subscribe(listener)` to hear about changes. Never call `exchange.start()`: the
   server owns the streams.
+- `side`, `type` and the other enum fields of an order also take their plain strings: `'buy'`, `'limit'`.
 - `ready` rejects if the server refuses the account. The same message arrives as an `error` event.
+- Orders always carry Tealstreet's builder code and its default fee. The account options have no
+  setting for a builder, broker or fee, and one passed anyway is dropped.
+- With a Flowstack token, orders, edits and cancels go to Hyperliquid through Tealstreet's trade
+  tunnel; reads go direct. If the tunnel can't be reached, the order fails after 20 seconds with
+  `outcome: 'notSent'`. An order interrupted after it was sent fails with `outcome: 'unknown'` and is
+  never sent again: check the open orders first.
+- `getToken` is asked for each connection and renewal, of the server and of the tunnel. Always return
+  a current token.
 - One client per page. Add every account to it; `close()` ends their sessions on the server.
 - A dropped connection resumes the same session if it returns within 60 seconds of the server
   noticing the drop, which can itself take about 30 seconds. After that the server disposes of the
@@ -69,6 +91,81 @@ export async function buyLimit(exchange: BaseExchange, symbol: string, amount: n
   every order in the report's `open`: it may still rest on the exchange. Removed while disconnected,
   the report says `unknown`, and those orders may still rest too.
 - The newest client to register an account signs for it.
+
+## When an order fills only partly
+
+A market order fills what it can within 5% of the current price, and Hyperliquid cancels the rest. The
+`warning` event then has a second argument, `partialFill`, beside its message:
+
+| Field     | Value                                |
+| --------- | ------------------------------------ |
+| `orderId` | the order's id, as in `placeOrder`   |
+| `symbol`  | the market                           |
+| `side`    | `'buy'` or `'sell'`                  |
+| `amount`  | the size asked for                   |
+| `filled`  | the part of `amount` that was filled |
+
+- Read these instead of the message, whose wording may change.
+- Every other warning is its message alone, so `partialFill` is absent. Show the message then.
+- The warning comes before `placeOrder` resolves, so its `orderId` can be one your code hasn't been
+  given yet.
+- Orders of an algo that the server runs are reported the same way.
+
+## When it can't connect
+
+`onConnection(false, problem)` says why, with a `message` to show. The client keeps trying in both
+cases, at most 10 seconds apart:
+
+| `problem.reason` | Meaning                                                         | `ready`                            |
+| ---------------- | --------------------------------------------------------------- | ---------------------------------- |
+| `unavailable`    | `getToken` failed, or the server can't be reached               | stays pending                      |
+| `tokenRefused`   | the token was refused or has run out, so only another one helps | rejects with a `TokenRefusedError` |
+
+- `problem` is absent when a working connection has only just dropped.
+- After `tokenRefused` the client asks `getToken` again, but never sends the refused token twice. Once
+  another token works, the accounts connect without being added again, and `onConnection(true)` says so.
+- Throw a `TokenRefusedError` from `getToken` when no token will come, e.g. because the user signed
+  out. Any other error counts as `unavailable`.
+- A browser can't see why a server turned a connection away. If the server only answers it with HTTP
+  401, a token that hasn't run out yet is reported as `unavailable`, and the message names both causes.
+- An account that was ready keeps its data while disconnected, and its `ready` stays resolved. Its
+  `current` says that the data may be old.
+
+## When the data is current
+
+`addAccount` returns `current`, and calls the account's `onCurrent(current)` each time it changes.
+While it is `true`, `exchange.store` holds the positions and orders as read on this connection.
+
+- It turns `false` as soon as the connection drops, before `onConnection(false)`. The old rows stay in
+  the store.
+- It turns `true` only when the server has sent both the positions and the orders again, complete.
+  `onConnection(true)` alone doesn't mean that, and neither does a change in the store.
+- It can also be `false` while connected: when the server is still reading the account, has itself
+  lost part of the exchange's data, or a message to the page was missed or could not be used. Right
+  after `ready` it may therefore still be `false` for a moment.
+- Removing the account, with its `dispose()` or the client's `close()`, turns it `false` for good.
+- A connection that dies silently is noticed only after up to about 30 seconds; `current` can't
+  change before that.
+
+## Whether orders can get through
+
+With a Flowstack token, orders have a connection of their own, to the trade tunnel. The client opens it
+and signs it in as soon as it connects, before any order. `client.orderRouteOpen` says how it is, and
+`onOrderRoute(open)` is called each time that changes:
+
+| `orderRouteOpen` | Meaning                                                                                                   |
+| ---------------- | --------------------------------------------------------------------------------------------------------- |
+| `undefined`      | the first attempt to connect hasn't ended, or orders go straight to Hyperliquid (no token of Flowstack's) |
+| `true`           | open and signed in; renewing the token doesn't change it                                                  |
+| `false`          | it couldn't open, was lost, or its token was refused                                                      |
+
+- It informs only. An order is tried either way, and fails with `outcome: 'notSent'` after 20 seconds if
+  the connection doesn't come back.
+- A lost connection is opened and signed in again without an order, and the callback says when it is back.
+- It is separate from `onConnection`, which is about the exchange server: either can be down alone.
+- `true` is no promise that Hyperliquid accepts an order. A connection that dies silently is noticed only
+  after up to about 30 seconds.
+- `close()` turns a `true` to `false`, once. Nothing is reported after it.
 
 ## Hyperliquid keys
 
@@ -82,25 +179,47 @@ Use an API wallet, not the wallet's own key: an API wallet cannot withdraw. `add
 Hyperliquid account without `applicationId`, because its balance, orders and positions would stay
 empty while its orders still went out.
 
+`addAccount` asks Hyperliquid whose key `secret` is, before anything is sent to the server or signed:
+
+| Hyperliquid's answer                                  | `addAccount`                                                            |
+| ----------------------------------------------------- | ----------------------------------------------------------------------- |
+| an API wallet approved for the account                | adds the account                                                        |
+| not an API wallet, or one approved for another wallet | fails; the message names the address the key belongs to                 |
+| none within 6 seconds, or one that settles nothing    | adds the account, with a message to show in the result's `keyUnchecked` |
+
+The wallet's own key is refused too. After `keyUnchecked` the key may be fine: don't call it wrong.
+
 The server also requires `hyperliquidSignerAddress`, the public address of the key that signs. The
 client works it out from `secret` and sends it, so **you don't set it**, and any value you pass is
 replaced. If `secret` isn't a 32-byte hex key there is no address to send, and the server refuses the
 account. The key itself never leaves the page.
 
-To trade a vault or sub-account through the same API wallet, add its address as `vault`.
+To trade a vault or sub-account through the same API wallet, add its address as `vault` and keep its
+master's or leader's wallet in `applicationId`. Orders then act for `vault`, so that is the account
+`addAccount` checks:
+
+- For a sub-account, the API wallet must be approved for its master.
+- For a vault, Hyperliquid doesn't say who may trade it, so an API wallet is added with `keyUnchecked`.
+- An address that is neither is refused.
 
 ## Venues
 
 Each venue is a separate import with its own WebAssembly engine, so your build contains only the
 ones you import. This package has:
 
-| Import                                    | `exchangeName`                   |
-| ----------------------------------------- | -------------------------------- |
-| `@tealstreet/cosigned-client/hyperliquid` | `hyperliquid`, `hyperliquidspot` |
+| Import                                    | `exchangeName` |
+| ----------------------------------------- | -------------- |
+| `@tealstreet/cosigned-client/hyperliquid` | `hyperliquid`  |
+
+One `hyperliquid` account trades perpetuals and spot. To get the spot markets too, add
+`enableSpotMarkets: true` to its `options`; there is no separate spot exchange.
 
 The engine is fetched when the first account is added. A Content Security Policy needs
-`'wasm-unsafe-eval'` in `script-src`, plus the exchange server and `https://api.hyperliquid.xyz` in
-`connect-src`.
+`'wasm-unsafe-eval'` in `script-src`, and in `connect-src` the exchange server,
+`https://api.hyperliquid.xyz`, and for Flowstack sessions `wss://fsjnpy143pbz-tyo.tealstreet.io` and
+`wss://fsjnpy143pbz-tyo.tealstreet.io:8443`. The page contacts nothing else. Hyperliquid also supplies
+the time, once every 15 minutes, because orders and edits need an exact clock and a device's own can be
+wrong.
 
 ## Bundlers
 

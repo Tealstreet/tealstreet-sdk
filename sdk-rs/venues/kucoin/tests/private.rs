@@ -2103,19 +2103,12 @@ fn an_unfilled_cancel_of_a_reduce_only_market_close_is_reported_once() {
 
 #[test]
 fn other_order_endings_do_not_report_a_cancelled_close() {
-    let opening = MARKET_CLOSE.replace("\"reduceOnly\":true", "\"reduceOnly\":false");
-    let limit = MARKET_CLOSE.replace("\"type\":\"market\"", "\"type\":\"limit\",\"price\":100");
     for (order, event) in [
         (MARKET_CLOSE, market_order_event("filled", 6)),
         (MARKET_CLOSE, market_order_event("canceled", 2)),
         (
             MARKET_CLOSE,
             market_order_event("canceled", 0).replace("caller-id", "placed-elsewhere"),
-        ),
-        (opening.as_str(), market_order_event("canceled", 0)),
-        (
-            limit.as_str(),
-            market_order_event("canceled", 0).replace("\"market\"", "\"limit\""),
         ),
     ] {
         for stream_first in [false, true] {
@@ -2160,4 +2153,66 @@ fn a_replayed_cancel_of_a_repeated_client_order_id_is_reported_once() {
 #[test]
 fn the_engine_that_places_a_close_owns_the_private_stream() {
     assert!(!safe_cex_venues::frame_fed_supported("kucoin"));
+}
+
+/// KuCoin refuses a post-only order that would trade, and a reduce-only limit larger than the
+/// position, by cancelling them as their first event.
+#[test]
+fn an_order_whose_first_event_is_an_unfilled_cancel_was_refused() {
+    let limit = MARKET_CLOSE.replace("\"type\":\"market\"", "\"type\":\"limit\",\"price\":100");
+    let opening = |order: &str| order.replace("\"reduceOnly\":true", "\"reduceOnly\":false");
+    let post_only = opening(&limit).replace("}", ",\"timeInForce\":\"PostOnly\"}");
+    let post_only_message = format!(
+        "KuCoin cancelled your BTCUSDT post-only sell: {}",
+        safe_cex_engine::error::POST_ONLY_REFUSED
+    );
+    for (order, message) in [
+        (post_only, post_only_message.as_str()),
+        (
+            limit.clone(),
+            "KuCoin cancelled your BTCUSDT reduce-only limit sell without filling it, so it did not close anything. KuCoin does this when the order is larger than the open position. Check the position size and try again.",
+        ),
+        (
+            opening(MARKET_CLOSE),
+            "KuCoin cancelled your BTCUSDT market sell without filling it.",
+        ),
+    ] {
+        for stream_first in [false, true] {
+            assert_eq!(
+                market_close_notices(&order, &market_order_event("canceled", 0), stream_first),
+                [message]
+            );
+        }
+    }
+}
+
+#[test]
+fn an_order_that_opened_is_accepted_once_and_its_later_cancel_is_no_refusal() {
+    let limit = MARKET_CLOSE.replace("\"type\":\"market\"", "\"type\":\"limit\",\"price\":100");
+    let mut h = Harness::new();
+    h.ready();
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 1,
+        orders: vec![serde_json::from_str(&limit).unwrap()],
+    }));
+    let placement = h.http("/api/v1/orders");
+    h.respond(
+        &placement,
+        200,
+        r#"{"code":"200000","data":{"orderId":"own"}}"#,
+    );
+    for event in ["open", "update", "canceled"] {
+        h.ws("/contractMarket/tradeOrders", &market_order_event(event, 0));
+    }
+    let accepted = h
+        .actions
+        .iter()
+        .filter(|action| {
+            matches!(action, Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == safe_cex_engine::log::code::ORDER_ACCEPTED
+                    && event.fields == [("orderId", "own".into())])
+        })
+        .count();
+    assert_eq!(accepted, 1);
+    assert_eq!(order_rejections(&h.actions), Vec::<String>::new());
 }

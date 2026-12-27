@@ -253,6 +253,20 @@ pub enum OrderType {
     TrailingStopLoss,
 }
 
+impl OrderType {
+    /// Its serialized name, which hosts read as their own `OrderType`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Market => "market",
+            Self::Limit => "limit",
+            Self::Conditional => "conditional",
+            Self::StopLoss => "stop_market",
+            Self::TakeProfit => "take_profit_market",
+            Self::TrailingStopLoss => "trailing_stop_market",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimeInForce {
     GoodTillCancel,
@@ -743,6 +757,11 @@ pub struct Loaded {
     /// loaded with the last rows, which may miss what changed during the gap.
     #[serde(rename = "ordersStale")]
     pub orders_stale: bool,
+    /// The private stream dropped and the account's positions have not been listed since:
+    /// `positions` stays loaded with the last rows, which may miss what changed during the gap.
+    /// Whether every row of a list could be read is `positions_complete`'s to say.
+    #[serde(rename = "positionsStale")]
+    pub positions_stale: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]

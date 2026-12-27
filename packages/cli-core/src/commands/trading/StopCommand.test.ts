@@ -1,5 +1,6 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { StopCommand } from './StopCommand';
+import { setCliEnforcedRiskHost } from '../../order/enforcedRisk/host';
 import type { CommandContext } from '../Command';
 import {
   OrderSide,
@@ -36,8 +37,8 @@ function makeExchange(positions: Position[] = []): ExchangeLike {
     name: 'binance',
     store: {
       markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-        { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+        { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+        { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
       ],
       tickers: [
         { symbol: 'BTCUSDT', last: 50_000, mark: 50_000 },
@@ -351,7 +352,7 @@ describe('StopCommand — sized stops (partial)', () => {
 
   it('sizes a USD stop at its tick-rounded limit price', async () => {
     const ex = makeExchange([pos({ symbol: 'MEMEUSDT', contracts: 100_000 })]);
-    Object.assign(ex.store!.markets![0], { symbol: 'MEMEUSDT', base: 'MEME', precision: { amount: 1, price: 0.001 } });
+    Object.assign(ex.store!.markets![0], { id: 'MEMEUSDT', symbol: 'MEMEUSDT', base: 'MEME', precision: { amount: 1, price: 0.001 } });
     Object.assign(ex.store!.tickers![0], { symbol: 'MEMEUSDT', last: 0.002, mark: 0.002 });
 
     const result = await cmd.execute(ctx(['stop', '$20', 'at', '0.0015', 'trigger', '0.003'], ex, 'MEMEUSDT'));
@@ -377,7 +378,7 @@ describe('StopCommand — sized stops (partial)', () => {
 
   it('sizes a USD stop at its tick-rounded limit price', async () => {
     const ex = makeExchange([pos({ symbol: 'MEMEUSDT', contracts: 100_000 })]);
-    Object.assign(ex.store!.markets![0], { symbol: 'MEMEUSDT', base: 'MEME', precision: { amount: 1, price: 0.001 } });
+    Object.assign(ex.store!.markets![0], { id: 'MEMEUSDT', symbol: 'MEMEUSDT', base: 'MEME', precision: { amount: 1, price: 0.001 } });
     Object.assign(ex.store!.tickers![0], { symbol: 'MEMEUSDT', last: 0.002, mark: 0.002 });
 
     const result = await cmd.execute(ctx(['stop', '$20', 'at', '0.0015', 'trigger', '0.003'], ex, 'MEMEUSDT'));
@@ -564,13 +565,41 @@ describe('StopCommand — suffix-USD size regression', () => {
     const ex = makeExchange([pos({ side: PositionSide.Long, contracts: 1 })]);
     ex.store!.markets = [
       ...(ex.store!.markets ?? []),
-      { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
+      { id: '1000USDT', symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
     ];
     ex.store!.tickers = [...(ex.store!.tickers ?? []), { symbol: '1000USDT', last: 0.5 } as never];
     await cmd.execute(ctx(['stop', '1000$', 'at', '49000'], ex));
     const order = lastOrder(ex);
     expect(order.symbol).toBe('BTCUSDT');
     expect(order.amount).toBeCloseTo(0.02);
+  });
+});
+
+// review of #4355 (S8/A3): the trader's size-less stop takes Auto SL's Full slot before it is sent, the first one too
+describe("StopCommand — the trader's Full stop under Auto SL", () => {
+  afterEach(() => setCliEnforcedRiskHost(undefined));
+
+  it('hands the Full slot to the trader before the first size-less stop is sent', async () => {
+    const steps: string[] = [];
+    const placeOrder = vi.fn(async () => {
+      steps.push('send');
+      return ['stop-1'];
+    });
+    const ex = { ...makeExchange([pos()]), name: 'bybit', placeOrder } as unknown as ExchangeLike;
+    const takeFullSlot = vi.fn(() => {
+      steps.push('take');
+      return { taken: [] };
+    });
+    setCliEnforcedRiskHost({
+      readSettings: () => ({ status: 'off' }),
+      accountOf: () => 'a',
+      report: vi.fn(),
+      autoStop: { active: () => false, tightenThenAdmit: vi.fn(), takeFullSlot },
+    });
+    const r = await new StopCommand().execute(ctx(['stop', 'at', '49000'], ex));
+    expect(r.success).toBe(true);
+    expect(steps).toEqual(['take', 'send']);
+    expect(takeFullSlot).toHaveBeenCalledWith(ex, 'a', 'BTCUSDT', 'long');
   });
 });
 
