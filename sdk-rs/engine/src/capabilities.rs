@@ -91,7 +91,8 @@ pub struct Capabilities {
     /// (TEAL-1285). Elsewhere the engine refuses it unsent, never as two orders.
     pub linked_sell_exits: bool,
     /// That pair may name a resting stop-loss or take-profit in `replaces_order_id`: the resting
-    /// order becomes one side of the pair, without a moment when neither rests (TEAL-1285).
+    /// order becomes one side of the pair (TEAL-1285). A venue that must cancel it first puts it back
+    /// if the pair is refused, and sends nothing more once an answer is unknown.
     pub links_resting_exits: bool,
     /// The `EnsureReferrer` venue action (Hyperliquid). Not in frames: only the
     /// engine that reads and signs for the account sends it, never a mirror.

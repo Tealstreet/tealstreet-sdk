@@ -345,8 +345,9 @@ export const linkedSellExits = (capabilities: Partial<EngineCapabilities> | unde
 
 /**
  * Whether that linked pair may name a resting stop-loss or take-profit in `replacesOrderId`, which then
- * becomes one side of the pair in place (TEAL-1285). The pair repeats its price and size. Unknown and
- * older engines read false, and an older one would leave the resting order beside the pair: never send it there.
+ * becomes one side of the pair (TEAL-1285). The pair repeats its price and size. The engine may have to cancel the
+ * resting order first: it puts it back if the pair is refused, and sends nothing more if an answer is unknown.
+ * Unknown and older engines read false, and an older one would leave the resting order beside the pair: never send it there.
  */
 export const linksRestingExits = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.linksRestingExits === true;

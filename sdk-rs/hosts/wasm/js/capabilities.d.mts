@@ -90,7 +90,8 @@ export interface EngineCapabilities {
   linkedSellExits: boolean;
   /**
    * That pair may name a resting stop-loss or take-profit in `replacesOrderId`: the resting order
-   * becomes one side of the pair, without a moment when neither rests (TEAL-1285).
+   * becomes one side of the pair (TEAL-1285). A venue that must cancel it first puts it back if the
+   * pair is refused, and sends nothing more once an answer is unknown.
    */
   linksRestingExits: boolean;
   /**

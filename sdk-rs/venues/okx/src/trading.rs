@@ -317,7 +317,7 @@ fn gone_code(path: &str, code: &str) -> bool {
 struct Job {
     /// An amend that cancels a stop before placing its replacement.
     replacing_stop: Option<(String, OrderSide, OrderType)>,
-    trailing: Option<TrailingAmend>,
+    swap: Option<StopSwap>,
     lookup: Option<Box<AmendLookup>>,
     symbol_read: Option<Box<SymbolRead>>,
     /// Set at genuine entry; the Plan follows its admission.
@@ -761,18 +761,88 @@ impl TrailingOrder {
     }
 }
 #[derive(PartialEq)]
-enum TrailingPhase {
+enum SwapPhase {
     Cancel,
     Replace,
     Restore,
 }
-struct TrailingAmend {
-    original: ObservedAlgo,
-    replacement: TrailingOrder,
-    phase: TrailingPhase,
+/// A stop OKX can't change in place: cancelled, replaced, and put back if that is refused.
+struct StopSwap {
+    source: SwapSource,
+    phase: SwapPhase,
     restore: Option<Step>,
     refusal: Option<VenueError>,
+}
+enum SwapSource {
+    Trailing(Box<TrailingSource>),
+    Pair(Box<PairSource>),
+}
+struct TrailingSource {
+    original: ObservedAlgo,
+    replacement: TrailingOrder,
     quote: Option<(f64, f64)>,
+}
+/// A Spot stop or take profit a linked pair takes the place of (TEAL-1285).
+struct PairSource {
+    resting: Order,
+    stop_loss: f64,
+    take_profit: f64,
+}
+impl SwapSource {
+    fn restored(&self) -> &'static str {
+        match self {
+            Self::Trailing(_) => "the original OKX trailing stop was restored",
+            Self::Pair(_) => "your original order was put back",
+        }
+    }
+
+    /// What is left once the old order's cancel landed and nothing is proven in its place.
+    fn left_behind(&self, uncertain: bool) -> &'static str {
+        match (self, uncertain) {
+            (Self::Trailing(_), true) => {
+                "The OKX trailing stop wasn’t confirmed. Check your open orders before adding another stop."
+            }
+            (Self::Trailing(_), false) => {
+                "The old OKX trailing stop was canceled and could not be replaced; the position is unprotected"
+            }
+            (Self::Pair(_), true) => {
+                "Your open order was cancelled, but its replacement wasn’t confirmed, so both your take profit and stop loss may be gone. Check your open orders before adding another."
+            }
+            (Self::Pair(_), false) => {
+                "Your open order was cancelled, but its replacement and the put-back were both refused, so these coins have no take profit or stop loss"
+            }
+        }
+    }
+
+    /// A pair OKX is bound to refuse must not cost the trader the order it replaces.
+    fn pair_ready(&self, store: &safe_cex_engine::Store, now: f64) -> Result<(), String> {
+        let Self::Pair(pair) = self else {
+            return Ok(());
+        };
+        let current = store.order(&pair.resting.id).filter(|current| {
+            let mut same = (*current).clone();
+            same.status = pair.resting.status;
+            same == pair.resting
+                && matches!(
+                    current.status,
+                    OrderStatus::Open | OrderStatus::Updating | OrderStatus::Canceling
+                )
+        });
+        if current.is_none() {
+            return Err("The order to link has changed. Nothing was changed.".into());
+        }
+        let last = safe_cex_engine::protective_amend::fresh_reference(
+            store,
+            &pair.resting.symbol,
+            StopTriggerType::LastPrice,
+            now,
+        )
+        .ok_or("OKX needs a last price under 5 s old to link these orders. Nothing was changed.")?;
+        if pair.stop_loss >= last || last >= pair.take_profit {
+            return Err("The last price must be between the stop loss and the take profit. Nothing was changed.".into());
+        }
+        Ok(())
+    }
 }
 enum Finish {
     Ids,
@@ -794,7 +864,7 @@ impl Finish {
 
 impl Job {
     fn track_writes(&mut self) {
-        if !matches!(self.finish, Finish::Ids) || self.trailing.is_some() || self.lookup.is_some() {
+        if !matches!(self.finish, Finish::Ids) || self.swap.is_some() || self.lookup.is_some() {
             return;
         }
         let mut elements = Vec::new();
@@ -1270,12 +1340,6 @@ impl Okx {
         {
             return Err(stop_entry_legs_refusal("OKX"));
         }
-        if let Some(pair) = orders
-            .iter()
-            .find(|o| o.linked_exit_pair() && o.replaces_order_id.is_some())
-        {
-            return self.plan_pair_join(cx, pair, orders.len());
-        }
         let mut seen = HashSet::new();
         for o in &orders {
             let m = cx
@@ -1310,6 +1374,15 @@ impl Okx {
                     );
                 }
             }
+        }
+        if let Some(pair) = orders
+            .iter()
+            .find(|o| o.linked_exit_pair() && o.replaces_order_id.is_some())
+        {
+            if orders.len() != 1 {
+                return Err("Linking to an open order must be sent on its own.".into());
+            }
+            return self.plan_pair_swap(cx, pair);
         }
         let mut regular = Vec::new();
         let mut algos = Vec::new();
@@ -1447,34 +1520,25 @@ impl Okx {
         Ok(job(steps, Finish::Ids))
     }
 
-    /// TEAL-1285: a Spot pair naming a resting stop or take profit adds the missing side to that
-    /// order through amend-algos. OKX changes it in place and `cxlOnFail` is false, so the resting
-    /// side is never off the book. It must still be exactly the order the caller showed.
-    fn plan_pair_join(
-        &self,
-        cx: &Cx<'_, Pending>,
-        pair: &PlaceOrderOpts,
-        orders: usize,
-    ) -> Result<Job, String> {
+    /// TEAL-1285: a Spot pair naming a resting stop or take profit takes its place. OKX adds no side
+    /// to a Spot algo (51543) and that order holds the coins (51008), so it is cancelled first and
+    /// put back if the pair is refused. It must still be exactly the order the caller showed.
+    fn plan_pair_swap(&self, cx: &Cx<'_, Pending>, pair: &PlaceOrderOpts) -> Result<Job, String> {
         let id = pair.replaces_order_id.as_deref().unwrap_or_default();
-        if orders != 1 || pair.client_order_id.is_some() {
-            return Err(
-                "Linking to an open order must be sent on its own, without a client order ID."
-                    .into(),
-            );
-        }
         let market = cx
             .store
             .market(&pair.symbol)
             .ok_or_else(|| format!("Market {} not found on OKX", pair.symbol))?;
-        crate::spot::validate_order(pair, market)?;
         let resting = cx
             .store
             .order(id)
             .filter(|o| o.status == OrderStatus::Open && o.symbol == pair.symbol)
             .ok_or("The order to link is no longer open. Nothing was changed.")?;
-        let stop = resting.kind == OrderType::StopLoss;
-        let algo_id = id.strip_suffix(if stop { "_sl" } else { "_tp" });
+        let suffix = match resting.kind {
+            OrderType::StopLoss => "_sl",
+            OrderType::TakeProfit => "_tp",
+            _ => "",
+        };
         let paired = cx
             .store
             .orders()
@@ -1485,18 +1549,32 @@ impl Okx {
             .algo_orders
             .get(id)
             .is_some_and(|observed| observed.trigger);
-        let algo_id = algo_id
-            .filter(|_| {
-                matches!(resting.kind, OrderType::StopLoss | OrderType::TakeProfit)
-                    && resting.side == pair.side
-                    && !paired
-                    && !trigger
-            })
-            .ok_or(
-                "OKX can only link to a single stop loss or take profit sell. Nothing was changed.",
-            )?;
+        // Only what `order_payload` can write again exactly: the whole order, at market, on last.
+        let limit = resting
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.conditional_order_price)
+            .is_some_and(|price| price > 0.0);
+        let on_last = matches!(
+            resting.trigger_type,
+            None | Some(StopTriggerType::LastPrice)
+        );
+        if suffix.is_empty()
+            || !id.ends_with(suffix)
+            || resting.side != pair.side
+            || resting.filled != 0.0
+            || paired
+            || trigger
+            || limit
+            || !on_last
+        {
+            return Err(
+                "OKX can only link to a single stop loss or take profit sell. Nothing was changed."
+                    .into(),
+            );
+        }
         let payload = self.order_payload(cx, pair, pair.amount)?;
-        let held = if stop {
+        let held = if resting.kind == OrderType::StopLoss {
             pair.stop_loss
         } else {
             pair.take_profit
@@ -1507,20 +1585,40 @@ impl Okx {
         {
             return Err("The open order's price or size has changed. Nothing was changed. Check it and try again.".into());
         }
-        let mut amend = LegAmend::new(&market.id, algo_id);
-        if stop {
-            amend.new_tp_trigger_px = payload.tp_trigger_px;
-            amend.new_tp_ord_px = payload.tp_ord_px;
-            amend.new_tp_trigger_px_type = payload.tp_trigger_px_type;
-        } else {
-            amend.new_sl_trigger_px = payload.sl_trigger_px;
-            amend.new_sl_ord_px = payload.sl_ord_px;
-            amend.new_sl_trigger_px_type = payload.sl_trigger_px_type;
-        }
-        Ok(job(
-            vec![step("/api/v5/trade/amend-algos", &amend, 1, true)?],
-            Finish::Ids,
-        ))
+        let source = SwapSource::Pair(Box::new(PairSource {
+            resting: resting.clone(),
+            stop_loss: pair.stop_loss.unwrap_or_default(),
+            take_profit: pair.take_profit.unwrap_or_default(),
+        }));
+        source.pair_ready(cx.store, cx.now)?;
+        let mut original = pair.clone();
+        original.kind = resting.kind;
+        original.price = Some(resting.price);
+        original.stop_loss = None;
+        original.take_profit = None;
+        original.client_order_id = None;
+        let original = self.order_payload(cx, &original, resting.amount)?;
+        let mut result = self.plan_cancel(cx, vec![id.into()])?;
+        result.steps.push_back(placement_step(
+            "/api/v5/trade/order-algo",
+            &payload,
+            1,
+            true,
+        )?);
+        result.swap = Some(StopSwap {
+            source,
+            phase: SwapPhase::Cancel,
+            restore: Some(placement_step(
+                "/api/v5/trade/order-algo",
+                &original,
+                1,
+                true,
+            )?),
+            refusal: None,
+        });
+        result.continue_cancel_errors = false;
+        result.finish = Finish::Ids;
+        Ok(result)
     }
 
     /// Writes into each linked entry and its legs how many writes can follow the
@@ -1923,6 +2021,10 @@ impl Okx {
                             "Order {id} may have a stop-loss or take-profit sibling that isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
                         ));
                     }
+                }
+                if delete_leg.is_some() && self.is_spot() {
+                    // OKX answers 51543: a Spot algo's sides can be moved, never removed.
+                    return Err("OKX Spot can’t remove just one side of a linked take profit and stop loss. Nothing was cancelled. To remove them, cancel both together.".into());
                 }
                 if let Some(stop) = delete_leg {
                     // Cancel-algos would take the sibling leg with it.
@@ -2352,13 +2454,15 @@ impl Okx {
             result
                 .steps
                 .push_back(trailing_step(&o.symbol, &replacement)?);
-            result.trailing = Some(TrailingAmend {
-                original,
-                replacement,
-                phase: TrailingPhase::Cancel,
+            result.swap = Some(StopSwap {
+                source: SwapSource::Trailing(Box::new(TrailingSource {
+                    original,
+                    replacement,
+                    quote: None,
+                })),
+                phase: SwapPhase::Cancel,
                 restore: Some(restore),
                 refusal: None,
-                quote: None,
             });
             result.replacing_stop = Some((o.symbol.clone(), o.side, o.kind));
             result.continue_cancel_errors = false;
@@ -2371,7 +2475,7 @@ impl Okx {
         Ok(result)
     }
 
-    pub(crate) fn trailing_release_veto(
+    pub(crate) fn swap_release_veto(
         &self,
         store: &safe_cex_engine::Store,
         pending: &Pending,
@@ -2380,17 +2484,23 @@ impl Okx {
         let Pending::Trade(request) = pending else {
             return Ok(());
         };
-        let Some(amend) = self
+        let Some(swap) = self
             .trading
             .jobs
             .get(&request.command)
-            .and_then(|job| job.trailing.as_ref())
+            .and_then(|job| job.swap.as_ref())
         else {
             return Ok(());
         };
-        if amend.phase != TrailingPhase::Cancel || request.path != "/api/v5/trade/cancel-algos" {
+        if swap.phase != SwapPhase::Cancel || request.path != "/api/v5/trade/cancel-algos" {
             return Ok(());
         }
+        let SwapSource::Trailing(amend) = &swap.source else {
+            return swap
+                .source
+                .pair_ready(store, release.time.raw_ms)
+                .map_err(|reason| not_sent(reason).kind(ErrorKind::InvalidInput));
+        };
         let unchanged = || {
             not_sent(
                 "OKX trailing stop changed or its price/size is unproven; the stop is unchanged",
@@ -3005,10 +3115,11 @@ impl Okx {
                     lookup.amount,
                     Some(last),
                 )?;
-                let trailing = next
-                    .trailing
-                    .as_mut()
-                    .ok_or("OKX ticker has no protective owner")?;
+                let Some(SwapSource::Trailing(trailing)) =
+                    next.swap.as_mut().map(|swap| &mut swap.source)
+                else {
+                    return Err("OKX ticker has no protective owner".into());
+                };
                 trailing.quote = Some((last, cx.now));
                 return Ok(next);
             }
@@ -3771,6 +3882,16 @@ impl Okx {
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
+        // Already gone (51400) may mean it just sold the coins: nothing takes its place.
+        if acks.iter().any(|a| !matches!(a.s_code, "" | "0"))
+            && job.swap.as_ref().is_some_and(|swap| {
+                swap.phase == SwapPhase::Cancel && matches!(swap.source, SwapSource::Pair(_))
+            })
+        {
+            let error = VenueError::new("The order to link is no longer open. Nothing was placed.")
+                .outcome(Outcome::Rejected);
+            return self.end(cx, request.command, Some(&request), error, false);
+        }
         // A leg join or deletion is still an amend-algos ack: it moves no row
         // and asks for the census an edit's ack does (TEAL-231).
         let leg_amended = !matches!(job.finish, Finish::Amend(_))
@@ -3780,10 +3901,10 @@ impl Okx {
                 .is_some_and(|step| step.path == "/api/v5/trade/amend-algos")
             && acks.iter().any(|a| matches!(a.s_code, "" | "0"));
         job.steps.pop_front();
-        if let Some(trailing) = job.trailing.as_mut()
-            && trailing.phase == TrailingPhase::Cancel
+        if let Some(swap) = job.swap.as_mut()
+            && swap.phase == SwapPhase::Cancel
         {
-            trailing.phase = TrailingPhase::Replace;
+            swap.phase = SwapPhase::Replace;
         }
         if cancel_rows {
             job.cancel_report.record(
@@ -3836,15 +3957,12 @@ impl Okx {
             self.end(cx, request.command, Some(&request), refusal, false);
         } else if job.steps.is_empty() {
             let restored = job
-                .trailing
+                .swap
                 .as_mut()
-                .filter(|a| a.phase == TrailingPhase::Restore)
-                .and_then(|a| a.refusal.take());
-            if let Some(mut refusal) = restored {
-                refusal.message = format!(
-                    "{}; the original OKX trailing stop was restored",
-                    refusal.message
-                );
+                .filter(|a| a.phase == SwapPhase::Restore)
+                .and_then(|a| Some((a.refusal.take()?, a.source.restored())));
+            if let Some((mut refusal, restored)) = restored {
+                refusal.message = format!("{}; {restored}", refusal.message);
                 refusal.protection = Some(safe_cex_engine::error::Protection::Restored);
                 refusal.presents = true;
                 self.end(cx, request.command, Some(&request), refusal, false);
@@ -4071,16 +4189,16 @@ impl Okx {
             && let Some(request) = current
         {
             let restore = self.trading.jobs.get_mut(&command).and_then(|job| {
-                let trailing = job.trailing.as_mut()?;
-                if trailing.phase != TrailingPhase::Replace {
+                let swap = job.swap.as_mut()?;
+                if swap.phase != SwapPhase::Replace {
                     return None;
                 }
-                let restore = trailing.restore.take()?;
-                trailing.phase = TrailingPhase::Restore;
-                trailing.refusal = Some(error.clone());
+                let restore = swap.restore.take()?;
+                swap.phase = SwapPhase::Restore;
+                swap.refusal = Some(error.clone());
                 job.steps.clear();
                 job.steps.push_back(restore);
-                Some(job.plan.clone().expect("admitted trailing Plan"))
+                Some(job.plan.clone().expect("admitted swap Plan"))
             });
             if let Some(plan) = restore {
                 match cx.continue_serial_plan(&plan, &request.slot, &request.context, SERIAL) {
@@ -4166,26 +4284,19 @@ impl Okx {
             error.message = format!("{}; your stop is unchanged by this edit", error.message);
             error.presents = true;
         }
-        let trailing_canceled = job
-            .trailing
+        let left_behind = job
+            .swap
             .as_ref()
-            .is_some_and(|a| a.phase != TrailingPhase::Cancel);
-        if trailing_canceled
+            .filter(|swap| swap.phase != SwapPhase::Cancel)
+            .map(|swap| swap.source.left_behind(uncertain));
+        if let Some(left_behind) = left_behind
             && error.protection != Some(safe_cex_engine::error::Protection::Restored)
         {
             if !uncertain {
                 error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
             }
             error.presents = true;
-            error.message = format!(
-                "{}; {}",
-                error.message,
-                if uncertain {
-                    "The OKX trailing stop wasn’t confirmed. Check your open orders before adding another stop."
-                } else {
-                    "The old OKX trailing stop was canceled and could not be replaced; the position is unprotected"
-                }
-            );
+            error.message = format!("{}; {left_behind}", error.message);
         }
         if job.effective && !uncertain {
             error.outcome = None;
@@ -4194,11 +4305,20 @@ impl Okx {
         let mut note = job
             .replacing_stop
             .as_ref()
-            .filter(|_| job.effective && job.ids.is_empty() && job.trailing.is_none())
+            .filter(|_| job.effective && job.ids.is_empty() && job.swap.is_none())
             .map(|(symbol, side, kind)| {
                 safe_cex_engine::error::stop_gone_text(symbol, *side, *kind, uncertain)
             });
         let stop_gone = note.is_some();
+        // A 5xx is sealed with the engine's own words, which a note still joins.
+        if uncertain
+            && let Some(StopSwap {
+                source: SwapSource::Pair(_),
+                ..
+            }) = &job.swap
+        {
+            note = left_behind.map(str::to_owned);
+        }
         if let Some(left) = job.cancel_report.note.take() {
             note = Some(match note {
                 Some(note) => format!("{note}; {left}"),
@@ -4261,7 +4381,7 @@ impl Okx {
             {
                 cx.store.set_order_status(
                     &id,
-                    if stop_gone || trailing_canceled {
+                    if stop_gone || left_behind.is_some() {
                         OrderStatus::Canceled
                     } else {
                         status
@@ -4933,7 +5053,7 @@ fn job(steps: Vec<Step>, finish: Finish) -> Job {
         cancel_report: CancelReport::default(),
         effective: false,
         replacing_stop: None,
-        trailing: None,
+        swap: None,
         lookup: None,
         symbol_read: None,
         cascade: Vec::new(),

@@ -997,7 +997,7 @@ impl Venue for Okx {
         pending: &Pending,
         release: &safe_cex_engine::request_context::HttpRelease,
     ) -> Result<(), safe_cex_engine::VenueError> {
-        self.trailing_release_veto(store, pending, release)
+        self.swap_release_veto(store, pending, release)
     }
     fn managed_sockets() -> bool {
         true
