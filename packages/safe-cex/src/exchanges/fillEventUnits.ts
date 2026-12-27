@@ -28,6 +28,8 @@ const FILL_EVENT_UNITS: Partial<Record<ExchangeName, 'native' | 'base'>> = {
   paradex: 'native',
   okx: 'base',
   okxeu: 'base',
+  okxspot: 'base',
+  okxdemospot: 'base',
   okxdemo: 'base',
   okxeudemo: 'base',
   kucoin: 'base',
