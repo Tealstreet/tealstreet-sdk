@@ -1960,7 +1960,15 @@ fn a_symbol_cancel_ends_a_long_scaled_order_within_a_turn() {
         command: 2,
         symbol: "BTCUSDT".into(),
     };
+    let mut clock = 1_000.;
     let run = interrupted(&mut h.engine, 1_000., orders, vec![(50, cancel)], |r, n| {
+        if let Some((_, rest)) = r.url.split_once("timestamp=") {
+            clock = rest.split('&').next().unwrap().parse().unwrap();
+        }
+        // The refused leg makes the venue read the clock again before it signs the cancel.
+        if r.url.ends_with("/time") {
+            return Some(format!(r#"{{"serverTime":{clock}}}"#));
+        }
         if r.method == safe_cex_engine::Method::Delete {
             return Some(if r.url.contains("allOpenOrders") {
                 r#"{"code":"200","msg":"The operation of cancel all open order is done."}"#.into()
@@ -1980,6 +1988,7 @@ fn a_symbol_cancel_ends_a_long_scaled_order_within_a_turn() {
     assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert_eq!(run.count("Post"), 50);
     let cancelled = run.at("Delete");
-    assert!(cancelled > run.sent[49].0 && cancelled - run.sent[49].0 <= 100.);
-    assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+    let waited = cancelled - run.sent[49].0;
+    assert!(waited > 0. && waited <= 100., "{waited}");
+    run.succeeded(2);
 }

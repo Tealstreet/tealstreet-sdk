@@ -2190,7 +2190,7 @@ fn a_symbol_cancel_ends_a_long_scaled_order_and_covers_the_leg_in_flight() {
     };
     assert!(covered("O-100"), "the order that already rested");
     assert!((0..50).all(|leg| covered(&format!("O-{leg}"))));
-    assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+    run.succeeded(2);
 }
 
 #[test]

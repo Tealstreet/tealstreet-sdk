@@ -393,9 +393,11 @@ fn a_symbol_cancel_ends_a_long_scaled_order_within_a_turn() {
     };
     let run = interrupted(&mut e.inner, 1000., orders, vec![(50, cancel)], |r, n| {
         if r.method == safe_cex_engine::Method::Delete {
-            let id = p(r, "orderID").unwrap();
-            let data = json!({"orderID":id,"ordStatus":"Canceled"});
-            return Some(json!({"code":0,"data":data}).to_string());
+            let ids = p(r, "orderID").unwrap();
+            let rows: Vec<_> = (ids.split(','))
+                .map(|id| json!({"orderID":id,"ordStatus":"Canceled","bizError":0}))
+                .collect();
+            return Some(json!({"code":0,"data":rows}).to_string());
         }
         (r.url.contains("/g-orders/create")).then(|| ack(r, &format!("id-{n}")).to_string())
     });
@@ -410,5 +412,5 @@ fn a_symbol_cancel_ends_a_long_scaled_order_within_a_turn() {
     assert_eq!(run.count("/g-orders/create"), 50);
     let cancelled = run.at("Delete");
     assert!(cancelled > run.sent[49].0 && cancelled - run.sent[49].0 <= 400.);
-    assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+    run.succeeded(2);
 }

@@ -92,7 +92,8 @@ impl Placement {
         if self.stopped {
             return Some(CANCELLED);
         }
-        (self.deadline.is_some_and(|at| now >= at)).then_some(OUT_OF_TIME)
+        // One order's own stop and target still go out late: its entry may have filled.
+        (self.at_once == 0 && self.deadline.is_some_and(|at| now >= at)).then_some(OUT_OF_TIME)
     }
 }
 
@@ -347,5 +348,7 @@ mod tests {
         pace.note(1, &limits(2), Some(100.), |_| true);
         assert_eq!(pace.take_turn(1, 99.), OrderTurn::Go);
         assert_eq!(pace.take_turn(1, 100.), OrderTurn::Stop(OUT_OF_TIME));
+        pace.note(2, &limits(1), Some(100.), |_| true);
+        assert_eq!(pace.take_turn(2, 100.), OrderTurn::Go, "its stop");
     }
 }

@@ -68,6 +68,21 @@ struct Job {
     telemetry_request: Option<safe_cex_engine::RequestId>,
     telemetry_status: Option<u16>,
 }
+impl Job {
+    /// The unsent stop and target of the last entry sent.
+    fn legs(&self) -> usize {
+        let is_leg = |step: &&Step| matches!(step, Step::Place { leg: true, .. });
+        self.steps.iter().take_while(is_leg).count()
+    }
+    /// Never sends the steps after the next `keep`.
+    fn stop(&mut self, keep: usize, reason: &'static str) {
+        if self.steps.len() > keep {
+            let before = self.unsent.map_or(0, |(unsent, _)| unsent);
+            self.unsent = Some((before + self.steps.len() - keep, reason));
+            self.steps.truncate(keep);
+        }
+    }
+}
 #[derive(Deserialize)]
 struct Placed {
     txid: Vec<String>,
@@ -360,9 +375,9 @@ impl KrakenSpot {
                     return;
                 }
                 OrderTurn::Stop(reason) => {
-                    let before = job.unsent.map_or(0, |(unsent, _)| unsent);
-                    job.unsent = Some((before + job.steps.len(), reason));
-                    job.steps.clear();
+                    // Out of time, the last entry's stop and target still go: it may have filled.
+                    let late = job.deadline.is_some_and(|at| cx.now >= at);
+                    job.stop(if late { job.legs() } else { 0 }, reason);
                 }
             }
         }
@@ -534,15 +549,10 @@ impl KrakenSpot {
         else {
             return;
         };
-        let is_leg = |step: &Step| matches!(step, Step::Place { leg: true, .. });
-        let legs = job.steps.iter().take_while(|step| is_leg(step)).count();
         let entry_goes =
             !self.trading.waiting && job.ids.last().is_some_and(|id| ids.contains(&id));
-        let keep = if entry_goes { 0 } else { legs };
-        if job.steps.len() > keep {
-            job.unsent = Some((job.steps.len() - keep, "you cancelled the orders"));
-            job.steps.truncate(keep);
-        }
+        let keep = if entry_goes { 0 } else { job.legs() };
+        job.stop(keep, "you cancelled the orders");
     }
     pub(super) fn trade_failed(&mut self, cx: &mut Cx<'_, Pending>, mut error: VenueError) {
         self.trading.waiting = false;

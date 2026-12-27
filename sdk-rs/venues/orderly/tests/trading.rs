@@ -2658,7 +2658,7 @@ fn a_cancel_ends_a_long_scaled_order_within_a_turn() {
         assert!(sent > run.sent[49].0, "after the leg in flight is answered");
         assert!(sent - run.sent[49].0 <= TURN_MS);
         assert_eq!(run.stopped(LADDER), (50, STOPPED));
-        assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+        run.succeeded(2);
     }
 }
 

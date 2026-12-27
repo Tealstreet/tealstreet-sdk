@@ -1182,5 +1182,5 @@ fn a_symbol_cancel_ends_a_long_spot_scaled_order_within_a_turn() {
     assert_eq!(run.count("Post"), 50);
     let cancelled = run.at("Delete");
     assert!(cancelled > run.sent[49].0 && cancelled - run.sent[49].0 <= 200.);
-    assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+    run.succeeded(2);
 }

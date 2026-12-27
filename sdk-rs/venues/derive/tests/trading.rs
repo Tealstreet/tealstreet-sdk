@@ -1005,7 +1005,7 @@ fn a_cancel_ends_a_long_scaled_order_within_a_turn() {
         );
         let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
         assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
-        assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+        run.succeeded(2);
     }
 }
 
@@ -1019,9 +1019,9 @@ fn an_unrelated_amend_runs_between_two_legs() {
     };
     let run = long_ladder("a3", 100, vec![(20, amend)]);
     assert!(run.at("/private/replace") - run.sent[19].0 <= TURN_MS);
-    assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+    run.succeeded(2);
     assert_eq!(run.count("/private/order"), 100);
-    assert!(run.result(LADDER).is_ok(), "{:?}", run.result(LADDER));
+    run.succeeded(LADDER);
 }
 
 #[test]

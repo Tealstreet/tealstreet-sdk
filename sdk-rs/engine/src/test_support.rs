@@ -1059,6 +1059,12 @@ impl Interrupted {
         let ended = self.ended.iter().find(|(id, ..)| *id == command);
         &ended.unwrap_or_else(|| panic!("{command} never ended")).2
     }
+    /// Panics with the reason unless `command` succeeded.
+    pub fn succeeded(&self, command: crate::CommandId) {
+        if let Err(error) = self.result(command) {
+            panic!("{command} failed: {error:?} {}", error.message);
+        }
+    }
     /// The ids a part-sent placement reports placed, and its words.
     pub fn stopped(&self, command: crate::CommandId) -> (usize, &str) {
         let error = self.result(command).as_ref().expect_err("it was stopped");

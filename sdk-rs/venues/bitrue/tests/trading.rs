@@ -1591,8 +1591,13 @@ fn long_ladder(
     let orders = vec![order; legs];
     let now = h.now;
     safe_cex_engine::test_support::interrupted(&mut h.e, now, orders, commands, |r, n| {
+        let id = if r.url.contains("/fapi/v2/cancel") {
+            body(r)["orderId"].to_string().replace('"', "")
+        } else {
+            (n + 1).to_string()
+        };
         (r.method == Method::Post && r.url.contains("/fapi/v2/"))
-            .then(|| format!(r#"{{"code":"0","data":{{"orderId":{}}}}}"#, n + 1))
+            .then(|| format!(r#"{{"code":"0","data":{{"orderId":{id}}}}}"#))
     })
 }
 
@@ -1628,7 +1633,7 @@ fn a_cancel_ends_a_long_scaled_order_within_a_turn() {
         );
         let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
         assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
-        assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+        run.succeeded(2);
     }
 }
 
@@ -1640,7 +1645,7 @@ fn an_unrelated_cancel_does_not_wait_for_a_long_scaled_order() {
     };
     let run = long_ladder(200, vec![(50, cancel)]);
     assert!(run.at("/fapi/v2/cancel") - run.sent[49].0 <= TURN_MS);
-    assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+    run.succeeded(2);
     assert_eq!(run.count("/fapi/v2/order"), 200);
     assert!(run.result(LADDER).is_ok());
 }
