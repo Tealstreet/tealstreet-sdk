@@ -88,6 +88,10 @@ The optional `activeTickerSymbols` init field and `set-active-ticker-symbols` op
 Connection-local ticker selection. A selected table renumbers rows, so every
 selection change must re-send a full `TICKERS`, never deltas against old rows.
 
+`builderFeeBps` and `set-builder-fee` (TEAL-758) are account-wide, not connection-local: keep
+them out of `engine_options`, or two devices that read the rate at different times would
+rebuild each other's account. See DESIGN.md under The trader's own builder rate.
+
 Selections also retain every non-flat position and nonterminal order on the
 server, independently of the client's list. A changed live financial reference set
 publishes its catalogue and old/new ticker union before private rows, then drops

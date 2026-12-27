@@ -2131,6 +2131,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 );
                 return;
             }
+            // The trader's own rate: every client of this account belongs to them.
+            Command::SetBuilderFee { .. } => {
+                self.handle(command);
+                return;
+            }
             // Shared and intent-neutral: the engine warns when nothing is live.
             Command::RepairSubscription(_) => {
                 self.handle(command);
@@ -2455,6 +2460,7 @@ fn command_id(command: &mut Command) -> Option<&mut u32> {
         | Command::Venue { command, .. } => Some(command),
         Command::SetTickerSymbols { .. }
         | Command::SetTickerInterest { .. }
+        | Command::SetBuilderFee { .. }
         | Command::SubscribeOrderBook { .. }
         | Command::UnsubscribeOrderBook { .. }
         | Command::SubscribeCandles { .. }
