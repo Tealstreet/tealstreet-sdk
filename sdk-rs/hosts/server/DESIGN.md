@@ -2246,6 +2246,25 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
 - **Balance readings (TEAL-1058).** A loaded balance of 0 or below is a reading: as in NX, a max loss of 0.
   **NaN or infinity is none (TEAL-1058):** it waits as an unread one does and is reported once per spell as
   `resident_auto_stop.balance_not_finite`, an error line and a Sentry event with the venue only.
+  **Each market is priced from its own margin currency (TEAL-1091),** as in NX (`balance_slice`, NX's
+  `getBalanceSlice`): that currency's total plus unrealised PnL where the venue reports one
+  (`AlgoStore::currency_balances`), else the account's. A currency that is no finite number holds back only its
+  own markets, is reported once per spell of its own (the journal line names it, Sentry never does) and wakes a
+  round when it reads again. An account total that is no finite number holds back only the markets
+  priced from it, as in NX: one whose own currency reads goes on.
+  **A coin with no row** on a venue that does list balances per currency (OKX in single-currency margin) is not
+  read yet: its coin-margined markets wait, with a journal line and no Sentry event, and the row wakes a round.
+  NX waits too (`lacksMarginRow`, TEAL-1132): the account's total is other currencies' money.
+  **A dollar currency with no row** there (its name contains `USD`) is priced from the account's total, as in NX, and so
+  is every market of a venue that lists none. The fallback is one journal line per account and currency, naming the
+  currency and saying it reads the account's total (no amounts), when a round first prices from it; again only after a round saw a row of that currency
+  and it went. A venue that never listed any says nothing. Only markets Auto SL manages, under a percentage
+  max loss, are waited for or reported.
+  **While one is bad or missing** the balances are read again only on a frame that changed a balance
+  (`Change::balance`), a position or an order, on a delivery or a due recheck, never on tickers alone.
+  **A row of 0 is a reading,** a max loss of 0: no stop fits, and a pending side is judged past it and left to the
+  trader, as in NX. An adapter must therefore never publish 0 for a currency it has not read. Phemex does, until each
+  currency's first read, and is safe only while positions arrive with their own currency's balance (TEAL-1133).
 - **A closed trade's max loss (TEAL-1071).** The resident follows each open trade's frozen max loss from the delivery that
   brings it, then on every positions read and every change of rows, of what is loaded or of the private connection, writer
   or not, and while a write of its own is out. Only proof that the trade closed ends it, never time (`closed_trade.rs`;
@@ -2260,9 +2279,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   doubt. Neither outlives the process. A loaded balance that is no finite number still proves the list was read, as in
   NX, so a trade that closes meanwhile is over.
 - **Not yet.** `risk.*` events (warnings go to the journal, but for the two notices above), sizing
-  automated openings, running chases/TWAPs in the book, and the store extras the CLI reads
-  (`currency_balances`, `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
-  read the wrong balance slice. Each step re-reads the store and rebuilds the book on the engine
+  automated openings, running chases/TWAPs in the book, and two store extras the CLI reads
+  (`balance_info`, `contracts_native`). Each step re-reads the store and rebuilds the book on the engine
   thread, and every DELEGATED account runs a task that wakes every 5 s, before any policy
   arrives too. Measured idle (1000 residents, debug build): about 0.08 ms CPU per resident per
   minute.

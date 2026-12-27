@@ -30,6 +30,10 @@ pub struct Change {
     pub orders_read: bool,
     pub positions: bool,
     pub tickers: bool,
+    /// The account's balance, one listed per currency, or whether it is loaded changed. Only the
+    /// native server's Auto SL resident reads it (TEAL-1091).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub balance: bool,
     pub fills: Vec<Fill>,
     /// The feed rejoined: fills sent while it was down are lost, so algos
     /// reconcile fills over REST before acting on the remainder again.

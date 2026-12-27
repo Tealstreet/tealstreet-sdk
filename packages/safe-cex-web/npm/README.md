@@ -63,6 +63,12 @@ export async function buyLimit(exchange: BaseExchange, symbol: string, amount: n
 - `ready` rejects if the server refuses the account. The same message arrives as an `error` event.
 - Orders always carry Tealstreet's builder code and its default fee. The account options have no
   setting for a builder, broker or fee, and one passed anyway is dropped.
+- With a Flowstack token, orders, edits and cancels go to Hyperliquid through Tealstreet's trade
+  tunnel; reads go direct. If the tunnel can't be reached, the order fails after 20 seconds with
+  `outcome: 'notSent'`. An order interrupted after it was sent fails with `outcome: 'unknown'` and is
+  never sent again: check the open orders first.
+- `getToken` is asked for each connection and renewal, of the server and of the tunnel. Always return
+  a current token.
 - One client per page. Add every account to it; `close()` ends their sessions on the server.
 - A dropped connection resumes the same session if it returns within 60 seconds of the server
   noticing the drop, which can itself take about 30 seconds. After that the server disposes of the
@@ -124,9 +130,11 @@ One `hyperliquid` account trades perpetuals and spot. To get the spot markets to
 `enableSpotMarkets: true` to its `options`; there is no separate spot exchange.
 
 The engine is fetched when the first account is added. A Content Security Policy needs
-`'wasm-unsafe-eval'` in `script-src`, plus the exchange server and `https://api.hyperliquid.xyz` in
-`connect-src`. The page contacts nothing else. Hyperliquid also supplies the time, once every 15
-minutes, because orders and edits need an exact clock and a device's own can be wrong.
+`'wasm-unsafe-eval'` in `script-src`, and in `connect-src` the exchange server,
+`https://api.hyperliquid.xyz`, and for Flowstack sessions `wss://fsjnpy143pbz-tyo.tealstreet.io` and
+`wss://fsjnpy143pbz-tyo.tealstreet.io:8443`. The page contacts nothing else. Hyperliquid also supplies
+the time, once every 15 minutes, because orders and edits need an exact clock and a device's own can be
+wrong.
 
 ## Bundlers
 
