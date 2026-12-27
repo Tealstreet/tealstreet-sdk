@@ -47,12 +47,17 @@
         {
           "id": "resting-order",
           "symbol": "BTCUSDT"
+        },
+        {
+          "id": "second-resting-order",
+          "symbol": "BTCUSDT",
+          "type": "limit"
         }
       ],
       "withoutStop": true
     },
     "method": "cancelOrders",
-    "fingerprint": "d7c3b880ab37169749c0312b9f756ce0d86f069c8e43ff1b3cef6d92c31b766f"
+    "fingerprint": "7873bfde893335455a2711e36bbb17ee183fccc502c7b8df0db2742026a18625"
   },
   {
     "action": {
