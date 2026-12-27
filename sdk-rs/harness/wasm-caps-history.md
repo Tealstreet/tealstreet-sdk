@@ -6172,3 +6172,13 @@ rounds up to a KiB.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | bitget | [3312098](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52096358229/job/161089377700) | 3308544 | 3322880 | 10782 | n/a |
+
+## 2026-12-27 — Hyperliquid for cancels that find the order gone (#4742)
+
+At `306db5b7`, reading an already-gone order's status before a cancel counts as done (TEAL-1262) puts the family
+7,447 B over its cap. The combined build stays under its own, unchanged. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| hyperliquid | [2735383](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52101399037/job/161103554676) | 2727936 | 2746368 | 10985 | n/a |
