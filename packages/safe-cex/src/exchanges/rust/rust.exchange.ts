@@ -41,6 +41,7 @@ import type {
   Order,
   OrderBook,
   OrderHistoryOptions,
+  PartialFill,
   PlaceOrderOpts,
   Position,
   PositionMode,
@@ -99,6 +100,7 @@ import { WorkerFrameRecoveryScopes } from '../../store/workerFrameRecoveryScopes
 import { cancelTelemetryId } from '../../telemetry';
 import { bybitPublicRateLimitReport } from '../../transport/bybitPublicRateLimitTelemetry';
 import { assertEngineAccountRouting, createEngineTransport, withSecondaryReadKeyPolicy } from '../../transport/engine';
+import { withReadProgress } from '../../transport/readProgress';
 import { withRequestsLog } from '../../transport/requestsLog';
 import { tunnelProxyFallbackReport } from '../../transport/tunnelProxyFallbackTelemetry';
 import { LogSeverity, OrderSide, OrderStatus, OrderType, PositionSide } from '../../types';
@@ -363,6 +365,15 @@ const defaultWasmLoader = async (venue: string): Promise<WasmEngineModule> => {
 let loadWasmEngine: (venue: string) => Promise<WasmEngineModule> = defaultWasmLoader;
 export const setWasmEngineLoader = (loader: (venue: string) => Promise<WasmEngineModule>) => {
   loadWasmEngine = loader;
+};
+
+/** The numbers of an order that filled only partly; other notices with that code lack them. */
+const partialFillOf = (fields: EngineEvent['fields'] | undefined): PartialFill | undefined => {
+  const { orderId, symbol, side, amount, filled } = fields ?? {};
+  if (typeof orderId !== 'string' || typeof symbol !== 'string') return undefined;
+  if (side !== OrderSide.Buy && side !== OrderSide.Sell) return undefined;
+  if (typeof amount !== 'number' || typeof filled !== 'number') return undefined;
+  return { orderId, symbol, side, amount, filled };
 };
 
 const synchronizedEngineTransport = (noteClockJump: (now: number, utc: number) => void): Transport => {
@@ -721,6 +732,9 @@ export class RustEngineExchange extends BaseExchange {
   private publicFeedDisabled = false;
   /** Why a start that never finishes has not: a venue answer is not a slow connection. */
   lastReadFailure?: string;
+  /** When startup last finished a read it had not finished before, on `performance.now()`. */
+  lastNewReadAt?: number;
+  private startupLoaded = false;
   lastFailedPrivateReadKind?: FailedPrivateReadKind;
 
   /** From the frames, not the once-only startup event: a late tab and a promoted account read it right. */
@@ -2293,7 +2307,11 @@ export class RustEngineExchange extends BaseExchange {
     this.invalidateInfoCatalogue = routedTransport.invalidateCatalogue;
     this.readReconnectDiagnostics = routedTransport.reconnectDiagnostics;
     const transport = withRequestsLog(
-      routedTransport,
+      withReadProgress(
+        routedTransport,
+        () => !this.startupLoaded,
+        () => (this.lastNewReadAt = performance.now()),
+      ),
       this.name,
       (event, message) => this.emitter.emit(event, message),
       (event) => this.emitter.emit('ws-diagnostic', event),
@@ -3081,6 +3099,7 @@ export class RustEngineExchange extends BaseExchange {
     try {
       await this.untilLoaded();
       this.assertEngineAlive();
+      this.startupLoaded = true;
     } catch (error) {
       if (classifiedError(error)?.causeCode !== 'UNSUPPORTED_VENUE_ROUTE') this.dispose();
       throw error;
@@ -3425,7 +3444,11 @@ export class RustEngineExchange extends BaseExchange {
     )
       this.invalidateInfoCatalogue?.();
     // The referral read is no part of startup, so it never becomes a start timeout's reason.
-    if ((event.code === 'request.failed' && event.fields?.readKind !== 'referral') || event.code === 'auth.rejected')
+    // Nor does a read that ran out of time: nobody answered, which is what a slow connection is.
+    if (
+      (event.code === 'request.failed' && event.fields?.readKind !== 'referral' && event.fields?.kind !== 'timeout') ||
+      event.code === 'auth.rejected'
+    )
       this.lastReadFailure = event.message;
     if (event.code === 'auth.rejected') this.noteAuthFailure();
     if (event.code === 'settings.held' && this.frameFed) this.refreshSourceSettings(event.fields?.symbol);
@@ -3473,7 +3496,8 @@ export class RustEngineExchange extends BaseExchange {
     }
     // The venue cancelled the rest, so the user is told; a warning log alone is never shown.
     if (event.code === 'order.partially_filled' && this.emitter.hasListeners('warning')) {
-      this.emitter.emit('warning', event.message);
+      const partialFill = partialFillOf(event.fields);
+      this.emitter.emit('warning', event.message, ...(partialFill ? [partialFill] : []));
       return;
     }
     if (event.level === 'error')

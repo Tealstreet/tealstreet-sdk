@@ -1108,32 +1108,101 @@ fn orderly_owns_a_stop_under_an_own_entrys_group() {
     assert!(is_full_slot_stop(&grouped, "woofi"));
 }
 
-/// TEAL-959 (review of #4463): a restored hold whose stop shows under Bitunix's paired name never
-/// takes back a stop the trader set under its plain one after the hold was recorded.
+/// A claim on Bitunix's plain id also protects the paired stop, even on a slow browser clock.
 #[test]
 fn a_restored_hold_never_retakes_a_bitunix_stop_the_trader_took() {
     let mut state = state();
     state.disown_auto_stops(&["77".into()], ACCOUNT, T0 + 10.0);
-    state.remember_restored_auto_stop(
+    state.reconcile_held_auto_stop(
         "77__9__sl",
         ACCOUNT,
         (SYMBOL, PositionSide::Long),
-        T0,
         T0 + 20.0,
     );
     let paired = Rc::new(bitunix_slot("77__9__sl", 58_000.0));
     assert!(!state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0 + 20.0));
-    // the control: disowned before the hold, it is the resident's again
     let mut state = state_with(json!({}));
     state.disown_auto_stops(&["77".into()], ACCOUNT, T0 - 10.0);
-    state.remember_restored_auto_stop(
+    state.reconcile_held_auto_stop(
         "77__9__sl",
         ACCOUNT,
         (SYMBOL, PositionSide::Long),
-        T0,
+        T0 + 20.0,
+    );
+    assert!(!state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0 + 20.0));
+    // the control: never claimed, it is the resident's
+    let mut state = state_with(json!({}));
+    state.reconcile_held_auto_stop(
+        "77__9__sl",
+        ACCOUNT,
+        (SYMBOL, PositionSide::Long),
         T0 + 20.0,
     );
     assert!(state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0 + 20.0));
+}
+
+/// TEAL-931 (review B of #4479): a page disowns a slot as it sends the trader's stop and owns it
+/// again once the exchange refuses that. A claim made after that one counts again.
+#[test]
+fn a_claim_the_page_took_back_no_longer_vetoes_a_held_stop() {
+    let paired = Rc::new(bitunix_slot("77__9__sl", 58_000.0));
+    let owns = |state: &AutoStopState| {
+        state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0 + 90.0)
+    };
+    let copy = |claimed: f64, own: Option<f64>| {
+        let mut copy = json!({ "disowned": { ACCOUNT: { "77": claimed, "77__9__sl": claimed } } });
+        if let Some(own) = own {
+            copy["ids"] = json!({ ACCOUNT: { "77": own, "77__9__sl": own } });
+        }
+        copy
+    };
+    for settles_last in [false, true] {
+        let mut state = state();
+        let settle = |state: &mut AutoStopState| {
+            let scope = (SYMBOL, PositionSide::Long);
+            state.reconcile_held_auto_stop("77__9__sl", ACCOUNT, scope, T0);
+        };
+        if !settles_last {
+            settle(&mut state);
+        }
+        // the page's clock is behind the box's
+        state.merge_stored_owned(&copy(T0 - 60.0, None), ACCOUNT);
+        if !settles_last {
+            assert!(!owns(&state), "claimed");
+        }
+        state.merge_stored_owned(&copy(T0 - 60.0, Some(T0 - 50.0)), ACCOUNT);
+        if settles_last {
+            settle(&mut state);
+        }
+        assert!(owns(&state), "taken back, settles last {settles_last}");
+        // a copy saved in between arrives late
+        state.merge_stored_owned(&copy(T0 - 60.0, None), ACCOUNT);
+        assert!(owns(&state));
+        state.merge_stored_owned(&copy(T0 - 40.0, None), ACCOUNT);
+        assert!(!owns(&state), "claimed again, on the same slow clock");
+    }
+}
+
+/// TEAL-931: a trader's whole stop that was refused gives the slot back, a confirmed hold's too, but
+/// never a stop the trader's own client claimed.
+#[test]
+fn a_refused_take_gives_the_stop_back_unless_the_trader_claimed_it() {
+    for claimed in [false, true] {
+        let mut state = state();
+        let scope = (SYMBOL, PositionSide::Long);
+        state.reconcile_held_auto_stop("77__9__sl", ACCOUNT, scope, T0);
+        state.disown_auto_stops(&["77__9__sl".into()], ACCOUNT, T0 + 10.0);
+        if claimed {
+            let claim = json!({ "disowned": { ACCOUNT: { "77": T0 + 15.0 } } });
+            state.merge_stored_owned(&claim, ACCOUNT);
+        }
+        state.reown_after_refused_take("77__9__sl", ACCOUNT, scope, T0 + 10.0, T0 + 20.0);
+        let paired = Rc::new(bitunix_slot("77__9__sl", 58_000.0));
+        assert_eq!(
+            state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0 + 20.0),
+            !claimed
+        );
+    }
 }
 
 fn legs_of(state: &AutoStopState) -> BTreeMap<String, f64> {

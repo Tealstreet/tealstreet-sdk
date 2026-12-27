@@ -14,5 +14,7 @@ pub mod messages;
 pub mod opening;
 pub mod owned_record;
 pub mod planned_stops;
+#[cfg(test)]
+mod refused_move_tests;
 pub mod state;
 pub mod telemetry;

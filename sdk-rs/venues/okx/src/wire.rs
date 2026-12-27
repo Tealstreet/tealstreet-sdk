@@ -177,6 +177,8 @@ pub struct Message<'a> {
     #[serde(default)]
     pub event: &'a str,
     #[serde(default)]
+    pub channel: &'a str,
+    #[serde(default)]
     pub code: &'a str,
     #[serde(default)]
     pub msg: &'a str,
