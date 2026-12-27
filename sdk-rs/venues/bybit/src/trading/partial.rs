@@ -662,18 +662,27 @@ impl Flow {
     }
 
     /// Why the replacement would be refused at release; checked before it is sent.
-    pub(super) fn replacement_refusal(&self, store: &Store) -> Option<String> {
-        self.validate(store, false).err()?;
+    pub(super) fn replacement_refusal(&self, store: &Store, streamed: bool) -> Option<String> {
+        self.validate(store, streamed).err()?;
         let raw = self
             .validate_order(store)
-            .and_then(|()| self.guard.validate_after_cancel(store));
+            .and_then(|()| self.judge_price(store, streamed));
         Some(raw.err().map_or_else(
             || "the replacement could not be placed".to_owned(),
             |error| error.message,
         ))
     }
 
-    pub(super) fn validate(&self, store: &Store, restoring: bool) -> Result<(), VenueError> {
+    /// Only a price this socket streams may veto; Bybit judges the trigger otherwise.
+    fn judge_price(&self, store: &Store, streamed: bool) -> Result<(), VenueError> {
+        if streamed {
+            self.guard.validate_after_cancel(store)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn validate(&self, store: &Store, judge_price: bool) -> Result<(), VenueError> {
         // AGT-34: lineage no longer gates the put-back; a cancelled stop always goes back.
         if !self.unproven && (self.terminal.is_none() || !self.history_done) {
             return Err(VenueError::new("The old stop’s cancellation hasn’t been confirmed. Check your open orders before adding protection.").outcome(Outcome::NotSent));
@@ -681,13 +690,9 @@ impl Flow {
         // TEALSTREET-NEXT-EVZ: the put-back is the stop Bybit already held, so it is tried on
         // a best-effort basis and Bybit judges its trigger; a local price, possibly stale,
         // must not leave the position with no stop untried.
-        let validation = self.validate_order(store).and_then(|()| {
-            if restoring {
-                Ok(())
-            } else {
-                self.guard.validate_after_cancel(store)
-            }
-        });
+        let validation = self
+            .validate_order(store)
+            .and_then(|()| self.judge_price(store, judge_price));
         validation.map_err(|mut error| {
             error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
             error.presents = true;

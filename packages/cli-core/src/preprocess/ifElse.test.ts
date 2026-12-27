@@ -461,5 +461,36 @@ describe('if (<cond>) (<then>) [else (<else>)]', () => {
         cmds('if (both (either (position) or (price > 60000)) and (price < 60000)) (close) else (sleep)', ctx),
       ).toEqual(['close']);
     });
+
+    /**
+     * `some`/`every` stop at the first deciding part, so a refused market in a part that never ran
+     * used to pass: `if (either (price > 50000) or (long BINANCE:BTCUSDT.P)) (buy …)` bought.
+     */
+    describe('a part naming a market the user did not type refuses the whole condition', () => {
+      const bybitCtx = () => {
+        const ctx = makeCtx({ tickers: [{ symbol: 'BTCUSDT', last: 60_000, bid: 60_000, ask: 60_000 }] });
+        Object.assign(ctx.exchange!, { name: 'bybit' });
+        ctx.exchange!.store!.markets = [{ id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', active: true }] as never;
+        return ctx;
+      };
+      const refusal = () => {
+        try {
+          cmds('if (long BINANCE:BTCUSDT.P) (buy 1) else (sleep)', bybitCtx());
+        } catch (err) {
+          return (err as Error).message;
+        }
+        throw new Error('expected the single condition to refuse');
+      };
+
+      it.each([
+        'either (price > 50000 BTCUSDT) or (long BINANCE:BTCUSDT.P)',
+        'either (long BINANCE:BTCUSDT.P) or (price > 50000 BTCUSDT)',
+        'both (price < 50000 BTCUSDT) and (long BINANCE:BTCUSDT.P)',
+        'both (long BINANCE:BTCUSDT.P) and (price < 50000 BTCUSDT)',
+      ])('%s', (condition) => {
+        expect(refusal()).toMatch(/^condition: BINANCE:BTCUSDT\.P names BINANCE/);
+        expect(() => cmds(`if (${condition}) (buy 1) else (sleep)`, bybitCtx())).toThrow(refusal());
+      });
+    });
   });
 });
