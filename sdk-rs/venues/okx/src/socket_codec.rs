@@ -271,13 +271,18 @@ impl Okx {
             }
         };
         if channel == PUBLIC {
-            for name in [
-                "tickers",
-                "mark-price",
-                "index-tickers",
-                "open-interest",
-                "funding-rate",
-            ] {
+            let channels: &[&str] = if self.is_spot() {
+                &["tickers"]
+            } else {
+                &[
+                    "tickers",
+                    "mark-price",
+                    "index-tickers",
+                    "open-interest",
+                    "funding-rate",
+                ]
+            };
+            for &name in channels {
                 let mut seen = HashSet::new();
                 for market in store.markets() {
                     // OKX publishes an index under the underlying, never an instrument id.
@@ -309,7 +314,7 @@ impl Okx {
                     });
                 }
                 for kind in self.instrument_types() {
-                    let account_topics = (channel == 1).then_some("positions");
+                    let account_topics = (channel == 1 && !self.is_spot()).then_some("positions");
                     for name in account_topics
                         .into_iter()
                         .chain(order_topics(channel).iter().copied())
