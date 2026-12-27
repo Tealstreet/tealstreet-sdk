@@ -193,8 +193,16 @@ trait AnyEngine {
         None
     }
     /// `Engine::restore_restart_state`, for the same account scope only.
-    fn restore_restart_state(&mut self, _scope: &str, _record: &[u8]) -> bool {
-        false
+    fn restore_restart_state(
+        &mut self,
+        _scope: &str,
+        _record: &[u8],
+    ) -> Result<(), safe_cex_engine::restart_state::Refusal> {
+        Err(safe_cex_engine::restart_state::Refusal::Malformed)
+    }
+    /// `Engine::restart_link_count`, for diagnostics.
+    fn restart_link_count(&self) -> Option<u32> {
+        None
     }
     /// A data source's frame into a frame-fed engine (`Engine::apply_frame`).
     fn apply_frame(&mut self, _now: f64, _frame: &[u8], _snapshot: bool) -> Result<(), String> {
@@ -398,8 +406,15 @@ impl<V: Venue> AnyEngine for Engine<V> {
     fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
         Engine::export_restart_state(self, scope)
     }
-    fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
+    fn restore_restart_state(
+        &mut self,
+        scope: &str,
+        record: &[u8],
+    ) -> Result<(), safe_cex_engine::restart_state::Refusal> {
         Engine::restore_restart_state(self, scope, record)
+    }
+    fn restart_link_count(&self) -> Option<u32> {
+        Engine::restart_link_count(self)
     }
     fn handle(&mut self, now: f64, event: Event<'_>) {
         Engine::handle(self, now, event);
@@ -1526,11 +1541,20 @@ impl WasmEngine {
         self.inner.export_restart_state(scope)
     }
 
-    /// Restore a record exported for the same `scope` by an earlier engine;
-    /// `false`, applying nothing, for any other scope or an unreadable record.
+    /// Restore a record exported for the same `scope` by an earlier engine: 0
+    /// once applied, else the negated `restart_state::Refusal`, applying nothing.
     #[wasm_bindgen(js_name = restoreRestartState)]
-    pub fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
-        self.inner.restore_restart_state(scope, record)
+    pub fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> i32 {
+        match self.inner.restore_restart_state(scope, record) {
+            Ok(()) => 0,
+            Err(refusal) => -(refusal as i32),
+        }
+    }
+
+    /// How many restart links the engine holds now; `undefined` when it keeps none.
+    #[wasm_bindgen(js_name = restartLinkCount)]
+    pub fn restart_link_count(&self) -> Option<u32> {
+        self.inner.restart_link_count()
     }
 
     #[wasm_bindgen(js_name = applyFrame)]
@@ -1891,6 +1915,9 @@ impl WasmEngine {
 
 #[cfg(feature = "algos")]
 mod algos;
+
+#[cfg(feature = "enforced-risk")]
+mod enforced_risk;
 
 #[cfg(feature = "algos")]
 impl WasmEngine {
@@ -2832,7 +2859,8 @@ mod tests {
                     "binance" | "hyperliquid" | "paradex" => {
                         safe_cex_engine::PositionHistory::FillsSymbol
                     }
-                    "bybit" | "bybitdemo" | "hyrotrader" => safe_cex_engine::PositionHistory::Bybit,
+                    "bybit" => safe_cex_engine::PositionHistory::BybitLifecycles,
+                    "bybitdemo" | "hyrotrader" => safe_cex_engine::PositionHistory::Bybit,
                     "okx" | "okxeu" | "okxdemo" | "okxeudemo" => {
                         safe_cex_engine::PositionHistory::Okx
                     }

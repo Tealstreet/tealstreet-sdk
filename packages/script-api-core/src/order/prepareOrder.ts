@@ -3,9 +3,11 @@ import type { ExchangeName, Market, Order, PlaceOrderOpts, Position, Ticker } fr
 import { OrderType } from '@tealstreet/safe-cex/src/types';
 import { downSizeReduceOrder, type ReduceOrderLock } from './downSizeReduceOrder';
 import {
+  type ListedPositions,
   assertCloseLikeOrderAmount,
   assertMinimumPrice,
   assertSendableOrderSize,
+  assertWholeSubLotClose,
   isStopLikeOrderType,
   roundMarketOrderSize,
   roundOrderPrice,
@@ -49,6 +51,8 @@ export interface OrderPolicyContext {
 
 export interface ReduceOnlyClampContext extends OrderPolicyContext {
   readonly positions: readonly Position[];
+  /** The `loaded` flags of the store `positions` came from: an out-of-date list can't prove a whole close. */
+  readonly loaded?: ListedPositions['loaded'];
   readonly restingOrders: readonly Order[];
   readonly ticker?: Ticker;
   /** The exchange's detected mode, which decides whether sized stops hold position size. */
@@ -111,9 +115,10 @@ export const prepareOrder = <T extends { symbol: string; type: OrderType; amount
 };
 
 /**
- * The reduce-only clamp. Gated on `autoDownSizeReduceOrders` (hyperliquid,
- * woo): without it a reduce-only order is not shrunk against the reduce-only
- * orders already resting ahead of it, and the venue rejects the excess.
+ * Refuses a market close under one lot that is not the whole position, then
+ * clamps. The clamp is gated on `autoDownSizeReduceOrders` (hyperliquid, woo):
+ * without it a reduce-only order is not shrunk against the reduce-only orders
+ * already resting ahead of it, and the venue rejects the excess.
  *
  * Separate from `prepareOrder` because it needs the account's live positions
  * and resting orders, which a caller holding only a market does not have. A
@@ -124,9 +129,14 @@ export const prepareOrder = <T extends { symbol: string; type: OrderType; amount
  */
 export const clampReduceOnlyOrder = (
   order: PlaceOrderOpts,
-  { market, exchangeName, positions, restingOrders, ticker, bitgetAccountMode, onCut }: ReduceOnlyClampContext,
+  { market, exchangeName, positions, loaded, restingOrders, ticker, bitgetAccountMode, onCut }: ReduceOnlyClampContext,
 ): PlaceOrderOpts => {
-  if (!order.reduceOnly || !exchangeName) return order;
+  if (!order.reduceOnly) return order;
+  // `prepareOrder` let a market close under one lot through raw, without the positions to tell a leftover from a sliver.
+  if (order.type === OrderType.Market) {
+    assertWholeSubLotClose(order.amount, order, market, { positions, loaded }, exchangeName);
+  }
+  if (!exchangeName) return order;
   if (!venueAutoDownsizesReduceOrders(exchangeName)) return order;
   const price = order.price || ticker?.mark || ticker?.last || 0;
   if (!price) return order;

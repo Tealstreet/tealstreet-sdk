@@ -69,6 +69,11 @@ modify or cancel and cuts the new order for any fill in between. README "Native 
 In tests `support::reply` answers both reads; opt out with `answer_listing_by_hand` and
 `answer_final_by_hand`.
 
+**Reads an order waits on are critical (TEAL-797).** The client-ID lookup that settles a
+lost placement, and an opening amend's approval read, are critical and slot-free. Under many
+accounts' reconciliation debt a normal or bulk read is never admitted. Do not move them back to
+normal or bulk. See the README beside background issuance.
+
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.md`.
 
@@ -131,7 +136,9 @@ A market order is an `Ioc` limit at the 5% price cap, never `Gtc` (TEAL-1057): i
 allows, the venue cancels the rest and nothing rests. A no-match row fails the command with
 `MARKET_UNFILLED`. The venue answers a partial fill as plainly `filled`, so `notice_partial_fill`
 compares `totalSz` with the size sent and raises `order.partially_filled`, which every host shows as a
-warning. An attached bracket keeps its legs at the full size after a partial entry (live 2026-12-22).
+warning. Its fields (`orderId`, `symbol`, `side`, `amount`, `filled`) reach apps as the second argument of
+`warning`; other notices with that code have no fields and stay text alone.
+An attached bracket keeps its legs at the full size after a partial entry (live 2026-12-22).
 The cap is measured from mid (spot) or mark (perps), so a book whose best price is further away
 refuses a market order. `isMarket` triggers carry no `tif` to set.
 

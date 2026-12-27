@@ -167,6 +167,16 @@ describe('buildVenuePositionRecords', () => {
 });
 
 it('serves only the venues mapped here', () => {
-  const all = ['unsupported', 'fillsAccount', 'fillsSymbol', 'bybit', 'okx', 'blofin', 'wooOrders', 'bitunix'];
+  const all = [
+    'unsupported',
+    'fillsAccount',
+    'fillsSymbol',
+    'bybit',
+    'okx',
+    'blofin',
+    'wooOrders',
+    'bitunix',
+    'bybitLifecycles',
+  ];
   expect(all.filter(isVenuePositionHistory)).toEqual(['okx', 'blofin', 'wooOrders', 'bitunix']);
 });

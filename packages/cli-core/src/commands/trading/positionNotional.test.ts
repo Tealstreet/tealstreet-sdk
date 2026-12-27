@@ -15,6 +15,7 @@ import {
   formatMultiAccountPositionsTable,
   formatPositionsTable,
 } from './MonitorCommand';
+import { formatMultiAccountSpotTable } from './SpotCommand';
 
 function fixture(notional: number | null) {
   const position: Position = JSON.parse(
@@ -68,7 +69,42 @@ function fixture(notional: number | null) {
   return { store, exchange, adapter, print };
 }
 
+const demoFixture = () => ({ ...fixture(250).exchange, name: 'paper' });
+
 const plain = (value: string) => value.replace(/\x1b\[[0-9;]*m/g, '');
+
+describe('totals across accounts with the demo account on', () => {
+  const real = { accountName: 'Main', exchange: fixture(250).exchange };
+  const demo = { accountName: 'Practice', exchange: demoFixture() };
+
+  it('keeps the demo row but leaves it out of the margin total', () => {
+    const total = (output: string) => plain(output).split('\n').find((line) => line.includes('TOTAL'));
+    const both = formatMultiAccountMarginTable([real, demo]);
+    expect(plain(both)).toContain('Practice');
+    expect(plain(both)).toContain('Demo account not included in the total');
+    expect(total(both)).toBe(total(formatMultiAccountMarginTable([real])));
+    expect(plain(formatMultiAccountMarginTable([demo]))).not.toContain('not included');
+  });
+
+  it('leaves it out of the positions total', () => {
+    const footer = (output: string) => /Total uPnL \((.*)\): (\S+)/.exec(plain(output))?.slice(1);
+    const [, alone] = footer(formatMultiAccountPositionsTable([real])) ?? [];
+    expect(footer(formatMultiAccountPositionsTable([real, demo]))).toEqual(['demo not included', alone]);
+  });
+
+  it('leaves it out of the spot total', () => {
+    const holding = (name: string, notional: number) =>
+      ({ name, store: { balance: { coins: { BTC: { base: 'BTC', amount: 1, notional } } } } }) as unknown as ExchangeLike;
+    const output = plain(
+      formatMultiAccountSpotTable([
+        { accountName: 'Main', exchange: holding('bybit', 111) },
+        { accountName: 'Practice', exchange: holding('paper', 222) },
+      ]),
+    );
+    expect(output.split('\n').find((line) => line.includes('TOTAL'))).toContain('111');
+    expect(output).toContain('Demo account not included in the total');
+  });
+});
 
 describe('position notional across JSON consumers', () => {
   describe.each([

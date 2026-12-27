@@ -1483,7 +1483,7 @@ impl Session {
                 );
                 out.send(envelope::error(name, "not sent: invalid order frame"));
             }
-            Log::warn("invalid envelope");
+            Log::warn(&format!("invalid envelope: {}", envelope::frame_kind(text)));
             return Ok(());
         };
         let authenticated = self.identity.user.is_some();
@@ -1577,6 +1577,12 @@ impl Session {
                     return Err(Close::Policy("Unauthenticated settings action rejected"));
                 }
                 self.reset_settings(request);
+            }
+            Inbound::RiskPolicy(policy) => {
+                if !authenticated {
+                    return Err(Close::Policy("Unauthenticated risk policy rejected"));
+                }
+                self.deliver_risk_policy(policy);
             }
             Inbound::Msg(msg) => {
                 if msg.op == "set-publish-interval" {
@@ -1727,11 +1733,19 @@ impl Session {
         released
     }
 
-    fn refuse_delegated_not_offered(&mut self, name: &str) {
+    /// Why this user can't use Delegated on this venue, before any key is offered or read.
+    fn delegated_refusal(&self, venue: Option<&str>) -> Option<&'static str> {
+        if crate::auth::is_flowstack_user(self.user()) {
+            return Some(envelope::DELEGATED_NOT_OFFERED);
+        }
+        venue.and_then(crate::delegated::held)
+    }
+
+    fn refuse_delegated_not_offered(&mut self, name: &str, message: &str) {
         self.handovers.forget(name);
         self.drop_early(name);
         self.handover_out(name)
-            .send(envelope::delegated_not_offered(name));
+            .send(envelope::delegated_not_offered(name, message));
     }
 
     /// An init's settings as this socket's user may choose them.
@@ -1834,8 +1848,8 @@ impl Session {
         ));
         self.cancel_verification(&init.account_name);
         if init.signing_mode.as_deref() == Some("delegated") {
-            if crate::auth::is_flowstack_user(self.user()) {
-                self.refuse_delegated_not_offered(&init.account_name);
+            if let Some(refusal) = self.delegated_refusal(Some(&init.exchange_name)) {
+                self.refuse_delegated_not_offered(&init.account_name, refusal);
                 return Ok(());
             }
             if init.resume == Some(true) {
@@ -2418,6 +2432,40 @@ impl Session {
             .send_modify(|preferences| preferences.tickers = tickers);
     }
 
+    fn deliver_risk_policy(&self, policy: envelope::RiskPolicy) {
+        let name = &policy.account_name;
+        let Some(joined) = self.joined.get(name) else {
+            return;
+        };
+        if policy.revision > 9_007_199_254_740_991
+            || !policy.mode["enabled"].is_boolean()
+            || !policy.mode["autoStopLoss"].is_boolean()
+            || joined.admitted_mode != envelope::AccountSigningMode::Delegated
+            || joined.account.delegated().is_none()
+            || !joined.account.running.io_allowed()
+            // an equal one is news: the settings route never raises the revision for an exclusion
+            // or an ownership change
+            || joined
+                .account
+                .running
+                .automation_risk_policy()
+                .is_some_and(|(reported, _)| reported > policy.revision)
+            || self.pending_verifications.contains_key(name)
+            || self.moved_by_drain()
+            || !joined.out.order_binding(policy.instance_id.as_deref())
+            || !self.registry.holds_label(
+                &joined.account,
+                self.socket,
+                joined.out.account_label(&joined.account.name),
+            )
+        {
+            return;
+        }
+        joined
+            .account
+            .deliver_risk_policy(policy.delivery(&joined.account.name));
+    }
+
     async fn msg(&mut self, msg: AccountMsg) {
         if let Some(name) = msg.account_name.as_deref() {
             if name.len() > SESSION_NAME_BYTES {
@@ -2443,11 +2491,11 @@ impl Session {
         };
         if msg.op == "delegated-key-req" {
             self.cancel_verification(&name);
-            if crate::auth::is_flowstack_user(self.user()) {
-                self.refuse_delegated_not_offered(&name);
+            let venue = self.handover_venue(&name, &msg.data);
+            if let Some(refusal) = self.delegated_refusal(venue.as_deref()) {
+                self.refuse_delegated_not_offered(&name, refusal);
                 return;
             }
-            let venue = self.handover_venue(&name, &msg.data);
             if let Some(venue) = venue
                 .as_ref()
                 .filter(|venue| crate::delegated::enabled(venue))
@@ -3899,6 +3947,8 @@ pub fn socket_health(summary: SocketSummary) -> Value {
         "privateHealthy": summary.private_healthy,
         "publicInitialized": summary.public_initialized,
         "privateInitialized": summary.private_initialized,
+        "businessInitialized": summary.business_initialized,
+        "businessDisconnectCount": summary.business_disconnect_count,
         "publicLastMessage": summary.public_last_message,
         "privateLastMessage": summary.private_last_message,
         "publicCloseCode": summary.public.close_code,
@@ -4222,7 +4272,14 @@ fn notice_to_msg(
                 };
                 let _ = out.send(envelope::msg(name, "error", data));
             } else if notice["code"] == "order.partially_filled" {
-                let _ = out.send(envelope::msg(name, "warning", json!([notice["message"]])));
+                // Only the fill's own notice has numbers; the others with this code are text alone.
+                let fields = &notice["fields"];
+                let data = if fields.get("filled").is_some() {
+                    json!([notice["message"], fields])
+                } else {
+                    json!([notice["message"]])
+                };
+                let _ = out.send(envelope::msg(name, "warning", data));
             }
         }
         ("deactivate", _) => {
@@ -4823,6 +4880,76 @@ mod tests {
         tealstreet.close();
     }
 
+    #[tokio::test]
+    async fn okx_spot_is_refused_every_delegated_request_and_okx_is_not() {
+        let registry = crate::accounts::tests::registry();
+        let requests = |venue: &str| {
+            let init = |extra: Value| {
+                let mut data = json!({"accountName": "acct", "exchangeName": venue, "key": "k",
+                    "signingMode": "delegated"});
+                data.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                json!({"t": "init", "d": data}).to_string()
+            };
+            [
+                json!({"t": "msg", "d": {"op": "delegated-key-req", "accountName": "acct",
+                    "data": {"exchangeName": venue}}})
+                .to_string(),
+                init(json!({})),
+                init(json!({"claimDelegated": true})),
+                init(json!({"resume": true, "resumeProof": "p"})),
+            ]
+        };
+        let (mut session, mut sent) = user_session(registry.clone(), "u");
+        for venue in ["okxspot", "okxdemospot"] {
+            for request in requests(venue) {
+                session.handle(&request).await.unwrap();
+                let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+                assert_eq!(
+                    frame["d"]["data"][0], "OKX Spot isn't available in Delegated yet. Use Local.",
+                    "{request}"
+                );
+                assert_eq!(frame["d"]["data"][1]["reason"], "delegated_not_offered");
+                assert_eq!(delegated_answer(&mut sent), (None, false), "{request}");
+            }
+        }
+        assert_eq!(registry.account_count(), 0);
+        for (index, request) in requests("okx").iter().enumerate() {
+            session.handle(request).await.unwrap();
+            let (reason, offered) = delegated_answer(&mut sent);
+            assert_ne!(
+                reason.as_deref(),
+                Some("delegated_not_offered"),
+                "{request}"
+            );
+            assert_eq!(offered, index == 0, "{request}");
+        }
+        session.close();
+    }
+
+    #[tokio::test]
+    async fn the_registry_itself_installs_no_okx_spot_key() {
+        let registry = crate::accounts::tests::registry();
+        let open = async |venue: &str| {
+            let pair = crate::delegated::DelegatedPair::new("k".into(), "s".into(), None);
+            let init = InitPayload {
+                signing_mode: Some("delegated".into()),
+                exchange_name: venue.into(),
+                ..acct_init()
+            };
+            registry
+                .obtain_delegated("u", &init, 1, None, Arc::new(|_| true), pair)
+                .await
+                .err()
+        };
+        let refusal = crate::delegated::held("okxspot").map(str::to_owned);
+        assert!(refusal.is_some());
+        assert_eq!(open("okxspot").await, refusal);
+        assert_eq!(open("okxdemospot").await, refusal);
+        assert_ne!(open("okx").await, refusal);
+    }
+
     fn hyperliquid_init() -> InitPayload {
         InitPayload {
             exchange_name: "hyperliquid".into(),
@@ -4849,7 +4976,13 @@ mod tests {
             public_only: Some(true),
             ..init
         };
+        let standalone_spot = || InitPayload {
+            exchange_name: "hyperliquidspot".into(),
+            ..hyperliquid_init()
+        };
         for init in [
+            standalone_spot(),
+            public(standalone_spot()),
             acct_init(),
             public(acct_init()),
             InitPayload {
@@ -4866,7 +4999,14 @@ mod tests {
             assert!(flowstack.pending_verifications.is_empty(), "no proof began");
         }
         assert_eq!(registry.account_count(), 0);
-        flowstack.init(public(hyperliquid_init())).await.unwrap();
+        // Spot opens inside the one Hyperliquid account.
+        let with_spot = flowstack.permitted_settings(InitPayload {
+            enable_spot_markets: Some(true),
+            ..hyperliquid_init()
+        });
+        let options = crate::accounts::engine_options(&with_spot, false);
+        assert_eq!(options["enableSpotMarkets"], true);
+        flowstack.init(public(with_spot)).await.unwrap();
         assert_eq!(delegated_answer(&mut sent).0, None);
         assert_eq!(registry.account_count(), 1);
         // Moving that account to another exchange is refused, and leaves it running.
@@ -7838,6 +7978,16 @@ mod tests {
         assert_eq!(warning["d"]["op"], "warning");
         assert_eq!(warning["d"]["data"], json!(["m"]));
 
+        // Its numbers go beside the text, when the engine gave them.
+        let fill =
+            json!({"orderId":"1","symbol":"BTC-PERP","side":"sell","amount":2.0,"filled":0.5});
+        let mut detailed = partial.clone();
+        detailed["fields"] = fill.clone();
+        notice_to_msg(&out, "acct", &detailed, &pending);
+        sent.try_recv().unwrap();
+        let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(warning["d"]["data"], json!(["m", fill]));
+
         // Any other warning or code stays on `engine-event` only.
         for event in [
             json!({"type":"event","level":"warn","code":"order.rejected","message":"m"}),
@@ -7975,6 +8125,8 @@ mod tests {
             private_healthy: true,
             public_initialized: true,
             private_initialized: true,
+            business_initialized: false,
+            business_disconnect_count: 2,
             public_last_message: Some(5),
             private_last_message: Some(7),
             public: safe_cex_native::SocketDiagnostics {
@@ -7987,7 +8139,8 @@ mod tests {
         assert_eq!(
             health,
             json!({"publicHealthy":true,"privateHealthy":true,"publicInitialized":true,
-                "privateInitialized":true,"publicLastMessage":5,"privateLastMessage":7,
+                "privateInitialized":true,"businessInitialized":false,"businessDisconnectCount":2,
+                "publicLastMessage":5,"privateLastMessage":7,
                 "publicCloseCode":1006,"publicCloseCountTotal":3,"publicCloseStreak":1,
                 "publicReconnectPaused":false,"privateCloseCode":null,"privateCloseCountTotal":0,
                 "privateCloseStreak":0,"privateReconnectPaused":false})
