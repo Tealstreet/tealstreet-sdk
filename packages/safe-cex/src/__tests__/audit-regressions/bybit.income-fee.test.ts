@@ -69,7 +69,7 @@ describe('bybit transaction -> income decomposition', () => {
     expect(records[0].income).toBeCloseTo(0.002, 10);
   });
 
-  it('keeps a USDC settlement\'s 8-hour profit apart from its funding', () => {
+  it("keeps a USDC settlement's 8-hour profit apart from its funding", () => {
     const records = mapBybitTransactionToIncomeRecords(
       row({ type: 'SETTLEMENT' as BybitTransactionRecord['type'], cashFlow: '10', funding: '-0.5', fee: '0' }),
     );
