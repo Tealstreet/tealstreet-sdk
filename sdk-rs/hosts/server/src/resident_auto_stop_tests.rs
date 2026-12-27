@@ -1385,8 +1385,11 @@ async fn a_refused_first_stop_never_holds_back_a_failed_move() {
             world.resident.rechecks.retain(|_, at| *at > now);
             assert!(now < 2_000_000.0, "{venue}: {}", world.placed().len());
         }
-        world.round(true).await;
+        // past the look 3.1 s after BloFin's refusal, for the orders read it asks for (TEAL-1011)
+        clock.0.set(clock.0.get() + 1_000.0);
         let now = clock.0.get();
+        world.resident.rechecks.retain(|_, at| *at > now);
+        world.round(true).await;
         with_two_own_stops(&world);
         let sent = world.venue.sent.borrow().len();
         world.round(true).await;
