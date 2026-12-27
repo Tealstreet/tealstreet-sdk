@@ -2,7 +2,7 @@ import type { ExchangeLike } from '../types';
 
 import { describe, expect, it } from 'vitest';
 
-import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { nativeCloseSize, prepareCliAmendPrice, prepareCliOrder } from './prepareCliOrder';
 
 /**
@@ -55,15 +55,39 @@ describe('prepareCliOrder', () => {
     ).toThrow(/below the venue lot step/);
   });
 
-  it('keeps a reduce-only market close that rounds to zero, so dust can still close', () => {
-    const out = prepareCliOrder(exchange(), {
+  describe('a reduce-only market size under one lot', () => {
+    const holdingLong = (contracts: number, positionsStale = false) => {
+      const base = exchange();
+      return exchange({
+        store: {
+          ...base.store,
+          positions: [{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts, notional: contracts * 60_000 }],
+          loaded: { positions: true, positionsComplete: true, positionsStale },
+        },
+      } as unknown as Partial<ExchangeLike>);
+    };
+    const close = {
       symbol: 'BTCUSDT',
       side: OrderSide.Sell,
       type: OrderType.Market,
       amount: 0.0004,
       reduceOnly: true,
+    };
+
+    it('goes out as typed when it is the whole position, so dust can still close', () => {
+      expect(prepareCliOrder(holdingLong(0.0004), close).amount).toBe(0.0004);
     });
-    expect(out.amount).toBe(0.0004);
+
+    it('is refused when it is only part of the position', () => {
+      expect(() => prepareCliOrder(holdingLong(0.5), close)).toThrow(/below the venue lot step/);
+    });
+
+    it('is refused on an out-of-date list, even when it matches the listed position', () => {
+      expect(() => prepareCliOrder(holdingLong(0.0004, true), close)).toThrow(
+        'Your BTCUSDT position is out of date, so this close under one lot wasn’t sent. Try again in a moment.',
+      );
+      expect(prepareCliOrder(holdingLong(0.5, true), { ...close, amount: 0.5 }).amount).toBe(0.5);
+    });
   });
 
   it('rounds a standalone stop trigger — `stop` sent it raw', () => {
@@ -114,7 +138,7 @@ describe('prepareCliOrder', () => {
         type: OrderType.Market,
         amount: 1,
       }),
-    ).toThrow(/Market not found/);
+    ).toThrow(/Markets have not loaded yet/);
   });
 
   it('does not throw on an unrecognised venue — the clamp gate must not fail the write', () => {
@@ -326,7 +350,9 @@ describe('nativeCloseSize', () => {
     // would only make the old bug a tested behaviour and leave a future caller
     // one missed `prepareCliOrder` away from re-opening it.
     const noMarket = { name: 'okx', store: { markets: [] } } as unknown as ExchangeLike;
-    expect(() => nativeCloseSize(noMarket, { symbol: 'DOGEUSDT', contracts: 5000 })).toThrow(/Market not found/);
+    expect(() => nativeCloseSize(noMarket, { symbol: 'DOGEUSDT', contracts: 5000 })).toThrow(
+      /Markets have not loaded yet/,
+    );
   });
 });
 
@@ -342,5 +368,42 @@ describe('unknown close sizing', () => {
   });
   it('refuses when neither quantity is known', () => {
     expect(() => nativeCloseSize(exchange, { symbol: 'BTCUSDT', contracts: NaN })).toThrow(/unknown/i);
+  });
+});
+
+// TEAL-1090: a unified account holds no size for stops; Classic does, and only the exchange handle knows which it is.
+describe('a Bitget close beside a full-size stop', () => {
+  const close = (bitgetAccountMode?: 'classic' | 'uta') =>
+    prepareCliOrder(
+      exchange({
+        name: 'bitget',
+        bitgetAccountMode,
+        store: {
+          ...exchange().store,
+          positions: [{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 }],
+          orders: [
+            {
+              id: 'sl',
+              symbol: 'BTCUSDT',
+              type: OrderType.StopLoss,
+              side: OrderSide.Sell,
+              price: 50_000,
+              amount: 1,
+              filled: 0,
+              status: OrderStatus.Open,
+              reduceOnly: true,
+            },
+          ],
+        } as never,
+      }),
+      { symbol: 'BTCUSDT', side: OrderSide.Sell, type: OrderType.Market, amount: 1, reduceOnly: true },
+    );
+
+  it('sends the full size on a detected unified account', () => {
+    expect(close('uta').amount).toBe(1);
+  });
+
+  it.each(['classic', undefined] as const)('refuses when the mode is %s', (mode) => {
+    expect(() => close(mode)).toThrow('reserved by 1 open close order; cancel them first');
   });
 });

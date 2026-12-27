@@ -55,6 +55,7 @@ pub enum Pending {
         context: Context,
         rows: Vec<Market>,
         market_maxima: HashMap<String, f64>,
+        minima: HashMap<String, f64>,
         invalid: bool,
     },
     Tickers {
@@ -69,6 +70,10 @@ pub enum Pending {
         symbol: String,
         write_revision: u64,
         serial: u64,
+        custody: Option<account::ReadCustody>,
+    },
+    PositionFills {
+        position_id: String,
         custody: Option<account::ReadCustody>,
     },
 }
@@ -90,13 +95,19 @@ impl Pending {
                 serial,
                 custody: Some(custody),
             },
+            Self::PositionFills { position_id, .. } => Self::PositionFills {
+                position_id,
+                custody: Some(custody),
+            },
             other => other,
         }
     }
     fn custody(&self) -> Option<&account::ReadCustody> {
         match self {
             Self::Private(read) => read.custody.as_ref(),
-            Self::SymbolSettings { custody, .. } => custody.as_ref(),
+            Self::SymbolSettings { custody, .. } | Self::PositionFills { custody, .. } => {
+                custody.as_ref()
+            }
             _ => None,
         }
     }
@@ -105,7 +116,7 @@ impl Pending {
     pub(crate) fn release(&mut self, cx: &mut Cx<'_, Pending>) {
         let custody = match self {
             Self::Private(read) => &mut read.custody,
-            Self::SymbolSettings { custody, .. } => custody,
+            Self::SymbolSettings { custody, .. } | Self::PositionFills { custody, .. } => custody,
             _ => return,
         };
         if matches!(custody, Some(account::ReadCustody::Background(_)))
@@ -153,6 +164,8 @@ pub struct BitunixFutures {
     funding_times: HashMap<String, f64>,
     /// `maxMarketOrderVolume` by symbol; absent or zero falls back to the limit maximum.
     market_maxima: HashMap<String, f64>,
+    /// `minTradeVolume` per symbol, for the rest of an entry placed again (TEAL-1166).
+    minima: HashMap<String, f64>,
 }
 impl BitunixFutures {
     pub fn new(options: Options) -> Self {
@@ -177,6 +190,7 @@ impl BitunixFutures {
             discovery: PublicRetries::default(),
             funding_times: HashMap::new(),
             market_maxima: HashMap::new(),
+            minima: HashMap::new(),
         }
     }
     fn read_policy() -> Policy {
@@ -221,6 +235,7 @@ impl BitunixFutures {
                     context: context.clone(),
                     rows: Vec::new(),
                     market_maxima: HashMap::new(),
+                    minima: HashMap::new(),
                     invalid: false,
                 },
             ),
@@ -702,6 +717,7 @@ impl Venue for BitunixFutures {
             Pending::Markets {
                 rows,
                 market_maxima,
+                minima,
                 invalid,
                 ..
             } => match serde_json::from_str::<Pair<'_>>(item) {
@@ -712,6 +728,9 @@ impl Venue for BitunixFutures {
                     {
                         if let Some(max) = m.max_market_order_volume.filter(|max| max.0 > 0.0) {
                             market_maxima.insert(m.symbol.to_string(), max.0);
+                        }
+                        if let Some(min) = m.min_trade_volume.filter(|min| min.0 > 0.0) {
+                            minima.insert(m.symbol.to_string(), min.0);
                         }
                         rows.push(Market {
                             id: format!("{}/{}", m.base, m.quote),
@@ -839,6 +858,10 @@ impl Venue for BitunixFutures {
                 self.symbol_settings_response(cx, &symbol, write_revision, serial, response);
                 return;
             }
+            Pending::PositionFills { position_id, .. } => {
+                self.position_fills_answer(cx, &position_id, Some(&response));
+                return;
+            }
             other => other,
         };
         match &pending {
@@ -869,11 +892,13 @@ impl Venue for BitunixFutures {
                 context,
                 mut rows,
                 market_maxima,
+                minima,
                 ..
             } if !rows.is_empty() => {
                 rows.shrink_to_fit();
                 cx.store.set_markets(rows);
                 self.market_maxima = market_maxima;
+                self.minima = minima;
                 if cx.finish_http_context(&context).is_err() {
                     return;
                 }
@@ -962,6 +987,10 @@ impl Venue for BitunixFutures {
                 self.settings_failed(cx, &symbol, write_revision, serial, Some(&response));
                 return;
             }
+            Pending::PositionFills { position_id, .. } => {
+                self.position_fills_answer(cx, &position_id, Some(&response));
+                return;
+            }
             pending => pending,
         };
         if matches!(pending, Pending::Markets { .. } | Pending::Tickers { .. }) {
@@ -1008,6 +1037,10 @@ impl Venue for BitunixFutures {
                 ..
             } => {
                 self.settings_failed(cx, &symbol, write_revision, serial, Some(&response));
+                return;
+            }
+            Pending::PositionFills { position_id, .. } => {
+                self.position_fills_answer(cx, &position_id, Some(&response));
                 return;
             }
             pending => pending,
@@ -1075,6 +1108,9 @@ impl Venue for BitunixFutures {
                 serial,
                 ..
             } => self.settings_failed(cx, &symbol, write_revision, serial, None),
+            Pending::PositionFills { position_id, .. } => {
+                self.position_fills_answer(cx, &position_id, None)
+            }
             pending @ (Pending::Markets { .. } | Pending::Tickers { .. }) => {
                 let failure = classify::read(&codes::BITUNIX, Released::Transport, None, error);
                 self.public_read_failed(cx, pending, failure, 0.0);

@@ -7,6 +7,7 @@ import { gunzipSync } from 'node:zlib';
 import { buildBinanceOptionsTape } from '../../../../../sdk-rs/harness/private-tape-binanceoptions.mjs';
 import { buildBitgetUtaTape } from '../../../../../sdk-rs/harness/private-tape-bitget-uta.mjs';
 import { buildBitgetInverseTape } from '../../../../../sdk-rs/harness/private-tape-bitgetinverse.mjs';
+import { buildOkxSpotTape } from '../../../../../sdk-rs/harness/private-tape-okx-spot.mjs';
 import { canonicalUrl, Tape } from '../../../../../sdk-rs/harness/tape.mjs';
 import { venueOf } from '../../../../../sdk-rs/harness/venues.mjs';
 import { HYROTRADER_SIMULATOR_URL, HYROTRADER_SIMULATOR_WS_URL } from '../../exchanges/bybit/bybit.types';
@@ -90,6 +91,10 @@ export const realVenue = (name: ExchangeName) => {
     // Options has no captured public tape; its replay input is the retained TS mapper fixtures.
     records = buildBinanceOptionsTape({ isPublic: true }) as RecordRow[];
     source = 'private-tape-binanceoptions.mjs public records';
+  } else if (name === 'okxspot' || name === 'okxdemospot') {
+    // The builder writes each venue's own REST and socket hosts.
+    records = buildOkxSpotTape(name) as RecordRow[];
+    source = 'private-tape-okx-spot.mjs public records';
   } else if (name === 'coinbase') {
     records = coinbaseDrbPublicRecords;
     source = 'venues/coinbase/tests/fixtures/drb-public.jsonl (live public gateway capture)';
@@ -109,6 +114,12 @@ export const realVenue = (name: ExchangeName) => {
       record.type === 'http'
         ? record.url!.includes('/mix/market/')
         : record.type === 'ws' && record.url!.endsWith('/ws/public'),
+    );
+  if (name === 'okxspot' || name === 'okxdemospot')
+    records = records.filter((record) =>
+      record.type === 'http'
+        ? /\/api\/v5\/(public|market)\//.test(record.url!)
+        : record.type === 'ws' && (record.url!.endsWith('/ws/v5/public') || record.text === 'pong'),
     );
 
   // Aliases share their family's harness entry: paper's public tape is Bybit's (see `fixture` above).
@@ -142,7 +153,7 @@ export const realVenue = (name: ExchangeName) => {
   }
   // EU captures contain the additional native FUTURES catalog and ticker seed.
   // Demo aliases share their regional product input at their own native hosts.
-  if (name.startsWith('okx'))
+  if (name.startsWith('okx') && name !== 'okxspot' && name !== 'okxdemospot')
     records = records.map((record) => {
       if (!record.url) return record;
       const url = new URL(record.url);

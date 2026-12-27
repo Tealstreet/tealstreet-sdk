@@ -253,27 +253,33 @@ fn a_trader_bracketed_entry_is_priced_at_its_own_bracket() {
         )
     };
     let book = book(false, vec![entry, bracket]);
-    // Flat, a bracket guards whatever is open when it fires, so every entry exits at the farthest
-    // stop among them (the gate's flat rule).
+    // Each bracket closes its own entry, or the trader's, filling last, closes the whole trade in
+    // the first one's place, as the gate lists the venue: the worse of the two.
     let loss = |sent: f64, price: f64| {
-        let exit = price.min(bracket_at);
-        walked_loss(
-            false,
-            vec![
-                Event::Fill {
-                    price: 60_000.0,
-                    size: sent,
-                },
-                Event::Fill {
-                    price: 59_000.0,
-                    size: SIZE,
-                },
-                Event::Stop {
-                    price: exit,
-                    size: sent + SIZE,
-                },
-            ],
-        )
+        let exits = |own_at: f64| {
+            walked_loss(
+                false,
+                vec![
+                    Event::Fill {
+                        price: 60_000.0,
+                        size: sent,
+                    },
+                    Event::Fill {
+                        price: 59_000.0,
+                        size: SIZE,
+                    },
+                    Event::Stop {
+                        price: bracket_at,
+                        size: SIZE,
+                    },
+                    Event::Stop {
+                        price: own_at,
+                        size: sent,
+                    },
+                ],
+            )
+        };
+        exits(price).max(exits(bracket_at))
     };
     // `ownsEntryBracket` alone keeps the bracket where it rests, as does the host's ownership
     let entry_only = AutoStopOpeningOptions {

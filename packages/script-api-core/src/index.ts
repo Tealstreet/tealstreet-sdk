@@ -32,6 +32,7 @@ export type {
   InvokedFrom,
   Market,
   OpeningOrderSizing,
+  ReducedOrderCut,
   Order,
   OrderPartResult,
   OrderBook,
@@ -145,6 +146,7 @@ export { bySymbol } from './adapter/HostBindings';
 export type {
   HostAccount,
   HostAcknowledgedOpening,
+  HostAdmissionOutcome,
   HostBindings,
   HostExchange,
   HostOpeningAdmission,
@@ -152,6 +154,7 @@ export type {
   HostWriteEvent,
 } from './adapter/HostBindings';
 export { ScriptValidationError } from './order/ScriptValidationError';
+export { marketsNotLoadedMessage } from './order/marketsNotLoaded';
 export {
   assertCloseLikeOrderAmount,
   isStopLikeOrderType,

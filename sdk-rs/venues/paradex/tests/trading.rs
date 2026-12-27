@@ -152,6 +152,7 @@ fn dispatched_ambiguous_protective_writes_are_unknown_without_put_back() {
                 let mut order = opts(OrderType::Limit);
                 order.client_order_id = None;
                 order.stop_loss = Some(90.);
+                order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
                 place(&mut h, 91, vec![order]);
                 let entry = h.take("/orders");
                 let payload: Payload =
@@ -347,6 +348,7 @@ fn brackets_have_individual_signatures_and_accept_child_responses_without_a_clie
     order.client_order_id = None;
     order.take_profit = Some(110.);
     order.stop_loss = Some(90.);
+    order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     place(&mut h, 9, vec![order]);
     let main = h.take("/orders");
     let payload: Payload = serde_json::from_str(main.body.as_deref().unwrap()).unwrap();
@@ -398,6 +400,7 @@ fn bracket_entry(h: &mut Harness, command: u32, next: Option<PlaceOrderOpts>) {
     order.client_order_id = None;
     order.take_profit = Some(110.);
     order.stop_loss = Some(90.);
+    order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     place(
         h,
         command,
@@ -462,6 +465,38 @@ fn a_rejected_stop_loss_keeps_the_take_profit_and_the_next_order() {
         "TP/SL stop-loss placement failed: Paradex HTTP 400: REJECTED"
     ));
 }
+/// A flat Paradex account refuses the reduce-only legs, so the entry would fill unprotected.
+#[test]
+fn a_resting_entry_with_a_leg_is_refused_whole_and_unsent() {
+    for (tif, leg_is_stop) in [
+        (None, true),
+        (None, false),
+        (Some(TimeInForce::GoodTillCancel), true),
+        (Some(TimeInForce::PostOnly), false),
+    ] {
+        let mut h = private();
+        let mut plain = opts(OrderType::Limit);
+        plain.client_order_id = Some("plain".into());
+        let mut entry = opts(OrderType::Limit);
+        entry.client_order_id = None;
+        entry.time_in_force = tif;
+        if leg_is_stop {
+            entry.stop_loss = Some(90.);
+        } else {
+            entry.take_profit = Some(110.);
+        }
+        place(&mut h, 9, vec![plain, entry]);
+        assert!(h.pending.is_empty());
+        assert_eq!(
+            h.result(9).unwrap_err(),
+            "Paradex can't attach a stop-loss or take-profit to a limit order that may rest. Place it after the order fills, or use a market order."
+        );
+        assert_eq!(
+            h.failures.last().unwrap().outcome,
+            Some(safe_cex_engine::Outcome::NotSent)
+        );
+    }
+}
 #[test]
 fn a_wrong_side_bracket_rejects_the_whole_command_before_any_write() {
     let mut h = private();
@@ -502,6 +537,7 @@ fn a_wrong_side_bracket_rejects_the_whole_command_before_any_write() {
         order.side = side;
         order.take_profit = Some(take_profit);
         order.stop_loss = Some(stop_loss);
+        order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
         place(&mut h, command, vec![first, order]);
         assert!(h.pending.is_empty());
         let error = h.result(command).unwrap_err();
@@ -863,6 +899,331 @@ fn cancel_all_also_deletes_untriggered_stops_by_id() {
     assert!(h.result(12).is_ok());
 }
 
+/// A native stop loss, which Paradex edits in place. Its price comes from its trigger.
+const EDITABLE_STOP: &str = r#"{"id":"123","market":"BTC-USD-PERP","type":"STOP_LOSS_MARKET","status":"UNTRIGGERED","side":"SELL","size":"2","remaining_size":"2","price":"81","trigger_price":"90","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000000,"last_updated_at":1700000000000}"#;
+const MOVED_STOP: &str = r#"{"id":"123","market":"BTC-USD-PERP","type":"STOP_LOSS_MARKET","status":"UNTRIGGERED","side":"SELL","size":"2","remaining_size":"2","price":"81.9","trigger_price":"91","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000000,"last_updated_at":1700000000200}"#;
+/// Paradex acknowledges with the requested trigger whether or not it applies it.
+fn acknowledge_stop_edit(h: &mut Harness) {
+    let put = take_method(h, Method::Put, "/orders/123");
+    let ack = EDITABLE_STOP.replace(r#""trigger_price":"90""#, r#""trigger_price":"91""#);
+    h.respond(put, 200, &ack);
+}
+fn answer_stop_read(h: &mut Harness, status: u16, body: &str) {
+    let read = take_method(h, Method::Get, "/orders/123");
+    h.respond(read, status, body);
+}
+fn next_stop_read(h: &mut Harness) {
+    let timer = h.timer_at(h.now + 1_000.);
+    h.now += 1_000.;
+    h.e.handle(h.now, Event::TimerFired { timer });
+    h.collect();
+}
+fn only_reads_pending(h: &Harness) -> bool {
+    h.pending.iter().all(|r| r.method == Method::Get)
+}
+
+#[test]
+fn a_native_stop_or_take_profit_moves_in_place_and_waits_for_the_order_to_show_it() {
+    // Legacy TS: updateOrder edits every trigger type in place, sends the row's derived
+    // price and resolves on the 200 alone (paradex.exchange.ts updateOrder).
+    // PARITY-EXCEPTION: trigger edits (TEAL-1158); live, a 200 also answers an edit Paradex drops.
+    for (kind, from, to) in [
+        ("STOP_LOSS_MARKET", "90", "91"),
+        ("TAKE_PROFIT_MARKET", "110", "111"),
+    ] {
+        for size in [None, Some(1.5)] {
+            let row = EDITABLE_STOP.replace("STOP_LOSS_MARKET", kind).replace(
+                r#""trigger_price":"90""#,
+                &format!(r#""trigger_price":"{from}""#),
+            );
+            let (mut h, _) = amendment_account(&row);
+            amend(&mut h, 13, Some(to.parse().unwrap()), size);
+            assert!(!h.pending.iter().any(|r| r.method == Method::Delete));
+            let put = take_method(&mut h, Method::Put, "/orders/123");
+            let body: serde_json::Value =
+                serde_json::from_str(put.body.as_deref().unwrap()).unwrap();
+            assert_eq!(body["id"], "123");
+            assert_eq!(body["market"], "BTC-USD-PERP");
+            assert_eq!(body["side"], "SELL");
+            assert_eq!(body["type"], kind);
+            assert_eq!(body["trigger_price"], to);
+            assert_eq!(body["size"], if size.is_some() { "1.5" } else { "2" });
+            assert!(body.get("price").is_none(), "{body}");
+            let mut moved = row
+                .replace(
+                    &format!(r#""trigger_price":"{from}""#),
+                    &format!(r#""trigger_price":"{to}""#),
+                )
+                .replace(
+                    r#""last_updated_at":1700000000000"#,
+                    r#""last_updated_at":1700000000200"#,
+                );
+            if size.is_some() {
+                moved = moved.replace(r#"size":"2""#, r#"size":"1.5""#);
+            }
+            h.respond(put, 200, &moved);
+            assert!(
+                !h.actions.iter().any(|a| matches!(
+                    a,
+                    Action::Notice(
+                        safe_cex_engine::Notice::CommandDone { command: 13, .. }
+                            | safe_cex_engine::Notice::CommandFailed { command: 13, .. }
+                    )
+                )),
+                "an acknowledgement alone settles nothing"
+            );
+            // The venue recomputes the derived price after the acknowledgement.
+            answer_stop_read(
+                &mut h,
+                200,
+                &moved.replace(r#""price":"81""#, r#""price":"81.9""#),
+            );
+            assert_eq!(h.result(13), Ok("[\"123\"]"));
+            assert_eq!(
+                h.e.store().order("123").unwrap().price,
+                to.parse::<f64>().unwrap()
+            );
+            assert!(only_reads_pending(&h));
+            // The shown row is evidence for the next edit.
+            amend(&mut h, 14, Some(to.parse::<f64>().unwrap() + 1.), None);
+            take_method(&mut h, Method::Put, "/orders/123");
+        }
+    }
+}
+
+#[test]
+fn an_acknowledged_stop_edit_that_paradex_dropped_says_the_old_stop_is_still_open() {
+    let (mut h, _) = amendment_account(EDITABLE_STOP);
+    amend_stop(&mut h, 13);
+    acknowledge_stop_edit(&mut h);
+    answer_stop_read(&mut h, 200, EDITABLE_STOP);
+    for _ in 0..2 {
+        assert!(h.failures.is_empty(), "one unchanged read proves nothing");
+        next_stop_read(&mut h);
+        answer_stop_read(&mut h, 200, EDITABLE_STOP);
+    }
+    let error = h.result(13).unwrap_err().to_owned();
+    assert!(error.contains("the old one at 90 is still open"), "{error}");
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::Rejected)
+    );
+    assert_eq!(h.e.store().order("123").unwrap().price, 90.);
+    assert!(only_reads_pending(&h), "the edit is never sent again");
+    // The unchanged stop can still be edited.
+    amend_stop(&mut h, 14);
+    take_method(&mut h, Method::Put, "/orders/123");
+}
+
+#[test]
+fn an_older_read_before_the_moved_stop_does_not_fail_the_edit() {
+    let (mut h, _) = amendment_account(EDITABLE_STOP);
+    amend_stop(&mut h, 13);
+    acknowledge_stop_edit(&mut h);
+    answer_stop_read(&mut h, 200, EDITABLE_STOP);
+    next_stop_read(&mut h);
+    answer_stop_read(&mut h, 200, MOVED_STOP);
+    assert_eq!(h.result(13), Ok("[\"123\"]"));
+    assert_eq!(h.e.store().order("123").unwrap().price, 91.);
+}
+
+use safe_cex_engine::model::OrderStatus;
+fn stop_trigger(h: &Harness) -> (OrderStatus, f64) {
+    let order = h.e.store().order("123").unwrap();
+    (order.status, order.price)
+}
+
+/// Live (2026-12-24): for a dropped edit `orders.ALL` sends the old row again, at its old
+/// `last_updated_at`, and every read shows the same.
+#[test]
+fn a_dropped_stop_edits_stream_row_keeps_the_old_stop_and_its_refusal() {
+    let (mut h, socket) = amendment_account(EDITABLE_STOP);
+    amend_stop(&mut h, 13);
+    acknowledge_stop_edit(&mut h);
+    amendment_update(&mut h, socket, EDITABLE_STOP);
+    assert_eq!(stop_trigger(&h), (OrderStatus::Open, 90.));
+    refuse_stop_edit(&mut h);
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::Rejected)
+    );
+    assert_eq!(stop_trigger(&h), (OrderStatus::Open, 90.));
+    amend_stop(&mut h, 14);
+    take_method(&mut h, Method::Put, "/orders/123");
+}
+
+/// Answers every read-back with the stop as it stood before the edit.
+fn refuse_stop_edit(h: &mut Harness) {
+    answer_stop_read(h, 200, EDITABLE_STOP);
+    for _ in 0..2 {
+        assert!(h.failures.is_empty(), "one unchanged read proves nothing");
+        next_stop_read(h);
+        answer_stop_read(h, 200, EDITABLE_STOP);
+    }
+    assert!(h.result(13).is_err());
+    assert!(only_reads_pending(h), "the edit is never sent again");
+}
+
+/// The stream shows the new trigger first. A read that shows it too proves the edit; reads
+/// that keep showing the old one put the row back there, with the outcome unknown.
+#[test]
+fn a_stop_the_stream_moved_ends_where_the_reads_show_it() {
+    let (mut h, socket) = amendment_account(EDITABLE_STOP);
+    amend_stop(&mut h, 13);
+    acknowledge_stop_edit(&mut h);
+    amendment_update(&mut h, socket, MOVED_STOP);
+    answer_stop_read(&mut h, 200, EDITABLE_STOP);
+    assert!(h.failures.is_empty(), "an older replica proves nothing");
+    next_stop_read(&mut h);
+    answer_stop_read(&mut h, 200, MOVED_STOP);
+    assert_eq!(h.result(13), Ok("[\"123\"]"));
+    assert_eq!(stop_trigger(&h), (OrderStatus::Open, 91.));
+
+    let (mut h, socket) = amendment_account(EDITABLE_STOP);
+    amend_stop(&mut h, 13);
+    acknowledge_stop_edit(&mut h);
+    amendment_update(&mut h, socket, MOVED_STOP);
+    assert_eq!(stop_trigger(&h), (OrderStatus::Open, 91.));
+    refuse_stop_edit(&mut h);
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::Unknown)
+    );
+    assert_eq!(stop_trigger(&h), (OrderStatus::Open, 90.));
+    // The full order read owed after an unknown outcome agrees, and lets the stop be edited.
+    h.reply("/orders", &format!(r#"{{"results":[{EDITABLE_STOP}]}}"#));
+    assert_eq!(stop_trigger(&h), (OrderStatus::Open, 90.));
+    amend_stop(&mut h, 14);
+    take_method(&mut h, Method::Put, "/orders/123");
+    // An edit that landed after all still shows.
+    amendment_update(&mut h, socket, MOVED_STOP);
+    assert_eq!(stop_trigger(&h), (OrderStatus::Open, 91.));
+}
+
+/// After a refusal the stream still decides: the old row changes nothing, and an edit that
+/// lands late moves the stop, also when an earlier edit had already succeeded.
+#[test]
+fn a_stream_row_after_a_refused_stop_edit_still_lands() {
+    for edited_before in [false, true] {
+        let (mut h, socket) = amendment_account(EDITABLE_STOP);
+        if edited_before {
+            // An earlier edit to 90 that succeeded leaves its own fence behind.
+            amendment_update(
+                &mut h,
+                socket,
+                &EDITABLE_STOP
+                    .replace(r#""trigger_price":"90""#, r#""trigger_price":"89""#)
+                    .replace(
+                        "00000,\"last_updated_at\":1700000000000",
+                        "00000,\"last_updated_at\":1700000000001",
+                    ),
+            );
+            amend(&mut h, 12, Some(90.), None);
+            let put = take_method(&mut h, Method::Put, "/orders/123");
+            h.respond(put, 200, EDITABLE_STOP);
+            answer_stop_read(&mut h, 200, &held_stop());
+            assert_eq!(h.result(12), Ok("[\"123\"]"));
+        }
+        let held = if edited_before {
+            held_stop()
+        } else {
+            EDITABLE_STOP.into()
+        };
+        amend_stop(&mut h, 13);
+        acknowledge_stop_edit(&mut h);
+        answer_stop_read(&mut h, 200, &held);
+        for _ in 0..2 {
+            next_stop_read(&mut h);
+            answer_stop_read(&mut h, 200, &held);
+        }
+        assert_eq!(
+            h.failures[0].outcome,
+            Some(safe_cex_engine::Outcome::Rejected)
+        );
+        amendment_update(&mut h, socket, &held);
+        assert_eq!(stop_trigger(&h), (OrderStatus::Open, 90.));
+        amendment_update(&mut h, socket, MOVED_STOP);
+        assert_eq!(
+            stop_trigger(&h),
+            (OrderStatus::Open, 91.),
+            "{edited_before}"
+        );
+        amend(&mut h, 14, Some(92.), None);
+        take_method(&mut h, Method::Put, "/orders/123");
+    }
+}
+
+/// The stop at 90 as an earlier successful edit left it.
+fn held_stop() -> String {
+    EDITABLE_STOP.replace(
+        r#""last_updated_at":1700000000000"#,
+        r#""last_updated_at":1700000000100"#,
+    )
+}
+
+#[test]
+fn a_stop_edit_that_cannot_be_read_back_is_unknown_and_never_sent_again() {
+    for case in ["unreadable", "silent", "triggered", "edited elsewhere"] {
+        let (mut h, _) = amendment_account(EDITABLE_STOP);
+        amend_stop(&mut h, 13);
+        acknowledge_stop_edit(&mut h);
+        match case {
+            "unreadable" => {
+                answer_stop_read(&mut h, 503, "");
+                for _ in 0..2 {
+                    next_stop_read(&mut h);
+                    answer_stop_read(&mut h, 200, r#"{"id":"other"}"#);
+                }
+            }
+            "silent" => {
+                let timer = h.timer_at(h.now + 5_000.);
+                h.now += 5_000.;
+                h.e.handle(h.now, Event::TimerFired { timer });
+                h.collect();
+                // A late answer finishes nothing twice.
+                answer_stop_read(&mut h, 200, MOVED_STOP);
+            }
+            "triggered" => {
+                let row = MOVED_STOP.replace("UNTRIGGERED", "CLOSED");
+                answer_stop_read(&mut h, 200, &row);
+            }
+            _ => {
+                let row = MOVED_STOP.replace(r#""trigger_price":"91""#, r#""trigger_price":"88""#);
+                answer_stop_read(&mut h, 200, &row);
+                for _ in 0..2 {
+                    next_stop_read(&mut h);
+                    answer_stop_read(&mut h, 200, &row);
+                }
+            }
+        }
+        assert_eq!(h.failures.len(), 1, "{case}");
+        assert_eq!(
+            h.failures[0].outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{case}"
+        );
+        assert!(only_reads_pending(&h), "{case}");
+    }
+}
+
+#[test]
+fn a_refused_stop_edit_cancels_nothing_and_reads_nothing() {
+    let (mut h, _) = amendment_account(EDITABLE_STOP);
+    amend_stop(&mut h, 13);
+    let put = take_method(&mut h, Method::Put, "/orders/123");
+    h.respond(
+        put,
+        400,
+        r#"{"error":"ORDER_IS_NOT_OPEN","message":"status: cannot be modified."}"#,
+    );
+    assert!(h.result(13).is_err());
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::Rejected)
+    );
+    assert!(h.pending.is_empty());
+}
+
 /// The untriggered SELL stop of `with_untriggered_stop`, edited to trigger at 91.
 fn amend_stop(h: &mut Harness, command: u32) {
     h.command(Command::AmendOrder {
@@ -890,7 +1251,7 @@ fn a_refused_stop_replacement_puts_the_exact_original_back_once() {
     h.respond(place, 400, r#"{"error":"VALIDATION","message":"refused"}"#);
     let restore = h.take("/orders");
     let payload: Payload = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
-    assert_eq!(payload.kind, "STOP_LOSS_MARKET");
+    assert_eq!(payload.kind, "STOP_MARKET");
     assert_eq!(payload.trigger_price.as_deref(), Some("90"));
     assert_eq!(payload.size.as_deref(), Some("2"));
     assert_eq!(payload.price, None, "a market stop carries no price");
@@ -912,6 +1273,61 @@ fn a_refused_stop_replacement_puts_the_exact_original_back_once() {
         Some(safe_cex_engine::error::Protection::Restored)
     );
     assert_eq!(order_posts(&h), 0);
+}
+
+/// The 2-lot stop with 0.5 already filled: both the resize and the put-back carry only
+/// what is left. Paradex refused every edit of such a stop until TEAL-866.
+#[test]
+fn a_part_filled_stop_is_replaced_and_put_back_for_what_is_left() {
+    for (total, replaced) in [(None, "1.5"), (Some(1.2), "0.7"), (Some(3.), "2.5")] {
+        let mut h = with_stop_left("1.5");
+        h.command(Command::AmendOrder {
+            command: 13,
+            id: "123".into(),
+            price: Some(91.),
+            amount: total,
+        });
+        let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+        h.respond(cancel, 204, "");
+        let row =
+            canceled_stop_row().replace(r#""remaining_size":"2""#, r#""remaining_size":"1.5""#);
+        confirm_cancel_row(&mut h, &row);
+        let place = h.take("/orders");
+        let payload: Payload = serde_json::from_str(place.body.as_deref().unwrap()).unwrap();
+        assert_eq!(payload.size.as_deref(), Some(replaced), "{total:?}");
+        assert_eq!(payload.trigger_price.as_deref(), Some("91"));
+        h.respond(place, 400, r#"{"error":"VALIDATION","message":"refused"}"#);
+        let restore = h.take("/orders");
+        let payload: Payload = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
+        assert_eq!(payload.size.as_deref(), Some("1.5"), "{total:?}");
+        assert_eq!(payload.trigger_price.as_deref(), Some("90"));
+        assert_eq!(payload.flags, Some(vec!["REDUCE_ONLY".to_owned()]));
+        h.respond(
+            restore,
+            201,
+            &serde_json::json!({"id":"124","client_id":payload.client_id}).to_string(),
+        );
+        let error = h.result(13).unwrap_err();
+        assert!(error.contains("put back"), "{error}");
+        assert_eq!(
+            h.failures.last().unwrap().protection,
+            Some(safe_cex_engine::error::Protection::Restored)
+        );
+        assert_eq!(order_posts(&h), 0);
+    }
+}
+
+#[test]
+fn a_part_filled_stop_whose_total_is_already_filled_is_never_cancelled() {
+    let mut h = with_stop_left("1.5");
+    h.command(Command::AmendOrder {
+        command: 13,
+        id: "123".into(),
+        price: None,
+        amount: Some(0.5),
+    });
+    assert!(!h.pending.iter().any(|r| r.method == Method::Delete));
+    assert!(h.result(13).is_err());
 }
 
 #[test]
@@ -1038,7 +1454,7 @@ fn a_stale_crossed_or_changed_stop_at_the_final_send_cancels_nothing() {
                         _ => None,
                     })
                     .unwrap();
-                h.e.handle(h.now,Event::WsMessage{socket:private,text:r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"orders.ALL","data":{"id":"123","market":"BTC-USD-PERP","type":"STOP_LOSS_MARKET","status":"UNTRIGGERED","side":"SELL","size":"2","remaining_size":"2","price":"95","trigger_price":"88","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000000,"last_updated_at":1700000999000}}}"#});
+                h.e.handle(h.now,Event::WsMessage{socket:private,text:r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"orders.ALL","data":{"id":"123","market":"BTC-USD-PERP","type":"STOP_MARKET","status":"UNTRIGGERED","side":"SELL","size":"2","remaining_size":"2","price":"95","trigger_price":"88","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000000,"last_updated_at":1700000999000}}}"#});
                 h.collect();
             }
             _ => h.now += 6_000.,
@@ -1319,6 +1735,116 @@ fn a_cancel_during_the_replacement_is_never_undone_by_a_put_back() {
     );
 }
 
+/// Cancels the amended stop, by id or with its whole market, while the order replacing
+/// it (`put_back`: the old one placed again) is sent and unanswered, then answers both.
+fn cancelled_in_flight(put_back: bool, by_id: bool, answer: (u16, &str)) -> Harness {
+    let mut h = with_stop_left("1.5");
+    amend_stop(&mut h, 13);
+    let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+    h.respond(cancel, 204, "");
+    let row = canceled_stop_row().replace(r#""remaining_size":"2""#, r#""remaining_size":"1.5""#);
+    confirm_cancel_row(&mut h, &row);
+    // the venue's own row says so too, so nothing but the edit still names the market
+    let socket = h
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            safe_cex_engine::Action::WsConnect {
+                socket,
+                channel: Some(safe_cex_engine::SocketChannel::Private),
+                ..
+            } => Some(*socket),
+            _ => None,
+        })
+        .unwrap();
+    let update = format!(
+        r#"{{"jsonrpc":"2.0","method":"subscription","params":{{"channel":"orders.ALL","data":{row}}}}}"#
+    );
+    h.e.handle(
+        h.now,
+        Event::WsMessage {
+            socket,
+            text: &update,
+        },
+    );
+    h.collect();
+    let mut sent = h.take("/orders");
+    if put_back {
+        h.respond(sent, 400, r#"{"error":"VALIDATION","message":"refused"}"#);
+        sent = h.take("/orders");
+    }
+    h.command(if by_id {
+        Command::CancelOrders {
+            command: 14,
+            ids: vec!["123".into()],
+        }
+    } else {
+        Command::CancelSymbolOrders {
+            command: 14,
+            symbol: "BTC-USD-PERP".into(),
+        }
+    });
+    while let Some(index) = h.pending.iter().position(|r| r.method == Method::Delete) {
+        let user = h.pending.remove(index);
+        h.respond(user, 204, "");
+    }
+    assert!(h.result(14).is_ok());
+    let payload: Payload = serde_json::from_str(sent.body.as_deref().unwrap()).unwrap();
+    let body = serde_json::json!({"id":"124","client_id":payload.client_id}).to_string();
+    h.respond(sent, 201, &body);
+    let follow = take_method(&mut h, Method::Delete, "/orders/124");
+    h.respond(follow, answer.0, answer.1);
+    assert_eq!(order_posts(&h), 0);
+    assert!(!h.pending.iter().any(|r| r.method == Method::Delete));
+    h
+}
+
+// the cancel was answered as done, so the order placed meanwhile must not stay open (TEAL-866)
+#[test]
+fn a_cancel_during_an_unanswered_put_back_or_replacement_follows_the_new_order() {
+    for put_back in [true, false] {
+        for by_id in [true, false] {
+            let h = cancelled_in_flight(put_back, by_id, (204, ""));
+            let error = h.result(13).unwrap_err();
+            assert!(
+                error.contains("stop was cancelled while it was being changed"),
+                "{put_back} {by_id}: {error}"
+            );
+            assert!(
+                !error.contains("put back") && !error.contains("124"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_followed_cancel_that_fails_says_the_new_stop_may_still_be_open() {
+    for put_back in [true, false] {
+        for answer in [(503, ""), (400, r#"{"error":"VALIDATION","message":"no"}"#)] {
+            let h = cancelled_in_flight(put_back, true, answer);
+            let error = h.result(13).unwrap_err();
+            assert!(error.contains("may still be open"), "{error}");
+            assert!(!error.contains("is unchanged"), "{error}");
+        }
+    }
+}
+
+// 0.5 of 2 filled, then more during the cancel: the size left is no longer proven
+#[test]
+fn a_part_filled_stop_that_fills_again_during_its_cancel_places_nothing() {
+    let mut h = with_stop_left("1.5");
+    amend_stop(&mut h, 13);
+    let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+    h.respond(cancel, 204, "");
+    let row = canceled_stop_row().replace(r#""remaining_size":"2""#, r#""remaining_size":"1""#);
+    confirm_cancel_row(&mut h, &row);
+    expire_cancel_proof(&mut h);
+    assert_eq!(order_posts(&h), 0);
+    let error = h.result(13).unwrap_err();
+    assert!(error.contains("Check your open orders"), "{error}");
+}
+
 #[test]
 fn a_second_amend_of_the_replaced_stop_is_refused() {
     let mut h = with_untriggered_stop();
@@ -1377,7 +1903,7 @@ fn an_untriggered_stop_edit_cancels_and_replaces() {
         },
     );
     h.collect();
-    h.e.handle(h.now,Event::WsMessage{socket:private,text:r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"orders.ALL","data":{"id":"123","market":"BTC-USD-PERP","type":"STOP_LOSS_MARKET","status":"UNTRIGGERED","side":"SELL","size":"2","remaining_size":"2","price":"","trigger_price":"90","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000000}}}"#});
+    h.e.handle(h.now,Event::WsMessage{socket:private,text:r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"orders.ALL","data":{"id":"123","market":"BTC-USD-PERP","type":"STOP_MARKET","status":"UNTRIGGERED","side":"SELL","size":"2","remaining_size":"2","price":"","trigger_price":"90","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000000}}}"#});
     h.collect();
     h.command(Command::AmendOrder {
         command: 13,
@@ -1385,7 +1911,7 @@ fn an_untriggered_stop_edit_cancels_and_replaces() {
         price: Some(91.),
         amount: Some(3.),
     });
-    // Live: editing an untriggered stop answers ORDER_IS_NOT_OPEN.
+    // Live: editing an untriggered STOP_MARKET answers ORDER_IS_NOT_OPEN.
     assert!(!h.pending.iter().any(|r| r.method == Method::Put));
     let cancel = take_method(&mut h, Method::Delete, "/orders/123");
     h.respond(cancel, 204, "");
@@ -2614,6 +3140,7 @@ fn a_refused_bracket_leg_is_reported_with_the_entry_as_partial() {
     let mut order = opts(OrderType::Limit);
     order.client_order_id = None;
     order.stop_loss = Some(90.);
+    order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     place(&mut h, 9, vec![order]);
     let main = h.take("/orders");
     let payload: Payload = serde_json::from_str(main.body.as_deref().unwrap()).unwrap();
@@ -2664,6 +3191,9 @@ fn a_reduce_only_refusal_reads_as_the_engine_reason() {
 }
 
 fn with_untriggered_stop() -> Harness {
+    with_stop_left("2")
+}
+fn with_stop_left(left: &str) -> Harness {
     let mut h = private();
     let private = h
         .actions
@@ -2687,7 +3217,7 @@ fn with_untriggered_stop() -> Harness {
         },
     );
     h.collect();
-    h.e.handle(h.now,Event::WsMessage{socket:private,text:r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"orders.ALL","data":{"id":"123","market":"BTC-USD-PERP","type":"STOP_LOSS_MARKET","status":"UNTRIGGERED","side":"SELL","size":"2","remaining_size":"2","price":"95","trigger_price":"90","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000000}}}"#});
+    h.e.handle(h.now,Event::WsMessage{socket:private,text:&r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"orders.ALL","data":{"id":"123","market":"BTC-USD-PERP","type":"STOP_MARKET","status":"UNTRIGGERED","side":"SELL","size":"2","remaining_size":"2","price":"95","trigger_price":"90","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000000}}}"#.replace(r#""remaining_size":"2""#, &format!(r#""remaining_size":"{left}""#))});
     h.collect();
     h
 }
@@ -2743,7 +3273,7 @@ fn cancel_all_still_sweeps_the_market_when_a_stop_delete_fails() {
 }
 
 fn canceled_stop_row() -> &'static str {
-    r#"{"id":"123","market":"BTC-USD-PERP","type":"STOP_LOSS_MARKET","status":"CLOSED","cancel_reason":"USER_CANCELED","side":"SELL","size":"2","remaining_size":"2","price":"95","trigger_price":"90","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000000,"last_updated_at":1700000000100}"#
+    r#"{"id":"123","market":"BTC-USD-PERP","type":"STOP_MARKET","status":"CLOSED","cancel_reason":"USER_CANCELED","side":"SELL","size":"2","remaining_size":"2","price":"95","trigger_price":"90","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000000,"last_updated_at":1700000000100}"#
 }
 fn confirm_cancel_row(h: &mut Harness, row: &str) {
     assert_eq!(order_posts(h), 0, "no create before exact target proof");
@@ -3175,6 +3705,7 @@ fn a_clientless_bracket_leg_can_prove_its_cancel_in_the_bounded_history_window()
     entry.amount = 2.;
     entry.client_order_id = None;
     entry.stop_loss = Some(90.);
+    entry.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     place(&mut h, 9, vec![entry]);
     let parent = take_method(&mut h, Method::Post, "/orders");
     let parent_payload: Payload = serde_json::from_str(parent.body.as_deref().unwrap()).unwrap();
@@ -3700,6 +4231,7 @@ fn parity_an_off_tick_child_is_submitted_after_its_parent() {
     let mut order = opts(OrderType::Limit);
     order.client_order_id = None;
     order.stop_loss = Some(90.05);
+    order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     place(&mut h, 91, vec![order]);
     let parent = h.take("/orders");
     let payload: Payload = serde_json::from_str(parent.body.as_deref().unwrap()).unwrap();

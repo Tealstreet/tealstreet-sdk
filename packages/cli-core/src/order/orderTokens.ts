@@ -1,17 +1,36 @@
 /**
  * The token grammar of order commands: sizes, prices and price anchors.
  *
- * This file has NO imports, on purpose. The CLI commands (`TradingBaseCommand`,
+ * This file imports only `orderNumber.ts`, which imports nothing, on purpose. The CLI commands (`TradingBaseCommand`,
  * `CloseCommand`, the preprocessor) and the router Worker's trigger classifier
  * (`orderCommandAllowlist.ts`) all read their tokens through it, so both sides
  * parse one grammar and the Worker can bundle it. `orderCommandPurity.test.ts`
  * holds the no-import rule.
  */
 
+import { ORDER_NUMBER, parseOrderNumber } from './orderNumber';
+
 export type PercentScope = 'position' | 'balance';
 
 /** The modifiers `buy` / `sell` take. Matched exactly: a case variant is never one. */
 export const BUY_SELL_MODIFIERS = ['reduce', 'po', 'best', 'at', 'stop', 'tp'] as const;
+
+const PRICED_BUY_SELL_MODIFIERS: ReadonlySet<string> = new Set(['at', 'stop', 'tp']);
+
+/**
+ * Where a size-first buy/sell may name its market, nearest the end first: any slot after
+ * the size that is not a modifier or the price after `at`, `stop` or `tp`. Both the CLI and
+ * the trigger classifier pick the first of these that is a market, so `buy $100 X at 5` and
+ * `buy $100 at 5 X` place the same order.
+ */
+export function buySellSymbolSlots(args: readonly string[]): number[] {
+  const modifiers: ReadonlySet<string> = new Set(BUY_SELL_MODIFIERS);
+  const slots: number[] = [];
+  for (let i = args.length - 1; i >= 2; i--) {
+    if (!modifiers.has(args[i]) && !PRICED_BUY_SELL_MODIFIERS.has(args[i - 1])) slots.push(i);
+  }
+  return slots;
+}
 
 /** A `close` selector: one side of a symbol, or a sweep of every matching position. */
 export type CloseSelector =
@@ -49,14 +68,19 @@ export type OrderSize =
       defaultScope: PercentScope;
     };
 
-export type OrderSizeParse =
-  { ok: true; size: OrderSize } | { ok: false; reason: 'invalidSize' | 'invalidPercentage'; message: string };
+/** `plainSize` is a bare number, which a typo like `buy 100` would be: no command takes one. */
+export type OrderSizeRefusal = 'invalidSize' | 'invalidPercentage' | 'plainSize';
 
-const USD_PREFIX_RE = /^\$\d+(\.\d+)?$/;
-const USD_SUFFIX_RE = /^\d+(\.\d+)?\$$/;
-const SIGNED_PERCENT_SIZE_RE = /^[+-]?\d+(\.\d+)?(%|%bal|%pos)$/;
-const PERCENT_SIZE_RE = /^\d+(?:\.\d+)?(?:%|%bal|%pos)$/;
-const PRICE_RE = /^\$?[+-]?\d+(\.\d+)?%?$/;
+export type OrderSizeParse = { ok: true; size: OrderSize } | { ok: false; reason: OrderSizeRefusal };
+
+const USD_PREFIX_RE = new RegExp(String.raw`^\$${ORDER_NUMBER}$`);
+const USD_SUFFIX_RE = new RegExp(String.raw`^${ORDER_NUMBER}\$$`);
+const SIGNED_PERCENT_SIZE_RE = new RegExp(`^[+-]?${ORDER_NUMBER}(?:%|%bal|%pos)$`);
+const PERCENT_SIZE_RE = new RegExp(`^${ORDER_NUMBER}(?:%|%bal|%pos)$`);
+const PRICE_RE = new RegExp(String.raw`^\$?[+-]?${ORDER_NUMBER}%?$`);
+const SIGNED_NUMBER_OR_PERCENT_RE = new RegExp(`^[+-]?${ORDER_NUMBER}%?$`);
+const PLAIN_NUMBER_RE = new RegExp(`^${ORDER_NUMBER}$`);
+const ANCHOR_OFFSET_RE = new RegExp(`^[+-]${ORDER_NUMBER}%?$`);
 
 /**
  * A USD size: `$1000` (prefix) or `1000$` (suffix). Bare numbers are not sizes,
@@ -68,8 +92,8 @@ export function isUsdSizeToken(token: string): boolean {
 
 /** The amount of a token `isUsdSizeToken` accepted; undefined otherwise. */
 export function usdSizeAmount(token: string): number | undefined {
-  if (token.startsWith('$')) return parseFloat(token.slice(1));
-  if (token.endsWith('$')) return parseFloat(token.slice(0, -1));
+  if (token.startsWith('$')) return parseOrderNumber(token.slice(1));
+  if (token.endsWith('$')) return parseOrderNumber(token.slice(0, -1));
   return undefined;
 }
 
@@ -87,14 +111,14 @@ export function looksLikeNonSymbolToken(token: string): boolean {
   const t = token.trim();
   if (!t) return false;
   if (isSizeToken(t)) return true;
-  if (/^[+-]?\d+(?:\.\d+)?$/.test(t)) return true;
-  return /^[+-]?\d+(?:\.\d+)?%$/.test(t);
+  return SIGNED_NUMBER_OR_PERCENT_RE.test(t);
 }
 
 /**
  * Parse a size token: `$1000` / `1000$` (USD notional) and, when
  * `allowPercent`, `50%` / `50%bal` / `50%pos`. A bare `%` takes
  * `defaultPercentScope`: entry commands pass `'balance'`, exits `'position'`.
+ * Nothing is converted, and a refusal is a reason the host words.
  */
 export function parseOrderSize(
   size: string,
@@ -111,20 +135,16 @@ export function parseOrderSize(
       scope = 'position';
       digits = trimmed.slice(0, -4);
     }
-    const percent = parseFloat(digits);
+    const percent = parseOrderNumber(digits);
     if (!Number.isFinite(percent) || percent <= 0) {
-      return { ok: false, reason: 'invalidPercentage', message: `Invalid percentage: ${size}` };
+      return { ok: false, reason: 'invalidPercentage' };
     }
     return { ok: true, size: { kind: 'percent', percent, scope, defaultScope: defaultPercentScope } };
   }
   const usd = isUsdSizeToken(trimmed) ? usdSizeAmount(trimmed) : undefined;
   // A digit run too long for a double reads as Infinity: refuse it rather than size an order with it.
   if (usd !== undefined && Number.isFinite(usd)) return { ok: true, size: { kind: 'usd', usd } };
-  return {
-    ok: false,
-    reason: 'invalidSize',
-    message: `Invalid size "${size}". Use $1000, 1000$, or NN% (or NN%bal / NN%pos).`,
-  };
+  return { ok: false, reason: PLAIN_NUMBER_RE.test(trimmed) ? 'plainSize' : 'invalidSize' };
 }
 
 /** A price operand: `100`, `100.5`, `$100`, `+100`, `-50`, `5%`, `-0.1%`. */
@@ -133,8 +153,8 @@ export function isPriceToken(token: string): boolean {
 }
 
 /**
- * A parsed price operand. `text` is the token without its `$`, which is what
- * the CLI keeps for an absolute price. A percent or a signed amount is relative
+ * A parsed price operand. `text` is the token without its `$` and grouping commas,
+ * which is what the CLI keeps for an absolute price. A percent or a signed amount is relative
  * to the market's last price.
  */
 export type PriceToken =
@@ -144,10 +164,10 @@ export type PriceToken =
 
 export function parsePriceToken(token: string): PriceToken | undefined {
   if (!isPriceToken(token)) return undefined;
-  const text = token.startsWith('$') ? token.slice(1) : token;
-  if (text.endsWith('%')) return { kind: 'percent', text, percent: parseFloat(text.slice(0, -1)) };
-  if (text.startsWith('+') || text.startsWith('-')) return { kind: 'offset', text, amount: parseFloat(text) };
-  return { kind: 'absolute', text, price: parseFloat(text) };
+  const text = (token.startsWith('$') ? token.slice(1) : token).replaceAll(',', '');
+  if (text.endsWith('%')) return { kind: 'percent', text, percent: parseOrderNumber(text.slice(0, -1)) };
+  if (text.startsWith('+') || text.startsWith('-')) return { kind: 'offset', text, amount: parseOrderNumber(text) };
+  return { kind: 'absolute', text, price: parseOrderNumber(text) };
 }
 
 /** Ticker fields a trigger can anchor a price to. Read from the order's own market. */
@@ -190,5 +210,5 @@ export function isPriceAnchorToken(token: string): boolean {
  * preprocessor folds `$last -1%` into one price; an unsigned `1%` is not one.
  */
 export function isAnchorOffsetToken(token: string): boolean {
-  return /^[+-]\d+(\.\d+)?%?$/.test(token);
+  return ANCHOR_OFFSET_RE.test(token);
 }
