@@ -75,6 +75,10 @@ const TAKEOVER_RECHECK: &str = "";
 const STALE_ORDERS_RECHECK: &str = "stale-orders";
 /// The `rechecks` key that wakes the resident to plan again a side whose hold ended mid-round.
 const REPLAN_RECHECK: &str = "\u{1}";
+/// The `rechecks` key that wakes the resident to ask for the orders of a side whose stop was lost.
+const LOST_RECHECK: &str = "lost-stop";
+/// How long an orders list asked for a lost stop is waited for before it is asked again.
+const LOST_REASK_MS: f64 = 30_000.0;
 
 /// The `rechecks` key of a failed move's retry on venue key `k`, apart from the side's other recheck
 /// so that neither delays nor drops the other.
@@ -113,6 +117,13 @@ pub struct Delivery {
     /// The Auto SL ownership record (TEAL-648).
     #[serde(default)]
     pub owned: Value,
+    /// The client sent no records, so it is no policy to act on: without the exclusions the
+    /// resident would manage positions the trader keeps out of Auto SL.
+    #[serde(skip)]
+    pub mode_only: bool,
+    /// Held until the resident applied it (`Running::risk_policy_in_transit`).
+    #[serde(skip)]
+    pub transit: Option<Arc<()>>,
 }
 
 /// Who holds the account live, as the resident reads it (TEAL-838).
@@ -412,9 +423,16 @@ impl Policy {
     /// frozen max loss, and its ownership record merges under the resident's own. Only a client
     /// that holds the account delivers, and while one does it is the writer: its freeze is the
     /// one for the trade now open, which the resident may not have seen start.
+    /// One at the same revision brings the exclusions and planned stops alone: saving those never
+    /// raises the revision.
     fn take(&mut self, delivery: &Delivery) -> bool {
-        if delivery.revision <= self.revision {
+        if delivery.revision < self.revision {
             return false;
+        }
+        if delivery.revision == self.revision {
+            self.state.set_auto_stop_excluded(&delivery.excluded);
+            self.planned = delivery.planned_stops.clone();
+            return true;
         }
         self.revision = delivery.revision;
         self.state.mode = with_enforced_risk_defaults(&delivery.mode);
@@ -713,6 +731,11 @@ pub(crate) struct Resident {
     policy: Option<Policy>,
     /// A client delivered the policy: the writer gate, read while a round holds `policy`.
     delivered: bool,
+    /// When the orders were last asked for because of a lost stop (epoch ms).
+    lost_asked_at: f64,
+    /// The revision of a newer policy only its mode is known of: until a client delivers that one
+    /// or a later one whole, the clients write.
+    mode_only: Option<u64>,
     maintainer: MaintainerState,
     /// Venue key `k`, or its `retry_key` -> when its recheck is due (epoch ms).
     rechecks: BTreeMap<String, f64>,
@@ -788,8 +811,9 @@ type Alerted = BTreeMap<(String, bool), BTreeSet<String>>;
 /// nothing on its side is written meanwhile, so an unknown write is never resent. A tagged
 /// placement is also found by its auto stop tag (TEAL-871): a row carrying it is that order, and
 /// its id is kept once a settled row shows it. With neither, nothing correlates a later row to it,
-/// so it holds that side for the client. A row's absence never ends a hold. A rebuilt account on
-/// this box keeps it, and a restart or move restores it from the ownership record (`restored`).
+/// so it holds that side until a later orders list shows no stop there at all (`lost_gone`). A
+/// row's absence ends no other hold. A rebuilt account on this box keeps it, and a restart or move
+/// restores it from the ownership record (`restored`).
 pub struct Unresolved {
     symbol: String,
     side: engine::OrderSide,
@@ -905,6 +929,40 @@ impl Unresolved {
         self.restored
             .is_some_and(|at| now - at >= WRITE_ANSWER.as_millis() as f64)
             && store.loaded.is_some_and(|loaded| loaded.orders)
+            && !store.orders.iter().any(|order| {
+                order.side == self.side
+                    && !matches!(order.status, Closed | Canceled)
+                    && is_loss_stop_for(&order_of(order), &self.symbol, guards)
+            })
+    }
+
+    /// This box's own placement, its answer lost with nothing to name it by, where a second stop
+    /// could not open a position.
+    fn lost(&self, venue: &str) -> bool {
+        self.restored.is_none()
+            && self.uncorrelated()
+            && matches!(self.write, Pending::Place { filled: false })
+            && enforces_reduce_only(venue, &self.symbol)
+    }
+
+    /// When the venue can no longer be about to take the write.
+    fn answer_bound(&self) -> f64 {
+        self.since + WRITE_ANSWER.as_millis() as f64
+    }
+
+    /// A placement of this box's own whose answer named nothing (Bybit, on a lost answer) ends on
+    /// the same evidence, from an orders list asked for only after its answer bound: it did not
+    /// land, and holding on would leave the position without a stop until it closed.
+    fn lost_gone(&self, store: &AlgoStore) -> bool {
+        use engine::OrderStatus::{Canceled, Closed};
+        let guards = guarded(self.side);
+        self.lost(&store.venue)
+            && store
+                .loaded
+                .is_some_and(|loaded| loaded.orders && !loaded.orders_stale)
+            && store
+                .account_orders_read_at
+                .is_some_and(|asked| asked >= self.answer_bound())
             && !store.orders.iter().any(|order| {
                 order.side == self.side
                     && !matches!(order.status, Closed | Canceled)
@@ -1115,7 +1173,7 @@ impl Unresolved {
         self.ids.contains(&fill.order_id) && fill.symbol == self.symbol && fill.side == self.side
     }
 
-    /// Whether its outcome has no id or tag to correlate a row to, so only a restart or move ends it.
+    /// Whether its outcome has no id or tag to correlate a row to.
     fn uncorrelated(&self) -> bool {
         self.ids.is_empty() && self.tag.is_none()
     }
@@ -1195,7 +1253,7 @@ fn settle_shown(
     held.retain(now, |placement| {
         match placement.learn_tagged_ids(store).reconciled(store) {
             None => {
-                let gone = placement.restored_gone(store, now);
+                let gone = placement.restored_gone(store, now) || placement.lost_gone(store);
                 if gone {
                     settled.missed.extend(placement.missed());
                 }
@@ -1314,6 +1372,8 @@ impl Resident {
             stopped,
             policy: None,
             delivered: false,
+            lost_asked_at: f64::NEG_INFINITY,
+            mode_only: None,
             maintainer: MaintainerState::arriving_by_id(),
             rechecks: BTreeMap::new(),
             planned_held: BTreeSet::new(),
@@ -1351,6 +1411,7 @@ impl Resident {
     fn would_write(&self) -> bool {
         !self.stopped.get()
             && self.delivered
+            && self.mode_only.is_none()
             && (self.gate.may_write)()
             && !(self.held_live)().writing
     }
@@ -1381,6 +1442,16 @@ impl Resident {
     }
 
     fn deliver(&mut self, delivery: &Delivery) {
+        if delivery.mode_only {
+            let known = self.policy.as_ref().map(|policy| policy.revision);
+            if known.is_none_or(|known| known < delivery.revision) {
+                self.mode_only = self.mode_only.max(Some(delivery.revision));
+            }
+            return;
+        }
+        self.mode_only = self
+            .mode_only
+            .filter(|revision| *revision > delivery.revision);
         self.delivered = true;
         let idless = self
             .held()
@@ -1798,7 +1869,8 @@ impl Resident {
         if change.orders
             || change.positions
             || change.resync
-            || (change.orders_read && self.maintainer.has_blofin_stop_slot_hold())
+            || (change.orders_read
+                && (self.maintainer.has_blofin_stop_slot_hold() || !self.lost_stops().is_empty()))
         {
             return true;
         }
@@ -1860,6 +1932,9 @@ impl Resident {
         if writer == Writer::Resident && std::mem::take(&mut self.client_may_write) {
             self.settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
         }
+        if writer == Writer::Resident {
+            self.ask_for_lost_stops();
+        }
         if writer != Writer::Resident || !(woken || became || settled.group_filled) {
             return;
         }
@@ -1890,6 +1965,46 @@ impl Resident {
         policy.state.take_owned_changes();
         policy.state.take_ownership_reads();
         self.policy = Some(policy);
+    }
+
+    /// The symbols whose stop was lost (`Unresolved::lost`), with when each may be looked for.
+    fn lost_stops(&self) -> Vec<(String, f64)> {
+        let venue = self.port.store().venue.clone();
+        self.held()
+            .values()
+            .filter(|held| held.lost(&venue))
+            .map(|held| (held.symbol.clone(), held.answer_bound()))
+            .collect()
+    }
+
+    /// Asks the venue for the orders `lost_gone` waits on: no engine lists them again by itself.
+    fn ask_for_lost_stops(&mut self) {
+        let lost = self.lost_stops();
+        let Some(first) = lost.iter().map(|(_, at)| *at).reduce(f64::min) else {
+            return;
+        };
+        let now = executor::now_ms();
+        let due = first.max(self.lost_asked_at + LOST_REASK_MS);
+        if now < due {
+            self.rechecks.insert(LOST_RECHECK.to_owned(), due);
+            return;
+        }
+        self.lost_asked_at = now;
+        let mut symbols: Vec<String> = lost
+            .into_iter()
+            .filter(|(_, at)| *at <= now)
+            .map(|(symbol, _)| symbol)
+            .collect();
+        symbols.dedup();
+        // queued as it is made; what it proves shows in the store, and a failed one is asked again
+        drop(self.port.command(Command::Venue {
+            command: self.port.next_command_id(),
+            action: VenueAction::RefreshOrders {
+                symbols: Some(symbols),
+            },
+        }));
+        self.rechecks
+            .insert(LOST_RECHECK.to_owned(), now + LOST_REASK_MS);
     }
 
     /// Holds `key`'s side. With no id or tag to correlate, the side stays the client's, so it is

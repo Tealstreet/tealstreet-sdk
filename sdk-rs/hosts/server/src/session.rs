@@ -1582,9 +1582,7 @@ impl Session {
                 if !authenticated {
                     return Err(Close::Policy("Unauthenticated risk policy rejected"));
                 }
-                if text.len() <= 4_096 {
-                    self.deliver_risk_policy(policy);
-                }
+                self.deliver_risk_policy(policy);
             }
             Inbound::Msg(msg) => {
                 if msg.op == "set-publish-interval" {
@@ -2437,11 +2435,13 @@ impl Session {
             || joined.admitted_mode != envelope::AccountSigningMode::Delegated
             || joined.account.delegated().is_none()
             || !joined.account.running.io_allowed()
+            // an equal one is news: the settings route never raises the revision for an exclusion
+            // or an ownership change
             || joined
                 .account
                 .running
                 .automation_risk_policy()
-                .is_some_and(|(reported, _)| reported >= policy.revision)
+                .is_some_and(|(reported, _)| reported > policy.revision)
             || self.pending_verifications.contains_key(name)
             || self.moved_by_drain()
             || !joined.out.order_binding(policy.instance_id.as_deref())
@@ -2455,11 +2455,7 @@ impl Session {
         }
         joined
             .account
-            .deliver_risk_policy(crate::resident_auto_stop::Delivery {
-                revision: policy.revision,
-                mode: policy.mode,
-                ..Default::default()
-            });
+            .deliver_risk_policy(policy.delivery(&joined.account.name));
     }
 
     async fn msg(&mut self, msg: AccountMsg) {

@@ -1069,10 +1069,10 @@ impl Account {
         holders.retention.is_some() || holders.by_id.values().any(Option::is_none)
     }
 
-    /// TEAL-835: the one ingress for a client's risk policy; TEAL-656 wires its message here.
+    /// TEAL-835: the one ingress for a client's risk policy; the session's `risk.policy` lands here.
     /// The revision is published to the account before the algo host reads it, so a resident
     /// round on an older one stops before its next write. False when no algo host reads it.
-    pub fn deliver_risk_policy(&self, delivery: crate::resident_auto_stop::Delivery) -> bool {
+    pub fn deliver_risk_policy(&self, mut delivery: crate::resident_auto_stop::Delivery) -> bool {
         {
             // under the holders lock, as the resident gate admits: a write on an older revision
             // is queued wholly before this one is published, or refused
@@ -1080,6 +1080,7 @@ impl Account {
             let _holders = self.holders.lock();
             self.running
                 .report_risk_policy(delivery.revision, delivery.mode["enabled"] == true);
+            delivery.transit = Some(self.running.risk_transit());
         }
         self.algos.as_ref().is_some_and(|algos| {
             algos
@@ -1350,8 +1351,8 @@ fn resident_authority(signing: &Arc<AccountSigner>) -> crate::algos::ResidentAut
 /// Runs `take` while the resident may send on `revision`: the account is still the registry's
 /// current entry, its holders not disposed, no live client writes Auto SL (TEAL-838: one standing
 /// down does not), no maintaining client held it since `maintaining` (the count the resident's
-/// settle check read, #4464 review J2) and no newer
-/// revision was delivered. It runs under the registry's `accounts` lock, then the account's holders lock, the
+/// settle check read, #4464 review J2), no newer revision was delivered and no delivery, a
+/// trader's claim at the same revision included, still waits for the resident. It runs under the registry's `accounts` lock, then the account's holders lock, the
 /// order `stop` and a return to the browser take them, so none of those lands between the checks
 /// and what `take` holds (the resident signer or a signing lease, under the signer lock last).
 fn resident_may_send<T>(
@@ -1370,6 +1371,7 @@ fn resident_may_send<T>(
         || holders.client_writes_auto_stop()
         || holders.maintaining_holds > maintaining
         || account.running.risk_revision() > revision
+        || account.running.risk_policy_in_transit()
     {
         return None;
     }

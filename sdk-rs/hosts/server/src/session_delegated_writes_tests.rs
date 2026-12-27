@@ -1065,6 +1065,24 @@ async fn risk_policy_delivery_requires_the_current_delegated_registration() {
                 .expect("the registration delivers to its existing algo host");
             assert_eq!(delivery.mode, json!({"enabled":true,"autoStopLoss":true}));
 
+            assert!(delivery.mode_only, "it carried no records");
+            let whole = json!({"t":"risk.policy","d":{
+                "accountName":"synthetic-main","revision":4,
+                "mode":{"enabled":true,"autoStopLoss":true},
+                "plannedStops":{},"frozen":{},"owned":{},
+                "excluded":{"synthetic-main":{"BTCUSDT":{"long":true}}},
+                "addedLater":1
+            }});
+            session.handle(&whole.to_string()).await.unwrap();
+            let delivery = std::iter::from_fn(|| inbox.try_recv().ok())
+                .find_map(|input| match input {
+                    crate::algos::AlgoInput::RiskPolicy(delivery) => Some(delivery),
+                    _ => None,
+                })
+                .expect("an exclusion saved at the same revision is delivered");
+            assert!(!delivery.mode_only);
+            assert_eq!(delivery.excluded, whole["d"]["excluded"]);
+
             session
                 .handle(&frame("synthetic-main", None, 3))
                 .await
@@ -1075,6 +1093,124 @@ async fn risk_policy_delivery_requires_the_current_delegated_registration() {
                     .any(|input| matches!(input, crate::algos::AlgoInput::RiskPolicy(_)))
             );
             registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// The resident reads only the reporting account's rows, under the name it runs as.
+#[test]
+fn a_report_is_filed_under_the_residents_name() {
+    let report = |owned: Value| -> envelope::RiskPolicy {
+        serde_json::from_value(json!({
+            "accountName": "phone label", "revision": 7, "mode": {"enabled": true},
+            "plannedStops": {"phone label": {"BTCUSDT": {"long": 59000}}, "other": {}},
+            "frozen": {"other": {"BTCUSDT": {}}},
+            "excluded": {"phone label": {"BTCUSDT": {"long": true}}, "other": {"X": {}}},
+            "owned": owned,
+        }))
+        .unwrap()
+    };
+    let delivery = report(json!({
+        "ids": {"phone label": {"auto-1": 5}, "other": {"theirs": 6}},
+        "holds": {"phone label": {"k": 1}}, "adoptFrom": 9,
+    }))
+    .delivery("main");
+    assert!(!delivery.mode_only);
+    assert_eq!(
+        delivery.planned_stops["main"]["BTCUSDT"].long,
+        Some(59_000.0)
+    );
+    assert_eq!(delivery.planned_stops.len(), 1);
+    assert_eq!(delivery.frozen, json!({}));
+    assert_eq!(
+        delivery.excluded,
+        json!({"main": {"BTCUSDT": {"long": true}}})
+    );
+    assert_eq!(
+        delivery.owned,
+        json!({"ids": {"main": {"auto-1": 5}}, "holds": {"main": {"k": 1}}, "adoptFrom": 9})
+    );
+    assert!(report(Value::Null).delivery("main").mode_only);
+}
+
+/// TEAL-656, the switch itself: a client's report on the socket starts the resident, which places
+/// the missing stop beside a page that stands down. Nothing is placed for an account whose client
+/// reported nothing, sent no records, excluded the side or still maintains it, nor on a report from a
+/// registration admitted as COSIGNED.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_clients_report_starts_the_server_run_auto_stop() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Whole,
+        Never,
+        ModeOnly,
+        Excluded,
+        PageMaintains,
+        Cosigned,
+    }
+    use Case::{Cosigned, Excluded, ModeOnly, Never, PageMaintains, Whole};
+    async fn placed(case: Case) -> usize {
+        let registry = crate::accounts::tests::registry();
+        let tape = Tape::default();
+        let writes = tape.writes.clone();
+        let (account, inbox) = delegated_account_with_algo_inbox(&registry, "A", "bybit", tape);
+        let gate = testing::resident_auto_stop_gate_on(&registry, &account);
+        let link = SignerLink::new(0, Arc::new(|_| false));
+        let account = testing::run_algos_with(account, link, inbox, None, gate);
+        let (mut session, _sent) =
+            joined_without_runtime_opt_in(registry.clone(), "A", account.clone()).await;
+        let mode = envelope::AccountSigningMode::Delegated;
+        account.note_auto_stop_stand_down(
+            session.socket,
+            "synthetic-main",
+            Some(case != PageMaintains),
+            mode,
+        );
+        if case == Cosigned {
+            session
+                .joined
+                .get_mut("synthetic-main")
+                .unwrap()
+                .admitted_mode = envelope::AccountSigningMode::Cosigned;
+        }
+        let mut report = json!({
+            "accountName": "synthetic-main", "revision": 1,
+            "mode": {
+                "enabled": true, "autoStopLoss": true, "bufferBps": 5,
+                "maxLoss": {"kind": "amount", "value": 1},
+            },
+        });
+        if case != ModeOnly {
+            for record in ["plannedStops", "frozen", "excluded", "owned"] {
+                report[record] = json!({});
+            }
+        }
+        if case == Excluded {
+            report["excluded"] =
+                json!({"synthetic-main": {"BTCUSDT": {"long": true, "short": true}}});
+        }
+        if case != Never {
+            let frame = json!({"t": "risk.policy", "d": report});
+            session.handle(&frame.to_string()).await.unwrap();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(6), async {
+            while writes.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let placed = writes.lock().unwrap().len();
+        registry.dispose(&account, Disposal::PageDisposed);
+        placed
+    }
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let cases = [Whole, Never, ModeOnly, Excluded, PageMaintains, Cosigned];
+            let runs = cases.map(|case| async move { (case, placed(case).await) });
+            for (case, placed) in futures_util::future::join_all(runs).await {
+                assert_eq!(placed, usize::from(case == Whole), "{case:?}");
+            }
         })
         .await;
 }

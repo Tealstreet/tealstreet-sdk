@@ -407,10 +407,17 @@ impl World {
             .sent
             .borrow()
             .iter()
-            .map(|command| match command {
-                Command::PlaceOrders { .. } => "place",
-                Command::CancelOrders { .. } | Command::CancelOrdersWithSymbols { .. } => "cancel",
-                _ => "amend",
+            .filter_map(|command| match command {
+                Command::PlaceOrders { .. } => Some("place"),
+                Command::CancelOrders { .. } | Command::CancelOrdersWithSymbols { .. } => {
+                    Some("cancel")
+                }
+                // a read, not a write
+                Command::Venue {
+                    action: VenueAction::RefreshOrders { .. },
+                    ..
+                } => None,
+                _ => Some("amend"),
             })
             .collect()
     }
@@ -7140,5 +7147,174 @@ async fn keeps_its_whole_stop_as_phemex_lists_it_beside_the_traders_sized_one() 
         clock.set(1_250_000.0 + step as f64 * 100_000.0);
         world.resident.round(true).await;
         assert_eq!(world.writes().len(), step + 2, "settled at its new price");
+    }
+}
+
+fn excluded_long(revision: u64) -> Delivery {
+    let mut delivery = delivery(revision, true);
+    delivery.excluded = json!({ ACCOUNT: { SYMBOL: { "long": true } } });
+    delivery
+}
+
+fn mode_only(revision: u64) -> Delivery {
+    Delivery {
+        mode_only: true,
+        ..delivery(revision, true)
+    }
+}
+
+// TEAL-656: a client that reports the mode without the records (the web build before it sends them)
+// starts nothing, since the resident would not know the trader's exclusions. The whole report does.
+#[tokio::test]
+async fn a_report_without_the_records_starts_no_resident() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.held.set(true);
+    world.stands_down.set(true);
+    world.resident.deliver(&mode_only(1));
+    world.resident.take_input(Input::Joined);
+    world.resident.round(true).await;
+    assert!(world.venue.sent.borrow().is_empty());
+    assert_eq!(world.writers(), vec![json!("client")], "the page writes");
+
+    world.held.set(false);
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    clock.set(1_010_000.0); // past the settle after a page that was told `client`
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1, "control: the same revision, whole");
+}
+
+// TEAL-656: an old build that saves a newer policy hands the account back to the clients, rather than
+// leaving them stood down for a resident that waits; an older or equal one changes nothing.
+#[tokio::test]
+async fn a_newer_report_without_the_records_hands_writing_to_the_clients() {
+    let mut world = world();
+    world.held.set(true);
+    world.stands_down.set(true);
+    world.resident.deliver(&delivery(2, true));
+    world.resident.deliver(&mode_only(2));
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    world.resident.deliver(&mode_only(3));
+    world.resident.round(true).await;
+    world.resident.deliver(&delivery(2, true));
+    world.resident.round(true).await;
+    assert_eq!(world.writers(), vec![json!("resident"), json!("client")]);
+    world.resident.deliver(&delivery(3, true));
+    world.resident.round(true).await;
+    assert_eq!(world.writers().last(), Some(&json!("resident")));
+}
+
+// TEAL-656: saving an exclusion never raises the policy's revision, so one at the same revision counts.
+#[tokio::test]
+async fn an_exclusion_at_the_same_revision_is_the_traders() {
+    for excludes in [false, true] {
+        let mut world = world();
+        world.resident.deliver(&delivery(1, true));
+        world.resident.deliver(&if excludes {
+            excluded_long(1)
+        } else {
+            delivery(1, true)
+        });
+        world.resident.round(true).await;
+        assert_eq!(world.placed().len(), usize::from(!excludes));
+    }
+}
+
+// TEAL-656: the resident cannot save the max loss it froze, so a page's newer settings never carry it.
+// The stop stays priced from the trade's own balance, not from the one at the delivery.
+#[tokio::test]
+async fn a_newer_delivery_keeps_the_max_loss_the_resident_froze() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.resident.deliver(&percent_delivery(1, json!({})));
+    world.resident.round(true).await;
+    assert_eq!(frozen_value(&world.resident), Some(100.0));
+    let price = world.placed()[0].trigger_price.unwrap();
+    let mut row = full_stop_at("auto-1", price);
+    row.extra = None;
+    rest(&world, vec![row]);
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .balance
+        .as_mut()
+        .unwrap()
+        .total = 20_000.0;
+    world.resident.deliver(&percent_delivery(2, json!({})));
+    assert_eq!(frozen_value(&world.resident), Some(100.0));
+    for at in [1_100_000.0, 1_200_000.0] {
+        clock.set(at);
+        world.resident.round(true).await;
+    }
+    assert_eq!(world.writes(), vec!["place"], "its stop is not moved away");
+
+    // a page's own record of the trade still wins, and Auto SL off ends it
+    world.resident.deliver(&frozen_long(3));
+    assert_eq!(frozen_value(&world.resident), Some(25.0));
+    let mut off = world_frozen().await;
+    off.resident.deliver(&delivery(2, false));
+    off.resident.deliver(&percent_delivery(3, json!({})));
+    assert_eq!(frozen_value(&off.resident), None);
+}
+
+async fn world_frozen() -> World {
+    let mut world = world();
+    world.resident.deliver(&percent_delivery(1, json!({})));
+    world.resident.round(true).await;
+    assert_eq!(frozen_value(&world.resident), Some(100.0));
+    world
+}
+
+// TEAL-871: on a venue that keeps no tag (Bybit), a stop whose answer was lost frees its side once an
+// orders list asked for after the answer's 60 s shows no stop there. An earlier or stale list, or any
+// stop resting on the side, keeps it held.
+#[tokio::test]
+async fn an_untagged_lost_placement_is_tried_again_once_a_later_list_shows_no_stop() {
+    let sent_at = 1_000_000.0;
+    for (asked, stale, resting, placed) in [
+        (Some(sent_at + 60_000.0), false, false, 2),
+        (Some(sent_at + 59_999.0), false, false, 1),
+        (None, false, false, 1),
+        (Some(sent_at + 60_000.0), true, false, 1),
+        (Some(sent_at + 60_000.0), false, true, 1),
+    ] {
+        let clock = ClockGuard::at(sent_at);
+        let mut world = world();
+        *world.venue.answer.borrow_mut() = Some(unknown_answer());
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        assert_eq!(world.placed().len(), 1);
+        let asks = |world: &World| {
+            let sent = world.venue.sent.borrow();
+            let asked = |command: &&Command| {
+                matches!(command, Command::Venue { action: VenueAction::RefreshOrders { symbols }, .. }
+                    if symbols.as_deref().is_some_and(|symbols| symbols == [SYMBOL]))
+            };
+            sent.iter().filter(asked).count()
+        };
+        for (at, asked) in [(59_999.0, 0), (60_000.0, 1), (89_999.0, 1), (90_000.0, 2)] {
+            clock.set(sent_at + at);
+            world.resident.round(true).await;
+            assert_eq!(asks(&world), asked, "{at} ms after the send");
+        }
+        assert_eq!(world.placed().len(), 1, "asking alone frees nothing");
+        clock.set(sent_at + 120_000.0);
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.account_orders_read_at = asked;
+            store.loaded.as_mut().unwrap().orders_stale = stale;
+            if resting {
+                store.orders.push(resting_stop("someone's"));
+            }
+        }
+        world.resident.round(true).await;
+        assert_eq!(
+            world.placed().len(),
+            placed,
+            "asked {asked:?} stale {stale} resting {resting}"
+        );
     }
 }

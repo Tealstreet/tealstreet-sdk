@@ -1044,10 +1044,6 @@ A failed stop placement sends `risk.autoStop.failed` once per side through the e
 outbox (TEAL-984; DESIGN "Resident Auto SL" -> Risk events); build risk events only
 through `host_notify::risk_event`, never a second envelope.
 Its decisions are the crate's; change policy in the crate (TS
-parity), never here. It is inert until TEAL-656 delivers a risk policy. **Do not ship TEAL-656**
-before the auto stop caller-id tag on every venue (it is sent only where the adapter keeps it on
-a stop; TEAL-871 stays open for the rest), TEAL-648 recording of resident stops and clients saving
-`auto-stop-owned` (TEAL-918) land; the box's fences for TEAL-872..875 and TEAL-898 and the TEAL-838
-stand-down are in place. #4425, which delivers it, is
-gated on them. Until then the resident and a page can both act on one side (DESIGN lists what
-each fences).
+parity), never here. A client starts it by reporting its whole risk policy (`risk.policy`, DESIGN
+"Hosted risk policy delivery"): a report without the exclusion, ownership, frozen and planned
+records never does. The settings route raises no revision for those records, so never drop an equal one.

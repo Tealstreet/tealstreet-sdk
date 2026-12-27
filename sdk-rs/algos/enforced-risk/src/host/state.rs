@@ -650,7 +650,9 @@ impl AutoStopState {
     }
 
     /// The stored frozen max loss changed (`trade.enforcedRiskAutoStopFrozen`): replaced whole, but for a
-    /// record a resident knows ended, which these settings only still carry (TEAL-1071).
+    /// record a resident knows ended, which these settings only still carry (TEAL-1071), and one it froze
+    /// itself, which they never had: it cannot save, so a delivery without it is no word on that trade.
+    /// Set `mode` first: Auto SL off ends every one.
     pub fn set_frozen_max_loss(&mut self, frozen: &Value) {
         let frozen = if frozen.is_object() {
             frozen.clone()
@@ -666,6 +668,27 @@ impl AutoStopState {
                 let held = frozen_record(&ours, account, symbol, side).cloned();
                 self.write_frozen(account, symbol, side, held);
                 self.ended_trades.insert(key);
+            }
+        }
+        if self.resident && self.mode.enabled && self.mode.auto_stop_loss {
+            self.keep_own_frozen(&ours, &before);
+        }
+    }
+
+    /// Puts back each open trade's record in `ours` that neither the settings `before` nor those now have.
+    fn keep_own_frozen(&mut self, ours: &Value, before: &Value) {
+        for (account, symbols) in object(Some(ours)).into_iter().flatten() {
+            for (symbol, sides) in object(Some(symbols)).into_iter().flatten() {
+                for side in ["long", "short"] {
+                    let Some(record) = sides.get(side).filter(|record| !is_resting(record)) else {
+                        continue;
+                    };
+                    let stated =
+                        |settings| frozen_record(settings, account, symbol, side).is_some();
+                    if !stated(before) && !stated(&self.delivered_frozen) {
+                        self.write_frozen(account, symbol, side, Some(record.clone()));
+                    }
+                }
             }
         }
     }

@@ -239,13 +239,65 @@ pub struct ApplySettings {
     pub instance_id: Option<String>,
 }
 
+/// A client's risk policy report. `mode` alone serves the automated-opening gate; the resident's
+/// Auto SL also needs every record, each `{}` when empty (`RiskPolicy::delivery`).
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct RiskPolicy {
     pub account_name: String,
     pub instance_id: Option<String>,
     pub revision: u64,
     pub mode: Value,
+    #[serde(default)]
+    pub planned_stops: Value,
+    #[serde(default)]
+    pub frozen: Value,
+    #[serde(default)]
+    pub excluded: Value,
+    #[serde(default)]
+    pub owned: Value,
+}
+
+impl RiskPolicy {
+    /// What the resident reads: only this account's rows, filed under the name it runs as, since a
+    /// second device may label the same venue account differently.
+    pub fn delivery(&self, resident: &str) -> crate::resident_auto_stop::Delivery {
+        let row = |record: &Value| match record.get(&self.account_name) {
+            Some(row) => json!({ resident: row }),
+            None => json!({}),
+        };
+        let planned = row(&self.planned_stops);
+        let planned_stops = serde_json::from_value(planned).ok();
+        let mode_only = planned_stops.is_none()
+            || [
+                &self.planned_stops,
+                &self.frozen,
+                &self.excluded,
+                &self.owned,
+            ]
+            .iter()
+            .any(|record| !record.is_object());
+        // the ownership record is maps by account, beside a few members of its own
+        let owned = self.owned.as_object().into_iter().flatten();
+        let owned = owned.map(|(key, member)| {
+            let member = if member.is_object() {
+                row(member)
+            } else {
+                member.clone()
+            };
+            (key.clone(), member)
+        });
+        crate::resident_auto_stop::Delivery {
+            revision: self.revision,
+            mode: self.mode.clone(),
+            planned_stops: planned_stops.unwrap_or_default(),
+            frozen: row(&self.frozen),
+            excluded: row(&self.excluded),
+            owned: Value::Object(owned.collect()),
+            mode_only,
+            transit: None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
