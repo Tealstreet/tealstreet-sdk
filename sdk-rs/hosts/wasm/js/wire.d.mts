@@ -42,6 +42,7 @@ export const SECTION: {
   PUBLIC_MESSAGE_HANDLER_STATS: 34;
   REQUEST_STATS: 35;
   ORDERS_READ_TOKEN: 36;
+  OPTION_TICKERS: 37;
 };
 export const NONE: number;
 export const TICKER_FIELDS: readonly [
@@ -308,6 +309,26 @@ export class Frame {
   /** Owned copies survive source transfer; identities remain lazily decoded. */
   tickers(owned?: boolean): TickerTable | undefined;
   tickerDeltas(): Float64Array | undefined;
+  optionTickers(): Array<[number, {
+    markIv: number | null;
+    bidIv: number | null;
+    askIv: number | null;
+    bidSize: number | null;
+    askSize: number | null;
+    underlyingPrice: number | null;
+    forwardPrice: number | null;
+    minPrice: number | null;
+    maxPrice: number | null;
+    greeks: {
+      delta: number | null;
+      gamma: number | null;
+      theta: number | null;
+      vega: number | null;
+      rho: number | null;
+      convention: 'unmeasured' | 'bsQuote' | 'paPremium';
+      units: string;
+    } | null;
+  }]> | undefined;
   messageHandlerStats(): MessageHandlerStatsTable | undefined;
   publicMessageHandlerStats(): MessageHandlerStatsTable | undefined;
   tickerObservations(): Float64Array | undefined;
