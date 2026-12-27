@@ -17,6 +17,14 @@ happen in later TEAL-657 rows.
 | `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`gateCliAlgoStart` and its book)                            |
 | `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`    |
 
+`spike/` is not a port: spike triggers (TEAL-750, `docs/plans/SPIKE_TRIGGERS_v1.md` in the monorepo)
+have no TypeScript, so its functional tests are the spec and the parity oracle does not cover it.
+`SpikeEngine` is a step machine every host drives (the page and the CLI through the wasm, the
+DELEGATED resident natively): it watches last prices, claims a firing (`Step::Record`) and sends
+nothing until the host reports the claim landed, then plans one order at a time for the host's own
+gated write path. A `close` after a market order waits until the position the host shows has moved.
+Nothing hosts it yet; the wasm export and the resident's `SpikeFactory` are later phases.
+
 `host::lease_key` derives the key a venue account's automation lease is held under (TEAL-750), byte
 for byte what the web's `autoStopLeaseKey` returns, so a page, the CLI and the resident contend for
 one key. Its tests pin keys the TypeScript produced. The TypeScript copy goes when the web calls this.
@@ -155,6 +163,12 @@ closed and reopened too fast to be seen flat still keeps the old wait (TEAL-1063
 stop). Once a move lands its warning goes, and a stop still refused is warned about in its own words,
 kept on its backoff. A replacement with
 no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
+
+**Every pass waits for a refused move, not only the retry** (`move_holds`, TEAL-1176; the web's `moveRetries.held`). The
+stop whose move or resize was refused is left as it is until that move's own wait ends, while its warning stays; the side's
+other stops are still moved, and none stretches another's wait. A stop's price moves and resizes are held apart (`move_key`):
+a refused resize never holds back a price move. Hosts run a side's earliest `Event::RetryAfter`. A side with no stop is still sent one at once, and so is a tighter price, or a bigger size, once the
+position has grown since the refused one was asked. An opening's tighten never waits.
 
 **A side has one recheck, and its earliest wait wins** (`Event::RecheckAfter`, TEAL-1086). A host never lets a later one put off a
 nearer one, and nothing cancels it, since another wait may rest on it. In turn every pass, as it ends, asks again for the waits it may
@@ -319,8 +333,7 @@ without the walk when the walk cannot price the entries, and an opening the live
 The record is dropped only once the order list and the positions list are both loaded and up to date and show
 neither the entry nor a position: never while either is out of date, and never because time passed (TEAL-1099). An
 entry such a list missed is then still at its own stop when it shows again. A list can come up to date
-with no row changed, so a host that wakes only on rows runs a round then too (`both_lists_current`). The web still drops the record once
-the order list has been out of date for 15 s, and does not look at `positionsStale` here.
+with no row changed, so a host that wakes only on rows runs a round then too (`both_lists_current`). The web does the same.
 `host/flat_side_tests.rs` holds the cases, and `web.restingMaxLoss` replays them against the web: the balance
 moves, the entry is resized and repriced, positions go incomplete and the order list goes out of date (TEAL-1011).
 
@@ -328,7 +341,7 @@ moves, the entry is resized and repriced, positions go incomplete and the order 
 there or one at zero, and however long it lasts. Until the next current list an exclusion or a pending one stays, a stop
 the exchange may put back is still waited for, the side's own legs stay ours, its unprotected window stays open, no
 leftover stop is cancelled, and the resident keeps a held write and a side's "already told" mark (`proven_flat`). A
-position such a list does show still counts as open. The web's `sideOpen` does not look at `positionsStale` yet.
+position such a list does show still counts as open.
 
 The wait on an out-of-date order list, for everything but that record, is the web's (`staleOrdersWaited`): 15 s, counted apart while the
 private connection is up and down, and started over once by an outage that long or by a drop after a

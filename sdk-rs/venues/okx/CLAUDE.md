@@ -1,5 +1,23 @@
 # OKX agent notes
 
+The Business socket carries `orders-algo`. Its close and reopen invalidate the orders list.
+Hosted and LOCAL store frames report `businessInitialized` and `businessDisconnectCount`
+separately so order consumers can detect an outage while the Private socket stays up (TEAL-935).
+The counter includes closed open transports even when the host has no venue close code.
+Startup and order-bearing socket gaps hold the SDK freshness marker until each affected socket
+acknowledges its order topics and a subsequent census covers regular and algo orders.
+An acknowledgement timeout or a channel connection-limit termination prompts a managed reconnect.
+An unreadable algo page marks coverage incomplete and schedules a paced retry. A working order the
+private stream reports but cannot read (undecodable, or mapping to no order) does the same: the stream
+decodes row by row, holds coverage and asks for a census, as it does for a working row with no `instId`. Each unreadable working order is told once
+through `orders.unreadable`; a readable row or a committed census without it sends `orders.readable`.
+Iceberg, TWAP and chase algo rows (`unmodelled_algo`) are out of scope: skipped, never
+unreadable, and no census lists them; any other unknown type still holds coverage.
+A symbol-wide cancel on a stale list first reads that symbol's pending orders and algos from OKX,
+then cancels what the read lists (known rows by store id, so legs and brackets follow; others by
+native id). A refused, unreadable or timed-out read cancels nothing and fails `NotSent`, saying the
+orders may still be open (TEAL-935 review B). An uncovered census retains acknowledged order IDs for cancellation.
+
 OKX amend and algo edit acks answer the command and move no row; each burst gets a census at
 250 ms and a confirming one at 2 s (TEAL-226). See
 [`sdk-rs/venues/okx/README.md`](README.md#amend-acknowledgements-teal-226).

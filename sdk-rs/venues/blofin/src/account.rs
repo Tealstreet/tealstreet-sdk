@@ -2528,8 +2528,12 @@ impl Blofin {
                             .cloned(),
                     );
 
-                    self.account.balance_revision += 1;
                     self.commit_positions(cx, positions);
+                    // No wallet balance here: a first read still out must load it (TEAL-1133).
+                    if !cx.store.loaded().balance {
+                        return;
+                    }
+                    self.account.balance_revision += 1;
                     if malformed.is_empty() {
                         let mut balance = cx.store.balance().clone();
                         balance.used = round_usd(used);
@@ -2538,7 +2542,8 @@ impl Blofin {
                     }
                 }
             }
-            "account" => {
+            // Equity alone, without the margin in use: the first balance is the read's (TEAL-1133).
+            "account" if cx.store.loaded().balance => {
                 if let Ok(Data { data: row }) = serde_json::from_str::<Data<AccountRow>>(text) {
                     self.account.balance_revision += 1;
                     let mut balance = cx.store.balance().clone();

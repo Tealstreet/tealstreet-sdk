@@ -78,10 +78,12 @@ await exchange.cancelOrders([restingOrder]);
 assert.match(sentAction().type, /cancel/);
 assert.equal(tunnel.tokens.length, 1);
 
-// Asked to renew, it signs in again with a new token on the same socket.
+// Asked to renew, it signs in again with a new token on the same socket, before any order needs it.
 const { socket } = tunnel;
 socket!.receive({ type: 'rpc.auth', error: 'ExpiredSignature' });
 await new Promise((resolve) => setTimeout(resolve, 50));
+assert.equal(new Set(tunnel.tokens).size, 2, 'the renewal waited for an order');
+assert.deepEqual(tunnel.requests, []);
 await exchange.placeOrder({ ...limitBuy, price: 50_001 });
 sentAction();
 assert.equal(tunnel.socket, socket);
@@ -110,8 +112,11 @@ sentAction();
 // Out of reach, it fails unsent, and no order goes round the tunnel.
 tunnel.handle = undefined;
 const [third, fourth] = await Promise.all(['Early', 'Late'].map((name) => trader(client, name)));
+// The connection cut off above comes back after a random delay, and has sent nothing until the next order.
+while (tunnel.open.size === 0) await new Promise((resolve) => setTimeout(resolve, 100));
+assert.equal(tunnel.open.size, 1, 'the accounts do not share one connection');
 tunnel.unreachable = true;
-tunnel.socket!.close(1006);
+for (const connection of tunnel.open) connection.close(1006);
 const early = outcome(third.placeOrder(limitBuy));
 while (tunnel.failed.length < 4) await new Promise((resolve) => setTimeout(resolve, 100));
 assert.deepEqual(tunnel.failed, ['8443', '8443', '', '']);

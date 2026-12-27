@@ -442,6 +442,8 @@ const renewBeforeExpiry = async (howWebSocket: HOWWebSocket, getToken: () => Pro
         timer = setTimeout(() => resolve(''), AUTH_REPLY_TIMEOUT_MS);
       }),
     ]);
+    // From its own task: a request that found the session ready is sent before the session changes.
+    await sleep(0);
     // The socket may have closed, or reached the token's end, during that fetch.
     const isStillDue = howWebSocket.isRenewalDue() && howWebSocket.acceptedToken === previous;
     if (isStillDue && token && token !== previous && !isTokenExpired(token)) {
@@ -463,6 +465,9 @@ const renewBeforeExpiry = async (howWebSocket: HOWWebSocket, getToken: () => Pro
   }
   return howWebSocket.acceptedToken;
 };
+
+const renewOnce = (howWebSocket: HOWWebSocket, getToken: () => Promise<string>): Promise<string> =>
+  refreshBadAuthOnce(howWebSocket, () => renewBeforeExpiry(howWebSocket, getToken)).catch(() => '');
 
 function requestPacket(config: InternalAxiosRequestConfig, exact = false) {
   if (exact && (config.params !== undefined || (config.data !== undefined && typeof config.data !== 'string')))
@@ -832,6 +837,7 @@ const createAxiosHttpOverWebsocketAdapter = (
             }
             if (remainingTime() <= 0) throw createTimeoutError();
             howWebSocket.sendToken(authFrame(token));
+            howWebSocket.renew = () => void renewOnce(howWebSocket, getProxyToken);
           } catch (err: any) {
             if (err?.name === 'WebSocketNotReadyError' && retries < MAX_RETRIES) {
               // WebSocket closed between our check and send, wait for reconnect
@@ -858,11 +864,12 @@ const createAxiosHttpOverWebsocketAdapter = (
           }
         };
         await waitForConnection();
-        if (howWebSocket.isRenewalDue?.())
-          await awaitWithinDeadline(
-            // Whatever this leaves, the checks below decide whether the session can send.
-            refreshBadAuthOnce(howWebSocket, () => renewBeforeExpiry(howWebSocket, getProxyToken)).catch(() => ''),
-          );
+        if (howWebSocket.isRenewalDue?.()) {
+          const renewed = renewOnce(howWebSocket, getProxyToken);
+          // The current token serves while the new one is fetched; only the tunnel's answer is waited for.
+          // Whatever that leaves, the checks below decide whether the session can send.
+          if (howWebSocket.authState !== HOWWebSocketAuthState.Good) await awaitWithinDeadline(renewed);
+        }
 
         // IP-whitelisted connections are authenticated by TradeTunnel itself,
         // which sends rpc.auth success immediately after the WebSocket opens.

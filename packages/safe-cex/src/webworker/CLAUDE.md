@@ -344,6 +344,16 @@ web controller's `startup_failed` latch stops only its own automatic reloads, no
 this; a successful load clears it. Every request after a failed start is answered
 `notSent` (`failedWorker`), because the page's own timer is 121 s.
 
+**A Rust start's 120 s count from the last NEW read that finished** (TEAL-119,
+`transport/readProgress.ts`), so a slow link that keeps loading keeps its engine. Only a
+2xx body read to its end counts, and each read counts once: a poll that repeats, or a
+retry signed again, is not progress. All attempts together end at 10 minutes
+(`RUST_START_CAP_MS`) in the final error, and no attempt starts without 120 s left. A dead
+link therefore gets four attempts and the final error at about 550 s.
+
+Both start messages carry a `code` beside `forceToast`: `start.retrying` on each retry
+warning, `start.gave_up` on the final error. The web matches these exact strings.
+
 **The `try` deliberately spans the WHOLE of `start()`, not just
 `_exchange.start()`.** Half of startup runs before the exchange exists — the
 registry lookup, the dynamic `loader()` chunk fetch, the constructor,
