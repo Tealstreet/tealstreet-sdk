@@ -11,7 +11,7 @@ use crate::cli_gate::{
     CliOrder, CliScene, Gated, RunningChase, RunningTwap, SettingsRead, cli_algo_start,
     cli_governed_account, gate_cli_algo_start,
 };
-use crate::host::state::AutoStopState;
+use crate::host::state::{AutoStopState, HostPosition};
 use crate::port::{StoreExtras, TradeRead, read_trade};
 use crate::reservations::{Reservations, no_reservations};
 use crate::types::{Order, OrderSide, PerSide, Position};
@@ -153,7 +153,7 @@ pub fn admit_order(input: &Wire, auto_stop: Option<&mut AutoStopHost>) -> Res<Wi
 
 /// `cliAlgoStart`: an algo start as cli-core's `gateCliAlgoStart` decides it. `trade` null is an
 /// unlisted market. `auto_stop` is the maintainer's state where the process runs one.
-pub fn algo_start(input: &Wire, auto_stop: Option<&AutoStopState>) -> Res<Wire> {
+pub fn algo_start(input: &Wire, auto_stop: Option<(&AutoStopState, &[HostPosition])>) -> Res<Wire> {
     let base = base_of(input)?;
     let start: CliAlgoStartInput = input.get("input").read()?;
     let trade = match input.opt("trade").filter(|trade| !trade.is_null()) {

@@ -52,7 +52,23 @@ Usage is in [`README.md`](README.md).
 - **`current` is the only word on whether an account's data is fresh** (`updateCurrent`, TEAL-1245): the
   store's own `positionsComplete` and `ordersStale`, on a snapshot of this connection with no frame
   missed or refused since. Removing the account turns it false for good, and `onCurrent` hears that too.
-  Never add a timer or a second definition: after a drop the store still calls its old rows complete.
+  Never add a second definition: after a drop the store still calls its old rows complete.
+- **A page that slept trusts nothing old** (`pulse.ts`, `noticeSleep`). A phone wakes with a socket that
+  still looks open. A gap is more than 10 s in which neither the client's 5 s tick nor a message ran, on
+  either clock; messages count, because a browser may run a hidden page's timers once a minute. Every
+  entry point asks first: tick, message, visibility, a call to the server, an order. The server socket is then
+  replaced, and a Flowstack session's order tunnel with it (up to 2 s later, for answers on their way).
+  `slept` stays until a frame of the new connection has prices, positions and orders. That is less than
+  `current` on purpose: a list the server can't complete must not keep a position from being closed.
+- **`RustEngineExchange.setAccountDataSource` refuses writes priced or sized from old data**
+  (`accountDataGate.ts` in safe-cex): only cancels and plain limits pass. It is asked again as the request
+  goes out, with a number that changes at each sleep, so an order prepared before one never follows it.
+  **Never ask it when an answer arrives** (the host's `beforeSend`, not `assertCurrent`): the order may rest
+  or have filled, and dropping the answer reports it `unknown`.
+  **A write that has begun must finish.** The host stops asking once a command's first write is out, because
+  some venues send an entry's stop, or an edit's new order, as a later request. Close-all and `setAllLeverage`
+  send their later parts through `finishWrite`; a host that places an entry's stop itself must too.
+  The source must not reconnect or call the host itself there. New order fields count as not plain.
 - **A Hyperliquid key is checked with `userRole` before the engine is built** (`hyperliquidKeyCheck.ts`).
   The account checked is the one orders act for, `vault` before `applicationId`, as the engine picks it.
   Refuse only on an answer that settles it; anything else adds the account with `keyUnchecked`. The
