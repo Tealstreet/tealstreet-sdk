@@ -33,6 +33,8 @@ a host timer that wakes early is set again.
 - **A write that was not sent gets no extra time**: the host refuses it `notSent` once 20 s of wall
   time have passed, unless an earlier request of its command is already out.
 - Reads get nothing extra, so old account data is not taken for new.
+- **Only HTTP writes are covered.** No venue sends orders over a WebSocket today; one that does needs its
+  own handling, because nothing there tells the clock that an order is unanswered.
 
 Host time pushes call `Engine::sync_host_time(raw_now, utc_now)` through the
 WASM host. This updates only the per-engine protocol-clock fallback and signing

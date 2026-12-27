@@ -87,7 +87,7 @@ const routes = [
 let tunnelled: { socket: any; nonce: string } | undefined;
 for (const [index, { token, sent, hold, answer, grace }] of routes.entries()) {
   const client = openClient(token);
-  const exchange = await trader(client, `Trader ${index}`);
+  let exchange = await trader(client, `Trader ${index}`);
   hold();
   let result: Promise<string> | undefined;
   const start = async () => {
@@ -102,15 +102,35 @@ for (const [index, { token, sent, hold, answer, grace }] of routes.entries()) {
   answer();
   assert.equal(await result, 'accepted', `route ${index}: an answer that arrived was thrown away`);
 
+  // The guarantee: once the time runs out, the order is unknown and nothing is ever sent again.
+  const staysUnknown = async (count: number) => {
+    assert.equal(await result, 'unknown', `route ${index}`);
+    sleep(60_000);
+    await wait(500);
+    assert.equal(sent.length, count, `route ${index}: an order without an answer was sent again`);
+  };
   hold();
   await start();
-  const count = sent.length;
+  let count = sent.length;
   sleep(60_000);
   const woke = realNow();
   assert.equal(await result, 'unknown', `route ${index}`);
   const waited = realNow() - woke;
   assert(waited > grace - 500 && waited < grace + 2_000, `route ${index}: waited ${waited} ms for an answer`);
-  assert.equal(sent.length, count, 'an order without an answer was sent again');
+  await staysUnknown(count);
+
+  // A device that keeps falling asleep gets three extensions, not one after another forever.
+  // Another account, since the unknown order holds back new ones on the first.
+  exchange = await trader(client, `Trader ${index} again`);
+  hold();
+  await start();
+  count = sent.length;
+  for (let slept = 0; slept < 4; slept++) {
+    sleep(60_000);
+    await wait();
+  }
+  assert.equal(await Promise.race([result, wait(1_000)]), 'unknown', `route ${index}: still waiting after four sleeps`);
+  await staysUnknown(count);
   client.close();
 }
 console.log(

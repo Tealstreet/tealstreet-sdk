@@ -1861,6 +1861,8 @@ export class EngineHost {
         break;
       }
       case 'wsSend':
+        // No venue sends orders here. One that did would need its own `transport.awaitAnswer` handling:
+        // only HTTP writes keep their answer when the device sleeps (TEAL-1280).
         try {
           const socket = this.sockets.get(action.socket);
           if (socket) {
