@@ -17,7 +17,6 @@ env:
   HUSKY: '0'
   TURBO_TELEMETRY_DISABLED: '1'
   TURBO_CACHE: 'local:rw'
-  DISABLE_SENTRY_SOURCEMAP_UPLOAD: 'true'
 
 # This repository is public and NX is private. A job either checks out NX through the nx-candidate action and
 # saves, uploads and prints nothing of it, or (wasm) never has NX or its key and may share what it builds.
@@ -344,6 +343,9 @@ jobs:
       (needs.wasm.result == 'skipped' && needs.base.outputs.wasm-source != 'shared')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    # Only here: the shards run Vitest without Turbo, which used to strip this, and it breaks a web test.
+    env:
+      DISABLE_SENTRY_SOURCEMAP_UPLOAD: 'true'
     steps:
       - id: gate
         uses: actions/checkout@v7
