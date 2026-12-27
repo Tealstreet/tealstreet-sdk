@@ -465,14 +465,14 @@ the book, so the maintainer, the opening decision and a pending side's verdict a
 - **No currency, that balance not readable:** the saved number is not priced. A percentage waits (`waits_for_balance`); a
   fixed max loss prices the side itself and loosens nothing.
 
-**Rust only until the web has it (TEAL-1162):** where only the saved number has a stop, none is placed farther than the
+Where only the saved number has a stop, none is placed farther than the
 last price auto stop loss wrote for that trade, though that stop was cancelled. With the market past that price none is placed, it is said,
 and the side is looked at again every 10 s. The price is kept with the trade's record (`Watch::last_stop`), so it ends with the trade and goes
 with `trade_memory` to a rebuilt engine. It is
 memory: a host that restarts with no stop resting prices the next one from the saved max loss and the current list.
 
-`web.savedMaxLoss` draws all of it but that last rule: a coin's row that goes and comes, records in each currency or
-none, and prices no stop fits.
+`web.savedMaxLoss` draws all of it: a coin's row that goes and comes, records in each currency or none, prices no stop
+fits, and a stop that is gone. The CLI's orders and algo starts (`cli_gate.rs`) read a saved max loss by the same rule.
 
 ### Auto SL resize amounts
 

@@ -262,7 +262,7 @@ impl AutoStopState {
             })
     }
 
-    /// Rust only until the web has it (TEAL-1162): where auto stop loss's own nearest stop for the open trade
+    /// TS: noteOwnStopPrice (TEAL-1162). Where auto stop loss's own nearest stop for the open trade
     /// rests, or was last written. It lives with the trade's record, so it ends with the trade.
     pub(super) fn note_own_stop_price(
         &mut self,

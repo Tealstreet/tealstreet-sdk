@@ -392,7 +392,7 @@ fn the_next_trade_saves_its_currency() {
     assert_eq!(coin.record()["currency"], "BTC");
 }
 
-// Rust only until the web has it (TEAL-1162): the stop is cancelled while only the saved number gives a price
+// TEAL-1162: the stop is cancelled while only the saved number gives a price
 #[test]
 fn a_cancelled_stop_is_never_placed_again_farther_than_the_last_one() {
     let mut coin = past(100.0, 0.01);

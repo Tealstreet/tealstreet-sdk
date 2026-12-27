@@ -1490,9 +1490,8 @@ const SCRIPTS = {
 /** These list a resting entry's stop with no `parentId`. */
 const UNNAMED_STOP_VENUES = ['kucoin', 'hyperliquid'];
 /**
- * A coin's balance goes missing, comes back or is dollars again, and the price moves until no stop fits. The side's own
- * stop only moves nearer from here: where one is cancelled the crate holds the next to the last price written, which the
- * web does not yet (TEAL-1162).
+ * A coin's balance goes missing, comes back or is dollars again, the price moves until no stop fits, and the side's own
+ * stop goes: the next is no farther than the last price written (TEAL-1162).
  */
 const SAVED_MAX_LOSS_KINDS = [
   'frame',
@@ -1504,6 +1503,8 @@ const SAVED_MAX_LOSS_KINDS = [
   'price',
   'price',
   'openNear',
+  'openBare',
+  'openBare',
   'addEntry',
 ];
 const CLOSED_TRADE_STEPS = [300, 1_000, 1_900, 2_100, 5_000, 15_500, 31_000, 61_000, 310_000];
