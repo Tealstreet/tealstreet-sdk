@@ -135,13 +135,12 @@ const ENTRY_POINTS: Readonly<Record<string, string>> = Object.freeze({
 
   // The CLI. Each of these prepares its payload with `prepareCliOrder`,
   // which is NOT listed — it rounds and validates, it does not send.
-  // At b861253bb3 (#3449), buy/sell still send in BaseBuySellCommand.submitOrders.
-  // d0e3206005e changed that send to captured placeOrder.call(exchange, order);
-  // the detector must recognize the call, and this real sender must stay listed.
-  'packages/cli-core/src/commands/trading/BaseBuySellCommand.ts': 'buy / sell through submitOrders',
+  // BaseBuySellCommand.ts was listed here; 5d9eb2ac6c moved its send to TradingBaseCommand.submitPreparedOrders.
+  // That send is a captured placeOrder.call(exchange, order), which the detector must recognize.
+  'packages/cli-core/src/commands/trading/TradingBaseCommand.ts': 'buy / sell / stop through submitPreparedOrders',
   'packages/cli-core/src/commands/trading/CloseCommand.ts': 'close',
   'packages/cli-core/src/commands/trading/ScaleCommand.ts': 'scale',
-  'packages/cli-core/src/commands/trading/StopCommand.ts': 'stop',
+  // StopCommand.ts was listed here; 5d9eb2ac6c moved its send to TradingBaseCommand.submitPreparedOrders.
   // TEAL-1171: be's stop placement moved out of BreakevenCommand.ts, which still sends its take profit.
   // It sends only an order `prepareCliOrder` prepared, or a price-only `updateOrder`.
   'packages/cli-core/src/order/moveStop.ts': 'be — the new stop, placed before any old one is cancelled',
@@ -204,8 +203,8 @@ const trackedFiles = (): readonly string[] =>
     .filter((file) => !file.startsWith('v2/'));
 
 describe('the set of order entry points is closed', () => {
-  it('recognizes the listed CLI buy/sell sender without the web host', () => {
-    const file = 'packages/cli-core/src/commands/trading/BaseBuySellCommand.ts';
+  it('recognizes the listed CLI buy/sell/stop sender without the web host', () => {
+    const file = 'packages/cli-core/src/commands/trading/TradingBaseCommand.ts';
     expect(file in ENTRY_POINTS).toBe(true);
     expect(
       placesAnOrder(withoutComments(readFileSync(path.join(REPO_ROOT, file), 'utf8'))),
@@ -296,7 +295,7 @@ describe('the set of order entry points is closed', () => {
     ]) {
       expect(placesAnOrder(source), source).toBe(false);
     }
-    const file = 'packages/cli-core/src/commands/trading/BaseBuySellCommand.ts';
+    const file = 'packages/cli-core/src/commands/trading/TradingBaseCommand.ts';
     const source = withoutComments(readFileSync(path.join(REPO_ROOT, file), 'utf8'));
     expect(placesAnOrder(source.replace('placeOrder.call(exchange, order)', 'Promise.resolve([])'))).toBe(false);
     expect(
