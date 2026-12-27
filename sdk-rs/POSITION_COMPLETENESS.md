@@ -22,7 +22,8 @@ not retain unrelated positions that a clean census proves closed.
 Zero contracts **and** zero notional close a row. A zero-contract row carrying
 notional, including an unknown/non-finite notional, remains visible and prevents
 completeness. Explicit closure code must clear both values. Completeness says
-nothing about price/PnL freshness or whether a read was issued after a write;
+nothing about price/PnL freshness, whether the private stream dropped since the census
+(`loaded.positionsStale`, see `README.md`) or whether a read was issued after a write;
 `readPositions` retains its separate generation and settle-time requirements.
 
 STATUS loaded bit 5 carries the proof through native snapshots, frame-fed

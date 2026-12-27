@@ -28,14 +28,17 @@ it('preserves legacy loaded categories while absent completeness never proves fl
   expect(store.loaded).not.toHaveProperty('positionsComplete');
 });
 
-it('reports stale orders only while they are loaded and marked', () => {
+it.each([
+  ['orders', 'ordersStale'],
+  ['positions', 'positionsStale'],
+] as const)('reports stale %s only while they are loaded and marked', (list, stale) => {
   const loaded = { markets: true, tickers: true, balance: true, orders: true, positions: true };
   const store = new FrameStore();
   store.ingest(frame(fixtures.ready), { snapshot: true });
-  store.apply(nativeFixture({ loaded: { ...loaded, ordersStale: true } }));
-  expect(store.loaded).toEqual({ ...loaded, ordersStale: true });
-  store.apply(nativeFixture({ loaded: { ...loaded, orders: false, ordersStale: true } }));
-  expect(store.loaded).toEqual({ ...loaded, orders: false });
+  store.apply(nativeFixture({ loaded: { ...loaded, [stale]: true } }));
+  expect(store.loaded).toEqual({ ...loaded, [stale]: true });
+  store.apply(nativeFixture({ loaded: { ...loaded, [list]: false, [stale]: true } }));
+  expect(store.loaded).toEqual({ ...loaded, [list]: false });
   store.apply(nativeFixture({ loaded }));
   expect(store.loaded).toEqual(loaded);
 });

@@ -11,10 +11,10 @@ mod parity {
 
 use parity::book;
 use parity::wire::{Wire, diff};
-use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView};
+use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView, lists_live};
 use safe_cex_enforced_risk::host::maintainer::{
-    Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
-    SidePass, StoreView, opening_on_its_way,
+    Action, AmountLimits, CorePricing, Event, MaintainerState, OrdersRead, PassContext, PassStep,
+    SendResult, SidePass, StoreView, opening_on_its_way, placement_amount_of,
 };
 use safe_cex_enforced_risk::host::messages::{self, RuntimeMessage};
 use safe_cex_enforced_risk::host::opening::{
@@ -32,7 +32,9 @@ use safe_cex_enforced_risk::types::{
     AutoStopOpening, BracketEntry, Candidate, GateMode, Market, Order, Position, PositionSide,
     WorkingEntry,
 };
-use safe_cex_enforced_risk::venues::{attached_stop_held_by, attaches_stop_on_resting};
+use safe_cex_enforced_risk::venues::{
+    attached_stop_held_by, attaches_stop_on_resting, cannot_amend_stops, is_coinbase_drb_perp,
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -43,7 +45,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 15] = [
+const FAMILIES: [&str; 19] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -53,14 +55,17 @@ const FAMILIES: [&str; 15] = [
     "web.autoStopWorded",
     "web.attachedStopVenues",
     "web.pastMaxLossAlone",
+    "web.placementAmountOf",
     "web.maintainer",
     "web.closedTrade",
     "web.restingEntryStop",
+    "web.restingMaxLoss",
+    "web.coinbase",
     "web.maintainerBooks",
     "web.blofinSlot",
     "web.coinbaseEntryStop",
+    "web.lateReplacement",
 ];
-const MAX_REPORTED_PER_FAMILY: usize = 5;
 
 fn side_of(wire: &Wire) -> PositionSide {
     wire.read()
@@ -366,20 +371,60 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
                     )),
                 ),
                 ("heldBy", Wire::of(&attached_stop_held_by(venue))),
+                ("cannotAmend", Wire::Bool(cannot_amend_stops(venue))),
+                (
+                    "drbPerp",
+                    Wire::Bool(is_coinbase_drb_perp("coinbase", input.get("symbol").str())),
+                ),
             ])
         }
         "web.pastMaxLossAlone" => Wire::Bool(past_max_loss_alone(
             &book::build(input.get("book")),
             side_of(input.get("side")),
         )),
+        "web.placementAmountOf" => placement_amount(input),
         "web.maintainer"
         | "web.restingEntryStop"
+        | "web.restingMaxLoss"
         | "web.maintainerBooks"
         | "web.blofinSlot"
+        | "web.lateReplacement"
+        | "web.coinbase"
         | "web.coinbaseEntryStop" => Replay::new(input).run(),
         "web.closedTrade" => Replay::new(input).run_closed_trade(input.get("notes")),
         _ => return None,
     })
+}
+
+fn placement_amount(input: &Wire) -> Wire {
+    let row = input.get("order");
+    let order: Order = row.read();
+    let native = row
+        .get("extra")
+        .opt("remainingNative")
+        .and_then(Wire::maybe_number);
+    let remaining_native = |_: &Order| native;
+    let view = StoreView {
+        exchange_name: "kraken",
+        orders: &[],
+        positions: &[],
+        positions_loaded: true,
+        balance_loaded: true,
+        positions_complete: true,
+        positions_requested_at: None,
+        positions_undated: 0,
+        private_live: true,
+        orders_loaded: true,
+        orders_stale: false,
+        positions_stale: false,
+        account_orders_read_at: None,
+        orders_read: &|_| OrdersRead::Pending,
+        market: None,
+        amount_limits: AmountLimits::default(),
+        live_book: None,
+        remaining_native: &remaining_native,
+    };
+    placement_amount_of(&view, &order, input.get("size").num()).map_or(Wire::Null, Wire::Num)
 }
 
 /// Which of a pass's entry points a replay step calls.
@@ -394,6 +439,8 @@ enum Timer {
     Debounce,
     Recheck(String),
     Retry(String),
+    /// A pass waiting on a pause or an orders read goes on.
+    Resume(String),
     PastLoss(String),
     /// The exchange's answer to a positions read.
     Answer(SideAsk, SidePosition),
@@ -401,12 +448,14 @@ enum Timer {
     Note,
 }
 
-/// The store beside its rows, as an event of `web.closedTrade` set it; `web.maintainer` never changes it.
+/// The store beside its rows, as an event of `web.closedTrade` or `web.restingMaxLoss` set it; `web.maintainer` never
+/// changes it.
 #[derive(Clone, Copy)]
 struct Loads {
     positions: bool,
     positions_complete: bool,
     orders_stale: bool,
+    positions_stale: bool,
     balance: bool,
     /// When the positions list was asked for; None until one is known.
     asked_at: Option<f64>,
@@ -452,6 +501,12 @@ struct Replay {
     seq: u64,
     sends: Vec<Wire>,
     warnings: Vec<Wire>,
+    /// Whether the oracle's engine proves an orders read (`proves`).
+    proves: bool,
+    /// Passes waiting between two sends, by side, each with the answer it goes on with.
+    waiting: BTreeMap<String, (SidePass, SendResult)>,
+    /// Sides a round reached while their pass waited: another pass follows it (TS `rerun`).
+    rerun: BTreeSet<String>,
     beside_take_profit: Vec<Wire>,
     loads: Loads,
     reads: VecDeque<Wire>,
@@ -490,11 +545,15 @@ impl Replay {
             seq: 0,
             sends: Vec::new(),
             warnings: Vec::new(),
+            proves: input.get("proves").is_true(),
+            waiting: BTreeMap::new(),
+            rerun: BTreeSet::new(),
             beside_take_profit: Vec::new(),
             loads: Loads {
                 positions: true,
                 positions_complete: true,
                 orders_stale: false,
+                positions_stale: false,
                 balance: true,
                 asked_at: None,
                 tables: 0,
@@ -584,6 +643,7 @@ impl Replay {
                 self.follow();
             } else {
                 self.loads.positions_complete = !event.opt("incomplete").is_some_and(Wire::is_true);
+                self.loads.orders_stale = event.opt("stale").is_some_and(Wire::is_true);
             }
             self.schedule();
         }
@@ -596,6 +656,7 @@ impl Replay {
             positions: loaded.get("positions").is_true(),
             positions_complete: loaded.get("positionsComplete").is_true(),
             orders_stale: loaded.get("ordersStale").is_true(),
+            positions_stale: loaded.get("positionsStale").is_true(),
             balance: loaded.get("balance").is_true(),
             asked_at: Some(T0 + store.get("askedAt").num()),
             tables: store.get("table").num() as u64,
@@ -615,7 +676,11 @@ impl Replay {
             positions_loaded: self.loads.positions,
             positions_complete: self.loads.positions_complete,
             balance_loaded: self.loads.balance,
-            live: self.loads.live && !self.loads.orders_stale,
+            live: lists_live(
+                self.loads.live,
+                self.loads.orders_stale,
+                self.loads.positions_stale,
+            ),
             positions_requested_at: self.loads.asked_at,
             positions_undated: self.loads.tables,
             has_market: &|symbol| symbol == SYMBOL,
@@ -700,6 +765,11 @@ impl Replay {
             match timer {
                 Timer::Debounce => self.round(),
                 Timer::Recheck(_) | Timer::Retry(_) | Timer::PastLoss(_) => self.schedule(),
+                Timer::Resume(k) => {
+                    let (mut pass, result) = self.waiting.remove(&k).expect("a waiting pass");
+                    let step = self.step(&mut pass, Step::Resolve(result));
+                    self.finish_all(VecDeque::from([(k, pass, step)]));
+                }
                 Timer::Answer(ask, answer) => {
                     if self.state.note_side_answer(ACCOUNT, &ask, answer) {
                         self.schedule();
@@ -743,28 +813,66 @@ impl Replay {
             T0 + self.now,
         );
         self.drain_events();
-        let mut applying = Vec::new();
+        let mut planned = Vec::new();
         for symbol in symbols {
-            for (side, name) in [(PositionSide::Long, "long"), (PositionSide::Short, "short")] {
+            for name in ["long", "short"] {
                 let k = format!("{}\u{0}{ACCOUNT}\u{0}{symbol}\u{0}{name}", self.owner);
-                let m = format!("{}\u{0}{k}", self.lifetime);
-                let mut pass = SidePass::new(ACCOUNT, &symbol, side, &k, &m);
-                if self.step(&mut pass, Step::Plan).is_none() {
-                    applying.push(pass);
+                if self.waiting.contains_key(&k) {
+                    self.rerun.insert(k);
+                    continue;
                 }
+                let mut pass = self.pass_on(&k);
+                let step = self.step(&mut pass, Step::Plan);
+                planned.push((k, pass, step));
             }
         }
         let mut pending = VecDeque::new();
-        for mut pass in applying {
-            if let Some(PassStep::Send(action)) = self.step(&mut pass, Step::Next) {
-                pending.push_back((pass, action));
-            }
+        for (k, mut pass, step) in planned {
+            let step = step.or_else(|| self.step(&mut pass, Step::Next));
+            pending.push_back((k, pass, step));
         }
-        while let Some((mut pass, action)) = pending.pop_front() {
-            let result = self.answer(&action);
-            if let Some(PassStep::Send(action)) = self.step(&mut pass, Step::Resolve(result)) {
-                pending.push_back((pass, action));
+        self.finish_all(pending);
+    }
+
+    fn pass_on(&self, k: &str) -> SidePass {
+        let parts: Vec<&str> = k.split('\u{0}').collect();
+        let side = if parts[3] == "long" {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        let m = format!("{}\u{0}{k}", self.lifetime);
+        SidePass::new(ACCOUNT, parts[2], side, k, &m)
+    }
+
+    /// Runs each pass to its end or its next wait, alternating at each send.
+    fn finish_all(&mut self, mut pending: VecDeque<(String, SidePass, Option<PassStep>)>) {
+        while let Some((k, mut pass, step)) = pending.pop_front() {
+            let Some(PassStep::Send(action)) = step else {
+                if self.rerun.remove(&k) {
+                    let mut pass = self.pass_on(&k);
+                    let step = self
+                        .step(&mut pass, Step::Plan)
+                        .or_else(|| self.step(&mut pass, Step::Next));
+                    pending.push_back((k, pass, step));
+                }
+                continue;
+            };
+            let done = SendResult::Done { ids: Vec::new() };
+            let wait = match action {
+                Action::Pause { delay_ms } => Some(delay_ms),
+                // the web polls the read it asked for every 50 ms
+                Action::ReadOrders { .. } if self.proves => Some(50.0),
+                _ => None,
+            };
+            if let Some(delay) = wait {
+                self.waiting.insert(k.clone(), (pass, done));
+                self.add_timer(self.now + delay, Timer::Resume(k));
+                continue;
             }
+            let result = self.answer(&action);
+            let step = self.step(&mut pass, Step::Resolve(result));
+            pending.push_back((k, pass, step));
         }
     }
 
@@ -788,7 +896,9 @@ impl Replay {
                 private_live: self.loads.live,
                 orders_loaded: true,
                 orders_stale: self.loads.orders_stale,
+                positions_stale: self.loads.positions_stale,
                 account_orders_read_at: self.orders_read_at,
+                orders_read: &|_| OrdersRead::Pending,
                 market: Some(&self.market),
                 amount_limits: self.amount_limits,
                 live_book: Some(&book),
@@ -815,14 +925,22 @@ impl Replay {
                     ("message", message_wire(&message)),
                 ])),
                 Event::RecheckAfter { k, delay_ms } => {
-                    self.timers
-                        .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
-                    self.add_timer(self.now + delay_ms + 100.0, Timer::Recheck(k));
+                    let due = self.now + delay_ms + 100.0;
+                    let recheck = Timer::Recheck(k);
+                    let sooner =
+                        |(at, _, timer): &(f64, u64, Timer)| *timer == recheck && *at <= due;
+                    if !self.timers.iter().any(sooner) {
+                        self.timers.retain(|(_, _, timer)| *timer != recheck);
+                        self.add_timer(due, recheck);
+                    }
                 }
                 Event::RetryAfter { k, delay_ms } => {
+                    let due = self.now + delay_ms + 100.0;
                     let retry = Timer::Retry(k);
-                    if !self.timers.iter().any(|(_, _, timer)| *timer == retry) {
-                        self.add_timer(self.now + delay_ms + 100.0, retry);
+                    let sooner = |(at, _, timer): &(f64, u64, Timer)| *timer == retry && *at <= due;
+                    if !self.timers.iter().any(sooner) {
+                        self.timers.retain(|(_, _, timer)| *timer != retry);
+                        self.add_timer(due, retry);
                     }
                 }
                 Event::CancelRetry { k } => self
@@ -834,16 +952,28 @@ impl Replay {
                 Event::CancelPastLossCheck { k } => self
                     .timers
                     .retain(|(_, _, timer)| *timer != Timer::PastLoss(k.clone())),
-                Event::CancelRecheck { k } => self
-                    .timers
-                    .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone())),
-                Event::ClearWarning { .. } | Event::NearLiquidation { .. } | Event::Record(_) => {}
+                Event::PassAgain { k } => {
+                    self.rerun.insert(k);
+                }
+                Event::ClearWarning { .. }
+                | Event::Record(_)
+                | Event::NearLiquidation { .. }
+                | Event::ReadOrders { .. }
+                | Event::FirstStopUnproven { .. }
+                | Event::JudgedPending { .. } => {}
             }
         }
     }
 
     /// The oracle's venue: the answers it drew, in order, and its echo of each landed write.
     fn answer(&mut self, action: &Action) -> SendResult {
+        if matches!(action, Action::ReadOrders { .. }) {
+            return SendResult::Failed {
+                message: String::new(),
+                may_have_taken_effect: false,
+                fields: FailureFields::default(),
+            };
+        }
         let (kind, ids, price, amount) = match action {
             Action::Amend {
                 order,
@@ -859,6 +989,7 @@ impl Replay {
                 None,
                 None,
             ),
+            Action::Pause { .. } | Action::ReadOrders { .. } => unreachable!("no venue write"),
         };
         let mut send = vec![
             ("at", Wire::Num(self.now)),
@@ -940,6 +1071,7 @@ impl Replay {
                     self.orders.push(Rc::new(stop));
                 }
             }
+            Action::Pause { .. } | Action::ReadOrders { .. } => {}
         }
     }
 }
@@ -949,11 +1081,12 @@ struct Checked {
     cases: BTreeMap<String, usize>,
     failures: BTreeMap<String, Vec<(f64, String)>>,
     unknown: Vec<String>,
-    /// What `web.attachedStop` answered and the resting-entry families warned, by venue.
+    /// What `web.attachedStop` answered and `web.restingEntryStop` warned, by venue, and what
+    /// `web.coinbase` did.
     reached: BTreeSet<String>,
 }
 
-/// The two sides' warnings of one instant in a fixed order: on Coinbase the web's flat side waits once more
+/// The two sides' warnings of one instant in a fixed order: on Coinbase, Bitrue and Hyperliquid the web's flat side waits once more
 /// before it warns (`clearLeftoverStops`), so its long and short can swap.
 fn warnings_by_time(output: &Wire) -> Wire {
     let Wire::Obj(fields) = output else {
@@ -970,6 +1103,82 @@ fn warnings_by_time(output: &Wire) -> Wire {
         });
     }
     Wire::Obj(fields)
+}
+
+/// The changes of a resting entry the web moved its stop for in one `web.restingMaxLoss` case.
+fn resting_moves(input: &Wire, expected: &Wire) -> BTreeSet<String> {
+    let at = |row: &Wire| row.get("at").num();
+    let events = input.get("events").arr();
+    let sends = expected.get("sends").arr().iter();
+    sends
+        .filter(|send| send.get("kind").str() == "amend")
+        .filter_map(|send| events.iter().rev().find(|event| at(event) < at(send)))
+        .map(|event| event.get("kind").str().to_owned())
+        .collect()
+}
+
+/// What the web did in one `web.coinbase` case: each kind of write, and the short keys of its warnings.
+fn coinbase_reached(input: &Wire, expected: &Wire) -> BTreeSet<String> {
+    let mut reached = BTreeSet::new();
+    let sends = expected.get("sends").arr();
+    let events = input.get("events").arr();
+    let at = |row: &Wire| row.get("at").num();
+    let kind = |row: &Wire| row.get("kind").str().to_owned();
+    let ids = |row: &Wire| row.get("ids").to_json().to_string();
+    for (index, send) in sends.iter().enumerate() {
+        if kind(send) == "amend" {
+            reached.insert("amend".into());
+        }
+        let shown = events.iter().rev().find(|event| at(event) < at(send));
+        let next = sends.get(index + 1);
+        let flat = shown.is_some_and(|event| {
+            let rows = event.get("positions").arr();
+            rows.iter().all(|row| row.get("contracts").num() == 0.0)
+        });
+        if kind(send) == "cancel" && flat {
+            reached.insert("clear".into());
+        }
+        // a new stop and at once the old one's cancel: its price or its size is what changed
+        if let Some(cancel) = next.filter(|next| kind(next) == "cancel" && at(next) == at(send))
+            && kind(send) == "place"
+            && let Some(event) = shown
+            && let Some(old) = event
+                .get("orders")
+                .arr()
+                .iter()
+                .find(|o| cancel.get("ids").arr()[0].str() == o.get("id").str())
+        {
+            let changed = |name: &str| old.get(name).num() != send.get(name).num();
+            if changed("price") {
+                reached.insert("move".into());
+            }
+            if changed("amount") {
+                reached.insert("shrink".into());
+            }
+        }
+        // the old stop's second cancel, the orders read, then the new stop's cancel
+        if index > 0
+            && kind(send) == "cancel"
+            && ids(&sends[index - 1]) == ids(send)
+            && at(send) - at(&sends[index - 1]) == 1_000.0
+            && next.is_some_and(|next| {
+                kind(next) == "cancel" && ids(next) != ids(send) && at(next) - at(send) == 50.0
+            })
+        {
+            reached.insert("take back".into());
+        }
+    }
+    for warning in expected.get("warnings").arr() {
+        if let Some(key) = warning.get("message").opt("key") {
+            let key = key.str();
+            reached.insert(
+                key.strip_prefix("trade.enforced-risk-runtime-")
+                    .unwrap_or(key)
+                    .to_owned(),
+            );
+        }
+    }
+    reached
 }
 
 /// Runs the web oracle with `env` and every printed case through `run`. Its stderr goes to a file beside the
@@ -1016,11 +1225,7 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
             let venue = input.get("exchangeName").str();
             checked.reached.insert(format!("{venue} {answer}"));
         }
-        if matches!(
-            family.as_str(),
-            "web.restingEntryStop" | "web.coinbaseEntryStop"
-        ) && expected.opt("$error").is_none()
-        {
+        if family == "web.restingEntryStop" && expected.opt("$error").is_none() {
             let venue = input.get("venue").str();
             let warnings = expected.get("warnings").to_json().to_string();
             for (said, text) in [
@@ -1035,6 +1240,12 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
                 }
             }
         }
+        if family == "web.restingMaxLoss" && expected.opt("$error").is_none() {
+            checked.reached.extend(resting_moves(input, expected));
+        }
+        if family == "web.coinbase" && expected.opt("$error").is_none() {
+            checked.reached.extend(coinbase_reached(input, expected));
+        }
         let found = if expected.opt("$error").is_some() {
             Some(format!(
                 "the web oracle threw: {}",
@@ -1048,7 +1259,9 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
                     }
                     continue;
                 }
-                Ok(Some(actual)) if family == "web.coinbaseEntryStop" => {
+                Ok(Some(actual))
+                    if family.starts_with("web.coinbase") || family == "web.restingEntryStop" =>
+                {
                     let actual = warnings_by_time(&actual);
                     diff(&warnings_by_time(expected), &actual, "output")
                         .map(|found| format!("{found}\n  rust: {}", actual.to_json()))
@@ -1082,7 +1295,55 @@ fn report_path(label: &str, kind: &str) -> PathBuf {
     dir.join(format!("{label}.{kind}.txt"))
 }
 
-/// Fails on any divergence. The full cases go to a report file; the panic names only ids and the first diff.
+/// Where a case first differs and how, without the values: CI's log is public, and a value can be an order's
+/// size or an error the private web modules threw.
+fn first_difference(found: &str) -> String {
+    let (place, detail) = found.split_once(": ").unwrap_or((found, ""));
+    if place == "the web oracle threw" || place == "panicked" {
+        let side = if place == "panicked" { "Rust" } else { "web" };
+        return format!("{side} threw");
+    }
+    let kind = if let Some(lengths) = detail.strip_prefix("length ") {
+        let longer = lengths
+            .split_once(" != ")
+            .and_then(|(web, rust)| Some(rust.parse::<usize>().ok()? > web.parse::<usize>().ok()?));
+        match longer {
+            Some(true) => "Rust has more",
+            Some(false) => "Rust has fewer",
+            None => "different length",
+        }
+    } else if detail.starts_with("unexpected in Rust") {
+        "only in Rust"
+    } else if detail.ends_with(", missing in Rust") {
+        "missing in Rust"
+    } else {
+        "different value"
+    };
+    format!("{place}: {kind}")
+}
+
+/// One count line per family, then one line per divergent case.
+fn summary_of(checked: &Checked) -> String {
+    let mut lines = Vec::new();
+    for (family, list) in &checked.failures {
+        lines.push(format!(
+            "{family}: {} of {} cases differ",
+            list.len(),
+            checked.cases[family]
+        ));
+        for (id, detail) in list {
+            let first = detail.lines().next().unwrap_or_default();
+            let found = first
+                .strip_prefix(&format!("{family}#{id}: "))
+                .unwrap_or(first);
+            lines.push(format!("  {family}#{id} {}", first_difference(found)));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Fails on any divergence. The full cases go to a report file; the panic lists each
+/// one's first difference, never its values.
 fn assert_agrees(label: &str, checked: &Checked) {
     assert!(
         checked.unknown.is_empty(),
@@ -1101,28 +1362,9 @@ fn assert_agrees(label: &str, checked: &Checked) {
         .map(|(_, detail)| detail.as_str())
         .collect();
     std::fs::write(&path, report.join("\n")).expect("divergence report");
-    let summary: Vec<String> = checked
-        .failures
-        .iter()
-        .map(|(family, list)| {
-            let ids: Vec<String> = list
-                .iter()
-                .take(MAX_REPORTED_PER_FAMILY)
-                .map(|(id, _)| format!("#{id}"))
-                .collect();
-            let first = list[0].1.lines().next().unwrap_or_default();
-            let first: String = first.chars().take(300).collect();
-            format!(
-                "{family}: {} of {} divergent ({}); first: {first}",
-                list.len(),
-                checked.cases[family],
-                ids.join(" ")
-            )
-        })
-        .collect();
     panic!(
         "{}\nevery divergent case is in {}",
-        summary.join("\n"),
+        summary_of(checked),
         path.display()
     );
 }
@@ -1190,8 +1432,42 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
             );
         }
     }
-    if family == "web.coinbaseEntryStop" {
-        assert!(checked.reached.contains("coinbase left alone"));
+    if family == "web.restingMaxLoss" {
+        for wanted in ["entry", "resizeUp", "resizeDown", "moveEntry"] {
+            assert!(
+                checked.reached.contains(wanted),
+                "the draws no longer move a stop on {wanted}: {:?}",
+                checked.reached
+            );
+        }
+    }
+    if family == "web.coinbase" {
+        // a shard draws fewer cases, and still reaches each
+        for wanted in [
+            "move",
+            "shrink",
+            "clear",
+            "take back",
+            "auto-part-uncovered",
+            "auto-stop-too-large",
+            "auto-leftover-stop",
+            "auto-leftover-stops",
+            "auto-cancel-failed",
+        ] {
+            assert!(
+                checked.reached.contains(wanted),
+                "the draws no longer reach {wanted}: {:?}",
+                checked.reached
+            );
+        }
+        // one stop or several: a shard may draw only one of the two
+        assert!(
+            checked.reached.contains("auto-leftover-stop-manual")
+                || checked.reached.contains("auto-leftover-stops-manual"),
+            "the draws no longer reach a leftover stop the trader must cancel: {:?}",
+            checked.reached
+        );
+        assert!(!checked.reached.contains("amend"), "Coinbase takes none");
     }
     assert_agrees(&label, &checked);
 }
@@ -1222,6 +1498,7 @@ web_family! {
     web_auto_stop_worded => "web.autoStopWorded";
     web_attached_stop_venues => "web.attachedStopVenues";
     web_past_max_loss_alone => "web.pastMaxLossAlone";
+    web_placement_amount_of => "web.placementAmountOf";
     web_maintainer_0 => "web.maintainer", shard 0 of 4;
     web_maintainer_1 => "web.maintainer", shard 1 of 4;
     web_maintainer_2 => "web.maintainer", shard 2 of 4;
@@ -1229,11 +1506,21 @@ web_family! {
     web_closed_trade_0 => "web.closedTrade", shard 0 of 2;
     web_closed_trade_1 => "web.closedTrade", shard 1 of 2;
     web_resting_entry_stop => "web.restingEntryStop";
+    web_resting_max_loss_0 => "web.restingMaxLoss", shard 0 of 2;
+    web_resting_max_loss_1 => "web.restingMaxLoss", shard 1 of 2;
+    web_coinbase_0 => "web.coinbase", shard 0 of 4;
+    web_coinbase_1 => "web.coinbase", shard 1 of 4;
+    web_coinbase_2 => "web.coinbase", shard 2 of 4;
+    web_coinbase_3 => "web.coinbase", shard 3 of 4;
     web_maintainer_books_0 => "web.maintainerBooks", shard 0 of 2;
     web_maintainer_books_1 => "web.maintainerBooks", shard 1 of 2;
     web_blofin_slot_0 => "web.blofinSlot", shard 0 of 2;
     web_blofin_slot_1 => "web.blofinSlot", shard 1 of 2;
     web_coinbase_entry_stop => "web.coinbaseEntryStop";
+    web_late_replacement_0 => "web.lateReplacement", shard 0 of 4;
+    web_late_replacement_1 => "web.lateReplacement", shard 1 of 4;
+    web_late_replacement_2 => "web.lateReplacement", shard 2 of 4;
+    web_late_replacement_3 => "web.lateReplacement", shard 3 of 4;
 }
 
 #[test]
@@ -1256,6 +1543,47 @@ fn web_families_match() {
         "the oracle's families differ from FAMILIES (and the web_family! tests)"
     );
     assert_agrees("families", &checked);
+}
+
+/// The public log lists every divergent case and never a value: no size, no price, no error text.
+#[test]
+fn the_summary_lists_every_case_without_its_values() {
+    let found = [
+        "output.sends[2].at: expected Num(10600.0), Rust Num(10950.0)",
+        "output.sends: length 13 != 8",
+        "output.warnings: length 3 != 4",
+        "output.held[5].currency: expected Str(\"SECRETUSD\"), missing in Rust",
+        "output.extra: unexpected in Rust: Num(0.777)",
+        "the web oracle threw: \"Error: at /private/web.ts: 0.777\"",
+        "panicked: price 0.777: SECRETUSD",
+    ];
+    let list = found
+        .iter()
+        .enumerate()
+        .map(|(id, found)| {
+            let detail = format!("web.maintainer#{id}: {found}\n  rust: 0.777\n  input: 0.777");
+            (id as f64, detail)
+        })
+        .collect();
+    let checked = Checked {
+        cases: BTreeMap::from([("web.maintainer".to_string(), 150)]),
+        failures: BTreeMap::from([("web.maintainer".to_string(), list)]),
+        unknown: Vec::new(),
+        reached: BTreeSet::new(),
+    };
+    assert_eq!(
+        summary_of(&checked).lines().collect::<Vec<_>>(),
+        [
+            "web.maintainer: 7 of 150 cases differ",
+            "  web.maintainer#0 output.sends[2].at: different value",
+            "  web.maintainer#1 output.sends: Rust has fewer",
+            "  web.maintainer#2 output.warnings: Rust has more",
+            "  web.maintainer#3 output.held[5].currency: missing in Rust",
+            "  web.maintainer#4 output.extra: only in Rust",
+            "  web.maintainer#5 web threw",
+            "  web.maintainer#6 Rust threw",
+        ]
+    );
 }
 
 fn panic_text(panic: &Box<dyn std::any::Any + Send>) -> String {

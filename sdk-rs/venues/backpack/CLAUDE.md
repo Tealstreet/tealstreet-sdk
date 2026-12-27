@@ -9,4 +9,4 @@ The multiplier reference is median(best bid, best ask, last), not mark or index;
 see `README.md` "Limit amends". Never invent bounds from absent catalogue fields.
 
 An amend places the new total less all fills, read from the cancel's own reply; never the
-whole total (TEAL-1160). See `README.md` "Amend size".
+whole total (TEAL-1160). See `README.md` "Amend size and put-back".

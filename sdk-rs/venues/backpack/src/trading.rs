@@ -419,7 +419,9 @@ impl Job {
 
 struct StopProtect {
     original: Order,
+    /// The original as a new order, for what the cancel's reply proves unfilled.
     restore: Box<NativeOrder>,
+    /// True once that reply proves the cancel and something is left to protect.
     restorable: bool,
 }
 
@@ -1110,7 +1112,7 @@ impl Backpack {
                         take_profit: None,
                         reduce_only: Some(old.reduce_only),
                         time_in_force: old.time_in_force,
-                        trigger_type: None,
+                        trigger_type: old.trigger_type,
                         tp_trigger_type: None,
                         sl_trigger_type: None,
                         client_order_id: None,
@@ -1121,6 +1123,7 @@ impl Backpack {
                         bybit_slippage_tolerance_ticks: None,
                         implied_volatility: None,
                         attached_stop_scope: None,
+                        replaces_order_id: None,
                     };
                     let mut o = edited(price, left);
                     let execution_price = old
@@ -1130,12 +1133,12 @@ impl Backpack {
                     // A trigger-limit's edited price is its trigger; its own limit stays (TEAL-1160).
                     if let Some(limit) = execution_price {
                         o.trigger_price = o.price.replace(limit);
-                        o.trigger_type = old.trigger_type;
                     }
                     if matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit)
                         || execution_price.is_some()
                     {
-                        let mut original = edited(None, old.amount);
+                        let unfilled = num::left_of_total(old.amount, old.filled)?;
+                        let mut original = edited(None, unfilled);
                         original.trigger_type = old.trigger_type;
                         if let Some(price) = execution_price {
                             original.price = Some(price);
@@ -1144,7 +1147,7 @@ impl Backpack {
                         protect = Some(StopProtect {
                             original: old.clone(),
                             restore: Box::new(self.native(cx, &original)?),
-                            restorable: old.filled == 0.0,
+                            restorable: false,
                         });
                     }
                     if old.kind == OrderType::Limit
@@ -1893,7 +1896,8 @@ impl Backpack {
                         }
                     }
                 }
-                Step::Cancel { id, .. } => {
+                Step::Cancel { id, symbol, .. } => {
+                    let step = cx.store.market(symbol).map(|m| m.precision.amount);
                     if let Some(protect) = self
                         .trading
                         .jobs
@@ -1906,11 +1910,20 @@ impl Backpack {
                             status: String,
                             executed_quantity: crate::wire::Number,
                         }
-                        protect.restorable &= serde_json::from_str::<Proof>(response.body)
-                            .is_ok_and(|proof| {
-                                proof.status == "Cancelled"
-                                    && proof.executed_quantity.0 <= protect.original.filled
-                            });
+                        // Fills that landed during the cancel are left out of the put-back too.
+                        let unfilled = serde_json::from_str::<Proof>(response.body)
+                            .ok()
+                            .filter(|proof| proof.status == "Cancelled")
+                            .and_then(|proof| {
+                                let filled = proof.executed_quantity.0.max(protect.original.filled);
+                                num::left_of_total(protect.original.amount, filled).ok()
+                            })
+                            .zip(step)
+                            .and_then(|(left, step)| formatted(left, step).ok());
+                        protect.restorable = unfilled.is_some();
+                        if unfilled.is_some() {
+                            protect.restore.trigger_quantity = unfilled;
+                        }
                     }
                     validate_ack(response.body)?;
                     let resize = self

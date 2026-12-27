@@ -1,5 +1,5 @@
 //! CLI buy/sell grammar and the shared TS order preparation policy.
-use crate::{resolve, rows};
+use crate::{priced, resolve, rows};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 
@@ -33,6 +33,9 @@ fn numeric_token(text: &str) -> bool {
     let text = text.trim_start_matches(['+', '-']);
     number(text.trim_matches('$').split('%').next().unwrap_or("")).is_some()
 }
+/// Words of a placement that never name a market, though one may be listed as `AT`.
+pub(crate) const KEYWORDS: [&str; 5] = ["reduce", "po", "at", "best", "stop"];
+
 pub(crate) fn parse(
     symbol: &str,
     args: &[String],
@@ -43,9 +46,8 @@ pub(crate) fn parse(
     } else {
         "sell"
     };
-    let keywords = ["reduce", "po", "at", "best", "stop"];
     for (i, tok) in args.iter().enumerate().skip(1) {
-        if keywords.contains(&tok.to_lowercase().as_str())
+        if KEYWORDS.contains(&tok.to_lowercase().as_str())
             || i > 1 && matches!(args[i - 1].as_str(), "at" | "stop")
             || numeric_token(tok)
         {
@@ -70,7 +72,7 @@ pub(crate) fn parse(
     let mut targets = leading;
     if targets.is_empty() {
         for (i, tok) in args.iter().enumerate().rev().filter(|(i, _)| *i >= 2) {
-            if keywords.contains(&tok.as_str()) || matches!(args[i - 1].as_str(), "at" | "stop") {
+            if KEYWORDS.contains(&tok.as_str()) || matches!(args[i - 1].as_str(), "at" | "stop") {
                 continue;
             }
             targets = symbols(tok);
@@ -203,10 +205,7 @@ impl Placement {
             .iter()
             .find(|m| m["symbol"] == *symbol)
             .ok_or_else(|| format!("Market not found for {symbol}"))?;
-        let ticker = rows(store, "tickers")
-            .iter()
-            .find(|t| t["symbol"] == *symbol)
-            .unwrap_or(&Value::Null);
+        let ticker = priced(store, symbol);
         let last = n(ticker, "last");
         let limit_price = if self.best {
             let best = n(ticker, if self.side == "buy" { "bid" } else { "ask" });
@@ -358,9 +357,21 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
     } else {
         1.
     };
-    let mut reduced = (n(order, "amount") * conversion).min(n(position, "contracts"));
+    let requested = n(order, "amount") * conversion;
+    let mut reduced = requested.min(n(position, "contracts"));
+    let lot = positive(n(&market["precision"], "amount"), 1e-8);
+    // Half a step absorbs float noise between the position and its rounded native size.
+    // Venues that fill a full market close whatever rests (`fullCloseIgnoresResting`, TEAL-1174).
+    let ignores_resting = order["type"] == "market"
+        && requested > n(position, "contracts") - lot / 2.
+        && position["positionMode"] == "hedged"
+        && crate::capabilities::full_close_ignores_resting(
+            store["venue"].as_str().unwrap_or(""),
+            store["unifiedAccount"] == true,
+        );
     for o in rows(store, "orders").iter().filter(|o| {
-        o["symbol"] == order["symbol"]
+        !ignores_resting
+            && o["symbol"] == order["symbol"]
             && o["side"] == order["side"]
             && o["type"] == "limit"
             && matches!(o["status"].as_str(), Some("open" | "creating"))
@@ -374,8 +385,7 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
         reduced -= n(o, "amount");
     }
     if reduced > 0. {
-        order["amount"] =
-            json!(nearest(reduced, positive(n(&market["precision"], "amount"), 1e-8)) / conversion);
+        order["amount"] = json!(nearest(reduced, lot) / conversion);
     }
 }
 pub(crate) fn tradfi_preflight(store: &Value, market: &Value) -> Result<(), String> {
@@ -419,10 +429,7 @@ pub(crate) fn prepare_order(mut order: Value, store: &Value) -> Result<Value, St
         .iter()
         .find(|m| m["symbol"] == symbol)
         .ok_or_else(|| format!("Market not found for {symbol}"))?;
-    let ticker = rows(store, "tickers")
-        .iter()
-        .find(|t| t["symbol"] == symbol)
-        .unwrap_or(&Value::Null);
+    let ticker = priced(store, &symbol);
     tradfi_preflight(store, market)?;
     let lot = positive(n(&market["precision"], "amount"), 1e-8);
     let tick = positive(n(&market["precision"], "price"), 0.01);

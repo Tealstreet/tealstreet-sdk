@@ -29,6 +29,10 @@ receipts are what a fresh read gives. **Order rows are shared across frames: rep
 never write into them.** A caller that reorders the returned array gets a fresh copy on
 the next read. `yarn bench:orders` measures it (`NODE_OPTIONS=--jitless` for Hermes).
 
+Sparse `OPTION_TICKERS` rows carry `Ticker.option` on the ticker baseline.
+A greeks-only update changes just the indexed row. A replacement ticker table
+requires its own option rows.
+
 `reset()` releases stream baselines and restores generated unloaded defaults.
 Defaults never establish decoded readiness. Generated `updateIds` advance only
 for actual order/position changes. Equal and empty stream sections retain IDs,
@@ -68,6 +72,12 @@ refused or skipped a delta carrying orders (or too malformed to tell), until its
 snapshot. A cancel then sends for the
 engine to answer; an amend, which those rows would size, is refused `PAGE_ORDERS_LOADING`; symbol cancels (a nuke sends one per symbol) never wait. Public-only
 mirrors accept source frames without constructing a page engine.
+
+`bitgetAccountMode` reads the flags of the last VENUE_STATE section (TEAL-1090).
+A delta carries that section only when it changed; a snapshot without it, or an
+undetected flag, makes the mode unknown again. It is not `StoreData` and notifies
+nobody: read it when sizing. Only ask it on a Bitget stream, since each venue
+encodes its own bytes.
 
 Derived sections replace socketHealth, activeChasers, activeTWAPs, ordersRisk,
 displayedPositions, displayedMargin and balance.info. Absence preserves state;
