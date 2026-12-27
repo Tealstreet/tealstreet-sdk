@@ -178,6 +178,17 @@ impl Kind {
             Self::Quotes(_) | Self::TriggerProof => None,
         }
     }
+    /// The client id of a stop that a move placed or put back.
+    fn moved_stop(&self) -> Option<&str> {
+        match self {
+            Self::Place {
+                expected,
+                leg: Some(STOP_REPLACEMENT | STOP_RESTORE),
+                ..
+            } => expected.first()?.as_deref(),
+            _ => None,
+        }
+    }
     fn placement_labels(&self) -> Vec<String> {
         match self {
             Self::Place { expected, leg, .. } => expected
@@ -1139,9 +1150,10 @@ impl Trading {
             if let Kind::Place { expected, leg, .. } = &operation.kind {
                 state.placement_index += expected.len();
                 if matches!(leg, Some(STOP_REPLACEMENT | STOP_RESTORE)) {
+                    let moved = expected.iter().flatten();
                     account
                         .moved_stops
-                        .extend(expected.iter().flatten().cloned());
+                        .extend(moved.map(|id| (id.clone(), None)));
                 }
             }
             if let Kind::CancelProof { report } = &operation.kind
@@ -1480,11 +1492,19 @@ impl Trading {
             return;
         };
         let cancelled = self.jobs.get(&job).is_some_and(|job| job.cancelled);
+        let client = proof.acknowledged.kind.moved_stop().unwrap_or_default();
+        let refused = matches!(account.moved_stops.get(client), Some(Some(_)));
         let result = match row {
-            // The user's own cancel meanwhile is followed, not undone.
-            _ if cancelled => Ok(vec![proof.id.clone()]),
-            Some(row) if row.status == "CLOSED" => match closed_unplaced(&row) {
-                Some(error) => Err(error),
+            // The user's own cancel meanwhile is followed, not undone. A refusal the stream
+            // already showed needs no read: `complete` puts it in place of this answer.
+            _ if cancelled || refused => Ok(vec![proof.id.clone()]),
+            Some(mut row) if row.status == "CLOSED" => match closed_unplaced(&row) {
+                Some(error) => {
+                    // Applied now, so the same row from the stream later says nothing twice.
+                    row.client_id = client.to_owned();
+                    account.apply_order(cx, row);
+                    Err(error)
+                }
                 None => Ok(vec![proof.id.clone()]),
             },
             Some(_) if proof.polls > 1 => Ok(vec![proof.id.clone()]),
@@ -1816,18 +1836,11 @@ impl Trading {
             self.amend_locks.remove(id);
             account.finish_amend(id, cx.now, rejected);
         }
-        // Kept after a read-back refusal, whose stream row may still come.
-        if let Kind::Place {
-            expected,
-            leg: Some(STOP_REPLACEMENT | STOP_RESTORE),
-            ..
-        } = &request.kind
-            && !rejected
-        {
-            for id in expected.iter().flatten() {
-                account.moved_stops.remove(id);
-            }
-        }
+        // A refusal Paradex showed beats a lost answer, a failed read and a read that lags.
+        let refusal = (request.kind.moved_stop())
+            .and_then(|client| account.moved_stops.remove(client))
+            .flatten();
+        let result = refusal.map_or(result, Err);
         let Some(job) = self.jobs.get_mut(&request.job) else {
             return;
         };
@@ -2304,7 +2317,7 @@ fn unread_stop() -> VenueError {
     unproven("Paradex accepted it, but it could not be read back")
 }
 /// A stop Paradex accepted and then closed itself, untouched: it never protected anything.
-fn closed_unplaced(row: &NativeOrder) -> Option<VenueError> {
+pub(crate) fn closed_unplaced(row: &NativeOrder) -> Option<VenueError> {
     if matches!(row.cancel_reason.as_str(), "" | "USER_CANCELED")
         || !same_quantity(&row.remaining_size, &row.size)
     {

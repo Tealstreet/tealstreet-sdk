@@ -6357,3 +6357,15 @@ other families fit and are unchanged. CI kept no combined module, so that row ha
 | paradex | [2660631](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767276350) | 2660352 | 2671616 | 10985 | `ec991d2c1d276ad9f2d2e11f7f10822fb266a9e4af092cfb4f4991fcd67278a5` |
 | woo | [3186693](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767276359) | 3185664 | 3197952 | 11259 | `fa8bf1c8cb342c1f29350a970f15702737caf568c1bfafefd81c4c3b8f2406cf` |
 | combined | [20126391](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767275519) | 20101120 | 20136960 | 10569 | n/a |
+
+## 2026-12-27 — Paradex for standalone stops that move in place (#4625)
+
+CI measured `efd8f5e451` at 2672813 B, 173 B over the cap: this PR reads a moved older stop back, puts the old one
+back when Paradex closes it, and tells the trader once. The next commit, `5cad444bd5`, lets a refusal Paradex already
+showed decide the move. Two local family builds (Binaryen 132) that differ only in that commit measure 2673988 B and
+2676294 B, so it adds 2306 B, about 2675119 B in CI. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. The
+combined cap is unchanged. No CI hash exists yet for the new head.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| paradex | 2675119 ([2672813](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52133056840/job/161204797859) + 2306) | 2672640 | 2685952 | 10833 | n/a |

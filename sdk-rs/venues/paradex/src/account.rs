@@ -263,8 +263,9 @@ pub struct Account {
     read_again: bool,
     native: HashMap<String, NativeOrder>,
     amend_fences: HashMap<String, AmendFence>,
-    /// Client ids of stops a running move placed: its own answer tells the trader of a refusal.
-    pub(crate) moved_stops: HashSet<String>,
+    /// Client ids of stops a running move placed, each with the refusal a row showed. The move
+    /// takes its entry when it finishes and tells the trader.
+    pub(crate) moved_stops: HashMap<String, Option<VenueError>>,
     order_versions: HashMap<String, OrderVersion>,
     order_version_ids: VecDeque<String>,
     terminals: HashSet<String>,
@@ -328,7 +329,7 @@ impl Account {
             read_again: false,
             native: HashMap::new(),
             amend_fences: HashMap::new(),
-            moved_stops: HashSet::new(),
+            moved_stops: HashMap::new(),
             order_versions: HashMap::new(),
             order_version_ids: VecDeque::new(),
             terminals: HashSet::new(),
@@ -2317,7 +2318,10 @@ impl Account {
                 VenueError::new(message)
             };
             // The error notice is what a trader sees; a moved stop's refusal is told by its move.
-            if order.filled == 0. && self.moved_stops.remove(&row.client_id) {
+            if let Some(cause) = crate::trading::closed_unplaced(&row)
+                && let Some(refusal) = self.moved_stops.get_mut(&row.client_id)
+            {
+                *refusal = Some(cause);
                 cx.event(
                     Level::Warn,
                     code::ORDER_REJECTED,
