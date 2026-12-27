@@ -3642,6 +3642,28 @@ impl<P> Cx<'_, P> {
         self.core().notice_error(level, code, error)
     }
 
+    /// The venue took this acknowledged order. A venue that decides after its placement
+    /// answer reports each order's decision here or through [`Self::order_rejected`], so a
+    /// host can wait for it; an undecided row is reported through neither.
+    pub fn order_accepted(&mut self, id: &str) {
+        self.event(
+            Level::Info,
+            log_code::ORDER_ACCEPTED,
+            "Order accepted",
+            vec![("orderId", id.into())],
+        );
+    }
+
+    /// The venue refused this acknowledged order after its placement answer.
+    pub fn order_rejected(&mut self, order: &crate::model::Order, error: &VenueError) {
+        let fields = vec![
+            ("orderId", order.id.as_str().into()),
+            ("orderType", order.kind.as_str().into()),
+        ];
+        self.core()
+            .notice_error_with(Level::Error, log_code::ORDER_REJECTED, error, fields)
+    }
+
     #[inline]
     fn retried_failure_level(&mut self, site: &'static str, message: &str) -> Level {
         self.core().retried_failure_level(site, message)

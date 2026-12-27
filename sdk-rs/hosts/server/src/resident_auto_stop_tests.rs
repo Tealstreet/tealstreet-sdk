@@ -1173,6 +1173,58 @@ fn hosted_blofin_refusal(command: &Command) -> Result<String, VenueError> {
     )
 }
 
+/// TEAL-956 review B: an Orderly rebuild refused and its pair put back is answered as the venue
+/// replays it (`venues/orderly/tests/data`), and backs off rather than rebuilding every 10 s.
+fn orderly_refused_rebuild_put_back(command: &Command) -> Result<String, VenueError> {
+    let Command::PlaceOrders { command, .. } = command else {
+        panic!("expected a placement");
+    };
+    let detail: Value = serde_json::from_str(include_str!(
+        "../../../venues/orderly/tests/data/refused_rebuild_put_back.json"
+    ))
+    .unwrap();
+    crate::algos::completion_with_partial_effects(
+        &json!({
+            "type": "done",
+            "command": command,
+            "error": detail["message"],
+            "detail": detail,
+        }),
+        false,
+    )
+}
+
+/// Orderly's first stop: its engine refuses the orders read a first stop waits on (TEAL-1002), so the
+/// stop goes at the next look, 0.6 s after `at`.
+async fn orderly_first_stop(world: &mut World, clock: &ClockGuard, at: f64) {
+    world.venue.store.borrow_mut().venue = "woofi".into();
+    world.venue.orders_read.set(ReadAnswer::Unsupported);
+    world.resident.deliver(&delivery(1, true));
+    clock.set(at);
+    world.round(true).await;
+    assert!(world.placed().is_empty(), "the read was refused just now");
+    clock.set(at + 600.0);
+    world.round(true).await;
+}
+
+#[tokio::test]
+async fn an_orderly_rebuild_refused_and_put_back_backs_off_across_rounds() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    *world.venue.answer.borrow_mut() = Some(Box::new(orderly_refused_rebuild_put_back));
+    orderly_first_stop(&mut world, &clock, 1_000_000.0).await;
+    assert_eq!(world.placed().len(), 1);
+    // refused at 0, then backing off 10, 20 and 40 s: 0, 10, 30 and 70 s. Without an outcome it
+    // is held as unconfirmed instead (one send here), and no refusal backoff ever starts.
+    for step in 1..=14 {
+        let now = 1_000_600.0 + f64::from(step) * 5_000.0;
+        clock.set(now);
+        world.venue.store.borrow_mut().account_orders_read_at = Some(now);
+        world.round(true).await;
+    }
+    assert_eq!(world.placed().len(), 4, "70 s of refusals backs off");
+}
+
 #[tokio::test]
 async fn blofin_cancellation_alone_releases_an_unseen_duplicate_stop() {
     let refused_at = 1_000_000.0;
@@ -1543,6 +1595,181 @@ async fn run_maintains_on_a_delivery_and_ends_on_stop() {
         })
         .await;
     assert_eq!(sent.sent.borrow().len(), 1);
+}
+
+// TEAL-1150: a part-filled entry's filled lots are in the position, so the stop is the one its unfilled rest calls
+// for, whichever of its row, its fill and the position came first.
+#[tokio::test]
+async fn a_part_filled_entry_counts_once_whatever_arrives_first() {
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Row,
+        Fill,
+        Frame,
+    }
+    let entry = |amount: f64, filled: f64| {
+        let mut row = engine::CancelOrderRef {
+            id: "entry".into(),
+            symbol: SYMBOL.into(),
+        }
+        .limit_stand_in();
+        row.side = engine::OrderSide::Buy;
+        row.price = 59_900.0;
+        row.amount = amount;
+        row.filled = filled;
+        row.remaining = amount - filled;
+        row
+    };
+    async fn stop_after(first: engine::Order, held: f64, steps: &[(Step, engine::Order)]) -> f64 {
+        let world = world();
+        let venue = world.venue.clone();
+        {
+            let mut store = venue.store.borrow_mut();
+            store.orders = vec![first];
+            store.positions[0].contracts = held;
+            store.positions[0].notional = held * 60_000.0;
+        }
+        let steps = steps.to_vec();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let task = tokio::task::spawn_local(world.resident.run(rx));
+                while venue.subscribers.borrow().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                for (step, row) in steps {
+                    let mut change = Change::default();
+                    match step {
+                        Step::Row => {
+                            change.orders = true;
+                            venue.store.borrow_mut().orders = vec![row];
+                        }
+                        Step::Fill => change.fills.push(Fill {
+                            id: None,
+                            order_id: row.id,
+                            symbol: SYMBOL.into(),
+                            side: row.side,
+                            price: row.price,
+                            amount: row.filled,
+                        }),
+                        Step::Frame => {
+                            change.positions = true;
+                            let mut store = venue.store.borrow_mut();
+                            store.positions[0].contracts += row.filled;
+                            store.positions[0].notional += row.filled * 60_000.0;
+                        }
+                    }
+                    for subscriber in venue.subscribers.borrow().iter() {
+                        let _ = subscriber.send(change.clone());
+                    }
+                    for _ in 0..5 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                tx.send(Input::Deliver(Box::new(delivery(1, true))))
+                    .unwrap();
+                while venue.sent.borrow().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                tx.send(Input::Stop).unwrap();
+                task.await.unwrap();
+                match &venue.sent.borrow()[0] {
+                    Command::PlaceOrders { orders, .. } => orders[0].price.unwrap(),
+                    other => panic!("expected a stop: {other:?}"),
+                }
+            })
+            .await
+    }
+    let right = stop_after(entry(0.06, 0.0), 0.14, &[]).await;
+    use Step::{Fill as Heard, Frame, Row};
+    for order in [
+        [Row, Heard, Frame],
+        [Row, Frame, Heard],
+        [Heard, Row, Frame],
+        [Heard, Frame, Row],
+        [Frame, Row, Heard],
+        [Frame, Heard, Row],
+    ] {
+        let steps = order.map(|step| (step, entry(0.1, 0.04)));
+        let stop = stop_after(entry(0.1, 0.0), 0.1, &steps).await;
+        assert_eq!(stop, right, "{order:?}");
+    }
+    // nothing says the position holds what a row already showed filled: it counts, and the stop sits nearer
+    let unproven = stop_after(entry(0.1, 0.04), 0.14, &[]).await;
+    assert!(unproven > right, "{unproven} against {right}");
+}
+
+// TEAL-1150: an order from elsewhere shows in the position before its own fill, and ours is taken for it. The stop
+// placed for all three stays, however long that lasts, until a read asked for after the fill agrees.
+#[tokio::test]
+async fn a_count_that_may_be_low_never_loosens_the_stop_before_proof() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.venue.fresh_positions.set(true);
+    let frame = Change {
+        orders: true,
+        positions: true,
+        ..Change::default()
+    };
+    let mut row = engine::CancelOrderRef {
+        id: "entry".into(),
+        symbol: SYMBOL.into(),
+    }
+    .limit_stand_in();
+    row.side = engine::OrderSide::Buy;
+    row.price = 59_900.0;
+    row.amount = 0.1;
+    row.remaining = 0.1;
+    let hold = |world: &World, size: f64| {
+        let mut store = world.venue.store.borrow_mut();
+        store.positions[0].contracts = size;
+        store.positions[0].notional = size * 60_000.0;
+    };
+    hold(&world, 0.1);
+    world.venue.store.borrow_mut().orders = vec![row];
+    world.resident.note_landed(&frame);
+    hold(&world, 0.2);
+    world.resident.note_landed(&frame);
+    world.resident.deliver(&delivery(1, true));
+    world.round(true).await;
+    let trigger = world.placed()[0].trigger_price.unwrap();
+
+    world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-1", trigger)];
+    world.settle_shown();
+    let fill = Fill {
+        id: None,
+        order_id: "entry".into(),
+        symbol: SYMBOL.into(),
+        side: engine::OrderSide::Buy,
+        price: 59_900.0,
+        amount: 0.1,
+    };
+    assert!(world.resident.note_landed(&Change {
+        fills: vec![fill],
+        ..frame.clone()
+    }));
+    let writes = world.writes().len();
+    assert_eq!(world.resident.counts_due(), Some(1_001_500.0));
+    for at in [1_001_500.0, 1_016_000.0, 1_090_000.0] {
+        clock.set(at);
+        world.resident.ask_exchange();
+        world.resident.note_landed(&frame);
+        world.round(true).await;
+    }
+    assert_eq!(world.venue.asked(), 3);
+    let asked = world.venue.asked();
+    assert_eq!(world.venue.sent.borrow().len(), writes + asked);
+
+    world.venue.store.borrow_mut().positions_requested_at = Some(1_090_000.0);
+    assert!(world.resident.note_landed(&frame));
+    world.round(true).await;
+    assert_eq!(
+        world.venue.sent.borrow().len(),
+        writes + asked + 1,
+        "{:?}",
+        world.venue.sent.borrow()
+    );
+    assert_eq!(world.resident.counts_due(), None);
 }
 
 // CodeRabbit, Codex: a trade the resident did not see start is priced with the freeze the client
@@ -8177,6 +8404,78 @@ async fn a_side_whose_placement_lands_alerts_again_on_a_later_refusal() {
         );
     }
     set_current(previous);
+}
+
+/// TEAL-956 review B: Orderly answers a positional TP/SL with its root algo id, and its legs show
+/// under their own ids with that root as parent. The resident must still know its stop leg.
+#[tokio::test]
+async fn orderly_knows_its_stop_leg_under_the_root_id_its_answer_named() {
+    for answer in [r#"["201"]"#, r#"["200"]"#] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let mut world = world();
+        *world.venue.answer.borrow_mut() = Some(Box::new(move |command| {
+            Ok(match command {
+                Command::PlaceOrders { .. } => answer.to_owned(),
+                _ => "null".to_owned(),
+            })
+        }));
+        orderly_first_stop(&mut world, &clock, 1_000_000.0).await;
+        assert_eq!(world.writes(), ["place"]);
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        let mut leg = full_stop_at("201", trigger);
+        leg.parent_id = Some("200".into());
+        // as the adapter marks its own positional legs once its answer names their root
+        leg.extra.get_or_insert_default().stop_scope = Some(engine::StopScope::Standalone);
+        rest(&world, vec![leg]);
+        clock.set(1_011_000.0);
+        world.round(true).await;
+        assert_eq!(
+            world.writes(),
+            ["place"],
+            "{answer}: its own stop leg is kept"
+        );
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.positions[0].contracts = 0.2;
+            store.positions[0].notional = 12_000.0;
+        }
+        clock.set(1_060_000.0);
+        world.round(true).await;
+        assert_eq!(
+            world.writes(),
+            ["place", "amend"],
+            "{answer}: and moved as its own"
+        );
+    }
+}
+
+/// The control: a leg under another root is not the resident's, whatever its price.
+#[tokio::test]
+async fn orderly_takes_no_leg_under_another_root_as_its_own() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    *world.venue.answer.borrow_mut() = Some(Box::new(|command| {
+        Ok(match command {
+            Command::PlaceOrders { .. } => r#"["200"]"#.to_owned(),
+            _ => "null".to_owned(),
+        })
+    }));
+    orderly_first_stop(&mut world, &clock, 1_000_000.0).await;
+    let trigger = world.placed()[0].trigger_price.unwrap();
+    let mut leg = full_stop_at("301", trigger);
+    leg.parent_id = Some("300".into());
+    leg.extra.get_or_insert_default().stop_scope = Some(engine::StopScope::Standalone);
+    rest(&world, vec![leg]);
+    clock.set(1_011_000.0);
+    world.round(true).await;
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.positions[0].contracts = 0.2;
+        store.positions[0].notional = 12_000.0;
+    }
+    clock.set(1_060_000.0);
+    world.round(true).await;
+    assert!(!world.writes().contains(&"amend"), "{:?}", world.writes());
 }
 
 /// The fixture on Hyperliquid, whose whole-position stop is answered with no order id: the store
