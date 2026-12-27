@@ -327,7 +327,8 @@ clock alone. A host that runs no round on every frame runs one when the wait end
 its position, once a complete positions list shows the side closed, however old the order list is (TEAL-1011).
 Nor does a stop that was sent and never listed: its 10 s wait (`WHOLE_PENDING_MS`) ends with the position it was sent
 for, on the same proof (`end_closed_waits`; web: `endClosedWaits`). A stop sent for an entry is still waited for,
-because its side is flat all along.
+because its side is flat all along. Neither hold ends on an incomplete positions list, which proves nothing; a web without
+tealstreet-next #12532 drops BloFin's there.
 
 ### A closed trade's max loss
 
