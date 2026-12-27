@@ -767,6 +767,23 @@ fn a_complete_snapshot_with_client_indexes_proves_the_group() {
     );
 }
 
+#[test]
+fn a_snapshot_row_still_in_progress_proves_no_leg() {
+    let (mut e, _, mut t) = ready_grouped();
+    let send = submit(&mut e, &mut t, vec![grouped()]);
+    let legs = ids(&send);
+    let out = ack(&mut e, &mut t, &send);
+    let read = find(&out, "accountActiveOrders").expect("the ACK refreshes active orders");
+    let rows: Vec<(String, &str)> = (0..3).map(|i| (native(i), legs[i].as_str())).collect();
+    let body = snapshot(&rows).replacen(r#""status":"open""#, r#""status":"in-progress""#, 1);
+    assert!(body.contains("in-progress"));
+    reply_at(&mut e, NOW + 1.0, &read, 200, &body);
+    let actions = advance(&mut e, &mut t, NOW + 2.0);
+    assert!(terminals(&actions, 7).is_empty(), "{actions:?}");
+    let accepted = legs[1..].iter().map(|leg| ("order.accepted", leg.clone()));
+    assert_eq!(order_decisions(&actions), accepted.collect::<Vec<_>>());
+}
+
 /// TEALSTREET-NEXT-FC5 review: a separate placement that exhausts its 21104 retry
 /// after an acknowledged, unproven group must not tell the user to try again, nor
 /// carry the expected-refusal cause: the group's legs may have landed.
@@ -822,19 +839,46 @@ fn order_decisions(actions: &[Action]) -> Vec<(&'static str, String)> {
 /// A refused group once finished as placed: a cancelled leg's row counted as proof it was live.
 #[test]
 fn each_grouped_leg_is_decided_under_the_id_its_placement_returned() {
-    for (statuses, expected) in [
-        (["open", "open", "open"], ["order.accepted"; 3]),
+    let ioc = || PlaceOrderOpts {
+        time_in_force: Some(safe_cex_engine::model::TimeInForce::ImmediateOrCancel),
+        ..grouped()
+    };
+    for (entry, statuses, expected) in [
+        (grouped(), ["open", "open", "open"], ["order.accepted"; 3]),
+        // An IOC entry that ends unfilled never rested, unlike a resting one that expires.
         (
+            ioc(),
+            ["canceled-expired", "canceled-child", "canceled-child"],
+            ["order.rejected"; 3],
+        ),
+        (
+            ioc(),
+            ["canceled", "canceled-child", "canceled-child"],
+            ["order.rejected"; 3],
+        ),
+        (
+            ioc(),
+            ["filled", "pending", "pending"],
+            ["order.accepted"; 3],
+        ),
+        (
+            grouped(),
+            ["canceled-expired", "canceled-child", "canceled-child"],
+            ["order.accepted", "order.rejected", "order.rejected"],
+        ),
+        (
+            grouped(),
             ["canceled-post-only", "canceled-child", "canceled-child"],
             ["order.rejected"; 3],
         ),
         (
+            grouped(),
             ["open", "open", "canceled-reduce-only"],
             ["order.accepted", "order.accepted", "order.rejected"],
         ),
     ] {
         let (mut e, s, mut t) = ready_grouped();
-        let send = submit(&mut e, &mut t, vec![grouped()]);
+        let send = submit(&mut e, &mut t, vec![entry]);
         let legs = ids(&send);
         ack(&mut e, &mut t, &send);
         // Not decided yet: neither an event nor proof.

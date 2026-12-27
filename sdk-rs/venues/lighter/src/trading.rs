@@ -93,8 +93,8 @@ struct Job {
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
     reference_checked: bool,
-    /// Every grouped-order leg this job prepared; held against cancel/amend.
-    group_legs: Vec<String>,
+    /// Every grouped-order leg this job prepared, entry included; held against cancel/amend.
+    group_legs: Vec<(String, placement::Shape)>,
     /// Legs of acknowledged groups that the stream or a snapshot must prove.
     group_accepted: Vec<String>,
     group_seen: HashSet<String>,
@@ -336,7 +336,7 @@ impl Lighter {
             .iter_mut()
             .chain(self.trading.queue.iter_mut())
         {
-            if job.group_legs.iter().any(|own| own == client_index) {
+            if job.group_legs.iter().any(|(own, _)| own == client_index) {
                 job.group_seen.insert(client_index.to_string());
             }
         }
@@ -926,10 +926,14 @@ impl Lighter {
             }
             _ => return,
         };
-        let group_legs: Vec<String> = steps
+        let group_legs = steps
             .iter()
             .filter_map(|step| match step {
-                Step::Group { orders, .. } => Some(orders.iter().map(|p| p.order.id.clone())),
+                Step::Group { orders, .. } => Some(
+                    orders
+                        .iter()
+                        .map(|p| (p.order.id.clone(), placement::Shape::of(&p.native))),
+                ),
                 _ => None,
             })
             .flatten()
@@ -991,12 +995,18 @@ impl Lighter {
     }
 
     /// A leg of a grouped placement whose job has not finished.
-    pub(crate) fn group_pending(&self, id: &str) -> bool {
+    fn group_pending(&self, id: &str) -> bool {
+        self.group_leg(id).is_some()
+    }
+
+    /// How a pending group's order `id` executes.
+    pub(crate) fn group_leg(&self, id: &str) -> Option<placement::Shape> {
         self.trading
             .active
             .iter()
             .chain(self.trading.queue.iter())
-            .any(|job| job.group_legs.iter().any(|leg| leg == id))
+            .flat_map(|job| &job.group_legs)
+            .find_map(|(leg, shape)| (leg == id).then_some(*shape))
     }
 
     /// None for a builder-fee exempt account: no integrator attributes, and the

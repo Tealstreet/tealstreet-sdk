@@ -1756,9 +1756,12 @@ impl Lighter {
     ) {
         match self.map_order_row(cx, raw, market_hint, true) {
             Ok(order) => {
-                // A snapshot row proves a grouped leg by its own client order index.
+                // A snapshot row proves a grouped leg by its own client order index, once decided.
                 if let Some(order) = &order
                     && let Some(client_index) = client_order_index(raw)
+                    && self.group_leg(&client_index).is_none_or(|shape| {
+                        matches!(crate::trading::leg_decision(raw, shape), Some(Ok(())))
+                    })
                 {
                     census
                         .observed
@@ -2300,7 +2303,7 @@ impl Lighter {
         for (client_index, id, symbol) in census.observed {
             if !refused.contains(&symbol) {
                 self.note_client_order(&client_index, &id);
-                if self.group_pending(&client_index) {
+                if self.group_leg(&client_index).is_some() {
                     cx.order_accepted(&client_index);
                 }
                 self.trade_group_observed(cx, &client_index);
@@ -2852,11 +2855,11 @@ impl Lighter {
                     let client_index = client_order_index(row);
                     let group_leg = client_index
                         .as_deref()
-                        .filter(|index| self.group_pending(index));
+                        .and_then(|index| Some((index, self.group_leg(index)?)));
                     let mut proves_leg = true;
-                    if let Some(index) = group_leg {
+                    if let Some((index, shape)) = group_leg {
                         // The placement returned the client index, so its decision names that.
-                        match crate::trading::leg_decision(row) {
+                        match crate::trading::leg_decision(row, shape) {
                             Some(Ok(())) => cx.order_accepted(index),
                             Some(Err(error)) if !self.account.suppressed.contains(&order.id) => cx
                                 .order_rejected(

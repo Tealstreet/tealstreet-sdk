@@ -46,7 +46,7 @@ pub(super) struct ModifyTarget {
 }
 /// What a row's status can prove depends on how the order executes.
 #[derive(Clone, Copy)]
-pub(super) struct Shape {
+pub(crate) struct Shape {
     /// Market or IOC limit: it either fills at once or ends with no effect.
     pub immediate: bool,
     /// Stop or take-profit: it waits untriggered as `pending`.
@@ -276,9 +276,13 @@ fn verdict(row: &OrderRow, shape: Shape) -> Option<Verdict> {
         _ => None,
     }
 }
-/// The venue's decision on a grouped leg from its stream row, by the same status rules as an
-/// ordinary placement. `canceled-child` ends a leg whose entry was refused.
-pub(crate) fn leg_decision(raw: &serde_json::value::RawValue) -> Option<Result<(), VenueError>> {
+/// The venue's decision on one order of a group, its entry included, from the order's row: the
+/// status rules of an ordinary placement of that `shape`. `canceled-child` ends a leg whose entry
+/// was refused.
+pub(crate) fn leg_decision(
+    raw: &serde_json::value::RawValue,
+    shape: Shape,
+) -> Option<Result<(), VenueError>> {
     #[derive(Deserialize)]
     struct Nested<'a> {
         #[serde(default, borrow)]
@@ -286,11 +290,6 @@ pub(crate) fn leg_decision(raw: &serde_json::value::RawValue) -> Option<Result<(
     }
     let nested = serde_json::from_str::<Nested<'_>>(raw.get()).ok()?;
     let row = serde_json::from_str::<OrderRow>(nested.order.unwrap_or(raw).get()).ok()?;
-    // Only the attached legs of a group are ever `pending`: they wait on their entry.
-    let shape = Shape {
-        immediate: false,
-        trigger: true,
-    };
     match verdict(&row, shape)? {
         Verdict::Live if row.status == "canceled-child" => Some(Err(refused("canceled-child"))),
         Verdict::Live => Some(Ok(())),
