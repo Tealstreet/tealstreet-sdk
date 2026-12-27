@@ -110,8 +110,11 @@ sentAction();
 // Out of reach, it fails unsent, and no order goes round the tunnel.
 tunnel.handle = undefined;
 const [third, fourth] = await Promise.all(['Early', 'Late'].map((name) => trader(client, name)));
+// The connection cut off above comes back after a random delay, and has sent nothing until the next order.
+while (tunnel.open.size === 0) await new Promise((resolve) => setTimeout(resolve, 100));
+assert.equal(tunnel.open.size, 1, 'the accounts do not share one connection');
 tunnel.unreachable = true;
-tunnel.socket!.close(1006);
+for (const connection of tunnel.open) connection.close(1006);
 const early = outcome(third.placeOrder(limitBuy));
 while (tunnel.failed.length < 4) await new Promise((resolve) => setTimeout(resolve, 100));
 assert.deepEqual(tunnel.failed, ['8443', '8443', '', '']);

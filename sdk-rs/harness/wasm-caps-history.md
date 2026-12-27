@@ -28,6 +28,18 @@ KiB. Bitget's own cap is unchanged.
 | --- | ---: | ---: | ---: |
 | combined | [20086842](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51669531673/job/159719250064) | 20078592 | 20098048 |
 
+## 2026-12-26 — #4372 raises the Derive and combined ceilings
+
+Derive's read-only option catalogue, per-expiry snapshots and streaming quote fields (TEAL-432) link
+option commands, derivative metadata and option ticker frames into the Derive family. Both sizes are
+local release builds of this PR merged with master `fce64a645a`, with Rust 1.99.0, wasm-bindgen 0.2.129
+and Binaryen 132. Each cap is rule 17: plus the 10240 B reserve, rounded up to a KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| derive | 2368767 (local) | 2276352 | 2379776 |
+| combined | 20189225 (local) | 20114432 | 20200448 |
+
 ## 2026-12-26 — #4682 raises the combined ceiling
 
 The long scaled order fix (TEAL-1219) on a master already 10847 B under the combined cap. CI measured
@@ -6209,3 +6221,15 @@ The other caps above stay higher than the bot's raise on master (#4629), which m
 
 CI measured `4e40cad02e` (this PR on master `4024647703`) at Bitget 3324736 B, over the merged cap 3306496. Rule 17
 on that size: Bitget 3306496 -> 3335168. The combined module passed its cap and is unchanged.
+
+## 2026-12-27 — #4661 merged with #4372
+
+#4372 raised Derive and the combined module on a master without the hosted close, so both caps are rule 17 on the
+sum, set ahead of measurement; CI on this merge measures them. The master sizes are CI's at `8884c92fd9`, and the
+growth is the hosted close measured above: 27351 B for Derive (2265216 to 2292567) and 42861 B for the combined
+module. The other caps keep this PR's values, which are all higher than master's.
+
+| module | master B | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| derive | [2369541](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52080800928/job/161037317811) | 2396892 | 2302976 | 2407424 |
+| combined | [20231322](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52080800928/job/161037317503) | 20274183 | 20191232 | 20285440 |
