@@ -7,6 +7,38 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — combined module for #4715 on master with #4489
+
+CI measured `112218919192` on master `7aebf06472` (#4361, #4489) at 22975724 B. Web and Node modules are
+byte-identical. Master's own raise to 22976512 (#4790) landed first and changed no Rust, so this measurement stands; it
+leaves only 788 B under that cap, less than the reserve. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. No
+family cap changes.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | [22975724](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52138197858/job/161221182404) | 22976512 | 22986752 | 11028 | `63abbad1886661479df80f27b1461d1618cdeb88ed18626c7c2712125542470f` |
+
+## 2026-12-27 — master `7aebf06472`: combined ceiling from CI's measurement
+
+Master went over its own combined cap once #4667 and #4489 merged side by side, each within its own raise. CI measured
+`7aebf06472` at 22966033 B for both targets, SHA-256 `1b882eb08c920ac65ba818b4c408595b84cdcd393f9bd6800f6107983c64e220`,
+23313 B over the cap. `b21cff8a73` (#4784) changes no Rust. The cap is rule 17 on CI's figure: plus the 10240 B
+reserve, rounded up to a KiB. Every family cap is unchanged.
+
+| module | master B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [22966033](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52136952161/job/161217067298) | 22942720 | 22976512 |
+
+## 2026-12-27 — #4361 combined ceiling from CI's measurement
+
+After merging master into #4361 (3eba0edc), CI measured the combined wasm at 22932278 B, 2870 B over the projected
+22929408. The cap is rule 17 on CI's number: plus the 10240 B reserve, rounded up to a KiB. Master's combined cap is still
+22906880, so no other change shares this raise.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [22932278](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52125268304/job/161179992294) | 22929408 | 22942720 |
+
 ## 2026-12-27 — #4355 merged with master `fc71f36e73`: combined ceiling
 
 Base `1df925b677` combined cap 20242432; #4355 22871040 (+2628608, the enforced-risk crate); master 20278272 (+35840,
@@ -5914,6 +5946,33 @@ families passed their caps and are unchanged.
 | apexomni | 2399888 | 2392064 | 2410496 | 10608 | `fb25d0449d0f608c6125be6bc2f75ba7c1266c30d5d26c77aa38fe4b38be2876` |
 | asterdex | 2604406 | 2593792 | 2615296 | 10890 | `a5197d775827cdfcc9ceb4c7ae08438d56b466aa686f6915cfa29463785e0013` |
 
+## 2026-12-22 — TEAL-756 OKX Spot and OKX Demo Spot (#4361)
+
+Commit `c704c15308` measured by its own CI family artifacts (run 51078200838; okx job 157718126841,
+orderly job 157718126966). The okx growth is the cash Spot catalogue, balances, orders and history that
+both new venues share. Orderly passes a cap that was nearly full; this PR changes only shared registry
+and metadata code there. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families fit
+their caps, and so does the combined module: 19,891,716 B at `1987610124` (run 51074353480).
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| okx | 2427189 | 2415616 | 2438144 | 10955 | `614aa630992e38ad4702118fcedd3e6867025663b4ee6e06d5dc4454cf53cdb8` |
+| orderly | 2034861 | 2034688 | 2045952 | 11091 | `547877b2c012fa5806664134ef29cf3277da4a5493a54c77f1f48e818088d418` |
+
+Merged with #4477, whose Orderly cap of 2,046,976 B is higher and is the one kept.
+
+## 2026-12-23 — TEAL-756 Bybit after merging master (#4361)
+
+Commit `1d3ffedc04`, built by CI as merge `5b69d85` with master `95ec9b3005`, measured by its own CI family
+artifact (run 51273296171; bybit job 158384012587). Bybit is 201 B over its cap. Master alone measured
+2,967,359 B, 193 B under it; this PR adds 394 B. It changes no Bybit code, only the shared venue lists every
+family links (registry, metadata, symbols, chaser and enforced risk); the growth was not split between them.
+Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families passed their caps and are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bybit | 2967753 | 2967552 | 2978816 | 11063 | `7c53e28f129337d3f4e72a06fdd7ab020ec116714071edb0846916ef12ba7c19` |
+
 ## 2026-12-23 — TEAL-1006 causal open-orders read on Crypto.com and Backpack (#4520)
 
 Commit `03d897217d1`, built by CI as merge `34254e6`, measured by its own CI family artifacts
@@ -6357,3 +6416,44 @@ other families fit and are unchanged. CI kept no combined module, so that row ha
 | paradex | [2660631](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767276350) | 2660352 | 2671616 | 10985 | `ec991d2c1d276ad9f2d2e11f7f10822fb266a9e4af092cfb4f4991fcd67278a5` |
 | woo | [3186693](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767276359) | 3185664 | 3197952 | 11259 | `fa8bf1c8cb342c1f29350a970f15702737caf568c1bfafefd81c4c3b8f2406cf` |
 | combined | [20126391](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767275519) | 20101120 | 20136960 | 10569 | n/a |
+
+## 2026-12-27 — TEAL-756 OKX Spot after merging master (#4361)
+
+Merge commit `0cefe58f59`, built locally with the pinned toolchain, wasm-bindgen 0.2.129 and Binaryen 132
+(`build.sh --venue okx`). Master `fce64a645a` measured 2,437,090 B in its own CI, so OKX Spot adds about 19 KB:
+the cash catalogue, balances, orders and history both new venues share. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. Other families keep master's caps.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| okx | 2456029 | 2441216 | 2466816 | 10787 | `7b2a38590cdcb72dae33fedaeeb72689f3f63f8e61633d83f11d69c558cdd6bf` |
+
+The combined module at `44869d48e1` (merged with master `84a2b43de5`), measured by CI run 52035308630, job
+160891902970, is 3,501 B over its cap. Master alone measured 20,105,694 B; OKX Spot adds 12,239 B.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 20117933 | 20114432 | 20128768 | 10835 | `ab248115fe5ea4de90eb0496a6c22fed4b77d877b718274fee84221a473530bd` |
+
+Merged with master `4024647703` (#4683 and #4620), the combined module no longer fits 20,159,488 B. CI measured this
+branch at `a21c04a95a` at 20,152,736 B, 14,656 B over master `5a1c6c6fb3` (20,138,080 B). #4683's merge measured
+20,141,552 B and #4620 adds 3,284 B. The size below is their sum, not a measurement of the merge.
+
+| module | expected B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 20159492 | 20159488 | 20170752 | 11260 |
+
+## 2026-12-27 — TEAL-756 OKX Spot after merging #4482 (#4361)
+
+#4482 (order freshness) and OKX Spot both grow the okx family, so the higher of the two caps, 2,466,816 B, does not hold
+the merge. CI measured okx at 2,437,628 B without either (#4766 head `5d472df26a`), 2,455,212 B with #4482
+(`69175eb3b8`) and 2,458,549 B with OKX Spot (`50281d2e15`), all on master `1df925b6`. The size below is their sum, not
+a measurement of the merge. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Every other family fits master's cap.
+
+Combined is master's 20,278,272 B plus this PR's own raise of 22,528 B. The expected size, summed the same way, is
+20,274,242 B.
+
+| module | expected B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| okx | 2476133 | 2465792 | 2487296 | 11163 |
+| combined | 20274242 | 20278272 | 20300800 | 26558 |

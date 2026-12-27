@@ -6,7 +6,7 @@ import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/saf
 import { editTraderStop } from './enforcedRisk/gate';
 import { answered, provePositions } from './positionProof';
 import { hasOnlySizedMarketStops } from './wholeStop';
-import { attachedLegEntry } from '@tealstreet/script-api-core/src/order/attachedLegs';
+import { attachedLegEntry, isRestingEntryLeg } from '@tealstreet/script-api-core/src/order/attachedLegs';
 
 /** How long an accepted stop may take to appear among the open orders, as in auto stop loss (TEAL-1087). */
 const LISTED_WAIT_MS = 10_000;
@@ -25,6 +25,10 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 const sameSize = (a: number, b: number): boolean => Math.abs(a - b) <= Math.max(a, b) * 1e-9;
 export const named = (stops: readonly Order[]): string => stops.map((stop) => `${stop.price} (${stop.id})`).join(', ');
 
+/** On Bitunix and KuCoin only the leg's id names its entry, and on Bitunix cancelling it cancels the entry (TEAL-1183). */
+const isOpenEntrysLeg = (order: Order, live: readonly Order[]): boolean =>
+  attachedLegEntry(order, live) !== undefined || isRestingEntryLeg(order, live);
+
 /** The position's own live stops. One attached to an entry that is still open protects that entry's fill, so it stays. */
 export const positionStops = (exchange: ExchangeLike, symbol: string, side: Order['side']): Order[] => {
   const live = ordersOf(exchange).filter(isLive);
@@ -33,7 +37,7 @@ export const positionStops = (exchange: ExchangeLike, symbol: string, side: Orde
       order.symbol === symbol &&
       order.side === side &&
       order.type === OrderType.StopLoss &&
-      !attachedLegEntry(order, live),
+      !isOpenEntrysLeg(order, live),
   );
 };
 
@@ -124,8 +128,7 @@ export const watchForListing = (exchange: ExchangeLike, order: PlaceOrderOpts, s
       // Bybit answers a whole-position stop without an id. Only a sure match counts: the old stops go on its word.
       const live = ordersOf(exchange).filter(isLive);
       const own = rows.filter(
-        (row) =>
-          !before.has(row.id) && !attachedLegEntry(row, live) && (row.amount === 0 || sameSize(row.amount, size)),
+        (row) => !before.has(row.id) && !isOpenEntrysLeg(row, live) && (row.amount === 0 || sameSize(row.amount, size)),
       );
       return own.length === 1 ? own[0] : undefined;
     };

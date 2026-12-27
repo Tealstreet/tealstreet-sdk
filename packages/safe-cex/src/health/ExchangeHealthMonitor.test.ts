@@ -97,6 +97,9 @@ describe('ExchangeHealthMonitor', () => {
           true,
         ),
       ).toBe('order_warning');
+      expect(monitor.processMessage('KuCoin cancelled your BTCUSDT limit buy without filling it.', true)).toBe(
+        'order_warning',
+      );
       expect(monitor.processMessage('KuCoin cancelled your BTCUSDT order', true)).not.toBe('order_warning');
       monitor.dispose();
     });

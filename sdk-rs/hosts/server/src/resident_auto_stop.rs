@@ -31,7 +31,7 @@ use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesVi
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, Connection, CorePricing, Event, MAX_UNSEEN_REPLACEMENTS,
     MOVE_DEADLINE_MS, MaintainerState, OrdersRead, PassContext, PassStep, SendResult, SidePass,
-    StoreView, WHOLE_PENDING_MS, side_open,
+    StoreView, WHOLE_PENDING_MS, both_lists_current, side_open,
 };
 use safe_cex_enforced_risk::host::messages::RuntimeMessage;
 use safe_cex_enforced_risk::host::state::{
@@ -510,8 +510,9 @@ struct BalanceReads {
     /// Margin currencies no finite number, of the managed markets with a position or an opening
     /// order whose max loss is a share of the balance. Looked at only once a balance is loaded.
     not_finite: BTreeSet<String>,
-    /// Of the same markets, those with nothing to price from: a coin the venue lists no row for yet
-    /// (`lacks_margin_row`), or no row of their own beside a total that is no finite number.
+    /// Of the same markets, and those whose max loss was saved with no currency (TEAL-1162), the ones
+    /// with nothing to price from: a coin the venue lists no row for yet (`lacks_margin_row`), or no
+    /// row of their own beside a total that is no finite number.
     missing: BTreeSet<String>,
     /// Of the same markets, those with no row of their own that are priced from the account's total.
     from_total: BTreeSet<String>,
@@ -533,7 +534,7 @@ impl BalanceReads {
             AccountPolicy::Enforced(enforced)
                 if matches!(enforced.max_loss, MaxLoss::PercentOfAdjustedBalance { .. })
         );
-        if reads.account == BalanceRead::Unread || !by_balance {
+        if reads.account == BalanceRead::Unread {
             return reads;
         }
         // read on every balance change while a currency is bad, so without the option symbols a venue may list
@@ -553,6 +554,13 @@ impl BalanceReads {
             };
             let market = market_of(listed, store.option_symbols.contains(symbol));
             if !state.auto_stop_active(account, Some(&market), &store.venue) {
+                continue;
+            }
+            // a fixed max loss needs no balance, but one saved without its currency is only read beside its coin's
+            if !by_balance
+                && !(state.saved_without_currency(account, symbol)
+                    && lacks_margin_row(&extras, &market))
+            {
                 continue;
             }
             let slice = balance_slice(store.balance.as_ref(), &extras, &market);
@@ -889,6 +897,8 @@ pub(crate) struct Resident {
     /// Per currency, whether a round last saw the venue list it; false once the journal said its
     /// markets are priced from the account's total.
     margin_rows: BTreeMap<String, bool>,
+    /// The last round ran without `both_lists_current`, so what waits for them needs another.
+    awaits_lists: bool,
     writer: Writer,
     /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
     acting: Writer,
@@ -1275,7 +1285,7 @@ impl Unresolved {
             })
     }
 
-    /// A positions read proves its side flat, by the risk crate's `side_open`: an incomplete read
+    /// A positions read proves its side flat, by the risk crate's `side_open`: an out-of-date read, an incomplete one
     /// with no row of it, or a row of zero contracts with notional left, proves nothing.
     fn guards_nothing(
         &self,
@@ -1301,9 +1311,20 @@ impl Unresolved {
     }
 }
 
+fn store_lists_current(store: &AlgoStore) -> bool {
+    store.loaded.is_some_and(|loaded| {
+        both_lists_current(
+            loaded.orders,
+            loaded.orders_stale,
+            loaded.positions,
+            loaded.positions_stale,
+        )
+    })
+}
+
 /// A positions read proves `side` of `symbol` flat, by the risk crate's `side_open`: an unloaded
-/// read, an incomplete one with no row of it, or a row of zero contracts with notional left,
-/// proves nothing.
+/// read, an out-of-date one, an incomplete one with no row of it, or a row of zero contracts with
+/// notional left, proves nothing.
 fn proven_flat(
     store: &AlgoStore,
     symbol: &str,
@@ -1577,6 +1598,7 @@ impl Resident {
                 from_total: BTreeSet::new(),
             },
             margin_rows: BTreeMap::new(),
+            awaits_lists: false,
             writer: Writer::Client,
             acting: Writer::Client,
             client_may_write: false,
@@ -2097,8 +2119,8 @@ impl Resident {
         !queued.is_empty()
     }
 
-    /// Rows wake the maintainer; tickers only once they first price a held symbol, and the
-    /// balance only while the last round had no reading of it.
+    /// Rows wake the maintainer, and so do lists up to date again; tickers only once they first
+    /// price a held symbol, and the balance only while the last round had no reading of it.
     fn wakes(&self, change: &Change) -> bool {
         if change.orders
             || change.positions
@@ -2109,7 +2131,10 @@ impl Resident {
         {
             return true;
         }
-        if self.waiting_for_orders.is_some() && self.coverage.covers(&self.port.store()) {
+        // a list coming back up to date may change no row
+        if (self.awaits_lists && store_lists_current(&self.port.store()))
+            || (self.waiting_for_orders.is_some() && self.coverage.covers(&self.port.store()))
+        {
             return true;
         }
         // a balance changes no row, so it is looked at only while the last round had no reading, and
@@ -2133,6 +2158,8 @@ impl Resident {
     /// Advertises the writer and, while it is the resident, maintains when `woken` or when it has
     /// just become the writer.
     async fn round(&mut self, woken: bool) {
+        // also when not the writer: a side can be proven flat with no row changed (TEAL-1099)
+        self.awaits_lists = !store_lists_current(&self.port.store());
         if self.waiting_for_orders.is_some() && self.coverage.covers(&self.port.store()) {
             self.orders_current();
         }
@@ -2151,6 +2178,8 @@ impl Resident {
                 Some(shown) => settled = shown,
                 None => order_view_confirmed = false,
             }
+            // a list may have gone out of date while the native account was asked
+            self.awaits_lists |= !store_lists_current(&self.port.store());
             // also when not the writer: a predecessor not yet disposed may end a shared hold
             self.take_on_confirmed(&mut policy.state);
             self.note_whole_orders(&mut policy.state);
@@ -2439,6 +2468,7 @@ impl Resident {
             all.positions_complete,
             all.orders_loaded,
             all.orders_stale,
+            all.positions_stale,
             // the resident's book is the store alone, so it holds no send on its way (DESIGN)
             &|_, _| false,
             now,
@@ -2526,7 +2556,7 @@ impl Resident {
         // an account update still on its way, not an adapter's fault: the journal alone
         for currency in self.balances.missing.difference(&before.missing) {
             crate::state::Log::warn(&format!(
-                "{}: resident auto stop: no {currency} balance to price from, its markets wait",
+                "{}: resident auto stop: no {currency} balance to price from yet",
                 self.account
             ));
         }

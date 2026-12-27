@@ -54,7 +54,7 @@ use crate::{
     account::{Placement, valid_cloid},
     sign,
 };
-use safe_cex_engine::log::{Level, code};
+use safe_cex_engine::log::{Level, Value, code};
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::Operation;
 use safe_cex_engine::{
@@ -2919,19 +2919,25 @@ fn notice_partial_fill(cx: &mut Cx<'_, Pending>, order: &Order, row: &Oid) {
     {
         return;
     }
-    cx.notice(
+    let side = if order.side == OrderSide::Buy {
+        "buy"
+    } else {
+        "sell"
+    };
+    cx.event(
         Level::Warn,
         code::ORDER_PARTIALLY_FILLED,
         format!(
-            "Only {filled} of {} {} was filled by your market {}. The rest was cancelled.",
-            order.amount,
-            order.symbol,
-            if order.side == OrderSide::Buy {
-                "buy"
-            } else {
-                "sell"
-            },
+            "Only {filled} of {} {} was filled by your market {side}. The rest was cancelled.",
+            order.amount, order.symbol,
         ),
+        vec![
+            ("orderId", row.oid.to_string().into()),
+            ("symbol", order.symbol.as_str().into()),
+            ("side", Value::StaticStr(side)),
+            ("amount", order.amount.into()),
+            ("filled", filled.into()),
+        ],
     );
 }
 

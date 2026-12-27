@@ -505,6 +505,11 @@ export interface CommandOptions {
    * Checked at command-owned managed HTTP continuations/handoffs until native terminal, even after caller timeout.
    * Requires native httpCommandOwner metadata. */
   assertCurrent?(): void;
+  /** Synchronously return undefined, or throw to keep a request of this command from being sent; the
+   * command then fails NotSent with that error's message and kind. Asked before each request until the
+   * command's first write has gone out, and never of an answer: a command that has begun must finish.
+   * Requires native httpCommandOwner metadata. */
+  beforeSend?(): void;
   /** Override the host deadline for this call only; same bounds as commandTimeoutMs.
    * The effective wait also enters the engine as receipt metadata; never the venue. */
   timeoutMs?: number;
