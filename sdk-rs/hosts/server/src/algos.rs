@@ -4278,7 +4278,7 @@ mod tests {
                     tap: None,
                     dispatched_authorities: RefCell::default(),
                     own_orders: stop::OwnOrders::default(),
-            decisions: Default::default(),
+                    decisions: Default::default(),
                 };
                 let place = |command| Command::PlaceOrders {
                     command,
