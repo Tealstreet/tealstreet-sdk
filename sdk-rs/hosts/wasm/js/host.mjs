@@ -136,6 +136,13 @@ const socketStats = () => ({
   open: 0, initialized: 0, lastReceived: 0, lastCloseCode: undefined, lastCloseAt: 0, closes: 0, closeStreak: 0,
 });
 
+/** Commands the engine takes without an id, so it can never answer them: waiting for one only times out.
+ * `the_host_waits_only_for_commands_the_engine_can_answer` (engine) compares this with every command. */
+const UNANSWERED_OPS = new Set([
+  'publicFeedUpdate', 'setPollScale', 'networkRestored', 'setTickerSymbols', 'setTickerInterest', 'subscribeOrderBook',
+  'unsubscribeOrderBook', 'subscribeCandles', 'unsubscribeCandles', 'repairSubscription',
+]);
+
 const CHUNK_BYTES = 16 * 1024;
 const MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
@@ -565,6 +572,8 @@ export class EngineHost {
     this.timers = new Map();
     this.commands = new Map();
     this.commandAdmissions = new Map();
+    // By command: { check, wrote, refusal }, asked only before a request goes out.
+    this.commandSendChecks = new Map();
     // Timed commands owning a sign attempt, HTTP request or managed preparation.
     this.stageCauses = new Map();
     this.stageCause = undefined;
@@ -705,6 +714,7 @@ export class EngineHost {
     let onEvent;
     let onStage;
     let assertCurrent;
+    let beforeSend;
     try {
       if (command.op === 'scheduleCancel' && command.time != null
           && (!Number.isSafeInteger(command.time) || command.time < 0)) {
@@ -719,18 +729,19 @@ export class EngineHost {
       onStage = options?.onStage;
       if (onStage !== undefined && typeof onStage !== 'function') throw new TypeError('Command stage observer must be a function');
       assertCurrent = options?.assertCurrent;
-      if (assertCurrent !== undefined) {
-        if (typeof assertCurrent !== 'function') throw new TypeError('Command owner check must be a function');
+      if (assertCurrent !== undefined && typeof assertCurrent !== 'function') throw new TypeError('Command owner check must be a function');
+      beforeSend = options?.beforeSend;
+      if (beforeSend !== undefined && typeof beforeSend !== 'function') throw new TypeError('Command send check must be a function');
+      if (assertCurrent !== undefined || beforeSend !== undefined) {
         if (typeof this.engine.httpCommandOwner !== 'function') {
           throw new ExchangeError('Engine predates command ownership checks; update the SDK/WASM', { kind: 'unsupported', outcome: 'notSent' });
         }
-        if (assertCurrent() !== undefined) {
+        if (assertCurrent?.() !== undefined) {
           throw new ExchangeError('Command owner check must complete synchronously', { kind: 'invalidInput', outcome: 'notSent' });
         }
       }
     } catch (error) { return Promise.reject(error); }
-    const reply = command.op === 'publicFeedUpdate' || command.op === 'setTickerSymbols' || command.op === 'setPollScale' || command.op === 'networkRestored' || command.op === 'subscribeOrderBook' || command.op === 'unsubscribeOrderBook'
-      || command.op === 'subscribeCandles' || command.op === 'unsubscribeCandles' || command.op === 'repairSubscription'
+    const reply = UNANSWERED_OPS.has(command.op)
       ? undefined
       : this.nextCommand++;
     const clientOrderIds = reply !== undefined && Array.isArray(command.orders)
@@ -742,6 +753,7 @@ export class EngineHost {
         receiptKey: `${this.receiptSession ??= receiptSession(this.entropy)}:${reply}`, commandId: reply, orderIdentities: [] };
     } catch (error) { return Promise.reject(error); }
     if (reply !== undefined && assertCurrent) this.commandAdmissions.set(reply, assertCurrent);
+    if (reply !== undefined && beforeSend) this.commandSendChecks.set(reply, { check: beforeSend, wrote: false });
     const promise = reply === undefined
       ? Promise.resolve()
       : new Promise((resolve, reject) => this.commands.set(reply, { resolve, reject, identity, onEvent, onStage,
@@ -1213,6 +1225,7 @@ export class EngineHost {
     for (const [id, pending] of this.commands) this.settleCommand(id, this.deadError
       ? new EngineDeadError(this.deadError.cause, pending.identity) : new EngineDisposedError(pending.identity, true), true);
     this.commandAdmissions.clear();
+    this.commandSendChecks.clear();
     for (const id of this.socketFailures.keys()) attempt(() => this.clearSocketFailure(id));
     for (const controller of this.requests.values()) attempt(() => controller.abort());
     this.requests.clear();
@@ -1976,6 +1989,8 @@ export class EngineHost {
       }
       case 'done': {
         this.commandAdmissions.delete(action.command);
+        const refusal = this.commandSendChecks.get(action.command)?.refusal;
+        this.commandSendChecks.delete(action.command);
         this.stage(action.command, 'reply');
         const pending = this.commands.get(action.command);
         if (!pending) {
@@ -1987,7 +2002,10 @@ export class EngineHost {
           break;
         }
         if (action.error !== undefined && action.detail && typeof action.detail.message === 'string') {
-          const error = new ExchangeError(action.detail.message, action.detail);
+          // The engine knows only that a request was not prepared; the check knows why.
+          const detail = refusal && action.detail.outcome === 'notSent'
+            ? { ...action.detail, message: refusal.message, kind: refusal.kind ?? action.detail.kind } : action.detail;
+          const error = new ExchangeError(detail.message, detail);
           classifyUnansweredRead(error, pending.identity.op);
           commandReceiptSnapshot(error, pending.identity);
           this.settleCommand(action.command, error, true);

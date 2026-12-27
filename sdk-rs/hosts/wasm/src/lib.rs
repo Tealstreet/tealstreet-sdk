@@ -1930,6 +1930,9 @@ impl WasmEngine {
 #[cfg(feature = "algos")]
 mod algos;
 
+#[cfg(feature = "enforced-risk")]
+mod enforced_risk;
+
 #[cfg(feature = "algos")]
 impl WasmEngine {
     /// A taken frame also reaches the algos: its fills and the store it left.
@@ -2870,7 +2873,8 @@ mod tests {
                     "binance" | "hyperliquid" | "paradex" => {
                         safe_cex_engine::PositionHistory::FillsSymbol
                     }
-                    "bybit" | "bybitdemo" | "hyrotrader" => safe_cex_engine::PositionHistory::Bybit,
+                    "bybit" => safe_cex_engine::PositionHistory::BybitLifecycles,
+                    "bybitdemo" | "hyrotrader" => safe_cex_engine::PositionHistory::Bybit,
                     "okx" | "okxeu" | "okxdemo" | "okxeudemo" => {
                         safe_cex_engine::PositionHistory::Okx
                     }

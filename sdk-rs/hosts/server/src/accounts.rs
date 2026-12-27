@@ -1763,7 +1763,14 @@ const BYBIT_SITE_VENUES: [&str; 3] = ["bybit", "bybitinverse", "bybitspot"];
 /// Venues that read the Hyperliquid builder and vault; the browser sends the
 /// builder with every account's init, whatever its venue.
 const HYPERLIQUID_VENUES: [&str; 2] = ["hyperliquid", "hyperliquidspot"];
-const OKX_VENUES: [&str; 4] = ["okx", "okxeu", "okxdemo", "okxeudemo"];
+const OKX_VENUES: [&str; 6] = [
+    "okx",
+    "okxeu",
+    "okxdemo",
+    "okxeudemo",
+    "okxspot",
+    "okxdemospot",
+];
 
 /// A Bybit site on another venue would change nothing the browser engine does,
 /// so the init is refused rather than trusted to route.
@@ -3349,7 +3356,7 @@ impl Registry {
             identity::actor_digest(user, init)?
         };
         let registry_name = identity.as_deref().unwrap_or(&init.account_name);
-        let venue_account = shared_venue_account(user, &venue, registry_name, init);
+        let venue_account = shared_venue_account(user, &venue, registry_name, init, public_only);
         self.user_drains
             .track(user, registry_name, &running, std::sync::Weak::new());
         if let Some(lease) = &authority.lease {
@@ -5297,13 +5304,19 @@ pub fn resume_id() -> String {
 /// AGT-196: the venue account `init` connects to, the same for every login
 /// holding its key, so their fills share one `fillKey`. A key this cannot read
 /// falls back to this user's own account, which no other login shares: its
-/// fills match no other login's claim and fail open, so it is logged.
+/// fills match no other login's claim and fail open, so it is logged. A
+/// public-only account has no key and no private fills, so it falls back quietly.
 pub(crate) fn shared_venue_account(
     user: &str,
     venue: &str,
     registry_name: &str,
     init: &InitPayload,
+    public_only: bool,
 ) -> String {
+    let own = || crate::host_notify::Scope::new(user, venue, registry_name, "").account_digest;
+    if public_only {
+        return own();
+    }
     identity::venue_account(init).unwrap_or_else(|_| {
         // Closed fields only: the venue name, never the key or the user.
         Log::warn(&format!(
@@ -5315,7 +5328,7 @@ pub(crate) fn shared_venue_account(
                 "unknown"
             }
         ));
-        crate::host_notify::Scope::new(user, venue, registry_name, "").account_digest
+        own()
     })
 }
 
@@ -8214,7 +8227,14 @@ pub(crate) mod tests {
     #[test]
     fn a_valid_okx_sub_broker_code_reaches_the_okx_engine_options() {
         let code = format!(r#","okxBrokerId":"{OKX_SUB_BROKER}""#);
-        for venue in ["okx", "okxeu", "okxdemo", "okxeudemo"] {
+        for venue in [
+            "okx",
+            "okxeu",
+            "okxdemo",
+            "okxeudemo",
+            "okxspot",
+            "okxdemospot",
+        ] {
             let init = okx_init(venue, &code);
             // DELEGATED construction parses these same options before adding its signer.
             let native: safe_cex_venues::EngineOptions =

@@ -742,12 +742,12 @@ pub fn delegated_released(account_name: &str) -> String {
 pub(crate) const DELEGATED_NOT_OFFERED: &str =
     "Delegated is not available for this account. Connect it in Cosigned mode.";
 
-pub(crate) fn delegated_not_offered(account_name: &str) -> String {
+pub(crate) fn delegated_not_offered(account_name: &str, message: &str) -> String {
     msg(
         account_name,
         "error",
         json!([
-            DELEGATED_NOT_OFFERED,
+            message,
             {
                 "forceToast": true,
                 "initRefused": true,
@@ -861,7 +861,7 @@ impl InitRefusalReasonClass {
                         "bybit" | "bybitinverse" | "bybitspot" | "bybitdemo",
                         Some(10003 | 10010)
                     ) | (
-                        "okx" | "okxeu" | "okxdemo" | "okxeudemo",
+                        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot",
                         Some(50110 | 50111)
                     )
                 );
@@ -1184,7 +1184,14 @@ mod tests {
                 &[10003, 10010][..],
             ),
             (
-                &["okx", "okxeu", "okxdemo", "okxeudemo"][..],
+                &[
+                    "okx",
+                    "okxeu",
+                    "okxdemo",
+                    "okxeudemo",
+                    "okxspot",
+                    "okxdemospot",
+                ][..],
                 &[50110, 50111][..],
             ),
         ] {

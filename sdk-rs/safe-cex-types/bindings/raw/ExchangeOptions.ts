@@ -109,4 +109,8 @@ type: "in-process",
 /**
  * @ts-mutable
  */
-source: PublicDataSource, }, localSigner?: LocalSignerMetadata, hyperliquidFastBook?: boolean, callerReportsPlacementFailures?: boolean, workerMirror?: boolean, engine?: "rust", publicFeed?: RustPublicFeedPolicy, };
+source: PublicDataSource, }, localSigner?: LocalSignerMetadata, hyperliquidFastBook?: boolean, callerReportsPlacementFailures?: boolean, 
+/**
+ * Placements wait for the venue's own decision where its answer to one is provisional.
+ */
+confirmPlacements?: boolean, workerMirror?: boolean, engine?: "rust", publicFeed?: RustPublicFeedPolicy, };

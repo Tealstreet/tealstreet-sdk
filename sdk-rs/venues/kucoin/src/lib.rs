@@ -34,6 +34,14 @@ use wire::*;
 
 const REST: &str = "https://api-futures.kucoin.com";
 const SNAPSHOT_SHARD: usize = 380;
+const PRIVATE_TOPICS: [&str; 6] = [
+    "/contractMarket/tradeOrders",
+    "/contractMarket/advancedOrders",
+    "/contract/positionAll",
+    "/contractAccount/wallet",
+    "/contract/marginMode",
+    "/contract/crossLeverage",
+];
 
 fn local_mutation_command_policy() -> safe_cex_engine::request_context::Policy {
     safe_cex_engine::request_context::Policy {
@@ -174,6 +182,8 @@ struct Connection {
     open: bool,
     ready: bool,
     subscribed: bool,
+    /// Subscriptions acknowledged on this connection.
+    acks: usize,
     generation: u64,
     token_pending: bool,
     supervisor: Supervisor,
@@ -189,6 +199,7 @@ impl Connection {
             open: false,
             ready: false,
             subscribed: false,
+            acks: 0,
             generation: 0,
             token_pending: false,
             supervisor: Supervisor::new(Config {
@@ -659,14 +670,7 @@ impl Kucoin {
         self.connections[channel].subscribed = true;
         match self.connections[channel].role {
             Role::Private => {
-                for topic in [
-                    "/contractMarket/tradeOrders",
-                    "/contractMarket/advancedOrders",
-                    "/contract/positionAll",
-                    "/contractAccount/wallet",
-                    "/contract/marginMode",
-                    "/contract/crossLeverage",
-                ] {
+                for topic in PRIVATE_TOPICS {
                     self.subscription(cx, channel, topic, true);
                 }
             }
@@ -724,6 +728,7 @@ impl Kucoin {
         c.open = false;
         c.ready = false;
         c.subscribed = false;
+        c.acks = 0;
         c.token_pending = false;
         c.generation = c.generation.wrapping_add(1);
         if let Some(timer) = c.pong.take() {
@@ -1190,6 +1195,13 @@ impl Venue for Kucoin {
         if message.kind == "pong" {
             if let Some(timer) = self.connections[channel].pong.take() {
                 cx.clear_timer(timer);
+            }
+            return;
+        }
+        if message.kind == "ack" && matches!(self.connections[channel].role, Role::Private) {
+            self.connections[channel].acks += 1;
+            if self.connections[channel].acks == PRIVATE_TOPICS.len() {
+                cx.order_stream_live();
             }
             return;
         }
