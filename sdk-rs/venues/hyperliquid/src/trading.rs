@@ -81,6 +81,7 @@ pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     .iter()
     .any(|start| error.message.starts_with(start))
         || error.message.ends_with(safe_cex_engine::error::CANCEL_HELD)
+        || error.message.ends_with(cover::NOT_REACHED)
     {
         return error.message.clone();
     }
@@ -2154,6 +2155,12 @@ impl Hyperliquid {
                     {
                         restore_cancel_status(cx, &o);
                         continue;
+                    }
+                    if matches!(status, Status::Text(_))
+                        && let Some(job) = self.trading.active.as_mut()
+                        && let Some(cover) = job.cover.as_mut()
+                    {
+                        cover.note_cancelled(&o);
                     }
                     if matches!(status, Status::Error { .. })
                         && let Some(job) = self.trading.active.as_mut()

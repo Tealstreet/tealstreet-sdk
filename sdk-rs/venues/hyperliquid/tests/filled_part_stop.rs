@@ -332,6 +332,21 @@ fn a_refused_stop_holds_that_cancel_and_the_other_orders_go() {
     let error = failure(&actions).expect("the held cancel is reported");
     assert!(writes(&actions).is_empty(), "the entry is not cancelled");
     assert!(error.message.ends_with(CANCEL_HELD), "{}", error.message);
+    // Both what went and what stayed are told, and the rows carry the same.
+    assert!(
+        error
+            .message
+            .starts_with("Cancelled: ETH-PERP buy at 150. Your BTC-PERP buy at 99 was not"),
+        "{}",
+        error.message
+    );
+    // Part of it was done, so it is neither refused nor unsent as a whole.
+    assert_eq!(error.outcome, None);
+    let rows = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
+    assert!(
+        rows.to_string().contains(r#""targetOrderId":"20""#),
+        "{rows}"
+    );
     assert!(
         error.message.contains("Invalid TP/SL price"),
         "{}",
@@ -603,4 +618,28 @@ fn a_filled_part_that_is_the_whole_position_still_gets_a_sized_stop() {
     rows[0] = entry(9, "1", &legs());
     let actions = run.judge(&actions, &rows, "2");
     run.separate(&actions, "2");
+}
+
+#[test]
+fn a_failed_cancel_of_the_others_is_the_reason_an_unread_entry_stays() {
+    let mut run = Run::new(&[
+        entry(9, "3", &legs()),
+        stop(10, "80", "3", TRADERS),
+        json!({"coin":"ETH","oid":20,"side":"B","limitPx":"150","origSz":"1","sz":"1",
+            "reduceOnly":false,"orderType":"Limit","tif":"Gtc","children":[]}),
+    ]);
+    let actions = run.cancel(&["9", "20"]);
+    let first = writes(&actions);
+    assert_eq!(cancelled_ids(&first[0]), [20]);
+    let error = json!({"status":"ok","response":{"type":"cancel","data":{"statuses":[
+        {"error":"Too many cumulative requests sent"}]}}});
+    let actions = run.answer(&first[0], &error.to_string());
+    let error = failure(&actions).unwrap();
+    let text = "Your BTC-PERP buy at 99 was not cancelled, because cancelling the other orders failed. Try it again.";
+    assert!(error.message.ends_with(text), "{}", error.message);
+    let unconfirmed = "We couldn’t confirm this change. Check your open orders";
+    assert!(error.message.starts_with(unconfirmed), "{}", error.message);
+    // Trying again protects the filled part, so this is no "cancel anyway".
+    assert!(!error.message.contains(CANCEL_HELD), "{}", error.message);
+    assert!(writes(&actions).is_empty());
 }

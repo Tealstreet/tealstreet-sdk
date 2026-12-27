@@ -15,6 +15,10 @@ const FINAL_RETRY_MS: f64 = 200.0;
 const AUTO_STOP_TAG: &str = "0x74736173";
 const TOO_SMALL: &str = "Order must have minimum value of $10.";
 
+/// Ends the text of an entry never reached: trying again protects its filled part.
+pub(super) const NOT_REACHED: &str =
+    "was not cancelled, because cancelling the other orders failed. Try it again.";
+
 /// What a cancel reads before and after it is sent.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CoverRead {
@@ -92,6 +96,8 @@ pub(super) struct Cover {
     ended: Option<f64>,
     /// Orders left open, in the words the user reads.
     kept: Vec<String>,
+    /// Orders this command did cancel, named beside a held one.
+    cancelled: Vec<String>,
     wait: Option<Wait>,
     reading: Option<CoverRead>,
 }
@@ -160,17 +166,33 @@ impl Cover {
             filled.filled
         ));
     }
+    pub(super) fn note_cancelled(&mut self, order: &Order) {
+        // The separate stop it takes back is not an order the user named.
+        if self.stage != Stage::Dropping {
+            self.cancelled.push(entry_text(order));
+        }
+    }
+    /// What went and what stayed. Held orders come last, so the text ends with their reason.
+    fn told(&self) -> String {
+        let went = match self.cancelled.as_slice() {
+            [] => String::new(),
+            few @ ([_] | [_, _] | [_, _, _]) => format!("Cancelled: {}. ", few.join(", ")),
+            many => format!("{} other orders were cancelled. ", many.len()),
+        };
+        format!("{went}{}", self.kept.join(" "))
+    }
     /// The entries never reached, after an end no write may follow.
     fn keep_rest(&mut self) {
         for order in self.entries.drain(..) {
-            self.kept.push(unread(&order));
+            self.kept
+                .push(format!("Your {} {NOT_REACHED}", entry_text(&order)));
         }
         for filled in std::mem::take(&mut self.filled) {
             self.keep(&filled, "a separate stop for that part was not tried");
         }
     }
     fn kept_error(&self) -> VenueError {
-        let mut error = VenueError::new(self.kept.join(" "))
+        let mut error = VenueError::new(self.told())
             .kind(ErrorKind::Rejected)
             .outcome(Outcome::Rejected);
         error.presents = true;
@@ -233,6 +255,7 @@ impl Hyperliquid {
                 now: None,
                 ended: None,
                 kept: Vec::new(),
+                cancelled: Vec::new(),
                 wait: None,
                 reading: None,
             })
@@ -480,17 +503,15 @@ impl Hyperliquid {
             self.drop_separate_stop(cx, &rows);
             return;
         }
-        let children = |row: &OrderRow<'_>| -> Vec<serde_json::Value> {
-            row.children
-                .iter()
-                .flatten()
-                .filter_map(|child| serde_json::from_str(child.get()).ok())
-                .collect()
-        };
+        #[derive(Deserialize)]
+        struct Child {
+            oid: u64,
+        }
         let dormant: HashSet<u64> = rows
             .iter()
-            .flat_map(children)
-            .filter_map(|child| child["oid"].as_u64())
+            .flat_map(|row| row.children.iter().flatten())
+            .filter_map(|child| serde_json::from_str::<Child>(child.get()).ok())
+            .map(|child| child.oid)
             .collect();
         let entries = self
             .cover()
@@ -874,7 +895,21 @@ impl Hyperliquid {
                 }
                 cover.keep_rest();
                 if !cover.kept.is_empty() {
-                    error.message = format!("{} {}", error.message, cover.kept.join(" "));
+                    // Kept text replaces the engine's own, so it says the unconfirmed part itself.
+                    if !error.presents {
+                        let unconfirmed = job.journal.row_outcomes().iter().any(|row| {
+                            matches!(
+                                row.result,
+                                safe_cex_engine::write_plan::ElementResult::Unknown { .. }
+                            )
+                        });
+                        error.message = if unconfirmed || error.outcome == Some(Outcome::Unknown) {
+                            ENGINE_UNKNOWN_TEXT.into()
+                        } else {
+                            format!("{}.", words.trim_end_matches('.'))
+                        };
+                    }
+                    error.message = format!("{} {}", error.message, cover.told());
                     error.presents = true;
                 }
                 Some(error)
@@ -928,7 +963,7 @@ impl Hyperliquid {
                 }
                 cover.keep_rest();
                 if !cover.kept.is_empty() {
-                    error.message = format!("{} {}", error.message, cover.kept.join(" "));
+                    error.message = format!("{} {}", error.message, cover.told());
                 }
                 Some(error)
             }
@@ -943,7 +978,7 @@ impl Hyperliquid {
                 }
                 cover.keep_rest();
                 if !cover.kept.is_empty() {
-                    error.message = format!("{} {}", error.message, cover.kept.join(" "));
+                    error.message = format!("{} {}", error.message, cover.told());
                     error.presents = true;
                 }
                 Some(error)
