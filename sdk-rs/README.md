@@ -568,7 +568,7 @@ placement would read as unknown.
 | BloFin  | no row        | an unfilled `canceled` within 5 s of `live`: reduce-only, or a source other than the user |
 | Lighter | `in-progress` | a `canceled-*` refusal status on a grouped leg; other placements are proven by the venue |
 
-Paradex, ApeX, KuCoin and MEXC were checked live. BloFin and Lighter follow their documented
+Paradex, ApeX, BloFin, KuCoin and MEXC were checked live. Lighter follows its documented
 rows and earlier captures.
 
 ## Expected order refusal causes (TEAL-208)
