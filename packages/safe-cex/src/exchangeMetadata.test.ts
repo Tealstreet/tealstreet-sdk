@@ -405,6 +405,7 @@ describe('exchangeMetadata', () => {
         'kraken',
         'lighter',
         'okx',
+        'paper',
       ]);
 
       mobileSupported.forEach((name) => {
