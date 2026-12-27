@@ -28,6 +28,10 @@ export const cliRiskMessages = {
     algo
       ? `Not started. Enforced risk mode can't confirm fills on ${venue} from the CLI yet, so it can't count this ${algo} toward your max loss. A reduce-only ${algo} still starts.`
       : `Not sent. Enforced risk mode can't confirm fills on ${venue} from the CLI yet, so it can't count this order toward your max loss. Place the order from the web app.`,
+  marketStopUnsupported: () =>
+    "Not sent. This venue can't place a stop loss with a market order, and enforced risk mode needs one to open this position.",
+  marketStopOversized: (max: number) =>
+    `Not sent. This venue can't place a stop loss with a market order larger than ${displaySize(max)}, and enforced risk mode needs one to open this position.`,
   restingNeedsStop: () => "The CLI can't attach a stop loss to a resting order yet.",
   algoNeedsStop: (kind: 'chase' | 'TWAP') =>
     `Not started. A ${kind} can't carry a stop loss, so under enforced risk mode an opening ${kind} starts only beside a position whose stops already cover it. A reduce-only ${kind} still starts.`,

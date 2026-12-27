@@ -193,6 +193,13 @@ export interface EnforcedRiskBook {
    * without their own `attachedStop`; a resting one refuses `restingNeedsStop`.
    */
   readonly attachedStopOnResting: boolean;
+  /**
+   * The entries the venue's engine refuses, before sending, when they carry a stop loss (`entryStopRefusedOn`, TEAL-1038).
+   * `resting`: a resting opening order refuses `restingNeedsStop`, its own `attachedStop` included. `market`: the refusal's
+   * advice offers no market order that would carry one; the host refuses that send itself (`marketEntryStopLimit`).
+   * Absent: none is known.
+   */
+  readonly entryStopRefused?: { readonly resting: boolean; readonly market: boolean };
   /** Proven replacement semantics for this row's entry-stop amend; absent or unknown retains the strict result. */
   readonly entryStopReplacementOf?: (order: Order) => EnforcedRiskEntryStopReplacement | undefined;
   /**
@@ -266,7 +273,8 @@ export type EnforcedRiskRefusal =
   | 'pastMarket'
   /**
    * A resting order with no `attachedStop` on a market where the host cannot attach a stop to a resting order
-   * (`attachedStopOnResting` false): it could fill after the position closes, with no stop of its own.
+   * (`attachedStopOnResting` false): it could fill after the position closes, with no stop of its own. Or a resting order
+   * on a venue whose engine refuses any that carries a stop (`entryStopRefused`).
    */
   | 'restingNeedsStop';
 
@@ -2555,8 +2563,10 @@ const decideOpening = (
   if (beforeRead.committedLoss > before.maxLoss + LOSS_EPSILON) return refusal('overRisked', exposure, beforeRead);
   // a resting order with no stop of its own is sent with a bracket the host attaches (flat the planned stop, open
   // the riding bracket); where it cannot attach one, only an at-once order may go without its own
-  const carryBracket = !hasAttached && !executesAtOnce(candidate);
-  if (carryBracket && book.attachedStopOnResting !== true) return refusal('restingNeedsStop', exposure, beforeRead);
+  const rests = !executesAtOnce(candidate);
+  const carryBracket = !hasAttached && rests;
+  if ((carryBracket && book.attachedStopOnResting !== true) || (rests && book.entryStopRefused?.resting))
+    return refusal('restingNeedsStop', exposure, beforeRead);
 
   const openingLegs = scaleLegs(candidate.legs, exposure.openingSize / sumSizes(candidate.legs));
   const withCandidate = (legs: readonly EnforcedRiskLeg[]) =>
@@ -3074,9 +3084,13 @@ const coveringWholeStop = (book: EnforcedRiskBook, side: PositionSide): Order | 
  * What a `restingNeedsStop` refusal offers instead, each checked against the same gate on the same book (TEAL-482):
  * the same size as a market order at the reference price, or the part of it that fits; beside sized stops, where new
  * size at the market rides no stop, a whole-position stop at the farthest stop already priced (a reduce-only stop is
- * never gated); otherwise the market order's own refusal.
+ * never gated); otherwise the market order's own refusal. Undefined where the gate admits the market order with a stop
+ * the venue refuses on it (`entryStopRefused`): the refusal then stands alone.
  */
-const restingNeedsStopAdvice = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskMessage => {
+const restingNeedsStopAdvice = (
+  book: EnforcedRiskBook,
+  candidate: EnforcedRiskCandidate,
+): EnforcedRiskMessage | undefined => {
   const size = sumSizes(candidate.legs);
   const atMarket = (on: EnforcedRiskBook) =>
     decideWithBracket(
@@ -3091,6 +3105,7 @@ const restingNeedsStopAdvice = (book: EnforcedRiskBook, candidate: EnforcedRiskC
   const marketResult = atMarket(book);
   const market = marketResult.decision;
   if (market.kind !== 'refuse') {
+    if (book.entryStopRefused?.market && validPrice(marketResult.bracketStop)) return undefined;
     const fits = fitting(market);
     return riskMessage(
       { kind: 'marketAlternative', params: fits === undefined ? {} : { size: fits } },

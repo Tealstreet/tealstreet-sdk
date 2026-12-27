@@ -705,3 +705,57 @@ describe("an add that needs a resting entry's attached stop moved", () => {
     expect(prepareCliOrder(exchange, marketBuy(0.05)).amount).toBe(0.05);
   });
 });
+
+describe('an entry the engine refuses with a stop is refused by the gate (TEAL-1038)', () => {
+  const on = (name: string, over: Parameters<typeof exchangeWith>[0] = {}) =>
+    ({
+      ...exchangeWith(over),
+      name,
+      readPositions: vi.fn(),
+      capabilities: { freshPositions: true },
+    }) as unknown as ExchangeLike;
+  const limit = marketBuy(0.01, { type: OrderType.Limit, price: 59_500 });
+  const NO_MARKET_STOP =
+    "Not sent. This venue can't place a stop loss with a market order, and enforced risk mode needs one to open this position.";
+
+  it.each(['cryptocom', 'derive', 'txflow', 'kraken', 'coinbase'])(
+    '%s: a market entry from flat, with nothing reserved',
+    (name) => {
+      expect(() => prepareCliOrder(on(name), marketBuy(0.01))).toThrow(NO_MARKET_STOP);
+      expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+    },
+  );
+
+  it('ApeX: only past its largest order', () => {
+    const market = { ...MARKET, limits: { ...MARKET.limits, amount: { min: 0.001, max: 0.02 } } };
+    expect(prepareCliOrder(on('apexomni', { market }), marketBuy(0.02)).stopLoss).toBe(59_000);
+    resetCliEnforcedRiskLedgers();
+    expect(() => prepareCliOrder(on('apexomni', { market }), marketBuy(0.03))).toThrow(
+      /market order larger than 0\.02,/,
+    );
+  });
+
+  it('Kraken: a market add beside a stopped position carries no stop, so it goes', () => {
+    const exchange = on('kraken', {
+      positions: [openPosition(PositionSide.Long, 0.01, 60_000)],
+      orders: [stopOrder(PositionSide.Long, 59_000)],
+    });
+    expect(prepareCliOrder(exchange, marketBuy(0.01)).stopLoss).toBeUndefined();
+  });
+
+  it.each(['cryptocom', 'derive', 'txflow'])("%s: a resting limit gives the venue's reason", (name) => {
+    expect(() => prepareCliOrder(on(name), limit)).toThrow(
+      "Not sent. This venue can't attach a stop loss to a resting order of this type.",
+    );
+  });
+
+  it('Kraken: a resting limit says the CLI is what cannot attach it, and offers no market order', () => {
+    let message = '';
+    try {
+      prepareCliOrder(on('kraken'), limit);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toBe("Not sent. The CLI can't attach a stop loss to a resting order yet.");
+  });
+});

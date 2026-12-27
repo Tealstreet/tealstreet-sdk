@@ -1,9 +1,9 @@
-import type { ExchangeName } from '@tealstreet/safe-cex/src/types';
+import type { ExchangeName, Market } from '@tealstreet/safe-cex/src/types';
 
 /**
  * Per-venue facts the enforced-risk hosts need for planned stops (TEAL-465), kept here so web, mobile and the CLI
- * read one answer. Both are measured on mainnet, never inferred from a builder: evidence lives in
- * `docs/plans/callers/teal-478-attached-stop-scope.md`. Anything not listed, an unknown venue included, reads false,
+ * read one answer. Where a stop rides an entry, or rests while flat, is measured on mainnet, never inferred from a builder:
+ * evidence lives in `docs/plans/callers/teal-478-attached-stop-scope.md`. Anything not listed, an unknown venue included, reads false,
  * which keeps the gate's fail-closed refusals (`restingNeedsStop`) and holds a stop placed while flat as planned.
  */
 
@@ -80,6 +80,56 @@ export const attachedStopHeldBy = (exchangeName: string | undefined): AttachedSt
   exchangeName !== undefined && Object.hasOwn(ATTACHED_STOP_HELD, exchangeName)
     ? ATTACHED_STOP_HELD[exchangeName as ExchangeName]
     : undefined;
+
+type EntryKinds = { readonly resting: boolean; readonly market: boolean };
+
+const NONE_REFUSED: EntryKinds = { resting: false, market: false };
+const ALL_REFUSED: EntryKinds = { resting: true, market: true };
+
+/**
+ * Venues whose engine refuses an entry carrying a stop loss before sending it (TEAL-1038), read from each order builder in
+ * `sdk-rs/venues` 2026-12-27. Unlike the lists above, an unlisted venue reads "not refused". Paradex is not here: it
+ * refuses only a limit that may rest, states so itself (`refusesRestingEntryLegs`), and hosts place that stop after the
+ * fill. Nor is Bitrue: it splits a large entry into orders that each carry the stop.
+ */
+const ENTRY_STOP_REFUSED: Readonly<Partial<Record<ExchangeName, EntryKinds>>> = {
+  // `plan_place`: any order with a stop loss or take profit
+  cryptocom: ALL_REFUSED,
+  // `place_steps`: the same
+  derive: ALL_REFUSED,
+  txflow: ALL_REFUSED,
+  // `prepare`: only a plain GTC limit is sent
+  polymarket: ALL_REFUSED,
+  // `prepare_orders`: a limit entry's legs are sent as their own orders; any other entry with one is refused
+  kraken: { resting: false, market: true },
+};
+
+/** Coinbase's DRB perps go through `trading_drb.rs`, which takes the stop; `trading.rs` refuses it on every other product. */
+export const isCoinbaseDrbPerp = (market: Pick<Market, 'id' | 'symbol'>): boolean =>
+  [market.id, market.symbol].some((name) => /(-PERP-INTX|_USDC-PERPETUAL)$/.test(name ?? ''));
+
+/** Which entries the venue's engine refuses when they carry a stop loss; hosts pass it as the book's `entryStopRefused`. */
+export const entryStopRefusedOn = (
+  exchangeName: string | undefined,
+  market: Pick<Market, 'id' | 'symbol'>,
+): EntryKinds => {
+  if (exchangeName === 'coinbase') return isCoinbaseDrbPerp(market) ? NONE_REFUSED : ALL_REFUSED;
+  return exchangeName !== undefined && Object.hasOwn(ENTRY_STOP_REFUSED, exchangeName)
+    ? (ENTRY_STOP_REFUSED[exchangeName as ExchangeName] ?? NONE_REFUSED)
+    : NONE_REFUSED;
+};
+
+/** The largest native size a market entry can carry its stop loss at: 0 where the venue takes none, else no bound. */
+export const marketEntryStopLimit = (
+  exchangeName: string | undefined,
+  market: Pick<Market, 'id' | 'symbol' | 'limits'>,
+): number => {
+  if (entryStopRefusedOn(exchangeName, market).market) return 0;
+  if (exchangeName !== 'apexomni') return Infinity;
+  // ApeX splits an entry above its largest order, and refuses to split one that carries a stop
+  const max = market.limits?.amount?.max;
+  return typeof max === 'number' && max > 0 ? max : Infinity;
+};
 
 /**
  * Venues proven to keep a real full-position stop while the side is flat (design Q8). The bar: the stop still shows

@@ -294,6 +294,7 @@ registers one, so the web worker and `exchange-mcp` never gate here (web refuses
 - `prepareCliOrder` gates last, on the rounded and clamped order. Reduce-only and `close` orders pass (R3); a
   one-way flip the core would split is refused, as on web. The sent order carries the stop it was checked
   against (`bracketStop`); a different own stop refuses. A sized-down order is reported through the host.
+- A market opening whose stop the venue's engine refuses (`marketEntryStopLimit`, TEAL-1038) is refused here, unreserved.
 - `attachedStopOnResting` is false, so resting openings refuse `restingNeedsStop`. `farthestBrackets` is the
   planned stop plus brackets this process sent: web's server record is not read.
 - Every admitted send is reserved (core ledger, `ledger.ts`) and settled by `installCliEnforcedRiskSettlement`,
