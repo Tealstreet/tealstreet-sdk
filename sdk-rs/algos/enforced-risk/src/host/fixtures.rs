@@ -382,6 +382,7 @@ impl World {
             private_live: true,
             orders_loaded: true,
             orders_stale: self.orders_stale,
+            positions_stale: false,
             account_orders_read_at: self.orders_read_at,
             orders_read: &|read| (self.orders_read)(read),
             market: Some(&self.market),

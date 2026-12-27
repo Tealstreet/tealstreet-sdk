@@ -34,11 +34,13 @@ export async function connect(server: {
     onConnection: (connected, problem) => console.log(connected ? 'connected' : (problem?.message ?? 'reconnecting')),
     onSignIssue: ({ reason }) => console.warn('signing problem:', reason),
   });
-  const { exchange, ready } = await client.addAccount({
+  const { exchange, ready, keyUnchecked } = await client.addAccount({
     accountName: 'Main',
     exchangeName: 'hyperliquid',
     options: { applicationId: server.wallet, key: server.apiWallet, secret: server.apiWalletKey },
+    onCurrent: (current) => console.log(current ? 'up to date' : 'positions and orders may be old'),
   });
+  if (keyUnchecked) console.warn(keyUnchecked);
   exchange.on('error', (message: string) => console.error(message));
   await ready; // the server's first snapshot is in exchange.store
   return { client, exchange };
@@ -63,6 +65,12 @@ export async function buyLimit(exchange: BaseExchange, symbol: string, amount: n
 - `ready` rejects if the server refuses the account. The same message arrives as an `error` event.
 - Orders always carry Tealstreet's builder code and its default fee. The account options have no
   setting for a builder, broker or fee, and one passed anyway is dropped.
+- With a Flowstack token, orders, edits and cancels go to Hyperliquid through Tealstreet's trade
+  tunnel; reads go direct. If the tunnel can't be reached, the order fails after 20 seconds with
+  `outcome: 'notSent'`. An order interrupted after it was sent fails with `outcome: 'unknown'` and is
+  never sent again: check the open orders first.
+- `getToken` is asked for each connection and renewal, of the server and of the tunnel. Always return
+  a current token.
 - One client per page. Add every account to it; `close()` ends their sessions on the server.
 - A dropped connection resumes the same session if it returns within 60 seconds of the server
   noticing the drop, which can itself take about 30 seconds. After that the server disposes of the
@@ -90,7 +98,24 @@ cases, at most 10 seconds apart:
   out. Any other error counts as `unavailable`.
 - A browser can't see why a server turned a connection away. If the server only answers it with HTTP
   401, a token that hasn't run out yet is reported as `unavailable`, and the message names both causes.
-- An account that was ready keeps its data while disconnected, and its `ready` stays resolved.
+- An account that was ready keeps its data while disconnected, and its `ready` stays resolved. Its
+  `current` says that the data may be old.
+
+## When the data is current
+
+`addAccount` returns `current`, and calls the account's `onCurrent(current)` each time it changes.
+While it is `true`, `exchange.store` holds the positions and orders as read on this connection.
+
+- It turns `false` as soon as the connection drops, before `onConnection(false)`. The old rows stay in
+  the store.
+- It turns `true` only when the server has sent both the positions and the orders again, complete.
+  `onConnection(true)` alone doesn't mean that, and neither does a change in the store.
+- It can also be `false` while connected: when the server is still reading the account, has itself
+  lost part of the exchange's data, or a message to the page was missed or could not be used. Right
+  after `ready` it may therefore still be `false` for a moment.
+- Removing the account, with its `dispose()` or the client's `close()`, turns it `false` for good.
+- A connection that dies silently is noticed only after up to about 30 seconds; `current` can't
+  change before that.
 
 ## Hyperliquid keys
 
@@ -104,12 +129,28 @@ Use an API wallet, not the wallet's own key: an API wallet cannot withdraw. `add
 Hyperliquid account without `applicationId`, because its balance, orders and positions would stay
 empty while its orders still went out.
 
+`addAccount` asks Hyperliquid whose key `secret` is, before anything is sent to the server or signed:
+
+| Hyperliquid's answer                                  | `addAccount`                                                            |
+| ----------------------------------------------------- | ----------------------------------------------------------------------- |
+| an API wallet approved for the account                | adds the account                                                        |
+| not an API wallet, or one approved for another wallet | fails; the message names the address the key belongs to                 |
+| none within 6 seconds, or one that settles nothing    | adds the account, with a message to show in the result's `keyUnchecked` |
+
+The wallet's own key is refused too. After `keyUnchecked` the key may be fine: don't call it wrong.
+
 The server also requires `hyperliquidSignerAddress`, the public address of the key that signs. The
 client works it out from `secret` and sends it, so **you don't set it**, and any value you pass is
 replaced. If `secret` isn't a 32-byte hex key there is no address to send, and the server refuses the
 account. The key itself never leaves the page.
 
-To trade a vault or sub-account through the same API wallet, add its address as `vault`.
+To trade a vault or sub-account through the same API wallet, add its address as `vault` and keep its
+master's or leader's wallet in `applicationId`. Orders then act for `vault`, so that is the account
+`addAccount` checks:
+
+- For a sub-account, the API wallet must be approved for its master.
+- For a vault, Hyperliquid doesn't say who may trade it, so an API wallet is added with `keyUnchecked`.
+- An address that is neither is refused.
 
 ## Venues
 
@@ -124,9 +165,11 @@ One `hyperliquid` account trades perpetuals and spot. To get the spot markets to
 `enableSpotMarkets: true` to its `options`; there is no separate spot exchange.
 
 The engine is fetched when the first account is added. A Content Security Policy needs
-`'wasm-unsafe-eval'` in `script-src`, plus the exchange server and `https://api.hyperliquid.xyz` in
-`connect-src`. The page contacts nothing else. Hyperliquid also supplies the time, once every 15
-minutes, because orders and edits need an exact clock and a device's own can be wrong.
+`'wasm-unsafe-eval'` in `script-src`, and in `connect-src` the exchange server,
+`https://api.hyperliquid.xyz`, and for Flowstack sessions `wss://fsjnpy143pbz-tyo.tealstreet.io` and
+`wss://fsjnpy143pbz-tyo.tealstreet.io:8443`. The page contacts nothing else. Hyperliquid also supplies
+the time, once every 15 minutes, because orders and edits need an exact clock and a device's own can be
+wrong.
 
 ## Bundlers
 

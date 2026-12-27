@@ -11,7 +11,7 @@ import type { HostSignRefusalReport } from './signRefusal';
 import { ReconnectingWebSocket } from '@tealstreet/reconnecting-websocket/src/ReconnectingWebsocket';
 import { createExchange } from '@tealstreet/safe-cex/src';
 
-import { isPastExpiry, TokenRefusedError } from './accessTokens';
+import { isFlowstackToken, isPastExpiry, TokenRefusedError } from './accessTokens';
 import { frameFedReady, ingestSourceFrame } from './frameFed';
 import {
   acceptFrameAccountSnapshot,
@@ -37,8 +37,10 @@ import {
   withResumeParams,
 } from './hostedProtocol';
 import { refusesCosignedInit } from './hostedVenues';
+import { checkHyperliquidKey } from './hyperliquidKeyCheck';
 import { hyperliquidSignerAddress } from './hyperliquidSigner';
 import { respondToJoinProof } from './joinProofTransport';
+import { createOrderRoute } from './orderRoute';
 import { createOwedRemovals } from './owedRemovals';
 import { forgetSigningAccount, isSignRequestFrame, keepSignerForStop, registerSigningExchange } from './signingHost';
 import { algosRunning, createSentAlgoStarts, createSigningStops, type AlgoStopReport } from './signingStops';
@@ -84,8 +86,9 @@ export interface CosignedClientOptions {
   /** The hosted account socket, e.g. `wss://host/account`. */
   url: string;
   /**
-   * A current access token for that server; asked for on every connection attempt. An error it
-   * throws counts as temporary, except a `TokenRefusedError`.
+   * A current access token for that server; asked for on every connection attempt, and for a
+   * Flowstack session also when the order route signs in or renews. An error it throws counts as
+   * temporary, except a `TokenRefusedError`.
    */
   getToken: () => string | Promise<string>;
   /**
@@ -107,6 +110,8 @@ export interface CosignedAccountOptions {
   exchangeName: ExchangeName;
   /** The account's safe-cex options. `secret` stays in this page. */
   options: ExchangeOptions;
+  /** Every change of the account's `current`, including to false when the account is removed. */
+  onCurrent?: (current: boolean) => void;
 }
 
 export interface CosignedAccount {
@@ -116,6 +121,18 @@ export interface CosignedAccount {
    * `TokenRefusedError` if the access token is refused first. A later drop never changes it.
    */
   ready: Promise<void>;
+  /**
+   * Whether `exchange.store` holds the account's positions and orders as read on this connection.
+   * False from the moment the connection drops until both have been read again, and for good once the
+   * account is removed. It can also be false while connected: before the first complete read, after a
+   * missed or refused frame, or while the server reports positions incomplete or orders stale.
+   */
+  readonly current: boolean;
+  /**
+   * Set when Hyperliquid could not say whether the signing key is approved for the account: a
+   * message to show. The key may be fine. A key it says is not approved fails `addAccount`.
+   */
+  keyUnchecked?: string;
   dispose(): void;
 }
 
@@ -126,6 +143,10 @@ interface Entry extends SignResponderAccount {
   exchangeName: ExchangeName;
   exchange: BaseExchange;
   attached: boolean;
+  /** The store's rows follow a snapshot of this connection, with nothing missed since. */
+  baseline: boolean;
+  current: boolean;
+  onCurrent?: (current: boolean) => void;
   initSentAt: number;
   publishing: boolean;
   algoStarts: ReturnType<typeof createSentAlgoStarts>;
@@ -173,6 +194,8 @@ export function createCosignedClient({
   /** The server spoke on this connection, so it had accepted the token. */
   let served = false;
   let problem: ConnectionProblem | undefined;
+
+  const orders = createOrderRoute(getToken, () => isFlowstackToken(dialedToken));
 
   function reportProblem(reason: ConnectionProblem['reason'], message: string): void {
     if (closing) return;
@@ -261,6 +284,28 @@ export function createCosignedClient({
     if (send({ t: 'init', d: entry.initPayload })) entry.initSentAt = performance.now();
   }
 
+  /** The store itself says whether positions and orders are complete; this adds only the connection. */
+  function updateCurrent(entry: Entry): void {
+    // Removed, perhaps by the page while this frame was applied: it stays false.
+    if (accounts.get(entry.accountName) !== entry) return;
+    const { loaded } = entry.exchange.store;
+    setCurrent(
+      entry,
+      entry.baseline && loaded.positions && loaded.positionsComplete === true && loaded.orders && !loaded.ordersStale,
+    );
+  }
+
+  function setCurrent(entry: Entry, current: boolean): void {
+    if (current === entry.current) return;
+    entry.current = current;
+    try {
+      entry.onCurrent?.(current);
+    } catch (error) {
+      // The host's own handler failed; the connection's other accounts must still be told.
+      console.error(`[cosigned] onCurrent failed for ${entry.accountName}`, error);
+    }
+  }
+
   /** Nothing sent, signed or decoded on one connection carries over to another. */
   function connectionChanged(): void {
     generation++;
@@ -272,7 +317,9 @@ export function createCosignedClient({
     for (const entry of accounts.values()) {
       entry.admissionRevision++;
       entry.attached = false;
+      entry.baseline = false;
       entry.exchange.store.invalidateOrdersReadProof();
+      updateCurrent(entry);
     }
   }
 
@@ -292,25 +339,36 @@ export function createCosignedClient({
     }, PING_INTERVAL_MS);
   }
 
+  function ingestFrame(entry: Entry, data: ArrayBuffer, snapshot: boolean): void {
+    entry.publishing = true;
+    try {
+      const applied = ingestSourceFrame(entry.exchange, data, snapshot);
+      entry.baseline = applied && (snapshot || entry.baseline);
+      if (!applied) return;
+    } finally {
+      entry.publishing = false;
+    }
+    entry.algoStarts.frameApplied();
+    if (!snapshot) return;
+    acceptFrameAccountSnapshot(entry.accountName, data);
+    removals.readmitted(entry.accountName);
+    entry.attached = true;
+    entry.resolve();
+  }
+
   function deliver(entry: Entry, payload: Record<string, unknown>): void {
     const { exchange } = entry;
     const { op, data } = payload;
     if (op === 'frame' && data instanceof ArrayBuffer) {
-      const snapshot = payload.snapshot === true;
-      entry.publishing = true;
       try {
-        if (!ingestSourceFrame(exchange, data, snapshot)) return;
+        ingestFrame(entry, data, payload.snapshot === true);
       } finally {
-        entry.publishing = false;
+        updateCurrent(entry);
       }
-      entry.algoStarts.frameApplied();
-      if (!snapshot) return;
-      acceptFrameAccountSnapshot(entry.accountName, data);
-      removals.readmitted(entry.accountName);
-      entry.attached = true;
-      entry.resolve();
     } else if (op === 'frame:gap') {
+      entry.baseline = false;
       exchange.store.invalidateOrdersReadProof();
+      updateCurrent(entry);
     } else if (VALUE_EVENTS.has(op)) {
       exchange.emitter.emit(op as string, data);
     } else if (op === 'engine-event') {
@@ -329,6 +387,7 @@ export function createCosignedClient({
     connected = true;
     served = false;
     problem = undefined;
+    orders.warmUp();
     lastInboundAt = Date.now();
     // Always the first frame of a resumed session.
     if (presentedProof) send({ t: 'resume', d: { resumeProof: presentedProof } });
@@ -411,7 +470,12 @@ export function createCosignedClient({
     });
   }
 
-  async function addAccount({ accountName, exchangeName, options }: CosignedAccountOptions): Promise<CosignedAccount> {
+  async function addAccount({
+    accountName,
+    exchangeName,
+    options,
+    onCurrent,
+  }: CosignedAccountOptions): Promise<CosignedAccount> {
     if (closing) throw new Error('The COSIGNED client is closed');
     // Asked before anything is sent: an init carries the API key and passphrase.
     if (refusesCosignedInit(exchangeName)) throw new Error(`${exchangeName} cannot run COSIGNED`);
@@ -423,9 +487,11 @@ export function createCosignedClient({
     if (accounts.has(accountName) || adding.has(accountName)) throw new Error(`${accountName} is already added`);
     adding.add(accountName);
     let exchange: BaseExchange;
+    let keyUnchecked: string | undefined;
     try {
+      keyUnchecked = await checkHyperliquidKey(exchangeName, options);
       // `workerMirror`: the server owns the streams, so this engine is fed frames and never `start()`ed.
-      exchange = await createExchange(exchangeName, { ...options, workerMirror: true });
+      exchange = await createExchange(exchangeName, { ...options, workerMirror: true, transport: orders.transport });
       // The page's engine must be able to sign before the server is asked to run the account.
       const canSign = await frameFedReady(exchange);
       if (closing || !canSign) {
@@ -464,6 +530,9 @@ export function createCosignedClient({
       joinProofOnPage: true,
       exchange,
       attached: false,
+      baseline: false,
+      current: false,
+      onCurrent,
       initSentAt: -Infinity,
       publishing: false,
       algoStarts: createSentAlgoStarts(),
@@ -506,6 +575,7 @@ export function createCosignedClient({
         for (const [op, listener] of listeners) exchange.off(op, listener);
         exchange.off('frameFed:needsSnapshot', onNeedsSnapshot);
         refuse(new Error(`${accountName} was closed`));
+        setCurrent(entry, false);
         if (stopping) return;
         shutDown();
         // Offline: the server stops them once it hears of the removal, but nobody signs their cancels.
@@ -519,7 +589,15 @@ export function createCosignedClient({
     accounts.set(accountName, entry);
     if (problem?.reason === 'tokenRefused') refuse(new TokenRefusedError(problem.message));
     sendInit(entry);
-    return { exchange, ready, dispose: entry.dispose };
+    return {
+      exchange,
+      ready,
+      get current() {
+        return entry.current;
+      },
+      keyUnchecked,
+      dispose: entry.dispose,
+    };
   }
 
   return {
@@ -537,6 +615,7 @@ export function createCosignedClient({
         closed = true;
         clearTimeout(pingTimer);
         ws.close();
+        orders.dispose();
       });
     },
   };
