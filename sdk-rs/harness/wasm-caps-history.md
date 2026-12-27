@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4789 combined ceiling from CI's measurement
+
+CI measured 22978138 B at 8eb1c254. Master `7aebf06472` was already 22966033 B, over its own cap (#4790 raises it to
+22976512), and the Spot buy refusal adds 12105 B, 1626 B more than that raise leaves room for. The cap is rule 17:
+plus the 10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [22978138](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52140450119/job/161228529856) | 22942720 | 22988800 |
+
 ## 2026-12-27 — #4789 Bitunix ceiling from CI's measurement
 
 The engine's Spot buy refusal (TEAL-1255) is compiled into every venue; only Bitunix had less room left than it needs.
