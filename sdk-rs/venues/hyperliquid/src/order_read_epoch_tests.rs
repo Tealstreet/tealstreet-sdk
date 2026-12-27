@@ -192,7 +192,7 @@ impl Venue for WeightedReads {
         } else if matches!(&command, Command::SetTickerSymbols { symbols } if symbols == &["queue_builders"])
         {
             for _ in 0..60 {
-                self.inner.check_builder(cx);
+                self.inner.check_builder(cx, false);
             }
         } else if matches!(&command, Command::SetTickerSymbols { symbols } if symbols == &["metadata_xyz"])
         {

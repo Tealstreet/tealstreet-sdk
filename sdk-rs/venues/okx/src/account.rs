@@ -1479,6 +1479,10 @@ impl Okx {
         self.account.equity_loaded = true;
         self.recalculate(cx);
         self.account.ready = cx.store.loaded().orders && cx.store.loaded().balance;
+        // Nothing else lists positions after a stream gap.
+        if cx.store.loaded().positions_stale && self.account.retry.is_none() {
+            self.account.retry = Some(cx.set_timer(5_000.0));
+        }
         let read = join.generation as u32;
         if rejected {
             let error = VenueError::new("OKX positions: a row could not be mapped");
