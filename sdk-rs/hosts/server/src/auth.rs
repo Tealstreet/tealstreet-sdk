@@ -8,6 +8,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 
 pub(crate) const TOKEN_EXPIRED: &str = "Tealstreet proxy token expired";
+pub(crate) const TOKEN_REFUSED: &str = "Access token refused";
 
 pub const PROXY_PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----
 MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAuQe6F/ux1LfEBUmfzqnc
@@ -51,6 +52,21 @@ fn valid_flowstack_user_id(user_id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether a refused token names Flowstack as its issuer. The claim is unverified, so it may
+/// only choose how the refusal is told, never what a caller gets.
+pub(crate) fn names_flowstack(token: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Issuer {
+        iss: String,
+    }
+    token
+        .split('.')
+        .nth(1)
+        .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+        .and_then(|payload| serde_json::from_slice::<Issuer>(&payload).ok())
+        .is_some_and(|claims| claims.iss == FLOWSTACK_ISSUER)
 }
 
 /// The app a Flowstack user signed in through; `None` for Tealstreet's users.
@@ -406,6 +422,18 @@ mod tests {
                 let forged = format!("{}.{payload}.{}", parts[0], parts[2]);
                 assert!(verifier.verify(&forged, NOW).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn only_a_token_naming_flowstack_is_told_by_close_frame() {
+        let (tealstreet, _, _) = issuers();
+        assert!(names_flowstack(&tealstreet.token(claims(USER))));
+        let mut other = claims(USER);
+        other["iss"] = json!("https://example.invalid");
+        assert!(!names_flowstack(&tealstreet.token(other)));
+        for token in ["", "not-a-jwt", "a.b.c", "a.e30.c"] {
+            assert!(!names_flowstack(token), "{token:?}");
         }
     }
 

@@ -13,8 +13,8 @@ use parity::book;
 use parity::wire::{Wire, diff};
 use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView};
 use safe_cex_enforced_risk::host::maintainer::{
-    Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
-    SidePass, StoreView, opening_on_its_way, placement_amount_of,
+    Action, AmountLimits, CorePricing, Event, MaintainerState, OrdersRead, PassContext, PassStep,
+    SendResult, SidePass, StoreView, opening_on_its_way, placement_amount_of,
 };
 use safe_cex_enforced_risk::host::messages::{self, RuntimeMessage};
 use safe_cex_enforced_risk::host::opening::{
@@ -45,7 +45,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 18] = [
+const FAMILIES: [&str; 19] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -59,6 +59,7 @@ const FAMILIES: [&str; 18] = [
     "web.maintainer",
     "web.closedTrade",
     "web.restingEntryStop",
+    "web.restingMaxLoss",
     "web.coinbase",
     "web.maintainerBooks",
     "web.blofinSlot",
@@ -384,6 +385,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
         "web.placementAmountOf" => placement_amount(input),
         "web.maintainer"
         | "web.restingEntryStop"
+        | "web.restingMaxLoss"
         | "web.maintainerBooks"
         | "web.blofinSlot"
         | "web.lateReplacement"
@@ -415,6 +417,7 @@ fn placement_amount(input: &Wire) -> Wire {
         orders_loaded: true,
         orders_stale: false,
         account_orders_read_at: None,
+        orders_read: &|_| OrdersRead::Pending,
         market: None,
         amount_limits: AmountLimits::default(),
         live_book: None,
@@ -444,7 +447,8 @@ enum Timer {
     Note,
 }
 
-/// The store beside its rows, as an event of `web.closedTrade` set it; `web.maintainer` never changes it.
+/// The store beside its rows, as an event of `web.closedTrade` or `web.restingMaxLoss` set it; `web.maintainer` never
+/// changes it.
 #[derive(Clone, Copy)]
 struct Loads {
     positions: bool,
@@ -636,6 +640,7 @@ impl Replay {
                 self.follow();
             } else {
                 self.loads.positions_complete = !event.opt("incomplete").is_some_and(Wire::is_true);
+                self.loads.orders_stale = event.opt("stale").is_some_and(Wire::is_true);
             }
             self.schedule();
         }
@@ -884,6 +889,7 @@ impl Replay {
                 orders_loaded: true,
                 orders_stale: self.loads.orders_stale,
                 account_orders_read_at: self.orders_read_at,
+                orders_read: &|_| OrdersRead::Pending,
                 market: Some(&self.market),
                 amount_limits: self.amount_limits,
                 live_book: Some(&book),
@@ -938,8 +944,10 @@ impl Replay {
                     self.rerun.insert(k);
                 }
                 Event::ClearWarning { .. }
-                | Event::NearLiquidation { .. }
                 | Event::Record(_)
+                | Event::NearLiquidation { .. }
+                | Event::ReadOrders { .. }
+                | Event::FirstStopUnproven { .. }
                 | Event::JudgedPending { .. } => {}
             }
         }
@@ -1085,6 +1093,18 @@ fn warnings_by_time(output: &Wire) -> Wire {
     Wire::Obj(fields)
 }
 
+/// The changes of a resting entry the web moved its stop for in one `web.restingMaxLoss` case.
+fn resting_moves(input: &Wire, expected: &Wire) -> BTreeSet<String> {
+    let at = |row: &Wire| row.get("at").num();
+    let events = input.get("events").arr();
+    let sends = expected.get("sends").arr().iter();
+    sends
+        .filter(|send| send.get("kind").str() == "amend")
+        .filter_map(|send| events.iter().rev().find(|event| at(event) < at(send)))
+        .map(|event| event.get("kind").str().to_owned())
+        .collect()
+}
+
 /// What the web did in one `web.coinbase` case: each kind of write, and the short keys of its warnings.
 fn coinbase_reached(input: &Wire, expected: &Wire) -> BTreeSet<String> {
     let mut reached = BTreeSet::new();
@@ -1207,6 +1227,9 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
                     checked.reached.insert(format!("{venue} {said}"));
                 }
             }
+        }
+        if family == "web.restingMaxLoss" && expected.opt("$error").is_none() {
+            checked.reached.extend(resting_moves(input, expected));
         }
         if family == "web.coinbase" && expected.opt("$error").is_none() {
             checked.reached.extend(coinbase_reached(input, expected));
@@ -1397,6 +1420,15 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
             );
         }
     }
+    if family == "web.restingMaxLoss" {
+        for wanted in ["entry", "resizeUp", "resizeDown", "moveEntry"] {
+            assert!(
+                checked.reached.contains(wanted),
+                "the draws no longer move a stop on {wanted}: {:?}",
+                checked.reached
+            );
+        }
+    }
     if family == "web.coinbase" {
         // a shard draws fewer cases, and still reaches each
         for wanted in [
@@ -1462,6 +1494,8 @@ web_family! {
     web_closed_trade_0 => "web.closedTrade", shard 0 of 2;
     web_closed_trade_1 => "web.closedTrade", shard 1 of 2;
     web_resting_entry_stop => "web.restingEntryStop";
+    web_resting_max_loss_0 => "web.restingMaxLoss", shard 0 of 2;
+    web_resting_max_loss_1 => "web.restingMaxLoss", shard 1 of 2;
     web_coinbase_0 => "web.coinbase", shard 0 of 4;
     web_coinbase_1 => "web.coinbase", shard 1 of 4;
     web_coinbase_2 => "web.coinbase", shard 2 of 4;
