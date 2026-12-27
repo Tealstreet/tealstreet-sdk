@@ -752,6 +752,29 @@ fn spot_market_buys_use_base_amount_and_single_endpoint() {
     assert_eq!(h.result(2), Some(&Ok("[\"spot\"]".into())));
 }
 
+#[test]
+fn spot_refuses_a_reduce_only_or_close_buy_and_sends_the_sell_plain() {
+    for close in [false, true] {
+        let mut opts = order("BTCUSDT", 0.1);
+        opts.reduce_only = Some(!close);
+        opts.close = Some(close);
+        let mut h = ready(Variant::Spot);
+        opts.side = OrderSide::Buy;
+        place(&mut h, 2, vec![opts.clone()]);
+        assert!(!h.has_request("/v5/order/create"));
+        let refusal = h.result(2).unwrap().clone().unwrap_err();
+        assert!(refusal.contains("on a Spot buy"), "{refusal}");
+
+        opts.side = OrderSide::Sell;
+        place(&mut h, 3, vec![opts]);
+        let request = h.take("/v5/order/create");
+        assert!(body(&request).contains("\"side\":\"Sell\""));
+        for key in ["reduceOnly", "closeOnTrigger", "positionIdx"] {
+            assert!(!body(&request).contains(key), "{key}");
+        }
+    }
+}
+
 fn spot_split_plan_market(minimum: &str, maximum: &str) -> Harness {
     let instruments = support::INSTRUMENTS
         .replace(
