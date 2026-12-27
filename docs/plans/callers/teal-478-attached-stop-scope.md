@@ -77,8 +77,26 @@ stop is atomic, order-scoped and covers a part fill; no venue is proven to do al
 | Hyperliquid | refused: "Main order cannot be trigger order." | the venue does not support it |
 
 On BloFin, OKX and Phemex, cancelling the entry before it fired removed its stop too. The BloFin run
-used our adapter; the others were direct API calls. Part fills were not tested, so those two rows
-rest on the venues' documentation.
+used our adapter; the others were direct API calls. No trigger entry was run through a part fill, so
+those two rows rest on the venues' documentation. BloFin's limit entries follow the same rule, measured
+below.
+
+### BloFin and OKX limit entries follow the same rule
+
+BloFin, mainnet 2026-12-27, thin USDT perpetuals, isolated margin, direct API calls with the fields our
+adapter sends for a limit entry with a stop. Each run was cleaned up to no position and no orders.
+
+- **While partly filled:** the entry's row still shows its stop price, but the venue's stop list is
+  empty: no stop is listed for the filled part. The price was not run through the stop.
+- **Rest cancelled:** the filled part keeps no stop.
+- **Rest filled:** one stop is listed, for the entry's whole size.
+
+So BloFin's `limit: true` in `attachesStopOnResting` holds for an entry that fills whole, not for the
+filled part of one that is still resting or was cancelled.
+
+OKX, from its documentation only, not tested: `attachAlgoOrds` on a limit entry is placed once the order
+is filled completely, the same rule. Our adapter does not send it for limits; it places separate
+reduce-only legs, which are not atomic, so OKX is not in the table either way.
 
 Not tested: Bybit (an entry with its stop was accepted on 2026-11-21 but cancelled before a fill),
 Bitget classic accounts, and every other venue. Bitunix, Lighter, MEXC and KuCoin are refused by our
