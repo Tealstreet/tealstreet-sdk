@@ -90,6 +90,13 @@ Paradex accepts a stop or take profit whose trigger is already past the market, 
 it with `INVALID_TPSL_TRIGGER_PRICE`; that is reported as an `order.rejected` notice.
 `STOP_MARKET` would instead rest and trigger from the other side.
 
+So a stop placed after a cancel is not taken as resting on its answer. The replacement, and the
+old stop when it is put back, is read back by id, and only a second read about a second later
+settles it. A replacement Paradex closed itself is a refusal: the old stop is put back, or the
+user is told there is no stop. One that cannot be read is Unknown and nothing more is placed.
+Before the cancel, a stop larger than the known position is refused and the old one kept,
+since Paradex closes such an order (`REDUCE_ONLY_WILL_INCREASE`) and would close the put-back too.
+
 `docs/plans/RUST_PARADEX.md` records phase reviews and replay gates. The harness
 verifies emitted authentication/order signatures independently and replays
 recorded public binary frames without replacing market data.

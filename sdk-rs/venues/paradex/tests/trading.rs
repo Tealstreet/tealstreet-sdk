@@ -1263,6 +1263,7 @@ fn a_refused_stop_replacement_puts_the_exact_original_back_once() {
         payload.client_id.unwrap()
     );
     h.respond(restore, 201, &body);
+    placed_stop_rests(&mut h, "124");
     let error = h.result(13).unwrap_err();
     assert!(
         error.contains("stop is unchanged") && error.contains("put back"),
@@ -1307,6 +1308,7 @@ fn a_part_filled_stop_is_replaced_and_put_back_for_what_is_left() {
             201,
             &serde_json::json!({"id":"124","client_id":payload.client_id}).to_string(),
         );
+        placed_stop_rests(&mut h, "124");
         let error = h.result(13).unwrap_err();
         assert!(error.contains("put back"), "{error}");
         assert_eq!(
@@ -1348,6 +1350,179 @@ fn a_refused_restore_is_visibly_unprotected_and_never_retried() {
         Some(safe_cex_engine::error::Protection::Unprotected)
     );
     assert_eq!(order_posts(&h), 0, "one restore, never a retry");
+}
+
+/// What Paradex shows of a stop it placed or put back: `reason` when it closed it itself.
+fn placed_row(id: &str, reason: &str) -> String {
+    let (status, version) = match reason {
+        "" => ("UNTRIGGERED", 200),
+        _ => ("CLOSED", 210),
+    };
+    format!(
+        r#"{{"id":"{id}","market":"BTC-USD-PERP","type":"STOP_LOSS_MARKET","status":"{status}","cancel_reason":"{reason}","side":"SELL","size":"2","remaining_size":"2","price":"82","trigger_price":"91","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000200,"last_updated_at":1700000000{version}}}"#
+    )
+}
+fn read_placed(h: &mut Harness, id: &str, reason: &str) {
+    let read = take_method(h, Method::Get, &format!("/orders/{id}"));
+    h.respond(read, 200, &placed_row(id, reason));
+}
+/// Two reads show the stop resting; the first could come before Paradex closes it.
+fn placed_stop_rests(h: &mut Harness, id: &str) {
+    read_placed(h, id, "");
+    next_stop_read(h);
+    read_placed(h, id, "");
+}
+/// Has Paradex accept the next placement as `id`.
+fn accept_stop(h: &mut Harness, id: &str) -> Payload {
+    let place = h.take("/orders");
+    let payload: Payload = serde_json::from_str(place.body.as_deref().unwrap()).unwrap();
+    let body = serde_json::json!({"id":id,"client_id":payload.client_id}).to_string();
+    h.respond(place, 201, &body);
+    payload
+}
+fn replaced_stop() -> Harness {
+    let mut h = with_untriggered_stop();
+    amend_stop(&mut h, 13);
+    let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+    h.respond(cancel, 204, "");
+    confirm_stop_cancel(&mut h);
+    assert_eq!(accept_stop(&mut h, "124").kind, "STOP_LOSS_MARKET");
+    assert!(
+        !h.actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(
+                safe_cex_engine::Notice::CommandDone { command: 13, .. }
+                    | safe_cex_engine::Notice::CommandFailed { command: 13, .. }
+            )
+        )),
+        "accepted is not resting"
+    );
+    h
+}
+
+// Live: Paradex accepts such a stop and closes it milliseconds later (TEAL-1158).
+#[test]
+fn an_older_stop_is_put_back_when_paradex_closes_its_accepted_replacement() {
+    for (reason, resting_first) in [
+        ("INVALID_TPSL_TRIGGER_PRICE", false),
+        ("INVALID_TPSL_TRIGGER_PRICE", true),
+        ("REDUCE_ONLY_WILL_INCREASE", true),
+    ] {
+        let mut h = replaced_stop();
+        if resting_first {
+            read_placed(&mut h, "124", "");
+            assert_eq!(order_posts(&h), 0);
+            next_stop_read(&mut h);
+        }
+        read_placed(&mut h, "124", reason);
+        let restore = accept_stop(&mut h, "125");
+        assert_eq!(restore.kind, "STOP_MARKET");
+        assert_eq!(restore.trigger_price.as_deref(), Some("90"));
+        placed_stop_rests(&mut h, "125");
+        let error = h.result(13).unwrap_err();
+        assert!(error.contains("put back"), "{error}");
+        assert_eq!(
+            h.failures.last().unwrap().protection,
+            Some(safe_cex_engine::error::Protection::Restored)
+        );
+        assert_eq!(order_posts(&h), 0);
+    }
+}
+
+#[test]
+fn a_put_back_paradex_also_closes_is_visibly_unprotected_and_never_retried() {
+    let mut h = replaced_stop();
+    read_placed(&mut h, "124", "REDUCE_ONLY_WILL_INCREASE");
+    accept_stop(&mut h, "125");
+    read_placed(&mut h, "125", "REDUCE_ONLY_WILL_INCREASE");
+    let error = h.result(13).unwrap_err();
+    assert!(
+        error.contains("no stop") && error.contains("above your position"),
+        "{error}"
+    );
+    assert_eq!(
+        h.failures.last().unwrap().protection,
+        Some(safe_cex_engine::error::Protection::Unprotected)
+    );
+    assert_eq!(order_posts(&h), 0);
+}
+
+#[test]
+fn a_replacement_that_rests_settles_and_one_never_read_is_unknown_and_never_doubled() {
+    let mut h = replaced_stop();
+    placed_stop_rests(&mut h, "124");
+    assert_eq!(h.result(13), Ok("[\"124\"]"));
+
+    let mut h = replaced_stop();
+    for read in 0..3 {
+        if read > 0 {
+            next_stop_read(&mut h);
+        }
+        let read = take_method(&mut h, Method::Get, "/orders/124");
+        h.respond(read, 503, "");
+    }
+    assert_unknown_replacement(&h, 13);
+    assert_eq!(order_posts(&h), 0);
+}
+
+fn long_position(contracts: f64) -> safe_cex_engine::model::Position {
+    safe_cex_engine::model::Position {
+        id: "BTC-USD-PERP-long".into(),
+        symbol: "BTC-USD-PERP".into(),
+        side: safe_cex_engine::model::PositionSide::Long,
+        entry_price: 100.,
+        notional: contracts * 100.,
+        leverage: 1.,
+        margin_type: None,
+        position_mode: None,
+        unrealized_pnl: 0.,
+        realized_pnl: None,
+        contracts,
+        liquidation_price: 0.,
+        margin_size: None,
+        last_update: None,
+    }
+}
+
+#[test]
+fn an_older_stop_larger_than_the_position_is_never_cancelled() {
+    for (size, refused) in [(1.5, true), (2., false)] {
+        let mut h = with_untriggered_stop();
+        h.e.store_mut().set_positions(vec![long_position(size)]);
+        amend_stop(&mut h, 13);
+        let cancels = h.pending.iter().any(|r| r.method == Method::Delete);
+        assert_eq!(cancels, !refused, "{size}");
+        if refused {
+            let error = h.result(13).unwrap_err();
+            assert!(
+                error.contains("not changed: its size is above your position"),
+                "{error}"
+            );
+        }
+    }
+}
+
+// the replacement's id is known by now, but the user's cancel named the stop it replaces
+#[test]
+fn a_cancel_while_the_replacement_is_read_back_follows_it() {
+    let mut h = replaced_stop();
+    h.command(Command::CancelOrders {
+        command: 14,
+        ids: vec!["123".into()],
+    });
+    while let Some(index) = h.pending.iter().position(|r| r.method == Method::Delete) {
+        let user = h.pending.remove(index);
+        h.respond(user, 204, "");
+    }
+    read_placed(&mut h, "124", "");
+    let follow = take_method(&mut h, Method::Delete, "/orders/124");
+    h.respond(follow, 204, "");
+    let error = h.result(13).unwrap_err();
+    assert!(
+        error.contains("stop was cancelled while it was being changed"),
+        "{error}"
+    );
+    assert_eq!(order_posts(&h), 0);
 }
 
 /// The ambiguous leg may have placed protection; an earlier refusal remains true.
@@ -1723,6 +1898,7 @@ fn a_cancel_during_the_replacement_is_never_undone_by_a_put_back() {
         payload.client_id.unwrap()
     );
     h.respond(restore, 201, &body);
+    placed_stop_rests(&mut h, "124");
     h.command(Command::CancelOrders {
         command: 15,
         ids: vec!["123".into()],
@@ -3643,6 +3819,7 @@ fn a_targeted_unfilled_cancel_proof_releases_exactly_one_replacement_even_after_
                 payload.client_id.unwrap()
             ),
         );
+        placed_stop_rests(&mut h, "replacement");
         assert!(h.result(13).is_ok());
         assert_eq!(order_posts(&h), 0);
         assert!(
@@ -3829,6 +4006,7 @@ fn prove_cancel_through_an_exclusive_history_window(filter_updated: bool) {
             payload.client_id.unwrap()
         ),
     );
+    placed_stop_rests(&mut h, "replacement");
     assert!(h.result(13).is_ok());
 }
 
@@ -4319,6 +4497,7 @@ fn parity_replacement_and_exact_put_back_have_no_new_native_minimum_gate() {
         201,
         &serde_json::json!({"id":"restored","client_id":payload.client_id}).to_string(),
     );
+    placed_stop_rests(&mut h, "restored");
     assert_eq!(
         failed(&h, 91).protection,
         Some(safe_cex_engine::error::Protection::Restored)
