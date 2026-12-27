@@ -211,6 +211,8 @@ pub struct Trading {
     /// A released write whose Plan the engine sealed itself (unproven status):
     /// restore and reconcile at the next callback that holds Cx.
     retired_write: Option<(Planned, bool)>,
+    /// That command's refused stop, told at the same callback.
+    retired_gap: Option<(String, StopCover)>,
 }
 
 struct WholePlaced {
@@ -302,6 +304,8 @@ struct Job {
     error: Option<VenueError>,
     /// A Classic batch refusal TS continues past, retained for reporting.
     batch_error: Option<VenueError>,
+    /// A stop Bitget refused, until its smaller second send is accepted: symbol and size.
+    gap: Option<(String, StopCover)>,
     ids: Vec<String>,
     /// Strategies the stream ended while the current call was out.
     ended: Vec<String>,
@@ -456,14 +460,71 @@ struct CancelId {
     order_id: String,
 }
 
-/// What a stop sent together with other orders covers, in order units.
+/// How a stop sent together with other orders was sized, in order units.
 #[derive(Clone, Copy)]
 struct StopCover {
-    /// The size to send once more if Bitget refuses one raised for an unfilled entry.
-    held: Option<f64>,
-    /// The size asked for, up to the position and its entries.
-    wanted: f64,
+    side: OrderSide,
     is_take_profit: bool,
+    requested: f64,
+    lot: f64,
+    /// The position this stop can close without the entries sent with it.
+    held: f64,
+    entries: f64,
+    /// This is the second, smaller send.
+    retried: bool,
+}
+
+impl StopCover {
+    fn fit(&self, cap: f64) -> f64 {
+        self.requested.min(floor_lot(cap, self.lot))
+    }
+    /// The size covering the position and its entries; `None` under one lot.
+    fn full(&self) -> Option<f64> {
+        Some(self.fit(self.held + self.entries)).filter(|size| *size > 0.0 && *size >= self.lot)
+    }
+    /// The size to send once more after Bitget refused one raised for an unfilled entry.
+    fn smaller(&self) -> Option<f64> {
+        let size = self.fit(self.held);
+        (!self.retried && size > 0.0 && size >= self.lot && self.full()? > size).then_some(size)
+    }
+}
+
+/// One plain order of a batch, as the stops sent with it see it.
+#[derive(Clone, Copy)]
+struct Part {
+    side: OrderSide,
+    reducing: bool,
+    amount: f64,
+}
+
+impl Part {
+    fn closes(&self, stop: OrderSide, hedged: bool) -> bool {
+        self.side == stop && (self.reducing || !hedged)
+    }
+    fn opens(&self, stop: OrderSide) -> bool {
+        self.side != stop && !self.reducing
+    }
+}
+
+/// A closing order that rests is sent after the stop on its side: Bitget takes it off what a
+/// later stop may cover, but leaves an earlier stop at its full size.
+fn rests_after_stop(order: &PlaceOrderOpts, orders: &[PlaceOrderOpts], hedged: bool) -> bool {
+    order.kind == OrderType::Limit
+        && !matches!(
+            order.time_in_force,
+            Some(TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill)
+        )
+        && orders.iter().any(|stop| {
+            matches!(stop.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                && stop.amount > 0.0
+                && stop.symbol == order.symbol
+                && order.side == stop.side
+                && (reduces(order) || !hedged)
+        })
+}
+
+fn reduces(order: &PlaceOrderOpts) -> bool {
+    order.reduce_only == Some(true) || order.close == Some(true)
 }
 
 // Native request fields; variants are selected by the planned endpoint.
@@ -482,6 +543,9 @@ struct Payload {
     /// Set on a sized stop whose size the orders sent with it changed.
     #[serde(skip)]
     cover: Option<StopCover>,
+    /// What this plain order does to a stop sent with it.
+    #[serde(skip)]
+    part: Option<Part>,
     #[serde(skip_serializing_if = "Option::is_none")]
     long_leverage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -938,6 +1002,7 @@ impl BitgetFutures {
             rollback: None,
             error: None,
             batch_error: None,
+            gap: None,
             ids: vec![],
             ended: vec![],
             effective: false,
@@ -1331,6 +1396,7 @@ impl BitgetFutures {
         current: Option<(&Slot, &Context)>,
         mut error: VenueError,
     ) {
+        self.note_gap(cx, job.gap.take(), error.outcome == Some(Outcome::Unknown));
         // A rollback that cannot finish, whatever stops it, keeps the original
         // refusal and the protection note.
         if job.error.is_some() {
@@ -1641,6 +1707,7 @@ impl BitgetFutures {
         {
             let job = self.trading.active.take().expect("retired job");
             let plain_cancel = job.is_plain_cancel();
+            self.trading.retired_gap = job.gap;
             self.trading.retired_write = job.live.map(|call| (call, plain_cancel));
             return self
                 .trading
@@ -1694,6 +1761,8 @@ impl BitgetFutures {
     /// The I/O-free half of the settle: exact Store restoration. Returns whether
     /// the order refresh is still owed.
     pub(crate) fn restore_retired_write(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
+        let gap = self.trading.retired_gap.take();
+        self.note_gap(cx, gap, true);
         let Some((call, plain_cancel)) = self.trading.retired_write.take() else {
             return false;
         };
@@ -2470,10 +2539,27 @@ impl BitgetFutures {
         for order in orders {
             self.tpsl_trigger_selection(order)?;
         }
+        let hedged = cx.store.hedged();
+        let (later, first): (Vec<_>, Vec<_>) = orders
+            .iter()
+            .filter(|o| !is_algo(o.kind))
+            .partition(|o| rests_after_stop(o, orders, hedged));
+        let (mut calls, below_lot) = self.plain_calls(cx, &first)?;
+        self.stop_calls(cx, orders, &mut calls)?;
+        let (resting, resting_below_lot) = self.plain_calls(cx, &later)?;
+        calls.extend(resting);
+        Ok((calls, below_lot.or(resting_below_lot)))
+    }
+
+    fn plain_calls(
+        &self,
+        cx: &Cx<'_, Pending>,
+        orders: &[&PlaceOrderOpts],
+    ) -> Result<(Vec<Planned>, Option<VenueError>), String> {
         let mut calls = vec![];
         let mut groups: Vec<(String, Vec<Payload>)> = vec![];
         let mut below_lot = None;
-        for o in orders.iter().filter(|o| !is_algo(o.kind)) {
+        for &o in orders {
             let m = cx.store.market(&o.symbol).ok_or("unknown market")?;
             let total = num::adjust(o.amount, m.precision.amount);
             // TS silently dropped an order that rounds below one lot; it is now
@@ -2560,6 +2646,15 @@ impl BitgetFutures {
                 });
             }
         }
+        Ok((calls, below_lot))
+    }
+
+    fn stop_calls(
+        &self,
+        cx: &Cx<'_, Pending>,
+        orders: &[PlaceOrderOpts],
+        calls: &mut Vec<Planned>,
+    ) -> Result<(), String> {
         for o in orders.iter().filter(|o| is_algo(o.kind)) {
             let (path, payload) = if self.account.uta {
                 let payload = if whole_position(o) {
@@ -2587,7 +2682,7 @@ impl BitgetFutures {
                 effect: Effect::Place { expected: 1 },
             });
         }
-        Ok((calls, below_lot))
+        Ok(())
     }
 
     fn normal_payload(
@@ -2614,6 +2709,11 @@ impl BitgetFutures {
                 "limit"
             } else {
                 "market"
+            }),
+            part: Some(Part {
+                side: o.side,
+                reducing: reduces(o),
+                amount,
             }),
             ..Payload::default()
         };
@@ -2693,37 +2793,39 @@ impl BitgetFutures {
         };
         let mut cover = None;
         let hedged = cx.store.hedged();
-        let (mut entries, mut closes, mut resting) = (0.0, 0.0, 0.0);
-        for other in batch
-            .iter()
-            .filter(|other| other.symbol == o.symbol && !is_algo(other.kind))
-        {
-            let amount = num::adjust(other.amount, lot);
-            let reducing = other.reduce_only == Some(true) || other.close == Some(true);
-            if other.side == o.side && (reducing || !hedged) {
-                closes += amount;
-                if other.kind == OrderType::Limit {
-                    resting += amount;
-                }
-            } else if other.side != o.side && !reducing {
-                entries += amount;
+        let (mut entries, mut closes) = (0.0, 0.0);
+        for other in batch.iter().filter(|other| {
+            other.symbol == o.symbol
+                && !is_algo(other.kind)
+                && !rests_after_stop(other, batch, hedged)
+        }) {
+            let part = Part {
+                side: other.side,
+                reducing: reduces(other),
+                amount: num::adjust(other.amount, lot),
+            };
+            if part.closes(o.side, hedged) {
+                closes += part.amount;
+            } else if part.opens(o.side) {
+                entries += part.amount;
             }
         }
         if o.amount != 0.0 && entries + closes > 0.0 {
             // One-way: an opposite position is closed by the entries first.
             let opposite = if hedged { 0.0 } else { open_size(false)? };
-            let held = capacity - opposite - closes;
-            let fit = |cap: f64| requested.min(floor_lot(cap, lot));
-            let sum = fit(held + entries);
+            let sized = StopCover {
+                side: o.side,
+                is_take_profit,
+                requested,
+                lot,
+                held: capacity - opposite - closes,
+                entries,
+                retried: false,
+            };
             // Under one lot the size stays as it was: a sized stop never becomes a whole one here.
-            if sum > 0.0 && sum >= lot {
-                size = sum;
-                let held = fit(held);
-                cover = Some(StopCover {
-                    held: (held > 0.0 && held >= lot && held < sum).then_some(held),
-                    wanted: fit(capacity - opposite - closes + entries + resting),
-                    is_take_profit,
-                });
+            if let Some(full) = sized.full() {
+                size = full;
+                cover = Some(sized);
             }
         }
         let plan = match (size > 0.0, is_take_profit) {
@@ -2735,40 +2837,64 @@ impl BitgetFutures {
         Ok((plan.into(), size, cover))
     }
 
-    /// Says which part of a stop's size was left without one.
+    /// Says which part of a stop's size its smaller second send left without one.
     fn note_uncovered(&self, cx: &mut Cx<'_, Pending>, call: &Planned) {
-        let Some(cover) = call.payload.cover else {
+        let Some(cover) = call.payload.cover.filter(|cover| cover.retried) else {
             return;
         };
         let symbol = call.payload.symbol.as_deref().unwrap_or_default();
-        let sent = call.payload.qty.as_ref().or(call.payload.size.as_ref());
-        let Some((market, sent)) = cx
-            .store
-            .market(symbol)
-            .zip(sent.and_then(|size| size.parse::<f64>().ok()))
-        else {
-            return;
-        };
-        let missing = num::adjust(cover.wanted - sent, market.precision.amount);
+        let sent = cover.fit(cover.held);
+        let missing = num::adjust(cover.full().unwrap_or(sent) - sent, cover.lot);
         if missing <= 0.0 {
             return;
         }
-        let unit = if self.inverse() {
-            &market.quote
-        } else {
-            &market.base
-        };
-        let leg = if cover.is_take_profit {
-            "take profit"
-        } else {
-            "stop loss"
-        };
+        let (leg, unit) = self.stop_words(cx, symbol, &cover);
         let message = format!(
             "Your {symbol} {leg} covers {} {unit}. The other {} {unit} has no {leg}. Check your position and add one if you need it.",
             num::format(sent),
             num::format(missing),
         );
         cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, message);
+    }
+
+    /// A refused stop whose smaller second send did not land either: nothing covers it.
+    fn note_gap(&self, cx: &mut Cx<'_, Pending>, gap: Option<(String, StopCover)>, unknown: bool) {
+        let Some((symbol, cover)) = gap else {
+            return;
+        };
+        let (leg, unit) = self.stop_words(cx, &symbol, &cover);
+        let size = num::format(cover.full().unwrap_or(cover.requested));
+        let message = if unknown {
+            format!(
+                "We couldn’t confirm your {symbol} {leg}, so {size} {unit} may have no {leg}. Check your open orders and position."
+            )
+        } else {
+            format!(
+                "Your {symbol} {leg} was not placed, so {size} {unit} has no {leg}. Check your position and add one."
+            )
+        };
+        cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, message);
+    }
+
+    fn stop_words(
+        &self,
+        cx: &Cx<'_, Pending>,
+        symbol: &str,
+        cover: &StopCover,
+    ) -> (&'static str, String) {
+        let unit = cx.store.market(symbol).map_or_else(String::new, |market| {
+            if self.inverse() {
+                market.quote.clone()
+            } else {
+                market.base.clone()
+            }
+        });
+        let leg = if cover.is_take_profit {
+            "take profit"
+        } else {
+            "stop loss"
+        };
+        (leg, unit)
     }
 
     fn algo_payload(
@@ -3919,6 +4045,7 @@ impl BitgetFutures {
                 job.metadata = symbols(cx, &job.intent).into();
                 job.fallback = None;
                 job.rollback = None;
+                job.gap = None;
                 self.trading.metadata_at.clear();
                 return self.drive(cx, job, At::Data(&request.slot, &request.context));
             }
@@ -4496,6 +4623,9 @@ impl BitgetFutures {
                 if error.is_none() {
                     self.retain_trailing(&request, &ids);
                     self.note_uncovered(cx, &request.call);
+                    if request.call.payload.cover.is_some() {
+                        job.gap = None;
+                    }
                     let answered = parsed.as_ref().ok().and_then(|reply| reply.request_time.0);
                     if let Some(trim) =
                         self.whole_accepted(cx, &request, &ids, &job.ended, answered)
@@ -4684,16 +4814,30 @@ impl BitgetFutures {
             }
             restore_canceling(cx, &request.call);
             // Bitget refuses a stop above the open size, so one raised for an entry that has
-            // not filled is sent once more at the position's own size.
+            // not filled is sent once more, as a new order, at the position's own size.
             if explicit_rejection
                 && job.error.is_none()
-                && matches!(
-                    error.kind,
-                    Some(ErrorKind::Rejected | ErrorKind::InvalidInput)
-                )
-                && let Some(smaller) = request.call.at_held_size()
+                && let Some(cover) = request.call.payload.cover
+                && let Some(size) = cover.smaller()
             {
-                job.calls.push_front(smaller);
+                let symbol = request.call.payload.symbol.clone().unwrap_or_default();
+                job.gap = Some((symbol, cover));
+                if let Ok(id) = mint(cx) {
+                    job.calls.push_front(request.call.at_smaller_size(size, id));
+                    return self.drive(cx, job, At::Data(&request.slot, &request.context));
+                }
+            }
+            // The closing orders that wait for a stop do not depend on it. Its refusal is kept
+            // and reported once they are sent.
+            if explicit_rejection
+                && matches!(job.intent, Command::PlaceOrders { .. })
+                && request.call.is_stop_place()
+                && job.calls.iter().any(Planned::is_plain_place)
+            {
+                let gap = job.gap.take();
+                self.note_gap(cx, gap, false);
+                job.calls.retain(Planned::is_plain_place);
+                job.batch_error.get_or_insert(error);
                 return self.drive(cx, job, At::Data(&request.slot, &request.context));
             }
             if explicit_rejection
@@ -4719,6 +4863,11 @@ impl BitgetFutures {
                 })
             {
                 job.batch_error.get_or_insert(error);
+                let refused = request.call.payload.order_list.as_deref();
+                let hedged = cx.store.hedged();
+                for call in &mut job.calls {
+                    call.without(&request.call, refused.unwrap_or_default(), hedged);
+                }
                 return self.drive(cx, job, At::Data(&request.slot, &request.context));
             }
             if (native_unknown || error.outcome == Some(Outcome::Unknown))
@@ -6004,25 +6153,55 @@ fn place_opts(order: &Order) -> PlaceOrderOpts {
 }
 
 impl Planned {
-    /// This stop at the position's own size, when the orders sent with it had raised it.
-    fn at_held_size(&self) -> Option<Self> {
-        let cover = self.payload.cover?;
-        let held = cover.held?;
-        let size = Some(num::format(held));
+    /// This stop as a new order of `size`. Its ID is fresh but keeps the caller's namespace.
+    fn at_smaller_size(&self, size: f64, minted: String) -> Self {
         let mut call = self.clone();
-        if let Some(close) = &mut call.payload.close_diagnostic {
-            close.submitted = held;
+        let payload = &mut call.payload;
+        let is_take_profit = payload.cover.is_some_and(|cover| cover.is_take_profit);
+        let id = safe_cex_engine::client_order_id::inherit_prefix(
+            self.payload.client_oid.as_deref(),
+            minted,
+            8,
+            is_take_profit,
+        );
+        if let Some(cover) = &mut payload.cover {
+            cover.retried = true;
         }
-        call.payload.cover = Some(StopCover {
-            held: None,
-            ..cover
-        });
-        if call.payload.qty.is_some() {
-            call.payload.qty = size;
-        } else {
-            call.payload.size = size;
+        if let Some(close) = &mut payload.close_diagnostic {
+            close.submitted = size;
+            close.client.clone_from(&id);
         }
-        Some(call)
+        payload.client_oid = Some(id);
+        payload.set_stop_size(size);
+        call
+    }
+
+    fn is_stop_place(&self) -> bool {
+        matches!(self.path, paths::PLACE_TPSL | paths::UTA_STRATEGY)
+    }
+
+    fn is_plain_place(&self) -> bool {
+        matches!(self.path, paths::BATCH_PLACE | paths::UTA_PLACE)
+    }
+
+    /// Takes orders Bitget refused out of the size of a stop still to be sent with them.
+    fn without(&mut self, refused_call: &Self, refused: &[Payload], hedged: bool) {
+        let Some(cover) = &mut self.payload.cover else {
+            return;
+        };
+        if self.payload.symbol != refused_call.payload.symbol {
+            return;
+        }
+        for part in refused.iter().filter_map(|row| row.part) {
+            if part.closes(cover.side, hedged) {
+                cover.held += part.amount;
+            } else if part.opens(cover.side) {
+                cover.entries -= part.amount;
+            }
+        }
+        if let Some(size) = cover.full() {
+            self.payload.set_stop_size(size);
+        }
     }
 
     fn identities(&self) -> Vec<OrderIdentityReceipt> {
@@ -6046,6 +6225,14 @@ impl Planned {
     }
 }
 impl Payload {
+    fn set_stop_size(&mut self, size: f64) {
+        let size = Some(num::format(size));
+        if self.qty.is_some() {
+            self.qty = size;
+        } else {
+            self.size = size;
+        }
+    }
     fn copy_leg(&mut self, from: &Payload, leg: OrderType) {
         if leg == OrderType::StopLoss {
             self.stop_loss.clone_from(&from.stop_loss);

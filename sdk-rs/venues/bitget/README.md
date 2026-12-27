@@ -301,23 +301,28 @@ See [Classic modify TPSL](https://www.bitget.com/docs/catalog/classic-contract-p
 
 ### Stops sent together with other orders (TEAL-1297)
 
-The orders of a batch are sent before its stops, so a sized stop or take profit is capped at the
-position plus the batch's entries on that side, less the batch's orders that close it (`plan_size`).
-It never goes above that sum, and a stop sent on its own keeps the position as its cap.
+A batch goes out in three steps (`place_calls`): the orders that fill at once and the entries, then the
+stops and take profits, then the closing orders that rest. A sized stop is capped at the position plus
+the batch's entries on that side, less the closing orders of the first step (`plan_size`). It never goes
+above that sum, and a stop sent on its own keeps the position as its cap.
 
 Measured on a unified account in hedge mode, 2026-12-27:
 
 - A stop above the open size is refused whole, `25225`, while its entry still rests. Once the entry has
   filled, a stop for the sum is accepted right after it.
-- Resting close orders count against the open size, so a reduce-only limit is taken off as well.
+- A resting reduce-only limit counts against the size of a stop sent after it. A stop sent first keeps
+  its full size and the limits still rest, also when they add up to the whole position.
 - With no position, both a sized and a whole-position stop are refused, `31008`.
-- A refused stop's `clientOid` can be used again.
 
-So a stop raised for an entry is sent once more at the position's own size, with the same `clientOid`,
-after a definite refusal only. An unknown answer is never followed by a second stop. When the size
-placed is below what was asked for, up to that sum, the user is told how much has no stop. That notice
-uses `order.partially_filled`, the warning code that both page and hosted accounts show. Classic uses the
-same rules; its refusal of a too-large stop has not been measured.
+A stop raised for an entry is sent once more at the position's own size after any definite refusal,
+as a new order with its own `clientOid`. An unknown answer is never followed by a second stop. An
+entry in a refused Classic batch is taken out of the stop's size.
+
+So an entry that fills at once is covered. An entry that rests is only reported: the user is told how
+much has no stop, or that none was placed when the second send does not land either. Those notices use
+`order.partially_filled`, the warning code that both page and hosted accounts show. A refused stop does
+not hold back the closing orders after it. Classic uses the same rules; its refusal of a too-large stop
+has not been measured.
 
 ## Planned maintenance reconnect
 
