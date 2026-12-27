@@ -3,7 +3,7 @@
   "framework": "docusaurus-2",
   "git": {
     "deploymentEnabled": {
-      "copybara/*": false
+      "*/**": false
     }
   },
   "ignoreCommand": "bash ./scripts/vercel-ignore.sh",
