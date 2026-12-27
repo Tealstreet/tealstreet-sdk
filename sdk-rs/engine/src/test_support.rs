@@ -1063,7 +1063,7 @@ pub fn ladder<V: Venue>(
                     command: COMMAND,
                     result,
                 }) => {
-                    let ids: Vec<serde_json::Value> = serde_json::from_str(&result).unwrap();
+                    let ids: Vec<serde::de::IgnoredAny> = serde_json::from_str(&result).unwrap();
                     ended = Some(Ok(ids.len()));
                 }
                 Action::Notice(crate::Notice::CommandFailed {
