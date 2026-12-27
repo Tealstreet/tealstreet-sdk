@@ -70,9 +70,14 @@ In tests `support::reply` answers both reads; opt out with `answer_listing_by_ha
 `answer_final_by_hand`.
 
 A plain cancel answered "never placed, already canceled, or filled" reads the order's final
-`orderStatus` before it ends (TEAL-1262): cancelled resolves, filled/triggered rejects `ORDER_GONE`
-with a `notSent` row, unread is Unknown. Never turn that answer back into success. README
-"A plain cancel never reports". In tests answer it with `support::answer_final`.
+`orderStatus` before it ends (TEAL-1262): cancelled resolves, `filled` rejects `ORDER_GONE`
+with a `notSent` row, `triggered` or unread is Unknown. Never turn that answer back into success.
+README "A plain cancel never reports". In tests answer it with `support::answer_final`.
+
+**Reads an order waits on are critical (TEAL-797).** The client-ID lookup that settles a
+lost placement, and an opening amend's approval read, are critical and slot-free. Under many
+accounts' reconciliation debt a normal or bulk read is never admitted. Do not move them back to
+normal or bulk. See the README beside background issuance.
 
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.md`.

@@ -536,6 +536,18 @@ account read's priority and whether it is staged, with no wildcard default.
 Lease lifetimes use absolute performance time across realms, so wall-clock jumps
 cannot prematurely release a live slot. A staging-row failure does not switch
 otherwise healthy physical admission to fallback storage.
+
+**Reads an order waits on are critical (TEAL-797).** With many accounts on one egress,
+routine reconciliation holds the shared debt near its 60-second ceiling, where a normal or
+bulk read is never admitted. Two order reads used to sit there. The client-ID lookup (a
+`Query::OrderByClientId` that reaches the venue) settles a placement whose answer was lost,
+so it is critical, not bulk caller history. It failed "HTTP admission deadline expired" beside
+an order that had filled. The approval read an opening cancel-then-replace amend waits on is
+also critical and takes no account slot, though a settings check's own approval read stays
+normal. Left normal, it waited out the amend's bound and refused it unsent, and every write
+queued behind it waited that long. A place or cancel never reads `/info` and never waits on
+the budget. The SDK leaves a failed lookup to its caller, because that caller owns the
+unknown outcome.
 The SDK has no active-account signal. Active-account-first scheduling would need
 a caller-supplied hint; no such hint is introduced here.
 

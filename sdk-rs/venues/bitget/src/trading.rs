@@ -19,6 +19,7 @@ use safe_cex_engine::request_context::{
 };
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::text::JoinWith;
+use safe_cex_engine::ticker_interest::unread;
 use safe_cex_engine::{
     Command, CommandId, CredentialSlot, Cx, ErrorKind, Method, Outcome, Response, VenueError, num,
 };
@@ -386,6 +387,8 @@ struct Planned {
 enum Effect {
     Metadata(String),
     ProtectiveQuote(String),
+    /// Before a trailing stop is measured from a price nothing streams.
+    PriceRead(String),
     ProtectiveAmend {
         sources: Vec<Order>,
         updated: Vec<Order>,
@@ -963,6 +966,20 @@ impl BitgetFutures {
             return self.call_step(cx, call);
         }
         if !job.planned {
+            if let Some(symbol) = self.old_trailing_price(cx, &job.intent) {
+                // The wait for positions holds a write's place: a read cannot follow it.
+                if job.positions_checked {
+                    return Step::Fail(unread("Bitget", &symbol));
+                }
+                return self.call_step(
+                    cx,
+                    Planned {
+                        path: paths::TICKER,
+                        payload: Payload::default(),
+                        effect: Effect::PriceRead(symbol),
+                    },
+                );
+            }
             if !job.positions_checked && needs_position_read(cx, &job.intent, self.account.uta) {
                 self.refresh_positions(cx);
                 if self.positions_in_flight() {
@@ -1075,6 +1092,7 @@ impl BitgetFutures {
             Effect::ProtectiveQuote(_) => {
                 format!("{}?productType={}", paths::TICKERS, self.product())
             }
+            Effect::PriceRead(symbol) => self.ticker_path(symbol),
             Effect::ConfirmStopSize { .. } => format!(
                 "{}?category={}&type=tpsl",
                 paths::UTA_STRATEGIES,
@@ -2756,6 +2774,32 @@ impl BitgetFutures {
         Ok((size, distance, ratio))
     }
 
+    /// The first trailing stop this command measures from an old price: its symbol.
+    fn old_trailing_price(&self, cx: &Cx<'_, Pending>, intent: &Command) -> Option<String> {
+        let measured: Vec<&str> = match intent {
+            Command::PlaceOrders { orders, .. } => orders
+                .iter()
+                .filter(|order| order.kind == OrderType::TrailingStopLoss)
+                .map(|order| order.symbol.as_str())
+                .collect(),
+            // An amend that keeps its trigger keeps its retained distance.
+            Command::AmendOrder {
+                id, price: Some(_), ..
+            } => cx
+                .store
+                .order(id)
+                .filter(|order| order.kind == OrderType::TrailingStopLoss)
+                .map(|order| order.symbol.as_str())
+                .into_iter()
+                .collect(),
+            _ => return None,
+        };
+        measured
+            .into_iter()
+            .find(|symbol| self.ticker_stale(cx.store, symbol, cx.now))
+            .map(str::to_owned)
+    }
+
     fn strategy_payload(
         &self,
         cx: &Cx<'_, Pending>,
@@ -3827,6 +3871,12 @@ impl BitgetFutures {
                 return self.drive(cx, job, At::Data(&request.slot, &request.context));
             }
             return self.end(cx, job, current, crate::protective::refusal());
+        }
+        if let Effect::PriceRead(symbol) = &request.call.effect {
+            if self.store_read_price(cx, symbol, Some(&response)) {
+                return self.drive(cx, job, At::Data(&request.slot, &request.context));
+            }
+            return self.end(cx, job, current, unread("Bitget", symbol));
         }
         if let Effect::ConfirmStopSize { id, updated } = &request.call.effect {
             // Only a row already at its new price speaks for the edit; Bitget's
@@ -5303,6 +5353,9 @@ impl BitgetFutures {
                 let (order, unproven) = (order.clone(), unproven.clone());
                 return self.plan_cancel_unproven(cx, job, None, &order, unproven);
             }
+            if let Effect::PriceRead(symbol) = &request.call.effect {
+                return self.end(cx, job, None, unread("Bitget", symbol));
+            }
             // Bitget accepted the edit, but a Plan whose last call failed cannot succeed.
             if let Effect::ConfirmStopSize { updated, .. } = &request.call.effect {
                 return self.stop_size_unconfirmed(cx, job, None, &updated[0].symbol);
@@ -6393,6 +6446,7 @@ impl Planned {
             self.effect,
             Effect::Metadata(_)
                 | Effect::ProtectiveQuote(_)
+                | Effect::PriceRead(_)
                 | Effect::ExecutionRead(_)
                 | Effect::ConfirmStopSize { .. }
                 | Effect::ResolveAmend { .. }
@@ -6412,6 +6466,7 @@ impl Planned {
         match self.effect {
             Effect::Metadata(_)
             | Effect::ProtectiveQuote(_)
+            | Effect::PriceRead(_)
             | Effect::ExecutionRead(_)
             | Effect::ConfirmStopSize { .. }
             | Effect::ResolveAmend { .. }
