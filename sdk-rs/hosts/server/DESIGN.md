@@ -1931,9 +1931,11 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   rest, so the side is held without ids and ends only on that evidence. A trader claim (`disowned`)
   takes precedence over any hold found resting, restored or this box's own, whichever of the two
   arrives first: the browser's clock and the server's cannot order them. This can leave a reused
-  slot with the trader while its old claim is still recorded. Which ids came from a hold is kept
-  in memory and across a rebuild on this box; after a box restart a saved acknowledgement and a
-  claim are again ordered by their times.
+  slot with the trader while its old claim is still recorded. The claim ends once a delivered copy
+  holds a newer own record of the id beside it: that client took it back, as a page does when the
+  exchange refuses the trader's stop. Only times in one copy are compared. Which ids came from a
+  hold is kept in memory and across a rebuild on this box; after a box restart or a move to another
+  box, a saved acknowledgement and a claim are again ordered by their times.
   An account whose last hold ended loses its release times with the registry entry, so a stale
   copy can hold a side again after a rebuild; that fails closed and ends as above.
   **The gap:** the record reaches

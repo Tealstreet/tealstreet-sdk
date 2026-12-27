@@ -1135,6 +1135,48 @@ fn a_restored_hold_never_retakes_a_bitunix_stop_the_trader_took() {
     assert!(state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0 + 20.0));
 }
 
+/// TEAL-931 (review B of #4479): a page disowns a slot as it sends the trader's stop and owns it
+/// again once the exchange refuses that. A claim made after that one counts again.
+#[test]
+fn a_claim_the_page_took_back_no_longer_vetoes_a_held_stop() {
+    let paired = Rc::new(bitunix_slot("77__9__sl", 58_000.0));
+    let owns = |state: &AutoStopState| {
+        state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0 + 90.0)
+    };
+    let copy = |claimed: f64, own: Option<f64>| {
+        let mut copy = json!({ "disowned": { ACCOUNT: { "77": claimed, "77__9__sl": claimed } } });
+        if let Some(own) = own {
+            copy["ids"] = json!({ ACCOUNT: { "77": own, "77__9__sl": own } });
+        }
+        copy
+    };
+    for settles_last in [false, true] {
+        let mut state = state();
+        let settle = |state: &mut AutoStopState| {
+            let scope = (SYMBOL, PositionSide::Long);
+            state.reconcile_held_auto_stop("77__9__sl", ACCOUNT, scope, T0);
+        };
+        if !settles_last {
+            settle(&mut state);
+        }
+        // the page's clock is behind the box's
+        state.merge_stored_owned(&copy(T0 - 60.0, None), ACCOUNT);
+        if !settles_last {
+            assert!(!owns(&state), "claimed");
+        }
+        state.merge_stored_owned(&copy(T0 - 60.0, Some(T0 - 50.0)), ACCOUNT);
+        if settles_last {
+            settle(&mut state);
+        }
+        assert!(owns(&state), "taken back, settles last {settles_last}");
+        // a copy saved in between arrives late
+        state.merge_stored_owned(&copy(T0 - 60.0, None), ACCOUNT);
+        assert!(owns(&state));
+        state.merge_stored_owned(&copy(T0 - 40.0, None), ACCOUNT);
+        assert!(!owns(&state), "claimed again, on the same slow clock");
+    }
+}
+
 /// TEAL-931: a trader's whole stop that was refused gives the slot back, a confirmed hold's too, but
 /// never a stop the trader's own client claimed.
 #[test]

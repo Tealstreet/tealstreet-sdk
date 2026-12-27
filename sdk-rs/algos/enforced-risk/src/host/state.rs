@@ -193,6 +193,9 @@ pub struct AutoStopState {
     owned: AutoStopOwned,
     /// The resident reconciled these ids from a hold, so a trader claim can veto their ownership.
     reconciled_held_ids: BTreeMap<String, BTreeSet<String>>,
+    /// The claims a client took back, by account and id: the time of the claim, which one delivered
+    /// copy followed with a newer own record, both on that client's clock.
+    claims_taken_back: OwnedTimes,
     pub(super) frozen: Value,
     /// TS: watches (TEAL-1071). The open trades whose records may have to go.
     pub(super) closed_trades: BTreeMap<WatchKey, Watch>,
@@ -617,6 +620,7 @@ impl AutoStopState {
             stored,
             page: AutoStopOwned::default(),
             reconciled_held_ids: BTreeMap::new(),
+            claims_taken_back: OwnedTimes::new(),
             delivered_frozen: frozen.clone(),
             frozen,
             closed_trades: BTreeMap::new(),
@@ -706,6 +710,35 @@ impl AutoStopState {
         let incoming = read_auto_stop_owned_for(value, Some(account));
         self.stored = merge_auto_stop_owned(&self.stored, &incoming).unwrap_or_default();
         self.owned = merge_auto_stop_owned(&self.stored, &self.page).unwrap_or_default();
+        self.note_claims_taken_back(&incoming, account);
+    }
+
+    /// A page whose trader's stop was refused owns the id again after its claim. Only one copy's two
+    /// times are compared: across copies an own record may predate the claim on another clock.
+    fn note_claims_taken_back(&mut self, incoming: &AutoStopOwned, account: &str) {
+        let claims = incoming.disowned.iter().filter_map(|all| all.get(account));
+        let taken_back = self
+            .claims_taken_back
+            .entry(account.to_owned())
+            .or_default();
+        for (id, claimed) in claims.flatten() {
+            if recorded_at(incoming, OwnedMap::Ids, account, id).is_some_and(|own| own > *claimed) {
+                let last = taken_back.entry(id.clone()).or_insert(*claimed);
+                *last = math_max(*last, *claimed);
+            }
+        }
+        taken_back
+            .retain(|id, _| recorded_at(&self.owned, OwnedMap::Disowned, account, id).is_some());
+    }
+
+    /// The trader claimed the id and no client took that claim back.
+    fn is_claimed(&self, account: &str, id: &str) -> bool {
+        let taken_back = self
+            .claims_taken_back
+            .get(account)
+            .and_then(|claims| claims.get(id));
+        recorded_at(&self.owned, OwnedMap::Disowned, account, id)
+            .is_some_and(|claimed| taken_back.is_none_or(|back| claimed > *back))
     }
 
     /// The record every ownership read sees (TS `readOwned`).
@@ -865,10 +898,7 @@ impl AutoStopState {
         now: f64,
     ) {
         let names = recorded_ids_of(id);
-        if names
-            .iter()
-            .all(|name| recorded_at(&self.owned, OwnedMap::Disowned, account, name).is_none())
-        {
+        if !names.iter().any(|name| self.is_claimed(account, name)) {
             self.remember_own_auto_stop_on(id, account, symbol, side, now);
         }
 
@@ -1033,7 +1063,7 @@ impl AutoStopState {
         if elsewhere {
             return disowned.map(|_| false);
         }
-        if disowned.is_some()
+        if names.iter().any(|name| self.is_claimed(account, name))
             && self
                 .reconciled_held_ids
                 .get(account)

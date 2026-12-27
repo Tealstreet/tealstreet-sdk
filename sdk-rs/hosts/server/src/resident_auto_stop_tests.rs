@@ -3640,6 +3640,34 @@ async fn a_slow_browser_claim_survives_settlement_and_out_of_order_ownership() {
     set_current(previous);
 }
 
+/// Review B of #4479: the page disowns the slot as it sends the trader's stop, the exchange refuses
+/// that and the page owns the stop again, all on a clock behind the box's.
+#[tokio::test]
+async fn a_stop_the_page_took_back_after_a_refused_send_is_moved_again() {
+    for refused in [false, true] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let holds = Holds::default();
+        let trigger = confirmed_auto_1(&holds, &clock).await;
+        let mut world = world_holding(holds);
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.orders.push(full_stop_at("auto-1", trigger));
+            store.positions[0].entry_price = 59_500.0;
+        }
+        let account = world.resident.account.clone();
+        let mut record = json!({ "disowned": { &account: { "auto-1": 700_000.0 } } });
+        world.resident.deliver(&delivery_with(&record));
+        world.resident.round(true).await;
+        assert!(touched(&world).is_empty(), "the trader's while it is sent");
+        if refused {
+            record["ids"] = json!({ &account: { "auto-1": 700_500.0 } });
+        }
+        world.resident.deliver(&delivery_with(&record));
+        world.resident.round(true).await;
+        assert_eq!(!touched(&world).is_empty(), refused);
+    }
+}
+
 #[tokio::test]
 async fn a_claimed_stop_shown_before_the_order_list_loads_is_never_moved() {
     let mut world = world();
@@ -3669,9 +3697,17 @@ async fn a_claimed_stop_shown_before_the_order_list_loads_is_never_moved() {
         store.orders = vec![stop];
         store.loaded.as_mut().unwrap().orders = false;
     }
-    let mut record = held_and_disowned(&world, 1_000.0, 500.0);
-    record["ids"] = json!({ world.resident.account.as_str(): { "slot-1": 1_001.0 } });
+    let record = held_and_disowned(&world, 1_000.0, 500.0);
     world.resident.deliver(&delivery_with(&record));
+    // this box's own acknowledgement, on its own clock
+    let account = world.resident.account.clone();
+    world
+        .resident
+        .policy
+        .as_mut()
+        .unwrap()
+        .state
+        .remember_own_auto_stop("slot-1", &account, 1_001.0);
     world.resident.round(true).await;
     assert!(world.writes().is_empty(), "the order list is not read yet");
     world
