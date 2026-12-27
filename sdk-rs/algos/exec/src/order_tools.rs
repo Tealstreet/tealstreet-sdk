@@ -168,19 +168,17 @@ fn scale(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, Str
     let last = Some(n(priced(store, &target), "last"))
         .filter(|n| *n != 0.)
         .ok_or_else(|| format!("Current price is not available for ticker {target}, try again."))?;
-    let lot = market["precision"]["amount"]
-        .as_f64()
-        .filter(|n| *n != 0.)
-        .unwrap_or(1e-8);
     let side = if args[1] == "buy" { "buy" } else { "sell" };
-    let total = Placement::sized(&target, side, &args[2], reduce).size(store, market, last, lot)?;
+    let amount = Placement::sized(&target, side, &args[2], reduce)
+        .split(count)
+        .size(store, market, last)?;
     let a = price(&args[6], last)?;
     let b = price(&args[8], last)?;
     let low = a.min(b);
     let increment = (a.max(b) - low) / (count - 1) as f64;
     let mut orders = Vec::with_capacity(count);
     for i in 0..count {
-        let mut order = json!({"symbol":target,"side":side,"type":"limit","amount":total/count as f64,"price":low+i as f64*increment,"reduceOnly":reduce});
+        let mut order = json!({"symbol":target,"side":side,"type":"limit","amount":amount,"price":low+i as f64*increment,"reduceOnly":reduce});
         if !taker {
             order["timeInForce"] = json!("PostOnly");
         }

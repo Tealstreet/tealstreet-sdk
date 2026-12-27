@@ -3,10 +3,10 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use safe_cex_engine::model::{
-    Balance, CoinBalance, InstrumentClassification, Loaded, Market, Order, Position, Ticker,
-    UpdateIds,
+    Balance, CoinBalance, InstrumentClassification, Loaded, Market, Order, OrderType, Position,
+    Ticker, UpdateIds,
 };
-use safe_cex_engine::order_minimum::OrderMinimums;
+use safe_cex_engine::order_minimum::{OrderMinimum, OrderMinimums};
 
 use crate::projection::EngineRead;
 
@@ -92,6 +92,15 @@ pub struct PrivateSocketHealth {
 impl AlgoStore {
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
+    }
+
+    /// The venue's own minimum and amount step, in the unit its orders are sent in: MEXC
+    /// publishes `precision.amount` in coins but counts contracts (TEAL-1210).
+    pub fn order_minimum(&self, market: &Market, kind: OrderType) -> OrderMinimum {
+        self.order_minimums.get(&market.symbol).map_or_else(
+            || OrderMinimum::of_market(market),
+            |minimums| minimums.of_kind(kind),
+        )
     }
 
     /// The stored price may be old: read it again (`AlgoCx::fresh_price`) before trading on it.

@@ -79,6 +79,30 @@ fn twap_units_and_chaser_policies_match_direct_options() {
     assert_eq!(o["duration"], 90.);
 }
 #[test]
+fn chase_and_twap_size_in_the_step_orders_are_sent_in() {
+    // 100 coins a contract at $0.1: $10 each. The published step is in coins (TEAL-1210).
+    for (command, size) in [
+        ("chase buy $600", 60.),
+        ("chase buy $1306", 131.),
+        ("chase sell $1306 reduce", 130.),
+        ("chase sell 50% reduce", 130.),
+        ("twap buy $1306 into 2 over 1", 131.),
+        ("twap sell $1306 into 2 over 1 reduce", 130.),
+    ] {
+        let mut p = port();
+        p.store = json!({"venue":"mexc","markets":[{"symbol":"BTCUSDT","base":"BTC","quote":"USDT","contractSize":100,"amountStep":1,"precision":{"amount":100,"price":0.0001}}],
+            "tickers":[{"symbol":"BTCUSDT","last":0.1}],"orders":[],"balance":{"free":1000},
+            "positions":[{"symbol":"BTCUSDT","side":"long","contracts":26100,"notional":2610}]});
+        run(&mut p, command);
+        let sent = match &p.requests[0] {
+            AlgoRequest::ChaseStart { options, .. } => &options[0]["size"],
+            AlgoRequest::TwapStart(options) => &options["size"],
+            _ => panic!("{command}"),
+        };
+        assert_eq!(*sent, size, "{command}");
+    }
+}
+#[test]
 fn invalid_symbols_sizes_durations_and_incomplete_modifiers_do_not_start_algos() {
     for text in [
         "twap buy ETHFI $100 over 1",

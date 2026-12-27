@@ -78,6 +78,11 @@ pub(crate) fn clamp(venue: &str) -> bool {
             | "hyperliquid"
     )
 }
+/// Dollar-sized closes round down to whole contracts, as in TS: only where the published
+/// step is in coins (`venueUsesBaseAmountRails`, #4669). Elsewhere they round to nearest.
+pub(crate) fn floors_dollar_closes(venue: &str) -> bool {
+    venue == "mexc"
+}
 
 #[cfg(test)]
 mod tests {

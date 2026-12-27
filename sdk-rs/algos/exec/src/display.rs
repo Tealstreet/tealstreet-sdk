@@ -410,12 +410,8 @@ fn max(symbol: &str, args: &[String], store: &Value) -> Result<String, String> {
         .find(|p| p["symbol"] == symbol && n(p, "contracts") != 0.);
     let leverage = position.map(|p| n(p, "leverage")).unwrap_or(1.);
     let notional = n(balance, "free") * leverage;
-    let amount = Placement::sized(&symbol, "buy", &format!("{notional}$"), false).size(
-        store,
-        market,
-        last,
-        n(&market["precision"], "amount"),
-    )?;
+    let amount = Placement::sized(&symbol, "buy", &format!("{notional}$"), false)
+        .size(store, market, last)?;
     Ok(format!(
         "{symbol}\n  Free balance: {}\n  Leverage:     {leverage}x ({})\n  Max notional: ${notional:.2}\n  Max contracts: {amount}",
         n(balance, "free"),

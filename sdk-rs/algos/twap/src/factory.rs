@@ -1007,10 +1007,7 @@ fn order_minimum(store: &AlgoStore, market: &Market, kind: OrderKind) -> OrderMi
         OrderKind::Limit => OrderType::Limit,
         OrderKind::Market => OrderType::Market,
     };
-    store.order_minimums.get(&market.symbol).map_or_else(
-        || OrderMinimum::of_market(market),
-        |minimums| minimums.of_kind(kind),
-    )
+    store.order_minimum(market, kind)
 }
 
 impl TwapMarketView for CxView<'_> {

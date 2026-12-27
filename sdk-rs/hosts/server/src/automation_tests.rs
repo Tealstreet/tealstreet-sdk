@@ -477,6 +477,30 @@ fn a_usd_size_converts_like_the_cli_including_base_to_native_contracts() {
 }
 
 #[test]
+fn a_usd_close_on_mexc_rounds_down_to_whole_contracts() {
+    let mut book = Book::new();
+    // 0.01 BTC a contract, published in BTC: $500 each at 50,000.
+    book.markets[0].contract_size = Some(0.01);
+    book.markets[0].precision.amount = 0.01;
+    book.positions = vec![position("BTCUSDT", PositionSide::Long, 1., 50_000.)];
+    let close = |usd: f64| {
+        action(
+            json!({"kind":"close","target":{"kind":"symbol","symbol":"BTCUSDT"},
+            "size":{"kind":"usd","usd":usd}}),
+        )
+    };
+    for action in [sell("BTCUSDT", 6_750., true), close(6_750.)] {
+        let planned = plan(&action, &roomy(), &book.view("mexc")).unwrap();
+        assert_eq!(orders(&planned)[0]["amount"], 13.);
+        let refused = plan(&sell("BTCUSDT", 400., true), &roomy(), &book.view("mexc"));
+        assert_eq!(refused.unwrap_err().reason, Reason::InvalidSize);
+    }
+    // An opening keeps its size for the venue to round, as in the CLI.
+    let opened = plan(&buy_usd("BTCUSDT", 6_750.), &roomy(), &book.view("mexc")).unwrap();
+    assert_eq!(orders(&opened)[0]["amount"], 13.5);
+}
+
+#[test]
 fn percent_sizes_follow_the_cli_scopes() {
     let mut book = Book::new();
     // 10% of 1,000 free at 1x (no position) at 50,000.
