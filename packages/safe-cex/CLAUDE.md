@@ -2141,6 +2141,7 @@ does. A typed kind stands, and writes stay unclassified (TEALSTREET-NEXT-EQV/EQZ
 `cause_code: ORDER_FENCED`** (engine `ErrorCause::OrderFenced`, TEAL-929). It is
 always `notSent`, and the same order may be sent again once orders are re-read.
 Match the code, not the message. Only break-even's replacement stop retries on it.
+A plain cancel that finds its order already gone never fences; it only asks for the read (TEAL-1279).
 A blocked placement emits no exchange `error`: its caller gets the rejection and reports it.
 
 **An edit or cancel of an order the venue says is already filled or cancelled carries

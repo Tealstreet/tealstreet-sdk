@@ -4892,8 +4892,12 @@ impl Blofin {
                             &format!("BloFin cancellation rejected: {}", row.reason()),
                         ));
                     }
-                    if accepted || (gone_text && !replacing) {
+                    if accepted {
                         items.push(BatchItem::Accepted(&target.id));
+                    } else if gone_text && !replacing {
+                        // 500 is generic: name its "does not exist" as the documented code,
+                        // so the orders are read again (TEAL-1279).
+                        items.push(BatchItem::Native(native("102068", row.message())));
                     } else {
                         items.push(BatchItem::Native(native(&row.code, row.message())));
                     }
@@ -4917,6 +4921,20 @@ impl Blofin {
                             .iter()
                             .map(String::as_str)
                             .collect::<Vec<_>>();
+                        // It may have filled: an order that opens stays listed, and counted as
+                        // risk, until the read that follows. A stop or close goes now, so a
+                        // new one never merges with it.
+                        let opens = gone
+                            && !replacing
+                            && ids.iter().any(|id| {
+                                cx.store.order(id).is_some_and(|order| {
+                                    !order.reduce_only && order.parent_id.is_none()
+                                })
+                            });
+                        if opens {
+                            job.canceling.retain(|id| !target.store_ids.contains(id));
+                            continue;
+                        }
                         if gone {
                             cx.store.remove_orders(&ids);
                         } else {
