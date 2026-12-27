@@ -20,8 +20,12 @@ impl Okx {
     }
 
     pub(crate) fn cash_order(&self, mode: &str) -> bool {
-        !self.is_spot() || matches!(mode, "" | "cash")
+        !self.is_spot() || cash_mode(mode)
     }
+}
+
+pub(crate) fn cash_mode(mode: &str) -> bool {
+    matches!(mode, "" | "cash")
 }
 
 pub(super) fn symbol(inst_id: &str) -> String {

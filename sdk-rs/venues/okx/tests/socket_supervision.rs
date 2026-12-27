@@ -183,8 +183,28 @@ impl Harness {
                 .any(|(s, t)| *s == socket && t.contains("login"))
         {
             self.message(socket, LOGIN_OK);
+            // The subscriptions' continuation runs on a timer already due.
+            let now = self.now;
+            self.advance_answering(now, &[]);
+            self.acknowledge_subscriptions(socket);
         }
         socket
+    }
+
+    /// Answers every subscription `socket` sent, as OKX does once it accepts them.
+    fn acknowledge_subscriptions(&mut self, socket: SocketId) {
+        let args: Vec<serde_json::Value> = self
+            .sent
+            .iter()
+            .filter(|(s, _)| *s == socket)
+            .filter_map(|(_, text)| serde_json::from_str::<serde_json::Value>(text).ok())
+            .filter(|frame| frame["op"] == "subscribe")
+            .flat_map(|frame| frame["args"].as_array().cloned().unwrap_or_default())
+            .collect();
+        for arg in args {
+            let ack = serde_json::json!({"event": "subscribe", "arg": arg}).to_string();
+            self.message(socket, &ack);
+        }
     }
 
     /// Fires every timer due by `until`, answering pings on `answer` sockets.

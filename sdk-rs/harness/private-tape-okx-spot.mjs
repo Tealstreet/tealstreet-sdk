@@ -43,7 +43,12 @@ export function buildOkxSpotTape(venue) {
   for (const kind of ['oco', 'conditional', 'trigger', 'move_order_stop']) {
     http('GET', `trade/orders-algo-pending?instType=SPOT&ordType=${kind}`, []);
   }
-  for (const role of ['private', 'business']) ws(role, { event: 'login', code: '0' });
+  // OKX confirms each order topic; orders stay stale until it does (TEAL-935).
+  for (const [role, channels] of [['private', ['orders']], ['business', ['orders-algo', 'algo-advance']]]) {
+    ws(role, { event: 'login', code: '0' });
+    for (const channel of channels) records.push({ t, type: 'ws', url: `${socket}/${role}`,
+      text: JSON.stringify({ event: 'subscribe', arg: { channel, instType: 'SPOT' } }) });
+  }
   ws('public', { arg: { channel: 'tickers', instId }, data: [{
     instId, instType: 'SPOT', last: '40000', open24h: '39000', bidPx: '39999.9', askPx: '40000.1',
     vol24h: '1.25', volCcy24h: '50000',

@@ -575,8 +575,8 @@ fn is_balance_read(action: &Action) -> bool {
 }
 
 /// A Spot account whose private stream logged in while its first balance read was out.
-/// Returns the private and public sockets and that read.
-fn stream_ready_during_the_balance_read() -> (Engine<Okx>, [safe_cex_engine::SocketId; 2], Action) {
+/// Returns the private, public and business sockets and that read.
+fn stream_ready_during_the_balance_read() -> (Engine<Okx>, [safe_cex_engine::SocketId; 3], Action) {
     let mut engine = engine_with_constructor(
         FixtureOptions {
             key: Some("test-key".into()),
@@ -663,7 +663,7 @@ fn stream_ready_during_the_balance_read() -> (Engine<Okx>, [safe_cex_engine::Soc
             }
         }
     }
-    let ends = [socket("private"), socket("public")];
+    let ends = [socket("private"), socket("public"), socket("business")];
     (engine, ends, balance.expect("a startup balance read"))
 }
 
@@ -688,12 +688,149 @@ fn a_stream_that_opens_during_a_balance_read_is_followed_by_a_new_read() {
     );
 }
 
+/// A Spot account whose sockets confirmed their order topics and whose census then ran.
+/// Returns its private and business sockets.
+fn streaming_account() -> (Engine<Okx>, [safe_cex_engine::SocketId; 2]) {
+    let (mut engine, [private, _, business], early) = stream_ready_during_the_balance_read();
+    reply(&mut engine, &early, &envelope(BALANCE), 4.0);
+    let mut pending = prepared(&mut engine, 4.0);
+    assert!(engine.store().loaded().orders_stale, "no topic confirmed");
+    for (socket, topic) in [
+        (private, "orders"),
+        (business, "orders-algo"),
+        (business, "algo-advance"),
+    ] {
+        pending.extend(acknowledge_order_topic(
+            &mut engine,
+            socket,
+            4.0,
+            topic,
+            "SPOT",
+        ));
+    }
+    settle(&mut engine, pending, "");
+    assert!(engine.store().loaded().positions);
+    assert!(engine.store().loaded().orders && !engine.store().loaded().orders_stale);
+    (engine, [private, business])
+}
+
+/// Answers every read due now: balances from `BALANCE`, regular orders with `orders`.
+fn settle(engine: &mut Engine<Okx>, mut pending: Vec<Action>, orders: &str) {
+    while let Some(action) = pending.pop() {
+        match &action {
+            Action::Http(http) => {
+                let row = if is_balance_read(&action) {
+                    BALANCE
+                } else if http.url.contains("/trade/orders-pending?") {
+                    orders
+                } else {
+                    ""
+                };
+                reply(engine, &action, &envelope(row), 4.0);
+            }
+            Action::SetTimer { timer, at_ms } if *at_ms == 4.0 => {
+                engine.handle(4.0, Event::TimerFired { timer: *timer });
+            }
+            _ => continue,
+        }
+        pending.extend(prepared(engine, 4.0));
+    }
+}
+
+/// OKX streams margin orders on the same markets. One the SDK cannot read is still not this
+/// account's, so it leaves the list current; a cash one does not.
+#[test]
+fn an_unreadable_margin_order_leaves_the_spot_list_current() {
+    let push = |engine: &mut Engine<Okx>, socket, mode: &str| {
+        ws(
+            engine,
+            socket,
+            &format!(
+                r#"{{"arg":{{"channel":"orders","instType":"SPOT"}},"data":[{{"instId":"BTC-USDT","instType":"SPOT","tdMode":"{mode}","ordId":"9","ordType":"limit","state":"live","side":7}}]}}"#
+            ),
+        );
+        prepared(engine, 4.0);
+    };
+    let (mut engine, [private, _]) = streaming_account();
+    push(&mut engine, private, "cross");
+    assert!(!engine.store().loaded().orders_stale);
+    push(&mut engine, private, "cash");
+    assert!(engine.store().loaded().orders_stale);
+}
+
+/// Cancel All on a stale list cancels what OKX lists for the market, which names margin orders too.
+#[test]
+fn cancel_all_on_a_stale_list_leaves_margin_orders_alone() {
+    let row = |mode: &str, id: &str| {
+        format!(
+            r#"{{"instId":"BTC-USDT","instType":"SPOT","tdMode":"{mode}","{id}","state":"live"}}"#
+        )
+    };
+    let mut engine = account(false);
+    assert!(engine.store().loaded().orders_stale);
+    engine.handle(
+        5.0,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 7,
+            symbol: "BTCUSDT".into(),
+        }),
+    );
+    let mut pending = prepared(&mut engine, 5.0);
+    let (mut reads, mut cancels) = (0, Vec::new());
+    while let Some(action) = pending.pop() {
+        let Action::Http(http) = &action else {
+            continue;
+        };
+        let rows = if http.url.contains("/trade/orders-pending?instId=BTC-USDT") {
+            reads += 1;
+            format!(
+                "{},{}",
+                row("cash", r#"ordType":"limit","ordId":"101"#),
+                row("cross", r#"ordType":"limit","ordId":"102"#)
+            )
+        } else if http.url.contains("ordType=conditional") && http.url.contains("instId=") {
+            reads += 1;
+            format!(
+                "{},{}",
+                row("cash", r#"ordType":"conditional","algoId":"201"#),
+                row("isolated", r#"ordType":"conditional","algoId":"202"#)
+            )
+        } else if http.url.contains("/trade/cancel-") {
+            let sent = body(&action);
+            let ids: Vec<Value> = sent.as_array().unwrap().clone();
+            let acks = ids.iter().map(|id| {
+                let mut ack = id.clone();
+                ack["sCode"] = json!("0");
+                ack.to_string()
+            });
+            let acks = acks.collect::<Vec<_>>().join(",");
+            cancels.extend(ids);
+            acks
+        } else {
+            String::new()
+        };
+        reply(&mut engine, &action, &envelope(&rows), 5.0);
+        pending.extend(prepared(&mut engine, 5.0));
+    }
+    assert_eq!(reads, 2);
+    let mut ids: Vec<_> = cancels
+        .iter()
+        .map(|row| {
+            row["ordId"]
+                .as_str()
+                .or(row["algoId"].as_str())
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["101", "201"], "{cancels:?}");
+}
+
 /// TEAL-1099: Spot lists its empty positions once, so a gap must not leave them marked stale.
 #[test]
 fn a_stream_gap_leaves_the_empty_positions_current() {
-    let (mut engine, [private, _], early) = stream_ready_during_the_balance_read();
-    reply(&mut engine, &early, &envelope(BALANCE), 4.0);
-    assert!(engine.store().loaded().positions);
+    let (mut engine, [private, _]) = streaming_account();
     engine.handle(
         6.0,
         Event::WsClosed {
@@ -716,7 +853,7 @@ fn push_account(engine: &mut Engine<Okx>, socket: safe_cex_engine::SocketId, det
 
 #[test]
 fn a_coin_without_a_price_yet_joins_the_total_when_its_price_arrives() {
-    let (mut engine, [private, public], early) = stream_ready_during_the_balance_read();
+    let (mut engine, [private, public, _], early) = stream_ready_during_the_balance_read();
     reply(&mut engine, &early, &envelope(BALANCE), 4.0);
     assert_eq!(engine.store().balance().total, 180.0);
     push_account(
@@ -736,7 +873,7 @@ fn a_coin_without_a_price_yet_joins_the_total_when_its_price_arrives() {
 
 #[test]
 fn a_listed_coin_okx_values_at_zero_is_revalued_by_its_first_price() {
-    let (mut engine, [private, public], early) = stream_ready_during_the_balance_read();
+    let (mut engine, [private, public, _], early) = stream_ready_during_the_balance_read();
     reply(&mut engine, &early, &envelope(BALANCE), 4.0);
     push_account(
         &mut engine,
@@ -754,7 +891,7 @@ fn a_listed_coin_okx_values_at_zero_is_revalued_by_its_first_price() {
 
 #[test]
 fn a_push_before_the_first_balance_read_does_not_start_a_partial_total() {
-    let (mut engine, [private, _], early) = stream_ready_during_the_balance_read();
+    let (mut engine, [private, ..], early) = stream_ready_during_the_balance_read();
     push_account(
         &mut engine,
         private,
@@ -794,7 +931,7 @@ fn a_coin_okx_values_at_zero_does_not_hold_back_the_total() {
 
 #[test]
 fn book_sizes_are_base_units_whatever_the_lot_size() {
-    let (mut engine, [_, public], _) = stream_ready_during_the_balance_read();
+    let (mut engine, [_, public, _], _) = stream_ready_during_the_balance_read();
     engine.handle(
         5.0,
         Event::Command(Command::SubscribeOrderBook {
