@@ -2238,3 +2238,30 @@ fn a_live_stop_move_stays_unknown_without_full_proof() {
         }
     }
 }
+
+/// A stop on the last price always states its trigger, so a push without one is not its proof.
+#[test]
+fn a_last_price_stop_move_needs_its_trigger_on_the_push() {
+    let last = |price| live_whole_row(None, Some(price)).replace("MARK_PRICE", "LAST_PRICE");
+    let silent = live_whole_push(LIVE_SL_MOVE);
+    let stated = silent.replace(r#""slPrice""#, r#""slStopType":"Last","slPrice""#);
+    for (push, confirmed) in [(stated, true), (silent, false)] {
+        let (_, actions) = live_move(
+            true,
+            OrderType::StopLoss,
+            101000.0,
+            &last("100000"),
+            &push,
+            &last("101000"),
+        );
+        assert_eq!(unknown(&actions, 140), !confirmed, "{push}: {actions:?}");
+        assert_eq!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::Notice(safe_cex_engine::Notice::CommandDone { command: 140, .. })
+            )),
+            confirmed,
+            "{push}: {actions:?}"
+        );
+    }
+}

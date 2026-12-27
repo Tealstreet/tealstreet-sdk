@@ -4256,10 +4256,11 @@ impl PositionProtection {
                         witness.tp,
                         &witness.tp_stop,
                         witness.sl,
-                        // The push omits a lone stop's MARK trigger; the list row must state it (TEAL-1144).
-                        match self.sl {
-                            Some((_, stop)) if witness.sl_stop.is_empty() => stop,
-                            _ => &witness.sl_stop,
+                        // The push omits only a lone stop's MARK trigger; the list row must state it (TEAL-1144).
+                        if witness.tp.is_none() && witness.sl_stop.is_empty() {
+                            "MARK_PRICE"
+                        } else {
+                            &witness.sl_stop
                         },
                     )
             });

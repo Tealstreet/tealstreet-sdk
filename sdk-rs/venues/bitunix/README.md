@@ -12,9 +12,10 @@ private `POSITION_TPSL` update for the same ID with matching side and triggers.
 When a position holds only a stop on the mark price, that push leaves out
 `slStopType` (captured live 2026-12-24, long and short, hedge and one-way,
 TEAL-1144). A stop on the last price, a take profit and a two-leg order all state
-theirs. The missing field counts as not stated: the push must still match the
-price, and the list row must state the submitted trigger type. A push that names
-another type is a mismatch.
+theirs. So a lone stop's missing field reads as the mark price and nothing else:
+the push must still match the price, and the list row must state the mark price
+itself. A push that names another type, or leaves it out for a stop sent on the
+last price, is a mismatch.
 A row already matching before the write or overlapping writes on the same
 position cannot prove a change. An amend also
 requires the same trusted native ID as the original stop. A successful read
