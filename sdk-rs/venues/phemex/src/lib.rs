@@ -476,6 +476,10 @@ impl Venue for PhemexPerpetuals {
         true
     }
 
+    /// Every working order a snapshot or frame row cannot read is told (TEAL-935).
+    fn reports_unreadable_orders() -> bool {
+        true
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Phemex")
     }
@@ -1346,3 +1350,8 @@ impl Venue for PhemexPerpetuals {
         Box::new(self.books.iter().map(|(s, b)| (s.as_str(), &b.book)))
     }
 }
+#[cfg(test)]
+extern crate self as safe_cex_venue_phemex;
+#[cfg(test)]
+#[path = "../tests/managed_private_socket.rs"]
+mod managed_private_socket_tests;
