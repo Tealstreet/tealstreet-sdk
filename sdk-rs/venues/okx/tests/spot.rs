@@ -688,6 +688,24 @@ fn a_stream_that_opens_during_a_balance_read_is_followed_by_a_new_read() {
     );
 }
 
+/// TEAL-1099: Spot lists its empty positions once, so a gap must not leave them marked stale.
+#[test]
+fn a_stream_gap_leaves_the_empty_positions_current() {
+    let (mut engine, [private, _], early) = stream_ready_during_the_balance_read();
+    reply(&mut engine, &early, &envelope(BALANCE), 4.0);
+    assert!(engine.store().loaded().positions);
+    engine.handle(
+        6.0,
+        Event::WsClosed {
+            socket: private,
+            code: 1006,
+        },
+    );
+    prepared(&mut engine, 6.0);
+    assert!(engine.store().loaded().orders_stale, "the gap was noticed");
+    assert!(engine.store().loaded().positions && !engine.store().loaded().positions_stale);
+}
+
 fn push_account(engine: &mut Engine<Okx>, socket: safe_cex_engine::SocketId, details: &str) {
     ws(
         engine,

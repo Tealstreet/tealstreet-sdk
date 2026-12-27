@@ -6181,3 +6181,11 @@ The combined module at `44869d48e1` (merged with master `84a2b43de5`), measured 
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | combined | 20117933 | 20114432 | 20128768 | 10835 | `ab248115fe5ea4de90eb0496a6c22fed4b77d877b718274fee84221a473530bd` |
+
+Merged with master `4024647703` (#4683 and #4620), the combined module no longer fits 20,159,488 B. CI measured this
+branch at `a21c04a95a` at 20,152,736 B, 14,656 B over master `5a1c6c6fb3` (20,138,080 B). #4683's merge measured
+20,141,552 B and #4620 adds 3,284 B. The size below is their sum, not a measurement of the merge.
+
+| module | expected B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 20159492 | 20159488 | 20170752 | 11260 |

@@ -1186,8 +1186,7 @@ impl Okx {
                     spot.replace(rows);
                     spot.publish(cx.store);
                     if !cx.store.loaded().positions {
-                        cx.store.set_positions(Vec::new());
-                        cx.store.reconcile_positions(true);
+                        cx.store.set_no_positions();
                     }
                     self.account.ready = cx.store.loaded().orders && cx.store.loaded().balance;
                     if std::mem::take(&mut spot.reread) {
