@@ -1,6 +1,7 @@
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { parseConditionText } from '../../preprocess/conditions';
+import { commaNumberHint } from '../../order/orderNumber';
 import { peelParenBlock } from '../../preprocess/parserUtils';
 import { armTrigger, currentTriggerDepth, TriggerDepthExceededError } from '../../triggers/triggerRegistry';
 
@@ -72,7 +73,7 @@ export class WhenCommand extends BaseCommand {
 
     const condition = parseConditionText(cond.body.trim());
     if (!condition) {
-      return this.error(`when: unrecognized condition '${cond.body.trim()}'`);
+      return this.error(`when: ${commaNumberHint(cond.body) ?? 'unrecognized condition'} '${cond.body.trim()}'`);
     }
 
     const symbol = ctx.symbol;
