@@ -45,7 +45,12 @@ impl Hyperliquid {
             Some(&sent.order)
         });
         let Some(mut order) = known
-            .filter(|order| order.kind == OrderType::Limit && !row.is_trigger)
+            .filter(|order| {
+                // A triggered stop-limit rests like a limit order; only its type still says so.
+                order.kind == OrderType::Limit
+                    && !row.is_trigger
+                    && matches!(row.order_type.as_ref(), "" | "Limit")
+            })
             .cloned()
         else {
             return;

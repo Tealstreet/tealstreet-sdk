@@ -1,7 +1,7 @@
 //! TEAL-1190: one notice for each resting order Hyperliquid ends by itself.
 mod support;
 use safe_cex_engine::exchange_cancel::EXCHANGE_CANCEL;
-use safe_cex_engine::{Action, LogEvent, Notice, SocketId, Value};
+use safe_cex_engine::{Action, Command, Event, LogEvent, Notice, SocketId, Value};
 use support::*;
 
 type Exchange = safe_cex_engine::Engine<safe_cex_venue_hyperliquid::Hyperliquid>;
@@ -26,6 +26,10 @@ fn cancelled(e: &mut Exchange, s: SocketId, status: &str, at: f64) -> Vec<LogEve
     let end = row(9, r#","sz":"239""#, status, at);
     message(e, s, 3000., &end);
     message(e, s, 3000., &end);
+    told(e)
+}
+
+fn told(e: &mut Exchange) -> Vec<LogEvent> {
     e.drain_actions()
         .filter_map(|action| match action {
             Action::Notice(Notice::Event(event)) if event.code == "order.rejected" => Some(event),
@@ -102,4 +106,89 @@ fn an_order_nothing_here_knows_is_silent() {
     let (mut e, s) = ready("disabled");
     e.drain_actions().for_each(drop);
     assert!(cancelled(&mut e, s, "marginCanceled", 3000.).is_empty());
+}
+
+#[test]
+fn a_triggered_stop_limit_is_silent() {
+    let (mut e, s) = ready("disabled");
+    message(
+        &mut e,
+        s,
+        2000.,
+        &row(9, &format!(r#","sz":"304"{LIMIT}"#), "open", 2000.),
+    );
+    let end = r#","sz":"304","orderType":"Stop Limit","isTrigger":false"#;
+    message(&mut e, s, 3000., &row(9, end, "reduceOnlyCanceled", 3000.));
+    assert!(told(&mut e).is_empty());
+}
+
+#[test]
+fn a_replay_after_many_other_cancels_is_silent() {
+    let (mut e, s) = ready("disabled");
+    let end = |oid| row(oid, r#","sz":"304""#, "marginCanceled", 3000.);
+    // More than the engine remembers having told.
+    for oid in 100..170 {
+        message(
+            &mut e,
+            s,
+            2000.,
+            &row(oid, &format!(r#","sz":"304"{LIMIT}"#), "open", 2000.),
+        );
+        message(&mut e, s, 3000., &end(oid));
+    }
+    assert_eq!(told(&mut e).len(), 70);
+    message(&mut e, s, 3000., &end(100));
+    assert!(told(&mut e).is_empty());
+}
+
+#[test]
+fn both_channels_carrying_one_cancel_tell_it_once() {
+    let (mut e, s) = ready("disabled");
+    message(
+        &mut e,
+        s,
+        2000.,
+        &row(9, &format!(r#","sz":"304"{LIMIT}"#), "open", 2000.),
+    );
+    let end = row(9, r#","sz":"239""#, "marginCanceled", 3000.);
+    message(&mut e, s, 3000., &end);
+    message(&mut e, s, 3000., &end.replace("orderUpdates", "userEvents"));
+    assert_eq!(told(&mut e).len(), 1);
+}
+
+#[test]
+fn an_order_known_only_by_the_client_id_it_was_sent_with_is_told_once() {
+    const CLOID: &str = "0x0000000000000000000000000000000c";
+    let (mut e, s) = ready("disabled");
+    let order = serde_json::from_value(serde_json::json!({
+        "symbol":"BTC-PERP","type":"limit","side":"buy","price":80,"amount":1,"clientOrderId":CLOID
+    }));
+    let orders = vec![order.unwrap()];
+    e.handle(
+        2001.,
+        Event::Command(Command::PlaceOrders { command: 7, orders }),
+    );
+    let actions = e.drain_actions().collect();
+    let end = safe_cex_engine::test_support::dispatch_now(&e) + 334.;
+    let sent = advance_packet_timers(&mut e, actions, end);
+    let write = sent.iter().find_map(|action| match action {
+        Action::Http(request) if request.url.ends_with("/exchange") => Some(request.clone()),
+        _ => None,
+    });
+    let answer = format!(
+        r#"{{"status":"ok","response":{{"type":"order","data":{{"statuses":[{{"resting":{{"oid":9,"cloid":"{CLOID}"}}}}]}}}}}}"#
+    );
+    reply(&mut e, &write.expect("sent"), 200, &answer);
+    // An open-orders read that no longer lists the order drops it before its cancel arrives.
+    e.store_mut().remove_orders(&["9"]);
+    e.drain_actions().for_each(drop);
+    let end = row(
+        9,
+        &format!(r#","sz":"304","cloid":"{CLOID}""#),
+        "marginCanceled",
+        3000.,
+    );
+    message(&mut e, s, 3000., &end);
+    message(&mut e, s, 3000., &end);
+    assert_eq!(told(&mut e).len(), 1);
 }

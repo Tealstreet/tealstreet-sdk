@@ -119,3 +119,52 @@ fn a_wrong_computer_clock_changes_nothing() {
         assert_eq!(told(&mut e).len(), 1, "{offset}");
     }
 }
+
+#[test]
+fn a_close_replayed_after_a_later_open_orders_read_is_silent() {
+    let (mut e, socket) = created("GTC", "");
+    event(&mut e, socket, r#"{"op":"login","data":{"result":true}}"#);
+    let close = row("CLOSE", "GTC", "SYSTEM_CANCELED", LATER, "0", "");
+    event(&mut e, socket, &close);
+    let mut tell = 0;
+    let mut timers = vec![];
+    for action in e.drain_actions() {
+        match action {
+            Action::Notice(Notice::Event(event)) if event.code == "order.rejected" => tell += 1,
+            Action::SetTimer { timer, .. } => timers.push(timer),
+            _ => {}
+        }
+    }
+    assert_eq!(tell, 1);
+    // Past the five minutes a finished order is remembered; the read then forgets it.
+    let at = 400_000.;
+    let mut reads = 0;
+    for timer in timers {
+        e.handle(at, Event::TimerFired { timer });
+        for request in safe_cex_engine::test_support::prepared_actions(&mut e, at) {
+            if let Action::Http(request) = request
+                && request.url.ends_with("get_pending_orders")
+            {
+                reads += 1;
+                let body = r#"{"code":0,"data":{"orderList":[],"total":"0"}}"#;
+                let response = safe_cex_engine::Response {
+                    status: 200,
+                    headers: "",
+                    body,
+                };
+                e.handle(
+                    at,
+                    Event::HttpResponse {
+                        request: request.id,
+                        response,
+                    },
+                );
+            }
+        }
+    }
+    assert!(reads > 0);
+    assert!(e.store().order("77").is_none());
+    let text = close.as_str();
+    e.handle(at, Event::WsMessage { socket, text });
+    assert!(told(&mut e).is_empty());
+}
