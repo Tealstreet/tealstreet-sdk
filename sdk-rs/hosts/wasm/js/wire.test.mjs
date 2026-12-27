@@ -1182,6 +1182,7 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
     enforcesReduceOnly: false,
     reduceOnlyMarket: false,
     refusesRestingEntryLegs: false,
+    attachedStopStartsWhenWhole: false,
     referrer: false,
     account: 'afterLoad',
     cancelAll: 'eachPlacedSymbol',
@@ -1684,6 +1685,7 @@ test('the fourth-word capabilities default false on older frames', () => {
       ]);
       assert.equal(frame.capabilities().reduceOnlyMarket, length >= 16 && (extra & 1) !== 0);
       assert.equal(frame.capabilities().refusesRestingEntryLegs, length >= 16 && (extra & 2) !== 0);
+      assert.equal(frame.capabilities().attachedStopStartsWhenWhole, length >= 16 && (extra & 4) !== 0);
     }
   }
 });

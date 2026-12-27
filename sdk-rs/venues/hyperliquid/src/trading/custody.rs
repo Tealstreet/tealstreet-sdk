@@ -432,6 +432,7 @@ impl Hyperliquid {
             || job.replacement.is_some()
             || job.replacing_stop.is_some()
             || job.replacing_order.is_some()
+            || job.cover.is_some()
             || job.steps.len() != 1
         {
             return None;
@@ -493,6 +494,8 @@ impl Hyperliquid {
             if records.first().is_some_and(|record| self.spot_market(cx, &record.order.symbol)));
         let order_reply = OrderReply::for_action(action, spot);
         let job = self.trading.active.as_mut().unwrap();
+        // A refused stop does not end a cancel that goes on without it.
+        let refusals_complete = job.cover.is_some();
         let custody = job.custody.as_mut().unwrap();
         match custody.plan.as_ref() {
             None => {
@@ -503,7 +506,7 @@ impl Hyperliquid {
                         SerialPolicy {
                             credential: Some(authority),
                             pacing: None,
-                            refusals_complete: false,
+                            refusals_complete,
                         },
                     )
                     .map_err(|e| e.venue_error())?;
@@ -540,6 +543,8 @@ impl Hyperliquid {
         let slot = custody.slot.as_ref().unwrap().clone();
         let context = if matches!(effect, Effect::Cancel(_)) && job.protection.is_some() {
             cx.plan_protection_cancel_leg_context(&plan, &slot)
+        } else if matches!(effect, Effect::Place(_)) && job.cover.is_some() {
+            cx.plan_cancel_cover_leg_context(&plan, &slot)
         } else {
             cx.plan_leg_context_with_intent(
                 &plan,
@@ -758,6 +763,9 @@ impl Hyperliquid {
             if retired
                 && let Some(timer) = job.stop_move.as_mut().and_then(|moving| moving.end_wait())
             {
+                self.trading.retired_intent_timers.push(timer);
+            }
+            if retired && let Some(timer) = job.cover.as_mut().and_then(|cover| cover.end_wait()) {
                 self.trading.retired_intent_timers.push(timer);
             }
             if retired && let Some(timer) = job.custody.as_mut().and_then(|c| c.intent_timer.take())

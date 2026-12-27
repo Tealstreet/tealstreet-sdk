@@ -508,7 +508,8 @@ fn streamed_snapshot_does_not_resurrect_acknowledged_cancel() {
         );
         e.handle(
             3300.0,
-            Event::Command(safe_cex_engine::Command::CancelOrders {
+            // The list is still loading, so a plain cancel would read it first (TEAL-1267).
+            Event::Command(safe_cex_engine::Command::CancelOrdersWithoutStop {
                 command: 1,
                 ids: vec!["9".into()],
             }),

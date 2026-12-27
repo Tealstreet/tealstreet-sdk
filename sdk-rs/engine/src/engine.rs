@@ -899,6 +899,12 @@ pub enum Command {
         command: CommandId,
         ids: Vec<String>,
     },
+    /// The trader's own "cancel anyway" after [`crate::error::CANCEL_HELD`]: no stop is placed
+    /// for what has filled. Any other venue reads it as `CancelOrders` (TEAL-1267).
+    CancelOrdersWithoutStop {
+        command: CommandId,
+        ids: Vec<String>,
+    },
     /// Cancel using caller-supplied routing context before Store sees the order.
     CancelOrdersWithSymbols {
         command: CommandId,
@@ -1001,6 +1007,7 @@ impl Command {
         match self {
             Self::PlaceOrders { .. } => Intent::Place,
             Self::CancelOrders { .. }
+            | Self::CancelOrdersWithoutStop { .. }
             | Self::CancelOrdersWithSymbols { .. }
             | Self::CancelVisibleOrder { .. }
             | Self::CancelSymbolOrders { .. }
@@ -1045,6 +1052,7 @@ impl Command {
             | Self::AmendOrderWithSymbol { command, .. }
             | Self::AmendOrder { command, .. }
             | Self::CancelOrders { command, .. }
+            | Self::CancelOrdersWithoutStop { command, .. }
             | Self::CancelOrdersWithSymbols { command, .. }
             | Self::CancelVisibleOrder { command, .. }
             | Self::CancelSymbolOrders { command, .. }
@@ -7285,7 +7293,11 @@ impl<V: Venue> Engine<V> {
                 self.io.core.placement_acks.placing(*command);
             } else if matches!(
                 &event,
-                Event::Command(Command::CancelOrders { .. } | Command::AmendOrder { .. })
+                Event::Command(
+                    Command::CancelOrders { .. }
+                        | Command::CancelOrdersWithoutStop { .. }
+                        | Command::AmendOrder { .. }
+                )
             ) {
                 // Moved, not cloned, into the hold.
                 let Event::Command(command) = event else {
@@ -7771,6 +7783,11 @@ impl<V: Venue> Engine<V> {
                         command,
                         ids: vec![order.id],
                     }
+                } else if let Command::CancelOrdersWithoutStop { command, ids } = command {
+                    match self.venue.capabilities().attached_stop_starts_when_whole {
+                        true => Command::CancelOrdersWithoutStop { command, ids },
+                        false => Command::CancelOrders { command, ids },
+                    }
                 } else {
                     command
                 };
@@ -7861,6 +7878,7 @@ impl<V: Venue> Engine<V> {
                         | Command::AmendOrder { command, .. }
                         | Command::AmendOrderWithSymbol { command, .. }
                         | Command::CancelOrders { command, .. }
+                        | Command::CancelOrdersWithoutStop { command, .. }
                         | Command::CancelOrdersWithSymbols { command, .. }
                         | Command::CancelSymbolOrders { command, .. } => Some(*command),
                         _ => None,

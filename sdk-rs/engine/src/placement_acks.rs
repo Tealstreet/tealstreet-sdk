@@ -132,7 +132,7 @@ fn result_ids(json: &str) -> Option<Vec<String>> {
 
 fn named_ids(command: &Command) -> &[String] {
     match command {
-        Command::CancelOrders { ids, .. } => ids,
+        Command::CancelOrders { ids, .. } | Command::CancelOrdersWithoutStop { ids, .. } => ids,
         Command::AmendOrder { id, .. } => std::slice::from_ref(id),
         _ => &[],
     }

@@ -429,6 +429,37 @@ never guessed onto an asset:
 "Open orders are still loading" while the store's orders are unloaded, otherwise
 "isn’t among your open orders".
 
+## Cancelling a partly filled entry (TEAL-1267)
+
+An entry's attached stop (`normalTpsl` child) works only once the entry has filled whole, and
+Hyperliquid cancels it with a partly filled entry (mainnet 2026-12-27; evidence in
+`docs/plans/callers/teal-478-attached-stop-scope.md`). So `CancelOrders` and
+`CancelOrdersWithSymbols` protect the filled part first (`src/trading/cover.rs`):
+
+1. Orders that need nothing go at once. An opening perp limit in a market with a sized stop resting on
+   the other side, or any such limit while the order list is unloaded or stale, is read first:
+   `frontendOpenOrders`, then `clearinghouseState`. An order this engine sent without legs is not.
+2. The filled part gets a sized reduce-only stop at the attached stop's own price, never larger than
+   what is held and not already covered by a stop at least as near. Auto stop loss's client ID tag
+   carries over.
+3. The entry is cancelled only once a list shows that stop: an accepted answer proves nothing rests.
+4. After the cancel, the entry's final `orderStatus` (which can say `open` for seconds) or its stream
+   row says what filled meanwhile, and that part gets a stop too. An entry that filled whole keeps its
+   own stop and the separate one is cancelled, if both are listed.
+
+A stop that is refused, unconfirmed or never listed, or a read with no answer, **holds that cancel**:
+the command fails with a message containing `CANCEL_HELD`, the other orders still go, nothing waits for
+a person, and an unknown stop is never sent again. `Command::CancelOrdersWithoutStop` (wire
+`cancelOrders` with `withoutStop: true`) is the trader's "cancel anyway". A filled part Hyperliquid
+calls too small for a stop is cancelled with a notice.
+
+A stop named in the same cancel is one the trader gave up, so it is not replaced; a symbol or account
+cancel names them all and is unchanged. An entry cut elsewhere (another client, Hyperliquid itself)
+raises a warning that its filled part has no stop, except `marginCanceled`, where Hyperliquid places
+the stop itself. A take profit cancelled with the entry is named in the notice, not replaced (TEAL-1269).
+
+A resting, partly filled entry that nobody cancels still has no working stop for the filled part.
+
 ## Protective-edit mark freshness
 
 A protective cancel-then-place is vetoed at the cancel's release unless the mark

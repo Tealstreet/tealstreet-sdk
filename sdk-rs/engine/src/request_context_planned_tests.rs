@@ -157,6 +157,8 @@ mod planned_calls {
                             cx.plan_leg_context_with_intent(plan, &slot, crate::classify::Intent::Cancel),
                             Err(Error::Invalid)
                         );
+                        // Only a cancel may declare the stop it places first.
+                        assert_eq!(cx.plan_cancel_cover_leg_context(plan, &slot), Err(Error::Invalid));
                         assert_eq!(cx.io.core.next_id, ids);
                     }
                     let result = cx.plan_protection_cancel_leg_context(plan, &slot);

@@ -259,6 +259,8 @@ export const createPublicExchange = async (
   return createExchange(exchangeName, buildPublicExchangeOptions(exchangeName, options), store);
 };
 
+export { CANCEL_HELD, isCancelHeld } from './cancelHeld';
+export type { CancelOrdersOptions } from './cancelHeld';
 export { createCancelTelemetry, setTelemetrySink } from './telemetry';
 export type { CancelTelemetry, TelemetryContext, TelemetrySink } from './telemetry';
 
@@ -450,4 +452,9 @@ export {
 export type { TxflowAgentOptions, TxflowAgentApproval, TxflowAgentAuthorization } from './exchanges/txflow/txflow.agent';
 
 export type { OHLCVFrameRejection, OrderBookFrameRejection } from './exchanges/base';
-export { enforcesReduceOnly, reduceOnlyMarket, refusesRestingEntryLegs } from './exchanges/base';
+export {
+  attachedStopStartsWhenWhole,
+  enforcesReduceOnly,
+  reduceOnlyMarket,
+  refusesRestingEntryLegs,
+} from './exchanges/base';

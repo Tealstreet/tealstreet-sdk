@@ -74,10 +74,11 @@ Hyperliquid, mainnet 2026-12-11 (MEGA, `normalTpsl`, team account), each run cle
 position and no orders.
 
 - **Partial fill:** a limit buy of 1323 at the best ask (962 resting there) filled 962 at once and
-  rested 361. The SL child went live immediately as a reduce-only Stop Market of **1323** (the
-  order's full size, not the filled part), still listed as the resting remainder's child.
+  rested 361. The SL child was listed as a reduce-only Stop Market of **1323** (the order's full
+  size, not the filled part), still the resting remainder's child. **Listed is not working
+  (corrected by TEAL-1267, below):** this run did not test whether the stop fires.
 - **Flatten, then the remainder:** after the remainder was moved below the bid (price-only modify,
-  child kept) and the 962 position closed with a reduce-only IOC, the child stayed live (1323,
+  child kept) and the 962 position closed with a reduce-only IOC, the child stayed listed (1323,
   reduce-only) and stayed linked to the remainder. No seller filled the remainder in the next 5
   minutes, so its fill was not observed.
 - **Unfilled entry, then a flatten:** an unrelated 310 position was closed reduce-only while a 373
@@ -88,6 +89,22 @@ position and no orders.
 
 Not run on the other admitted venues: partial fills need a book thin enough to fill part of one
 order, and the Bybit/BloFin keys need the Tealstreet proxy (its CLI token had expired).
+
+### Correction: Hyperliquid's attached stop starts only once the entry has filled whole (TEAL-1267)
+
+Mainnet 2026-12-27 (XRP, team account), ended flat with no orders:
+
+- With the entry partly filled, the mark stayed past the attached stop's trigger for about six
+  seconds and the stop did not fire. Once the entry had filled whole it fired within two seconds.
+- Cancelling a partly filled entry cancelled its attached stop too (seen twice), so the filled part was left
+  with no stop at all.
+- The list shows the attached stop as `open` from placement on, so a listing cannot tell the two
+  states apart.
+- A separate reduce-only stop worth less than $10 was accepted and listed (seen twice).
+
+The capability `attachedStopStartsWhenWhole` says so to hosts, and a cancel gives the filled part a
+stop of its own first (`sdk-rs/venues/hyperliquid/README.md`, "Cancelling a partly filled entry").
+No other venue is proven to behave this way; partial fills remain untested there.
 
 ## A real full-position stop while flat (TEAL-465, design Q8)
 

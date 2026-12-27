@@ -66,6 +66,13 @@ a stop-loss or take-profit to a limit that may rest. The engine refuses such an 
 on that flag alone, so forms and the refusal cannot disagree. Unknown or older records read `false`.
 A host that adds its own stop to entries must read it and place that stop after the fill.
 
+The capability `attachedStopStartsWhenWhole` (TEAL-1267, extension word bit 2; Hyperliquid perps) says an
+entry's attached stop works only once the entry has filled whole and is cancelled with a partly filled one.
+There a cancel first gives the filled part its own stop. When it cannot, that order is kept and the error
+contains `CANCEL_HELD` (`isCancelHeld` in safe-cex); the other orders still go. Only a trader's own
+"cancel anyway" sends `withoutStop`; scripts, algos and hosted code report the kept order instead.
+Unknown or older records read `false`.
+
 The capability `enforcesReduceOnly` (`Capabilities::enforces_reduce_only`, flag bit 31, TEAL-486) says
 the venue itself refuses or clips a reduce-only order that would open or grow a position. It is
 `true` only where the SDK sends reduce-only as a real flag on every shape AND the venue's own docs say

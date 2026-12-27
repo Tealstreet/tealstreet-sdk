@@ -2436,6 +2436,7 @@ fn command_id(command: &mut Command) -> Option<&mut u32> {
         | Command::FetchAccountGreeks { command, .. }
         | Command::PlaceOrders { command, .. }
         | Command::CancelOrders { command, .. }
+        | Command::CancelOrdersWithoutStop { command, .. }
         | Command::CancelOrdersWithSymbols { command, .. }
         | Command::CancelVisibleOrder { command, .. }
         | Command::AmendOrder { command, .. }

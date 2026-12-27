@@ -16,8 +16,8 @@ type RestingKinds = { readonly limit: boolean; readonly trigger: boolean };
  */
 const ATTACHED_STOP_ON_RESTING: Readonly<Partial<Record<ExchangeName, RestingKinds>>> = {
   // 2026-12-09: DOGE 260@0.043846 + 240@0.045721 (`normalTpsl`) left two Stop Market children, `isPositionTpsl`
-  // false. 2026-12-11: MEGA partly filled, the position closed reduce-only, and the entry's child stayed live
-  // and linked to the resting remainder.
+  // false. The stop stays with the entry but works only once the entry has filled whole, and is cancelled with a
+  // part-filled one (2026-12-27, TEAL-1267): the engine then gives the filled part a stop of its own first.
   hyperliquid: { limit: true, trigger: false },
   // 2026-12-09: DOGEUSDT 120@0.0438 + 130@0.0457 left two TP/SL rows, slQty 120 and 130.
   bitunix: { limit: true, trigger: false },

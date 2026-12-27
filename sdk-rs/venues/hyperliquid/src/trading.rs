@@ -1,4 +1,5 @@
 //! Sequenced writes. A lost response reconciles account state; writes never retry.
+mod cover;
 mod custody;
 mod modify;
 mod partial_fill;
@@ -44,6 +45,7 @@ pub(crate) fn engine_unknown_telemetry(
     event
 }
 
+pub use cover::CoverRead;
 pub(crate) use custody::PACING;
 pub(crate) use referrer::Referral;
 use safe_cex_engine::setting_holds::SettingKey;
@@ -78,6 +80,7 @@ pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     ]
     .iter()
     .any(|start| error.message.starts_with(start))
+        || error.message.ends_with(safe_cex_engine::error::CANCEL_HELD)
     {
         return error.message.clone();
     }
@@ -179,6 +182,8 @@ struct Job {
     entry_link: Option<bool>,
     /// A whole stop that moves by placing the new one first.
     stop_move: Option<stop_move::StopMove>,
+    /// A cancel that first gives the filled part of an entry a stop of its own (TEAL-1267).
+    cover: Option<Box<cover::Cover>>,
     /// A plain limit amend's fill evidence (TEAL-1185); triggers and placements have none.
     fills: Option<Box<partial_fill::Fills>>,
     /// Queued plain placements sharing this job's one order action.
@@ -256,9 +261,11 @@ impl Job {
         self.stop_move
             .as_ref()
             .is_some_and(stop_move::StopMove::waiting)
+            || self.cover.as_ref().is_some_and(|cover| cover.waiting())
     }
     fn urgent(&self) -> bool {
         self.replacing_stop.is_some()
+            || self.cover.is_some()
             || self.steps.iter().any(|step| match step {
                 Step::Cancel(_) => self.amend_source.is_none(),
                 Step::Place(order) => {
@@ -281,18 +288,22 @@ impl Job {
         })
     }
     fn touches(&self, symbol: &str) -> bool {
-        self.steps.iter().any(|step| match step {
-            Step::ScheduleCancel { .. } | Step::Restore => true,
-            Step::SetReferrer => false,
-            Step::Place(order) => order.symbol == symbol,
-            Step::Places(orders) => orders.iter().any(|order| order.symbol == symbol),
-            Step::Cancel(orders) => orders.iter().any(|order| order.symbol == symbol),
-            Step::Modify { source, .. } => source.symbol == symbol,
-            Step::Leverage { symbol: market, .. } => market == symbol,
-        })
+        self.cover
+            .as_ref()
+            .is_some_and(|cover| cover.symbols().any(|held| held == symbol))
+            || self.steps.iter().any(|step| match step {
+                Step::ScheduleCancel { .. } | Step::Restore => true,
+                Step::SetReferrer => false,
+                Step::Place(order) => order.symbol == symbol,
+                Step::Places(orders) => orders.iter().any(|order| order.symbol == symbol),
+                Step::Cancel(orders) => orders.iter().any(|order| order.symbol == symbol),
+                Step::Modify { source, .. } => source.symbol == symbol,
+                Step::Leverage { symbol: market, .. } => market == symbol,
+            })
     }
     fn references(&self, id: &str) -> bool {
         self.amend_source.as_deref() == Some(id)
+            || self.cover.as_ref().is_some_and(|cover| cover.names(id))
             || self.steps.iter().any(|step| match step {
                 Step::Place(order) => order.client_order_id.as_deref() == Some(id),
                 Step::Places(orders) => orders
@@ -316,6 +327,10 @@ impl Job {
                 .amend_source
                 .as_deref()
                 .is_some_and(|id| older.references(id))
+            || self
+                .cover
+                .as_ref()
+                .is_some_and(|cover| cover.symbols().any(|symbol| older.touches(symbol)))
         {
             return false;
         }
@@ -587,9 +602,11 @@ impl Hyperliquid {
         let mut amend_source = None;
         let mut amend_target = None;
         let mut fills = None;
+        let without_stop = matches!(command, Command::CancelOrdersWithoutStop { .. });
         let mut replacing_stop = None;
         let mut replacing_order = None;
         let mut amend_size = None;
+        let mut cover = None;
         let (command, steps) = match command {
             Command::PlaceOrders { command, orders } => {
                 // HL accepts a cloid already on a live order, and a cloid lookup then
@@ -618,7 +635,8 @@ impl Hyperliquid {
             }
             // A row a snapshot dropped may still rest: its kept copy names its market
             // (AGT-394, TEAL-289).
-            Command::CancelOrders { command, ids } => {
+            Command::CancelOrders { command, ids }
+            | Command::CancelOrdersWithoutStop { command, ids } => {
                 let orders = ids
                     .iter()
                     .map(|id| self.cancel_target(cx, id).cloned())
@@ -630,7 +648,16 @@ impl Hyperliquid {
                         return;
                     }
                 };
-                (command, VecDeque::from([Step::Cancel(orders)]))
+                if without_stop {
+                    self.account
+                        .without_stop
+                        .extend(orders.iter().map(|order| order.id.clone()));
+                    (command, VecDeque::from([Step::Cancel(orders)]))
+                } else {
+                    let (steps, protects) = self.split_cover(cx, orders);
+                    cover = protects;
+                    (command, steps)
+                }
             }
             // An algo's own lost order is still cancelled by its id and symbol. Any other
             // caller's rowless id needs its row or kept copy: "never placed" on the wrong
@@ -660,7 +687,14 @@ impl Hyperliquid {
                         return;
                     }
                 };
-                (command, VecDeque::from([Step::Cancel(orders)]))
+                // An algo's own orders carry no stop.
+                if own_orders {
+                    (command, VecDeque::from([Step::Cancel(orders)]))
+                } else {
+                    let (steps, protects) = self.split_cover(cx, orders);
+                    cover = protects;
+                    (command, steps)
+                }
             }
             Command::CancelSymbolOrders { command, symbol } => (
                 command,
@@ -913,6 +947,7 @@ impl Hyperliquid {
                 linked_entry: false,
                 entry_link: None,
                 stop_move: None,
+                cover,
                 fills,
                 batch: None,
                 result: None,
@@ -1114,6 +1149,8 @@ impl Hyperliquid {
         let positional = trigger
             && (opts.amount == 0.0
                 || (opts.reduce_only == Some(true)
+                    // A filled part's own stop never grows with the position.
+                    && !self.placing_cover()
                     && cx.store.positions().iter().any(|p| {
                         p.symbol == opts.symbol
                             && p.contracts > 0.0
@@ -1226,9 +1263,10 @@ impl Hyperliquid {
         if self.trading.active.is_none() {
             return;
         }
-        // A stop move back from waiting for its new stop takes its turn again.
+        // A job back from waiting for its new stop takes its turn again.
         if self.trading.active.as_ref().is_some_and(|job| {
-            job.stop_move.is_some() && job.custody.as_ref().is_some_and(custody::Custody::parked)
+            (job.stop_move.is_some() || job.cover.is_some())
+                && job.custody.as_ref().is_some_and(custody::Custody::parked)
         }) {
             self.release_trade_builder(cx);
             return;
@@ -1247,6 +1285,9 @@ impl Hyperliquid {
         }
         if self.await_new_stop(cx) {
             self.pump_trades(cx);
+            return;
+        }
+        if self.cover_next(cx) {
             return;
         }
         let job = self.trading.active.as_ref().unwrap();
@@ -1616,6 +1657,12 @@ impl Hyperliquid {
                 let mut record = placement_records(cx, &opts.symbol, &wires)
                     .pop()
                     .ok_or("Hyperliquid amendment has no order")?;
+                let carried = |id: &String| self.account.records.get(id);
+                record.with_legs = source
+                    .client_order_id
+                    .as_ref()
+                    .and_then(carried)
+                    .is_none_or(|before| before.with_legs);
                 // HL rests the modified order as ALO even when we send GTC (live, TEAL-29: fixture
                 // `hyperliquid-batch-modify.json` case `accepted_new_oid_original_cancelled`).
                 record.order.time_in_force = Some(TimeInForce::PostOnly);
@@ -1975,7 +2022,7 @@ impl Hyperliquid {
         }
         self.settle_write_rows(&request, &statuses, status);
         let full_position = request.order_reply == OrderReply::FullPosition;
-        let placing_first = self.placing_stop_first();
+        let placing_first = self.placing_stop_first() || self.placing_cover();
         // Independent rows have no parent, so a deferred row proves nothing.
         let independent = request.order_reply == OrderReply::Independent;
         let cancelled = request.effect.is_cancel();
@@ -2162,7 +2209,10 @@ impl Hyperliquid {
         if self.spot {
             self.refresh_account(cx);
         }
-        if cancelled && self.read_final_fills(cx, &request.context, None) {
+        if cancelled
+            && (self.read_final_fills(cx, &request.context, None)
+                || self.cover_cancelled(cx, &request.context))
+        {
             return;
         }
         self.pump_trades(cx);
@@ -2306,7 +2356,10 @@ impl Hyperliquid {
         }
         let result = match result {
             Err(error) if self.cut_failed(cx, error.clone()) => Ok(()),
-            Err(error) => match self.protective_trade_failure(cx, error) {
+            Err(error) => match self
+                .cover_failed(cx, error)
+                .and_then(|error| self.protective_trade_failure(cx, error))
+            {
                 Some(error) => Err(error),
                 None => return,
             },
@@ -2423,6 +2476,9 @@ impl Hyperliquid {
             }
             let data = if let Some(result) = job.result {
                 serde_json::to_string(result).unwrap()
+            } else if job.cover.is_some() {
+                // A cancel answers no order IDs; the notice names the stop it placed.
+                "[]".into()
             } else if let Some(client_order_id) = job.replacement.as_ref() {
                 #[derive(Serialize)]
                 #[serde(rename_all = "camelCase")]
@@ -2443,6 +2499,10 @@ impl Hyperliquid {
         self.pump_trades(cx);
     }
     fn expire_amend(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.cover_reading() {
+            self.cover_unread(cx);
+            return;
+        }
         if self
             .trading
             .active
@@ -2495,7 +2555,9 @@ impl Hyperliquid {
     }
     pub(crate) fn amend_read_current(&self, id: &str, amend: AmendRead) -> bool {
         self.trading.active.as_ref().is_some_and(|job| {
-            job.amend_source.as_deref() == Some(id)
+            // A cancel's own reads name no single order.
+            (job.amend_source.as_deref() == Some(id)
+                || (id.is_empty() && job.cover.as_ref().is_some_and(|cover| cover.is_reading())))
                 && job.amend_owner() == Some(amend)
                 && self
                     .trading
@@ -2676,6 +2738,7 @@ impl Hyperliquid {
             return;
         }
         self.look_for_new_stop(cx, timer);
+        self.look_for_cover(cx, timer);
         if self
             .trading
             .amend_retry
@@ -2684,6 +2747,7 @@ impl Hyperliquid {
             && let Some((_, id, amend)) = self.trading.amend_retry.take()
         {
             match self.protective_mark_reading() {
+                _ if self.cover_reading() => self.read_cover_again(cx),
                 _ if self
                     .trading
                     .active
@@ -2959,6 +3023,7 @@ fn placement_records(cx: &Cx<'_, Pending>, symbol: &str, wires: &[OrderWire]) ->
             let amount = num::parse(&wire.s);
             Placement {
                 at: cx.now,
+                with_legs: wires.len() > 1,
                 order: Order {
                     id: String::new(),
                     parent_id: None,
