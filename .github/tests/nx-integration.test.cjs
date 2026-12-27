@@ -99,6 +99,12 @@ test('the web shards run exactly the suite the package tests leave out, and only
   assert.deepEqual(shards, Array.from({ length: count }, (_, index) => index + 1));
 });
 
+test('only the build job sees the variable Turbo declares for the build alone', () => {
+  assert.doesNotMatch(workflow.slice(0, workflow.indexOf('\njobs:\n')), /DISABLE_SENTRY/);
+  assert.doesNotMatch(candidate, /DISABLE_SENTRY/);
+  for (const [name, job] of Object.entries(jobs)) assert.equal(/^      DISABLE_SENTRY_SOURCEMAP_UPLOAD: 'true'$/m.test(job), name === 'build', name);
+});
+
 test('the NX diagnostic consumer runs only after its TypeScript/Jotai dependencies are installed', () => {
   const install = jobs.static.indexOf("install: 'true'");
   const consumer = jobs.static.indexOf('scripts/sdk-diagnostic-observability.test.cjs');
