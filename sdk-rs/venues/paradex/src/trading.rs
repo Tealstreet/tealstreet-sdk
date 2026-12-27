@@ -219,6 +219,9 @@ struct Job {
     restore: Option<Operation>,
     /// The stop being put back: symbol, side and kind.
     restoring: Option<(String, OrderSide, OrderType)>,
+    /// The stop being replaced was cancelled meanwhile, so whatever this job placed for it
+    /// is cancelled too: that cancel was answered before the new id was known.
+    cancelled: bool,
 }
 impl Job {
     fn report_unknown(&mut self, cx: &mut Cx<'_, Pending>, report: &RequestReport, count: usize) {
@@ -331,10 +334,12 @@ pub struct Trading {
     next: u64,
     jobs: HashMap<u64, Job>,
     amend_locks: HashSet<String>,
-    /// Stops an amend is replacing, by original id: the job holding their put-back.
-    replacing: HashMap<String, u64>,
-    /// Stops put back under a new id after a refused replacement: (original id,
-    /// new id, symbol). A later cancel of the original or its market removes them.
+    /// Stops an amend is replacing, by original id: the job holding their put-back, and
+    /// their symbol.
+    replacing: HashMap<String, (u64, String)>,
+    /// Stops placed again under a new id: put back after a refused replacement, or cancelled
+    /// while being replaced: (original id, new id, symbol). A later cancel of the original or
+    /// its market removes them.
     restored: VecDeque<(String, String, String)>,
     cancel_proofs: HashMap<u64, CancelProof>,
 }
@@ -754,6 +759,7 @@ impl Trading {
                     effective: false,
                     restore: None,
                     restoring: None,
+                    cancelled: false,
                 },
             );
             self.advance(cx, account, job);
@@ -767,20 +773,12 @@ impl Trading {
             Command::CancelSymbolOrders { symbol, .. } => (Vec::new(), Some(symbol.clone())),
             _ => (Vec::new(), None),
         };
-        for (id, job) in &self.replacing {
-            let symbol = account
-                .native_order(id)
-                .map(|raw| raw.market.as_str())
-                .or_else(|| {
-                    self.cancel_proofs
-                        .get(job)
-                        .map(|proof| proof.guard.symbol.as_str())
-                });
-            if (cancelled_ids.contains(id)
-                || (cancelled_symbol.is_some() && symbol == cancelled_symbol.as_deref()))
+        for (id, (job, symbol)) in &self.replacing {
+            if (cancelled_ids.contains(id) || cancelled_symbol.as_ref() == Some(symbol))
                 && let Some(state) = self.jobs.get_mut(job)
             {
                 state.restore = None;
+                state.cancelled = true;
             }
         }
         let followed: Vec<String> = self
@@ -987,7 +985,8 @@ impl Trading {
                 self.amend(cx, account, &id, price, amount)
                     .map(|(operations, put_back)| {
                         if put_back.is_some() {
-                            amended = Some(id.clone());
+                            let symbol = account.native_order(&id).map(|raw| raw.market.clone());
+                            amended = symbol.map(|symbol| (id.clone(), symbol));
                         }
                         restore = put_back;
                         operations
@@ -1025,12 +1024,13 @@ impl Trading {
                         effective: false,
                         restore,
                         restoring: None,
+                        cancelled: false,
                     },
                 );
-                if let Some(id) = amended {
+                if let Some((id, symbol)) = amended {
                     // A second edit of this stop waits until this one settles.
                     self.amend_locks.insert(id.clone());
-                    self.replacing.insert(id, job);
+                    self.replacing.insert(id, (job, symbol));
                 }
                 self.advance(cx, account, job);
             }
@@ -1139,7 +1139,7 @@ impl Trading {
         } else {
             let state = self.jobs.remove(&job).unwrap();
             let amend_locks = &mut self.amend_locks;
-            self.replacing.retain(|id, held| {
+            self.replacing.retain(|id, (held, _)| {
                 let keep = *held != job;
                 if !keep {
                     amend_locks.remove(id);
@@ -1299,7 +1299,8 @@ impl Trading {
                     && row.price == proof.guard.raw.price
             })
             && cx.store.order(&proof.guard.raw.id).is_none_or(|row| {
-                row.filled == 0. && row.status != safe_cex_engine::model::OrderStatus::Closed
+                row.filled <= proof.guard.filled
+                    && row.status != safe_cex_engine::model::OrderStatus::Closed
             })
             && self
                 .jobs
@@ -1315,7 +1316,7 @@ impl Trading {
                 cx,
                 account,
                 job,
-                "target cancellation was not confirmed unfilled",
+                "target cancellation was not confirmed without new fills",
             );
             return;
         }
@@ -1554,30 +1555,52 @@ impl Trading {
                     job.effective = true;
                 }
                 job.results.extend(ids);
-                if matches!(
-                    request.kind,
-                    Kind::Place {
-                        leg: Some(STOP_RESTORE),
-                        ..
-                    }
-                ) && let Some((symbol, ..)) = &job.restoring
+                let leg = match &request.kind {
+                    Kind::Place { leg, .. } => *leg,
+                    _ => None,
+                };
+                let held = (self.replacing.iter()).find(|(_, (held, _))| *held == request.job);
+                if matches!(leg, Some(STOP_RESTORE | STOP_REPLACEMENT))
+                    && (leg == Some(STOP_RESTORE) || job.cancelled)
+                    && let (Some(new), Some((old, (_, symbol)))) = (job.results.last(), held)
                 {
-                    if let (Some(new), Some((old, _))) = (
-                        job.results.last(),
-                        self.replacing
-                            .iter()
-                            .find(|(_, held)| **held == request.job),
-                    ) {
-                        if self.restored.len() >= RESTORED_KEPT {
-                            self.restored.pop_front();
-                        }
-                        self.restored
-                            .push_back((old.clone(), new.clone(), symbol.clone()));
+                    if self.restored.len() >= RESTORED_KEPT {
+                        self.restored.pop_front();
                     }
+                    self.restored
+                        .push_back((old.clone(), new.clone(), symbol.clone()));
+                    if job.cancelled {
+                        job.errors.clear();
+                        job.leg_refused = true;
+                        job.operations.push_front(Operation {
+                            receipts: Vec::new(),
+                            hash: None,
+                            method: Method::Delete,
+                            path: format!("/orders/{}", encode(new)),
+                            body: None,
+                            kind: Kind::Cancel {
+                                ids: vec![new.clone()],
+                                report: None,
+                            },
+                        });
+                    } else {
+                        let mut error = VenueError::new(format!(
+                            "Your {symbol} stop is unchanged: its replacement was refused, so the old stop was put back as a new order"
+                        ));
+                        error.protection = Some(safe_cex_engine::error::Protection::Restored);
+                        error.presents = true;
+                        job.errors = vec![error];
+                    }
+                } else if job.cancelled
+                    && matches!(request.kind, Kind::Cancel { .. })
+                    && let Some((_, (_, symbol))) = held
+                {
+                    // The followed order is gone, so its id is no result.
+                    job.results.clear();
                     let mut error = VenueError::new(format!(
-                        "Your {symbol} stop is unchanged: its replacement was refused, so the old stop was put back as a new order"
+                        "Your {symbol} stop was cancelled while it was being changed"
                     ));
-                    error.protection = Some(safe_cex_engine::error::Protection::Restored);
+                    error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
                     error.presents = true;
                     job.errors = vec![error];
                 }
@@ -1592,6 +1615,19 @@ impl Trading {
                         };
                         job.report_unknown(cx, report, count);
                     }
+                }
+                if job.cancelled
+                    && matches!(request.kind, Kind::Cancel { .. })
+                    && let Some((_, (_, symbol))) =
+                        (self.replacing.iter()).find(|(_, (held, _))| *held == request.job)
+                {
+                    error.message = safe_cex_engine::error::with_detail(
+                        &format!(
+                            "You cancelled your {symbol} stop while it was being changed, but its new order may still be open. Check your open orders."
+                        ),
+                        &error.message,
+                    );
+                    error.presents = true;
                 }
                 let gone_stop = match &request.kind {
                     Kind::Place {
@@ -1985,11 +2021,17 @@ fn replace_trigger(
             unchanged()
         )
     })?;
+    // The replacement is a new order, so only what the fills leave is placed (TEAL-866).
+    let left = num::left_of_total(size, order.filled)?;
+    let step = cx
+        .store
+        .market(&order.symbol)
+        .map_or(0., |market| market.precision.amount);
     let opts = PlaceOrderOpts {
         symbol: order.symbol.clone(),
         kind: order.kind,
         side: order.side,
-        amount: size,
+        amount: num::adjust(left, step),
         price: if order.kind == OrderType::Conditional {
             Some(price)
         } else {
@@ -2011,6 +2053,7 @@ fn replace_trigger(
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     };
     let mut operations = place_operations(
         std::slice::from_ref(&opts),
@@ -2031,6 +2074,7 @@ fn replace_trigger(
         symbol: order.symbol.clone(),
         side: order.side,
         kind: order.kind,
+        filled: order.filled,
         trigger: trigger_price.ok_or("Paradex stop replacement has no trigger")?,
     };
     guard
@@ -2049,8 +2093,8 @@ fn replace_trigger(
     });
     Ok((operations, Some(restore)))
 }
-/// The original native stop as a new order: every field from its reconciled row,
-/// with a fresh client id. None when a field has no exact native form.
+/// The original native stop as a new order for what is unfilled: every field from its
+/// reconciled row, with a fresh client id. None when a field has no exact native form.
 fn restore_operation(
     cx: &Cx<'_, Pending>,
     account: &Account,
@@ -2076,8 +2120,7 @@ fn restore_operation(
     let flags = raw.flags.as_deref().unwrap_or_default();
     let reduce_only = raw.reduce_only.unwrap_or(false) || flags.iter().any(|f| f == "REDUCE_ONLY");
     if flags.iter().any(|f| f != "REDUCE_ONLY")
-        || raw.size.is_empty()
-        || raw.size != raw.remaining_size
+        || raw.remaining_size.is_empty()
         || raw.trigger_price.is_empty()
     {
         return None;
@@ -2090,7 +2133,7 @@ fn restore_operation(
         market: raw.market.clone(),
         side: if raw.side == "BUY" { "BUY" } else { "SELL" },
         kind,
-        size: raw.size.clone(),
+        size: raw.remaining_size.clone(),
         price: limit.then(|| raw.price.clone()),
         trigger_price: Some(raw.trigger_price.clone()),
         instruction,
@@ -2169,7 +2212,7 @@ fn cancel_proven(body: &str, original: &NativeOrder) -> bool {
         && row.status == "CLOSED"
         && row.cancel_reason == "USER_CANCELED"
         && same_quantity(&row.size, &original.size)
-        && same_quantity(&row.remaining_size, &original.size)
+        && same_quantity(&row.remaining_size, &original.remaining_size)
         && row.trigger_price == original.trigger_price
         && row.client_id == original.client_id
         && row.created_at == original.created_at
@@ -2197,6 +2240,8 @@ pub(crate) struct StopGuard {
     symbol: String,
     side: OrderSide,
     kind: OrderType,
+    /// Its fills when the edit was planned.
+    filled: f64,
     /// The replacement's rounded native trigger.
     trigger: f64,
 }

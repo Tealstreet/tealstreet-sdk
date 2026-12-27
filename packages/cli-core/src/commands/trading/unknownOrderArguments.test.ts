@@ -126,6 +126,7 @@ function fixture(extraMarkets = false) {
       markets: symbols.map(market),
       tickers: symbols.map(ticker),
       positions: [position()],
+      loaded: { positions: true, positionsComplete: true },
       orders: [openOrder()],
       balance: { free: 1000, total: 1000, used: 0, upnl: 0 },
     },
@@ -210,6 +211,36 @@ describe('unknown order arguments', () => {
     expect(write).not.toHaveBeenCalled();
     expect(startChase).not.toHaveBeenCalled();
     expect(result.taskAction).toBeUndefined();
+  });
+
+  // An order never goes to a venue, product or quote the user did not type (TEAL-582).
+  it.each(orders)('refuses a market this account does not list, before any write or task: %s', async (command) => {
+    for (const typed of ['BINANCE:SOLUSDT.P', 'BYBIT:SOLUSDT', 'SOLUSDC', 'SOL/USD:SOL']) {
+      const { run, write, startChase } = fixture();
+      const result = await run(`${command} ${typed}`);
+      expect(result.success, typed).toBe(false);
+      expect(write, typed).not.toHaveBeenCalled();
+      expect(startChase, typed).not.toHaveBeenCalled();
+      expect(result.taskAction, typed).toBeUndefined();
+    }
+  });
+
+  it.each(['buy $500', 'sell $500 at 75800', 'swarm buy $500 into 5', 'stop at 75700'])(
+    'names the choices when it refuses a market: %s',
+    async (command) => {
+      const { run } = fixture();
+      expect((await run(`${command} BINANCE:SOLUSDT.P`)).error).toContain(
+        'BINANCE:SOLUSDT.P names BINANCE, but this is a bybit account. It lists SOLUSDT',
+      );
+    },
+  );
+
+  it('refuses to cancel on a market this account does not list', async () => {
+    const { run, write } = fixture();
+    for (const command of ['cancel BTCUSDC', 'cancel buys BINANCE:BTCUSDT.P']) {
+      expect((await run(command)).error, command).toContain('Nothing was cancelled.');
+    }
+    expect(write).not.toHaveBeenCalled();
   });
 
   it.each(orders)('explains sl= without sending anything: %s', async (command) => {
@@ -334,7 +365,7 @@ describe('complete order argument parsing', () => {
     expect(result.taskAction).toBeUndefined();
   });
 
-  describe.each(['bybit', 'binance-spot'])('complete symbols on %s', (name) => {
+  describe.each(['bybit', 'binancespot'])('complete symbols on %s', (name) => {
     it.each([
       'buy $500 surprise',
       'sell $500 at 75800 surprise',
@@ -517,6 +548,12 @@ describe('resolved target and selector validation', () => {
     const { run, write, exchange, placedOrders } = fixture(true);
     const positions = exchange.store.positions;
     positions.push({ ...positions[0], side: PositionSide.Short });
+    write.mockImplementation(async (order) => {
+      const closed = (order as PlaceOrderOpts).side === OrderSide.Sell ? PositionSide.Long : PositionSide.Short;
+      exchange.store.positions = exchange.store.positions.filter(({ side }) => side !== closed);
+      Object.assign(exchange.store, { loaded: { positionsComplete: true } });
+      return ['close'];
+    });
     expect((await run('close all')).success).toBe(true);
     expect(placedOrders().map((order) => [order.symbol, order.side])).toEqual([
       ['BTCUSDT', 'sell'],
@@ -651,7 +688,7 @@ describe('order symbol slots beat side words', () => {
   it.each(['BUY', 'buy', 'BUYUSDT', 'buyusdt', 'SELL', 'sell', 'SELLCOIN', 'sellcoin'])(
     'stops the trailing %s market instead of the focused short',
     async (alias) => {
-      const { run, exchange, placedOrders } = fixture(true);
+      const { run, exchange, placedOrders, write } = fixture(true);
       const symbol = alias.toUpperCase().endsWith('USDT') ? alias.toUpperCase() : alias.toUpperCase() + 'USDT';
       exchange.store.positions = [position('BTCUSDT', PositionSide.Short), position(symbol)];
       const result = await run(`stop at 75700 ${alias}`);
@@ -672,7 +709,7 @@ describe('order symbol slots beat side words', () => {
   it.each(['long', 'LONG', 'short', 'SHORT'])(
     'closes the trailing %s market instead of the focused position',
     async (alias) => {
-      const { run, exchange, placedOrders } = fixture(true);
+      const { run, exchange, placedOrders, write } = fixture(true);
       const symbol = alias.toUpperCase() + 'USDT';
       exchange.store.positions = [position(), position(symbol)];
       expect((await run(`close 50% ${alias}`)).success).toBe(true);
@@ -694,9 +731,15 @@ describe('order symbol slots beat side words', () => {
     'close 50% SYMBOL',
   ])('keeps the trailing side-word alias in %s', async (template) => {
     for (const alias of ['BUY', 'buy', 'SELL', 'sell', 'SELLCOIN', 'sellcoin']) {
-      const { run, exchange, placedOrders } = fixture(true);
+      const { run, exchange, placedOrders, write } = fixture(true);
       const symbol = alias.toUpperCase() + 'USDT';
       exchange.store.positions.push(position(symbol));
+      // `be` succeeds only once the exchange lists its order.
+      const listed: Order[] = exchange.store.orders;
+      write.mockImplementation(async (order) => {
+        listed.push({ ...openOrder(), ...(order as Partial<Order>), id: 'listed' });
+        return ['listed'];
+      });
       expect((await run(template.replace('SYMBOL', template.startsWith('scale ') ? symbol : alias))).success).toBe(
         true,
       );

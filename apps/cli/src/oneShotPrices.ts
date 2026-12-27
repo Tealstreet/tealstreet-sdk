@@ -1,7 +1,7 @@
 import { preprocessCommand, type ExchangeLike, type PreprocessStore } from '@tealstreet/cli-core';
 import { commandRegistry } from '../../../packages/cli-core/src/commands/CommandRegistry';
 import { ensureCommandsRegistered } from '../../../packages/cli-core/src/commands/CommandExecutor';
-import { resolveCompleteMarketSymbol } from '../../../packages/cli-core/src/utils/resolveMarketSymbol';
+import { marketRefusal, resolveMarketSymbol } from '../../../packages/cli-core/src/utils/resolveMarketSymbol';
 
 const PRICE_WAIT_MS = 10_000;
 const PRICE_POLL_MS = 50;
@@ -44,11 +44,13 @@ export function createPriceWait(
 
   const marketsOf = (command: string): string[] => {
     const resolve = (word: string) => {
-      const found = word.split(',').map((part) => resolveCompleteMarketSymbol(exchange.store?.markets, part));
+      const found = word.split(',').map((part) => resolveMarketSymbol(exchange, part));
       return found.every((symbol) => symbol !== undefined) ? (found as string[]) : undefined;
     };
-    const named = words(command)
-      .slice(1)
+    const args = words(command).slice(1);
+    // The command refuses a market the user did not type; waiting for the focused one's price first only delays that.
+    if (args.some((word) => word.split(',').some((part) => marketRefusal(exchange, part)))) return [];
+    const named = args
       .map(resolve)
       .filter((symbols) => symbols !== undefined);
     return named[0] ?? resolve(options.symbol()) ?? [options.symbol()];
