@@ -347,6 +347,28 @@ fn refused(native: &str) -> VenueError {
         .outcome(Outcome::Rejected)
         .venue_message(native.to_owned())
 }
+/// A known partial result of one batch, always a whole ladder: how many orders are placed,
+/// and why Lighter refused the rest. A refused order's nonce fails the ones signed after
+/// it, so every different reason is given.
+fn orders_partly_refused(live: &[String], refused: &[(String, String)]) -> VenueError {
+    let mut reasons: Vec<&str> = Vec::new();
+    for (_, native) in refused {
+        let reason = reason_text(native).unwrap_or(native);
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    VenueError::new(format!(
+        "Lighter placed {} of {} orders and refused {}: {}",
+        live.len(),
+        live.len() + refused.len(),
+        refused.len(),
+        reasons.join("; ")
+    ))
+    .kind(ErrorKind::Rejected)
+    .venue_message(refused[0].1.clone())
+    .partial_ids(live)
+}
 /// Why a transaction failed: Lighter's code, when it gives one, and its words.
 type TxRefusal = (Option<u64>, String);
 /// `event_info` has no schema: a reason is plain text, or JSON (in text or not) holding one.
@@ -856,8 +878,7 @@ impl Lighter {
     }
 
     /// Every placement proven: resolve or refuse the receipt and release the
-    /// Plan. A mix of live and refused orders stays pending, hence Unknown, except a
-    /// group's, whose legs are known by role.
+    /// Plan. A mix of live and refused orders is a known partial result, not Unknown.
     fn proof_conclude(&mut self, cx: &mut Cx<'_, Pending>, token: u64) -> bool {
         let Some(proof) = self.proof_mut(token) else {
             return true;
@@ -933,20 +954,12 @@ impl Lighter {
                 Some(Ok(())) => Err(error),
                 _ => Err(uncertain("Invalid Lighter placement evidence")),
             }
-        } else if group {
+        } else {
             match receipt.map(|r| cx.resolve_placement_identity(r, live.clone())) {
-                Some(Ok(())) => Err(with_code(self.group_partly_refused(&live, &refused))),
+                Some(Ok(())) if group => Err(with_code(self.group_partly_refused(&live, &refused))),
+                Some(Ok(())) => Err(with_code(orders_partly_refused(&live, &refused))),
                 _ => Err(uncertain("Invalid Lighter placement evidence")),
             }
-        } else {
-            let listed: Vec<String> = refused
-                .iter()
-                .map(|(id, native)| format!("{id} ({native})"))
-                .collect();
-            Err(uncertain(format!(
-                "Lighter refused some orders of this placement: {}",
-                listed.join(", ")
-            )))
         };
         if outcome.is_ok() {
             if let (true, Some(target)) = (modify, &target) {
@@ -955,7 +968,7 @@ impl Lighter {
             let job = self.trading.active.as_mut().unwrap();
             job.ids.extend(ids);
             job.effective = true;
-        } else if (group || refused.len() == ids.len()) && !modify {
+        } else if !modify && !refused.is_empty() {
             if !live.is_empty() {
                 let job = self.trading.active.as_mut().unwrap();
                 job.ids.extend(live);

@@ -104,8 +104,9 @@ cancellation (`canceled-margin-not-allowed`, `-post-only`, `-reduce-only`,
 in `event_info`) refuses it `Rejected` with the venue reason and code, and withdraws the
 optimistic row. A `status` 0 that gives no code or text proves nothing. Only exact
 statuses resolve: `in-progress`, an unlisted spelling and a non-trigger `pending`
-keep polling. A mix of refused and live lots, or no proof by the bound, is
-Unknown; nothing is resent.
+keep polling. When every order of a batch is decided but only some are live, that is a known
+partial result: it carries the live IDs and every different refusal reason, and the refused
+rows go. No proof by the bound is Unknown; nothing is resent.
 Reads back off 250 ms to 2 s. A proven placement keeps the legacy 100 ms pace
 before the command's next write, which continues from the settled call. Grouped
 TP/SL keep their stream proof and a guarded put-back keeps its `RestoreProof`.

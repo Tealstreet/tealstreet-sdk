@@ -191,6 +191,94 @@ fn a_failed_transaction_with_no_order_fails_rejected_with_its_text() {
     assert!(e.store().order(&id).is_none());
 }
 
+/// Three limits in one batch, acknowledged; returns the first proof read and their client indexes.
+fn acknowledged_ladder(e: &mut Engine<Lighter>, timers: &mut Timers) -> (HttpRequest, Vec<String>) {
+    let order: PlaceOrderOpts = serde_json::from_value(limit()).unwrap();
+    e.handle(
+        NOW,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![order; 3],
+        }),
+    );
+    let out = drain(e, timers);
+    let nonce = find(&out, "nextNonce").expect("nonce read");
+    reply(e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let out = drain(e, timers);
+    let send = find(&out, "sendTxBatch").expect("one batch");
+    reply(
+        e,
+        &send,
+        200,
+        r#"{"code":200,"tx_hash":["0xa","0xb","0xc"]}"#,
+    );
+    let out = drain(e, timers);
+    let proof = find(&out, "/api/v1/accountOrders?").expect("immediate proof read");
+    let ids = proof_ids(&proof);
+    assert_eq!(ids.len(), 3, "{}", proof.url);
+    (proof, ids)
+}
+fn ladder_rows(rows: &[(&String, &str)]) -> String {
+    let rows: Vec<Value> = rows
+        .iter()
+        .map(|(id, status)| {
+            json!({"client_order_index": id.parse::<u64>().unwrap(), "market_index":1,
+                "status":status, "filled_base_amount":"0"})
+        })
+        .collect();
+    json!({"code":200,"orders":rows}).to_string()
+}
+
+/// TEALSTREET-NEXT-FGM: every order's fate was known, yet the ladder ended "couldn't confirm".
+#[test]
+fn a_partly_refused_ladder_is_a_known_partial_result() {
+    let (mut e, mut timers) = ready_testnet();
+    let (proof, ids) = acknowledged_ladder(&mut e, &mut timers);
+    let rows = ladder_rows(&[
+        (&ids[0], "open"),
+        (&ids[1], "canceled-margin-not-allowed"),
+        (&ids[2], "canceled-margin-not-allowed"),
+    ]);
+    reply(&mut e, &proof, 200, &rows);
+    let out = drain(&mut e, &mut timers);
+    let Some(Err(error)) = terminal(&out) else {
+        panic!("a partly refused ladder fails: {out:?}");
+    };
+    assert!(
+        error
+            .message
+            .starts_with("Lighter placed 1 of 3 orders and refused 2: "),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.message.matches("not enough margin").count(),
+        1,
+        "{error:?}"
+    );
+    assert!(!error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+    assert_eq!(error.outcome, None, "known, but not effects-free");
+    assert_eq!(error.partial.as_ref().unwrap().order_ids, [ids[0].as_str()]);
+    assert!(e.store().order(&ids[0]).is_some(), "the placed row stays");
+    for id in &ids[1..] {
+        assert!(e.store().order(id).is_none(), "the refused rows go");
+    }
+    assert!(find(&out, "sendTx").is_none(), "nothing is resent");
+}
+
+#[test]
+fn a_ladder_with_an_undecided_order_is_not_a_known_partial_result() {
+    let (mut e, mut timers) = ready_testnet();
+    let (proof, ids) = acknowledged_ladder(&mut e, &mut timers);
+    let rows = ladder_rows(&[
+        (&ids[0], "open"),
+        (&ids[1], "canceled-margin-not-allowed"),
+        (&ids[2], "in-progress"),
+    ]);
+    reply(&mut e, &proof, 200, &rows);
+    let out = drain(&mut e, &mut timers);
+    assert_eq!(terminal(&out), None, "one order is still open: {out:?}");
+}
+
 #[test]
 fn an_unproven_placement_polls_then_reports_unknown_never_ok() {
     let (mut e, mut timers) = ready_testnet();
