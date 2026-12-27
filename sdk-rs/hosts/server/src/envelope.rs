@@ -292,7 +292,10 @@ pub(crate) fn frame_kind(text: &str) -> String {
     let Ok(frame) = serde_json::from_str::<Value>(text) else {
         return "unparsable".into();
     };
-    match frame["t"].as_str() {
+    let Some(kind) = frame.get("t") else {
+        return "untyped".into();
+    };
+    match kind.as_str() {
         Some(kind)
             if (1..=32).contains(&kind.len())
                 && kind
@@ -301,8 +304,7 @@ pub(crate) fn frame_kind(text: &str) -> String {
         {
             kind.into()
         }
-        Some(_) => "unnamed".into(),
-        None => "untyped".into(),
+        _ => "unnamed".into(),
     }
 }
 
