@@ -27,6 +27,8 @@ export interface World {
   infos: { at: number; message: string }[];
   answer: (kind: Send['kind']) => Answer;
   current: boolean;
+  /** The side whose count of orders may be low now, as a landed fill the position has not moved by leaves it. */
+  lowSide: 'long' | 'short' | undefined;
 }
 
 export const world: World = {
@@ -38,6 +40,7 @@ export const world: World = {
   infos: [],
   answer: () => ({}),
   current: true,
+  lowSide: undefined,
 };
 
 export const answered = async (kind: Send['kind'], fields: Omit<Send, 'at' | 'kind'>): Promise<string[]> => {

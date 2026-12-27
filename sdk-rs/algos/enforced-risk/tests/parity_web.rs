@@ -45,7 +45,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 17] = [
+const FAMILIES: [&str; 19] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -63,6 +63,8 @@ const FAMILIES: [&str; 17] = [
     "web.blofinSlot",
     "web.coinbaseEntryStop",
     "web.lateReplacement",
+    "web.lowCount",
+    "web.lowCountLate",
 ];
 
 fn side_of(wire: &Wire) -> PositionSide {
@@ -385,6 +387,8 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
         | "web.maintainerBooks"
         | "web.blofinSlot"
         | "web.lateReplacement"
+        | "web.lowCount"
+        | "web.lowCountLate"
         | "web.coinbase"
         | "web.coinbaseEntryStop" => Replay::new(input).run(),
         "web.closedTrade" => Replay::new(input).run_closed_trade(input.get("notes")),
@@ -451,6 +455,8 @@ struct Replay {
     orders: Vec<Rc<Order>>,
     positions: Wire,
     orders_read_at: Option<f64>,
+    /// The side whose count may be low now (`world.lowSide`).
+    low: Option<PositionSide>,
     echo: bool,
     /// False where a scene runs the follower alone.
     passes: bool,
@@ -496,6 +502,7 @@ impl Replay {
             orders: Vec::new(),
             positions: Wire::Arr(Vec::new()),
             orders_read_at: None,
+            low: None,
             echo: input.get("echo").is_true(),
             passes: input.opt("passes").is_none_or(Wire::is_true),
             answers: input.get("answers").arr().iter().cloned().collect(),
@@ -583,6 +590,7 @@ impl Replay {
             self.orders = orders_of(event.get("orders"));
             self.positions = event.get("positions").clone();
             self.orders_read_at = event.opt("ordersReadAt").map(Wire::num);
+            self.low = event.opt("low").map(side_of);
             if let Wire::Obj(spec) = &mut self.spec {
                 for (from, to) in [("balance", "adjustedBalance"), ("pending", "extraEntries")] {
                     if let Some(value) = event.opt(from) {
@@ -857,7 +865,7 @@ impl Replay {
                 amount_limits: self.amount_limits,
                 live_book: Some(&book),
                 remaining_native: &remaining_native,
-                count_may_be_low: false,
+                count_may_be_low: self.low == Some(pass.side()),
             },
             settings_current: true,
             now: T0 + self.now,
@@ -1116,6 +1124,73 @@ fn coinbase_reached(input: &Wire, expected: &Wire) -> BTreeSet<String> {
     reached
 }
 
+/// What the web did with the side's stops in one low-count case, by how the venue moves a stop and the side. A move is
+/// an amend, or a stop placed and at once the old one's cancel, judged against the stop as the last event showed it.
+fn low_count_reached(input: &Wire, expected: &Wire) -> BTreeSet<String> {
+    let mut reached = BTreeSet::new();
+    let side = input.get("side").str();
+    let moves = if input.get("venue").str() == "coinbase" {
+        "replaces"
+    } else {
+        "amends"
+    };
+    let farther = |price: f64, at: f64| {
+        if side == "long" {
+            price < at
+        } else {
+            price > at
+        }
+    };
+    let sends = expected.get("sends").arr();
+    let events = input.get("events").arr();
+    let at = |row: &Wire| row.get("at").num();
+    let low_at = |event: &Wire| event.opt("low").map(|low| low.str().to_owned());
+    for (index, send) in sends.iter().enumerate() {
+        let Some(price) = send.opt("price").map(Wire::num) else {
+            continue;
+        };
+        let Some(shown) = events.iter().rposition(|event| at(event) < at(send)) else {
+            continue;
+        };
+        let event = &events[shown];
+        let low = low_at(event);
+        let here = low.as_deref() == Some(side);
+        let orders = event.get("orders").arr();
+        let moved = match send.get("kind").str() {
+            "amend" => Some(send),
+            _ => sends
+                .get(index + 1)
+                .filter(|next| next.get("kind").str() == "cancel" && at(next) == at(send)),
+        };
+        let from = moved.and_then(|moved| {
+            let ids = moved.get("ids").arr();
+            let mut stops = orders.iter();
+            let stop = stops.find(|order| ids.iter().any(|id| id.str() == order.get("id").str()));
+            stop.map(|stop| stop.get("price").num())
+        });
+        let did = match from {
+            None if here && orders.is_empty() => "first",
+            Some(from) if here && farther(from, price) => "nearer",
+            Some(from) if here && farther(price, from) => "loosened",
+            Some(from) if low.is_some() && farther(price, from) => "other side",
+            Some(from)
+                if event.get("kind").str() == "proven"
+                    && shown
+                        .checked_sub(1)
+                        .and_then(|before| low_at(&events[before]))
+                        .as_deref()
+                        == Some(side)
+                    && farther(price, from) =>
+            {
+                "released"
+            }
+            _ => continue,
+        };
+        reached.insert(format!("{moves} {side} {did}"));
+    }
+    reached
+}
+
 /// Runs the web oracle with `env` and every printed case through `run`. Its stderr goes to a file beside the
 /// report, never to the log: CI runs this in a public mirror's job and the oracle is private NX code.
 fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
@@ -1175,6 +1250,9 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
                 }
             }
         }
+        if family.starts_with("web.lowCount") && expected.opt("$error").is_none() {
+            checked.reached.extend(low_count_reached(input, expected));
+        }
         if family == "web.coinbase" && expected.opt("$error").is_none() {
             checked.reached.extend(coinbase_reached(input, expected));
         }
@@ -1192,7 +1270,9 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
                     continue;
                 }
                 Ok(Some(actual))
-                    if family.starts_with("web.coinbase") || family == "web.restingEntryStop" =>
+                    if family.starts_with("web.coinbase")
+                        || family.starts_with("web.lowCount")
+                        || family == "web.restingEntryStop" =>
                 {
                     let actual = warnings_by_time(&actual);
                     diff(&warnings_by_time(expected), &actual, "output")
@@ -1364,6 +1444,25 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
             );
         }
     }
+    if family == "web.lowCount" {
+        for venue in ["amends", "replaces"] {
+            for side in ["long", "short"] {
+                for did in ["first", "nearer", "released", "other side"] {
+                    let wanted = format!("{venue} {side} {did}");
+                    assert!(
+                        checked.reached.contains(&wanted),
+                        "the draws no longer reach {wanted}: {:?}",
+                        checked.reached
+                    );
+                }
+            }
+        }
+    }
+    let loosened = checked.reached.iter().find(|did| did.ends_with("loosened"));
+    assert_eq!(
+        loosened, None,
+        "{label}: a stop moved farther on a low count"
+    );
     if family == "web.coinbase" {
         // a shard draws fewer cases, and still reaches each
         for wanted in [
@@ -1441,6 +1540,8 @@ web_family! {
     web_late_replacement_1 => "web.lateReplacement", shard 1 of 4;
     web_late_replacement_2 => "web.lateReplacement", shard 2 of 4;
     web_late_replacement_3 => "web.lateReplacement", shard 3 of 4;
+    web_low_count => "web.lowCount";
+    web_low_count_late => "web.lowCountLate";
 }
 
 #[test]
