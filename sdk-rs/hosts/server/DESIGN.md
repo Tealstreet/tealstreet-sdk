@@ -691,6 +691,7 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
   - The key that verified the token decides the namespace, never a claim: Flowstack's users are always `fs:<app-slug>:<32 hex>`, and a Tealstreet token naming an `fs:` id is refused.
   - A Flowstack token needs `iss` `https://api.flowstack.build`, an unexpired `exp` and a `userId` of exactly `<app-slug>:<32 hex>`; no other claim is read. `chatHandle`, `builderFeeExempt` and `blofinBrokerId` are ignored, and so are an init's `hyperliquidBuilder` and `okxBrokerId`, so its orders carry the server's own broker codes.
   - `fs:` users are COSIGNED only. A `delegated-key-req`, a DELEGATED init and a DELEGATED resume are each refused with `reason:"delegated_not_offered"` and `transient:false`, before a handover key is offered, and `obtain_with_setup` refuses to install such a key for any caller. The router refuses the init on its own as well.
+  - `okxspot` and `okxdemospot` get that same refusal for every user, with their own message, until their live check on our servers passes (`delegated::held`, TEAL-1256), and `delegated::enabled` is false for both. Their COSIGNED account identity reads `delegated::hosted` and doesn't change.
   - `fs:` users open accounts only on `TEALSTREET_FLOWSTACK_EXCHANGES`, private and public-only alike. Any other exchange is refused with `reason:"exchange_not_offered"`, `transient:false` and a message naming the supported ones, before a possession proof starts or a slot is taken; `apply-settings` answers with the same message, and `obtain_with_setup` refuses it for any caller. A testnet is the same venue id with `testnet`, so it follows its id. Flowstack accounts use one Hyperliquid account for perps and spot: `hyperliquid` with `enableSpotMarkets`, not `hyperliquidspot`.
   - Neither issuer's token may carry `aud`: the verifier expects none and refuses one.
   - Renewal is the ordinary one: the client reconnects with the renewed token and its resume id, and a resume binds to the user, so a token for another user takes nothing over.
@@ -1617,7 +1618,7 @@ Account construction, from `init`:
      fingerprint leaves out a builder that is the engine's own default (wallet and fee), so an
      init that names it and one that names none join the same account (TEAL-965). An explicit 0,
      another fee or another wallet still differs;
-   - on OKX venues (`okx`, `okxeu`, `okxdemo`, `okxeudemo`) of a private account, the init's
+   - on OKX venues (`okx`, `okxeu`, `okxdemo`, `okxeudemo`, `okxspot`, `okxdemospot`) of a private account, the init's
      optional `okxBrokerId` becomes `extra.okxBrokerId` only when it is 1-16 ASCII
      alphanumerics (a valid OKX `tag`). Anything else, including a non-string, is dropped
      without refusing the init, and the engine sends the main code. COSIGNED and DELEGATED
@@ -1775,7 +1776,8 @@ a socket uses, as one more in-process client:
 `src/resident_auto_stop.rs` runs `safe-cex-enforced-risk`'s Auto SL maintainer (`host::maintainer`,
 the policy the web page runs) on a DELEGATED account's algo thread, over the same account port.
 Its book is the CLI gate's (`cli_gate::read_store_book`): the store alone, every resting opening
-reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in the monorepo.
+reserved on a fresh ledger, less the filled lots `LandedFills` proves the position holds (TEAL-1150,
+`algos/enforced-risk/README.md`). Plan of record: `REALTIME_EVENTS_v1` §14–15 in the monorepo.
 
 - **Order coverage (TEAL-935).** On a venue declaring `Venue::reports_unreadable_orders` (OKX,
   Phemex: every order keeping its list stale reaches the user as `orders.unreadable`), the resident
@@ -1885,6 +1887,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   automated-opening gate (TEAL-985), which is not on this box yet.
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
+- **Distance refusals (TEAL-971).** A stop the venue refuses for its distance is re-priced
+  inside the band the refusal teaches, in the same round, as the web does (TEAL-643); a refused
+  price waits out its backoff before it is sent again. The policy is the crate's (its README,
+  "Auto SL distance refusals").
 - **Telemetry (TEAL-631).** Every Auto SL record the crate emits (`Event::Record`: decisions,
   writes with the venue's code, lifecycle, unprotected windows, gate refusals; see the crate's
   README) is one journal line, `resident auto-sl <type> key=value ...`. A window and a failed write
@@ -2236,7 +2242,25 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     `adopt_own_legs_after_fill`), which is how the page knows its own stop after a take profit
     rebuilds it under a new id. The resident has it off (`is_own_leg_after_fill` under
     `AutoStopState::resident`, TEAL-871), so there a rebuilt stop reads as the trader's: the
-    resident stands aside on that whole-stop slot rather than adopting by price.
+    resident stands aside on that whole-stop slot rather than adopting by price. On the page the path
+    carries Auto SL's stop across the rebuild only at its own symbol, side and trigger price; a stop
+    left at another price, or on the other side, stays the trader's (TEAL-956,
+    `orderly_keeps_its_stop_rebuilt_under_a_new_id_at_its_price`; the resident's stand-aside:
+    `orderly_resident_stands_aside_on_its_rebuilt_stop`).
+  - Orderly's amount-0 whole-position stop (TEAL-956). It cancels the side's proven
+    `POSITIONAL_TP_SL` in the resolved margin mode and re-posts it at the resident's price with
+    its take-profit, so the trader's stop price is lost and the new one can be looser. A quantity
+    `TP_SL` stays beside it, and unproven provenance blocks the placement. If that re-post is
+    refused, the adapter re-posts the cancelled pair at its own prices once, warns
+    `orders.replaced` naming the legs it put back, and still fails the command as `rejected`
+    with no partial ids: the side is as it was, so Auto SL takes its refusal backoff rather
+    than the unconfirmed hold (`an_orderly_rebuild_refused_and_put_back_backs_off_across_rounds`).
+    Its answer names the pair's root algo id, not the stop leg's; a `Standalone` leg under that
+    root is the resident's (`Unresolved::names`;
+    `orderly_knows_its_stop_leg_under_the_root_id_its_answer_named`). If the put-back (or the surviving stop a
+    take-profit cancel re-posts) fails too, it raises `child_leg.failed` at error level, and the
+    notice and the command's error name every leg lost, the trader's take-profit included. An Unknown outcome is never resent or put back: it
+    warns to check open orders instead.
 - **Holders.** Any live socket that does not stand down makes the client the writer. A client that
   stands down (TEAL-838) keeps the resident writing beside it; one that maintains no Auto SL and
   sends no flag (an older mobile build) leaves nobody maintaining the account: it fails safe.

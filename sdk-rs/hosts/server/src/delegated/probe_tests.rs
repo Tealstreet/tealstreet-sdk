@@ -1782,8 +1782,9 @@ fn generated_readiness_matches_every_per_venue_record() {
         );
         count += 1;
     }
-    // 43 since paper.json joined the catalog.
-    assert_eq!(count, 43);
+    // 45 since paper.json joined, with okxspot.json and okxdemospot.json
+    // (excluded until a funded Hosted proof).
+    assert_eq!(count, 45);
     assert!(!cosigned_ready(&crate::envelope::InitPayload {
         exchange_name: "future-unproved-venue".into(),
         ..Default::default()

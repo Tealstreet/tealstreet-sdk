@@ -632,8 +632,13 @@ impl Kucoin {
             kind: OrderIdentityKind::ClientOrderId,
             identity: payload.client_oid.clone(),
         };
-        if reduce && !limit && !is_stop {
-            self.account_market_close_sent(&payload.client_oid);
+        if !is_stop {
+            self.account_placement_sent(crate::account::Undecided {
+                client_order_id: payload.client_oid.clone(),
+                market: !limit,
+                reduce_only: reduce,
+                post_only: payload.post_only == Some(true),
+            });
         }
         let mut step = post(
             if has_attached {
