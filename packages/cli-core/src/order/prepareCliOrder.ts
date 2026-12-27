@@ -69,7 +69,7 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
     onCut: (cut) => notice(cutText(cut, market.precision?.amount)),
   });
 
-  // Enforced risk mode (TEAL-471): last, on the rounded size, so the cap is never rounded back up. The core caps
+  // Enforced risk mode (TEAL-471): last, on the rounded size, so the cap is never rounded back up. The crate caps
   // in whole lots, so the sent size needs no second rounding.
   return gateCliOrder(exchange, market, clamped);
 };

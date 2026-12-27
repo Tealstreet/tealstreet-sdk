@@ -3,6 +3,7 @@ import type { CommandOutcome, SerializedCommandError } from '@tealstreet/safe-ce
 import type { Order, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { editTraderStop } from './enforcedRisk/gate';
 import { answered, provePositions } from './positionProof';
 import { hasOnlySizedMarketStops } from './wholeStop';
 import { attachedLegEntry } from '@tealstreet/script-api-core/src/order/attachedLegs';
@@ -170,7 +171,9 @@ export const moveStop = async (
   if (!inPlace) {
     try {
       ids = edited
-        ? await exchange.updateOrder!({ order: edited, update: { price: price! } })
+        ? await editTraderStop(exchange, edited, () =>
+            exchange.updateOrder!({ order: edited, update: { price: price! } }),
+          )
         : await exchange.placeOrder!(target);
     } catch (error) {
       throw await refusedMove(exchange, target, error, Boolean(edited));

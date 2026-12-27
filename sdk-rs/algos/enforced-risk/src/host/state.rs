@@ -229,6 +229,9 @@ pub struct AutoStopState {
     reads: Vec<OwnershipRead>,
     /// Rust only (TEAL-871): a DELEGATED resident's state ([`AutoStopState::resident`]).
     resident: bool,
+    /// Rust only: this host saves an ended trade's record itself, so settings read before that land
+    /// still carry it ([`AutoStopState::keeps_ended_trades`]).
+    settings_lag: bool,
     /// The resident's own stops by `ScopeKey`: the side each was placed on, when it was
     /// remembered, and when it was last seen resting (what the cap keeps the newest of). One id on
     /// two symbols or sides is two stops (#4464 CodeRabbit): a venue's ids may repeat across them.
@@ -661,6 +664,7 @@ impl AutoStopState {
             owned_changes: Vec::new(),
             reads: Vec::new(),
             resident: false,
+            settings_lag: false,
             scoped: BTreeMap::new(),
         }
     }
@@ -672,6 +676,16 @@ impl AutoStopState {
     pub fn resident(self) -> Self {
         AutoStopState {
             resident: true,
+            settings_lag: true,
+            ..self
+        }
+    }
+
+    /// For a host whose settings reads lag its own writes (the CLI): a trade it knows ended stays ended
+    /// while a read still carries its record (TEAL-1071), without a resident's ownership rules.
+    pub fn keeps_ended_trades(self) -> Self {
+        AutoStopState {
+            settings_lag: true,
             ..self
         }
     }
@@ -2115,7 +2129,7 @@ impl AutoStopState {
                 .frozen_side(account, symbol, side)
                 .is_some_and(|record| !is_resting(record));
         if ends
-            && self.resident
+            && self.settings_lag
             && frozen_record(&self.delivered_frozen, account, symbol, name)
                 .is_some_and(|record| !is_resting(record))
         {
