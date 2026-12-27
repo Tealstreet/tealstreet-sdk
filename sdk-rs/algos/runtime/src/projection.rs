@@ -36,6 +36,8 @@ pub struct Snapshot {
     pub balance: Balance,
     pub loaded: Loaded,
     pub account_orders_read_at: Option<f64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub orders_read_covers: Vec<safe_cex_engine::model::OrdersReadCover>,
     pub coins: Option<Vec<CoinBalance>>,
     /// The engine's whole `stale_tickers` on every read, which the host adds: a price grows
     /// old without a write, so no `mark` tells.
@@ -99,6 +101,8 @@ pub fn project(
         balance: store.balance().clone(),
         loaded: store.loaded(),
         account_orders_read_at: store.account_read_cover(),
+        #[cfg(not(target_arch = "wasm32"))]
+        orders_read_covers: store.orders_read_covers(),
         coins: store.coin_balances().map(<[_]>::to_vec),
         #[cfg(feature = "ticker-interest")]
         stale_tickers: Vec::new(),
@@ -133,6 +137,8 @@ pub fn apply(
 ) -> Change {
     let orders = store.orders != snapshot.orders;
     let orders_read = store.account_orders_read_at != snapshot.account_orders_read_at;
+    #[cfg(not(target_arch = "wasm32"))]
+    let orders_read = orders_read || store.orders_read_covers != snapshot.orders_read_covers;
     let positions = store.positions != snapshot.positions;
     let mut unequal_tickers = store.engine_read.map_or(0, |read| read.unequal_tickers);
     #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]
@@ -156,6 +162,10 @@ pub fn apply(
         store.positions_undated = snapshot.positions_undated;
     }
     store.account_orders_read_at = snapshot.account_orders_read_at;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        store.orders_read_covers = snapshot.orders_read_covers;
+    }
     store.positions = snapshot.positions;
     store.unified_account = snapshot.unified_account;
     if let Some(catalogue) = snapshot.catalogue {
@@ -428,6 +438,8 @@ mod tests {
             },
             coins: None,
             account_orders_read_at: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            orders_read_covers: Vec::new(),
             #[cfg(feature = "ticker-interest")]
             stale_tickers: Vec::new(),
             mark: Store::default().read_mark(),
@@ -497,6 +509,33 @@ mod tests {
         );
         assert!(!change.orders && !change.positions && !change.tickers);
         assert_eq!(store.update_ids.orders, 0);
+    }
+
+    /// TEAL-1002: a first stop waits on this change, and most reads bring in no new row.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_causal_cover_notifies_algos_when_it_lands_and_when_it_is_withdrawn() {
+        use safe_cex_engine::model::OrdersReadCover;
+        let mut store = AlgoStore::default();
+        let covered = |covers: &[OrdersReadCover]| Snapshot {
+            orders_read_covers: covers.to_vec(),
+            ..snapshot(false, false)
+        };
+        let btc = OrdersReadCover {
+            token: "read-1".into(),
+            symbols: Some(vec!["BTCUSDT".into()]),
+        };
+        apply(&mut store, covered(&[]), Vec::new(), false);
+        for (covers, changed) in [
+            (std::slice::from_ref(&btc), true),
+            (std::slice::from_ref(&btc), false),
+            (&[], true),
+        ] {
+            let change = apply(&mut store, covered(covers), Vec::new(), false);
+            assert_eq!(change.orders_read, changed);
+            assert!(!change.orders);
+            assert_eq!(store.orders_read_covers, covers);
+        }
     }
 
     /// The same price seen again is news to an algo that was waiting for it.
