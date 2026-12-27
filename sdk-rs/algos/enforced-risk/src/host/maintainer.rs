@@ -659,6 +659,7 @@ struct SharedStop {
 
 /// Since when this host maintains an account another writer it could not see may have maintained
 /// ([`MaintainerState::take_over`]).
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, Default)]
 struct Takeover {
     at: f64,
@@ -752,8 +753,117 @@ pub struct MaintainerState {
     reads_first: bool,
     /// First stops waiting on an orders read, by `m`.
     first_stop_reads: BTreeMap<String, FirstStopRead>,
+    #[cfg(not(target_arch = "wasm32"))]
     takeover: Option<Takeover>,
     last_read: u64,
+}
+
+/// TEAL-1248: only the server takes an account over from a writer it could not see, so the page's
+/// wasm carries none of it.
+#[cfg(not(target_arch = "wasm32"))]
+impl MaintainerState {
+    fn takeover_reads(&self) -> impl Iterator<Item = u64> + '_ {
+        let asked = self.takeover.iter().flat_map(|over| over.asked.values());
+        asked.map(|(read, ..)| *read)
+    }
+
+    /// TEAL-1248: this host starts to maintain the account, and a writer it could not see may have
+    /// until now. No extra stop is removed on a symbol until both of its lists were read again, and
+    /// one found by that read stays while it is nearer than the stop kept.
+    pub fn take_over(&mut self, now: f64, positions_undated: u64) {
+        self.takeover = Some(Takeover {
+            at: now,
+            undated: positions_undated,
+            ..Takeover::default()
+        });
+    }
+
+    /// Whether `symbol`'s lists were read whole since the takeover, noting what they showed.
+    fn read_since_takeover(&mut self, symbol: &str, view: &StoreView<'_>) -> bool {
+        let Some(over) = &mut self.takeover else {
+            return true;
+        };
+        if over.read_all || over.read_symbols.contains(symbol) {
+            return true;
+        }
+        let since = |at: Option<f64>| at.is_some_and(|at| at > over.at);
+        let current = both_lists_current(
+            view.orders_loaded,
+            view.orders_stale,
+            view.positions_loaded,
+            view.positions_stale,
+        ) && view.positions_complete;
+        if !current
+            || !(since(view.positions_requested_at) || view.positions_undated > over.undated)
+        {
+            return false;
+        }
+        let all = since(view.account_orders_read_at);
+        let covered = over
+            .asked
+            .get(symbol)
+            .is_some_and(|(read, ..)| (view.orders_read)(*read) == OrdersRead::Covers);
+        if !all && !covered {
+            return false;
+        }
+        let shown = view.orders.iter().filter(|o| all || o.symbol == symbol);
+        over.found.extend(shown.map(|o| o.id.clone()));
+        if all {
+            over.read_all = true;
+            over.asked.clear();
+        } else {
+            over.read_symbols.insert(symbol.to_owned());
+            over.asked.remove(symbol);
+        }
+        true
+    }
+
+    /// Asks for the orders read [`MaintainerState::read_since_takeover`] waits for.
+    fn ask_takeover_read(&mut self, k: &str, symbol: &str, now: f64) {
+        let Some(over) = &mut self.takeover else {
+            return;
+        };
+        let next = self.last_read + 1;
+        let (read, asks, again_at) = over
+            .asked
+            .entry(symbol.to_owned())
+            .or_insert((next, 0, now));
+        self.last_read = self.last_read.max(*read);
+        if now >= *again_at {
+            *again_at = now + FIRST_STOP_REASK_MS * f64::from(1u32 << (*asks).min(8));
+            *asks += 1;
+            self.events.push(Event::ReadOrders {
+                symbol: symbol.to_owned(),
+                read: *read,
+            });
+        }
+        let left = *again_at - now;
+        self.recheck_after(k, left);
+    }
+
+    /// Whether the read after a takeover showed the stop: another writer may have placed it.
+    fn found_at_takeover(&self, id: &str) -> bool {
+        self.takeover
+            .as_ref()
+            .is_some_and(|over| over.found.contains(id))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl MaintainerState {
+    fn takeover_reads(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::empty()
+    }
+
+    fn read_since_takeover(&mut self, _: &str, _: &StoreView<'_>) -> bool {
+        true
+    }
+
+    fn ask_takeover_read(&mut self, _: &str, _: &str, _: f64) {}
+
+    fn found_at_takeover(&self, _: &str) -> bool {
+        false
+    }
 }
 
 fn entry_side(side: PositionSide) -> OrderSide {
@@ -2366,92 +2476,6 @@ impl MaintainerState {
     /// Whether a side waits on an orders read, so a cover landing should run its pass.
     pub fn awaits_orders_read(&self) -> bool {
         !self.first_stop_reads.is_empty() || self.takeover_reads().next().is_some()
-    }
-
-    fn takeover_reads(&self) -> impl Iterator<Item = u64> + '_ {
-        let asked = self.takeover.iter().flat_map(|over| over.asked.values());
-        asked.map(|(read, ..)| *read)
-    }
-
-    /// TEAL-1248: this host starts to maintain the account, and a writer it could not see may have
-    /// until now. No extra stop is removed on a symbol until both of its lists were read again, and
-    /// one found by that read stays while it is nearer than the stop kept.
-    pub fn take_over(&mut self, now: f64, positions_undated: u64) {
-        self.takeover = Some(Takeover {
-            at: now,
-            undated: positions_undated,
-            ..Takeover::default()
-        });
-    }
-
-    /// Whether `symbol`'s lists were read whole since the takeover, noting what they showed.
-    fn read_since_takeover(&mut self, symbol: &str, view: &StoreView<'_>) -> bool {
-        let Some(over) = &mut self.takeover else {
-            return true;
-        };
-        if over.read_all || over.read_symbols.contains(symbol) {
-            return true;
-        }
-        let since = |at: Option<f64>| at.is_some_and(|at| at > over.at);
-        let current = both_lists_current(
-            view.orders_loaded,
-            view.orders_stale,
-            view.positions_loaded,
-            view.positions_stale,
-        ) && view.positions_complete;
-        if !current
-            || !(since(view.positions_requested_at) || view.positions_undated > over.undated)
-        {
-            return false;
-        }
-        let all = since(view.account_orders_read_at);
-        let covered = over
-            .asked
-            .get(symbol)
-            .is_some_and(|(read, ..)| (view.orders_read)(*read) == OrdersRead::Covers);
-        if !all && !covered {
-            return false;
-        }
-        let shown = view.orders.iter().filter(|o| all || o.symbol == symbol);
-        over.found.extend(shown.map(|o| o.id.clone()));
-        if all {
-            over.read_all = true;
-            over.asked.clear();
-        } else {
-            over.read_symbols.insert(symbol.to_owned());
-            over.asked.remove(symbol);
-        }
-        true
-    }
-
-    /// Asks for the orders read [`MaintainerState::read_since_takeover`] waits for.
-    fn ask_takeover_read(&mut self, k: &str, symbol: &str, now: f64) {
-        let Some(over) = &mut self.takeover else {
-            return;
-        };
-        let next = self.last_read + 1;
-        let (read, asks, again_at) = over
-            .asked
-            .entry(symbol.to_owned())
-            .or_insert((next, 0, now));
-        self.last_read = self.last_read.max(*read);
-        if now >= *again_at {
-            *again_at = now + FIRST_STOP_REASK_MS * f64::from(1u32 << (*asks).min(8));
-            *asks += 1;
-            self.events.push(Event::ReadOrders {
-                symbol: symbol.to_owned(),
-                read: *read,
-            });
-        }
-        let left = *again_at - now;
-        self.recheck_after(k, left);
-    }
-
-    /// Whether the read after a takeover showed the stop: another writer may have placed it.
-    fn found_at_takeover(&self, id: &str) -> bool {
-        self.takeover
-            .as_ref()
-            .is_some_and(|over| over.found.contains(id))
     }
 
     /// Whether the side of `m` still waits on an orders read.
