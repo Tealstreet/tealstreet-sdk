@@ -3736,6 +3736,9 @@ impl SidePass {
     }
 
     fn next_step(&mut self, ctx: &mut PassContext<'_, '_>) -> PassStep {
+        if !ctx.view.orders_loaded {
+            return PassStep::Finished;
+        }
         let step = self.advance(ctx);
         if let PassStep::Send(action) = &step {
             self.record_sent(ctx, action);
@@ -4060,15 +4063,18 @@ impl SidePass {
             }
             Stage::AwaitReplaceCancel { stop, after } => {
                 let refused = match result {
-                    // a cancel refused because the order is already gone has done its job
+                    // a cancel refused because the order is already gone has done its job; an
+                    // unloaded list proves nothing gone
                     SendResult::Failed {
                         message,
                         may_have_taken_effect,
                         ..
-                    } => live_row(&ctx.view, &stop.id).map(|_| {
-                        let gone = says_order_gone(&message);
-                        (Param::Text(message), gone, may_have_taken_effect)
-                    }),
+                    } => (!ctx.view.orders_loaded || live_row(&ctx.view, &stop.id).is_some()).then(
+                        || {
+                            let gone = says_order_gone(&message);
+                            (Param::Text(message), gone, may_have_taken_effect)
+                        },
+                    ),
                     _ => None,
                 };
                 if let Some((error, gone, unknown)) = refused.clone()
@@ -4309,6 +4315,10 @@ impl SidePass {
         ctx: &mut PassContext<'_, '_>,
         outcome: Result<After, PassError>,
     ) -> PassStep {
+        // Keep the acknowledgement's evidence, then wait for current rows before planning.
+        if !ctx.view.orders_loaded {
+            return PassStep::Finished;
+        }
         match outcome {
             Ok(After::Stop(index)) => {
                 self.stage = Stage::Stops(index);
