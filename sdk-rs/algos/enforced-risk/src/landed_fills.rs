@@ -14,19 +14,23 @@
 //!
 //! **An out-of-date positions list settles nothing (TEAL-1099)**, however long it lasts and though it still reads
 //! complete: a move on it may be a missed fill's. No count goes down and `count_may_be_low` holds every side until the
-//! first current list, which proves what showed before it was asked for.
+//! first current list, which proves what showed before it was asked for. An order gone from the rows until then may
+//! have filled unheard, so its unfilled part counts on its last terms (`unlisted`). A row that reads cancelled is no
+//! exception: a venue's answer to a cancel can mark it so without saying what filled.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use safe_cex_algos::AlgoStore;
 use safe_cex_engine::Fill;
 
+use crate::attached_legs::fold_attached_legs;
 use crate::cli_gate::{FillEventUnits, fill_event_units};
 use crate::core::exposure::WORKING_ENTRY;
 use crate::currency::native_position_size;
 use crate::port::{market_of, native_remaining_of, order_of, position_of};
 use crate::reservations::{ReservationLeg, noise, signed_move, valid_price, worse_price};
-use crate::types::{Market, Order, OrderSide, PositionMode, PositionSide};
+use crate::types::{Market, Order, OrderSide, OrderStatus, PositionMode, PositionSide};
 
 /// A move or a fill still unmatched this long after the leg last changed is matched to nothing later. This only ever
 /// drops credit for a resting order's lots: they count until a read proves them.
@@ -305,10 +309,20 @@ impl Leg {
     }
 }
 
+/// An opening order as its row last showed it resting, its whole size in native units.
+#[derive(Clone, Debug)]
+struct Rested {
+    order: Rc<Order>,
+    native_size: f64,
+}
+
 /// The account's filled lots and the positions they land in. Feed it every store change.
 #[derive(Clone, Debug, Default)]
 pub struct LandedFills {
     legs: BTreeMap<(String, LegKey), Leg>,
+    /// The opening rows resting now, and those that left since the positions list went out of date, by symbol and id.
+    resting: BTreeMap<(String, String), Rested>,
+    unlisted: BTreeMap<(String, String), Rested>,
     /// The last positions seen were complete: a leg absent from them was flat.
     complete: bool,
     out_of_date: bool,
@@ -345,7 +359,7 @@ impl LegKey {
 }
 
 struct Row {
-    order: std::rc::Rc<Order>,
+    order: Rc<Order>,
     native_filled: Option<f64>,
 }
 
@@ -392,9 +406,11 @@ impl LandedFills {
                 self.observe_symbol(store, symbol, &market, fills, now);
             }
         }
+        self.note_unlisted(store, stale || !loaded.positions);
         for ((_, key), leg) in &mut self.legs {
             leg.gap |= stale;
-            if stale || leg.position.is_none() {
+            // a store that was reset reads neither stale nor loaded: that ends no gap
+            if stale || leg.position.is_none() || (leg.gap && !loaded.positions) {
                 continue;
             }
             if std::mem::take(&mut leg.gap) {
@@ -423,6 +439,14 @@ impl LandedFills {
                     || lots.iter().any(|lot| lot.order == *id)
             });
         }
+        if loaded.positions && !stale {
+            let legs = &self.legs;
+            self.unlisted.retain(|(symbol, _), _| {
+                let of_symbol = || legs.iter().filter(|((of, _), _)| of == symbol);
+                // no leg: only a complete list says the symbol is flat
+                of_symbol().any(|(_, leg)| leg.gap) || (of_symbol().next().is_none() && !complete)
+            });
+        }
         // flat, there is no stop to hold and nothing worth asking for
         let asks = |leg: &Leg| leg.low.is_some() && leg.position.is_some_and(|at| at != 0.0);
         if !self.legs.values().any(asks) {
@@ -445,6 +469,82 @@ impl LandedFills {
             self.asked = asked;
         }
         before != self.proven()
+    }
+
+    /// Keeps what left the rows while the positions are out of date. A row under the same client id is the same order,
+    /// amended: it speaks for itself.
+    fn note_unlisted(&mut self, store: &AlgoStore, out_of_date: bool) {
+        let mut rows: BTreeMap<&str, Vec<&safe_cex_engine::model::Order>> = BTreeMap::new();
+        for row in &store.orders {
+            rows.entry(&row.symbol).or_default().push(row);
+        }
+        let mut resting = BTreeMap::new();
+        for (symbol, rows) in rows {
+            let remaining = native_remaining_of(&rows);
+            let rows: Vec<_> = rows.iter().map(|row| Rc::new(order_of(row))).collect();
+            for order in fold_attached_legs(&rows) {
+                // a row still being created has no id of the exchange's yet
+                let opens = WORKING_ENTRY.contains(&order.status)
+                    && order.status != OrderStatus::Creating
+                    && !order.reduce_only
+                    && order.close != Some(true);
+                let left = remaining(&order);
+                if !opens || !(left.is_finite() && left > 0.0) {
+                    continue;
+                }
+                let filled = if order.remaining > 0.0 && order.filled > 0.0 {
+                    left * order.filled / order.remaining
+                } else {
+                    0.0
+                };
+                let native_size = left + if filled.is_finite() { filled } else { 0.0 };
+                resting.insert(
+                    (symbol.to_owned(), order.id.clone()),
+                    Rested { order, native_size },
+                );
+            }
+        }
+        let before = std::mem::replace(&mut self.resting, resting);
+        if out_of_date {
+            self.unlisted.extend(before);
+        }
+        let resting = &self.resting;
+        self.unlisted.retain(|key, gone| {
+            !resting.contains_key(key)
+                && !resting.iter().any(|((symbol, _), row)| {
+                    *symbol == key.0
+                        && gone.order.client_order_id.is_some()
+                        && row.order.client_order_id == gone.order.client_order_id
+                })
+        });
+    }
+
+    /// The opening orders that left the rows while the positions are out of date, as rows of what is not known to have
+    /// filled: any of it may have, unheard. What did fill counts through `heard_lots`.
+    pub(crate) fn unlisted(&self, symbol: &str) -> Vec<Rc<Order>> {
+        self.unlisted
+            .iter()
+            .filter(|((of, _), _)| of == symbol)
+            .filter_map(|(_, gone)| {
+                let filled = self
+                    .legs
+                    .iter()
+                    .filter(|((of, _), _)| of == symbol)
+                    .filter_map(|(_, leg)| leg.orders.get(&gone.order.id))
+                    .map(Seen::filled)
+                    .fold(0.0, f64::max);
+                let left = gone.native_size - filled;
+                (left > noise(gone.native_size)).then(|| {
+                    Rc::new(Order {
+                        status: OrderStatus::Open,
+                        amount: left,
+                        filled: 0.0,
+                        remaining: left,
+                        ..(*gone.order).clone()
+                    })
+                })
+            })
+            .collect()
     }
 
     /// Whether the positions list last seen was out of date. That can change with no row changed, and a gap no
@@ -533,7 +633,7 @@ impl LandedFills {
         let rows: Vec<Row> = engine_rows
             .iter()
             .map(|row| {
-                let order = std::rc::Rc::new(order_of(row));
+                let order = Rc::new(order_of(row));
                 // native units scale with the row's own, as `reserve_resting_entries` converts them
                 let native_filled = (order.remaining > 0.0 && order.filled > 0.0)
                     .then(|| remaining(&order) * order.filled / order.remaining)
@@ -734,8 +834,9 @@ impl LandedFills {
     }
 
     #[allow(clippy::type_complexity)] // compared, never read
-    fn proven(&self) -> Vec<(bool, Option<f64>, Vec<(String, f64, f64)>)> {
-        self.legs
+    fn proven(&self) -> (usize, Vec<(bool, Option<f64>, Vec<(String, f64, f64)>)>) {
+        let legs = self
+            .legs
             .values()
             .map(|leg| {
                 let orders = leg
@@ -744,7 +845,8 @@ impl LandedFills {
                     .map(|(id, seen)| (id.clone(), seen.landed + seen.credit, seen.waiting()));
                 (leg.gap, leg.low, orders.collect())
             })
-            .collect()
+            .collect();
+        (self.unlisted.len(), legs)
     }
 }
 

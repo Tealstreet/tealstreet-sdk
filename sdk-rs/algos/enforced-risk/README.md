@@ -69,7 +69,8 @@ whether the position holds a lot, it counts beside it: twice puts the stop too n
   match, never credited; a fill of an order that has left the list stops counting then.
   **An out-of-date positions list settles nothing (TEAL-1099)**, though it still reads complete and however long it
   lasts: no 15 s, no credit, no known start. What an order filled keeps counting when it leaves the list, and
-  `count_may_be_low` holds every side. The first current list proves what showed before it was asked for.
+  `count_may_be_low` holds every side. Its unfilled part counts too, on its last terms: it may have filled unheard,
+  and a row that reads cancelled does not say what filled. The first current list proves what showed before it was asked for.
   A list goes out of date with no row changed, and `observe` has to see that too (`out_of_date`).
   **While a lot stopped counting that the position has not moved by since it showed, the count may be low**
   (`count_may_be_low`): the side's stop may move nearer, never farther, until the position moves by it, the other

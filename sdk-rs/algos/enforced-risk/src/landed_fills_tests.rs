@@ -779,9 +779,9 @@ enum Leaves {
     FilledOut,
 }
 
-/// TEAL-1099: whatever leaves the list while the positions are out of date, what it filled keeps counting and the stop
-/// may not move farther, until a current list settles both. After an undated one the hold may last until the next dated
-/// read. The first fill was matched to nothing in 15 s, so while its order rested it still counted.
+/// TEAL-1099: whatever leaves the list while the positions are out of date, all of it keeps counting and the stop may
+/// not move farther, until a current list settles both. A row that reads cancelled does not say what filled: a venue's
+/// answer to a cancel can mark it so. After an undated list the hold may last until the next dated read. The first fill was matched to nothing in 15 s, so while its order rested it still counted.
 #[test]
 fn an_order_that_leaves_on_an_out_of_date_list_loosens_nothing() {
     let leaves = [
@@ -814,12 +814,14 @@ fn an_order_that_leaves_on_an_out_of_date_list_loosens_nothing() {
                     host.observe(&[rest]);
                     2.0
                 } else {
-                    host.store.orders.clear();
+                    host.store.orders[0].status = engine::OrderStatus::Canceled;
                     host.observe(&[]);
                     filled
                 };
                 for _ in 0..5 {
-                    host.assert_counts(HELD + whole, &case);
+                    let rows: f64 = host.store.orders.iter().map(|row| row.remaining).sum();
+                    // `counted` adds the rows' remaining, which a cancelled row no longer rests with
+                    host.assert_counts(HELD + 2.0 + rows, &case);
                     assert!(host.low(), "{case}");
                     host.clock += 20_000.0;
                     host.observe(&[]);
@@ -830,6 +832,7 @@ fn an_order_that_leaves_on_an_out_of_date_list_loosens_nothing() {
                 }
                 host.hold(HELD + whole);
                 host.stale(false);
+                host.store.orders.clear();
                 assert!(host.observe(&[]), "{case}: the stop may move again");
                 host.assert_counts(HELD + whole, &case);
                 if !dated && host.low() {
@@ -868,5 +871,109 @@ fn a_current_list_without_a_fill_keeps_the_hold() {
         host.observe(&[]);
         assert!(!host.low(), "{}", direction.name);
         host.assert_counts(HELD + 1.0, "shown");
+    }
+}
+
+/// TEAL-1099: an order that just vanishes while the positions are out of date may have filled unheard. Its unfilled
+/// part keeps counting until the first current list, so the stop after an add is priced as if it still rested.
+#[test]
+fn an_order_that_vanishes_keeps_its_unfilled_part_until_a_current_list() {
+    for direction in DIRECTIONS {
+        for add_heard in [true, false] {
+            for (dated, filled_unheard) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                let case = format!("add heard {add_heard}, dated {dated}, filled {filled_unheard}");
+                let mut rests = Host::new(direction, HELD);
+                let mut gone = Host::new(direction, HELD);
+                for host in [&mut rests, &mut gone] {
+                    host.row("a", 59_900.0, 2.0, 0.0);
+                    host.observe(&[]);
+                    host.drop_stream();
+                }
+                gone.store.orders.clear();
+                gone.observe(&[]);
+                gone.assert_counts(HELD + 2.0, &case);
+                for host in [&mut rests, &mut gone] {
+                    if add_heard {
+                        let add = host.fill("add", 60_000.0, 1.0);
+                        host.observe(&[add]);
+                    } else {
+                        host.hold(HELD + 1.0);
+                        host.observe(&[]);
+                    }
+                }
+                for _ in 0..3 {
+                    gone.assert_counts(HELD + 2.0 + 1.0, &case);
+                    assert_eq!(
+                        gone.stop(Some(&gone.landed)),
+                        rests.stop(Some(&rests.landed)),
+                        "{}, {case}",
+                        direction.name
+                    );
+                    gone.clock += 20_000.0;
+                    gone.observe(&[]);
+                }
+
+                if dated {
+                    gone.store.positions_requested_at = Some(gone.clock);
+                }
+                let held = HELD + 1.0 + if filled_unheard { 2.0 } else { 0.0 };
+                gone.hold(held);
+                gone.stale(false);
+                assert!(gone.observe(&[]), "{case}: the stop may move again");
+                gone.assert_counts(held, &case);
+            }
+        }
+    }
+}
+
+/// TEAL-1099: what is heard of an order that vanished takes the place of as much of its unfilled part, a row that comes
+/// back or was amended under its client id speaks for itself, and an account reset ends nothing.
+#[test]
+fn an_order_that_vanished_counts_once_whatever_comes_of_it() {
+    for direction in DIRECTIONS {
+        let vanished = || {
+            let mut host = Host::new(direction, HELD);
+            host.row("a", 59_900.0, 2.0, 0.5);
+            host.store.orders[0].client_order_id = Some("mine".into());
+            let fill = host.fill("a", 59_900.0, 0.5);
+            host.hold(HELD + 0.5);
+            host.observe(&[fill]);
+            host.assert_counts(HELD + 2.0, "rests");
+            host.drop_stream();
+            let row = host.store.orders.remove(0);
+            host.observe(&[]);
+            host.assert_counts(HELD + 2.0, "vanished");
+            (host, row)
+        };
+        let (mut heard, _) = vanished();
+        for _ in 0..3 {
+            let fill = heard.fill("a", 59_900.0, 0.5);
+            heard.observe(&[fill]);
+            heard.assert_counts(HELD + 2.0, "heard");
+        }
+
+        let (mut back, row) = vanished();
+        back.store.orders.push(row.clone());
+        back.observe(&[]);
+        back.assert_counts(HELD + 2.0, "back");
+
+        let (mut amended, mut row) = vanished();
+        row.id = "b".into();
+        row.filled = 0.0;
+        amended.store.orders.push(row);
+        amended.observe(&[]);
+        amended.assert_counts(HELD + 2.0, "amended");
+
+        let (mut reset, _) = vanished();
+        let loaded = reset.store.loaded;
+        reset.store.loaded = Some(engine::Loaded::default());
+        reset.observe(&[]);
+        reset.store.loaded = loaded;
+        reset.observe(&[]);
+        reset.assert_counts(HELD + 2.0, "reset");
+        reset.list_again(HELD + 0.5);
+        reset.assert_counts(HELD + 0.5, "listed again");
     }
 }
