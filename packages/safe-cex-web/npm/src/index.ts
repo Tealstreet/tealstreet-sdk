@@ -63,6 +63,12 @@ export interface CosignedClientOptions extends ClientOptions {
 
 export interface CosignedClient {
   addAccount(account: CosignedAccountOptions): Promise<CosignedAccount>;
+  /**
+   * Whether an order sent now would find its connection open and signed in. It informs only: an order is
+   * tried either way. Undefined until the first attempt to connect ends, and for a session whose orders
+   * go straight to Hyperliquid.
+   */
+  readonly orderRouteOpen: boolean | undefined;
   /** Stops every account's session on the server, then closes the socket. */
   close(): void;
 }
@@ -78,6 +84,9 @@ export function createCosignedClient({ venues, ...options }: CosignedClientOptio
       requireVenue(account.exchangeName);
       return client.addAccount({ ...account, options: withOwnBuilder(account.options) });
     },
+    get orderRouteOpen() {
+      return client.orderRouteOpen;
+    },
     close: client.close,
   };
 }
@@ -88,4 +97,4 @@ export { TokenRefusedError } from '../../src/cosigned/accessTokens';
 export type { HostSignRefusalReport } from '../../src/cosigned/signRefusal';
 export { ExchangeError };
 export { OrderSide, OrderStatus, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
-export type { Balance, Market, Order, Position, Ticker } from '@tealstreet/safe-cex/src/types';
+export type { Balance, Market, Order, PartialFill, Position, Ticker } from '@tealstreet/safe-cex/src/types';

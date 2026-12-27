@@ -534,7 +534,7 @@ impl Target {
                     .orders
                     .iter()
                     .filter(live)
-                    .any(|entry| is_leg_of(o, entry))
+                    .any(|entry| is_leg_of(o, entry) || is_resting_entry_leg(o, entry))
             })
             .map(|o| {
                 // A stop with a limit price can miss a fast move. OKX lists -1 for none.
@@ -671,6 +671,33 @@ pub fn is_leg_of(leg: &Order, entry: &Order) -> bool {
         && entry.symbol == leg.symbol
         && entry.side != leg.side
         && (leg.amount - entry.amount).abs() <= leg.amount.max(entry.amount) * 1e-9
+}
+/// TS: isRestingEntryLeg. The stop or take profit of an entry still waiting protects that entry,
+/// not the position. Bitunix and KuCoin name the entry only in the leg's id, and on Bitunix
+/// cancelling the leg cancels the entry (TEAL-1183).
+fn is_resting_entry_leg(leg: &Order, entry: &Order) -> bool {
+    let child = |o: &Order| o.parent_id.as_ref().is_some_and(|parent| *parent != o.id);
+    let attached = if child(leg) {
+        leg.parent_id.as_ref() == Some(&entry.id)
+    } else {
+        !entry.id.is_empty()
+            && (leg.id.rsplit_once("__")).is_some_and(|(id, _)| id == entry.id.as_str())
+    };
+    let copy = matches!(
+        leg.id.strip_prefix(entry.id.as_str()),
+        Some("__stop_loss" | "__take_profit")
+    );
+    attached
+        && (leg.reduce_only || copy)
+        && !child(entry)
+        && matches!(
+            entry.status,
+            OrderStatus::Open | OrderStatus::Creating | OrderStatus::Updating
+        )
+        && entry.symbol == leg.symbol
+        && entry.side != leg.side
+        && !entry.reduce_only
+        && entry.close != Some(true)
 }
 fn named(stops: &[Row]) -> String {
     let names: Vec<_> = stops

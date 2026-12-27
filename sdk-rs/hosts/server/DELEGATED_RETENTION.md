@@ -186,7 +186,8 @@ never from a snapshot or a rejoin replay:
   Tealstreet user; a second API key on the same venue account is another
   digest, so its fills stay unclaimed there. No id or key leaves the box. A key the venue-account hash cannot read
   falls back to that login's own account and logs `cause=unreadable_key`, so
-  its fills fail open. `placedHere` is true when the native host's per-actor
+  its fills fail open. A public-only account (no key, no private fills) takes that
+  fallback without the warning. `placedHere` is true when the native host's per-actor
   ledger (`safe_cex_native::own_placements`: engine-generated dispatch receipts
   and completion ids of this actor's placements, proven legs of a failed batch,
   and amends only of orders it already holds; never a caller-chosen client id,
