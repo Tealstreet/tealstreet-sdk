@@ -42,6 +42,7 @@ import type {
   Order,
   OrderBook,
   OrderHistoryOptions,
+  PartialFill,
   PlaceOrderOpts,
   Position,
   PositionMode,
@@ -365,6 +366,15 @@ const defaultWasmLoader = async (venue: string): Promise<WasmEngineModule> => {
 let loadWasmEngine: (venue: string) => Promise<WasmEngineModule> = defaultWasmLoader;
 export const setWasmEngineLoader = (loader: (venue: string) => Promise<WasmEngineModule>) => {
   loadWasmEngine = loader;
+};
+
+/** The numbers of an order that filled only partly; other notices with that code lack them. */
+const partialFillOf = (fields: EngineEvent['fields'] | undefined): PartialFill | undefined => {
+  const { orderId, symbol, side, amount, filled } = fields ?? {};
+  if (typeof orderId !== 'string' || typeof symbol !== 'string') return undefined;
+  if (side !== OrderSide.Buy && side !== OrderSide.Sell) return undefined;
+  if (typeof amount !== 'number' || typeof filled !== 'number') return undefined;
+  return { orderId, symbol, side, amount, filled };
 };
 
 const synchronizedEngineTransport = (noteClockJump: (now: number, utc: number) => void): Transport => {
@@ -3487,7 +3497,8 @@ export class RustEngineExchange extends BaseExchange {
     }
     // The venue cancelled the rest, so the user is told; a warning log alone is never shown.
     if (event.code === 'order.partially_filled' && this.emitter.hasListeners('warning')) {
-      this.emitter.emit('warning', event.message);
+      const partialFill = partialFillOf(event.fields);
+      this.emitter.emit('warning', event.message, ...(partialFill ? [partialFill] : []));
       return;
     }
     if (event.level === 'error')

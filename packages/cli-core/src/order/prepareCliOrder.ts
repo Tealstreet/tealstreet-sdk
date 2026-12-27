@@ -63,6 +63,7 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
     market,
     exchangeName,
     positions: exchange.store?.positions ?? [],
+    loaded: exchange.store?.loaded,
     restingOrders: (exchange.store?.orders ?? []).filter((order) => !replacing.some(({ id }) => id === order.id)),
     ticker: exchange.store?.tickers?.find((t) => t.symbol === opts.symbol),
     bitgetAccountMode: exchange.bitgetAccountMode,

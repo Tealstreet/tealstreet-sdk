@@ -1,7 +1,8 @@
 //! Official clearinghouseState, frontendOpenOrders and WsUserFills payload shapes.
 mod support;
 use safe_cex_engine::test_support::prepared_now;
-use safe_cex_engine::{Action, Event};
+use safe_cex_engine::{Action, Engine, Event, HttpRequest, SocketId};
+use safe_cex_venue_hyperliquid::Hyperliquid;
 use support::*;
 /// Native cadence of the venue's recurring account poll; policy scales it.
 const POLL_MS: f64 = 120_000.0;
@@ -1444,6 +1445,103 @@ fn malformed_state_envelopes_revoke_proof_and_fence_older_censuses() {
         }
         assert!(!e.store().positions_complete(), "{text}");
     }
+}
+
+/// Reads asked for on a reconnect, answered only after the stream's own list of 3000 landed.
+fn overtaken_reads(dex: bool) -> (Engine<Hyperliquid>, SocketId, Vec<HttpRequest>) {
+    let (mut e, socket) = ready_with_dex("disabled", dex);
+    let (socket, _) = reconnect(&mut e, socket, 2000.0);
+    let reads = prepared_now(&mut e)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Http(r) if kind(&r) == "clearinghouseState" => Some(r),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(!reads.is_empty());
+    message(&mut e, socket, 3000.0, &state_frame("", 3000, "BTC", "3"));
+    if dex {
+        message(
+            &mut e,
+            socket,
+            3000.0,
+            &state_frame("xyz", 3000, "xyz:FOO", "2"),
+        );
+    }
+    assert!(e.store().positions_complete());
+    (e, socket, reads)
+}
+fn state_at(time: u64, coin: &str, size: &str) -> String {
+    format!(
+        r#"{{"assetPositions":[{{"position":{{"coin":"{coin}","szi":"{size}","entryPx":"100","positionValue":"200","unrealizedPnl":"0","marginUsed":"20","leverage":{{"type":"cross","value":10}}}}}}],"marginSummary":{{"accountValue":"1000","totalMarginUsed":"20"}},"time":{time}}}"#
+    )
+}
+fn state_frame(dex: &str, time: u64, coin: &str, size: &str) -> String {
+    let state = state_at(time, coin, size);
+    format!(
+        r#"{{"channel":"clearinghouseState","data":{{"user":"x","dex":"{dex}","clearinghouseState":{state}}}}}"#
+    )
+}
+
+#[test]
+fn a_read_older_than_the_stream_list_leaves_positions_complete() {
+    for coin in ["BTC", "UNLISTED"] {
+        let (mut e, _, reads) = overtaken_reads(false);
+        reply(&mut e, &reads[0], 200, &state_at(2000, coin, "2"));
+        assert!(e.store().positions_complete(), "{coin}");
+        assert_eq!(e.store().position("BTC-PERP").unwrap().contracts, 3.0);
+    }
+}
+
+#[test]
+fn an_older_stream_frame_leaves_positions_complete() {
+    for coin in ["BTC", "UNLISTED"] {
+        let (mut e, socket, _) = overtaken_reads(false);
+        message(&mut e, socket, 3100.0, &state_frame("", 2000, coin, "2"));
+        assert!(e.store().positions_complete(), "{coin}");
+        assert_eq!(e.store().position("BTC-PERP").unwrap().contracts, 3.0);
+    }
+}
+
+#[test]
+fn a_newer_list_that_cannot_be_mapped_still_clears_the_proof() {
+    let (mut e, _, reads) = overtaken_reads(false);
+    reply(&mut e, &reads[0], 200, &state_at(4000, "UNLISTED", "2"));
+    assert!(!e.store().positions_complete(), "read");
+    let (mut e, socket, _) = overtaken_reads(false);
+    message(
+        &mut e,
+        socket,
+        4000.0,
+        &state_frame("", 4000, "UNLISTED", "2"),
+    );
+    assert!(!e.store().positions_complete(), "frame");
+}
+
+/// A builder-DEX fill changes no row itself: until a newer list shows it, an older answer must
+/// not leave the list it moved past proven.
+#[test]
+fn an_older_read_after_a_fill_the_list_lacks_still_clears_the_proof() {
+    let (mut e, socket, reads) = overtaken_reads(true);
+    message(
+        &mut e,
+        socket,
+        5000.0,
+        r#"{"channel":"userFills","data":{"fills":[{"coin":"xyz:FOO","side":"B","px":"50","sz":"1","time":5000,"tid":11,"oid":91,"dir":"Open Long","startPosition":"2"}]}}"#,
+    );
+    let read = reads
+        .iter()
+        .find(|r| r.body.as_ref().unwrap().contains("xyz"))
+        .unwrap();
+    reply(&mut e, read, 200, &state_at(2000, "xyz:FOO", "2"));
+    assert!(!e.store().positions_complete());
+    message(
+        &mut e,
+        socket,
+        6000.0,
+        &state_frame("xyz", 6000, "xyz:FOO", "3"),
+    );
+    assert!(e.store().positions_complete());
 }
 
 /// TEAL-933: a list asked for before the stream came back proves nothing about the gap and takes

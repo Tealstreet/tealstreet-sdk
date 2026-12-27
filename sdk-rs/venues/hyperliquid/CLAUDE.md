@@ -141,7 +141,9 @@ A market order is an `Ioc` limit at the 5% price cap, never `Gtc` (TEAL-1057): i
 allows, the venue cancels the rest and nothing rests. A no-match row fails the command with
 `MARKET_UNFILLED`. The venue answers a partial fill as plainly `filled`, so `notice_partial_fill`
 compares `totalSz` with the size sent and raises `order.partially_filled`, which every host shows as a
-warning. An attached bracket keeps its legs at the full size after a partial entry (live 2026-12-22).
+warning. Its fields (`orderId`, `symbol`, `side`, `amount`, `filled`) reach apps as the second argument of
+`warning`; other notices with that code have no fields and stay text alone.
+An attached bracket keeps its legs at the full size after a partial entry (live 2026-12-22).
 The cap is measured from mid (spot) or mark (perps), so a book whose best price is further away
 refuses a market order. `isMarket` triggers carry no `tif` to set.
 
