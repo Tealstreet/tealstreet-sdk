@@ -6162,3 +6162,13 @@ measurement and rounds up to a KiB.
 | kucoinspot | [2928828](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52067641164/job/160995402086) | 2924544 | 2939904 | 11076 | n/a |
 | woo | [3197070](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52067641164/job/160995402129) | 3193856 | 3208192 | 11122 | n/a |
 | combined | [20168347](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52067641164/job/160995401355) | 20148224 | 20178944 | 10597 | n/a |
+
+## 2026-12-27 — Bitget for list places on top of ticker interest (#4740)
+
+At `180ba053`, `keep_places` on top of master's Bitget ticker interest (#4620) puts the family 3,554 B over its
+cap. No other family and not the combined build goes over at that head. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | [3312098](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52096358229/job/161089377700) | 3308544 | 3322880 | 10782 | n/a |
