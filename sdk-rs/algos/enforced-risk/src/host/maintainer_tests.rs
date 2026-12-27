@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::host::fixtures::*;
-use crate::host::telemetry::UNPROTECTED_REPORT_AFTER_MS;
+use crate::host::telemetry::{RecordBody, UNPROTECTED_REPORT_AFTER_MS};
 use crate::settings::MaxLoss;
 use crate::types::OrderExtra;
 use serde_json::{Value, json};
@@ -4555,7 +4555,10 @@ fn a_resident_judges_a_pending_side_only_on_what_it_knows() {
     };
     // unknown is no verdict
     type Unknown = fn(&mut World);
-    let unknowns: [(&str, Unknown); 4] = [
+    let unknowns: [(&str, Unknown); 5] = [
+        ("positions out of date", |world| {
+            world.positions_stale = true;
+        }),
         ("price, costs or positions", |world| {
             *world.pricing.answer.borrow_mut() = Some(Box::new(|_| none_for(Reason::Unknown)));
         }),
@@ -4577,6 +4580,10 @@ fn a_resident_judges_a_pending_side_only_on_what_it_knows() {
         look(&mut world);
         assert!(pending(&world), "{case}");
         assert!(world.sent.is_empty(), "{case}: {:?}", world.sent);
+        if std::mem::take(&mut world.positions_stale) {
+            world.pass();
+            assert!(!pending(&world), "judged on the first current list");
+        }
     }
     // past: excluded, and never taken over once the price recovers
     for reason in [Reason::PastMaxLoss, Reason::NoFit] {
@@ -5106,4 +5113,328 @@ fn several_leftover_coinbase_stops_are_counted_and_the_last_is_named() {
     }
     let perp = closed(true, "BTC_USDC-PERPETUAL");
     assert!(perp.cancelled().len() > 2 && perp.warnings().is_empty());
+}
+
+// TEAL-1099, NX #12522: a positions list that is out of date proves a side neither open nor flat. What it shows is still
+// protected; nothing is loosened, sized down, cancelled or judged from it until a list is current again.
+// Every case runs on both sides: a short is the long mirrored at 60,000.
+const SIDES: [PositionSide; 2] = [PositionSide::Long, PositionSide::Short];
+
+fn at(side: PositionSide, price: f64) -> f64 {
+    match side {
+        PositionSide::Long => price,
+        PositionSide::Short => 120_000.0 - price,
+    }
+}
+
+/// `world`, set up for a long, on `side`.
+fn on_side(mut world: World, side: PositionSide) -> World {
+    if side == PositionSide::Short {
+        let turned = world.orders.iter().map(|o| Order {
+            side: match o.side {
+                OrderSide::Buy => OrderSide::Sell,
+                OrderSide::Sell => OrderSide::Buy,
+            },
+            price: at(side, o.price),
+            ..(**o).clone()
+        });
+        let turned = turned.collect();
+        world.set_orders(turned);
+        for row in &mut world.positions {
+            row.position.side = side;
+        }
+        let price = at(side, world.pricing.price.get());
+        world.pricing.price.set(price);
+    }
+    world
+}
+
+fn pass_side(world: &mut World, side: PositionSide) {
+    let (k, m) = match side {
+        PositionSide::Long => (K.to_owned(), M.to_owned()),
+        PositionSide::Short => (K.replace("long", "short"), M.replace("long", "short")),
+    };
+    world.pass_on(side, &k, &m);
+}
+
+fn out_of_date_world(side: PositionSide, orders: Vec<Order>) -> World {
+    let mut world = World::new();
+    world.set_orders(orders);
+    world.positions_stale = true;
+    on_side(world, side)
+}
+
+fn begin_account_round(world: &mut World) {
+    world.maintainer.begin_account_round(
+        &mut world.state,
+        ACCOUNT,
+        &world.exchange,
+        &world.orders,
+        &world.positions,
+        true,
+        true,
+        true,
+        false,
+        world.positions_stale,
+        &|_, _| false,
+        world.now,
+    );
+    let events = world.maintainer.take_events();
+    world.events.extend(events);
+}
+
+/// A minute of looks: past every settle, hold and backoff a side has.
+fn look_for_a_minute(world: &mut World, side: PositionSide) {
+    for _ in 0..12 {
+        pass_side(world, side);
+        world.advance(5_000.0);
+    }
+}
+
+#[test]
+fn an_out_of_date_positions_list_still_places_a_missing_first_stop_at_once() {
+    for side in SIDES {
+        let mut world = out_of_date_world(side, Vec::new());
+        pass_side(&mut world, side);
+        assert_eq!(world.placed().len(), 1);
+    }
+}
+
+#[test]
+fn an_out_of_date_positions_list_still_moves_a_stop_nearer_and_none_farther() {
+    for side in SIDES {
+        let mut world = out_of_date_world(side, vec![stop("a", 57_000.0)]);
+        world.pricing.price.set(at(side, 58_000.0));
+        pass_side(&mut world, side);
+        assert_eq!(
+            world.amends(),
+            [("a".into(), Some(at(side, 58_000.0)), None)]
+        );
+
+        let mut world = out_of_date_world(side, vec![stop("a", 58_000.0)]);
+        world.pricing.price.set(at(side, 56_000.0));
+        look_for_a_minute(&mut world, side);
+        assert!(world.sent.is_empty(), "{:?}", world.sent);
+        world.positions_stale = false;
+        pass_side(&mut world, side);
+        assert_eq!(
+            world.amends(),
+            [("a".into(), Some(at(side, 56_000.0)), None)]
+        );
+    }
+}
+
+#[test]
+fn an_out_of_date_positions_list_grows_a_stop_and_sizes_none_down() {
+    for side in SIDES {
+        let of = |size: f64| {
+            let mut world = out_of_date_world(side, vec![sized("own", size, 58_000.0)]);
+            world.exchange = "kraken".into();
+            world.pricing.price.set(at(side, 58_000.0));
+            world
+        };
+        let mut world = of(0.5);
+        pass_side(&mut world, side);
+        assert_eq!(world.amends(), [("own".into(), None, Some(1.0))]);
+
+        let mut world = of(2.0);
+        look_for_a_minute(&mut world, side);
+        assert!(world.sent.is_empty(), "{:?}", world.sent);
+        world.positions_stale = false;
+        pass_side(&mut world, side);
+        assert_eq!(world.amends(), [("own".into(), None, Some(1.0))]);
+    }
+}
+
+#[test]
+fn an_out_of_date_positions_list_cancels_no_extra_stop() {
+    for side in SIDES {
+        let mut world = out_of_date_world(
+            side,
+            vec![full("f", 58_000.0), partial("p1", 0.001, 58_000.0)],
+        );
+        world.positions[0] = long(0.002);
+        world.positions[0].position.side = side;
+        look_for_a_minute(&mut world, side);
+        assert!(world.sent.is_empty(), "{:?}", world.sent);
+        world.positions_stale = false;
+        look_for_a_minute(&mut world, side);
+        assert!(world.cancelled().iter().all(|id| id == "p1"));
+        assert!(!world.cancelled().is_empty());
+    }
+}
+
+/// Bitrue's `old` stop of 2 at 57,000 on a position of 2, whose replacement at 58,000 was accepted and never listed.
+fn missed_replacement(side: PositionSide) -> World {
+    let mut world = replacing("bitrue", MaintainerState::default());
+    world.positions = vec![long(2.0)];
+    world.set_orders(vec![sized("old", 2.0, 57_000.0)]);
+    let mut world = on_side(world, side);
+    for _ in 0..4 {
+        pass_side(&mut world, side);
+        world.advance(WHOLE_PENDING_MS + 100.0);
+    }
+    assert_eq!(world.placed(), [(at(side, 58_000.0), 2.0)]);
+    world.clear();
+    world.positions[0] = long(1.0);
+    world.positions[0].position.side = side;
+    world.pricing.price.set(at(side, 58_100.0));
+    world
+}
+
+#[test]
+fn an_out_of_date_positions_list_sizes_no_replacement_down() {
+    for side in SIDES {
+        for (stale, size) in [(true, 2.0), (false, 1.0)] {
+            let mut world = missed_replacement(side);
+            world.positions_stale = stale;
+            pass_side(&mut world, side);
+            assert_eq!(
+                world.placed(),
+                [(at(side, 58_100.0), size)],
+                "stale: {stale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_out_of_date_positions_list_cancels_no_stop_for_a_smaller_one() {
+    for side in SIDES {
+        let mut world = missed_replacement(side);
+        pass_side(&mut world, side);
+        assert_eq!(world.placed(), [(at(side, 58_100.0), 1.0)]);
+        let new = Order {
+            client_order_id: Some("stop".into()),
+            side: world.orders[0].side,
+            ..sized("stop", 1.0, at(side, 58_100.0))
+        };
+        let old = (*world.orders[0]).clone();
+        world.set_orders(vec![old, new]);
+        world.clear();
+        world.positions_stale = true;
+        look_for_a_minute(&mut world, side);
+        assert!(world.sent.is_empty(), "{:?}", world.sent);
+        world.positions_stale = false;
+        pass_side(&mut world, side);
+        assert_eq!(world.cancelled(), ["old"]);
+    }
+}
+
+#[test]
+fn an_out_of_date_positions_list_moves_the_leg_of_a_part_filled_entry_nearer_and_never_farther() {
+    for side in SIDES {
+        let of = |from: f64, to: f64| {
+            let part_filled = Order {
+                filled: 0.0005,
+                remaining: 0.0005,
+                ..entry("e1", Some("tsaslentryaaaaaaaaaaaa"))
+            };
+            let mut world =
+                out_of_date_world(side, vec![part_filled, leg("e1__stop_loss", "e1", from)]);
+            world.positions[0] = long(0.0005);
+            world.positions[0].position.side = side;
+            world.pricing.price.set(at(side, to));
+            world
+        };
+        let moved = |world: &World| {
+            let legs = world
+                .amends()
+                .into_iter()
+                .filter(|(id, ..)| id == "e1__stop_loss");
+            legs.map(|(_, price, _)| price).collect::<Vec<_>>()
+        };
+        let mut world = of(57_000.0, 58_000.0);
+        pass_side(&mut world, side);
+        assert_eq!(moved(&world), [Some(at(side, 58_000.0))]);
+
+        let mut world = of(58_000.0, 56_000.0);
+        look_for_a_minute(&mut world, side);
+        assert!(moved(&world).is_empty(), "{:?}", world.sent);
+        world.positions_stale = false;
+        pass_side(&mut world, side);
+        assert_eq!(moved(&world), [Some(at(side, 56_000.0))]);
+    }
+}
+
+// TEAL-1099: no window opens for a position only an out-of-date list shows, so the log says once that it has no stop,
+// and once that the list is current again
+#[test]
+fn a_position_with_no_stop_on_an_out_of_date_list_is_logged_once() {
+    for side in SIDES {
+        let logged = |world: &World| {
+            let events = world.events.iter().filter_map(|event| match event {
+                Event::Record(record) => Some(&record.body),
+                _ => None,
+            });
+            let of = |body: &RecordBody| match body {
+                RecordBody::Lifecycle { event, .. } => Some(*event),
+                _ => None,
+            };
+            let ours = [
+                LifecycleEvent::NoStopOnStaleList,
+                LifecycleEvent::PositionsCurrent,
+            ];
+            let said = events.filter_map(of);
+            said.filter(|event| ours.contains(event))
+                .collect::<Vec<_>>()
+        };
+        let mut world = out_of_date_world(side, Vec::new());
+        world.venue = Box::new(|_, _| fail("refused"));
+        look_for_a_minute(&mut world, side);
+        assert_eq!(logged(&world), [LifecycleEvent::NoStopOnStaleList]);
+        world.positions_stale = false;
+        for _ in 0..2 {
+            begin_account_round(&mut world);
+        }
+        let both = [
+            LifecycleEvent::NoStopOnStaleList,
+            LifecycleEvent::PositionsCurrent,
+        ];
+        assert_eq!(logged(&world), both);
+
+        let mut world = out_of_date_world(side, vec![stop("a", 58_000.0)]);
+        look_for_a_minute(&mut world, side);
+        world.positions_stale = false;
+        begin_account_round(&mut world);
+        assert!(
+            logged(&world).is_empty(),
+            "a side with a stop is never named"
+        );
+    }
+}
+
+// a closed side's stop goes on the first current list, and neither moves nor goes before it
+#[test]
+fn an_out_of_date_positions_list_cancels_no_leftover_until_it_is_current_and_flat() {
+    for side in SIDES {
+        let mut world = on_side(coinbase(resident(), 1.0, &[("own", 1.0, 58_000.0)]), side);
+        pass_side(&mut world, side);
+        world.positions_stale = true;
+        world.pricing.price.set(at(side, 56_000.0));
+        look_for_a_minute(&mut world, side);
+        world.positions = Vec::new();
+        look_for_a_minute(&mut world, side);
+        assert!(wrote(&world).is_empty(), "{:?}", world.sent);
+        world.positions_stale = false;
+        world.pricing.price.set(at(side, 58_000.0)); // the core prices no flat side
+        look_for_a_minute(&mut world, side);
+        assert_eq!(world.cancelled()[0], "own");
+        assert!(world.placed().is_empty());
+    }
+}
+
+// where a stop cannot be amended, what the position grew by is covered at once, and nothing is replaced for less
+#[test]
+fn an_out_of_date_positions_list_covers_a_grown_coinbase_position_and_shrinks_none() {
+    for side in SIDES {
+        let mut grown = on_side(coinbase(resident(), 1.5, &[("a", 1.0, 58_000.0)]), side);
+        grown.positions_stale = true;
+        pass_side(&mut grown, side);
+        assert_eq!(grown.placed(), [(at(side, 58_000.0), 0.5)]);
+        let mut shrunk = on_side(coinbase(resident(), 0.4, &[("a", 1.0, 58_000.0)]), side);
+        shrunk.positions_stale = true;
+        look_for_a_minute(&mut shrunk, side);
+        assert!(wrote(&shrunk).is_empty(), "{:?}", shrunk.sent);
+    }
 }
