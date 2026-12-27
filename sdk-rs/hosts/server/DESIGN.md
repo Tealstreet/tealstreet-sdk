@@ -2013,7 +2013,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   (laddered fills, a chaser or TWAP) may therefore never show one and waits out the 3 s.
   **Cost:** a wait asks twice at most (0 and 1 s), both under one token, so an empty side holds one of
   the engine's 64 token slots (120 s each); a break in the watch adds one more. A refused stop reads
-  again only after its backoff. A read speaks for one watched emptiness: a stop seen on the side, the
+  again only after its backoff, but BloFin's `102114` and a trade that begins on an out-of-date order list ask at once,
+  3 times at most and 3 s apart, under a token of their own (TEAL-1011). A read speaks for one watched emptiness: a stop seen on the side, the
   side flat, or a client that maintained since starts it over. Passes more than 2 s apart read again
   once, and a second such break past 3 s places. Two devices that both send a side's very first stop
   at once are not ordered by any read.

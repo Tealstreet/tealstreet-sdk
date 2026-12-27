@@ -325,6 +325,11 @@ steady minute. The host tells the connection with `note_connection`; without it 
 clock alone. A host that runs no round on every frame runs one when the wait ends
 (`stale_orders_wait_ends`).
 
+**Two things have the orders read at once, whatever else reads them (TEAL-1011):** a trade that begins on an out-of-date
+order list, where the stop shown may be the last trade's, and BloFin's `102114`, which says a stop rests. A host that
+reads orders (`reading_before_first_stop`) gets an `Event::ReadOrders`: 3 at most, 3 s apart, under one `read`, until a
+list read since shows (`ask_wanted_orders`; web: `askWantedOrders`). The stop shown still counts until then.
+
 ### A closed trade's max loss
 
 An open trade's frozen max loss ends when its position closes, so the next trade on that side is priced from its

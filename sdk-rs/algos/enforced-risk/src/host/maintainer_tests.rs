@@ -1112,6 +1112,151 @@ fn blofin_refusing_duplicate_stops() -> World {
     world
 }
 
+/// One look of the host at the account: its round, then the side's pass where the symbol still holds something.
+fn read_round(world: &mut World) {
+    let symbols = world.maintainer.begin_account_round(
+        &mut world.state,
+        ACCOUNT,
+        &world.exchange,
+        &world.orders,
+        &world.positions,
+        true,
+        world.positions_complete,
+        true,
+        world.orders_stale,
+        &|_, _| false,
+        world.now,
+    );
+    if symbols.iter().any(|symbol| symbol == SYMBOL) {
+        world.pass();
+    }
+}
+
+/// A protected long on a host that reads orders, its order list out of date since.
+fn protected_then_stale(venue: &str) -> World {
+    let mut world = World::new();
+    world.exchange = venue.into();
+    world.maintainer = MaintainerState::default().reading_before_first_stop();
+    world.positions = vec![long(1.0)];
+    read_round(&mut world);
+    assert!(reads(&world).is_empty(), "{venue}: its stop is listed");
+    world.orders_stale = true;
+    world.positions = vec![long(2.0)];
+    read_round(&mut world);
+    assert!(reads(&world).is_empty(), "{venue}: more of the same trade");
+    world
+}
+
+// TEAL-1011: the stop an out-of-date list shows may be the last trade's, so a new trade has the orders read at once
+#[test]
+fn a_new_trade_on_an_out_of_date_order_list_has_the_orders_read_at_once() {
+    for venue in ["blofin", "woo", "bybit", "okx", "hyperliquid"] {
+        for reopened_unseen in [false, true] {
+            let mut world = protected_then_stale(venue);
+            if !reopened_unseen {
+                world.positions = Vec::new();
+                read_round(&mut world);
+                assert!(reads(&world).is_empty(), "{venue}: nothing is open");
+            }
+            let mut next = long(1.0);
+            next.position.entry_price += 100.0;
+            world.positions = vec![next];
+            read_round(&mut world);
+            assert_eq!(reads(&world).len(), 1, "{venue}");
+            assert!(world.maintainer.awaits_orders_read());
+            read_round(&mut world);
+            assert_eq!(reads(&world).len(), 1, "{venue}: not on every look");
+        }
+    }
+}
+
+#[test]
+fn a_new_trades_read_is_asked_for_three_times_at_most() {
+    let ask = || {
+        let mut world = protected_then_stale("bybit");
+        world.positions = Vec::new();
+        read_round(&mut world);
+        world.positions = vec![long(1.0)];
+        read_round(&mut world);
+        world
+    };
+    let mut world = ask();
+    for _ in 0..60 {
+        world.advance(1_000.0);
+        read_round(&mut world);
+    }
+    let asked = reads(&world);
+    assert_eq!(asked.len(), 3);
+    assert!(
+        asked.iter().all(|read| *read == asked[0]),
+        "one read, asked again"
+    );
+    assert!(!world.maintainer.awaits_orders_read());
+
+    // a current list, a read that covers, and a venue that can prove none each end it
+    type End = fn(&mut World);
+    let ends: [(&str, End); 3] = [
+        ("current", |world| world.orders_stale = false),
+        ("covered", |world| {
+            world.orders_read = Box::new(|_| OrdersRead::Covers)
+        }),
+        ("unprovable", |world| {
+            world.orders_read = Box::new(|_| OrdersRead::Unprovable);
+        }),
+    ];
+    for (case, end) in ends {
+        let mut world = ask();
+        end(&mut world);
+        world.advance(5_000.0);
+        read_round(&mut world);
+        assert_eq!(reads(&world).len(), 1, "{case}");
+        assert!(!world.maintainer.awaits_orders_read(), "{case}");
+    }
+}
+
+// TEAL-1011: BloFin said a stop rests: the orders are read at once, whether the list is out of date or not
+#[test]
+fn blofins_refusal_has_the_orders_read_at_once() {
+    for stale in [false, true] {
+        let mut world = blofin_refusing_duplicate_stops();
+        world.maintainer = MaintainerState::default().reading_before_first_stop();
+        // all but the read the refusal asks for: the first stop's, and the new trade's on an out-of-date list
+        let covered = if stale { 2 } else { 1 };
+        world.orders_read = Box::new(move |read| {
+            if read <= covered {
+                OrdersRead::Covers
+            } else {
+                OrdersRead::Pending
+            }
+        });
+        world.orders_stale = stale;
+        world.positions = vec![long(1.0)];
+        read_round(&mut world);
+        assert_eq!(world.placed().len(), 2, "sent and refused");
+        let asked = reads(&world).len();
+        assert_eq!(reads(&world).last(), Some(&(covered + 1)), "stale {stale}");
+        // a list asked for before the refusal is no answer to it
+        world.orders_read_at = Some(world.now - 1.0);
+        world.advance(3_000.0);
+        read_round(&mut world);
+        assert_eq!(reads(&world).len(), asked + 1, "stale {stale}");
+        world.orders_read_at = Some(world.now);
+        world.advance(3_000.0);
+        read_round(&mut world);
+        assert_eq!(reads(&world).len(), asked + 1, "stale {stale}");
+        assert!(!world.maintainer.awaits_orders_read());
+    }
+}
+
+// The page asks for its own reads: only a host that reads before a first stop is told to
+#[test]
+fn a_host_that_reads_no_orders_is_asked_for_none() {
+    let mut world = protected_then_stale("bybit");
+    world.maintainer = MaintainerState::default();
+    read_round(&mut world);
+    assert!(reads(&world).is_empty());
+}
+
 // TEAL-995 item 2: BloFin keeps refusing while its complete relists never list the blocker.
 // Relisting every 10 s used to resend at each one (31 sends in 300 s).
 #[test]
