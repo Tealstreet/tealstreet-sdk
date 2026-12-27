@@ -80,6 +80,29 @@ pub(super) fn backpack_projection(
         .map_err(|_| invalid())
 }
 
+/// Freeze a COSIGNED init's account address and subkey public key; a proof reply
+/// cannot replace either. Its `key` is the account address.
+pub(super) fn paradex_projection(
+    user: &str,
+    init: &InitPayload,
+) -> Result<safe_cex_crypto::admission::identity::Projection, String> {
+    let account = stark_address(init.paradex_address.as_deref())?;
+    let public = stark_public(init.subkey_address.as_deref())?;
+    if init.exchange_name != "paradex"
+        || init.signing_mode.as_deref() == Some("delegated")
+        || stark_address(Some(&init.key))? != account
+    {
+        return Err(INVALID.into());
+    }
+    let facts = serde_json::json!({
+        "venue": "paradex",
+        "network": if init.testnet == Some(true) { "testnet" } else { "mainnet" },
+        "credential": { "kind": "stark", "account": account, "publicKey": public }
+    });
+    safe_cex_crypto::admission::identity::Projection::from_json(user, &facts.to_string())
+        .map_err(|_| INVALID.into())
+}
+
 /// Lighter keeps its label identity: its registered-key admission owns that read.
 pub(crate) fn enabled(init: &InitPayload) -> bool {
     crate::delegated::enabled(&init.exchange_name)
@@ -119,7 +142,7 @@ fn hex(text: &str, width: usize, padded: bool) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-fn address(text: Option<&str>) -> Result<String, String> {
+pub(super) fn address(text: Option<&str>) -> Result<String, String> {
     let public = PublicKey::new(Family::Ethereum, &hex(text.ok_or(INVALID)?, 20, false)?)
         .map_err(|_| INVALID)?;
     Ok(format!("0x{}", safe_cex_crypto::hex(public.as_bytes())))
@@ -127,7 +150,7 @@ fn address(text: Option<&str>) -> Result<String, String> {
 
 /// Master's Hyperliquid engine read `key` and `vault` with or without `0x`
 /// (`ethereum::get_address`), so identity accepts both spellings; Derive too.
-fn prefixed(text: &str) -> String {
+pub(super) fn prefixed(text: &str) -> String {
     if text.starts_with("0x") || text.starts_with("0X") {
         text.to_owned()
     } else {

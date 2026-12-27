@@ -70,6 +70,8 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_ROUTER_LEASE_ENABLE_GRACE_UNTIL`                                    | unset          | Optional absolute Unix-millisecond deadline for the first enforcement flip only, typically now + 90000; unset or past grants no grace, and restart never extends the deadline                          |
 | `TEALSTREET_ACCESS_TEAM_DOMAIN`                                                 | unset          | Bare `<team>.cloudflareaccess.com` host for release-proof JWT verification; no scheme, port or path                                                                                                    |
 | `TEALSTREET_ACCESS_AUD`                                                         | unset          | Hexadecimal Access application AUD for `/proof/*`; either missing/invalid value disables Access-authenticated proof, heartbeat and interruption-header handling and logs once at startup               |
+| `TEALSTREET_AUTOMATION_DISPATCH_PUBLIC_KEY`                                     | unset          | Base64 of the router Worker's 32-byte Ed25519 automation dispatch key; unset or malformed refuses every `/proof/automation/dispatch` with 503 `unavailable` |
+| `TEALSTREET_FARTHEST_BRACKET_URL`, `TEALSTREET_FARTHEST_BRACKET_TOKEN`          | unset          | The web app's box fold route and this box's bearer (TEAL-837). Unset or invalid refuses every governed automated order opening with `bracketUnacknowledged`; checked at the first one, not at startup. Contract: `docs/plans/callers/teal-837-farthest-bracket-fold.md` |
 | `TEALSTREET_IDLE_RELEASE_TTL_MS`                                                | `20000`        | Idle-release lease in milliseconds; operator drains never expire                                                                                                                                       |
 | `CONNECT_REGION`                                                                | unset          | Region label. Routing uses it for `proxyRegion` defaults; it also appears in `/health` and logs                                                                                                        |
 | `TEALSTREET_RELEASE`                                                            | unset          | Image revision shown in `/health` and as the Sentry `release`; whitespace and placeholder values (`undefined`, `null`, `unknown`) are omitted                                                          |
@@ -83,7 +85,7 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_BOX` | `20` | Positive integer cap on the accounts all `fs:` users hold on the box together |
 | `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP` | `5` | Positive integer cap on the accounts one Flowstack app's users hold on the box |
 | `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_USER` | `2` | Positive integer cap on the accounts one `fs:` user holds on the box, kept below the app cap unless that is 1 |
-| `TEALSTREET_FLOWSTACK_EXCHANGES` | `hyperliquid,hyperliquidspot` | Comma-separated venue ids `fs:` users may open accounts on; an id this server does not host refuses startup |
+| `TEALSTREET_FLOWSTACK_EXCHANGES` | `hyperliquid` | Comma-separated venue ids `fs:` users may open accounts on; an id this server does not host refuses startup |
 | `TEALSTREET_DIAGNOSTIC_BUILD`                                                   | `0`            | `1` enables `diagnostic:server-health` frames for verbose clients                                                                                                                                      |
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md` |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup              |
@@ -202,7 +204,8 @@ blocks or fails a trading path.
 - **WebSocket upgrade:** accepted on `/` and on `/account`.
   - Query parameters: `proxyToken` (alias `token`), `resume`, `resumable=1`.
   - Without a token, the socket is an unauthenticated public-data socket.
-  - An invalid or expired token gets a 401 before the upgrade.
+  - An invalid or expired token gets a 401 before the upgrade. If it names Flowstack as its issuer, the socket opens and closes at once with 1008 `Access token refused` instead, because a browser cannot read a 401. Nothing else is sent or read, no session or account exists, and it counts against the box's connections and Flowstack's share until it is gone. Other tokens keep the 401: Tealstreet's own page takes an open socket as signed in and sends what it held back.
+- **`POST /proof/automation/dispatch`:** the router DO's automation dispatch (TEAL-656, REALTIME_EVENTS_v1 §13.2b). Access-checked like every `/proof/*` route, and the body must also carry the router's Ed25519-signed envelope. It acts only on an existing DELEGATED resident found by owner and account digest and only on the exchange the envelope names, never constructing, reviving or renewing one. Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
 - **Any other request:** 426 if it is not a WebSocket, otherwise 404.
 
 ## Drain and roll
@@ -448,7 +451,8 @@ display/Sentry label and is not an ownership identifier. The router
 must return public 404 for `/lease/*`, as for `/proof/*` and `/admin/*`.
 
 `POST /lease/router-heartbeat` returns
-`{accepted, untracked, checkedAt, enforcing, graceUntil, bootId}` with Unix milliseconds.
+`{accepted, untracked, checkedAt, enforcing, graceUntil, bootId}` with Unix milliseconds,
+plus `openAddresses` for some partner sessions (below).
 `enforcing` is true only with enforcement on and no active explicit enable grace.
 The ACK stays conservative for the whole submitted batch, including users whose
 first heartbeat has already ended the missing-heartbeat exception. Users share
@@ -466,6 +470,28 @@ must force a new heartbeat rather than coalesce with an old ACK. No-proof
 takeover remains disabled by default and must not be enabled until both the box
 and router changes are deployed and re-reviewed. An ACK is not a release proof
 and never replaces the persisted maximum-issued `notAfter` and skew wait.
+
+### Open addresses of partner sessions
+
+A reply to a heartbeat naming one user may also carry `openAddresses`: 1 to 8 lowercase
+Hyperliquid account addresses that partner session has open on this box (`src/accounts/partner_accounts.rs`,
+TEAL-1244). It is absent when there are none, for every user outside partner sessions, and for a
+heartbeat naming several users, since the reply names no user. It says nothing about the lease:
+a router that does not know the field ignores it, and one that does must accept a reply without it.
+The router takes the app name from its own user id.
+
+- **Which accounts:** private mainnet `hyperliquid` and `hyperliquidspot` accounts; one address open
+  on both is listed once. Vaults are not listed.
+- **When:** after the account has loaded its orders and positions, and Hyperliquid's
+  `userRole` ties the proven signing key to the address: the wallet itself, the account its API
+  wallet belongs to, or a sub-account of that account. It stays listed for 60 seconds after the
+  account closes, so a visit shorter than a heartbeat is still seen.
+- **Never on a session or trading path:** each account is checked in its own task, which holds it
+  only weakly. Reads use their own HTTP client, one at a time and at least 10 seconds apart across
+  the box, because they share the box's Hyperliquid request weight with trading reads. No answer,
+  or a key Hyperliquid does not know yet, is asked again after 15 seconds, backing off to 5 minutes,
+  while the account is open. A confirmed result is reused for an hour.
+- **Memory only:** a restart starts empty and refills as accounts load again; the router keeps the history.
 
 A batch contains 1–256 distinct users, user IDs at most 512 bytes,
 and a body at most 256 KiB. Epoch and sequence are positive JS-safe integers.
@@ -665,7 +691,7 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
   - The key that verified the token decides the namespace, never a claim: Flowstack's users are always `fs:<app-slug>:<32 hex>`, and a Tealstreet token naming an `fs:` id is refused.
   - A Flowstack token needs `iss` `https://api.flowstack.build`, an unexpired `exp` and a `userId` of exactly `<app-slug>:<32 hex>`; no other claim is read. `chatHandle`, `builderFeeExempt` and `blofinBrokerId` are ignored, and so are an init's `hyperliquidBuilder` and `okxBrokerId`, so its orders carry the server's own broker codes.
   - `fs:` users are COSIGNED only. A `delegated-key-req`, a DELEGATED init and a DELEGATED resume are each refused with `reason:"delegated_not_offered"` and `transient:false`, before a handover key is offered, and `obtain_with_setup` refuses to install such a key for any caller. The router refuses the init on its own as well.
-  - `fs:` users open accounts only on `TEALSTREET_FLOWSTACK_EXCHANGES`, private and public-only alike. Any other exchange is refused with `reason:"exchange_not_offered"`, `transient:false` and a message naming the supported ones, before a possession proof starts or a slot is taken; `apply-settings` answers with the same message, and `obtain_with_setup` refuses it for any caller. A testnet is the same venue id with `testnet`, so it follows its id.
+  - `fs:` users open accounts only on `TEALSTREET_FLOWSTACK_EXCHANGES`, private and public-only alike. Any other exchange is refused with `reason:"exchange_not_offered"`, `transient:false` and a message naming the supported ones, before a possession proof starts or a slot is taken; `apply-settings` answers with the same message, and `obtain_with_setup` refuses it for any caller. A testnet is the same venue id with `testnet`, so it follows its id. Flowstack accounts use one Hyperliquid account for perps and spot: `hyperliquid` with `enableSpotMarkets`, not `hyperliquidspot`.
   - Neither issuer's token may carry `aud`: the verifier expects none and refuses one.
   - Renewal is the ordinary one: the client reconnects with the renewed token and its resume id, and a resume binds to the user, so a token for another user takes nothing over.
   - `fs:` users together hold at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_BOX` accounts on a box, one app's users at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP`, and one user at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_USER` or one fewer than the app cap, whichever is less but at least 1, so one visitor cannot fill an app's share unless that share is 1 (`src/accounts/flowstack_cap.rs`): live, parked, retained, public-only and in construction. A new one past that gets the resident-limit refusal with `reason:"flowstack-box-limit"`, `"flowstack-app-limit"` or `"flowstack-user-limit"`; the first two are `transient:true`, the user limit `transient:false` because that user must close an account first. Existing accounts rejoin and rebuild. Public-only accounts count because an authenticated one is never shared: it is an engine of its own that loads the venue's markets and opens its public sockets, saving only the private stream and signer. Tealstreet's users are never counted or refused by any of these. A join holds its slot from the start of its possession proof.
@@ -735,7 +761,7 @@ All application messages are JSON text frames of the form `{"t": <type>, "d": <d
 | `sign-res`       | `{id, config?, wsAuthSignature?, error?}`, with `ts` as a sidecar | Goes to the signer (4yjlw0)                                                                                                                                                                                                                                                                                                |
 | `echo-res`       | `{id}`                                                            | Echo RTT sample                                                                                                                                                                                                                                                                                                            |
 | `ping`           | `{accounts?: string[], link?}`                                    | Replies with `pong`. Then reconciles: when `accounts` is nonempty, any server account not in that list is released like a `dispose`                                                                                                                                                                                        |
-| `dispose`        | `{accountName}`                                                   | Requires this socket's admitted label and releases its hold. A DELEGATED account keeps running only for a live DELEGATED holder of another client registration (AGT-79, `DELEGATED_RETENTION.md`). An unadmitted label receives a typed refusal; pending verification and early topics for that label are canceled locally |
+| `dispose`        | `{accountName, signStop?}`                                        | Requires this socket's admitted label and releases its hold. A DELEGATED account keeps running only for a live DELEGATED holder of another client registration (AGT-79, `DELEGATED_RETENTION.md`). An unadmitted label receives a typed refusal; pending verification and early topics for that label are canceled locally |
 | `perf`           | `{level}`                                                         | Legacy compatibility message; use `publishIntervalMs` for connection-local output pacing                                                                                                                                                                                                                                   |
 | `verbose`        | `{enabled}`                                                       | Authenticated sockets only. Diagnostics                                                                                                                                                                                                                                                                                    |
 
@@ -804,6 +830,27 @@ needs the named session's proof in the `resume` frame, as resuming it does. It
 never reaches another user's session or a DELEGATED label. Late replaced-facade disposal is
 already withheld by the worker. The other-registration DELEGATED holder rules
 remain in force.
+
+A COSIGNED page that removes an account may keep its signer for the stop: `dispose`
+with `signStop: true` (TEAL-1102). It gets exactly one answer,
+`msg {op: 'account:stopped', accountName, instanceId, data: {outcome, open}}`:
+
+- `held`: another holder keeps the account, and its algos keep running.
+- `stopped`: the last holder left and the algos have stopped. `open` lists their orders
+  with no confirmed cancel as `{symbol, side, orderId?}`; without `orderId` the
+  placement itself was never confirmed (its answer was lost, and neither its own row nor a complete order read 60 s later has shown what became of it). A
+  cancel is confirmed when the venue accepts it; the server does not wait for the
+  order's own end, so a fill that beats an accepted cancel is not listed.
+- `unknown`: the stop ended without a result, or the algo host was already gone.
+
+Between the two, for at most the algo shutdown deadline (10 s), `SignerLink::begin_stop`
+signs only over that socket and only a cancel a chase or TWAP sends for its own order;
+EXEC, whose cancels can name the user's orders, gets none. `OwnOrdersPort` marks such a command with a `StopCancel` authority, which `sign_under` reads from
+the engine's signing lease; its `sign-req` carries `stopCancel: true`. Everything else
+the account asks for fails as suspended and is never sent. A venue that does not fence
+command writes, or a write signed outside the lease, therefore gets no signature and is
+reported in `open`. Orders the user placed are never cancelled. Without `signStop`
+nothing is answered or signed, as before.
 
 ### Connection-local publication interval
 
@@ -1356,7 +1403,10 @@ Router time is not on this line: the box sees a frame only once the router has
 forwarded it. `/health` `typedOutcomes` counts every typed `order.outcome` and
 `order.actionOutcome` this process handed to a live output (`settled`) and
 those that were `unknown`; the box-wide unknown rate is their ratio since
-`bootId` changed. Box Slack alerting stays deferred, so nothing alerts on it yet.
+`bootId` changed. A chase or TWAP start or edit handed to its job still reads
+`unknown` on the wire (its job reports the outcome), but counts as `dispatched`,
+never `unknown`; an algo receipt that was interrupted, expired or found no host
+stays `unknown` (TEAL-1265). Box Slack alerting stays deferred, so nothing alerts on it yet.
 
 ## Accounts and runtime (fe7lgm)
 
@@ -1562,7 +1612,11 @@ Account construction, from `init`:
 2. Build options JSON for `safe_cex_venues::build_with_signer`:
    - credential refs only;
    - the remote signer's `options_json` (`remoteSigning: true`, `payloadSigner: false`);
-   - `hyperliquidBuilder` validated as in `server.ts`;
+   - `hyperliquidBuilder` with a whole, non-negative fee; an explicit 0 stays 0, and an
+     unusable one is dropped so the engine uses its default (TEAL-927). The account
+     fingerprint leaves out a builder that is the engine's own default (wallet and fee), so an
+     init that names it and one that names none join the same account (TEAL-965). An explicit 0,
+     another fee or another wallet still differs;
    - on OKX venues (`okx`, `okxeu`, `okxdemo`, `okxeudemo`) of a private account, the init's
      optional `okxBrokerId` becomes `extra.okxBrokerId` only when it is 1-16 ASCII
      alphanumerics (a valid OKX `tag`). Anything else, including a non-string, is dropped
@@ -1740,12 +1794,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   what it was), and any other mode clears it. The algo host reads whether any live holder
   maintains, and a count of maintaining holds ever recorded (a held socket that stops standing
   down counts too); any other live holder makes the account the client's. It never takes the TEAL-648 lease.
-- **Not on Coinbase (TEAL-1074, `refuses_stop_amends`).** Its engine refuses every stop amend and US futures do not
-  enforce reduce-only, while the maintainer resizes by amending. So the resident sends nothing there, tells a joiner
-  `client`, and logs why once per account host. A client can place a first stop, but its amends are refused too
-  (TEAL-955, `venues/coinbase/CLAUDE.md`), and with none open nothing places one. This is a defence for later: no
-  client delivers a policy yet, so the resident writes nowhere today. Remove it once the maintainer can resize on
-  Coinbase without an amend.
+- **Not on Coinbase yet (TEAL-1074, `refuses_stop_amends`).** Its engine refuses every stop amend. The maintainer replaces
+  a stop there instead (TEAL-1103), but on US futures the engine counts the old stop against the new one's reduce-only size
+  and refuses it. So the resident sends nothing there, tells a joiner `client`, and logs why once per account host. No
+  client delivers a policy yet, so the resident writes nowhere today. Remove it once a replacement gets through.
 - **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
   `{autoStopWriter: "resident" | "client"}` to live holders, and sends it again to each joiner
   even when it did not change: a joiner is answered as its join is taken, also while a write waits
@@ -1773,12 +1825,14 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   admission, makes admission refuse it (the count rose past the one it carries), and the settle
   starts again from the refusal, with a recheck when it ends (#4464 review J2).
 - **Risk events (TEAL-984).** A stop placement that fails sends `risk.autoStop.failed`
-  `{symbol, side, reason}` (T1 the stop price) through the account's host-notify lane
-  (`AlgoNotify::push_event`, v1 ingest; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
+  `{symbol, side, reason}` (T1 the stop price) over the event link
+  (`AlgoNotify::push_risk`; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
   are closed: `notSent` (the engine proved it unsent), `venueRejected` (refused, no order kept) and
-  `unconfirmed` (no answer, an unreadable one, or one that may have rested: its side is held); the
+  `unconfirmed` (no answer, an unreadable one, one that may have rested, or a stop taken and not listed
+  15 s later: its side is held); the
   set is closed in the events crate (`AUTO_STOP_FAILED_REASONS`, enforced by `validate`). Once per
-  position side, so a retry loop never pushes each attempt. The side is armed again when it holds
+  position side, so a retry loop never pushes each attempt; a stop never listed is told once each
+  ("A stop taken and never listed"). The side is armed again when it holds
   its maintained stop again, whoever placed it: a placement the venue acknowledges, a held placement
   found resting, or an authoritative orders read (loaded, not stale) showing a working loss stop of
   that side the policy owns whose id was not resting when the side alerted (a page that took the
@@ -1824,15 +1878,17 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   refusal, releases it at once. The observed stop gone does so only until it is refuted: once a stop sent
   before its backoff ended is refused again, later ones wait the backoff out, or a view that keeps dropping
   the order would draw a refused stop each time. The backoff lasts until an own whole stop is placed
-  or kept, or the trade ends: it outlives a sized stop, which is kept until a refuted backoff ends. A complete post-refusal relist that lists no
+  or kept, or the trade ends (the hold too, on an out-of-date order list as well, TEAL-1011): it outlives a sized stop, which is kept until a refuted backoff ends. A complete post-refusal relist that lists no
   blocker explains nothing, so it releases only once the backoff has run out, and repeat refusals keep
   growing it (TEAL-995; it used to resend at every relist).
   One refused with the private connection down is tried again once on the reconnect, refuted or not, and
   a refusal then backs off from 10 s again, as on the web (TEAL-1060). Keeping an own whole stop ends the hold.
   A trade closed and reopened between two views is never seen flat, so its position tells the two apart: an entry
-  that moved on a position that did not grow starts the slot clean, and a position that grew, which may be an add,
-  waits until 10 s after the last refusal at most. One reopened at the same entry and no larger still waits the
-  backoff out (TEAL-1063).
+  that moved on a position that did not grow forgets the slot 10 s after the last refusal, and a position that grew,
+  which may be an add, ends its backoff then and still needs a relist, so 10 to 20 s. Neither is sooner, since an
+  entry can move on every update. Forgetting the slot forgets it was refuted too, so an entry that keeps moving beside
+  a view that keeps dropping the order draws up to about two refused stops per 10 s, as on the web. One reopened at
+  the same entry and no larger still waits the backoff out (TEAL-1063).
   Each refusal keeps its warning, with BloFin's reason, up while the side is held. A new read cover
   wakes a held side even if the order rows are unchanged (TEAL-969).
   A placement that is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
@@ -1935,19 +1991,69 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   protective stop on that side is creating, updating or cancelling. **Held sides are checked again
   under the locks (Claude r5):** admission refuses a write whose side another resident on the
   account (a successor built before publication) held after the outside check, rather than
-  overwriting that hold. **No second stop on a reprice (TEAL-898 4):** Hyperliquid and Bitrue
-  reprice by placing the new stop before cancelling the old one (TS `placesBeforeCancel`); the
-  resident's maintainer (`MaintainerState::cancelling_first`) cancels the old stop first and
-  places the new one only once that cancel is answered and the store no longer shows the old stop.
-  The side is unprotected between the two, never doubled. A refused cancel keeps the old stop and
-  places nothing; an unknown one holds the side as above. An untagged placement cut short before
+  overwriting that hold. **The new stop first on a reprice (TEAL-1087,
+  replacing TEAL-898 4):** Hyperliquid, Bitrue and Coinbase reprice by placing the new stop, then
+  cancelling the old one. The resident cancels it only once a current order list shows the side
+  covered without it, at the auto price or at least as near: an accepted answer does not prove a
+  stop rests. Two stops for a moment are chosen over none: Hyperliquid and Bitrue enforce reduce-only,
+  so there the second to trigger opens nothing (Coinbase US futures do not, below). The placement
+  holds the side until its row shows (by id, tag or client id), so while one is unseen nothing else
+  is really sent there. **A stop taken and never listed (TEAL-1087):** the old one stays, and 15 s
+  after the answer the trader is sent `risk.autoStop.failed` (`unconfirmed`), or as its hold ends if that
+  is sooner: once for each such stop, even on a side already told. A hold restored after a restart counts
+  the 15 s from its restore and is told without a price, which the record does not keep; nor does it
+  keep that a stop was told, so a restart can tell one again. The hold ends
+  once an orders read asked for 10 s or more after the answer shows no row of it, so a changed target
+  can be tried: at most `MAX_UNSEEN_REPLACEMENTS` in a row, the last staying held until the side is
+  flat. A placement with no id or tag proves nothing by being absent and stays held. One that shows
+  late and farther is cancelled only while a current list shows others covering the whole position; a
+  closed side's replaced stop only once the side is proven flat. A refused cancel keeps
+  both stops and is retried after 2 s, doubling to 60 s; an unknown one holds the side as above. An untagged placement cut short before
   its answer (its task ended mid-write) is reported as unresolved too; a tagged one is not, since
-  its tag still finds it. The algo port settles the account's pre-dispatch refusals and keeps
+  its tag still finds it. **Coinbase is the exception (TEAL-1103), once the resident may write there:** its engine refuses every
+  stop amend, so a stop is resized that way too. Its US futures do not enforce reduce-only, so a price
+  that crosses both in between can open the opposite position: that short window is chosen over leaving
+  no stop. So there a stop taken and never listed keeps its side held until it shows or the side is
+  flat, never freed by an orders read (TEAL-1087). A refused cancel is sent once
+  more after 1 s, then backs off with both stops resting; the engine proves no orders read, so the new
+  one is never taken back. An unknown cancel holds the side and is never resent. A closed side's own
+  stops are cancelled only if this resident saw it open; after a restart it logs that one is left.
+  Untested on a live account. The algo port settles the account's pre-dispatch refusals and keeps
   partial-effect evidence only for the resident's own commands, each marked for as long as the
   resident awaits its write (answered, refused before it was queued, timed out or drained on a
   rejoin), so no id stays marked for another algo's later command; other algos' answers are
   unchanged. The engine's uncertain-placement fence cannot stand in, since it admits enforced
   reduce-only orders.
+- **A first stop waits on an orders read (TEAL-1002, TEAL-1006).** A store shows a cancel at once
+  but can show the stop that replaced it only after the next orders read (Hyperliquid answers a
+  whole stop with no order id), so another device's place-before-cancel read as a side with no stop
+  and the resident placed a second one. Before it places on an empty side, the maintainer
+  (`MaintainerState::reading_before_first_stop`) asks the engine for a read of the symbol's orders
+  (`RefreshOrdersWithToken`, the page's `requestOrdersRead`) and waits for that read's causal cover
+  (`AlgoStore::orders_read_covers`, projected with the rows). A cover usually lands within one read.
+  **The wait is bounded, as NX #11900's is:** with no cover after 3 s the stop is placed all the same,
+  since a second reduce-only stop is recoverable and a position with none is not. Every other hold
+  still comes first (`Unresolved`, the frame and refusal waits, put-back, ownership, the trader's
+  Full slot). An engine that cannot prove a read (`Venue::refreshes_orders` false; the list is
+  `UNSUPPORTED` in `registry/tests/orders_read_support.rs`) refuses it `Unsupported`: that first stop goes at the next look (0.6 s), and later ones on the symbol at
+  once, as does every one when the OS gives no randomness to name a read. There, and wherever a
+  stop goes without a cover, the two-device race stays open; each is journaled with its reason.
+  **What withdraws a cover:** any later order row change on the symbol, and on a venue that reads
+  the whole account (Hyperliquid) a change on ANY symbol. An account whose rows keep changing
+  (laddered fills, a chaser or TWAP) may therefore never show one and waits out the 3 s.
+  **Cost:** a wait asks twice at most (0 and 1 s), both under one token, so an empty side holds one of
+  the engine's 64 token slots (120 s each); a break in the watch adds one more. A refused stop reads
+  again only after its backoff. A read speaks for one watched emptiness: a stop seen on the side, the
+  side flat, or a client that maintained since starts it over. Passes more than 2 s apart read again
+  once, and a second such break past 3 s places. Two devices that both send a side's very first stop
+  at once are not ordered by any read.
+- **Two notices to clients**, as `warning`s, since they stand their own maintainer down:
+  - *No stop shows.* While the maintainer's warning on an open side stands and no order limits its
+    loss (`limits_loss`: a loss stop, or a closing trigger proven on the loss side of the last
+    price; never a take profit), clients hear why, once, and again only after the side was protected,
+    flat or its warning cleared.
+  - *A second stop may still be open.* A first stop placed because the 3 s wait ran out says so once
+    it is placed. An engine that can never prove a read stays journal-only.
 - **Ownership (TEAL-871).** The resident's crate state is `AutoStopState::resident()`. An id it
   remembers (an answered placement or amend, a shown hold) is scoped to the symbol and side it was
   placed on, so another symbol's or side's order sharing that id (venue ids need not be unique
@@ -1993,7 +2099,7 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   replans at once, on the newer revision when one was delivered (#4464 second review).
   A failed move is tried again without a frame, 2 s after the first failure and doubling to 60 s
   (`Event::RetryAfter`, TEAL-1049), whatever other recheck the side has due. A trade that closes ends
-  the wait.
+  the wait. That other recheck is one a side, kept at the earliest time asked for (TEAL-1086).
   A request already claimed may still reach the wire. On a venue whose command writes the engine
   cannot fence (`Venue::fences_command_writes` false: coinbase, grvt, kraken, kucoin, mexc,
   orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the
@@ -2078,7 +2184,7 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     came, BloFin's stop put back after a take profit's cancel, or a stop already put back before the
     note reads as the trader's, so the resident stands aside. Before the first policy arrives no
     stop is known as the resident's, so what it is told is dropped.
-    Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
+    Orderly, WOO, BloFin, Bitunix and Hyperliquid never adopt a whole stop as an older build's
     (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add a price-based path: a slot stop owned by
     the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,
     `adopt_own_legs_after_fill`), which is how the page knows its own stop after a take profit
@@ -2091,20 +2197,60 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
 - **Unread balance and pending sides (TEAL-1039).** Until the account's balance loads (`loaded.balance`, false
   again after a reset even though the old balance is kept), a side whose max loss is a percentage of it
   is not priced, frozen, placed or moved (`waits_for_balance`, NX's `waitsForBalance`); a fixed max loss or
-  one already frozen for the open trade goes on. The frame that loads the balance wakes a round. A side the
-  turn-on marked `'pending'` in `enforcedRiskAutoStopExcluded` (open then, balance unread) is left alone,
-  balance or not, until a delivery drops the mark or excludes the side, or the side is seen flat. **Only a page
-  judges it (NX #12235):** with none open since the balance loaded, that position keeps no auto stop. Both
-  show as `balanceUnread` unprotected windows. **A mark ends at flat, but only a page saves that:** the resident
-  keeps the marks it saw flat and drops them again from each delivery that still carries them, until one does
-  not or Auto SL is off. That memory goes with a box roll or an account rebuild. The new resident then forgets a mark
-  again if it sees the side flat; a trade already open on it by then reads as the marked one and is left alone
-  until a page judges it or it closes. A loaded balance of no positive, finite amount does not wait: as in NX, it is
-  a max loss of 0.
-- **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
-  chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
-  `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
-  read the wrong balance slice. Each step re-reads the store and rebuilds the book on the engine
+  one already frozen for the open trade goes on. The frame that loads the balance wakes a round. It shows
+  as a `balanceUnread` unprotected window.
+- **Pending sides (TEAL-1043).** A side the turn-on marked `'pending'` in `enforcedRiskAutoStopExcluded` (open
+  then, balance unread) is judged once, by whoever can first: a page (NX #12235, `judgePendingExclusion`), or
+  the resident itself, since no page may be open and a side within its max loss must not go without a
+  stop for that. The rule is the same (`judge_max_loss_alone`): **within** its max loss the resident takes the
+  side over, **past** it the side is the trader's, as a turn-on's exclusion is. **Unknown is no verdict:** until
+  the balance, price and position are all known the side stays pending and untouched, with an open unprotected
+  window (`balanceUnread`, else `unknown`). Each verdict is a journal line. Only a page saves one: the settings go on
+  saying `'pending'`, so the next page to open judges the side too and tells the trader.
+  **The resident's verdict, and a mark's end at flat, stand across deliveries** that still carry the same mark. A
+  delivery with another mark or none is a page's newer word and wins, and Auto SL off ends every one.
+  **Excluded by a page after the resident placed its stop** (the price moved between the two verdicts): that stop
+  stays resting as it is and is the trader's from then on, neither moved nor cancelled, since cancelling it would
+  leave the position with none. **After a box roll or an account rebuild** the verdicts and ended marks are gone
+  (memory only): the new resident judges a side still open anew at the price it finds, and a stop already resting stays either way.
+- **Balance readings (TEAL-1058).** A loaded balance of 0 or below is a reading: as in NX, a max loss of 0.
+  **NaN or infinity is none (TEAL-1058):** it waits as an unread one does and is reported once per spell as
+  `resident_auto_stop.balance_not_finite`, an error line and a Sentry event with the venue only.
+  **Each market is priced from its own margin currency (TEAL-1091),** as in NX (`balance_slice`, NX's
+  `getBalanceSlice`): that currency's total plus unrealised PnL where the venue reports one
+  (`AlgoStore::currency_balances`), else the account's. A currency that is no finite number holds back only its
+  own markets, is reported once per spell of its own (the journal line names it, Sentry never does) and wakes a
+  round when it reads again. An account total that is no finite number holds back only the markets
+  priced from it, as in NX: one whose own currency reads goes on.
+  **A coin with no row** on a venue that does list balances per currency (OKX in single-currency margin) is not
+  read yet: its coin-margined markets wait, with a journal line and no Sentry event, and the row wakes a round.
+  NX waits too (`lacksMarginRow`, TEAL-1132): the account's total is other currencies' money.
+  **A dollar currency with no row** there (its name contains `USD`) is priced from the account's total, as in NX, and so
+  is every market of a venue that lists none. The fallback is one journal line per account and currency, naming the
+  currency and saying it reads the account's total (no amounts), when a round first prices from it; again only after a round saw a row of that currency
+  and it went. A venue that never listed any says nothing. Only markets Auto SL manages, under a percentage
+  max loss, are waited for or reported.
+  **While one is bad or missing** the balances are read again only on a frame that changed a balance
+  (`Change::balance`), a position or an order, on a delivery or a due recheck, never on tickers alone.
+  **A row of 0 is a reading,** a max loss of 0: no stop fits, and a pending side is judged past it and left to the
+  trader, as in NX. An adapter must therefore never publish 0 for a currency it has not read. Phemex does, until each
+  currency's first read, and is safe only while positions arrive with their own currency's balance (TEAL-1133).
+- **A closed trade's max loss (TEAL-1071).** The resident follows each open trade's frozen max loss from the delivery that
+  brings it, then on every positions read and every change of rows, of what is loaded or of the private connection, writer
+  or not, and while a write of its own is out. Only proof that the trade closed ends it, never time (`closed_trade.rs`;
+  the rule and its limits are in the crate's README, "A closed trade's max loss"). After a restart or a handover that is
+  the exchange's answer or the first complete positions list asked for since. It asks with the engine's `readPositions`,
+  one read for all sides, after 15 s doubling to 5 min, only while it is the writer and only where the venue has the
+  read (`fresh_positions`; Bybit has it except on spot); a round never waits for the answer. `Store::positions_requested_at`
+  dates a complete list by the oldest request behind it, so a list built from several reads is never taken for newer than
+  it is. `Store::positions_undated` counts the lists proven over a stream, which have no date. A page may still hold the
+  ended record in its settings, so the resident drops it from each delivery that carries it unchanged. The resident of an
+  account rebuilt on this box takes that over beside the holds (`HeldSides::keep_trades`), with which trades are in
+  doubt. Neither outlives the process. A loaded balance that is no finite number still proves the list was read, as in
+  NX, so a trade that closes meanwhile is over.
+- **Not yet.** `risk.*` events (warnings go to the journal, but for the two notices above), sizing
+  automated openings, running chases/TWAPs in the book, and two store extras the CLI reads
+  (`balance_info`, `contracts_native`). Each step re-reads the store and rebuilds the book on the engine
   thread, and every DELEGATED account runs a task that wakes every 5 s, before any policy
   arrives too. Measured idle (1000 residents, debug build): about 0.08 ms CPU per resident per
   minute.
@@ -2196,6 +2342,14 @@ server by its `callMethod` name, using the same list as LOCAL
   probe and resident; client endpoint JSON and browser overrides are never used.
   Native Bybit-shaped private HMAC startup proves the exact `hyrotrader` name.
   Testnet remains unsupported, with no Bybit origin fallback or network I/O.
+- Tealstreet Demo (`paper`, TEAL-594) runs COSIGNED and DELEGATED like any Bybit-shaped
+  account. Its REST and private socket origins are compiled into the venue
+  (`Variant::Paper`), so a demo key reaches only the paper service, and no other venue
+  resolves to that origin. `routing_plan` ignores the account's saved proxy, tunnel and
+  relay flags, and a testnet flag refuses. It sends no broker header and reads no
+  identity, income or closed-PnL. Its credential scope is its own, apart from Bybit's.
+  A stop or attached leg sends no caller ID, as on Bybit (`bybit_protection`).
+  Its native private startup proves the exact `paper` name.
 
 ## Not in v1 (after cutover)
 

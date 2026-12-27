@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 
 #[path = "delegated_identity_admission.rs"]
@@ -68,6 +70,7 @@ async fn snapshot(session: &mut Session, sent: &mut crate::out::Receiver, label:
     frame(sent, "frame").await
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn two_connections_share_identity_with_their_own_labels_and_registration_ids() {
     let f = fixture().await;
@@ -143,6 +146,7 @@ async fn cosigned_labels_share_identity_and_a_different_key_keeps_the_previous_a
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn one_connection_can_release_one_label_and_keep_the_other() {
     let f = fixture().await;
@@ -176,6 +180,7 @@ async fn one_connection_can_release_one_label_and_keep_the_other() {
     assert_eq!(account.labels(session.socket), ["first"]);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn separately_verified_delegated_keys_with_equal_labels_keep_separate_actors() {
     let f = fixture().await;
@@ -211,6 +216,7 @@ async fn separately_verified_delegated_keys_with_equal_labels_keep_separate_acto
     assert_eq!(f.registry.account_count(), 2);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn parked_aliases_require_fresh_admission_under_the_same_verified_user() {
     let f = fixture().await;
@@ -272,6 +278,7 @@ async fn parked_aliases_require_fresh_admission_under_the_same_verified_user() {
     assert_eq!(f.registry.account_count(), 1);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn apply_settings_rebuilds_the_same_identity_using_the_existing_provider() {
     let f = fixture().await;
@@ -311,6 +318,7 @@ async fn apply_settings_rebuilds_the_same_identity_using_the_existing_provider()
     assert_eq!(f.registry.account_count(), 1);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn apply_settings_refuses_another_key_and_preserves_the_running_account() {
     let f = fixture().await;
@@ -454,16 +462,19 @@ async fn replaced_identity_releases_only_its_label(keep_alias: bool, keep_other:
     assert_eq!(f.registry.account_count(), 0);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn verified_identity_change_releases_the_replaced_registration() {
     replaced_identity_releases_only_its_label(false, false).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn verified_identity_change_preserves_another_alias() {
     replaced_identity_releases_only_its_label(true, false).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn verified_identity_change_preserves_another_holder() {
     replaced_identity_releases_only_its_label(false, true).await;

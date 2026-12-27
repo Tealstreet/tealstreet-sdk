@@ -785,6 +785,7 @@ impl Polymarket {
                         bybit_slippage_tolerance_ticks: None,
                         implied_volatility: None,
                         attached_stop_scope: None,
+                        replaces_order_id: None,
                     };
                     let prepared = self.prepare(cx, options.clone())?;
                     options.amount = prepared.amount;

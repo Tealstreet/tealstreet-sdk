@@ -135,6 +135,15 @@ describe('UiStateHandler', () => {
         expect(mockSetActiveTickerSymbols).toHaveBeenCalledWith(['BTCUSDT', 'SOLUSDT', 'ETHUSDT']);
       });
 
+      it('forwards the ticker interest: a list, an empty list or all, and nothing else', () => {
+        const setTickerInterest = vi.fn();
+        (mockExchange as { setTickerInterest?: unknown }).setTickerInterest = setTickerInterest;
+        for (const tickerInterest of [['BTCUSDT', 7], [], 'all', 'every', undefined])
+          handler.handle({ op: 'ui:state', data: { tickerInterest } });
+        handler.handle({ op: 'ui:state', data: { tickerInterest: 'all', visibleTickers: ['ETHUSDT', 7] } });
+        expect(setTickerInterest.mock.calls).toEqual([[['BTCUSDT']], [[]], ['all'], ['all', ['ETHUSDT']]]);
+      });
+
       it('should not fetch if fetchLeverageOnMarginSymbolChange is false', () => {
         mockMetadata.fetchLeverageOnMarginSymbolChange = false;
         handler = new UiStateHandler(

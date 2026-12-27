@@ -266,6 +266,35 @@ fn documented_leverage_refusal_row_is_rejected_not_unknown() {
     assert_eq!(error.venue_code.as_deref(), Some("59669"));
 }
 
+// docs-v5 "Error Code" (Account). OKX judges the position it holds now, so the
+// same request is refused until the position shrinks or the leverage is lower.
+const POSITION_OVER_LEVERAGE_LIMIT: &str = "High leverage causes current position to exceed the maximum position size limit under this leverage. Adjust the leverage.";
+
+#[test]
+fn leverage_over_the_position_limit_is_rejected_not_unknown() {
+    let envelope = serde_json::json!({
+        "code": "59247",
+        "msg": POSITION_OVER_LEVERAGE_LIMIT,
+        "data": [],
+    });
+    let mut row: serde_json::Value = serde_json::from_str(REFUSAL).unwrap();
+    row["data"][0]["sCode"] = "59247".into();
+    row["data"][0]["sMsg"] = POSITION_OVER_LEVERAGE_LIMIT.into();
+    for response in [envelope, row] {
+        let error = refusal(set_leverage(), &response.to_string());
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Rejected),
+            "{error:?}"
+        );
+        assert_eq!(error.venue_code.as_deref(), Some("59247"));
+        assert!(
+            error.message.contains(POSITION_OVER_LEVERAGE_LIMIT),
+            "{error:?}"
+        );
+    }
+}
+
 #[test]
 fn unconfirmed_leverage_names_leverage_and_rereads_it() {
     let mut engine = trading_engine();

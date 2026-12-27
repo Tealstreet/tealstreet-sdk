@@ -141,7 +141,7 @@ function armWhen(symbol = 'BTCUSDT') {
     symbol,
     account: 'main',
     resolveExchange: () => null,
-    condition: { check: () => false, describe: 'price >= 99999' },
+    condition: { check: () => false, describe: 'price >= 99999', resolveMarkets: () => {} },
     run: async () => undefined,
   });
 }
