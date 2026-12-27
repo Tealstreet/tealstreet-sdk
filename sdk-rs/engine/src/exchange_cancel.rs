@@ -8,7 +8,7 @@ use crate::Cx;
 use crate::engine::CoreCx;
 use crate::error::{ErrorCause, VenueError};
 use crate::log::{Level, LogEvent, Value, code};
-use crate::model::{Order, OrderIdentityReceipt, OrderSide, OrderType};
+use crate::model::{Order, OrderIdentityReceipt, OrderSide};
 use crate::{Command, CommandId};
 
 /// The field that marks an `order.rejected` event as an exchange cancel; its value is

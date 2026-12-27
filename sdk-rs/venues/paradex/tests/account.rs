@@ -1833,7 +1833,10 @@ fn order_decisions(
                 if event.code == safe_cex_engine::log::code::ORDER_ACCEPTED
                     || event.code == safe_cex_engine::log::code::ORDER_REJECTED =>
             {
-                Some((event.code, event.fields.clone()))
+                // What a host waiting on the placement reads.
+                let mut fields = event.fields.clone();
+                fields.retain(|(name, _)| matches!(*name, "orderId" | "orderType" | "filled"));
+                Some((event.code, fields))
             }
             _ => None,
         })
@@ -1861,7 +1864,11 @@ fn every_order_decision_names_its_order_and_an_undecided_row_reports_none() {
     let accepted = vec![(ORDER_ACCEPTED, vec![id.clone()])];
     let refused = vec![(
         ORDER_REJECTED,
-        vec![id.clone(), ("orderType", "limit".into())],
+        vec![
+            id.clone(),
+            ("orderType", "limit".into()),
+            ("filled", 0.0.into()),
+        ],
     )];
     for (status, reason, remaining, expected) in [
         ("NEW", "", "2", vec![]),
