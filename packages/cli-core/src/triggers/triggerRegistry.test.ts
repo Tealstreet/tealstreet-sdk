@@ -16,6 +16,7 @@ const exchange = { name: 'bybit', store: {} } as unknown as ExchangeLike;
 const condition = (satisfied: () => boolean): ParsedCondition => ({
   check: () => satisfied(),
   describe: 'price >= 100',
+  resolveMarkets: () => {},
 });
 
 const arm = (over: Partial<Parameters<typeof armTrigger>[0]> = {}) =>
