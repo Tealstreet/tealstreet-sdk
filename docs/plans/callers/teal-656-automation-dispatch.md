@@ -159,6 +159,8 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
    (`draining`).
    A shutdown waits for an order already sent, within its own limit, and reports the result; a later
    close leg is `refused`/`notSent`, and an action the host never started is `draining`. A chase start rechecks the deadline, the resident key and the account's owner.
+   Close legs are independent: each goes out after the last one's answer. On a venue that decides
+   after its answer (Paradex) they then share one wait of at most 5 s for every decision (TEAL-1287).
    A chase is capped at its planning quote; it then reprices a fixed size, so its notional
    follows the market.
 

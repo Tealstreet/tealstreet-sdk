@@ -72,17 +72,8 @@ impl AccountPort for OwnOrdersPort {
         self.0.next_command_id()
     }
     fn command(&self, command: Command) -> CommandFuture {
-        if matches!(command, Command::PlaceOrders { .. }) {
-            self.0.own_orders.drop_settled(&self.0.store());
-        }
-        let settle = self.0.own_orders.watch(&command);
-        let authority = self.stop_cancel_authority(&command);
-        let sent = self.0.dispatch_command(command, false, authority, None);
-        Box::pin(async move {
-            let result = sent.await;
-            settle.settled(&result);
-            result
-        })
+        let (answer, audit) = self.hand_off(command);
+        audited(answer, audit)
     }
     fn command_with_authority(
         &self,
@@ -92,7 +83,8 @@ impl AccountPort for OwnOrdersPort {
         self.0.command_with_authority(command, authority)
     }
     fn place(&self, command: Command) -> CommandFuture {
-        self.0.once_decided(self.command(command))
+        let (answer, audit) = self.hand_off(command);
+        audited(self.0.once_decided(answer), audit)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.0.capabilities()
@@ -103,6 +95,23 @@ impl AccountPort for OwnOrdersPort {
 }
 
 impl OwnOrdersPort {
+    fn hand_off(&self, command: Command) -> (CommandFuture, Option<AuditLine>) {
+        if matches!(command, Command::PlaceOrders { .. }) {
+            self.0.own_orders.drop_settled(&self.0.store());
+        }
+        let settle = self.0.own_orders.watch(&command);
+        let authority = self.stop_cancel_authority(&command);
+        let extra = serde_json::Map::new();
+        let (sent, audit) = self
+            .0
+            .hand_off(command, false, authority, None, ALGO_ORIGIN, extra);
+        let answer: CommandFuture = Box::pin(async move {
+            let result = sent.await;
+            settle.settled(&result);
+            result
+        });
+        (answer, audit)
+    }
     fn stop_cancel_authority(
         &self,
         command: &Command,

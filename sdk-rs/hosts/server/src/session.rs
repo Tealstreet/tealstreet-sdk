@@ -4251,7 +4251,12 @@ fn notice_to_msg(
     match (kind, waiting) {
         ("done", Some(mut pending)) => {
             if let Some(audit) = pending.audit.as_mut() {
-                audit.stages.responded = Some(std::time::Instant::now());
+                let now = Some(std::time::Instant::now());
+                if audit.stages.responded.is_none() {
+                    audit.stages.responded = now;
+                } else {
+                    audit.stages.decided = now;
+                }
             }
             let outcome = match (
                 notice.get("result").and_then(Value::as_str),

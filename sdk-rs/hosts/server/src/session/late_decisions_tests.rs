@@ -202,3 +202,85 @@ async fn other_venues_answer_at_once() {
     let frames = client.hears(answer(1, &["a"]));
     assert_eq!(outcome(&frames)["outcome"], "placed");
 }
+
+/// A market order that filled in part and was then refused.
+fn partly_filled(id: &str, message: &str) -> Value {
+    let mut notice = refused(id, message);
+    notice["fields"]["filled"] = json!(0.5);
+    notice
+}
+
+/// The error texts the client is shown beside its receipts.
+fn errors(frames: &[(String, Value)]) -> Vec<&Value> {
+    frames
+        .iter()
+        .filter(|(op, _)| op == "error")
+        .map(|(_, data)| &data[0])
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_after_a_partial_fill_is_still_told() {
+    for refusal_first in [false, true] {
+        let mut client = Client::placing("paradex", vec![intent(0)]);
+        let mut notices = [
+            answer(1, &["a"]),
+            partly_filled("a", "the rest was refused"),
+        ];
+        if refusal_first {
+            notices.reverse();
+        }
+        let frames: Vec<_> = notices
+            .into_iter()
+            .flat_map(|notice| client.hears(notice))
+            .collect();
+        assert_eq!(outcome(&frames)["outcome"], "placed", "{frames:?}");
+        assert_eq!(errors(&frames), ["the rest was refused"], "{frames:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_order_of_a_batch_keeps_its_own_refusal() {
+    let place = methods::Reply::Action {
+        kind: "place",
+        seq: 1,
+        unit: false,
+        idless_protection: false,
+    };
+    let mut client = Client::placing("paradex", vec![place]);
+    client.hears(answer(1, &["a", "b"]));
+    client.hears(partly_filled("a", "the rest was refused"));
+    let frames = client.hears(refused("b", "no margin"));
+    let told = outcome(&frames)["error"]["message"].as_str().unwrap();
+    assert!(told.contains("no margin"), "{told}");
+    assert_eq!(errors(&frames), ["the rest was refused"], "{frames:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_audit_stamps_the_answer_and_the_decision_apart() {
+    let mut client = Client::placing("paradex", vec![intent(0)]);
+    client.pending.lock().unwrap().get_mut(&1).unwrap().audit = Some(Audit {
+        who: crate::audit::Who {
+            user: "u".into(),
+            account: "acct".into(),
+            venue: "paradex".into(),
+        },
+        origin: "test".into(),
+        fields: serde_json::Map::new(),
+        stages: Default::default(),
+    });
+    client.hears(answer(1, &["a"]));
+    let stages = client.pending.lock().unwrap()[&1]
+        .audit
+        .as_ref()
+        .unwrap()
+        .stages;
+    assert!(stages.responded.is_some() && stages.decided.is_none());
+    crate::audit::CAPTURED.with(|lines| *lines.borrow_mut() = Some(Vec::new()));
+    client.hears(taken("a"));
+    let lines = crate::audit::CAPTURED.with(|lines| lines.borrow_mut().take().unwrap());
+    let line: Value = serde_json::from_str(&lines[0]).unwrap();
+    // The answer is the first stamp here, so it is the origin of the others.
+    assert_eq!(line["stages_us"]["responded"], 0, "{line}");
+    assert!(line["stages_us"]["decided"].is_u64(), "{line}");
+}

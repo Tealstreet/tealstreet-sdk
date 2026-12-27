@@ -566,7 +566,9 @@ TWAP slices, chase orders and DELEGATED placements are sent from Rust, where tha
 run, so `safe_cex_algos::decisions` holds them by the same rules and the same 5 seconds
 (TEAL-1287), on Paradex. An algo places through `AlgoCx::place`; a DELEGATED client's answer is
 held in the server's `session/late_decisions.rs`, which also drops the separate error for a
-refusal the receipt tells. A slice refused late counts as not traded, one never decided halts the
+refusal the receipt tells; one for an order that filled in part is still sent. An automation's
+orders are independent, so all are sent first and then share one wait (`run_automation_orders`).
+Audit lines of all of these record the decided result. A slice refused late counts as not traded, one never decided halts the
 TWAP as unknown, and a chase stops with the venue's reason or prices a post-only refusal again.
 Exec's own orders and Auto SL's writes do not wait. Change both files together. The Cargo feature
 `late-decisions` keeps the code out of every other venue's WASM.

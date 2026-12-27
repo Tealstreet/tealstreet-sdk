@@ -86,6 +86,13 @@ impl DecisionLog {
         true
     }
 
+    /// Whether [`result`](Self::result) tells this order as refused; one that filled in part is not.
+    pub fn refused(&self, id: &str) -> bool {
+        self.seen
+            .iter()
+            .any(|decision| decision.id == id && decision.refusal.is_some())
+    }
+
     /// What `ids`, from a placement's answer, came to: `None` while one has no decision and the wait
     /// is not `over`, `Ok` when the answer stands. `failure` is the answer's own error, if any.
     pub fn result(
@@ -184,7 +191,12 @@ impl Decisions {
     /// The placement `sent` once the venue has taken or refused each order it answered with, or
     /// [`DECISION_WAIT_MS`] after that answer.
     pub async fn decided(&self, sent: CommandFuture) -> Result<String, VenueError> {
-        let answer = sent.await;
+        self.confirm(sent.await).await
+    }
+
+    /// `answer`, already here, once each of its orders is decided or [`DECISION_WAIT_MS`] from now.
+    /// Several polled together share one wait.
+    pub async fn confirm(&self, answer: Result<String, VenueError>) -> Result<String, VenueError> {
         let (ids, failure) = match &answer {
             Ok(ids) => (serde_json::from_str(ids).unwrap_or_default(), None),
             Err(error) => (

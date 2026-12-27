@@ -61,6 +61,15 @@ impl LateDecisions {
                 _ => notice_to_msg(out, name, &notice, pending),
             }
         } else if let Some((command, ids)) = placement_answer(&notice, pending) {
+            // The venue's answer, stamped now: the decision is a later stage of its own.
+            if let Some(audit) = pending
+                .lock()
+                .unwrap()
+                .get_mut(&command)
+                .and_then(|waiting| waiting.audit.as_mut())
+            {
+                audit.stages.responded = Some(std::time::Instant::now());
+            }
             self.held.push(Held {
                 command,
                 ids,
@@ -94,7 +103,9 @@ impl LateDecisions {
                     json!({"type": "done", "command": held.command, "error": error.message, "detail": error})
                 }
             };
-            self.refusals.retain(|(id, _)| !held.ids.contains(id));
+            // Only a refusal the receipt tells is dropped: a partly filled order reads as placed.
+            self.refusals
+                .retain(|(id, _)| !(held.ids.contains(id) && self.log.refused(id)));
             notice_to_msg(out, name, &notice, pending);
         }
         if !self.refusals.is_empty() && !self.is_open(pending) {
