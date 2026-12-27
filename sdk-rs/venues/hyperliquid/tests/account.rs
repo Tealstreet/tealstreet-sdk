@@ -351,6 +351,51 @@ fn same_millisecond_partial_executions_both_update_position() {
     assert_eq!(fill_count(e.take_frame(2000.0).unwrap()), 2);
 }
 
+/// TEAL-1263: a fill moved its coin to the end, and the next account update moved it back.
+#[test]
+fn fills_and_account_updates_leave_positions_where_they_were() {
+    let (mut e, s) = ready("disabled");
+    let account = |time: u32, coins: &[(&str, &str)]| {
+        let rows: Vec<_> = coins
+            .iter()
+            .map(|(coin, size)| {
+                format!(
+                    r#"{{"position":{{"coin":"{coin}","szi":"{size}","entryPx":"100","positionValue":"200","unrealizedPnl":"0","marginUsed":"20","leverage":{{"type":"cross","value":10}}}}}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"channel":"clearinghouseState","data":{{"user":"x","dex":"","clearinghouseState":{{"assetPositions":[{}],"marginSummary":{{"accountValue":"1000","totalMarginUsed":"40"}},"time":{time}}}}}}}"#,
+            rows.join(",")
+        )
+    };
+    let fill = |time: u32, coin: &str, start: &str| {
+        format!(
+            r#"{{"channel":"userFills","data":{{"fills":[{{"coin":"{coin}","side":"B","px":"100","sz":"1","time":{time},"tid":{time},"oid":99,"startPosition":"{start}"}}]}}}}"#
+        )
+    };
+    let updates = [
+        account(2000, &[("BTC", "2"), ("ETH", "2")]),
+        fill(3000, "BTC", "2"),
+        account(4000, &[("BTC", "3"), ("ETH", "2")]),
+        account(5000, &[("ETH", "2"), ("BTC", "3")]),
+        fill(6000, "ETH", "2"),
+        fill(7000, "BTC", "3"),
+        account(8000, &[("ETH", "3"), ("BTC", "4")]),
+    ];
+    for (step, update) in updates.iter().enumerate() {
+        message(&mut e, s, 2000.0 + 1000.0 * step as f64, update);
+        let held: Vec<_> = e
+            .store()
+            .positions()
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(held, ["BTC-PERP", "ETH-PERP"], "after update {step}");
+    }
+    assert_eq!(e.store().positions()[0].contracts, 4.0);
+}
+
 #[test]
 fn delayed_hip3_state_preserves_position_after_newer_fill() {
     let (mut e, s) = ready_with_dex("disabled", true);
