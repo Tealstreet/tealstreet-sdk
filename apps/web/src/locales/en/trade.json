@@ -3335,6 +3335,8 @@
     "enforced-risk-runtime-auto-past-max-loss-entry": "Not sent. This trade already uses all of its max loss: the stop can’t sit nearer than the resting entry at {{price}}. Cancelling or reducing that entry makes room, and reducing or closing still works.",
     "enforced-risk-runtime-auto-no-fit-market": "Not sent. To keep this trade within its max loss with even the smallest size of this order, the stop would have to cross the market at {{price}}.",
     "enforced-risk-runtime-auto-no-fit-entry": "Not sent. The stop can’t sit nearer than the entry at {{price}}, and even there the smallest size of this order takes this trade past its max loss. Cancelling that entry or moving it nearer the market makes room.",
+    "enforced-risk-runtime-own-stop-wrong-side": "Not sent. Your stop loss is on the wrong side of the entry price, so it doesn't protect this trade.",
+    "enforced-risk-runtime-algo-refused": "Not started. A {{kind}} can't carry a stop loss, so an opening {{kind}} needs auto stop loss, or a position whose stops already cover it. A reduce-only {{kind}} still starts.",
     "enforced-risk-precheck-auto-no-fit-distance": "A new entry won’t send: even one more lot would put the stop closer than {{percent}}% from price.",
     "enforced-risk-precheck-auto-liquidation": "A new entry won’t send: with one more lot, the max-loss stop would sit past liquidation. Lower the leverage to add.",
     "enforced-risk-precheck-over-risked": "A new entry won’t send: this trade already risks more than your max loss.",
