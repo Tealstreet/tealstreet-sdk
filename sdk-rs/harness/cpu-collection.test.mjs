@@ -176,6 +176,14 @@ test('combined mode seals actual node module without family CI manifest or ignor
   const state = prepareCollection({ ...options, mode: 'combined' }); assert.equal(state.mode, 'combined');
 });
 
+test('TEAL-1206: an approved run seals and records attempt 2', t => {
+  const options = fixture(t); options.run.run_attempt = options.job.run_attempt = 2;
+  assert.throws(() => prepareCollection(options), /not from the measurable attempt/);
+  const state = prepareCollection({ ...options, attempt: 2 });
+  assert.equal(state.run.run_attempt, 2); assert.equal(state.job.run_attempt, 2);
+  assert.ok(state.claims.every(claim => claim.attempt === 2));
+});
+
 test('metadata and output collisions fail before producing a claim', t => {
   for (const mutation of [options => { options.run.run_attempt = 2; }, options => { options.job.runner_id = 0; }, options => { options.job.head_sha = '0'.repeat(40); }, options => { options.destination = options.root; }]) {
     const options = fixture(t); mutation(options); assert.throws(() => prepareCollection(options));

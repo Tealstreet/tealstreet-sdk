@@ -2261,9 +2261,7 @@ impl BybitLinear {
             return;
         }
         if self.variant.is_spot() {
-            cx.store.set_positions(Vec::new());
-            // A spot account holds no derivative positions: its empty table is complete.
-            cx.store.reconcile_positions(true);
+            cx.store.set_no_positions();
             return;
         }
         if self.account.positions.is_some() {
@@ -2538,7 +2536,7 @@ impl BybitLinear {
         }
         let recently_open = self.account.last_open_position_at > 0.0
             && now - self.account.last_open_position_at < POSITION_READ_TAIL_MS;
-        if reconcile || recently_open {
+        if reconcile || recently_open || cx.store.loaded().positions_stale {
             self.fetch_positions(cx);
         }
         if reconcile {
@@ -4284,12 +4282,19 @@ impl BybitLinear {
             .all(|c| self.positions_loaded.contains(c))
         {
             cx.store.set_positions(cx.store.positions().to_vec());
-            cx.store.reconcile_positions(
+            let account: Vec<_> = self
+                .required_categories()
+                .into_iter()
+                .map(Category::as_str)
+                .collect();
+            cx.store.reconcile_positions_part(
                 !self.option_degraded
                     && self
                         .categories()
                         .iter()
                         .all(|c| self.positions_clean.contains(c)),
+                self.category.as_str(),
+                &account,
             );
         }
         // A REST wallet read sent with this read and landing while it was out saw

@@ -1257,7 +1257,12 @@ impl Backpack {
                 }
             });
             if d.q != 0.0 || d.n != 0.0 {
-                let leverage = if d.f > 0.0 { (1.0 / d.f).round() } else { 1.0 };
+                // Leverage can be fractional; two decimals drop the fraction's own rounding.
+                let leverage = if d.f > 0.0 {
+                    (100.0 / d.f).round() / 100.0
+                } else {
+                    1.0
+                };
                 cx.store.update_setting(&d.s, |s| {
                     s.leverage = leverage;
                     s.margin_type = Some(MarginType::Cross);

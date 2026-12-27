@@ -6,8 +6,11 @@
 //! size as `TradingBaseCommand.parseSizeAndConvertIfUsd` does, and checks the allowlist, the
 //! size cap and the enforced-risk interim in that order (§13.5) before the typed placement.
 //! Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
+use crate::symbols::UnnamedMarket;
 use base64::Engine as _;
-use safe_cex_engine::model::{Balance, Market, Position, PositionSide, Ticker};
+use safe_cex_engine::model::{
+    Balance, InstrumentClassification, Market, Position, PositionSide, Ticker,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -24,6 +27,8 @@ const ID_MAX: usize = 128;
 /// The router's symbol length. An action may also hold the `|` of a Hyperliquid builder market
 /// (`XYZ|TSLA-PERP`): the router writes the user's mapped market there as the account lists it.
 const SYMBOL_MAX: usize = 40;
+/// How many markets a symbol refusal names (`tealstreet_events::v1::MAX_SYMBOL_CHOICES`).
+const CHOICES_MAX: usize = tealstreet_events::v1::MAX_SYMBOL_CHOICES;
 
 /// Why a dispatch did nothing. The wire names are closed; hosts word them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +44,14 @@ pub enum Reason {
     NoSession,
     AccountNotFound,
     NotLoaded,
+    /// Nothing fits; the refusal names the closest markets, when there are any.
     NoMarket,
+    /// The symbol names a stock exchange and the account has no market marked as that stock.
+    NoStockMarket,
+    /// Several of the account's markets fit equally well; the refusal names them.
+    AmbiguousSymbol,
+    /// The coin is listed only in another contract multiple (`PEPE` / `1000PEPE`).
+    ContractMultiplier,
     SymbolNotAllowed,
     OverSizeCap,
     /// A size or price the resident cannot read now (no ticker, balance or position size).
@@ -69,6 +81,9 @@ impl Reason {
             Self::AccountNotFound => "accountNotFound",
             Self::NotLoaded => "notLoaded",
             Self::NoMarket => "noMarket",
+            Self::NoStockMarket => "noStockMarket",
+            Self::AmbiguousSymbol => "ambiguousSymbol",
+            Self::ContractMultiplier => "contractMultiplier",
             Self::SymbolNotAllowed => "symbolNotAllowed",
             Self::OverSizeCap => "overSizeCap",
             Self::SizeUnavailable => "sizeUnavailable",
@@ -88,7 +103,12 @@ impl Reason {
         match self {
             Self::NoSession => "This account isn't running in the cloud",
             Self::AccountNotFound => "This account isn't running in the cloud under that name",
-            Self::NoMarket => "This account has no market with exactly that symbol",
+            Self::NoMarket => "This account has no market that fits that symbol",
+            Self::NoStockMarket => "This account has no market marked as that stock",
+            Self::AmbiguousSymbol => "Several markets of this account fit that symbol equally well",
+            Self::ContractMultiplier => {
+                "This account lists that coin only with another contract multiplier"
+            }
             Self::SymbolNotAllowed => "This automation isn't allowed to trade that market",
             Self::OverSizeCap => "The order is larger than this automation's size cap",
             Self::RiskPolicyStale => "Enforced risk settings haven't reached the cloud yet",
@@ -523,6 +543,8 @@ pub async fn admit_governed(
 pub struct View<'a> {
     pub venue: &'a str,
     pub markets: &'a [Market],
+    /// What the venue marks its markets as, by market index (`Store::instrument_classifications`).
+    pub labels: &'a [InstrumentClassification],
     pub tickers: &'a [Ticker],
     pub positions: &'a [Position],
     pub balance: Option<&'a Balance>,
@@ -577,6 +599,8 @@ pub struct Refusal {
     pub reason: Reason,
     pub symbol_input: Option<String>,
     pub market: Option<Resolved>,
+    /// With `NoMarket`, `AmbiguousSymbol` and `ContractMultiplier`: the markets it names, capped.
+    pub choices: Vec<String>,
 }
 
 /// Resolves, sizes and limits one action (§13.5 order: market, allowlist, size, cap).
@@ -594,6 +618,7 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
         reason,
         symbol_input: input.clone(),
         market: market.cloned(),
+        choices: Vec::new(),
     };
     if !view.markets_loaded {
         return Err(refuse(Reason::NotLoaded, None));
@@ -606,10 +631,22 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
     };
     let resolved = match &input {
         Some(input) => {
-            // Nobody is there to correct a guess, so the symbol names its market or none.
+            // Nobody is there to correct a guess, so several that fit are refused by name.
             let (market, step) =
-                crate::symbols::named_account_market(input, view.venue, view.markets)
-                    .ok_or_else(|| refuse(Reason::NoMarket, None))?;
+                crate::symbols::named_account_market(input, view.venue, view.markets, view.labels)
+                    .map_err(|unnamed| {
+                        let (reason, markets) = match unnamed {
+                            UnnamedMarket::NoMarket(near) => (Reason::NoMarket, near),
+                            UnnamedMarket::NoStockMarket => (Reason::NoStockMarket, Vec::new()),
+                            UnnamedMarket::Ambiguous(fit) => (Reason::AmbiguousSymbol, fit),
+                            UnnamedMarket::Multiplier(fit) => (Reason::ContractMultiplier, fit),
+                        };
+                        let named = markets.iter().take(CHOICES_MAX);
+                        Refusal {
+                            choices: named.map(|market| market.symbol.clone()).collect(),
+                            ..refuse(reason, None)
+                        }
+                    })?;
             let resolved = Resolved {
                 symbol: market.symbol.clone(),
                 step,
@@ -1151,6 +1188,8 @@ pub struct Receipt<'a> {
     pub dispatch: &'a Dispatch,
     pub symbol_input: Option<&'a str>,
     pub market: Option<&'a Resolved>,
+    /// The markets a symbol refusal names (`Refusal::choices`).
+    pub choices: &'a [String],
 }
 
 impl Receipt<'_> {
@@ -1178,6 +1217,9 @@ impl Receipt<'_> {
         });
         if reason == Reason::RiskPolicyStale {
             data["error"]["revision"] = self.dispatch.risk_revision.into();
+        }
+        if !self.choices.is_empty() {
+            data["error"]["choices"] = json!(self.choices);
         }
         data
     }
@@ -1275,6 +1317,8 @@ pub struct Run {
     pub may_start: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     /// Each command's send authority, on a venue that fences its writes.
     pub authority: Option<safe_cex_engine::CommandAuthority>,
+    /// Set just before the first order or chase is handed off, never unset.
+    pub started: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Fields every order audit line of this dispatch carries (`Receipt::audit_fields`).
     pub audit: serde_json::Map<String, Value>,
     /// The account's owner binding at the hand-off; a chase starts only while it still holds.
@@ -1345,6 +1389,7 @@ async fn run_in_turn(
         dispatch: &dispatch,
         symbol_input: input,
         market: None,
+        choices: &[],
     };
     let anonymous = crate::audit::Who {
         user: dispatch.owner.clone(),
@@ -1399,6 +1444,7 @@ async fn run_in_turn(
         let view = View {
             venue: &venue,
             markets: store.markets(),
+            labels: store.instrument_classifications().unwrap_or_default(),
             tickers: store.tickers(),
             positions: store.positions(),
             balance: loaded.balance.then(|| store.balance()),
@@ -1422,6 +1468,7 @@ async fn run_in_turn(
         Err(refusal) => {
             let receipt = Receipt {
                 market: refusal.market.as_ref(),
+                choices: &refusal.choices,
                 ..receipt
             };
             return refuse(&who, &receipt, refusal.reason);
@@ -1462,12 +1509,24 @@ async fn run_in_turn(
     }
     let (reply, answer) = tokio::sync::oneshot::channel();
     let (may_start, authority) = account.automation_gates(deadline_ms(&dispatch));
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The host ended before it started anything: proof that nothing was sent.
+    let never_started = || {
+        let user = registry.user_drains.get(&account.user);
+        let draining = user.admit().is_err();
+        if draining {
+            Reason::Draining
+        } else {
+            Reason::NoSession
+        }
+    };
     let run = Run {
         work: planned.work.clone(),
         intent_id: dispatch.intent_id.clone(),
         deadline_ms: deadline_ms(&dispatch),
         may_start,
         authority,
+        started: started.clone(),
         audit: receipt.audit_fields(),
         owner: account.twap_owner.snapshot(),
         turn: turn.clone(),
@@ -1482,7 +1541,7 @@ async fn run_in_turn(
         .send(crate::algos::AlgoInput::Automation(Box::new(run)))
         .is_err()
     {
-        return refuse(&who, &receipt, Reason::NoSession);
+        return refuse(&who, &receipt, never_started());
     }
     let unknown = |message: &str| {
         let mut data = receipt.closes(Vec::new());
@@ -1510,6 +1569,9 @@ async fn run_in_turn(
             receipt.placement(legs.remove(0))
         }
         Ok(RunResult::Orders(legs)) => receipt.closes(legs),
+        Err(_) if !started.load(std::sync::atomic::Ordering::Acquire) => {
+            return refuse(&who, &receipt, never_started());
+        }
         // The host stopped mid-run: whatever was handed off may have reached the venue.
         Err(_) => unknown(
             "The account stopped before the order was confirmed. It may still be open. Check your open orders.",

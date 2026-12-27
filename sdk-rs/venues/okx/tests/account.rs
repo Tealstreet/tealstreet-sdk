@@ -1576,6 +1576,7 @@ fn losing_the_stop_order_socket_marks_loaded_orders_stale() {
         },
     );
     assert!(e.store().loaded().orders && e.store().loaded().orders_stale);
+    assert!(e.store().loaded().positions && !e.store().loaded().positions_stale);
 
     // Its topics come back only after the login: a list read before that ends nothing.
     let mut timers: Vec<_> = prepared(&mut e, 6.)
@@ -1611,4 +1612,48 @@ fn losing_the_stop_order_socket_marks_loaded_orders_stale() {
     );
     handoff_actions(&mut e, at);
     assert!(e.store().loaded().orders_stale);
+}
+
+/// TEAL-1099: nothing else lists positions, so a read sent before the gap must be followed by one.
+#[test]
+fn a_position_list_from_before_a_gap_is_read_again() {
+    let (mut e, private, _, mut pending) = startup();
+    let mut timers = Vec::new();
+    let mut settle = |e: &mut Engine<Okx>, mut pending: Vec<Action>, now: f64| {
+        let mut listed = 0;
+        for _ in 0..8 {
+            for action in std::mem::take(&mut pending) {
+                match action {
+                    Action::Http(_) if !is_get(&action, "/api/v5/account/config") => {
+                        let risk = is_get(&action, "/account-position-risk?instType=SWAP");
+                        listed += usize::from(is_get(&action, "/account/positions?instType=SWAP"));
+                        let row = if risk { r#"{"balData":[]}"# } else { "" };
+                        reply(e, &action, &envelope(row), now);
+                    }
+                    Action::SetTimer { timer, at_ms } => timers.push((at_ms, timer)),
+                    _ => {}
+                }
+            }
+            pending = prepared(e, now);
+        }
+        timers.sort_by(|a, b| a.0.total_cmp(&b.0));
+        (listed, timers.clone())
+    };
+    e.handle(
+        6.,
+        Event::WsClosed {
+            socket: private,
+            code: 1006,
+        },
+    );
+    pending.extend(prepared(&mut e, 6.));
+    let (_, timers) = settle(&mut e, pending, 6.);
+    assert!(e.store().loaded().positions && e.store().loaded().positions_stale);
+    let mut again = Vec::new();
+    for (at, timer) in timers.into_iter().filter(|(at, _)| *at <= 5_006.) {
+        e.handle(at, Event::TimerFired { timer });
+        again.extend(prepared(&mut e, at));
+    }
+    assert_eq!(settle(&mut e, again, 5_006.).0, 1, "listed again");
+    assert!(!e.store().loaded().positions_stale);
 }

@@ -84,6 +84,7 @@ mod socket_driver;
 pub mod socket_lifecycle;
 pub mod startup;
 mod startup_causes;
+pub mod stop_move;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

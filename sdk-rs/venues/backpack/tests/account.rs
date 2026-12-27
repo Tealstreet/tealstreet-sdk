@@ -152,6 +152,33 @@ fn side_flip_zero_and_old_event_cannot_resurrect_a_closed_position() {
     assert!(e.store().positions().is_empty());
 }
 #[test]
+fn streamed_position_leverage_keeps_two_decimals() {
+    // PARITY-EXCEPTION: TS backpack.ws-private.ts:316-318 rounds to a whole number (TEAL-1251).
+    let (mut e, socket) = ready();
+    e.handle(1000.0, Event::WsOpened { socket });
+    seed_requests(&mut e, 1000.0);
+    for (at, (fraction, leverage)) in [
+        ("0.4", 2.5),
+        ("0.08", 12.5),
+        ("0.3333", 3.0),
+        ("0.1", 10.0),
+        ("1", 1.0),
+        ("0", 1.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let event = LONG
+            .replace(r#""f":"0.1""#, &format!(r#""f":"{fraction}""#))
+            .replace("2000000", &(2_000_000 + at).to_string());
+        ws(&mut e, socket, "account.positionUpdate", &event);
+        let position = &e.store().positions()[0];
+        assert_eq!(position.leverage, leverage, "position at {fraction}");
+        let setting = e.store().setting("SOL_USDC_PERP").unwrap();
+        assert_eq!(setting.leverage, leverage, "setting at {fraction}");
+    }
+}
+#[test]
 fn late_and_failed_snapshots_preserve_stream_state() {
     let (mut e, socket) = ready();
     e.handle(1000.0, Event::WsOpened { socket });
