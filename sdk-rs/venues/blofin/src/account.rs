@@ -88,6 +88,8 @@ pub struct Source {
     /// Whether the TP and SL types were carried over a row that omitted them: a carried type
     /// is never read-back proof, as master stored none there (TEAL-755).
     pub carried: [bool; 2],
+    /// The attached TP and SL levels' native ids; empty where the source did not carry them.
+    pub levels: [String; 2],
 }
 // BloFin reports cumulative quantities/value, not individual execution IDs.
 // Keep early observations until the first complete REST census proves a prefix.
@@ -1269,6 +1271,11 @@ impl Blofin {
                 sl_order_price
             },
             carried: [false; 2],
+            levels: [false, true].map(|sl| {
+                crate::wire::attached_level(&o.attach_algo_orders, sl)
+                    .unwrap_or_default()
+                    .to_owned()
+            }),
         }
     }
     fn map_position(&self, cx: &Cx<'_, Pending>, p: &PositionRow<'_>) -> Option<Position> {

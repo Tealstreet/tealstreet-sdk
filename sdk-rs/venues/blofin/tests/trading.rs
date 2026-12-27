@@ -42,7 +42,7 @@ fn seed_attached_entry(h: &mut Harness, filled: u32) {
     } else {
         "partially_filled"
     };
-    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}","tpTriggerPrice":"65000","slTriggerPrice":"55000"}}]}}"#));
+    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}","tpTriggerPrice":"65000","slTriggerPrice":"55000","attachAlgoOrders":[{{"attachTpslId":"level-1","tpTriggerPrice":"65000","slTriggerPrice":"55000"}}]}}]}}"#));
     for path in [
         "orders-pending",
         "orders-tpsl-pending",
@@ -982,9 +982,10 @@ fn a_refused_take_profit_edit_leaves_it_in_place() {
     h.collect();
     let r = h.take("amend-tpsl");
     let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    // The type is sent too since TEAL-1252: without it BloFin resets the leg to last.
     assert_eq!(
         body,
-        serde_json::json!({"instId":"BTC-USDT","tpslId":"91","newTpTriggerPrice":"66000"})
+        serde_json::json!({"instId":"BTC-USDT","tpslId":"91","newTpTriggerPrice":"66000","newTpTriggerPriceType":"index"})
     );
     h.respond(
         r,

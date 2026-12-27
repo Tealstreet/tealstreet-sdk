@@ -160,6 +160,10 @@ fn a_tpsl_size_edit_sends_only_the_new_size() {
 
 /// A limit entry carrying both attached legs, from the open-orders census.
 fn attached(h: &mut Harness, filled: &str, state: &str) {
+    attached_level(h, filled, state, "level-1");
+}
+/// The same entry, whose one attached level BloFin names `level`.
+fn attached_level(h: &mut Harness, filled: &str, state: &str, level: &str) {
     h.open_private();
     h.modes();
     h.reply(
@@ -170,7 +174,7 @@ fn attached(h: &mut Harness, filled: &str, state: &str) {
         "balances",
         r#"{"code":"0","data":[{"currency":"USDT","balance":"1010","available":"1000","frozen":"10"}]}"#,
     );
-    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}}]}}"#));
+    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","attachAlgoOrders":[{{"attachTpslId":"{level}","clientTpslId":null,"size":null,"tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}}]}}]}}"#));
     // The census pages on until an empty page.
     h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
     for path in ["orders-tpsl-pending", "orders-algo-pending"] {
@@ -186,7 +190,7 @@ fn an_attached_stop_on_an_open_limit_is_edited_in_place_and_read_back() {
     let r = h.take("amend-order");
     assert_eq!(
         body(&r),
-        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newSlTriggerPrice":"56000"})
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","attachAlgoOrders":[{"attachTpslId":"level-1","newSlTriggerPrice":"56000"}]})
     );
     assert!(!destructive(&h), "the entry is never cancelled");
     h.respond(
@@ -203,6 +207,183 @@ fn an_attached_stop_on_an_open_limit_is_edited_in_place_and_read_back() {
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
 }
 
+/// TEAL-1252: a page fed by a hosted server holds no level ids, so the order is read first.
+#[test]
+fn an_attached_stop_whose_level_is_unknown_is_read_and_then_edited() {
+    let mut h = Harness::new();
+    attached_level(&mut h, "0", "live", "");
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    assert!(!h.pending.iter().any(|r| r.url.contains("amend-order")));
+    let read = h.take("order-detail");
+    assert!(
+        read.url.ends_with("instId=BTC-USDT&orderId=12"),
+        "{}",
+        read.url
+    );
+    h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"55000","state":"live","attachAlgoOrders":[{"attachTpslId":"tp-9","clientTpslId":null,"size":"10","tpTriggerPrice":"65000","slTriggerPrice":""},{"attachTpslId":"sl-9","clientTpslId":null,"size":"10","tpTriggerPrice":"","slTriggerPrice":"55000"}]}}"#);
+    let r = h.take("amend-order");
+    assert_eq!(
+        body(&r),
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","attachAlgoOrders":[{"attachTpslId":"sl-9","newSlTriggerPrice":"56000"}]})
+    );
+    h.respond(
+        r,
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+}
+
+#[test]
+fn an_attached_stop_whose_level_cannot_be_named_is_not_edited() {
+    for (detail, why) in [
+        (
+            r#"{"code":"0","data":{"orderId":"12","state":"filled","attachAlgoOrders":[{"attachTpslId":"a","slTriggerPrice":"55000"}]}}"#,
+            "no longer waiting",
+        ),
+        (
+            r#"{"code":"0","data":{"orderId":"12","state":"live","attachAlgoOrders":[]}}"#,
+            "no single",
+        ),
+        (
+            r#"{"code":"0","data":{"orderId":"99","state":"live"}}"#,
+            "does not list",
+        ),
+        (
+            r#"{"code":"500","msg":"busy","data":null}"#,
+            "could not be read",
+        ),
+    ] {
+        let mut h = Harness::new();
+        attached_level(&mut h, "0", "live", "");
+        amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+        h.reply("order-detail", detail);
+        let error = failure(&h).expect(why);
+        assert!(error.message.contains(why), "{}", error.message);
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert!(!h.pending.iter().any(|r| r.url.contains("amend-order")));
+        assert!(!destructive(&h));
+    }
+}
+
+/// Both replies are live (TEAL-1252), and the stop read back unmoved after each.
+#[test]
+fn a_refused_attached_stop_edit_says_the_stop_is_unchanged() {
+    for (code, message, said) in [
+        (
+            "102136",
+            "Please update the app to the latest version.",
+            "is unchanged",
+        ),
+        (
+            "102067",
+            "Order modification failed as the order has been filled, triggered, canceled or does not exist.",
+            "already filled, triggered or canceled",
+        ),
+    ] {
+        let mut h = Harness::new();
+        attached(&mut h, "0", "live");
+        amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+        h.reply(
+            "amend-order",
+            &format!(r#"{{"code":"{code}","msg":"{message}"}}"#),
+        );
+        let error = failure(&h).expect("refused");
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Rejected),
+            "{code}"
+        );
+        assert!(error.message.contains(said), "{}", error.message);
+        assert!(!destructive(&h), "{code}");
+    }
+}
+
+/// BloFin puts every leg whose trigger type an `amend-tpsl` omits on `last`, and refuses a type
+/// for a leg the order lacks (live, TEAL-1252).
+#[test]
+fn a_tpsl_edit_restates_the_trigger_type_of_each_leg_it_has() {
+    let tpsl = |tp: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net",{tp},"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"}}]}}"#
+        )
+    };
+    let both = r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"mark""#;
+    let lone = r#""tpTriggerPrice":null,"tpOrderPrice":null,"tpTriggerPriceType":null"#;
+    for (legs, price, amount, sent) in [
+        (
+            both,
+            Some(56000.0),
+            None,
+            serde_json::json!({"instId":"BTC-USDT","tpslId":"500","newSlTriggerPrice":"56000","newTpTriggerPriceType":"mark","newSlTriggerPriceType":"mark"}),
+        ),
+        (
+            both,
+            None,
+            Some(3.0),
+            serde_json::json!({"instId":"BTC-USDT","tpslId":"500","newSize":"3","newTpTriggerPriceType":"mark","newSlTriggerPriceType":"mark"}),
+        ),
+        (
+            lone,
+            Some(56000.0),
+            None,
+            serde_json::json!({"instId":"BTC-USDT","tpslId":"500","newSlTriggerPrice":"56000","newSlTriggerPriceType":"mark"}),
+        ),
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        h.ws(&tpsl(legs));
+        amend(&mut h, OrderType::StopLoss, price, amount);
+        assert_eq!(body(&h.take("amend-tpsl")), sent);
+    }
+}
+
+#[test]
+fn a_tpsl_edit_that_reads_back_on_another_trigger_type_is_unconfirmed() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"}]}"#);
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
+    );
+    every_read(
+        &mut h,
+        "orders-tpsl-pending",
+        200,
+        r#"{"code":"0","data":[{"tpslId":"500","slTriggerPrice":"56000","slTriggerPriceType":"last","size":"4","state":"live"}]}"#,
+    );
+    let error = failure(&h).expect("the stop follows another price");
+    assert!(
+        error.message.contains("slTriggerPriceType"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn dropping_one_leg_restates_the_kept_legs_trigger_type() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"mark","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"}]}"#);
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["500__take_profit".into()],
+        }),
+    );
+    h.collect();
+    assert_eq!(
+        body(&h.take("amend-tpsl")),
+        serde_json::json!({"instId":"BTC-USDT","tpslId":"500","newTpTriggerPrice":"0","newSlTriggerPriceType":"mark"})
+    );
+}
+
 #[test]
 fn an_attached_edit_that_moved_the_entry_is_a_typed_error() {
     let mut h = Harness::new();
@@ -211,7 +392,7 @@ fn an_attached_edit_that_moved_the_entry_is_a_typed_error() {
     let r = h.take("amend-order");
     assert_eq!(
         body(&r),
-        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newTpTriggerPrice":"66000"})
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","attachAlgoOrders":[{"attachTpslId":"level-1","newTpTriggerPrice":"66000"}]})
     );
     h.respond(
         r,

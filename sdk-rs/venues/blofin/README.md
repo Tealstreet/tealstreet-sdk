@@ -72,6 +72,19 @@ stays unconfirmed. Legacy TS
 cancelled and re-placed such an entry, which lost it to any of those refusals;
 this is a deliberate parity exception.
 
+An attached leg's own trigger is edited through its level: `amend-order` with
+`attachAlgoOrders: [{attachTpslId, newSlTriggerPrice}]`. The plain `newSlTriggerPrice` on the
+order is refused every time with `102136` ("Please update the app to the latest version."),
+siblings or not, tighter or looser, and nothing moves (live 2026-12-27 on DOGE-USDT, TEAL-1252).
+BloFin names the level (`attachTpslId`) in the pending list, order detail and the orders channel;
+the level's trigger type, execution price and other leg stay as they were. VENUE_STATE does not
+carry the id, on purpose: a page and its server update at different times, and a page refuses
+every write on a version it cannot read. A frame-fed page reads the order first instead.
+
+An `amend-tpsl` puts every leg whose trigger type it omits on `last`, edited or not, and even
+for a size-only edit; it refuses a type for a leg the order lacks (`102034`). Each edit therefore
+restates a present leg's `mark` or `index` (live 2026-12-27, TEAL-1252). `amend-algo` keeps it.
+
 An attached leg's native cancel target is its entry, so cancelling only the leg
 would cancel the entry. A listed inline leg named without its entry is refused
 NotSent before any write; named with its entry, it rides the entry's one cancel.
