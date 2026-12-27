@@ -711,7 +711,7 @@ stops go only after `requestOrdersRead` + `hasOrdersReadCover`: a read sent afte
 order replaces the rows. Engines without `refreshes_orders` can't prove that, so the old
 stops stay. The new order is found only by its returned id (or `<id>_…`, as OKX lists it).
 Bybit's whole-position stop returns none; then it must be the one row that is new since the send,
-has the new price and size, and is no open entry's leg (`attachedLegEntry`). Reads are cut off at
+has the new price and size, and is no open entry's leg (`isOpenEntrysLeg`). Reads are cut off at
 the 10 s limit, as the engine's own runs to 120 s. "Position closed" needs a fresh `readPositions`
 where the venue has one, else `loaded.positionsComplete` (`order/positionProof.ts`, shared with
 `close`); `loaded.positions` only means a table arrived. Derive never
