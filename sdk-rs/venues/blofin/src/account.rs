@@ -191,6 +191,8 @@ pub(crate) struct Account {
     positions_read: u32,
     pub(crate) fresh_positions: FreshPositions,
     fresh_positions_timer: Option<TimerId>,
+    /// A position update was lost and no read since has replaced it.
+    positions_lost: bool,
     /// The typed cause of the read failure being delivered, for its waiters.
     pub(crate) read_error: Option<VenueError>,
     pub sources: HashMap<String, Source>,
@@ -935,6 +937,16 @@ impl Blofin {
         } else if self.account.fresh_positions.owed(0)
             && self.account.fresh_positions_timer.is_none()
         {
+            self.account.fresh_positions_timer = Some(cx.set_timer(FRESH_POSITIONS_RETRY_MS));
+        }
+    }
+    /// The list proves nothing until a read sent after the lost update lands.
+    fn lost_position_update(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.positions_lost = true;
+        self.read_lost_positions(cx);
+    }
+    fn read_lost_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.positions_lost && self.account.fresh_positions_timer.is_none() {
             self.account.fresh_positions_timer = Some(cx.set_timer(FRESH_POSITIONS_RETRY_MS));
         }
     }
@@ -1802,10 +1814,13 @@ impl Blofin {
                 // Used margin and UPnL sum the rows, so the balance waits for a clean read.
                 self.account.account_busy = false;
                 if positions_revision == self.account.positions_revision {
+                    self.account.positions_lost = false;
                     // A rejected row cannot prove its position flat; keep the stored copy.
                     let positions =
                         positions.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     self.commit_positions(cx, positions);
+                } else {
+                    self.read_lost_positions(cx);
                 }
                 let error = VenueError::new("BloFin positions: a row could not be mapped");
                 self.account.fresh_positions.failed(cx, 0, read, &error);
@@ -1849,12 +1864,15 @@ impl Blofin {
             } => {
                 self.account.account_busy = false;
                 if positions_revision == self.account.positions_revision {
+                    self.account.positions_lost = false;
                     self.account.position_skips.clear();
                     self.commit_positions(cx, positions.commit([], |p| p.id.clone()));
                     cx.store.reconcile_positions(unlisted.is_empty());
                     self.account
                         .fresh_positions
                         .committed(cx, 0, read, &unlisted);
+                } else {
+                    self.read_lost_positions(cx);
                 }
                 self.read_fresh_positions_again(cx, read);
                 if balance_revision == self.account.balance_revision {
@@ -2265,10 +2283,7 @@ impl Blofin {
             {
                 cx.store.invalidate_positions();
                 self.account.positions_revision += 1;
-                if self.account.fresh_positions_timer.is_none() {
-                    self.account.fresh_positions_timer =
-                        Some(cx.set_timer(FRESH_POSITIONS_RETRY_MS));
-                }
+                self.lost_position_update(cx);
             }
             return;
         };
@@ -2558,6 +2573,7 @@ impl Blofin {
                             }
                             Err(_) => {
                                 cx.notice(Level::Error, code::ROW_SKIPPED, "Malformed BloFin position row; retaining known position and balance totals");
+                                self.lost_position_update(cx);
                                 #[derive(serde::Deserialize)]
                                 struct Identity<'a> {
                                     #[serde(borrow, rename = "instId")]
@@ -2598,6 +2614,8 @@ impl Blofin {
                         balance.upnl = round_usd(upnl);
                         cx.store.set_balance(balance);
                     }
+                } else {
+                    self.lost_position_update(cx);
                 }
             }
             // Equity alone, without the margin in use: the first balance is the read's (TEAL-1133).
@@ -2886,7 +2904,7 @@ impl Blofin {
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
         if self.account.fresh_positions_timer == Some(timer) {
             self.account.fresh_positions_timer = None;
-            if self.account.fresh_positions.owed(0) || !cx.store.positions_complete() {
+            if self.account.fresh_positions.owed(0) || self.account.positions_lost {
                 self.refresh_account(cx);
             }
             return true;

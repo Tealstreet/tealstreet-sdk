@@ -55,7 +55,10 @@ is reconciled complete. A snapshot frame proves completeness only when it also
 carries a decoded POSITIONS section. A FrameStore sequence gap revokes published
 proof until a recovery snapshot. Bitget treats a census cut before a later
 position message like a held one: it neither proves absence nor answers a fresh
-read, and the next read does. Failed position reads on Coinbase, KuCoin, WOO,
+read, and the next read does. Bitrue's `ACCOUNT_UPDATE` names no position, so every
+one marks the list out of date until the account is read again, about 350 ms after
+the last. A position message a venue cannot decode does the same (TEAL-1296).
+Failed position reads on Coinbase, KuCoin, WOO,
 TxFlow and Bitrue revoke proof as the engine's fresh-read failures do.
 
 PR #4046's Live Activity reader is a separate open change at the time of this

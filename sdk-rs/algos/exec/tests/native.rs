@@ -643,11 +643,12 @@ fn wait_market(port: &Port) {
     );
 }
 
-#[tokio::test]
+/// TEAL-1296: a list the close moved is read again shortly, so the nuke gives it a moment.
+#[tokio::test(start_paused = true)]
 async fn nuke_empty_positions_need_completeness() {
     LocalSet::new()
         .run_until(async {
-            for complete in [false, true] {
+            for (complete, later) in [(false, false), (true, true), (false, true)] {
                 let port = Rc::new(Port::default());
                 wait_market(&port);
                 port.store
@@ -665,10 +666,21 @@ async fn nuke_empty_positions_need_completeness() {
                     )
                     .unwrap();
                 settle_exec().await;
+                let reported = |port: &Port| {
+                    let events = port.events.borrow();
+                    let result = events.iter().find(|(op, _)| op == "exec-result");
+                    result.map(|(_, result)| result["success"] == true)
+                };
+                assert_eq!(reported(&port), complete.then_some(true));
+                port.store
+                    .borrow_mut()
+                    .loaded
+                    .as_mut()
+                    .unwrap()
+                    .positions_complete = later;
+                tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
                 assert!(port.commands.borrow().is_empty());
-                let events = port.events.borrow();
-                let result = &events.iter().find(|(op, _)| op == "exec-result").unwrap().1;
-                assert_eq!(result["success"], complete, "{result}");
+                assert_eq!(reported(&port), Some(later));
                 cx.scope.dispose();
             }
         })

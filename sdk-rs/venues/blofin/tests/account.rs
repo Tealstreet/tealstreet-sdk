@@ -3118,16 +3118,10 @@ fn every_order_decision_names_the_placed_order() {
     assert_eq!(decisions(tpsl), [accepted("704")]);
 }
 
-/// TEAL-1296: a position message the SDK cannot decode is an update it lost.
-#[test]
-fn an_undecodable_position_push_has_the_list_read_again() {
-    let mut h = Harness::new();
-    h.open_private();
-    h.seed();
-    assert!(h.e.store().positions_complete());
-    h.actions.clear();
-    h.ws(r#"{"arg":{"channel":"positions"},"action":1,"data":[]}"#);
-    assert!(!h.e.store().positions_complete());
+const FLAT: &str = r#"{"code":"0","data":[]}"#;
+
+/// The re-read timer a lost position update arms, 500 ms from now.
+fn fire_reread(h: &mut Harness) {
     let due = h.now + 500.0;
     let timer = (h.actions.iter())
         .find_map(|action| match action {
@@ -3135,12 +3129,64 @@ fn an_undecodable_position_push_has_the_list_read_again() {
             _ => None,
         })
         .expect("read again");
+    h.actions.clear();
     h.handle(due, Event::TimerFired { timer });
     h.collect();
-    h.reply("account/positions", r#"{"code":"0","data":[]}"#);
-    h.reply(
-        "balances",
-        r#"{"code":"0","data":[{"currency":"USDT","balance":"1010","available":"1000","frozen":"10"}]}"#,
+}
+
+/// TEAL-1296: a position message the SDK cannot read whole is an update it lost.
+#[test]
+fn a_position_push_that_cannot_be_read_has_the_list_read_again() {
+    for lost in [
+        r#"{"arg":{"channel":"positions"},"action":1,"data":[]}"#,
+        r#"{"arg":{"channel":"positions"},"data":{}}"#,
+        r#"{"arg":{"channel":"positions"},"data":[{"instId":"BTC-USDT","positions":{}}]}"#,
+        r#"{"arg":{"channel":"positions"},"data":[{"positions":{}}]}"#,
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        assert!(h.e.store().positions_complete());
+        h.actions.clear();
+        h.ws(lost);
+        assert!(!h.e.store().positions_complete(), "{lost}");
+        fire_reread(&mut h);
+        h.reply("account/positions", FLAT);
+        h.reply("balances", BALANCES);
+        assert!(h.e.store().positions().is_empty() && h.e.store().positions_complete());
+    }
+}
+
+/// TEAL-1296: the read already out cannot answer for the lost update, so another follows it.
+#[test]
+fn a_position_update_lost_while_a_read_is_out_is_read_after_it() {
+    const LOST: &str = r#"{"arg":{"channel":"positions"},"action":1,"data":[]}"#;
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.actions.clear();
+    h.ws(LOST);
+    fire_reread(&mut h);
+    let older = h.take("account/positions");
+    h.ws(LOST);
+    fire_reread(&mut h);
+    assert!(
+        !h.pending
+            .iter()
+            .any(|r| r.url.contains("account/positions")),
+        "one read at a time"
     );
+    h.respond(older, FLAT);
+    h.reply("balances", BALANCES);
+    assert!(!h.e.store().positions_complete() && !h.e.store().positions().is_empty());
+    fire_reread(&mut h);
+    h.reply("account/positions", FLAT);
+    h.reply("balances", BALANCES);
     assert!(h.e.store().positions().is_empty() && h.e.store().positions_complete());
+    h.actions.clear();
+    h.ws(r#"{"arg":{"channel":"positions"},"data":[]}"#);
+    assert!(
+        !(h.actions.iter()).any(|a| matches!(a, Action::SetTimer { .. })),
+        "a push that was read asks for nothing"
+    );
 }

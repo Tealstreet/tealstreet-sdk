@@ -2127,37 +2127,73 @@ fn malformed_position_notification_fences_an_older_empty_census() {
     assert!(!e.store().positions_complete());
 }
 
-/// TEAL-1296: a position message the SDK cannot decode is an update it lost.
+/// The heal timer a lost position update arms.
+fn heal(e: &mut Engine<Kraken>, due: f64) -> TimerId {
+    let timer = e.drain_actions().find_map(|action| match action {
+        Action::SetTimer { timer, at_ms } if at_ms == due => Some(timer),
+        _ => None,
+    });
+    timer.expect("read again")
+}
+fn positions_read(e: &mut Engine<Kraken>) -> Option<safe_cex_engine::HttpRequest> {
+    let reads = requests(e).into_iter();
+    reads.into_iter().find(|r| r.url.contains("openpositions"))
+}
+const FLAT: &str = r#"{"result":"success","openPositions":[]}"#;
+
+/// TEAL-1296: a position message the SDK cannot read whole is an update it lost.
 #[test]
-fn an_undecodable_position_push_has_the_list_read_again() {
+fn a_position_push_that_cannot_be_read_has_the_list_read_again() {
+    for lost in [
+        r#"{"feed":"open_positions","reason":1,"positions":[]}"#,
+        r#"{"feed":"open_positions","positions":{}}"#,
+        r#"{"feed":"open_positions","positions":[{"instrument":"PF_XBTUSD"}]}"#,
+        r#"{"feed":"open_positions"}"#,
+    ] {
+        let (mut e, socket) = ready();
+        message(&mut e, socket, NOW, POSITION);
+        assert!(e.store().positions_complete());
+        let _ = requests(&mut e);
+        message(&mut e, socket, NOW, lost);
+        assert!(!e.store().positions_complete(), "{lost}");
+        let timer = heal(&mut e, NOW + 1_000.0);
+        e.handle(NOW + 1_000.0, Event::TimerFired { timer });
+        let read = positions_read(&mut e).expect(lost);
+        reply(&mut e, &read, 200, FLAT);
+        assert!(e.store().positions().is_empty() && e.store().positions_complete());
+    }
+}
+
+/// TEAL-1296: the read already out cannot answer for the lost update, so another follows it.
+#[test]
+fn a_position_update_lost_while_a_read_is_out_is_read_after_it() {
     let (mut e, socket) = ready();
     message(&mut e, socket, NOW, POSITION);
-    assert!(e.store().positions_complete());
-    let _ = requests(&mut e);
+    let reads = poll(&mut e, socket);
+    let older = reads.iter().find(|r| r.url.contains("openpositions"));
     message(
         &mut e,
         socket,
-        NOW,
+        NOW + 1_001.0,
         r#"{"feed":"open_positions","reason":1,"positions":[]}"#,
     );
-    assert!(!e.store().positions_complete());
-    let (timer, at_ms) = e
-        .drain_actions()
-        .find_map(|action| match action {
-            Action::SetTimer { timer, at_ms } if at_ms == NOW + 1_000.0 => Some((timer, at_ms)),
-            _ => None,
-        })
-        .expect("read again");
-    e.handle(at_ms, Event::TimerFired { timer });
-    let reads = requests(&mut e);
-    let read = (reads.iter())
-        .find(|r| r.url.contains("openpositions"))
-        .unwrap();
-    reply(
-        &mut e,
-        read,
-        200,
-        r#"{"result":"success","openPositions":[]}"#,
-    );
+    let timer = heal(&mut e, NOW + 2_001.0);
+    e.handle(NOW + 2_001.0, Event::TimerFired { timer });
+    assert!(positions_read(&mut e).is_none(), "one read at a time");
+    let respond = |e: &mut Engine<Kraken>, request: &safe_cex_engine::HttpRequest, at: f64| {
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: FLAT,
+        };
+        let request = request.id;
+        e.handle(at, Event::HttpResponse { request, response });
+    };
+    respond(&mut e, older.unwrap(), NOW + 2_100.0);
+    assert!(!e.store().positions_complete() && e.store().positions().len() == 1);
+    let timer = heal(&mut e, NOW + 3_100.0);
+    e.handle(NOW + 3_100.0, Event::TimerFired { timer });
+    let read = positions_read(&mut e).expect("a read sent after the update");
+    respond(&mut e, &read, NOW + 3_200.0);
     assert!(e.store().positions().is_empty() && e.store().positions_complete());
 }

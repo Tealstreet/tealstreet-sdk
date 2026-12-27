@@ -262,8 +262,18 @@ impl Adapter {
                     break;
                 }
             }
-            if !fresh_read && self.snapshot()["loaded"]["positionsComplete"] != true {
-                failures.push(json!({"message": NUKE_NOT_CONFIRMED}));
+            if !fresh_read {
+                let complete = || self.snapshot()["loaded"]["positionsComplete"] == true;
+                // The venue may still be reading the list that the close moved.
+                for _ in 0..NUKE_FLAT_SETTLE_MS / NUKE_CLOSE_RETRY_MS {
+                    if complete() {
+                        break;
+                    }
+                    safe_cex_algos::executor::sleep_ms(NUKE_CLOSE_RETRY_MS).await;
+                }
+                if !complete() {
+                    failures.push(json!({"message": NUKE_NOT_CONFIRMED}));
+                }
             }
             failures.append(&mut close_failures);
             #[cfg(feature = "options")]
