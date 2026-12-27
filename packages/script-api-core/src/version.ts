@@ -58,5 +58,7 @@
  * 2.4.0 — `placeOrder` results may carry `cut` and `placeOrders` results `cuts`
  *         (`ReducedOrderCut`): resting orders made a reduce-only order go out
  *         smaller than asked, which used to be silent (TEAL-1174).
+ * 2.4.1 — `getCombinedBalance` leaves the demo account out beside a real one,
+ *         so a size taken from it is never based on demo money (TEAL-591).
  */
-export const CORE_API_VERSION = '2.4.0';
+export const CORE_API_VERSION = '2.4.1';

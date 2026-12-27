@@ -2800,6 +2800,8 @@ pub(crate) async fn run_with_identity(
                             || is_option_start_refusal(&op, &data, error) => Some(error.clone()),
                         _ => None,
                     };
+                    // Only a job actually handed off counts as dispatched; a refusal or unhandled op stays unknown.
+                    let handed_off = matches!(dispatched, Some(Ok(())));
                     crate::audit::log(&who, &origin, &crate::audit::algo_op(&op, &data), result);
                     if let Some(Err(error)) = dispatched {
                         port.emit("error", Value::String(error).to_string());
@@ -2813,7 +2815,10 @@ pub(crate) async fn run_with_identity(
                         }
                         // Dispatch admission is not proof that an asynchronous job or
                         // its venue writes completed. Ordinary algo events reconcile it.
-                        receipt.finish(Err(serde_json::json!({"message":"Your automated-order request was sent. Check its status before trying again.","outcome":"unknown"})));
+                        // `dispatched` stays internal: /health counts this apart from real unknowns (TEAL-1265).
+                        let mut reply = serde_json::json!({"message":"Your automated-order request was sent. Check its status before trying again.","outcome":"unknown"});
+                        if handed_off { reply["dispatched"] = Value::Bool(true); }
+                        receipt.finish(Err(reply));
                     }
                 }
                 Some(AlgoInput::Automation(run)) => {
@@ -3427,18 +3432,43 @@ mod tests {
                             closes: 0,
                         }),
                     );
+                    // the orders read a first stop waits on (TEAL-1002) is the port's first command
+                    let cover = resident.first_read_cover();
                     let (tx, rx) = mpsc::unbounded_channel();
                     tokio::task::spawn_local(resident.run(rx));
                     tx.send(Input::Deliver(Box::new(
                         crate::resident_auto_stop::tests::delivery(1, true),
                     )))
                     .unwrap();
-                    let id = loop {
+                    let mut id = None;
+                    for _ in 0..10_000 {
                         tokio::task::yield_now().await;
-                        if let Some(id) = port.pending.borrow().keys().next().copied() {
-                            break id;
+                        let next = port.pending.borrow().keys().next().copied();
+                        match next {
+                            Some(1) => {
+                                // a read refused before dispatch settles too, leaving nothing pending
+                                port.settle(&answer(1));
+                                assert!(port.pending.borrow().is_empty());
+                                port.store
+                                    .borrow_mut()
+                                    .orders_read_covers
+                                    .push(cover.clone());
+                                let read = Change {
+                                    orders_read: true,
+                                    ..Change::default()
+                                };
+                                for tx in port.subscribers.borrow().iter() {
+                                    tx.send(read.clone()).unwrap();
+                                }
+                            }
+                            Some(_) => {
+                                id = next;
+                                break;
+                            }
+                            None => {}
                         }
-                    };
+                    }
+                    let id = id.expect("the stop reaches the port");
                     assert_eq!(holds.lock().unwrap().len(), 1, "held while it is queued");
                     port.settle(&answer(id));
                     for _ in 0..8 {

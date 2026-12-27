@@ -1147,9 +1147,7 @@ impl Coinbase {
         }
         if !self.account.inflight[2] {
             if kind == ProductKind::Spot {
-                cx.store.set_positions(vec![]);
-                // A spot portfolio holds no derivative positions: its empty table is complete.
-                cx.store.reconcile_positions(true);
+                cx.store.set_no_positions();
             } else {
                 self.account.inflight[2] = true;
                 self.account_read(

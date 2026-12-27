@@ -345,6 +345,8 @@ impl Futures {
         *world.venue.on_refresh.borrow_mut() = Some(Box::new(move |command| {
             refresh(command).unwrap();
         }));
+        // as this engine answers one (`refreshes_orders` false)
+        world.venue.orders_read.set(ReadAnswer::Unsupported);
         world.resident.deliver(&delivery(1, true));
         let mut futures = Futures {
             world,
