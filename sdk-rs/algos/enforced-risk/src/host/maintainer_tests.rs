@@ -2149,7 +2149,7 @@ enum Row {
 }
 
 /// Every venue whose auto stop is sized.
-const SIZED_ROWS: [(&str, Row); 19] = [
+const SIZED_ROWS: [(&str, Row); 21] = [
     ("backpack", Row::Plain),
     ("binanceoptions", Row::Plain),
     ("binancespot", Row::Plain),
@@ -2163,6 +2163,8 @@ const SIZED_ROWS: [(&str, Row); 19] = [
     ("lighter", Row::Leaves),
     ("lighter-robinhood", Row::Leaves),
     ("coinbasespot", Row::Both),
+    ("okxspot", Row::Leaves),
+    ("okxdemospot", Row::Leaves),
     ("txflow", Row::Plain),
     ("apexomni", Row::Plain),
     ("kraken", Row::Plain),
