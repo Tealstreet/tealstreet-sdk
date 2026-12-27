@@ -1172,6 +1172,38 @@ fn an_opening_never_reads_a_saved_max_loss_in_another_currency() {
     assert_ne!(coins.1, dollars.1);
 }
 
+/// TEAL-1099: a resting entry's max loss goes only once both lists are current and show neither it nor a position.
+#[test]
+fn an_out_of_date_list_keeps_a_resting_entrys_max_loss() {
+    let frozen = json!({ "main": { "BTCUSDT": { "long": {
+        "value": 400, "from": { "kind": "amount", "value": 500 }, "resting": true,
+    } } } });
+    let settings = json!({
+        "mode": { "enabled": true, "autoStopLoss": true, "maxLoss": { "kind": "amount", "value": 500 } },
+        "frozen": frozen,
+    });
+    let mut m = Maintainer::new(&settings.to_string()).unwrap();
+    let held = |m: &Maintainer| {
+        let record: Value = serde_json::from_str(&m.frozen()).unwrap();
+        record["main"]["BTCUSDT"]["long"]["value"].as_f64()
+    };
+    let mut round = |orders_stale: bool, positions_stale: bool, at: f64| {
+        let mut shown = view("okx", vec![], vec![]);
+        shown["ordersStale"] = json!(orders_stale);
+        shown["positionsStale"] = json!(positions_stale);
+        begin(&mut m, shown, T0 + at);
+        held(&m)
+    };
+    assert_eq!(round(false, true, 0.0), Some(400.0), "positions");
+    assert_eq!(round(true, false, 60_000.0), Some(400.0), "orders");
+    assert_eq!(
+        round(true, false, 120_000.0),
+        Some(400.0),
+        "no wait ends it"
+    );
+    assert_eq!(round(false, false, 180_000.0), None, "both current");
+}
+
 fn two_stop_tighten(stops: Vec<Value>) -> Value {
     json!({
         "account": "main", "symbol": "BTCUSDT", "side": "long", "now": T0, "settingsCurrent": true,
