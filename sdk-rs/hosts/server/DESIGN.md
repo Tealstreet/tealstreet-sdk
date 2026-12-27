@@ -1887,6 +1887,10 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   automated-opening gate (TEAL-985), which is not on this box yet.
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
+- **Distance refusals (TEAL-971).** A stop the venue refuses for its distance is re-priced
+  inside the band the refusal teaches, in the same round, as the web does (TEAL-643); a refused
+  price waits out its backoff before it is sent again. The policy is the crate's (its README,
+  "Auto SL distance refusals").
 - **Telemetry (TEAL-631).** Every Auto SL record the crate emits (`Event::Record`: decisions,
   writes with the venue's code, lifecycle, unprotected windows, gate refusals; see the crate's
   README) is one journal line, `resident auto-sl <type> key=value ...`. A window and a failed write
@@ -2296,6 +2300,11 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   currency and saying it reads the account's total (no amounts), when a round first prices from it; again only after a round saw a row of that currency
   and it went. A venue that never listed any says nothing. Only markets Auto SL manages, under a percentage
   max loss, are waited for or reported.
+  **A saved max loss is never read in another currency (TEAL-1162),** as in NX #12403: the crate's README, "The currency
+  of a saved max loss". One saved with no currency is read only beside its coin's balance, so there a missing row is
+  watched for under a fixed max loss too. The resident reads Binance COIN-M's missing coin as missing, where NX has a 0.
+  **The last price Auto SL wrote does not outlive the process** (accepted): after a restart a stop gone from the order list is
+  placed again from the saved max loss and the list as it is then, so it may rest farther than the last one did.
   **While one is bad or missing** the balances are read again only on a frame that changed a balance
   (`Change::balance`), a position or an order, on a delivery or a due recheck, never on tickers alone.
   **A row of 0 is a reading,** a max loss of 0: no stop fits, and a pending side is judged past it and left to the

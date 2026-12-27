@@ -157,8 +157,8 @@ ENFORCED_RISK_NX_ROOT=<nx checkout with node_modules> \
 `ENFORCED_RISK_PARITY_SCALE` and `_SEED` work as for the mirror tier. Each case starts with an empty diagnostic
 ring: `autoStopTelemetry` only records, but the ring re-redacts all of its entries on every write.
 
-**The four slowest families run a sample by default (TEAL-1213).** At their full 200-600 cases, `web.maintainer`,
-`web.blofinSlot`, `web.closedTrade` and `web.lateReplacement` took 60 to over 120 s a test on slow CI runners, and
+**The five slowest families run a sample by default (TEAL-1213).** At their full 200-600 cases, `web.maintainer`,
+`web.blofinSlot`, `web.closedTrade`, `web.savedMaxLoss` and `web.lateReplacement` took 60 to over 120 s a test on slow CI runners, and
 the cap then stopped the run. Each now draws its `sample` in `oracle.ts`: the first cases, plus `keep`, later ones CI has
 named as divergent or that catch a broken rule. When a case outside the sample finds a difference, add its id to `keep`.
 After changing `host/`, run them all, which no cap limits outside CI:
@@ -380,6 +380,23 @@ floor lies past the liquidation buffer, answers `liquidation` and is not sized
 down. An add too large for its max loss at the floor is a `noFit` first and is
 capped as usual.
 
+### Auto SL distance refusals
+
+A stop the venue refuses for its distance (`auto_stop_refused_for_distance`) is
+re-priced as the web's TEAL-643 maintainer does (TEAL-971). The refused price is
+held, warned `autoMoveFailed`, for a backoff doubling from 10 s to 180 s with its
+own recheck, then sent again. A refusal that teaches a nearer band
+(`auto_stop_move_after_refusal`, bps from the reference) lifts the first-stop
+backoff and re-plans the same `SidePass`, at most `MAX_REPRICES_PER_PASS` (4)
+times, recording `repricedToBand`. On a host that reads before a first stop (TEAL-1002),
+a re-priced first stop waits on a new orders read, as the refused one used its own up. The band lives in `AutoStopState` per
+account, symbol and side and rides every book through `with_frozen_max_loss`, so
+the gate prices inside it too. It is memory only. The band, the refused prices and the
+last sent price are forgotten when a pass finds the side flat, when Auto SL stops
+managing it, or when its symbol holds nothing on complete positions and current orders
+lists, since a filled stop leaves no side for a pass to see flat. The web maintainer family answers some writes
+with distance refusals, so the two hosts are held together.
+
 ### A resting entry's max loss
 
 While only entries rest on a side, their own stops keep the max loss the entry was placed at; a balance
@@ -447,6 +464,32 @@ drops an open record when its side is flat. The web cannot date a list, so for a
 takes any positions update, one row's too, that lands 2 s after the side was first seen empty. And a page counts a
 record from a settings read sent before its engine asked for the list. A delivery does not say when its settings were
 read, so it counts from its arrival.
+
+### The currency of a saved max loss
+
+A trade's saved max loss is an amount of one currency (`host/saved_max_loss.rs`, the web's TEAL-1135). A market margined
+in a coin is priced in dollars while the venue lists no currencies and in the coin once it does, so the record also
+stores `currency` and a number is never read in another. There is no conversion. `with_frozen_max_loss` decides it on
+the book, so the maintainer, the opening decision and a pending side's verdict agree; never read the record itself.
+
+- **Another currency:** not used, and kept: it applies again once that currency is back. Dollar currencies are one.
+- **No currency, on a dollar market:** used as it is.
+- **No currency, margined in a coin, the coin's balance read:** the saved or the current max loss, whichever stop is nearer
+  the market, until the trade is proven closed.
+  - Where only the saved one has a stop, nothing is admitted on it: the book takes the smaller of the two. The maintainer
+    may place it or move a stop nearer to it, never farther, an entry's own stop included (`SidePlan::loosens_none`), and
+    still says that none fits (`current_refusal`).
+- **No currency, that balance not readable:** the saved number is not priced. A percentage waits (`waits_for_balance`); a
+  fixed max loss prices the side itself and loosens nothing.
+
+Where only the saved number has a stop, none is placed farther than the
+last price auto stop loss wrote for that trade, though that stop was cancelled. With the market past that price none is placed, it is said,
+and the side is looked at again every 10 s. The price is kept with the trade's record (`Watch::last_stop`), so it ends with the trade and goes
+with `trade_memory` to a rebuilt engine. It is
+memory: a host that restarts with no stop resting prices the next one from the saved max loss and the current list.
+
+`web.savedMaxLoss` draws all of it: a coin's row that goes and comes, records in each currency or none, prices no stop
+fits, and a stop that is gone. The CLI's orders and algo starts (`cli_gate.rs`) read a saved max loss by the same rule.
 
 ### Auto SL resize amounts
 

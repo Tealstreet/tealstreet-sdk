@@ -168,6 +168,24 @@ describe('createCoreAdapter', () => {
     expect(writes[0].error).toMatch(/unknown market/);
   });
 
+  it('says the markets have not loaded, not that the market is unknown, while the list is empty (TEAL-1250)', async () => {
+    const { host, placeOrder } = fakeHost();
+    const store = host.getStore('main');
+    const loading = {
+      ...host,
+      findMarket: undefined,
+      readMarkets: undefined,
+      getStore: () => ({ ...store, markets: [] }),
+    };
+    await expect(
+      createCoreAdapter(loading as never).placeOrder(
+        { symbol: 'BTCUSDT', side: 'buy', type: OrderType.Market, amount: 1 } as never,
+        'main',
+      ),
+    ).rejects.toThrow('Markets have not loaded yet, so an order on BTCUSDT cannot be checked; try again in a moment');
+    expect(placeOrder).not.toHaveBeenCalled();
+  });
+
   describe('partial batch failures', () => {
     const batch = [
       { symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 },
@@ -474,9 +492,9 @@ describe('createCoreAdapter', () => {
     });
 
     it('still sums to itself when named, or when it is the only account on', () => {
-      expect(createCoreAdapter(withAccounts([REAL, DEMO]).host).getCombinedBalance({ accounts: ['Practice'] })).toMatchObject(
-        { totalEquity: 10_000 },
-      );
+      expect(
+        createCoreAdapter(withAccounts([REAL, DEMO]).host).getCombinedBalance({ accounts: ['Practice'] }),
+      ).toMatchObject({ totalEquity: 10_000 });
       const { host } = withAccounts([{ ...REAL, active: false }, DEMO], ['Practice']);
       expect(createCoreAdapter(host).getCombinedBalance({})).toMatchObject({ totalEquity: 10_000 });
     });
