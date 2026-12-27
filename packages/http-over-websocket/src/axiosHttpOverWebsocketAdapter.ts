@@ -462,6 +462,7 @@ const renewBeforeExpiry = async (howWebSocket: HOWWebSocket, getToken: () => Pro
     console.error('[HOW] Could not renew the proxy token; using the current one until it expires');
   } else if (howWebSocket.authState !== HOWWebSocketAuthState.Good) {
     howWebSocket.renewal = undefined;
+    howWebSocket.reportState();
   }
   return howWebSocket.acceptedToken;
 };
@@ -556,7 +557,7 @@ const createAxiosHttpOverWebsocketAdapter = (
   // Support legacy signature: createAxiosHttpOverWebsocketAdapter(customParser)
   const opts: CreateAxiosHttpOverWebsocketAdapterOptions =
     typeof options === 'function' ? { customParser: options } : options || {};
-  const { customParser, region, WebSocket: WebSocketCtor } = opts;
+  const { customParser, region, WebSocket: WebSocketCtor, onState } = opts;
   const ownedSockets = new Map<'JA' | 'SG', HOWWebSocket>();
   let lastSocket: HOWWebSocket | undefined;
   const abort = new AbortController();
@@ -592,6 +593,7 @@ const createAxiosHttpOverWebsocketAdapter = (
       let owned = ownedSockets.get(selectedRegion);
       if (!owned) {
         owned = new HOWWebSocket(tunnelEgressUrl(selectedRegion === 'JA' ? 'jp' : 'sg'), WebSocketCtor);
+        owned.onState = onState;
         ownedSockets.set(selectedRegion, owned);
       }
       howWebSocket = owned;

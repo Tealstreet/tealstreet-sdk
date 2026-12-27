@@ -32,6 +32,7 @@ export async function connect(server: {
     getToken: server.getToken,
     venues: [hyperliquid],
     onConnection: (connected, problem) => console.log(connected ? 'connected' : (problem?.message ?? 'reconnecting')),
+    onOrderRoute: (open) => console.log(open ? 'orders can get through' : 'orders are blocked'),
     onSignIssue: ({ reason }) => console.warn('signing problem:', reason),
   });
   const { exchange, ready, keyUnchecked } = await client.addAccount({
@@ -116,6 +117,26 @@ While it is `true`, `exchange.store` holds the positions and orders as read on t
 - Removing the account, with its `dispose()` or the client's `close()`, turns it `false` for good.
 - A connection that dies silently is noticed only after up to about 30 seconds; `current` can't
   change before that.
+
+## Whether orders can get through
+
+With a Flowstack token, orders have a connection of their own, to the trade tunnel. The client opens it
+and signs it in as soon as it connects, before any order. `client.orderRouteOpen` says how it is, and
+`onOrderRoute(open)` is called each time that changes:
+
+| `orderRouteOpen` | Meaning                                                                                                   |
+| ---------------- | --------------------------------------------------------------------------------------------------------- |
+| `undefined`      | the first attempt to connect hasn't ended, or orders go straight to Hyperliquid (no token of Flowstack's) |
+| `true`           | open and signed in; renewing the token doesn't change it                                                  |
+| `false`          | it couldn't open, was lost, or its token was refused                                                      |
+
+- It informs only. An order is tried either way, and fails with `outcome: 'notSent'` after 20 seconds if
+  the connection doesn't come back.
+- A lost connection is opened and signed in again without an order, and the callback says when it is back.
+- It is separate from `onConnection`, which is about the exchange server: either can be down alone.
+- `true` is no promise that Hyperliquid accepts an order. A connection that dies silently is noticed only
+  after up to about 30 seconds.
+- `close()` turns a `true` to `false`, once. Nothing is reported after it.
 
 ## Hyperliquid keys
 
