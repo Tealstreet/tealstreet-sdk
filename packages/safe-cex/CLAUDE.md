@@ -2109,6 +2109,10 @@ rejection are unchanged, and an Unknown outcome never carries it.
 carries `cause_code: STALE_NONCE`** (Lighter `21104`, TEALSTREET-NEXT-FC5). It was not
 accepted and its text asks the user to try again; the same Rejected-only rule applies.
 
+**A failed `findOrderByClientOrderId` is not reported** (TEAL-797): the lookup settles a send
+whose answer was lost, and its caller (NX's lost-send resolver, a TWAP restore) owns that
+unknown outcome. A raw "HTTP admission deadline expired" toast beside it read as the order failing.
+
 **A rate-limited candle read is not reported at all** (TEALSTREET-NEXT-ECD): a `fetchCandles`
 failure classified `rateLimited` rejects to its caller, is marked reported and leaves one
 `candle read rate limited` warning breadcrumb. The caller owns the pacing (the venue's local
@@ -2969,12 +2973,13 @@ reconciliation, then normal ancillary reads and bulk caller history/candles in b
 admission layers. Account State/Orders, reconnect snapshots and Role/Mode/Spot
 use the reconciliation class; its 1,000-weight ceiling shares the critical reserve,
 while explicit fence/amend reads retain first rank. The three-slot financial bound
-stays in place. Startup fees/builder are queued until financial reads settle; a live
-placement can release its queued builder check with its ordinary class and bound. The 1,000-weight
+stays in place. Startup fees/builder are queued until financial reads settle; a settings
+check releases a queued builder read with its ordinary class, while an opening amend's
+approval read is critical and slot-free (TEAL-797). The 1,000-weight
 bucket refills at 1,000/min; noncritical work can occupy 800, reserving 200 for
 critical reads. Native refill is continuous. Pending native metadata supplies the
-closed class through the Hyperliquid-only WASM `httpReadClass` export; a caller
-orderStatus lookup stays bulk. Classes never enter HTTP bytes or grant authority.
+closed class through the Hyperliquid-only WASM `httpReadClass` export; the client-ID
+orderStatus lookup is critical, other caller history bulk (TEAL-797). Classes never enter HTTP bytes or grant authority.
 Weight-blocked preparations keep their leased FIFO position through dispatch.
 Candles retain their original 20 s native bound, capped by a shorter caller wait;
 queued expiry cannot turn into a late send. See `docs/plans/callers/hl-critical-read-priority.md`.
