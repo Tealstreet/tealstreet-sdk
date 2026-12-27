@@ -1136,8 +1136,13 @@ impl Trading {
                     index: state.placement_index,
                 });
             }
-            if let Kind::Place { expected, .. } = &operation.kind {
+            if let Kind::Place { expected, leg, .. } = &operation.kind {
                 state.placement_index += expected.len();
+                if matches!(leg, Some(STOP_REPLACEMENT | STOP_RESTORE)) {
+                    account
+                        .moved_stops
+                        .extend(expected.iter().flatten().cloned());
+                }
             }
             if let Kind::CancelProof { report } = &operation.kind
                 && let Some(proof) = self.cancel_proofs.get_mut(&job)
@@ -1811,6 +1816,18 @@ impl Trading {
             self.amend_locks.remove(id);
             account.finish_amend(id, cx.now, rejected);
         }
+        // Kept after a read-back refusal, whose stream row may still come.
+        if let Kind::Place {
+            expected,
+            leg: Some(STOP_REPLACEMENT | STOP_RESTORE),
+            ..
+        } = &request.kind
+            && !rejected
+        {
+            for id in expected.iter().flatten() {
+                account.moved_stops.remove(id);
+            }
+        }
         let Some(job) = self.jobs.get_mut(&request.job) else {
             return;
         };
@@ -1849,7 +1866,13 @@ impl Trading {
                             },
                         });
                     } else {
-                        let cause = job.withheld.unwrap_or("its replacement was refused");
+                        let reason = (job.errors.last())
+                            .filter(|error| !error.message.is_empty())
+                            .map_or_else(String::new, |error| format!(" ({})", error.message));
+                        let cause = match job.withheld {
+                            Some(cause) => cause.to_owned(),
+                            None => format!("its replacement was refused{reason}"),
+                        };
                         let mut error = VenueError::new(format!(
                             "Your {symbol} stop is unchanged: {cause}, so the old stop was put back as a new order"
                         ));
@@ -2000,7 +2023,8 @@ impl Trading {
                     // would double that. Beside an accepted order, this line is the only report.
                     let fails_command =
                         leg.is_none() && job.results.is_empty() && job.operations.is_empty();
-                    let level = if fails_command {
+                    let moved = matches!(leg, Some(STOP_REPLACEMENT | STOP_RESTORE));
+                    let level = if fails_command || moved {
                         Level::Warn
                     } else {
                         Level::Error

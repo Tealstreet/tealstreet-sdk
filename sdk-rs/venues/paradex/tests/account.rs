@@ -1857,3 +1857,140 @@ fn missing_json_or_truncated_binary_position_data_revokes_completeness() {
         assert!(!h.e.store().positions_complete());
     }
 }
+
+fn order_decisions(
+    h: &Harness,
+) -> Vec<(
+    &'static str,
+    Vec<(&'static str, safe_cex_engine::log::Value)>,
+)> {
+    h.actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == safe_cex_engine::log::code::ORDER_ACCEPTED
+                    || event.code == safe_cex_engine::log::code::ORDER_REJECTED =>
+            {
+                Some((event.code, event.fields.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Paradex acknowledges a placement before its risk check, so each order's decision must name it.
+#[test]
+fn every_order_decision_names_its_order_and_an_undecided_row_reports_none() {
+    use safe_cex_engine::log::code::{ORDER_ACCEPTED, ORDER_REJECTED};
+    let id = ("orderId", "123".into());
+    let row = |status: &str, reason: &str, remaining: &str| {
+        ORDER
+            .replace("\"status\":\"OPEN\"", &format!("\"status\":\"{status}\""))
+            .replace(
+                "\"instruction\":\"GTC\"",
+                &format!("\"instruction\":\"GTC\",\"cancel_reason\":\"{reason}\""),
+            )
+            .replace(
+                "\"remaining_size\":\"2\"",
+                &format!("\"remaining_size\":\"{remaining}\""),
+            )
+            .replace("1700000000000", "1700000005000")
+    };
+    let accepted = vec![(ORDER_ACCEPTED, vec![id.clone()])];
+    let refused = vec![(
+        ORDER_REJECTED,
+        vec![id.clone(), ("orderType", "limit".into())],
+    )];
+    for (status, reason, remaining, expected) in [
+        ("NEW", "", "2", vec![]),
+        ("OPEN", "", "2", accepted.clone()),
+        ("UNTRIGGERED", "", "2", accepted.clone()),
+        ("CLOSED", "", "0", accepted.clone()),
+        ("CLOSED", "USER_CANCELED", "2", accepted.clone()),
+        ("CLOSED", "NOT_ENOUGH_MARGIN", "2", refused.clone()),
+        (
+            "CLOSED",
+            "NOT_ENOUGH_MARGIN",
+            "1",
+            [accepted, refused].concat(),
+        ),
+    ] {
+        let (mut h, socket) = loaded();
+        authenticate(&mut h, socket);
+        h.now += 5_000.;
+        h.actions.clear();
+        order_update(&mut h, socket, &row(status, reason, remaining));
+        assert_eq!(
+            order_decisions(&h),
+            expected,
+            "{status} {reason} {remaining}"
+        );
+    }
+}
+
+#[test]
+fn each_refused_order_is_reported_once_and_post_only_keeps_its_typed_reason() {
+    let (mut h, socket) = loaded();
+    authenticate(&mut h, socket);
+    h.now += 5_000.;
+    h.actions.clear();
+    for (id, kind, instruction, reason) in [
+        ("1", "STOP_LOSS_MARKET", "GTC", "INVALID_TPSL_TRIGGER_PRICE"),
+        (
+            "2",
+            "TAKE_PROFIT_MARKET",
+            "GTC",
+            "INVALID_TPSL_TRIGGER_PRICE",
+        ),
+        ("3", "LIMIT", "GTC", "NOT_ENOUGH_MARGIN"),
+        ("4", "LIMIT", "POST_ONLY", "POST_ONLY_WOULD_CROSS"),
+    ] {
+        let row = ORDER
+            .replace("\"id\":\"123\"", &format!("\"id\":\"{id}\""))
+            .replace("\"type\":\"LIMIT\"", &format!("\"type\":\"{kind}\""))
+            .replace("\"status\":\"OPEN\"", "\"status\":\"CLOSED\"")
+            .replace(
+                "\"instruction\":\"GTC\"",
+                &format!("\"instruction\":\"{instruction}\",\"trigger_price\":\"105\",\"cancel_reason\":\"{reason}\""),
+            )
+            .replace("1700000000000", "1700000005000");
+        // Paradex can send the same row again.
+        order_update(&mut h, socket, &row);
+        order_update(&mut h, socket, &row);
+    }
+    let reported: Vec<_> = h
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(event)) => {
+                assert_eq!(event.level, safe_cex_engine::Level::Error);
+                assert_eq!(event.code, safe_cex_engine::log::code::ORDER_REJECTED);
+                Some((event.fields[0].clone(), event.message.to_string()))
+            }
+            _ => None,
+        })
+        .collect();
+    let past = |name: &str| {
+        format!(
+            "Paradex didn’t place your BTC-USD-PERP {name} at 105: that price is already past the market. Check the trigger price before trying again."
+        )
+    };
+    assert_eq!(
+        reported,
+        [
+            (("orderId", "1".into()), past("stop loss")),
+            (("orderId", "2".into()), past("take profit")),
+            (
+                ("orderId", "3".into()),
+                "Paradex order rejected: NOT_ENOUGH_MARGIN".to_owned()
+            ),
+            (
+                ("orderId", "4".into()),
+                format!(
+                    "Paradex order rejected: POST_ONLY_WOULD_CROSS: {}",
+                    safe_cex_engine::error::POST_ONLY_REFUSED
+                )
+            ),
+        ]
+    );
+}

@@ -86,6 +86,7 @@ import {
   isPhemexTradingCapacityRefusal,
   isTransportFailure,
   markErrorReported,
+  serializeCommandError,
 } from '../../commandOutcome';
 import { exchangeMetadata, getExchangeMetadata } from '../../exchangeMetadata';
 import { copyHistoryCompleteness, historyCompletenessOf, withHistoryCompleteness } from '../../historyCompleteness';
@@ -177,6 +178,7 @@ import {
   PageCandleSources,
 } from './pageCandleSources';
 import { mapParadexSignerSetup } from './paradexSignerSetup';
+import { decidesAfterAnswer, placementFailure, PlacementWatch } from './placementConfirmation';
 import {
   IN_PROCESS_PUBLIC_FEED_TIMEOUT_MS,
   inProcessPortPair,
@@ -3428,6 +3430,8 @@ export class RustEngineExchange extends BaseExchange {
     this.emitter.emit('host-diagnostic', diagnostic);
   };
 
+  private readonly placementWatches = new Set<PlacementWatch>();
+
   private receiveEvent = (event: EngineEvent) => {
     if (event.code === 'http.request_failed') event = { ...event, fields: { ...event.fields, venue: this.name } };
 
@@ -3488,7 +3492,10 @@ export class RustEngineExchange extends BaseExchange {
       const named = typeof event.fields?.symbols === 'string' ? event.fields.symbols.split(',') : [''];
       this.refreshSourceOrders(named.includes('') ? undefined : named);
     }
+    for (const watch of this.placementWatches) watch.receiveEvent(event);
     this.emitter.emit('engine-event', event);
+    // A signal for whoever waits on the placement, not a line for the log.
+    if (event.code === 'order.accepted') return;
     // Only an explicit clock-advice listener replaces the generic info log.
     if (event.code === 'bybit.clock.corrected' && event.level === 'info' && this.emitter.hasListeners('clock-advice')) {
       this.emitter.emit('clock-advice', event);
@@ -3945,7 +3952,33 @@ export class RustEngineExchange extends BaseExchange {
     if (capabilities.stpControls) for (const order of orders) this.validateAsterStp(order.stpMode);
     for (const order of orders) this.attemptedPlacementSymbols.add(order.symbol);
     assertCurrent();
-    return this.writeCommand<string[]>(timing, { op: 'placeOrders', orders });
+    const send = () => this.writeCommand<string[]>(timing, { op: 'placeOrders', orders });
+    return this.options.confirmPlacements && decidesAfterAnswer(this.name) ? this.confirmPlaced(orders, send) : send();
+  };
+
+  /** Holds a placement's result until the venue has accepted or refused each order it acknowledged. */
+  private confirmPlaced = async (orders: PlaceOrderOpts[], send: () => Promise<string[]>): Promise<string[]> => {
+    const watch = new PlacementWatch();
+    this.placementWatches.add(watch);
+    this.emitter.on('fill', watch.receiveFill);
+    try {
+      let failure: unknown;
+      const ids = await send().catch((error: unknown) => {
+        failure = error;
+        return serializeCommandError(error).partialOrderIds ?? [];
+      });
+      if (!ids.length) {
+        if (failure !== undefined) throw failure;
+        return ids;
+      }
+      const venue = exchangeMetadata[this.name]?.prettyName ?? this.name;
+      const result = placementFailure(venue, orders, ids, await watch.settle(ids), failure);
+      if (result) throw result;
+      return ids;
+    } finally {
+      this.placementWatches.delete(watch);
+      this.emitter.off('fill', watch.receiveFill);
+    }
   };
 
   placeOrder = async (opts: AsterDEXPlaceOrderOpts) => {

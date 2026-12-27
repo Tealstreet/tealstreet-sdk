@@ -5117,3 +5117,103 @@ fn review_unknown_telemetry_carries_decimal_accepted_ids() {
         events[0]
     );
 }
+
+/// What the trader is shown: a warning is only logged.
+fn shown_errors(h: &Harness) -> Vec<String> {
+    h.actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.level == safe_cex_engine::Level::Error =>
+            {
+                Some(event.message.to_string())
+            }
+            Action::Notice(safe_cex_engine::Notice::CommandFailed { error, .. }) => {
+                Some(error.message.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+fn rejections_of(h: &Harness, id: &str) -> usize {
+    h.actions
+        .iter()
+        .filter(|a| {
+            matches!(a, Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == safe_cex_engine::log::code::ORDER_REJECTED
+                    && event.fields.contains(&("orderId", id.into())))
+        })
+        .count()
+}
+fn private_socket(h: &Harness) -> safe_cex_engine::SocketId {
+    h.actions
+        .iter()
+        .find_map(|a| match a {
+            Action::WsConnect {
+                socket,
+                channel: Some(safe_cex_engine::SocketChannel::Private),
+                ..
+            } => Some(*socket),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_moved_stop_paradex_refuses_is_told_once_and_its_order_still_has_its_own_result() {
+    for when in ["before the answer", "before the read", "after the read"] {
+        let mut h = with_untriggered_stop();
+        let socket = private_socket(&h);
+        amend_stop(&mut h, 13);
+        let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+        h.respond(cancel, 204, "");
+        confirm_stop_cancel(&mut h);
+        let place = h.take("/orders");
+        let payload: Payload = serde_json::from_str(place.body.as_deref().unwrap()).unwrap();
+        let client = payload.client_id.unwrap();
+        let row = placed_row("124", "INVALID_TPSL_TRIGGER_PRICE").replacen(
+            '{',
+            &format!(r#"{{"client_id":"{client}","#),
+            1,
+        );
+        let update = format!(
+            r#"{{"jsonrpc":"2.0","method":"subscription","params":{{"channel":"orders.ALL","data":{row}}}}}"#
+        );
+        let stream = |h: &mut Harness| {
+            h.e.handle(
+                h.now,
+                Event::WsMessage {
+                    socket,
+                    text: &update,
+                },
+            );
+            h.collect();
+        };
+        if when == "before the answer" {
+            stream(&mut h);
+        }
+        h.respond(
+            place,
+            201,
+            &format!(r#"{{"id":"124","client_id":"{client}"}}"#),
+        );
+        if when == "before the read" {
+            stream(&mut h);
+        }
+        let read = take_method(&mut h, Method::Get, "/orders/124");
+        h.respond(read, 200, &row);
+        if when == "after the read" {
+            stream(&mut h);
+        }
+        accept_stop(&mut h, "125");
+        placed_stop_rests(&mut h, "125");
+        assert_eq!(
+            shown_errors(&h),
+            [
+                "Your BTC-USD-PERP stop is unchanged: its replacement was refused (its price is already past the market), so the old stop was put back as a new order"
+            ],
+            "{when}"
+        );
+        assert_eq!(rejections_of(&h, "124"), 1, "{when}");
+    }
+}
