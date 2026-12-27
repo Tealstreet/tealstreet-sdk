@@ -51,7 +51,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     const unknownSymbol = this.findUnknownSymbolToken(ctx);
     if (unknownSymbol) {
       return this.error(
-        `${this.unknownOrderArgument(unknownSymbol)} Unknown symbol "${unknownSymbol}". Use a valid market symbol, or omit it to trade the focused symbol (${ctx.symbol}).`,
+        this.unknownSymbolArgument(ctx, unknownSymbol),
       );
     }
 
@@ -118,7 +118,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     if (!ticker?.last) {
       throw new Error(`Current price not available for ${symbol}`);
     }
-    return parseFloat(this.processPrice(arg, ticker.last));
+    return Number(this.processPrice(arg, ticker.last));
   }
 
   /** Reject unknown explicit symbols before constructing fan-out orders.
@@ -319,7 +319,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
           sym,
           args[sizeArgIndex],
           reduceOnly,
-          parseFloat(this.processPrice(price, currentPrice)),
+          Number(this.processPrice(price, currentPrice)),
           stopLoss,
           postOnly,
         ),

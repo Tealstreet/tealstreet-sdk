@@ -1,5 +1,5 @@
-// Packs the browser COSIGNED client: node build.mjs [--newest-wasm]
-// Writes dist/package (what npm packs) and dist/*.tgz. Nothing here publishes.
+// Packs the browser COSIGNED client: node build.mjs [--newest-wasm | --release <x.y.z>]
+// Writes dist/package (what npm packs) and dist/*.tgz. Only --release makes one npm would accept.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -23,7 +23,12 @@ const DIST = path.join(HERE, 'dist');
 const OUT = path.join(DIST, 'package');
 const METAFILE = path.join(DIST, 'metafile.json');
 const SDK = 'Tealstreet/tealstreet-sdk';
-const { values: args } = parseArgs({ options: { 'newest-wasm': { type: 'boolean', default: false } } });
+const { values: args } = parseArgs({
+  options: { 'newest-wasm': { type: 'boolean', default: false }, release: { type: 'string' } },
+});
+if (args.release !== undefined && !/^\d+\.\d+\.\d+$/.test(args.release))
+  throw new Error(`The release version must be X.Y.Z, got ${args.release}`);
+if (args.release && args['newest-wasm']) throw new Error('A release takes the wasm built from its own commit');
 const run = (command, argv, options = {}) =>
   execFileSync(command, argv, { cwd: ROOT, stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8', ...options });
 
@@ -169,6 +174,10 @@ function venueEntries() {
 function manifest(wasmRelease) {
   const entry = (name) => ({ types: `./${name}.d.ts`, default: `./${name}.js` });
   const source = JSON.parse(readFileSync(path.join(HERE, 'package.json'), 'utf8'));
+  if (args.release) {
+    source.version = args.release;
+    delete source.private;
+  }
   const exports = { '.': entry('index') };
   for (const family of VENUES) exports[`./${family}`] = entry(family);
   writeFileSync(path.join(OUT, 'package.json'), `${JSON.stringify({ ...source, exports, wasmRelease }, null, 2)}\n`);
@@ -181,6 +190,8 @@ function licences() {
     `--metafile=${METAFILE}`,
     `--base=${HERE}`,
     `--output=${path.join(OUT, 'THIRD_PARTY_LICENSES.md')}`,
+    // index.d.ts declares this class; the bundled code does not use it.
+    '--header=packages/data-structures/src/RingBuffer.ts',
   ]);
 }
 
@@ -194,5 +205,5 @@ manifest(tag);
 licences();
 run('npm', ['pack', '--silent', `--pack-destination=${DIST}`, OUT]);
 const tarball = path.join(DIST, readdirSync(DIST).find((name) => name.endsWith('.tgz')));
-checkPack(tarball, VENUES);
+checkPack(tarball, VENUES, args.release);
 console.log(`wasm: ${tag}\n${tarball}`);

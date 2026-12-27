@@ -38,8 +38,8 @@ function makeExchange(opts: { name?: string; positions?: Position[]; fetched?: M
     name: opts.name ?? 'binance',
     store: {
       markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-        { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+        { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+        { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
       ],
       tickers: [
         { symbol: 'BTCUSDT', last: 50_000 },
@@ -200,7 +200,7 @@ describe('MarginModeCommand', () => {
 
     it('refuses a spot market, which the engine would settle as a no-op', async () => {
       const ex = makeExchange({ name: 'hyperliquid' });
-      ex.store!.markets!.push({ symbol: 'HFUN/USDC', base: 'HFUN', quote: 'USDC', isSpot: true } as never);
+      ex.store!.markets!.push({ id: 'HFUN/USDC', symbol: 'HFUN/USDC', base: 'HFUN', quote: 'USDC', isSpot: true } as never);
       ex.store!.tickers!.push({ symbol: 'HFUN/USDC', last: 1 } as never);
       const r = await cmd.execute(ctx(['marginmode', 'isolated', 'HFUN/USDC'], ex));
       expect(r.success).toBe(false);
