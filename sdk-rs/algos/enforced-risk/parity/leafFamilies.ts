@@ -29,6 +29,7 @@ import {
   autoStopVenueSupport,
 } from '../../../../packages/script-api-core/src/order/enforcedRiskAutoStopVenues';
 import {
+  attachedStopHeldBy,
   attachesStopOnResting,
   placesRealStopWhileFlat,
 } from '../../../../packages/script-api-core/src/order/enforcedRiskPlannedStopVenues';
@@ -332,6 +333,7 @@ export const LEAF_FAMILIES: Record<string, Family> = {
         message: autoStopUnavailableMessage(label, support) ?? null,
         messageInfo: autoStopUnavailableMessageInfo(label, support) ?? null,
         attachesStopOnResting: attachesStopOnResting(venue, conditional),
+        attachedStopHeldBy: attachedStopHeldBy(venue) ?? null,
         realStopWhileFlat: placesRealStopWhileFlat(venue),
       };
     },

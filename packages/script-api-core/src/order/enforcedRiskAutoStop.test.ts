@@ -12,7 +12,7 @@ import {
   decideEnforcedRisk,
   readEnforcedRiskBudget,
 } from './enforcedRisk';
-import { enforcedRiskBook, limitEntry, openPosition, stopOrder } from './enforcedRisk.fixtures';
+import { enforcedRiskBook, limitEntry, LINEAR_BTCUSDT, openPosition, stopOrder } from './enforcedRisk.fixtures';
 import {
   autoStopPlacesBeforeCancel,
   autoStopUnavailableMessage,
@@ -212,7 +212,7 @@ describe('autoStopPrice', () => {
     expect(withinAt(withCloser, Long, result.price)).toBe(true);
   });
 
-  it('is unknown while the side holds a stop-limit, which a trigger move would leave at its own limit', () => {
+  it('reports a stop-limit on the side as its own reason, which a trigger move would leave at its own limit', () => {
     for (const [side, trigger, limit] of [
       [Long, 59_500, 59_400],
       [Long, 59_800, 58_000],
@@ -227,9 +227,113 @@ describe('autoStopPrice', () => {
           },
         ],
       });
-      expect(autoStopPrice(book, side, { stopOrderId: 'whole' })).toEqual({ kind: 'none', reason: 'unknown' });
-      expect(autoStopPrice(book, side)).toEqual({ kind: 'none', reason: 'unknown' });
+      expect(autoStopPrice(book, side, { stopOrderId: 'whole' })).toEqual({ kind: 'none', reason: 'stopLimit' });
+      expect(autoStopPrice(book, side)).toEqual({ kind: 'none', reason: 'stopLimit' });
+      // an opening is not sized down for it: no size makes the stop-limit movable
+      const legs = [{ price: 60_000, nativeSize: 0.01, marketFilled: true }];
+      expect(autoStopOpening(book, side, legs)).toEqual({ kind: 'none', reason: 'stopLimit' });
     }
+  });
+
+  // review of #4316: cancelling the stop-limit cannot help a trade already past its max loss, so it is not the action
+  it('reports a trade past its max loss as such, whatever stop-limit it holds', () => {
+    const book = enforcedRiskBook({
+      positions: [openPosition(Long, 0.1, 60_000)],
+      referencePrice: 58_800,
+      orders: [
+        {
+          ...stopOrder(Long, 58_500, 0, { id: 'whole', extra: { conditionalOrderPrice: 58_400 } }),
+          symbol: 'BTCUSDT',
+        },
+      ],
+    });
+    const pastMaxLoss = { kind: 'none', reason: 'pastMaxLoss', blockedBy: { kind: 'market', price: 58_800 } };
+    expect(autoStopPrice(book, Long, { stopOrderId: 'whole' })).toEqual(pastMaxLoss);
+    expect(autoStopPrice(book, Long)).toEqual(pastMaxLoss);
+    const legs = [{ price: 58_800, nativeSize: 0.01, marketFilled: true }];
+    expect(autoStopOpening(book, Long, legs)).toEqual(pastMaxLoss);
+  });
+
+  it.each([
+    { maxLoss: 1.9, floor: 0.5, expected: { kind: 'none', reason: 'noFit', minStopDistancePct: 0.5 } },
+    { maxLoss: 1.9, floor: 2, expected: { kind: 'refused', reason: 'overRisked', minStopDistancePct: 2 } },
+    { maxLoss: 2.1, floor: 0.5, expected: { kind: 'none', reason: 'stopLimit' } },
+  ])(
+    'names the add floor beside a stop-limit as beside a market stop: max loss $maxLoss, floor $floor%',
+    ({ maxLoss, floor, expected }) => {
+      const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 1, price: 0.1 } };
+      const bookWith = (extra?: Order['extra']) => {
+        const book = enforcedRiskBook({
+          market,
+          positions: [openPosition(Long, 1, 100, market)],
+          orders: [stopOrder(Long, 95, 0, { id: 'whole', ...(extra && { extra }) })],
+          maxLoss: { kind: 'amount', value: maxLoss },
+          bufferBps: 0,
+          referencePrice: 100,
+        });
+        return { ...book, lotStep: 1, policy: { ...book.policy, minStopDistancePct: floor } as typeof book.policy };
+      };
+      const legs = [{ price: 101, nativeSize: 5, marketFilled: true }];
+      const beside = autoStopOpening(bookWith({ conditionalOrderPrice: 94.9 }), Long, legs);
+      const cancelled = autoStopOpening(bookWith(), Long, legs);
+      expect(beside).toMatchObject(expected);
+      if (cancelled.kind !== 'price') expect(beside).toEqual(cancelled);
+    },
+  );
+
+  it("asks the host's hooks about the stop-limit's own row, never a copy of it", () => {
+    const whole = stopOrder(Long, 59_500, 0, { id: 'whole', extra: { conditionalOrderPrice: 59_400 } });
+    const book = enforcedRiskBook({
+      positions: [openPosition(Long, 0.1, 60_000)],
+      orders: [{ ...whole, symbol: 'BTCUSDT' }],
+    });
+    const rows = new Set(book.orders);
+    const own = (order: Order) => {
+      expect(rows.has(order) || order.id.startsWith('enforced-risk-auto-stop')).toBe(true);
+      return order;
+    };
+    const watched = {
+      ...book,
+      nativeRemaining: (order: Order) => book.nativeRemaining(own(order)),
+      legOf: (order: Order) => void own(order),
+    };
+    const ownsStop = (order: Order) => rows.has(order);
+    const legs = [{ price: 60_000, nativeSize: 0.01, marketFilled: true }];
+    expect(autoStopPrice(watched, Long, { ownsStop })).toEqual({ kind: 'none', reason: 'stopLimit' });
+    expect(autoStopOpening(watched, Long, legs, { ownsStop })).toEqual({ kind: 'none', reason: 'stopLimit' });
+  });
+
+  it('names the stop-limit for an order too big whole when a smaller one fits once it is cancelled', () => {
+    const book = enforcedRiskBook({
+      positions: [openPosition(Long, 0.1, 60_000)],
+      orders: [
+        {
+          ...stopOrder(Long, 59_500, 0, { id: 'whole', extra: { conditionalOrderPrice: 59_400 } }),
+          symbol: 'BTCUSDT',
+        },
+      ],
+    });
+    const legs = [{ price: 60_000, nativeSize: 10, marketFilled: true }];
+    expect(autoStopPrice(book, Long, { candidateLegs: legs })).toEqual({ kind: 'none', reason: 'noFit' });
+    expect(autoStopOpening(book, Long, legs)).toEqual({ kind: 'none', reason: 'stopLimit' });
+  });
+
+  it('is not the stop-limit reason for a market stop or a stop-limit on the other side', () => {
+    const marketStop = enforcedRiskBook({
+      positions: [openPosition(Long, 0.1, 60_000)],
+      orders: [{ ...stopOrder(Long, 59_500, 0, { id: 'whole' }), symbol: 'BTCUSDT' }],
+    });
+    expect(autoStopPrice(marketStop, Long, { stopOrderId: 'whole' }).kind).toBe('price');
+    const otherSide = enforcedRiskBook({
+      positions: [openPosition(Long, 0.1, 60_000)],
+      orders: [
+        {
+          ...stopOrder(Short, 60_200, 0, { id: 'short', extra: { conditionalOrderPrice: 62_000 } }),
+          symbol: 'BTCUSDT',
+        },
+      ],
+    });
+    expect(autoStopPrice(otherSide, Long)).not.toEqual({ kind: 'none', reason: 'stopLimit' });
   });
 
   it('walks a manual whole stop at the price when no stop is named', () => {
@@ -629,18 +733,19 @@ describe('autoStopPrice with stop ownership', () => {
         positions: [position],
         orders: [autoStop, traderStop(side, at(side, 100), 0.05, limit)],
       });
-      expect(autoStopPrice(book, side, { stopOrderId: 'auto-whole' })).toEqual({ kind: 'none', reason: 'unknown' });
+      // without ownsStop every loss-side stop is owned, this stop-limit too: its own reason (TEAL-614)
+      expect(autoStopPrice(book, side, { stopOrderId: 'auto-whole' })).toEqual({ kind: 'none', reason: 'stopLimit' });
       const credited = priceOf(autoStopPrice(book, side, { stopOrderId: 'auto-whole', ownsStop }));
       expect(withinOwned(book, side, credited)).toBe(true);
       expect(withinOwned(book, side, round(credited + sign(side) * TICK))).toBe(false);
-      // an owned stop-limit is still unknown: a move keeps its limit
+      // an owned stop-limit is its own reason, never moved: a move keeps its limit (TEAL-614)
       const ownedLimit = enforcedRiskBook({
         positions: [position],
         orders: [{ ...autoStop, extra: { conditionalOrderPrice: at(side, 600) } }],
       });
       expect(autoStopPrice(ownedLimit, side, { stopOrderId: 'auto-whole', ownsStop })).toEqual({
         kind: 'none',
-        reason: 'unknown',
+        reason: 'stopLimit',
       });
     });
 

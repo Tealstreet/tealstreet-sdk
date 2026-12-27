@@ -117,6 +117,7 @@ fn limit(symbol: &str, side: OrderSide, amount: f64, price: f64) -> PlaceOrderOp
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 
@@ -1777,6 +1778,56 @@ fn income_ids_match_ts_and_hedge_legs_survive_while_page_repeats_collapse() {
             ("BTCUSDT-SETTLEMENT-1672128000000:funding", -0.5),
             ("trade-1-DOGEUSDT-TRADE-1672127000000:flow", -0.42),
             ("trade-1-DOGEUSDT-TRADE-1672127000000:fee", -0.0055),
+        ],
+        "{result}"
+    );
+}
+
+#[test]
+fn a_usdc_settlement_reports_its_session_profit_apart_from_its_funding() {
+    let mut h = ready();
+    let result = query_result(
+        &mut h,
+        33,
+        Query::Income {
+            symbol: None,
+            kind: None,
+            from_ms: Some(1672120000000.0),
+            to_ms: Some(1672130000000.0),
+            limit: None,
+        },
+        "/v5/account/transaction-log",
+        &[
+            r#"{"retCode":0,"retMsg":"OK","result":{"nextPageCursor":"","list":[{"id":"s","symbol":"BTCPERP","side":"Buy","size":"1","funding":"-0.5","fee":"0","cashFlow":"10","transactionTime":"1672128000000","type":"SETTLEMENT","currency":"USDC","category":"linear"}]}}"#,
+        ],
+    );
+    let rows = serde_json::from_str::<Vec<serde_json::Value>>(&result).unwrap();
+    let terms: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["tranId"].as_str().unwrap(),
+                r["category"].as_str().unwrap(),
+                r["incomeType"].as_str().unwrap(),
+                r["income"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        terms,
+        [
+            (
+                "BTCPERP-SETTLEMENT-1672128000000:flow",
+                "realized_pnl",
+                "REALIZED_PNL",
+                10.0
+            ),
+            (
+                "BTCPERP-SETTLEMENT-1672128000000:funding",
+                "funding",
+                "FUNDING_FEE",
+                -0.5
+            ),
         ],
         "{result}"
     );
@@ -5731,4 +5782,45 @@ fn a_list_refused_for_one_market_after_a_reconnect_is_read_again() {
     }
     assert_eq!(h.socket("/v5/private"), Some(socket), "never reconnected");
     assert!(!h.engine.store().loaded().orders_stale);
+}
+
+/// TEAL-1099: an account with nothing open is otherwise not listed again for minutes.
+#[test]
+fn a_position_list_that_fails_after_a_reopen_is_asked_for_again() {
+    const SUBSCRIBED: &str = r#"{"success":true,"ret_msg":"","op":"subscribe"}"#;
+    let mut h = ready();
+    let answer = |h: &mut Harness| {
+        while !h.requests.is_empty() {
+            let request = h.requests.remove(0);
+            let body = match request.url.contains("wallet-balance") {
+                true => WALLET,
+                false => EMPTY_LIST,
+            };
+            h.reply(request.id, 200, body);
+        }
+    };
+    h.message("/v5/private", SUBSCRIBED);
+    answer(&mut h);
+    assert!(!h.engine.store().loaded().positions_stale);
+    let socket = h.socket("/v5/private").unwrap();
+    h.event(Event::WsClosed { socket, code: 1006 });
+    assert!(h.engine.store().loaded().positions_stale);
+    h.advance(2_000.);
+    let socket = h.socket("/v5/private").unwrap();
+    h.event(Event::WsOpened { socket });
+    h.message(
+        "/v5/private",
+        r#"{"success":true,"ret_msg":"","op":"auth"}"#,
+    );
+    h.message("/v5/private", SUBSCRIBED);
+    while h.has_request("/v5/position/list") {
+        h.respond("/v5/position/list", 500, "{}");
+    }
+    assert!(h.engine.store().loaded().positions_stale, "listed nothing");
+    // Reads that landed before the gap can cost one more list.
+    for _ in 0..2 {
+        h.advance(6_000.);
+        answer(&mut h);
+    }
+    assert!(!h.engine.store().loaded().positions_stale);
 }

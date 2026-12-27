@@ -196,7 +196,7 @@ pub(crate) fn client_order_id(venue: &str, intent: &str) -> Option<String> {
     match venue {
         "hyperliquid" | "hyperliquidspot" => Some(format!("0x{}", hex())),
         "bitget" | "bitgetusdc" | "bitgetinverse" | "okx" | "okxdemo" | "okxeu" | "okxeudemo"
-        | "blofin" | "binancepm" => Some(hex()),
+        | "okxspot" | "okxdemospot" | "blofin" | "binancepm" => Some(hex()),
         "lighter" | "lighter-robinhood" | "binanceinverse" | "asterdex" | "kraken" | "mexc" => None,
         // WOO refuses the UUID, and router/outbox accept only lossless forms, so it
         // omits the ID exactly as the action path's WOO limits already do.
@@ -260,7 +260,10 @@ fn trigger_shape(order: &serde_json::Map<String, Value>) -> bool {
 
 // 116aeae12: protected Session controls pin Bybit's no-caller-ID protection path.
 pub(crate) fn bybit_protection(venue: &str, order: &serde_json::Map<String, Value>) -> bool {
-    matches!(venue, "bybit" | "bybitdemo" | "bybitinverse" | "bybitspot") && trigger_shape(order)
+    matches!(
+        venue,
+        "bybit" | "bybitdemo" | "bybitinverse" | "bybitspot" | "paper"
+    ) && trigger_shape(order)
 }
 
 /// Venues whose native adapter refuses a caller ID by order shape, so those submits
@@ -273,9 +276,11 @@ pub(crate) fn trigger_refuses_caller_id(
 ) -> bool {
     let close = order.get("close").and_then(Value::as_bool) == Some(true);
     match venue {
-        "blofin" | "phemex" | "okx" | "okxdemo" | "okxeu" | "okxeudemo" | "bitget"
-        | "bitgetusdc" | "bitgetinverse" | "kucoin" | "bitunix" | "apexomni" | "cryptocom"
-        | "binance" | "binancespot" | "binancepm" => trigger_shape(order),
+        "blofin" | "phemex" | "okx" | "okxdemo" | "okxeu" | "okxeudemo" | "okxspot"
+        | "okxdemospot" | "bitget" | "bitgetusdc" | "bitgetinverse" | "kucoin" | "bitunix"
+        | "apexomni" | "cryptocom" | "binance" | "binancespot" | "binancepm" => {
+            trigger_shape(order)
+        }
         "bingx" | "paradex" => trigger_shape(order) || close,
         // Coinbase's adapter (futures and spot) refuses only a stop-market or close-only caller ID.
         "coinbase" | "coinbasespot" => {
@@ -389,7 +394,11 @@ pub(crate) fn action_wire_fingerprint(
         .collect())
 }
 
-fn canonical_value(value: &Value, out: &mut String, depth: usize) -> Result<(), &'static str> {
+pub(crate) fn canonical_value(
+    value: &Value,
+    out: &mut String,
+    depth: usize,
+) -> Result<(), &'static str> {
     if depth > 32 || out.len() > SUBMIT_MAX {
         return Err("not sent: parameters too large");
     }
@@ -454,7 +463,7 @@ mod activation_tests {
     #[test]
     fn bybit_protection_omission_is_exact_and_keeps_plain_and_other_venues() {
         let plain = json!({"type":"limit","amount":0.01,"price":55000});
-        for venue in ["bybit", "bybitdemo", "bybitinverse", "bybitspot"] {
+        for venue in ["bybit", "bybitdemo", "bybitinverse", "bybitspot", "paper"] {
             assert!(!super::bybit_protection(venue, plain.as_object().unwrap()));
             for field in ["triggerPrice", "stopLoss", "takeProfit"] {
                 let mut order = plain.clone();
@@ -517,6 +526,8 @@ mod activation_tests {
             "okxdemo",
             "okxeu",
             "okxeudemo",
+            "okxspot",
+            "okxdemospot",
             "bitget",
             "bitgetusdc",
             "bitgetinverse",

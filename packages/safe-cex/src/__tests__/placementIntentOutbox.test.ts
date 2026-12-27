@@ -74,6 +74,9 @@ function fixture(version: 1 | 2 = 2) {
     },
   };
 }
+// Filling the 1,056-row total with completed rows inside the key window costs the outbox a scan of every row
+// per call, which no test can avoid: 0.4 s locally, 2.7 s on CI and 5.6 s on a slow runner (160931260902).
+const FULL_OUTBOX_TIMEOUT_MS = 20_000;
 async function completed(box: DelegatedOutbox, id: string) {
   await box.enqueue(params, { intentId: id });
   await box.cancel(id); // No connection or handoff: a real queued cancellation.
@@ -98,20 +101,24 @@ describe('durable caller-intent retirement', () => {
 
   // CodeRabbit (AGT-106): completed rows inside the key window can fill the total cap. Once they
   // age out, an enqueue with no other compaction trigger must reclaim them instead of refusing.
-  it('reclaims aged completed rows when a later enqueue finds the outbox full', async () => {
-    const f = fixture();
-    const box = await DelegatedOutbox.open(f.options);
-    try {
-      for (let i = 0; i < 1056; i++) await completed(box, f.id());
-      await expect(box.enqueue(params, { intentId: f.id() })).rejects.toThrow('Outbox is closed or full');
-      f.advance(16_000);
-      const id = f.id();
-      expect(await box.enqueue(params, { intentId: id })).toBe(id);
-      expect(box.entries().length).toBeLessThanOrEqual(32 + 1);
-    } finally {
-      box.close();
-    }
-  });
+  it(
+    'reclaims aged completed rows when a later enqueue finds the outbox full',
+    async () => {
+      const f = fixture();
+      const box = await DelegatedOutbox.open(f.options);
+      try {
+        for (let i = 0; i < 1056; i++) await completed(box, f.id());
+        await expect(box.enqueue(params, { intentId: f.id() })).rejects.toThrow('Outbox is closed or full');
+        f.advance(16_000);
+        const id = f.id();
+        expect(await box.enqueue(params, { intentId: id })).toBe(id);
+        expect(box.entries().length).toBeLessThanOrEqual(32 + 1);
+      } finally {
+        box.close();
+      }
+    },
+    FULL_OUTBOX_TIMEOUT_MS,
+  );
 
   it('refuses a forgotten caller UUID after restoring the durable checkpoint', async () => {
     const f = fixture();
@@ -409,25 +416,29 @@ describe('caller-keyed row retention', () => {
   };
   const submits = (frames: string[], id: string) => submitCounts(frames).get(id) ?? 0;
 
-  it('a total full of settled caller rows does not block trading after a relaunch', async () => {
-    const f = fixture();
-    let box = await DelegatedOutbox.open(f.options);
-    for (let i = 0; i < 1056; i++) await completed(box, f.id());
-    await expect(box.enqueue(params, { intentId: f.id() })).rejects.toThrow('Outbox is closed or full');
-    box.close();
-    expect(f.rows.size).toBe(1056);
-    f.advance(16_000);
-    box = await DelegatedOutbox.open(f.options);
-    try {
-      expect(box.entries()).toHaveLength(32);
-      // Settled history holds none of the pending capacity: a full pending burst still fits.
-      for (let i = 0; i < 1024; i++) await box.enqueue(params, { intentId: f.id() });
-      await expect(box.enqueue(params)).rejects.toThrow('Outbox is closed or full');
-      expect(box.entries().filter((row) => row.state === 'queued')).toHaveLength(1024);
-    } finally {
+  it(
+    'a total full of settled caller rows does not block trading after a relaunch',
+    async () => {
+      const f = fixture();
+      let box = await DelegatedOutbox.open(f.options);
+      for (let i = 0; i < 1056; i++) await completed(box, f.id());
+      await expect(box.enqueue(params, { intentId: f.id() })).rejects.toThrow('Outbox is closed or full');
       box.close();
-    }
-  });
+      expect(f.rows.size).toBe(1056);
+      f.advance(16_000);
+      box = await DelegatedOutbox.open(f.options);
+      try {
+        expect(box.entries()).toHaveLength(32);
+        // Settled history holds none of the pending capacity: a full pending burst still fits.
+        for (let i = 0; i < 1024; i++) await box.enqueue(params, { intentId: f.id() });
+        await expect(box.enqueue(params)).rejects.toThrow('Outbox is closed or full');
+        expect(box.entries().filter((row) => row.state === 'queued')).toHaveLength(1024);
+      } finally {
+        box.close();
+      }
+    },
+    FULL_OUTBOX_TIMEOUT_MS,
+  );
 
   it('never evicts a pending or Unknown caller row to make room, and never resends it', async () => {
     const f = fixture();
@@ -626,26 +637,30 @@ describe('caller-keyed row retention', () => {
     }
   });
 
-  it('upgrading legacy storage to the checkpoint frees caller rows that had filled it', async () => {
-    const f = fixture(1);
-    let box = await DelegatedOutbox.open(f.options);
-    const first = f.id();
-    await completed(box, first);
-    for (let i = 1; i < 1056; i++) await completed(box, f.id());
-    f.advance(16_000);
-    await expect(box.enqueue(params, { intentId: f.id() })).rejects.toThrow('Outbox is closed or full');
-    box.close();
-
-    f.setVersion(2);
-    box = await DelegatedOutbox.open(f.options);
-    try {
-      expect(box.entries()).toHaveLength(32);
-      expect(f.floor()).toBeGreaterThan(delegatedIntentTime(first));
-      const id = f.id();
-      expect(await box.enqueue(params, { intentId: id })).toBe(id);
-      await expect(box.enqueue(params, { intentId: first })).rejects.toMatchObject({ code: 'intentRetired' });
-    } finally {
+  it(
+    'upgrading legacy storage to the checkpoint frees caller rows that had filled it',
+    async () => {
+      const f = fixture(1);
+      let box = await DelegatedOutbox.open(f.options);
+      const first = f.id();
+      await completed(box, first);
+      for (let i = 1; i < 1056; i++) await completed(box, f.id());
+      f.advance(16_000);
+      await expect(box.enqueue(params, { intentId: f.id() })).rejects.toThrow('Outbox is closed or full');
       box.close();
-    }
-  });
+
+      f.setVersion(2);
+      box = await DelegatedOutbox.open(f.options);
+      try {
+        expect(box.entries()).toHaveLength(32);
+        expect(f.floor()).toBeGreaterThan(delegatedIntentTime(first));
+        const id = f.id();
+        expect(await box.enqueue(params, { intentId: id })).toBe(id);
+        await expect(box.enqueue(params, { intentId: first })).rejects.toMatchObject({ code: 'intentRetired' });
+      } finally {
+        box.close();
+      }
+    },
+    FULL_OUTBOX_TIMEOUT_MS,
+  );
 });

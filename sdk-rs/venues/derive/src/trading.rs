@@ -157,6 +157,7 @@ impl Derive {
                 let step = cx
                     .store
                     .market(&symbol)
+                    .filter(|market| market.is_read_only != Some(true))
                     .map(|market| {
                         VecDeque::from([Step {
                             call: Call::CancelInstrument {
@@ -568,6 +569,9 @@ impl Derive {
         refs.iter()
             .map(|r| {
                 let market = cx.store.market(&r.symbol).ok_or("Unknown Derive market")?;
+                if market.is_read_only == Some(true) {
+                    return Err("Derive option markets are read-only".into());
+                }
                 let call = if cx.store.order(&r.id).is_some_and(|o| is_trigger(o.kind)) {
                     Call::CancelTrigger {
                         order_id: r.id.clone(),
@@ -863,6 +867,24 @@ impl Derive {
         Ok((url, Some(body), Box::new(recipe)))
     }
 
+    /// Stores a write reply's order. A fill, or a row that does not decode and is left to the
+    /// snapshot that follows, may have changed the position.
+    fn commit_reply_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        row: Option<crate::account::WireOrder>,
+    ) {
+        let order = row.and_then(|row| self.order_row(cx, &row));
+        if order.as_ref().is_none_or(|order| order.filled != 0.) {
+            self.account.positions_moved = true;
+        }
+        match order {
+            Some(order) if order.status == OrderStatus::Open => cx.store.upsert_order(order),
+            Some(order) => cx.store.remove_orders(&[order.id.as_str()]),
+            None => {}
+        }
+    }
+
     pub(crate) fn trade_response(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -911,6 +933,9 @@ impl Derive {
                 } else if response.is_ok() {
                     let _ = cx.http_write_unproven(&request.context, &error.message);
                 }
+                if error.outcome != Some(Outcome::Rejected) {
+                    self.account.positions_moved = true;
+                }
                 self.request_snapshot(cx);
                 self.finish_trade(cx, Err(error));
                 return;
@@ -920,18 +945,13 @@ impl Derive {
         let order_ids = match &request.effect {
             Effect::Place => match placed_order(result) {
                 Some((id, row)) => {
-                    // A row that does not decode is left to the snapshot that follows.
-                    if let Some(order) = row.and_then(|row| self.order_row(cx, &row)) {
-                        match order.status {
-                            OrderStatus::Open => cx.store.upsert_order(order),
-                            _ => cx.store.remove_orders(&[order.id.as_str()]),
-                        }
-                    }
+                    self.commit_reply_order(cx, row);
                     vec![id]
                 }
                 None => {
                     let error = unknown("Derive order reply has no order id");
                     let _ = cx.http_write_unproven(&request.context, &error.message);
+                    self.account.positions_moved = true;
                     self.request_snapshot(cx);
                     self.finish_trade(cx, Err(error));
                     return;
@@ -944,12 +964,7 @@ impl Derive {
                     match (placed, replaced.create_order_error) {
                         (Some((id, row)), _) => {
                             cx.store.remove_orders(&[old.as_str()]);
-                            if let Some(order) = row.and_then(|row| self.order_row(cx, &row)) {
-                                match order.status {
-                                    OrderStatus::Open => cx.store.upsert_order(order),
-                                    _ => cx.store.remove_orders(&[order.id.as_str()]),
-                                }
-                            }
+                            self.commit_reply_order(cx, row);
                             vec![id]
                         }
                         (None, Some(refused)) => {
@@ -965,6 +980,7 @@ impl Derive {
                             // Unknown: the old row stays until a snapshot settles it.
                             let error = unknown("Derive replace reply has no new order");
                             let _ = cx.http_write_unproven(&request.context, &error.message);
+                            self.account.positions_moved = true;
                             self.request_snapshot(cx);
                             self.finish_trade(cx, Err(error));
                             return;
@@ -974,6 +990,7 @@ impl Derive {
                 Err(_) => {
                     let error = unknown("Derive replace reply is not readable");
                     let _ = cx.http_write_unproven(&request.context, &error.message);
+                    self.account.positions_moved = true;
                     self.request_snapshot(cx);
                     self.finish_trade(cx, Err(error));
                     return;
@@ -1057,6 +1074,8 @@ impl Derive {
             .is_some_and(|job| retired.matches_preflight(&job.custody.preflight))
         {
             self.trading.active = self.trading.queue.pop_front();
+            // The engine settles a lost or HTTP 5xx reply itself; that write may have filled.
+            self.account.positions_moved |= self.trading.inflight;
             self.trading.inflight = false;
         }
         self.trading
@@ -1215,11 +1234,28 @@ struct Reply<'a> {
 }
 
 #[derive(Deserialize)]
-struct ReplyError {
-    code: i64,
+pub(crate) struct ReplyError {
+    pub(crate) code: i64,
     message: String,
     #[serde(default)]
     data: Option<Detail>,
+}
+
+impl ReplyError {
+    pub(crate) fn text(&self) -> Option<&str> {
+        match &self.data {
+            Some(Detail::Text(text)) if !text.is_empty() => Some(text),
+            _ => None,
+        }
+    }
+}
+
+fn reply(body: &str) -> Option<Reply<'_>> {
+    serde_json::from_str(body).ok()
+}
+
+pub(crate) fn reply_error(body: &str) -> Option<ReplyError> {
+    reply(body)?.error
 }
 
 /// An error's `data`: a text detail such as `"Retry after 200 ms"`, or anything else.
@@ -1238,17 +1274,13 @@ const MAY_HAVE_ACTED: [i64; 3] = [-32603, 9000, 9001];
 /// The JSON-RPC result, or why there is none. A well-formed error envelope below
 /// HTTP 500 is a refusal; anything else may have executed.
 fn parse_reply(response: Response<'_>) -> Result<&str, Box<(VenueError, Option<i64>)>> {
-    let reply = serde_json::from_str::<Reply<'_>>(response.body).ok();
-    match reply {
+    match reply(response.body) {
         Some(Reply {
             error: Some(error), ..
         }) if response.status < 500 && !MAY_HAVE_ACTED.contains(&error.code) => {
-            let detail = match &error.data {
-                Some(Detail::Text(text)) if !text.is_empty() => {
-                    format!(": {text}")
-                }
-                _ => String::new(),
-            };
+            let detail = error
+                .text()
+                .map_or(String::new(), |text| format!(": {text}"));
             Err(Box::new((
                 rejected(format!(
                     "Derive refused the request ({}): {}{detail}",

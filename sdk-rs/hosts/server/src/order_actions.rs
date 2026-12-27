@@ -415,6 +415,7 @@ pub fn settle(
 ) -> bool {
     let mut data = json!({"version":1,"intentId":id,"seq":seq,"outcome":"unknown","result":null,
         "error":{"message":"We couldn’t confirm this action. Check your open orders and positions before trying again.","outcome":"unknown"}});
+    let mut dispatched = false;
     match answer {
         Ok(result) => {
             let applied = match kind {
@@ -462,27 +463,12 @@ pub fn settle(
             }
         }
         Err(error) => {
-            // A later unsent leg cannot erase earlier native effects in a batch.
-            let partial = error["partialOrderIds"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty())
-                || error["partialOrderCount"].as_u64().is_some_and(|v| v > 0)
-                || error["elements"].as_array().is_some_and(|v| !v.is_empty());
-            // The engine's `rejected` means every released leg was definitively
-            // refused (AGT-68): no-effect proof, as for placement intents. Any
-            // partial, protection change or non-notSent element keeps it unknown.
-            let rejected = error["outcome"] == "rejected"
-                && !error["partial"].is_object()
-                && !error["protection"].is_string()
-                && error["partialOrderIds"]
-                    .as_array()
-                    .is_none_or(|v| v.is_empty())
-                && error["partialOrderCount"].as_u64().is_none_or(|v| v == 0)
-                && error["elements"]
-                    .as_array()
-                    .is_none_or(|v| v.iter().all(|e| e["status"] == "notSent"));
-            let not_sent = (error["outcome"] == "notSent" && !partial) || rejected;
+            // The engine's `notSent`, or its `rejected` (every released leg definitively
+            // refused, AGT-68), proves no effect unless some leg or side effect landed.
+            let not_sent = matches!(error["outcome"].as_str(), Some("notSent" | "rejected"))
+                && !crate::session::order_frames::partial_effects(&error);
             data["outcome"] = if not_sent { "refused" } else { "unknown" }.into();
+            dispatched = kind == "algo" && !not_sent && error["dispatched"] == true;
             let message: String = error["message"]
                 .as_str()
                 .unwrap_or("We couldn’t confirm this action. Check your open orders and positions before trying again.")
@@ -493,6 +479,9 @@ pub fn settle(
                 json!({"message":message,"outcome":if not_sent {"notSent"} else {"unknown"}});
             crate::order_contract::copy_error_classification(&error, &mut data["error"]);
         }
+    }
+    if dispatched {
+        return out.algo_dispatch_outcome(name, data);
     }
     out.action_outcome(name, data)
 }
@@ -867,12 +856,47 @@ mod tests {
                 Err(json!({"outcome":"notSent","message":"unsupported"})),
                 "refused",
             ),
+            // TEAL-1015: a wholly unsent batch still names its rows.
+            (
+                "cancelOrders",
+                Err(json!({"outcome":"notSent","message":"refused before send",
+                    "partial":{"orderIds":[],"total":1,"failedIndex":0},
+                    "elements":[{"index":0,"status":"notSent"}]})),
+                "refused",
+            ),
+            (
+                "place",
+                Err(json!({"outcome":"notSent","partial":{"orderIds":["native-first"]}})),
+                "unknown",
+            ),
+            (
+                "cancelOrders",
+                Err(json!({"outcome":"notSent","elements":[
+                    {"index":0,"status":"notSent"},{"index":1,"status":"unknown"}]})),
+                "unknown",
+            ),
             ("algo", Ok(Value::Null), "unknown"),
         ] {
             let (out, mut sent, _) = Out::channel(4);
             settle(&out, "main", &json!("intent"), 1, kind, answer);
             let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
             assert_eq!(frame["d"]["outcome"], expected, "{kind}: {frame}");
+        }
+    }
+
+    /// TEAL-1265: an algo handed to its job stays `unknown` on the wire, the marker never
+    /// reaches the receipt, and a real algo unknown (interrupted) is not marked dispatched.
+    #[tokio::test]
+    async fn an_algo_dispatch_stays_unknown_on_the_wire_without_its_marker() {
+        for error in [
+            json!({"message":"Your automated-order request was sent. Check its status before trying again.","outcome":"unknown","dispatched":true}),
+            json!({"message":"This action was interrupted. Check your open orders and positions before trying again.","outcome":"unknown"}),
+        ] {
+            let (out, mut sent, _) = Out::channel(4);
+            settle(&out, "main", &json!("intent"), 1, "algo", Err(error));
+            let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["d"]["outcome"], "unknown", "{frame}");
+            assert!(frame["d"]["error"].get("dispatched").is_none(), "{frame}");
         }
     }
 

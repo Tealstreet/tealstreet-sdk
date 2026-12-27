@@ -34,6 +34,24 @@ impl OrderSide {
     }
 }
 
+/// One causal orders read the store's rows are at least as new as.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrdersReadCover {
+    pub token: String,
+    /// The symbols it speaks for; `None` is the whole account.
+    pub symbols: Option<Vec<String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OrdersReadCover {
+    pub fn covers(&self, symbol: &str) -> bool {
+        self.symbols
+            .as_ref()
+            .is_none_or(|symbols| symbols.iter().any(|covered| covered == symbol))
+    }
+}
+
 /// A terminal stop execution and corroborating position close for an acknowledged group.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,6 +251,20 @@ pub enum OrderType {
     TakeProfit,
     #[serde(rename = "trailing_stop_market")]
     TrailingStopLoss,
+}
+
+impl OrderType {
+    /// Its serialized name, which hosts read as their own `OrderType`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Market => "market",
+            Self::Limit => "limit",
+            Self::Conditional => "conditional",
+            Self::StopLoss => "stop_market",
+            Self::TakeProfit => "take_profit_market",
+            Self::TrailingStopLoss => "trailing_stop_market",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,6 +495,9 @@ pub struct Market {
     pub active: bool,
     pub precision: Precision,
     pub limits: Limits,
+    /// What one unit of an order amount is worth: base, or quote on an inverse market.
+    /// Every size conversion scales by it, so a venue whose amounts are coin publishes 1
+    /// whatever contract value its own catalogue names (TEAL-1113).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contract_size: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -722,6 +757,11 @@ pub struct Loaded {
     /// loaded with the last rows, which may miss what changed during the gap.
     #[serde(rename = "ordersStale")]
     pub orders_stale: bool,
+    /// The private stream dropped and the account's positions have not been listed since:
+    /// `positions` stays loaded with the last rows, which may miss what changed during the gap.
+    /// Whether every row of a list could be read is `positions_complete`'s to say.
+    #[serde(rename = "positionsStale")]
+    pub positions_stale: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -817,6 +857,9 @@ pub struct PlaceOrderOpts {
         skip_serializing_if = "Option::is_none"
     )]
     pub attached_stop_scope: Option<AttachedStopScope>,
+    /// The resting stop this one replaces. Only Coinbase reads it (TEAL-1122).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces_order_id: Option<String>,
 }
 
 impl PlaceOrderOpts {
@@ -844,6 +887,31 @@ impl PlaceOrderOpts {
         (self.reduce_only == Some(true) || self.close == Some(true)) && self.has_attached_legs()
     }
 
+    /// TEAL-1255: why a buy marked `reduceOnly` or `close` is refused on Spot, which holds no
+    /// short: it would spend cash under a label that promises it can't. A sell is never refused.
+    pub fn position_only_buy(&self) -> Option<&'static str> {
+        if self.side != OrderSide::Buy {
+            None
+        } else if self.reduce_only == Some(true) {
+            Some("Reduce only can't be used on a Spot buy: there is no position to reduce.")
+        } else if self.close == Some(true) {
+            Some("Close can't be used on a Spot buy: there is no position to close.")
+        } else {
+            None
+        }
+    }
+
+    /// TEAL-1181: a limit order that may rest carrying a non-zero stop-loss or take-profit.
+    /// IOC and FOK never rest. A price that would cross counts too: its remainder can rest.
+    pub fn resting_entry_with_attached_legs(&self) -> bool {
+        self.kind == OrderType::Limit
+            && !matches!(
+                self.time_in_force,
+                Some(TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill)
+            )
+            && self.has_attached_legs()
+    }
+
     /// A non-zero attached stop-loss or take-profit, which split-bracket venues place as
     /// their own legs (AGT-214 names them in the write plan).
     pub fn has_attached_legs(&self) -> bool {
@@ -856,6 +924,14 @@ impl PlaceOrderOpts {
 /// AGT-120: one copy for every venue. Like [`stop_entry_legs_refusal`] it omits "nothing
 /// was sent": the outcome is `NotSent` and the app's placement toast already says so.
 pub const REDUCE_ONLY_LEGS_REFUSAL: &str = "A stop-loss or take-profit can't be attached to a reduce-only order. Place it as its own order.";
+
+/// The refusal where [`crate::Capabilities::refuses_resting_entry_legs`] holds (TEAL-1181).
+pub fn resting_entry_legs_refusal(venue: Option<&str>) -> String {
+    let venue = venue.unwrap_or("This exchange");
+    format!(
+        "{venue} can't attach a stop-loss or take-profit to a limit order that may rest. Place it after the order fills, or use a market order."
+    )
+}
 
 /// One refusal copy for every venue that cannot attach legs to a stop entry (AGT-115).
 /// It omits "nothing was sent": the outcome is `NotSent`, and the app's placement
@@ -988,6 +1064,75 @@ mod tests {
             stop_entry_legs_refusal("OKX"),
             "Attaching a stop-loss or take-profit to a stop entry isn't supported on OKX. Place the stop-loss after the entry fills."
         );
+    }
+
+    #[test]
+    fn only_a_buy_marked_reduce_only_or_close_is_a_position_only_buy() {
+        for (side, fields, expected) in [
+            ("buy", r#","reduceOnly":true"#, Some("Reduce only")),
+            ("buy", r#","close":true"#, Some("Close")),
+            (
+                "buy",
+                r#","reduceOnly":true,"close":true"#,
+                Some("Reduce only"),
+            ),
+            ("buy", r#","reduceOnly":false,"close":false"#, None),
+            ("buy", "", None),
+            ("sell", r#","reduceOnly":true,"close":true"#, None),
+        ] {
+            for kind in ["limit", "market", "conditional", "stop_market"] {
+                let order: PlaceOrderOpts = serde_json::from_str(&format!(
+                    r#"{{"symbol":"A","type":"{kind}","side":"{side}","amount":1{fields}}}"#
+                ))
+                .unwrap();
+                let reason = order.position_only_buy();
+                assert_eq!(reason.is_some(), expected.is_some(), "{kind}{side}{fields}");
+                assert!(
+                    reason
+                        .unwrap_or_default()
+                        .starts_with(expected.unwrap_or_default()),
+                    "{kind}{side}{fields}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_limit_that_may_rest_with_a_non_zero_leg_is_a_resting_entry() {
+        for (kind, extra, expected) in [
+            ("limit", r#","stopLoss":1"#, true),
+            ("limit", r#","takeProfit":2"#, true),
+            (
+                "limit",
+                r#","timeInForce":"GoodTillCancel","stopLoss":1"#,
+                true,
+            ),
+            ("limit", r#","timeInForce":"PostOnly","takeProfit":2"#, true),
+            (
+                "limit",
+                r#","timeInForce":"ImmediateOrCancel","stopLoss":1"#,
+                false,
+            ),
+            (
+                "limit",
+                r#","timeInForce":"FillOrKill","stopLoss":1"#,
+                false,
+            ),
+            ("limit", r#","stopLoss":0,"takeProfit":null"#, false),
+            ("limit", "", false),
+            ("market", r#","stopLoss":1"#, false),
+        ] {
+            let order: PlaceOrderOpts = serde_json::from_str(&format!(
+                r#"{{"symbol":"BTCUSDT","type":"{kind}","side":"buy","amount":1{extra}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                order.resting_entry_with_attached_legs(),
+                expected,
+                "{kind}{extra}"
+            );
+        }
+        assert!(resting_entry_legs_refusal(None).starts_with("This exchange can't attach"));
     }
 
     #[test]

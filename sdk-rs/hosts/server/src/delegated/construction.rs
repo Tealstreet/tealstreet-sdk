@@ -36,7 +36,9 @@ impl DelegatedPair {
 
     pub(crate) fn validate(&self, init: &InitPayload) -> Result<(), String> {
         if !crate::delegated::enabled(&init.exchange_name) {
-            return Err("Server trading isn’t available for this exchange".into());
+            return Err(crate::delegated::held(&init.exchange_name)
+                .unwrap_or("Server trading isn’t available for this exchange")
+                .into());
         }
         if init.public_only == Some(true) || init.account_name.starts_with("__pub_") {
             return Err("Server trading requires a trading account with API credentials".into());
@@ -192,6 +194,7 @@ fn write_public_options(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn venue_declaration_controls_existing_private_construction() {
         for opted_in in [false, true] {

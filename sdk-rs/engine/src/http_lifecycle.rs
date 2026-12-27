@@ -954,6 +954,8 @@ impl<P> Cx<'_, P> {
                     PendingHttp {
                         #[cfg(not(target_arch = "wasm32"))]
                         budget_write_owned: self.io.core.budget_write_owned(),
+                        #[cfg(not(feature = "order-locks"))]
+                        asked: self.now,
                         startup,
                         value: pending,
                         auth: None,
@@ -2299,6 +2301,35 @@ impl<V: Venue> Engine<V> {
         }
         #[cfg(feature = "repair-mutations")]
         self.flush_repair_notices(now);
+    }
+
+    /// Take back a mutation's release so its refusal settles like one before the claim.
+    /// `None` changes nothing. Spent pacing, nonces and write revisions stay spent.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn withdraw_release(&mut self, request: RequestId) -> Option<Preparation> {
+        let managed = self.io.core.managed_http.get_mut(&request)?;
+        // A refusal before the claim ends a whole group; its siblings may have been sent.
+        #[cfg(feature = "http-mutation-barriers")]
+        if managed.group.is_some() {
+            return None;
+        }
+        if managed.lifecycle.context().operation() != Operation::Mutation
+            || managed.response_started
+            || !managed.lifecycle.accepts_response()
+        {
+            return None;
+        }
+        self.io
+            .core
+            .request_contexts
+            .withdraw_release(managed.lifecycle.context(), request)
+            .ok()?;
+        managed.lifecycle.withdraw_release();
+        let preparation = managed.lifecycle.preparation();
+        if let Some(pending) = self.io.pending.get_mut(&request) {
+            self.venue.on_release_withdrawn(request, &mut pending.value);
+        }
+        Some(preparation)
     }
 
     /// Fail the attempts a Session retire fenced, each through the common

@@ -31,14 +31,14 @@ pub use routing::{
 pub use server::spawn_venue_account;
 pub use server::{
     AccountHandle, BookLevels, ClientLink, CommandFence, DisposalCause, FrameServer, InputRefused,
-    Outgoing, ServerConfig, spawn_account,
+    OrderView, Outgoing, RESIDENT_ORDER_VIEW_CHANGED, ServerConfig, spawn_account,
 };
 pub use socket_health::{
     SOCKET_STALE_MS, SocketDiagnostics, SocketHealth, SocketStats, SocketSummary,
 };
 pub use transport::{
     BoundHttp, HttpPrepareError, HttpPrepareFuture, NetworkTransport, PreparedHttp, RequestBudget,
-    SocketConnection, Transport, WebSocketWriteError, WebSocketWriter,
+    SendRefusal, SocketConnection, Transport, WebSocketWriteError, WebSocketWriter,
 };
 #[cfg(feature = "nonce-drain")]
 pub use transport::{DrainFuture, Drained};
@@ -72,8 +72,8 @@ pub enum HostEvent {
     HttpEnd(RequestId),
     HttpFailed(RequestId, String),
     HttpBudgetRefused(RequestId),
-    /// An unmanaged write lost its command's send authority before the final handoff.
-    HttpNotSent(RequestId, &'static str),
+    /// The transport refused this request before handing any of it to a socket.
+    HttpNotSent(RequestId, SendRefusal),
     HttpPrepared(
         safe_cex_engine::request_context::Preparation,
         Result<Box<dyn PreparedHttp>, HttpPrepareError>,
@@ -555,12 +555,10 @@ impl<V: Venue, T: Transport> Host<V, T> {
             HostEvent::HttpBudgetRefused(request) => {
                 engine.legacy_http_budget_refused(now, request, transport::REQUEST_BUDGET_MESSAGE)
             }
-            HostEvent::HttpNotSent(request, message) => engine.legacy_http_not_sent(
-                now,
-                request,
-                safe_cex_engine::request_context::Error::Revoked,
-                VenueError::new(message),
-            ),
+            HostEvent::HttpNotSent(request, refusal) => {
+                let (reason, error) = refusal.into_parts();
+                engine.http_not_sent(now, request, reason, error)
+            }
             HostEvent::HttpFailed(request, error) => engine.handle(
                 now,
                 Event::HttpFailed {
@@ -681,7 +679,6 @@ impl<V: Venue, T: Transport> Host<V, T> {
                     // running: an abort never lets a revocation return while the signer signs
                     let lease = self.engine.take_signing_authority(attempt);
                     let task = tokio::spawn(async move {
-                        let _lease = lease;
                         use safe_cex_engine::signing::SignError;
                         if events.is_closed() {
                             return;
@@ -692,7 +689,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
                                 _ = events.closed() => return,
                                 result = tokio::time::timeout(
                                     Duration::from_millis(u64::from(timeout_ms)),
-                                    signer.sign(work),
+                                    signer.sign_under(work, &lease),
                                 ) => result.unwrap_or(Err(SignError::TimedOut)),
                             },
                             None => Err(SignError::Unavailable),

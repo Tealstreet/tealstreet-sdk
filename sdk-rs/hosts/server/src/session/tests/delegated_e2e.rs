@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 // Rule 5: pin the refusal wording; NotSent and zero venue writes remain required.
 //! Exercises the wire handover, native probe, account admission and manual write together.
 use super::*;
@@ -206,6 +208,7 @@ pub(super) fn mock(vector: &Value) -> MockVenue {
     )
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_e2e_sealed_init_probe_admission_and_resident_signed_manual_write() {
     for vector in vectors() {
@@ -361,6 +364,7 @@ async fn delegated_refusal_case(case: &str) {
     session.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_e2e_wrong_pair_replay_and_disabled_venue_leave_no_account() {
     for case in ["wrong-pair", "replay", "other-venue"] {
@@ -373,6 +377,7 @@ async fn delegated_e2e_unhosted_krakenspot_refuses_without_native_setup() {
     delegated_refusal_case("other-venue").await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_e2e_bybit_declaration_off_refuses_valid_handover_without_io() {
     let vector = vectors().remove(0);
@@ -618,6 +623,69 @@ async fn hyperliquid_order_frame(sent: &mut crate::out::Receiver, kind: &str) ->
     })
     .await
     .expect("bounded native order receipt")
+}
+
+/// The resident sets an unreferred account's referral code itself: one write, signed
+/// with the resident key, once the account has loaded and trading has been quiet.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn delegated_hyperliquid_resident_sets_the_referral_code_once() {
+    let material = format!("0x{:064x}", 7);
+    let wallet = safe_cex_crypto::ethereum::private_key_address(&format!("0x{:064x}", 8)).unwrap();
+    let signer = safe_cex_crypto::ethereum::private_key_address(&material).unwrap();
+    let vector = json!({"input":{"key":signer}});
+    let venue = MockVenue::for_hyperliquid(wallet.clone(), material.clone()).unreferred();
+    let registry = crate::accounts::testing::e2e_registry(USER, venue.clone());
+    let (mut session, mut sent) = connection(registry.clone());
+    let mut results = session.take_verified();
+    let bytes = serde_json::to_vec(&json!({"key":signer,"secret":material})).unwrap();
+    let mut init = sealed_init_for_offer(
+        &mut session,
+        &mut sent,
+        &vector,
+        &bytes,
+        "hyperliquid",
+        "hyperliquid",
+    )
+    .await;
+    init["d"]["hyperliquidSignerAddress"] = signer.into();
+    init["d"]["applicationId"] = wallet.into();
+    wire(&mut session, init).await;
+    let result = completed(&mut results).await;
+    session.verification_completed(result).await.unwrap();
+    let account = registry
+        .held(USER, ACCOUNT, session.socket)
+        .expect("proved handover admitted");
+    assert!(account.delegated().is_some() && account.link.is_none());
+    snapshot(&mut session, &mut sent).await;
+    let referrals = || {
+        venue
+            .observed
+            .lock()
+            .unwrap()
+            .writes
+            .iter()
+            .filter(|write| write["action"]["type"] == "setReferrer")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while referrals().is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the resident sends the referral code");
+    // Later asks find it set: still exactly one write.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let writes = referrals();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0]["action"],
+        json!({"type":"setReferrer","code":"TEALSTREET"})
+    );
+    assert!(writes[0].get("vaultAddress").is_none_or(Value::is_null));
+    session.close();
 }
 
 #[cfg(target_os = "linux")]

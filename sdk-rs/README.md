@@ -3,8 +3,9 @@
 Protective-amend guards that end before a mutation carry the closed cause
 `PROTECTIVE_AMEND_REFUSED` with `notSent`. This includes a changed original,
 missing protected side, crossed trigger or stale reference (TEALSTREET-NEXT-EQT,
-EQQ, EYP, EZN), and Hyperliquid's refusal of linked TP/SL edits it cannot carry
-(DZG). The cause survives worker command classification and diagnostic
+EQQ, EYP, EZN), an OKX stop that changed while its native parameters were read
+(FAH), a Bybit Partial stop no longer open when its edit is planned (FAV), and
+Hyperliquid's refusal of linked TP/SL edits it cannot carry (DZG). The cause survives worker command classification and diagnostic
 tags; a typed `order.rejected` notice is a warning. Command completion and journal
 projection drop it for any other outcome, protection loss/restoration, partial
 counts/IDs or any element that was not `notSent`, so those failures keep their existing severity.
@@ -64,6 +65,26 @@ not at all after a failed read. An older source never sends the bit.
   most of them: a clear flag does not prove that an order nobody could read is absent.
 - A list read while the socket is still down clears the flag until the socket
   reopens.
+
+`loaded.positionsStale` (STATUS loaded bit 7, TEAL-1099) says the same of positions: the
+Private socket closed or reopened, and the account's positions have not been listed since.
+The last rows stay visible, and `positionsComplete` keeps what the last list proved, so
+neither flag stands in for the other. An older source never sends the bit.
+
+- `reconcile_positions` ends the gap, true or false: the list was read, whatever rows it
+  could not map. `set_positions` and row updates never do. A venue that commits a whole
+  list must call it, or the flag stays set.
+- Only a list asked for at or after the gap counts, or one a stream sent. A list built from
+  several reads is as old as the oldest that landed since that part's last list, before the
+  gap or after it, so any older read can keep the flag for one more list.
+- A venue that lists the account in parts calls `reconcile_positions_part`; every part must
+  be listed since the gap (Hyperliquid dexes, Phemex currencies, Bybit categories). A part
+  whose read keeps failing keeps the whole list marked out of date, on purpose.
+- A venue must list positions again while the flag is set. OKX and GRVT ask 5 s later,
+  Binance through its 10 s repair throttle, and Bybit and Bitget on their account poll.
+- A private spot account holds no positions: `set_no_positions` keeps the flag off.
+- A read sent after the socket opens but before its position topic is confirmed clears the
+  flag early. The first private open after a start counts as a reopen.
 
 ## Crates
 
@@ -229,6 +250,19 @@ untyped ticker frames, and explicitly unknown references retire that proof.
 REST seeds and other symbols' traffic cannot supply it. The protective-amend
 freshness limit remains five seconds without confirmation; unknown prices stay
 unknown. Spot, options and Hyro retain their existing snapshot/observation rules.
+
+## Algo store reads
+
+Algos read their own copy of an account's store. After each batch of frames the host reads
+only what changed since that copy's last read (`AlgoStore::engine_read`): the ticker rows
+that moved, and the markets with their order minimums only when the catalogue changed. A
+replaced ticker table is read whole. Every Store change to a ticker or market must
+therefore advance its revision, and `Venue::order_minimum` may read venue state only if
+that state changes together with `set_markets`, or the venue calls
+`Store::order_minimums_changed` (Bybit's refresh, which skips unchanged rows). Orders,
+positions and balances are still read whole. So is the list of symbols whose price may be
+old (`Venue::stale_tickers`, TEAL-943): a price grows old without a write, so an unchanged
+row is never proof of a fresh one. `cargo run --release -p safe-cex-algos --example projection_profile` times it.
 
 ## Ticker reference seen-times across table replacement
 
@@ -504,6 +538,39 @@ buffered continuations, suppresses recovery on missing lists, and emits ordered
 untagged; generic HTTP or business success is not credential evidence.
 
 
+## Orders decided after the placement answer (TEAL-1172)
+
+Some venues answer a placement before they accept or refuse the order. Such a venue
+reports each decision from its account stream: `Cx::order_accepted` emits an Info
+`order.accepted` event and `Cx::order_rejected` the Error `order.rejected`, both with
+`fields.orderId` (the id the placement returned), the latter also with `orderType`, and with
+`filled` when part of the order had executed. A row that is still undecided emits neither, and
+an order's acceptance is reported once. `Cx::order_stream_live` emits `orders.stream_live` when
+the account's order stream has subscribed. Emission does not depend on any host option.
+
+A host that sets `ExchangeOptions.confirmPlacements` has `RustEngineExchange` hold the
+placement's result for those decisions (`placementConfirmation.ts`), up to 5 seconds. It
+first waits up to 3 seconds for `orders.stream_live`, because a decision made before the
+stream subscribes is never sent again; the order is sent either way. A refusal overrides an
+earlier acceptance unless part of the order filled, and the list gives how long an unfilled
+order must stay accepted on venues that show an order as open and then cancel it.
+
+It applies only to venues in that file's list: Paradex, ApeX, KuCoin, MEXC, BloFin and
+Lighter. Add one only when its stream is known to decide every order: elsewhere a good
+placement would read as unknown.
+
+| Venue   | Undecided     | Refused                                                                                 |
+| ------- | ------------- | --------------------------------------------------------------------------------------- |
+| Paradex | `NEW`         | `CLOSED` with a reason                                                                  |
+| ApeX    | `PENDING`     | `CANCELED` with a reason                                                                |
+| KuCoin  | no event      | the order's first event is an unfilled `canceled`, which gives no reason                 |
+| MEXC    | state 1       | `errorCode` on an unfilled cancel, a few ms after the order showed as open              |
+| BloFin  | no row        | an unfilled `canceled` within 5 s of `live`: reduce-only, or a source other than the user |
+| Lighter | `in-progress` | a `canceled-*` refusal status on a grouped leg; other placements are proven by the venue |
+
+Paradex, ApeX, BloFin, KuCoin and MEXC were checked live. Lighter follows its documented
+rows and earlier captures.
+
 ## Expected order refusal causes (TEAL-208)
 
 `VenueError.causeCode` adds two closed values without changing `kind`, `outcome`,
@@ -518,6 +585,29 @@ serialization, and the public error-event classification. Background
 exports `OrderRefusalCause`; TS command classification accepts only those two
 values. Unknown codes remain untyped, even if their messages contain those words.
 The UI chooses warning colour; SDK error levels and write authority stay unchanged.
+
+### An order the exchange ended by itself (TEAL-1190)
+
+`Cx::exchange_cancelled` (`engine/src/exchange_cancel.rs`) is the one way a venue reports it, once
+per order. The event stays `order.rejected` at `error` with its usual message, and adds
+`fields.exchangeCancel` (a `CancelReason` word), `orderId`, `clientOrderId`, `symbol`, `side`,
+`orderType`, `price`, `amount`, `filled` and `remaining`; `amount`, `filled` and `remaining` share
+one unit, and a market order has no `price`. Apps build their own text from the fields and show the venue's (`venueCode`,
+`venueMessage`) when the word is `other` or unknown to them.
+
+- The venue crate decides what counts, in its own `exchange_cancel.rs` where it has one: never a
+  cancel somebody asked for, an IOC or FOK ending as its terms say, or a stop, target or reduce-only
+  order that ended with its position or partner. A row that disappears without a terminal status
+  (reconnect, fresh list) proves nothing and raises nothing.
+- A feed can replay an old terminal row. A venue that feeds `observe_protocol_time` drops it with
+  `Cx::is_fresh`, which reads the calibrated clock; never compare venue time with `cx.now`, which
+  is wrong on a computer with a wrong clock. A venue that does not calibrate asks its own store
+  instead: tell only an order still open there.
+- An order a chase or TWAP placed is lowered to `info` by both hosts (`ManagedOrders`): the algo
+  tells the port through `AccountPort::manages` before it sends. A stop is never lowered.
+- The hosted server still sends the message as an `error` op for apps that predate the fields, with
+  `{ "exchangeCancel": true }` beside it, so an app that reads the event drops the repeat. Neither
+  side has to ship first.
 
 No-position command mappings cover OKX 51169, Bitget Classic 22002/31008 and UTA
 25227/25601, BingX 101205, Bitunix 30004/30018, GRVT's captured 2400,

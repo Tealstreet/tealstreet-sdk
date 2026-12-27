@@ -24,7 +24,20 @@ export async function relistPhysicalJob(load, name, { sleep = ms => new Promise(
 // and a re-run is attempt 2, so the message names the only recovery: a fresh commit.
 export const RERUN_CANNOT_PASS = 'a re-run cannot pass this step (attempt-1 rule); push a fresh commit';
 
-export const laggedRunnerMessage = selected => selected.length === 1 && selected[0].run_attempt === 1 && awaitingIdentity(selected)
+/** The attempt this run may measure in: its first one that ran any job. GitHub counts
+ * approving a waiting run as attempt 2 and leaves attempt 1 with an empty job list (TEAL-1206).
+ * A re-run's attempt 1 lists jobs, and a list that can't be read proves nothing. */
+export async function measurableAttempt({ attempt, runId, reader }) {
+  if (attempt === '1') return 1;
+  const refuse = why => { throw new Error(`CPU certification: requires original Actions attempt1, not attempt ${attempt || 'missing'}; ${why}${RERUN_CANNOT_PASS}`); };
+  if (attempt !== '2') return refuse('');
+  let jobs;
+  try { jobs = await reader.listAttemptJobs(runId, 1); }
+  catch (error) { return refuse(`attempt 1's job list can't be read (${error?.message ?? error}); `); }
+  return Array.isArray(jobs) && jobs.length === 0 ? 2 : refuse('');
+}
+
+export const laggedRunnerMessage = (selected, attempt = 1) => selected.length === 1 && selected[0].run_attempt === attempt && awaitingIdentity(selected)
   ? `GitHub runner metadata lagged: job ${selected[0].id} still reports no runner_id after ` +
     `${PHYSICAL_JOB_RELISTS * PHYSICAL_JOB_RELIST_MS / 60_000} minutes; ${RERUN_CANNOT_PASS}. `
   : '';

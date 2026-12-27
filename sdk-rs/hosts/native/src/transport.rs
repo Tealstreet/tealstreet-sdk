@@ -20,7 +20,8 @@ use tokio_tungstenite::tungstenite::{
 mod egress_bans;
 mod http;
 mod websocket;
-pub use http::{BoundHttp, HttpPrepareError, HttpPrepareFuture, PreparedHttp};
+pub(crate) use http::SendFailure;
+pub use http::{BoundHttp, HttpPrepareError, HttpPrepareFuture, PreparedHttp, SendRefusal};
 
 /// Run admission unlocked, then revalidate the socket and commit around start_send.
 /// Refused handoffs stay NotSent; accepted frames never enter an async staging queue.
@@ -195,7 +196,8 @@ pub trait Transport {
         events: Events,
     ) {
         if let Some(Err(message)) = fence.map(|check| check()) {
-            let _ = events.send(HostEvent::HttpNotSent(request.id, message));
+            let refusal = SendRefusal::Authority(message);
+            let _ = events.send(HostEvent::HttpNotSent(request.id, refusal));
             return;
         }
         match deadline_ms {
@@ -935,14 +937,8 @@ impl NetworkTransport {
             };
             match result.and_then(|prepared| prepared.bind(packet)) {
                 Ok(bound) => {
-                    if bound
-                        .dispatch_with_fence(events.clone(), fence.clone())
-                        .is_none()
-                    {
-                        let message = fence
-                            .and_then(|check| check().err())
-                            .unwrap_or("Command authority expired before transport handoff");
-                        let _ = events.send(HostEvent::HttpNotSent(id, message));
+                    if let Err(refusal) = bound.dispatch_with_fence(events.clone(), fence) {
+                        let _ = events.send(HostEvent::HttpNotSent(id, refusal));
                     }
                 }
                 Err(HttpPrepareError::BudgetRefused) => {

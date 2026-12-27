@@ -174,6 +174,23 @@ fn identity_outputs_keep_twap_labels_local_and_preserve_owner_ids() {
 }
 
 #[test]
+fn a_device_hears_the_ownership_record_under_its_own_label() {
+    let owned = |name: &str| {
+        serde_json::json!({ "autoStopOwned": {
+            "holds": { name: { "side": { "at": 1.0, "held": false, "ids": [] } } },
+            "ids": { name: { "auto-1": 1.0 } },
+        } })
+    };
+    let output = crate::envelope::with_account_label(
+        crate::envelope::msg("first", "auto-stop-owned", owned("first")),
+        "second",
+    );
+    let output: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(output["d"]["accountName"], "second");
+    assert_eq!(output["d"]["data"], owned("second"));
+}
+
+#[test]
 fn private_hosted_and_public_accounts_select_their_identity_paths() {
     let private = InitPayload {
         exchange_name: "bybitinverse".into(),
@@ -258,6 +275,7 @@ async fn expired_router_lease_removes_the_identity_keyed_actor() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn resident_copy_counts_without_a_live_or_parked_holder() {
     tokio::task::LocalSet::new()
@@ -383,11 +401,13 @@ fn bybit_demo_on_testnet_shares_the_bybit_testnet_actor() {
     );
 }
 
-const CAPTURED_PASSPHRASE_VENUES: [&str; 9] = [
+const CAPTURED_PASSPHRASE_VENUES: [&str; 11] = [
     "okx",
     "okxeu",
     "okxdemo",
     "okxeudemo",
+    "okxspot",
+    "okxdemospot",
     "bitget",
     "bitgetinverse",
     "bitgetusdc",
@@ -675,11 +695,16 @@ fn okx_environment_aliases_eu_keep_one_actor_identity() {
     check_okx_environment_alias_identity("okxeu", "okxeudemo");
 }
 
+#[test]
+fn okx_environment_aliases_spot_keep_one_actor_identity() {
+    check_okx_environment_alias_identity("okxspot", "okxdemospot");
+}
+
 #[tokio::test]
 async fn effective_demo_aliases_keep_one_actor_and_the_settings_gate() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            for (base, demo) in [("okx", "okxdemo"), ("okxeu", "okxeudemo")] {
+            for (base, demo) in [("okx", "okxdemo"), ("okxeu", "okxeudemo"), ("okxspot", "okxdemospot")] {
                 for (resident, proposed) in [(base, demo), (demo, base)] {
                     let registry = tests::registry();
                     let first = InitPayload {
@@ -871,6 +896,40 @@ async fn labels_share_one_identity_and_release_independently() {
             assert!(registry.held("u", &original.account_name, 7).is_none());
             assert!(registry.held("u", &renamed.account_name, 7).is_some());
             assert!(registry.holds(&account, 7));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn known_labels_enumerate_every_label_has_label_answers_for() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let original = init();
+            let account = account(&registry, "u", &original);
+            let renamed = InitPayload {
+                account_name: "second label".into(),
+                ..original.clone()
+            };
+            registry
+                .obtain("u", &renamed, false, 7, None, Arc::new(|_| true))
+                .await
+                .unwrap();
+            account
+                .holders
+                .lock()
+                .unwrap()
+                .departed_labels
+                .insert("left label".into());
+            let known = account.known_labels();
+            assert_eq!(
+                known,
+                [account.name.as_str(), "left label", "second label"]
+                    .map(String::from)
+                    .into()
+            );
+            assert!(known.iter().all(|label| account.has_label(label)));
+            assert!(!account.has_label("stranger"));
         })
         .await;
 }
@@ -1706,6 +1765,7 @@ async fn fixround_fatal_signer_notices_reach_each_live_alias() {
                 registry.signer_failed(&account);
                 let crate::algos::AlgoInput::Dispose {
                     stopped: Some(stopped),
+                    signer_failed: true,
                     ..
                 } = algos.recv().await.unwrap()
                 else {
@@ -1757,6 +1817,7 @@ async fn fixround_fatal_signer_notices_reach_each_live_alias() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn fixround_superseded_settings_keep_the_resident_account() {
     use std::future::Future;

@@ -215,6 +215,9 @@ pub struct OrderExtra {
     pub stop_scope: Option<OrderStopScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conditional_order_price: Option<f64>,
+    /// Fills in the unit an amend's amount is in; `Order::filled` may be base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled_in_placement_units: Option<f64>,
 }
 
 /// safe-cex `Position`: only the fields the policy reads. `notional` is required and nullable.
@@ -442,6 +445,8 @@ pub struct Book {
     pub reservation_of: Option<EntryHook<Option<ReservationRef>>>,
     pub frozen_max_loss: Option<PerSide>,
     pub auto_stop_max_adverse_move_bps: Option<PerSide>,
+    /// `autoStopLoss?: true`. Only words messages (TEAL-615): no decision, size or price reads it.
+    pub auto_stop_loss: bool,
 }
 
 impl fmt::Debug for Book {
@@ -477,6 +482,7 @@ impl fmt::Debug for Book {
                 "auto_stop_max_adverse_move_bps",
                 &self.auto_stop_max_adverse_move_bps,
             )
+            .field("auto_stop_loss", &self.auto_stop_loss)
             .finish()
     }
 }
@@ -786,6 +792,8 @@ pub enum AutoStopNoneReason {
     PastMaxLoss,
     NoFit,
     Liquidation,
+    /// An owned stop-limit rests where a market stop would fit: cancelling it is the action (TEAL-614).
+    StopLimit,
 }
 
 /// `Extract<EnforcedRiskAutoStop, { kind: 'none' }>` without the tag.
