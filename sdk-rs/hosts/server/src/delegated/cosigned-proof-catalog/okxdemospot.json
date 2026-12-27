@@ -1,0 +1,4 @@
+{
+  "status": "excluded",
+  "reason": "OKX Spot reuses the OKX signature codec. Hosted admission awaits funded private-startup and trading proof for this product."
+}

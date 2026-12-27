@@ -268,7 +268,9 @@ Three consequences worth knowing before debugging one:
 
 - **A command now refuses rather than sending an unrounded number.** "Market
   not loaded" is precisely the state that used to produce bad numbers, so it is
-  the state that has to fail. On a global `close` the refusal is caught per
+  the state that has to fail, already at USD sizing (`requireCliMarket`): `chase` has
+  no `prepareCliOrder`, and once started ungated and sized as if a contract were a
+  coin (TEAL-1250). The enforced-risk gate also refuses an opening with no market. On a global `close` the refusal is caught per
   position — one symbol that is not ready must not abort the sweep.
 - **Test fixtures need a REAL venue id.** `name: 'test'` answers "unknown
   venue" to every metadata question, so round-down, infinity stops and the
@@ -354,7 +356,8 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
 - Overrides and planned stops are keyed by the CLI's saved account name.
 - Tests: `gate.test.ts` pins the plumbing against a fake call; `gate.wasm.test.ts` runs the real engine
   (`SAFE_CEX_WASM_TESTS=1`, `yarn workspace @tealstreet/cli-core test-wasm`, needs `pkg/node` built).
-- Amends (`move`, `bump`) and stop edits are not gated in the CLI yet. Cross-trade copies are exempt (design Q7).
+- Amends (`move`, `bump`) and stop edits are not gated in the CLI yet. Cross-trade copies are exempt (design Q7);
+  `cross-trade run` prints that at start when the mode is on.
 
 ## Unknown position size refuses a close
 
