@@ -3117,3 +3117,30 @@ fn every_order_decision_names_the_placed_order() {
     let tpsl = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"704","orderType":"conditional","side":"sell","size":"-1","tpTriggerPrice":"70000","slTriggerPrice":"50000","reduceOnly":"true","state":"live","createTime":"1000","updateTime":"1000"}]}"#;
     assert_eq!(decisions(tpsl), [accepted("704")]);
 }
+
+/// TEAL-1296: a position message the SDK cannot decode is an update it lost.
+#[test]
+fn an_undecodable_position_push_has_the_list_read_again() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    assert!(h.e.store().positions_complete());
+    h.actions.clear();
+    h.ws(r#"{"arg":{"channel":"positions"},"action":1,"data":[]}"#);
+    assert!(!h.e.store().positions_complete());
+    let due = h.now + 500.0;
+    let timer = (h.actions.iter())
+        .find_map(|action| match action {
+            Action::SetTimer { timer, at_ms } if *at_ms == due => Some(*timer),
+            _ => None,
+        })
+        .expect("read again");
+    h.handle(due, Event::TimerFired { timer });
+    h.collect();
+    h.reply("account/positions", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "balances",
+        r#"{"code":"0","data":[{"currency":"USDT","balance":"1010","available":"1000","frozen":"10"}]}"#,
+    );
+    assert!(h.e.store().positions().is_empty() && h.e.store().positions_complete());
+}

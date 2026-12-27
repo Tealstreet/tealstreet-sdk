@@ -404,3 +404,18 @@ fn an_owned_row_outside_the_catalogue_is_named_and_a_flat_one_is_not() {
         assert!(h.succeeded(71), "{name}: {:?}", h.done);
     }
 }
+
+/// TEAL-1296: a position message the SDK cannot decode is an update it lost.
+#[test]
+fn an_undecodable_position_push_has_the_list_read_again() {
+    let (mut h, private) = streaming();
+    assert!(h.e.store().positions_complete());
+    let frame = format!(r#"{{"arg":{{"channel":"positions"}},"action":null,"data":[{POSITION}]}}"#);
+    ws(&mut h.e, private, &frame);
+    h.pump();
+    assert_eq!(h.open(), 0.0, "the row was lost");
+    assert!(!h.e.store().positions_complete());
+    h.advance(h.now + 500.0);
+    h.read_all(POSITION);
+    assert!(h.open() == 0.05 && h.e.store().positions_complete());
+}

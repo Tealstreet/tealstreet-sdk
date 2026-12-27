@@ -2126,3 +2126,38 @@ fn malformed_position_notification_fences_an_older_empty_census() {
     );
     assert!(!e.store().positions_complete());
 }
+
+/// TEAL-1296: a position message the SDK cannot decode is an update it lost.
+#[test]
+fn an_undecodable_position_push_has_the_list_read_again() {
+    let (mut e, socket) = ready();
+    message(&mut e, socket, NOW, POSITION);
+    assert!(e.store().positions_complete());
+    let _ = requests(&mut e);
+    message(
+        &mut e,
+        socket,
+        NOW,
+        r#"{"feed":"open_positions","reason":1,"positions":[]}"#,
+    );
+    assert!(!e.store().positions_complete());
+    let (timer, at_ms) = e
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::SetTimer { timer, at_ms } if at_ms == NOW + 1_000.0 => Some((timer, at_ms)),
+            _ => None,
+        })
+        .expect("read again");
+    e.handle(at_ms, Event::TimerFired { timer });
+    let reads = requests(&mut e);
+    let read = (reads.iter())
+        .find(|r| r.url.contains("openpositions"))
+        .unwrap();
+    reply(
+        &mut e,
+        read,
+        200,
+        r#"{"result":"success","openPositions":[]}"#,
+    );
+    assert!(e.store().positions().is_empty() && e.store().positions_complete());
+}
