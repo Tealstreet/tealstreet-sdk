@@ -93,6 +93,7 @@ import { ensureCommandsRegistered } from '../../../packages/cli-core/src/command
 import { getAuthState, markTokenExpiryWarned } from './auth';
 import { emitJson, emitJsonAndExit } from './jsonMode';
 import {
+  collectExchangeLines,
   connectFailureCode,
   findKeyRejection,
   stripAnsi,
@@ -109,6 +110,7 @@ import { createStandalonePlatformAdapter } from './platform-adapter';
 import { logger, originalConsoleLog, setConsoleTap, setPromptController } from './logger';
 import type { ExchangeLike, TwapTaskParams } from '../../../packages/cli-core/src/types';
 import { formatBaseSize } from '../../../packages/cli-core/src/utils/formatBaseSize';
+import { parseOrderNumber } from '../../../packages/cli-core/src/order/orderNumber';
 import { login, logout, showAuthStatus, isLoggedIn, tokenNeedsRefresh, getTokenExpiryDays } from './auth';
 import { getCurrentVersion, performUpdate, forceCheckForUpdates } from './updater';
 import { ExchangeManager } from './exchange-manager';
@@ -134,6 +136,8 @@ import {
   startEnforcedRiskRefresh,
   stopEnforcedRiskRefresh,
 } from './enforced-risk-settings';
+import { cliAutoStopHost, flushOneShotAutoStop, startAutoStop, stopAutoStop } from './auto-stop';
+import { runAutoStopCommand, runRiskCommand } from './auto-stop/commands';
 import { cmdClientsList, cmdClientsRevoke } from './listener/clients';
 import { cmdHookList, cmdHookCreate, cmdHookRevoke, cmdHookRotate, cmdHookShow } from './listener/hook-repl';
 import { getAdapterContext, runWithAdapterContext } from './listener/adapter-context';
@@ -203,6 +207,8 @@ setCliEnforcedRiskHost({
     exchangeManager.getAll().find((entry) => entry.exchange === exchange)?.accountName ??
     (session.currentExchange === exchange ? session.currentAccountName || undefined : undefined),
   report: (message) => adapter.printWarning(message),
+  // Auto SL (TEAL-751): the REPL tightens, then admits; a one-shot command admits against the stops as they are
+  autoStop: cliAutoStopHost,
 });
 
 let promptConfig: PromptConfig = PROMPT_PRESETS.default;
@@ -482,8 +488,7 @@ function startWatchAccount(exchange: Exchange, rl: readline.Interface): void {
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderMonitor();
+  watch.enter(renderMonitor);
   monitorInterval = setInterval(renderMonitor, 1000);
 
   // Store exit function for external cleanup
@@ -609,8 +614,7 @@ async function startWatchChart(
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderChart();
+  watch.enter(renderChart);
   chartRenderInterval = setInterval(renderChart, 1000);
 
   // Subscribe to live updates
@@ -715,15 +719,14 @@ function startWatchChase(rl: readline.Interface): void {
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderChasers();
+  watch.enter(renderChasers);
 
   chaseInterval = setInterval(() => {
     renderChasers();
     // Auto-stop when all chasers are done
     if (getActiveChasers().length === 0) {
+      addWatchMessage('info', 'All chasers completed.');
       watch.exit();
-      originalConsoleLog('\nAll chasers completed.\n');
     }
   }, 500);
 
@@ -826,8 +829,7 @@ function startWatchTableMultiAccount(
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderTable();
+  watch.enter(renderTable);
   watchInterval = setInterval(renderTable, 1000);
 
   // Store exit function for external cleanup
@@ -872,8 +874,7 @@ function startWatchAccountMultiAccount(accounts: AccountExchange[], rl: readline
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderMonitor();
+  watch.enter(renderMonitor);
   watchInterval = setInterval(renderMonitor, 1000);
 
   // Store exit function for external cleanup
@@ -940,8 +941,7 @@ function startWatchTable(exchange: Exchange, rl: readline.Interface, tableType: 
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderTable();
+  watch.enter(renderTable);
   watchInterval = setInterval(renderTable, 1000);
 
   // Store exit function for external cleanup
@@ -1258,8 +1258,10 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     } else if (sub === '' || sub === 'status') {
       adapter.printInfo(`Audit log: ${isAuditEnabled() ? 'ON' : 'OFF'} (${getAuditLogPath()})`);
     } else if (sub === 'tail' || sub.startsWith('tail ')) {
-      const n = parseInt(sub.slice('tail'.length).trim(), 10);
-      const entries = readAuditTail(Number.isFinite(n) && n > 0 ? n : 20);
+      const typed = sub.slice('tail'.length).trim();
+      const n = typed ? parseOrderNumber(typed) : 20;
+      if (!Number.isSafeInteger(n)) throw stepFailure(`audit tail: "${typed}" is not a whole number`);
+      const entries = readAuditTail(n > 0 ? n : 20);
       if (entries.length === 0) {
         adapter.printInfo('Audit log is empty');
       } else {
@@ -1273,6 +1275,24 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     } else {
       throw stepFailure('Usage: audit [on|off|status|tail [N]]');
     }
+    return;
+  }
+
+  // Auto SL and enforced risk (TEAL-751). Changing the synced setting is refused from a webhook body or web tab.
+  if (command === 'autosl' || command.startsWith('autosl ')) {
+    const sub = command.slice('autosl'.length).trim().toLowerCase();
+    const ctxSource = getAdapterContext()?.source;
+    if (sub === 'off' && (ctxSource === 'cmd-exec' || ctxSource === 'webhook')) {
+      throw stepFailure('"autosl off" changes your synced settings and can only be typed at the CLI prompt.');
+    }
+    // the command printed its own error
+    if (!(await runAutoStopCommand(adapter, sub)))
+      throw Object.assign(new Error('autosl failed'), { alreadyReported: true });
+    return;
+  }
+  if (command === 'risk' || command.startsWith('risk ')) {
+    if (!(await runRiskCommand(adapter, command.slice('risk'.length))))
+      throw Object.assign(new Error('risk failed'), { alreadyReported: true });
     return;
   }
 
@@ -1363,7 +1383,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
       const labelStr = name ? ` ${name}` : text ? ` "${text}"` : '';
       adapter.printSuccess(`Added '${type}${labelStr}'${group ? ' [right]' : ''}`);
     } else if (subLower.startsWith('remove ')) {
-      const idx = parseInt(sub.slice('remove '.length).trim(), 10);
+      const idx = parseOrderNumber(sub.slice('remove '.length).trim());
       const segs = segsOrDefault();
       if (!Number.isInteger(idx) || idx < 0 || idx >= segs.length) {
         throw stepFailure(`Invalid index. Use 'footer list' to see indices (0..${segs.length - 1}).`);
@@ -2531,12 +2551,26 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   });
   networkMonitor.start(5000); // Check every 5 seconds
 
+  // before the first command can run, so none takes the one-shot path
+  startEnforcedRiskRefresh();
+  // Auto SL maintainer (TEAL-751): REPL only, and it writes only while this CLI holds the account's lease
+  startAutoStop({
+    accounts: () =>
+      exchangeManager.getAll().map((running) => ({
+        name: running.accountName,
+        exchange: running.exchange,
+        accountConfig: running.accountConfig,
+      })),
+    warn: (text) => console.warn(text),
+    // simulation covers every write: Auto SL places, moves and cancels nothing while it is on
+    simulating: () => preprocessStore.getSimulation(),
+  });
+
   rl.prompt();
 
   await startListener({ adapter, processCommand });
 
   startAliasSync(preprocessStore, (message) => adapter.printWarning(message));
-  startEnforcedRiskRefresh();
 
   // What the session stops when it ends, also when its terminal goes away under it (TEALSTREET-CLI-A/B).
   // A hung-up pty ends readline and the terminal together: both callers await this one run.
@@ -2554,6 +2588,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     }
 
     stopListener();
+    stopAutoStop();
     stopAliasSync();
     stopEnforcedRiskRefresh();
 
@@ -2749,11 +2784,15 @@ export async function runSingleCommand(
 
   const twapsBeforeCommand = new Set(twapManager.runningTwaps.keys());
   const settleChases = watchOneShotChases(session.currentExchange);
+  const exchange = collectExchangeLines();
+  setConsoleTap(exchange.tap);
   const chainSucceeded = await processCommandSucceeded(commandString, { drainFinalInFlight: true });
   await waitForTwapsStartedByCommand(twapsBeforeCommand);
   const chaseProblem = await settleChases();
   if (chaseProblem) adapter.printError(chaseProblem.error);
-  await teardownOneShot(session.currentExchange, chaseProblem || !chainSucceeded ? 1 : 0);
+  await saveOneShotAutoStop();
+  const { ok } = summarizeOneShot([], undefined, exchange.lines, chainSucceeded);
+  await teardownOneShot(session.currentExchange, chaseProblem || !ok ? 1 : 0);
 }
 
 /**
@@ -2774,12 +2813,8 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
     output,
   });
   const fail = (code: OneShotCode, error: string) => emitJsonAndExit(result(false, code, error), 1);
-  // Exchange code reports through console, not the adapter: a venue that rejects
-  // an order logs it and returns no order, so these lines are part of the result.
-  const exchangeLines: OneShotLine[] = [];
-  setConsoleTap((kind, message) => {
-    if (kind !== 'info' || /warning|error/i.test(message)) exchangeLines.push({ kind, text: stripAnsi(message) });
-  });
+  const { lines: exchangeLines, tap } = collectExchangeLines();
+  setConsoleTap(tap);
 
   try {
     await runWithAdapterContext(
@@ -2838,6 +2873,7 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
         } catch (error) {
           threw = error;
         }
+        await saveOneShotAutoStop();
         const exchangeDuring = exchangeLines.slice(exchangeStart);
         const lateRejection = needsKey ? findKeyRejection(exchangeDuring.map((line) => line.text)) : undefined;
         const summary = chaseProblem
@@ -2853,6 +2889,12 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
   } catch (error) {
     await emitJsonAndExit(result(false, 'INTERNAL_ERROR', error instanceof Error ? error.message : String(error)), 1);
   }
+}
+
+/** An order's Auto SL stop is recorded as Auto SL's before the process exits; a failed save is printed. */
+async function saveOneShotAutoStop(): Promise<void> {
+  const problem = await flushOneShotAutoStop();
+  if (problem) adapter.printWarning(problem);
 }
 
 /**

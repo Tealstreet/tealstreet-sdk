@@ -5,9 +5,10 @@ import { OrderSide, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { add, adjust } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
 import { amountPrecisionOf } from '../../utils/marketPrecision';
-import { resolveCompleteMarketSymbol, resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
+import { resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
 import { baseToNativeContracts } from '@tealstreet/safe-cex/src/utils/baseToNativeContracts';
 import { nativeCloseSize, prepareCliAmendPrice } from '../../order/prepareCliOrder';
+import { requireCliMarket } from '../../order/requireCliMarket';
 import type { Market } from '@tealstreet/safe-cex/src/types';
 import { nativeAmountRules } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
 import { roundPercentageCloseSize } from '@tealstreet/script-api-core/src/order/orderPricing';
@@ -21,13 +22,8 @@ import {
 } from '../../order/orderTokens';
 
 // Preserve MEXC's original native intent until shared preparation can validate it.
-const roundParsedSize = (
-  exchange: ExchangeLike,
-  market: Market | undefined,
-  raw: number,
-  roundDown = false,
-): number => {
-  const rules = market ? nativeAmountRules(market, exchange.name) : undefined;
+const roundParsedSize = (exchange: ExchangeLike, market: Market, raw: number, roundDown = false): number => {
+  const rules = nativeAmountRules(market, exchange.name);
   if (roundDown) return roundToNearestMultipleDown(raw, rules?.step ?? amountPrecisionOf(market));
   return rules?.basePerContract !== undefined ? raw : adjust(raw, amountPrecisionOf(market));
 };
@@ -73,11 +69,11 @@ export abstract class TradingBaseCommand extends BaseCommand {
     operands: Readonly<Record<string, number>> = {},
     symbolAfter = leadingSymbolIndex,
   ): void {
-    if (ctx.exchange === null) return;
+    const exchange = ctx.exchange;
+    if (exchange === null) return;
     const args = ctx.args._;
-    const catalog = ctx.exchange.store?.markets;
     if (args[leadingSymbolIndex] === '%all%') return;
-    if (this.validateSymbols(ctx.exchange, args[leadingSymbolIndex]?.split(',')).length > 0) return;
+    if (this.validateSymbols(exchange, args[leadingSymbolIndex]?.split(',')).length > 0) return;
     const operandSlots = new Set<number>();
     const keywordSlots = new Set<number>();
     for (let index = 1; index < args.length; index++) {
@@ -93,7 +89,11 @@ export abstract class TradingBaseCommand extends BaseCommand {
       if (operandSlots.has(index) || keywordSlots.has(index)) continue;
       const token = args[index];
       if (token === '%all%') return;
-      const listed = token.split(',').every((symbol) => resolveCompleteMarketSymbol(catalog, symbol) !== undefined);
+      const listed = token
+        .split(',')
+        .every(
+          (symbol) => !this.tokenLooksLikeNonSymbol(symbol) && resolveMarketSymbol(exchange, symbol) !== undefined,
+        );
       if (listed === false) continue;
       if (modifiers.includes(token.toLowerCase())) candidates.push(token);
       else return;
@@ -169,7 +169,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * Convert a percentage string to an absolute price
    */
   protected convertPercentageToPrice(percentage: string, currentPrice: number): number {
-    const cleanPercentage = parseFloat(percentage.replace('%', ''));
+    const cleanPercentage = this.parseOrderNumber(percentage.replace('%', ''));
     return currentPrice + currentPrice * (cleanPercentage / 100);
   }
 
@@ -255,10 +255,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
 
     if (parsed.size.kind === 'percent') {
       const { percent: pct, scope } = parsed.size;
-      const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
-      if (!market) {
-        throw new Error(`Market data not found for symbol ${symbol}`);
-      }
+      const market = requireCliMarket(exchange, symbol);
 
       if (scope === 'position') {
         const position = exchange.store?.positions?.find(
@@ -342,9 +339,10 @@ export abstract class TradingBaseCommand extends BaseCommand {
     price?: number,
     roundDown = false,
   ): number {
-    const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
+    // Without it a contract would be sized as one coin, and a chase would start unchecked by enforced risk mode.
+    const market = requireCliMarket(exchange, symbol);
 
-    if (market?.isInverse) {
+    if (market.isInverse) {
       const contractSize = market.contractSize && market.contractSize > 0 ? market.contractSize : 1;
       return roundParsedSize(exchange, market, notional / contractSize, roundDown);
     }
@@ -361,12 +359,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
     // on its linear swaps (1000 DOGE, 0.01 BTC), so the base amount has to be
     // divided by it to get the native contract count.
     const baseAmount = notional / conversionPrice;
-    return roundParsedSize(
-      exchange,
-      market,
-      baseToNativeContracts(market ?? { contractSize: 1 }, baseAmount),
-      roundDown,
-    );
+    return roundParsedSize(exchange, market, baseToNativeContracts(market, baseAmount), roundDown);
   }
 
   /**
@@ -377,10 +370,11 @@ export abstract class TradingBaseCommand extends BaseCommand {
   }
 
   /**
-   * Transform a symbol to the exchange's format
+   * The exchange's own symbol for typed input, or the input uppercased when no market matches, so
+   * the caller's `validateSymbol` reports it as unknown.
    */
   protected transformSymbol(exchange: ExchangeLike, symbol: string): string {
-    return resolveMarketSymbol(exchange.store?.markets, symbol);
+    return resolveMarketSymbol(exchange, symbol) ?? symbol.trim().toUpperCase();
   }
 
   /**
@@ -403,8 +397,8 @@ export abstract class TradingBaseCommand extends BaseCommand {
     }
     const resolved = symbols.map((symbol) => {
       if (this.tokenLooksLikeNonSymbol(symbol)) return undefined;
-      const complete = resolveCompleteMarketSymbol(exchange.store?.markets, symbol);
-      return complete !== undefined && this.validateSymbol(exchange, complete) ? complete : undefined;
+      const market = resolveMarketSymbol(exchange, symbol);
+      return market !== undefined && this.validateSymbol(exchange, market) ? market : undefined;
     });
     if (!resolved.every((symbol): symbol is string => symbol !== undefined)) return [];
     this.assertUniqueSymbols(resolved);

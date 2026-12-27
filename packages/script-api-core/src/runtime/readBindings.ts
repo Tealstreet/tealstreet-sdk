@@ -331,7 +331,7 @@ export const CORE_READ_BINDINGS: Readonly<Record<ReadMethodName, ReadBinding>> =
   getCombinedBalance: {
     method: 'getCombinedBalance',
     path: 'api.getCombinedBalance',
-    summary: 'Balances summed across accounts.',
+    summary: 'Balances summed across accounts. The demo account is left out beside a real one.',
     params: objectSchema({
       accounts: nullableTextList('Account names to sum. Null means every streaming account.'),
     }),
