@@ -26,6 +26,9 @@ requests reject. Failed or ambiguous writes are never automatically replayed.
 HTTP 429, 408, and 5xx after dispatch explicitly report an unknown outcome and
 ask the caller to Check Open Orders. Native refusal text on these responses is
 diagnostic evidence only and cannot authorize a protective put-back.
+A stop cancelled while the order replacing it, or putting it back, is still
+unanswered is followed: that order is cancelled as soon as its id is known, and
+the amend fails saying so (TEAL-866).
 Transport loss and unusable write acknowledgements carry the same warning before
 aggregation, while preserving the original diagnostic separately.
 Joined failures retain the first uncertain leg's structured diagnostics and
@@ -35,6 +38,13 @@ IDs and reporting failed client identities at Error level. A failed native batch
 stops remaining placement dispatch and fails the command, retaining accepted IDs
 in the failure's partial outcome. Refused entries skip their attached children;
 a refused TP skips its SL, while the next independent entry can still be sent.
+
+Paradex has no bracket, parent or OCO field: attached legs are separate reduce-only
+orders, and an account with no position refuses them with
+`REDUCE_ONLY_WILL_INCREASE`. A limit that may rest (GTC, unset or post-only) with a
+stop-loss or take-profit is therefore refused whole, unsent, by the engine through
+`refusesRestingEntryLegs` (TEAL-1181). Market, IOC and FOK entries still carry legs.
+
 An Unknown placement halts all remaining writes for that action, the approved
 stop-after-UNKNOWN parity exception. Its failure includes
 "We couldn’t confirm this change. Check your open orders before trying again.", accepted IDs and uncertain placements.
@@ -60,6 +70,10 @@ when no proof read was sent; transport failures omit status.
 Leverage requests carry a JSON integer.
 After an amendment, another amendment requires coherent native order evidence;
 an old replica response cannot restore the previous signed price, size or trigger.
+A stop edit is a cancel and a new order, so the replacement carries the amended total less
+the fills, and a refused replacement puts the old stop back for what was unfilled
+(TEAL-866). A fill that lands during the cancel leaves its proof unconfirmed: nothing is
+placed and the error says to check open orders.
 
 `docs/plans/RUST_PARADEX.md` records phase reviews and replay gates. The harness
 verifies emitted authentication/order signatures independently and replays

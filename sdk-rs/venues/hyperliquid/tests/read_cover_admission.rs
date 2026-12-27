@@ -77,6 +77,7 @@ impl Source {
                             r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into()
                         }
                         "maxBuilderFee" => "30".into(),
+                        "referral" => r#"{"referredBy":null}"#.into(),
                         other => panic!("unexpected startup {other}"),
                     };
                     source.reply(&request, &body);

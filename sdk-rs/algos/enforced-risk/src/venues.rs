@@ -10,7 +10,7 @@ use crate::messages::{AutoStopUnavailableParams, AutoStopUnavailableReason, Mess
 use crate::types::Literal;
 
 /// Every `exchangeMetadata` key in safe-cex `exchangeMetadata.ts`, pinned to the TS source.
-const KNOWN_VENUES: [&str; 50] = [
+pub(crate) const KNOWN_VENUES: [&str; 50] = [
     "asterdex",
     "backpack",
     "bybit",
@@ -175,6 +175,11 @@ pub fn cannot_amend_stops(exchange_name: &str) -> bool {
 pub fn is_coinbase_drb_perp(exchange_name: &str, symbol: &str) -> bool {
     exchange_name == "coinbase"
         && (symbol.ends_with("-PERP-INTX") || symbol.ends_with("_USDC-PERPETUAL"))
+}
+
+/// Whether the venue keeps a reduce-only stop from opening a position, so a second one is harmless.
+pub fn enforces_reduce_only(exchange_name: &str, symbol: &str) -> bool {
+    !cannot_amend_stops(exchange_name) || is_coinbase_drb_perp(exchange_name, symbol)
 }
 
 /// TS: autoStopUnavailableMessage.
