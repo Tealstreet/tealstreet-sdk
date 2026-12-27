@@ -1,6 +1,7 @@
 //! TS: enforcedRisk.ts, from `scaleLegs` through `enforceOpeningRisk`: the admission decision, the
 //! exact-world opening check, the cap solve, the sends, and every refusal and advice text.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use safe_cex_num::{
@@ -295,6 +296,7 @@ pub(crate) fn decide_with_bracket_only(
     mode: GateMode,
     verdict_only: bool,
 ) -> BracketedDecision {
+    let candidate = &*with_planned_at_fill(book, candidate);
     let decision = exact_opening(
         book,
         candidate,
@@ -396,6 +398,7 @@ pub(crate) fn decide_with_bracket(
     mode: GateMode,
     check_adds: bool,
 ) -> BracketedDecision {
+    let candidate = &*with_planned_at_fill(book, candidate);
     let outcome = decide_with_bracket_only(book, candidate, mode, false);
     if outcome.refusal_advice.is_some() {
         return outcome;
@@ -580,6 +583,39 @@ fn is_on_loss_side(stop: f64, reference: f64, legs: &[Leg], is_long: bool) -> bo
             stop > math_min(reference, fill)
         }
     })
+}
+
+/// TS: plannedAtFill. Flat, the planned stop of an entry whose trigger is ahead of the market, where it sits past the
+/// market yet on the loss side of the fill: nothing is held at the market before the entry fills.
+fn planned_at_fill(book: &Book, candidate: &Candidate) -> Option<f64> {
+    let side = side_of_order(candidate.side);
+    let is_long = side == PositionSide::Long;
+    let planned = per_side(book.planned_stops.as_ref(), side)?;
+    let reference = book.reference_price?;
+    if valid_price(candidate.attached_stop)
+        || !valid_price(Some(planned))
+        || !valid_price(Some(reference))
+        || side_position(book, side).is_none_or(|position| position.native_size != 0.0)
+    {
+        return None;
+    }
+    let at_market = if is_long {
+        planned < reference
+    } else {
+        planned > reference
+    };
+    (!at_market && is_on_loss_side(planned, reference, &candidate.legs, is_long)).then_some(planned)
+}
+
+/// TS: withPlannedAtFill. Such a plan is sent attached to the order, so it is decided as the order's own stop.
+fn with_planned_at_fill<'a>(book: &Book, candidate: &'a Candidate) -> Cow<'a, Candidate> {
+    match planned_at_fill(book, candidate) {
+        Some(planned) if book.attached_stop_on_resting => Cow::Owned(Candidate {
+            attached_stop: Some(planned),
+            ..candidate.clone()
+        }),
+        _ => Cow::Borrowed(candidate),
+    }
 }
 
 /// TS: decideOpening. TS defaults: `mode` 'cap', `verdictOnly` false.
@@ -768,7 +804,12 @@ pub(crate) fn decide_opening(
     // flat, an order bringing its own stop is priced with every entry at the farthest bracket among them
     if before.stop_state == StopState::None && !(has_attached && before.committed_loss.is_finite())
     {
-        return refused(Refusal::NoStop, sizes, None, None);
+        // the venue, not the stop, is what refuses a plan that is valid where the entry fills
+        let reason = match planned_at_fill(book, candidate) {
+            Some(_) => Refusal::RestingNeedsStop,
+            None => Refusal::NoStop,
+        };
+        return refused(reason, sizes, None, None);
     }
     if let (true, Some(stop), Some(reference)) =
         (has_attached, candidate.attached_stop, book.reference_price)

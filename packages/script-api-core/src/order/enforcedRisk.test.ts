@@ -8400,6 +8400,44 @@ describe('fail-closed inputs', () => {
         expect(decide(enforcedRiskBook(), ladder(at(57_000))).kind).toBe('fits');
       });
 
+      it.each([
+        // [trigger, limit, stop, the answer with the stop typed under Auto SL, planned with it off]
+        [65_000, undefined, 61_000, 'fits'],
+        [65_000, undefined, 60_000, 'fits'],
+        [65_000, undefined, 59_000, 'fits'],
+        [65_000, undefined, 65_000, 'noStop'],
+        [65_000, undefined, 66_000, 'noStop'],
+        // the nearer of the trigger and the limit to the stop
+        [65_000, 65_500, 64_900, 'fits'],
+        [65_000, 65_500, 65_200, 'noStop'],
+        [65_000, 64_000, 63_000, 'fits'],
+        [65_000, 64_000, 64_500, 'noStop'],
+        // the trigger is already past the market
+        [59_500, undefined, 60_000, 'noStop'],
+        [59_500, undefined, 61_000, 'noStop'],
+        [59_500, undefined, 59_000, 'fits'],
+      ] as const)('trigger %s, limit %s, stop %s: %s, with Auto SL on and off', (trigger, limit, stop, answer) => {
+        const entry = {
+          price: at(limit ?? trigger),
+          trigger: at(trigger),
+          marketFilled: limit === undefined,
+          nativeSize: 0.01,
+        };
+        const on = enforceOpeningRisk(enforcedRiskBook(), order(entry, at(stop)), 'cap');
+        const off = enforceOpeningRisk(planned(at(stop)), order(entry), 'cap');
+        expect(on.decision.kind === 'refuse' ? on.decision.reason : on.decision.kind).toBe(answer);
+        expect(off).toEqual(on);
+        if (on.send) expect(on.sends[0].bracketStop).toBe(at(stop));
+      });
+
+      it('names the venue, not the stop, where it cannot attach one to a trigger order', () => {
+        const entry = { price: at(65_000), marketFilled: true, trigger: at(65_000), nativeSize: 0.01 };
+        for (const stop of [61_000, 59_000]) {
+          const book = { ...planned(at(stop)), attachedStopOnResting: false };
+          expect(decide(book, order(entry))).toMatchObject({ kind: 'refuse', reason: 'restingNeedsStop' });
+        }
+      });
+
       it('judges a trigger ahead of the market where its order fills', () => {
         const entry = { price: at(65_000), marketFilled: true, trigger: at(65_000), nativeSize: 0.01 };
         expect(decide(enforcedRiskBook(), order(entry, at(61_000))).kind).toBe('fits');

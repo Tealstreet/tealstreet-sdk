@@ -602,6 +602,54 @@ fn a_typed_stop_on_the_wrong_side_of_the_market_is_refused_alike_with_auto_stop_
 }
 
 #[test]
+fn a_stop_entrys_planned_stop_is_judged_where_it_fills() {
+    let decide = |auto: bool, side: &str, trigger: f64, limit: Option<f64>, stop: f64| {
+        let mut input = json!({
+            "book": {
+                "ctx": { "market": market(), "balanceInQuote": true },
+                "policy": { "kind": "enforced", "maxLoss": { "kind": "amount", "value": 100 }, "bufferBps": 5 },
+                "adjustedBalance": 10_000, "positions": [], "positionsLoaded": true, "orders": [], "hooks": {},
+                "referencePrice": 60_000.0, "lotStep": 0.001, "farthestBrackets": {}, "reduceOnlyMarket": true,
+                "attachedStopOnResting": true,
+            },
+            "mode": "cap",
+            "candidate": { "side": side, "legs": [{
+                "price": limit.unwrap_or(trigger), "nativeSize": 0.01,
+                "marketFilled": limit.is_none(), "trigger": trigger,
+            }] },
+        });
+        if auto {
+            input["candidate"]["attachedStop"] = json!(stop);
+        } else {
+            let held = if side == "buy" { "long" } else { "short" };
+            input["book"]["plannedStops"] = json!({ held: stop });
+        }
+        ok("enforceOpeningRisk", input)
+    };
+    for (trigger, limit, stop, sent) in [
+        (65_000.0, None, 61_000.0, true),
+        (65_000.0, None, 65_000.0, false),
+        (65_000.0, Some(65_500.0), 65_200.0, false),
+        (65_000.0, Some(64_000.0), 63_000.0, true),
+        (59_500.0, None, 60_000.0, false),
+    ] {
+        for side in ["buy", "sell"] {
+            let at = |price: f64| {
+                if side == "buy" {
+                    price
+                } else {
+                    120_000.0 - price
+                }
+            };
+            let on = decide(true, side, at(trigger), limit.map(at), at(stop));
+            assert_eq!(on["send"], sent, "{side} {trigger} {stop}: {on}");
+            let off = decide(false, side, at(trigger), limit.map(at), at(stop));
+            assert_eq!(off, on, "{side} {trigger} {stop}");
+        }
+    }
+}
+
+#[test]
 fn an_algo_start_reserves_a_twap_under_the_hosts_send_id() {
     let mut input = admit_input(Value::Null, vec![own_stop("keep", 59_800.0, 0.0)]);
     input["settings"]["settings"]["autoStopLoss"] = json!(false);

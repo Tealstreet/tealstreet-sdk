@@ -1014,7 +1014,8 @@ entries } }` names every entry the trader can cancel (working rows and
   refuses `noStop`. An `attachedStop` at or past the reference price on the
   wrong side refuses `noStop` too (TEAL-1281), as a planned stop there does; a
   trigger ahead of the market is judged where its order fills, so a stop
-  between the market and a stop entry stays valid. TEAL-478 measured each venue on mainnet: the per-venue
+  between the market and a stop entry stays valid, attached or planned
+  (`plannedAtFill`). TEAL-478 measured each venue on mainnet: the per-venue
   matrix (atomic and order-scoped) is
   `docs/plans/callers/teal-478-attached-stop-scope.md`. Only Hyperliquid was
   measured through a partial fill and a position flatten; the resting remainder
