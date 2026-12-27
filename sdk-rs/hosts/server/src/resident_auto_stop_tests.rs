@@ -5672,6 +5672,7 @@ async fn a_client_joining_during_a_write_hears_client_after_the_hold_then_settle
 async fn places_the_auto_stop_on_mark_where_the_venue_offers_it() {
     for (venue, source) in [
         ("bybit", Some(engine::StopTriggerType::MarkPrice)),
+        ("paper", Some(engine::StopTriggerType::MarkPrice)),
         ("blofin", Some(engine::StopTriggerType::MarkPrice)),
         ("apexomni", None),
         ("hyperliquid", None),
@@ -6522,12 +6523,12 @@ async fn the_traders_whole_stop_sent_with_a_take_profit_stays_the_traders() {
 /// account's resident too, unless the send is proven to have done nothing.
 #[tokio::test]
 async fn the_traders_whole_stop_takes_the_slot_unless_it_is_refused() {
-    for venue in ["bybit", "woo", "blofin", "okx"] {
+    for venue in ["bybit", "paper", "woo", "blofin", "okx"] {
         for (refused, rebuilt) in [(false, false), (true, false), (false, true), (true, true)] {
             let clock = ClockGuard::at(1_000_000.0);
             let holds = Holds::default();
             let (mut world, trigger) = with_own_stop(venue, holds.clone()).await;
-            if venue == "bybit" {
+            if matches!(venue, "bybit" | "paper") {
                 world.venue.store.borrow_mut().orders[0]
                     .extra
                     .get_or_insert_default()
