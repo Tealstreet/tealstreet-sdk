@@ -6148,6 +6148,9 @@ up to a KiB.
 | bingx | 2685684 | 2646016 | 2696192 | 10508 |
 | combined | 20183813 | 20145152 | 20194304 | 10491 |
 
+After merging master on 2026-12-27 the BingX cap is kept over master's 2,653,184 B, and master's higher combined
+cap of 20,234,240 B is kept over this one. Neither module was measured again at the merge.
+
 ## 2026-12-27 — Bitget ticker interest on top of whole-position stops (#4620)
 
 First build with both #4620 and #4652: 28,771 B over the cap. Measured by CI at `2e7aa5d2d26`: Rust SDK run
