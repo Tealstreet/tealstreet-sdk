@@ -2972,12 +2972,13 @@ reconciliation, then normal ancillary reads and bulk caller history/candles in b
 admission layers. Account State/Orders, reconnect snapshots and Role/Mode/Spot
 use the reconciliation class; its 1,000-weight ceiling shares the critical reserve,
 while explicit fence/amend reads retain first rank. The three-slot financial bound
-stays in place. Startup fees/builder are queued until financial reads settle; a live
-placement can release its queued builder check with its ordinary class and bound. The 1,000-weight
+stays in place. Startup fees/builder are queued until financial reads settle; a settings
+check releases a queued builder read with its ordinary class, while an opening amend's
+approval read is critical and slot-free (TEAL-797). The 1,000-weight
 bucket refills at 1,000/min; noncritical work can occupy 800, reserving 200 for
 critical reads. Native refill is continuous. Pending native metadata supplies the
-closed class through the Hyperliquid-only WASM `httpReadClass` export; a caller
-orderStatus lookup stays bulk. Classes never enter HTTP bytes or grant authority.
+closed class through the Hyperliquid-only WASM `httpReadClass` export; the client-ID
+orderStatus lookup is critical, other caller history bulk (TEAL-797). Classes never enter HTTP bytes or grant authority.
 Weight-blocked preparations keep their leased FIFO position through dispatch.
 Candles retain their original 20 s native bound, capped by a shorter caller wait;
 queued expiry cannot turn into a late send. See `docs/plans/callers/hl-critical-read-priority.md`.

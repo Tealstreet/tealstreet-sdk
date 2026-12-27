@@ -53,9 +53,9 @@ Cold-start correction after d020dff9ccf: the old shared Normal classification
 held financial scopes below the 800 ceiling. The original four-engine fixture
 reproduced at 62.8 s; changing only that ceiling to 1,000 gave 46.8 s. The fix
 preserves both ceilings, classifies financial reads correctly, and delays only
-startup ancillary issuance until pending financial/identity reads settle. A live
-placement can promote the queued startup builder read without changing its
-noncritical class or an issued deadline. Shared rank 0 is explicit critical;
+startup ancillary issuance until pending financial/identity reads settle. A settings
+check can promote the queued startup builder read without changing its noncritical
+class or an issued deadline; an opening amend's promotion makes it critical (TEAL-797). Shared rank 0 is explicit critical;
 rank 1 is financial reconciliation. No class changes HTTP material or authority.
 
 The original fixture also lacked public data and eventually exercised the real
