@@ -991,7 +991,7 @@ impl PhemexPerpetuals {
                     &mut self.account.skip_logged,
                     &symbol,
                     row.size,
-                    &row.symbol,
+                    &symbol,
                     message,
                 );
             } else if row.size != 0.0 {

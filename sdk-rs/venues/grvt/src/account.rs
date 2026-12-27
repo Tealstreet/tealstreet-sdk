@@ -1770,11 +1770,8 @@ impl Grvt {
         );
     }
     /// A position on a market listed only now has no row yet.
-    pub(crate) fn relist_unproven_positions(&mut self, cx: &mut Cx<'_, Pending>) {
-        if cx.store.loaded().positions
-            && !cx.store.positions_complete()
-            && cx.store.positions_complete_except().is_empty()
-        {
+    pub(crate) fn relist_outlisted_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if cx.store.positions_outlisted() {
             self.relist_positions_in(cx, 500.);
         }
     }
@@ -2335,6 +2332,7 @@ impl Grvt {
                     }
                     cx.store.set_positions(accepted);
                     cx.store.reconcile_positions_except(true, &missing);
+                    self.relist_outlisted_positions(cx);
                     if cx.store.loaded().positions_stale {
                         self.relist_positions_in(cx, RELIST_MS);
                     }

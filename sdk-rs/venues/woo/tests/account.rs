@@ -1905,10 +1905,7 @@ fn an_anonymous_catalogue_row_never_holds_exposure_on_other_unlisted_markets() {
     assert!(loaded.balance && loaded.positions && loaded.orders);
     assert_eq!(e.store().positions().len(), 1);
     assert_eq!(e.store().positions()[0].symbol, "BTCUSDT");
-    assert_eq!(
-        e.store().positions_complete_except().join(","),
-        "PERP_ETH_USDT"
-    );
+    assert_eq!(e.store().positions_complete_except().join(","), "ETHUSDT");
     assert!(e.store().order("9007199254740993").is_none());
     assert!(e.store().orders().iter().all(|o| o.symbol == "BTCUSDT"));
     assert!(!e.store().orders().is_empty());
@@ -1925,6 +1922,44 @@ fn a_position_on_a_named_malformed_catalogue_row_holds_the_snapshot() {
     response(&mut e, &pos, 40.0, &positions_with_eth());
     assert!(!e.store().loaded().positions);
     assert!(e.store().positions().is_empty());
+}
+
+/// TEAL-1258: the row was unlisted when read and its market is listed before the read settles.
+#[test]
+fn a_market_listed_while_the_positions_read_is_out_is_not_proven_flat() {
+    let catalogue = MARKETS.replace("]}", r#",{"symbol":"PERP_SOL_USDT"}]}"#);
+    let (mut e, _, mut reads, poll, retry) = start_with_retry(&catalogue);
+    let info = take(&mut reads, "accountinfo");
+    response(&mut e, &info, 30.0, INFO);
+    reads.extend(requests(&mut e));
+    let request = take(&mut reads, "/v3/positions").id;
+    e.handle(
+        40.0,
+        Event::HttpStart {
+            request,
+            status: 200,
+            headers: "",
+        },
+    );
+    let body = positions_with_eth();
+    let data = body.as_bytes();
+    e.handle(40.0, Event::HttpChunk { request, data });
+    let retry = retry.expect("partial catalogue schedules a re-read");
+    e.handle(1010.0, Event::TimerFired { timer: retry });
+    let catalogue = prepared_seed_requests(&mut e, 1010.).remove(0);
+    let listed = MARKETS.replace("]}", &format!(",{ETH_MARKET}]}}"));
+    response(&mut e, &catalogue, 1020.0, &listed);
+    e.handle(1025.0, Event::HttpEnd { request });
+    assert_eq!(e.store().positions().len(), 1, "the read settled");
+    assert!(e.store().positions_complete_except().is_empty());
+    for symbol in ["ETHUSDT", "BTCUSDT"] {
+        assert!(!e.store().positions_complete_for(symbol), "{symbol}");
+    }
+    e.handle(2010.0, Event::TimerFired { timer: poll });
+    let read = take(&mut requests(&mut e), "/v3/positions");
+    response(&mut e, &read, 2020.0, &positions_with_eth());
+    assert!(e.store().positions_complete());
+    assert_eq!(e.store().positions().len(), 2);
 }
 
 #[test]

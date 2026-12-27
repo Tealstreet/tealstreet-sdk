@@ -163,6 +163,8 @@ export const positionEnums = (word) => ({
 let utf8 = typeof TextDecoder === 'function' ? new TextDecoder() : undefined;
 let nativeText;
 // Hermes uses a JS TextDecoder polyfill; short ASCII identities need no byte stream.
+// `MAX_POSITIONS_EXCEPT` in engine/src/store.rs.
+const MAX_POSITIONS_EXCEPT = 64;
 const SHORT_TEXT_LIMIT = 128;
 // Ids and keys repeat frame after frame (TEAL-391), so short text decodes once and is
 // reused only when its exact encoded bytes match. Each cache is bounded and, when
@@ -1243,7 +1245,7 @@ export class Frame {
     const section = this.first(SECTION.POSITIONS_COMPLETE_EXCEPT);
     if (!section || section.revision !== 0 || section.length < 8) return undefined;
     const count = this.view.getUint32(section.offset, true);
-    if (count === 0 || count > (section.length - 4) / 4) return undefined;
+    if (count === 0 || count > MAX_POSITIONS_EXCEPT || count > (section.length - 4) / 4) return undefined;
     const names = [];
     try {
       for (let i = 0; i < count; i++) {

@@ -1576,7 +1576,7 @@ impl Okx {
         let held = self.account.revision != join.position_version;
         cx.store
             .reconcile_positions_except(!rejected && !held, &join.unlisted);
-        if held {
+        if held || cx.store.positions_outlisted() {
             self.reread_positions(cx);
         }
         if self.account.balance_version <= join.balance_version {

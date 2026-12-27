@@ -149,6 +149,9 @@ test('the symbols a position list misses are named, and anything unreadable prov
   for (const [values, revision] of [[[0]], [[0, 0]], [[2, 0]], [[1, 7]], [[1, 0], 1]]) {
     assert.equal(read(words(kind, values, revision)), undefined);
   }
+  const many = (count) => words(kind, [count, ...Array(count).fill(0)]);
+  assert.equal(read(many(64))?.length, 64);
+  assert.equal(read(many(65)), undefined, 'more than a list may name');
 });
 
 const tickerTable = (start) => ({

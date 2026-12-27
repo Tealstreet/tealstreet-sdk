@@ -357,7 +357,7 @@ pub struct StoreData {
     #[ts(type = "ActiveTWAP[]")]
     pub active_twaps: Vec<ActiveTWAP>,
     pub loaded: StoreDataLoaded,
-    /// The only symbols, as the venue names them, whose positions the list can't show: markets the
+    /// The only symbols, or market ids, whose positions the list can't show: markets the
     /// SDK doesn't list. Present only while `loaded.positionsComplete` is absent and every other
     /// listed symbol is proven (TEAL-1258).
     #[serde(

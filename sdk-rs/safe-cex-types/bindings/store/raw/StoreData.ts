@@ -12,7 +12,7 @@ import type { Ticker } from "./Ticker";
 
 export type StoreData = { latency: number | null, balance: Balance, markets: Array<Market>, tickers: Array<Ticker>, orders: Array<Order>, starkConfig?: { usdtConfig?: unknown; usdcConfig?: unknown; positionId?: unknown; takerFeePerToken?: unknown }, zkLinkConfig?: { contractConfig?: unknown; l2Key?: unknown; ethereumAddress?: unknown; id?: unknown; spotAccount?: unknown; spotWallets?: unknown; contractAccount?: unknown; contractWallets?: unknown }, userData?: unknown, positions: Array<Position>, positionSettings: Record<string, PositionSettings>, displayedPositions: DisplayedPosition[], displayedMargin?: DisplayedMargin, ordersRisk: Record<string, OrderRiskProfile[]> , activeChasers: ActiveChaser[], activeTWAPs: ActiveTWAP[], loaded: StoreDataLoaded,
 /**
- * The only symbols, as the venue names them, whose positions the list can't show: markets the
+ * The only symbols, or market ids, whose positions the list can't show: markets the
  * SDK doesn't list. Present only while `loaded.positionsComplete` is absent and every other
  * listed symbol is proven (TEAL-1258).
  */

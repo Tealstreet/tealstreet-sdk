@@ -66,7 +66,7 @@ pub enum Request {
         revision: u64,
         rows: Vec<Position>,
         skipped: Skipped,
-        /// Symbols of rows on no listed market; "" is any other one skipped.
+        /// Store symbols of rows on no listed market; "" is any other one skipped.
         missing: Vec<String>,
         bad: bool,
     },
@@ -986,7 +986,7 @@ impl Woo {
                             }
                             if cx.store.market(&symbol).is_none() {
                                 skipped.add(Some(&symbol));
-                                missing.push(ids.symbol.to_string());
+                                missing.push(symbol.clone());
                                 if self.catalogue_may_list(&ids.symbol) {
                                     *bad = true;
                                 }
@@ -1013,7 +1013,7 @@ impl Woo {
                 }
                 if cx.store.market(&symbol).is_none() {
                     skipped.add(Some(&symbol));
-                    missing.push(r.symbol.to_string());
+                    missing.push(symbol.clone());
                     // Only exposure that may sit on a skipped catalogue row is ambiguous.
                     if self.catalogue_may_list(&r.symbol) {
                         *bad = true;

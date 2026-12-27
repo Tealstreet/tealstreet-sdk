@@ -787,8 +787,10 @@ export class FrameStore {
     });
     // Producers send STATUS beside every positions table; a table that arrives
     // alone (a split route) cannot inherit the previous table's completeness.
-    if (positionsRead && !statusRead && this.statusLoaded.positionsComplete)
+    if (positionsRead && !statusRead) {
       this.statusLoaded = { ...this.statusLoaded, positionsComplete: false };
+      this.statusPositionsExcept = undefined;
+    }
 
     attempt(() => {
       if (marketsFailed) return;
@@ -899,10 +901,11 @@ export class FrameStore {
     this.appliedSections &= ~(LOADED_FLAG.MARKETS | LOADED_FLAG.ORDERS | LOADED_FLAG.POSITIONS | LOADED_FLAG.TICKERS);
     this.marketsNeedSnapshot = true;
     this.bookFrames.clear();
-    if (this.loaded.positionsComplete) {
+    this.statusPositionsExcept = undefined;
+    if (this.loaded.positionsComplete || this.positionsCompleteExcept) {
       const loaded = { ...this.loaded };
       delete loaded.positionsComplete;
-      this.publish({ loaded });
+      this.publish({ loaded, positionsCompleteExcept: undefined });
     }
   }
 

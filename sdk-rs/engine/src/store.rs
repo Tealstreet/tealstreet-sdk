@@ -54,7 +54,7 @@ impl PositionNativeExtras {
 }
 
 /// Most symbols a position list may miss and still say so by name: they travel with every STATUS.
-const MAX_POSITIONS_EXCEPT: usize = 64;
+pub(crate) const MAX_POSITIONS_EXCEPT: usize = 64;
 
 /// When the reads behind the positions list were asked for. A venue may build one list from several reads and commit
 /// it as another lands, so a proof is as old as the oldest request that landed since the last one.
@@ -104,8 +104,8 @@ impl PositionsAsked {
         }
     }
 
-    /// `part` is listed now: whether every read behind it was asked for at or after `at`, or it was streamed.
-    fn listed_since(&mut self, part: &str, at: f64) -> bool {
+    /// `part` is listed now: when the oldest read behind it was asked for, infinity for a streamed one.
+    fn listed(&mut self, part: &str) -> f64 {
         let oldest = match self.parts.iter_mut().find(|(known, _)| **known == *part) {
             Some((_, oldest)) => std::mem::replace(oldest, f64::INFINITY),
             None => {
@@ -113,7 +113,11 @@ impl PositionsAsked {
                 self.first
             }
         };
-        self.landing.is_none() || oldest >= at
+        if self.landing.is_none() {
+            f64::INFINITY
+        } else {
+            oldest
+        }
     }
 
     fn proved(&mut self) {
@@ -129,12 +133,31 @@ impl PositionsAsked {
     }
 }
 
-/// The last gap in the private stream, as the positions list knows it.
+/// A moment no older positions list can speak for: a gap in the private stream, or a market listed.
 struct PositionsGap {
-    /// When the stream closed or reopened.
     at: f64,
-    /// The parts of the account whose last list was asked for after the gap, or streamed.
+    /// The parts of the account whose last list was asked for since, or streamed.
     listed: Vec<Box<str>>,
+}
+
+impl PositionsGap {
+    fn new(at: f64) -> Self {
+        Self {
+            at,
+            listed: Vec::new(),
+        }
+    }
+
+    /// `part` was listed by reads asked for at `asked` or later: whether any part's list is still older.
+    fn outlives(&mut self, part: &str, asked: f64, account: &[&str]) -> bool {
+        self.listed.retain(|known| **known != *part);
+        if asked >= self.at {
+            self.listed.push(part.into());
+        }
+        account
+            .iter()
+            .any(|part| !self.listed.iter().any(|known| **known == **part))
+    }
 }
 
 #[derive(Default)]
@@ -201,6 +224,8 @@ pub struct Store {
     /// `positions_complete_except`: the venue's names, sorted, none of them a listed market.
     positions_except: Vec<Box<str>>,
     positions_gap: Option<PositionsGap>,
+    /// Since a market was listed: a name an older list gives may be that market's.
+    markets_listed: Option<PositionsGap>,
     /// `set_no_positions`: a gap hides nothing.
     no_positions: bool,
     balance: Balance,
@@ -432,12 +457,17 @@ impl Store {
                 .zip(&markets)
                 .any(|(old, new)| old.symbol != new.symbol || old.id != new.id);
         // The missing position may be on a market listed only now, whatever name it went by.
-        if !self.positions_except.is_empty()
-            && markets
-                .iter()
-                .any(|market| !self.market_by_symbol.contains_key(&*market.symbol))
+        if markets
+            .iter()
+            .any(|market| !self.market_by_symbol.contains_key(&*market.symbol))
         {
-            self.invalidate_positions();
+            if !self.positions_except.is_empty() {
+                self.invalidate_positions();
+            }
+            // A read sent within this same instant may have gone out before the listing.
+            if !self.markets.is_empty() {
+                self.markets_listed = Some(PositionsGap::new(self.clock.next_up()));
+            }
         }
         self.market_by_symbol = markets
             .iter()
@@ -1597,7 +1627,7 @@ impl Store {
         self.loaded.positions && self.loaded.positions_complete
     }
 
-    /// The symbols, as the venue names them, of the only positions a list that is otherwise whole
+    /// The symbols, or market ids, of the only positions a list that is otherwise whole
     /// could not show: each on a market the SDK does not list. Empty while the list is complete,
     /// and while it is incomplete in any other way (TEAL-1258).
     pub fn positions_complete_except(&self) -> &[Box<str>] {
@@ -1621,6 +1651,15 @@ impl Store {
                 })
     }
 
+    /// Whether the list proves nothing and a market was listed since it was asked for, so a new
+    /// list can say more. A venue that does not poll its positions must then ask for one.
+    pub fn positions_outlisted(&self) -> bool {
+        self.markets_listed.is_some()
+            && self.loaded.positions
+            && !self.loaded.positions_complete
+            && self.positions_except.is_empty()
+    }
+
     /// A rejected/dropped row invalidates absence until a clean account census.
     pub fn invalidate_positions(&mut self) {
         self.set_positions_except(Vec::new());
@@ -1636,10 +1675,7 @@ impl Store {
         if self.no_positions {
             return;
         }
-        self.positions_gap = Some(PositionsGap {
-            at: now,
-            listed: Vec::new(),
-        });
+        self.positions_gap = Some(PositionsGap::new(now));
         self.set_loaded(|loaded| loaded.positions_stale = loaded.positions);
     }
 
@@ -1659,9 +1695,10 @@ impl Store {
         self.reconcile_positions_except(complete, &[]);
     }
 
-    /// `reconcile_positions` for a list whose every row was read but for those in `missing`, as
-    /// the venue names them. One naming no symbol (""), or a listed market, leaves the list
-    /// plainly incomplete.
+    /// `reconcile_positions` for a list whose every row was read but for those in `missing`, by
+    /// the symbol or id their market would be listed under. One naming no symbol (""), or a
+    /// listed market, leaves the list plainly incomplete, and so does any name while a market
+    /// was listed after the read behind it was sent.
     pub fn reconcile_positions_except(&mut self, read: bool, missing: &[String]) {
         self.reconcile_positions_part(read, missing, "", &[""]);
     }
@@ -1676,7 +1713,16 @@ impl Store {
         part: &str,
         account: &[&str],
     ) {
+        let asked = self.positions_asked.listed(part);
+        let outlisted = self
+            .markets_listed
+            .as_mut()
+            .is_some_and(|listing| listing.outlives(part, asked, account));
+        if !outlisted {
+            self.markets_listed = None;
+        }
         let named = read
+            && (missing.is_empty() || !outlisted)
             && self.loaded.positions
             && self.positions.iter().all(|p| {
                 p.contracts.is_finite()
@@ -1699,19 +1745,8 @@ impl Store {
             self.loaded.positions_complete = complete;
             self.changes.status = true;
         }
-        let gap_at = self
-            .positions_gap
-            .as_ref()
-            .map_or(f64::INFINITY, |gap| gap.at);
-        let since = self.positions_asked.listed_since(part, gap_at);
         if let Some(gap) = &mut self.positions_gap {
-            gap.listed.retain(|known| **known != *part);
-            if since {
-                gap.listed.push(part.into());
-            }
-            let stale = account
-                .iter()
-                .any(|part| !gap.listed.iter().any(|known| **known == **part));
+            let stale = gap.outlives(part, asked, account);
             self.set_loaded(|loaded| loaded.positions_stale = loaded.positions && stale);
         }
         if named {
@@ -5199,6 +5234,52 @@ mod tests {
         markets.push(listed);
         store.set_markets(markets);
         assert!(store.positions_complete_except().is_empty() && !store.positions_complete());
+    }
+
+    /// TEAL-1258: a name given by a read older than a listing may be the listed market's, however
+    /// the venue writes it, so it proves nothing until every part was asked for again.
+    #[test]
+    fn a_market_listed_after_the_read_went_out_leaves_its_names_proving_nothing() {
+        for (account, listed_again) in [
+            (&[""][..], &[(30., "")][..]),
+            (&["a", "b"], &[(30., "a"), (15., "b"), (30., "b")]),
+        ] {
+            let mut store = market_position_store();
+            let btc = store.markets()[0].symbol.clone();
+            let land = |store: &mut Store, sent: f64, part: &str, missing: &[String]| {
+                store.note_read_landing(Some(sent));
+                store.reconcile_positions_part(true, missing, part, account);
+                store.note_read_landing(None);
+                store.positions_complete_for(&btc)
+            };
+            let missing = ["PERP_NEW_USDC".to_owned()];
+            for part in account {
+                assert!(land(&mut store, 10., part, &missing));
+            }
+            store.set_clock(20.);
+            let mut markets = store.markets().to_vec();
+            let mut new = markets[0].clone();
+            (new.symbol, new.id) = ("NEWUSDC".into(), "NEWUSDC".into());
+            markets.push(new);
+            store.set_markets(markets);
+            // sent before the listing, or in the same instant
+            for part in account {
+                for sent in [15., 20.] {
+                    assert!(!land(&mut store, sent, part, &missing));
+                    assert!(!store.positions_complete_for("NEWUSDC"));
+                    assert!(store.positions_outlisted());
+                }
+            }
+            // a list missing nothing needs no name
+            assert!(land(&mut store, 15., account[0], &[]));
+            assert!(store.positions_complete() && !store.positions_outlisted());
+            let (last, before) = listed_again.split_last().unwrap();
+            for (sent, part) in before {
+                assert!(!land(&mut store, *sent, part, &missing), "{sent} {part}");
+            }
+            assert!(land(&mut store, last.0, last.1, &missing));
+            assert!(!store.positions_outlisted());
+        }
     }
 
     /// TEAL-1071: a list built from several reads is as old as the first of them that was asked for.

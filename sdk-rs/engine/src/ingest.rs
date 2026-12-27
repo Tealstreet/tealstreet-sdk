@@ -422,7 +422,11 @@ fn orders_read(frame: &Frame<'_>, section: &Section<'_>) -> Option<ReadCovers> {
 fn positions_complete_except(frame: &Frame<'_>, section: &Section<'_>) -> Option<Vec<Box<str>>> {
     let mut cursor = Cursor::new(section.payload);
     let count = cursor.u32().ok()? as usize;
-    if section.revision != 0 || count == 0 || count > section.payload.len() / 4 {
+    if section.revision != 0
+        || count == 0
+        || count > crate::store::MAX_POSITIONS_EXCEPT
+        || count > section.payload.len() / 4
+    {
         return None;
     }
     (0..count)
@@ -1250,8 +1254,14 @@ pub(crate) mod tests {
         ingest(&mut source, &mut state, &mut target, false);
         assert!(target.positions_complete() && names(&target).is_empty());
 
-        // A STATUS alone, as an older source sends, or beside names that cannot be read.
-        for refs in [None, Some(vec![0]), Some(vec![2, 0])] {
+        // A STATUS alone, as an older source sends, or beside names that cannot be read or are too many.
+        let many = |count: u32| {
+            let refs = std::iter::repeat_n(0, count as usize);
+            Some(std::iter::once(count).chain(refs).collect())
+        };
+        let cases = [None, Some(vec![0]), Some(vec![2, 0]), many(65), many(64)];
+        for refs in cases {
+            let proves = refs.as_ref().is_some_and(|refs| refs[0] == 64);
             source.reconcile_positions_except(true, &missing(&["NEW-PERP"]));
             ingest(&mut source, &mut state, &mut target, false);
             assert!(target.positions_complete_for("BTCUSDT"), "control");
@@ -1262,13 +1272,34 @@ pub(crate) mod tests {
             writer.f64(0.0);
             writer.end();
             if let Some(refs) = refs {
+                assert_eq!(writer.string("NEW-PERP"), 0);
                 writer.begin(section::POSITIONS_COMPLETE_EXCEPT);
                 writer.u32s(refs);
                 writer.end();
             }
             let frame = writer.finish();
             apply(&mut target, &mut state, &parse(&frame).unwrap(), false).unwrap();
-            assert!(!target.positions_complete_for("BTCUSDT"));
+            assert_eq!(target.positions_complete_for("BTCUSDT"), proves);
+        }
+    }
+
+    /// `frameStore.test.ts` replays the same frames, so both readers prove the same.
+    #[test]
+    fn recorded_frames_prove_what_the_page_reads_from_them() {
+        let steps: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/position-proof-frames.json"))
+                .unwrap();
+        let (mut store, mut state) = (Store::default(), IngestState::default());
+        for step in steps.as_array().unwrap() {
+            let bytes: Vec<u8> = serde_json::from_value(step["frame"].clone()).unwrap();
+            let snapshot = step["snapshot"].as_bool().unwrap();
+            apply(&mut store, &mut state, &parse(&bytes).unwrap(), snapshot).unwrap();
+            let read = serde_json::json!([
+                store.positions_complete(),
+                store.positions_complete_except()
+            ]);
+            let recorded = [&step["positionsComplete"], &step["positionsCompleteExcept"]];
+            assert_eq!(read, serde_json::json!(recorded), "{}", step["step"]);
         }
     }
 

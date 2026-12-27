@@ -1007,7 +1007,7 @@ fn owned_position_outside_the_catalogue_is_skipped_and_values_the_balance_only_w
         assert!(e.store().positions().is_empty());
         assert_eq!(
             e.store().positions_complete_except().join(","),
-            "PERP_MISSING_USDC"
+            "MISSINGUSDC"
         );
         assert_eq!(e.store().loaded().balance, marked);
         if marked {
@@ -1187,6 +1187,37 @@ fn bad_snapshot_rows_keep_their_stored_copies_until_a_valid_snapshot_omits_them(
     assert_eq!(size(&e, "ETHUSDC"), None);
     assert_eq!(e.store().positions().len(), 1);
     assert_ne!(e.store().balance(), &balance);
+}
+
+/// TEAL-1258: the row was unlisted when read and its market is listed before the read settles.
+#[test]
+fn a_market_listed_while_the_positions_read_is_out_is_not_proven_flat() {
+    let (mut e, _) = ready();
+    let mut reads = requests(&mut e).into_iter();
+    let poll = reads.find(|r| r.url.contains("/v1/positions")).unwrap();
+    let body = POSITIONS.replace("PERP_BTC_USDC", "PERP_MISSING_USDC");
+    let request = poll.id;
+    e.handle(
+        1000.0,
+        Event::HttpStart {
+            request,
+            status: 200,
+            headers: "",
+        },
+    );
+    let data = body.as_bytes();
+    e.handle(1000.0, Event::HttpChunk { request, data });
+    let mut markets = e.store().markets().to_vec();
+    let mut missing = markets[0].clone();
+    (missing.symbol, missing.id) = ("MISSINGUSDC".into(), "MISSINGUSDC".into());
+    markets.push(missing);
+    e.store_mut().set_markets(markets);
+    e.handle(1000.0, Event::HttpEnd { request });
+    assert!(e.store().positions().is_empty(), "the read settled");
+    assert!(e.store().positions_complete_except().is_empty());
+    for symbol in ["MISSINGUSDC", "BTCUSDC"] {
+        assert!(!e.store().positions_complete_for(symbol), "{symbol}");
+    }
 }
 
 #[test]

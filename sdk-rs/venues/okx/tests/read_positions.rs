@@ -435,3 +435,26 @@ fn a_push_of_a_position_the_list_misses_keeps_what_it_proves() {
     h.read_all(POSITION);
     assert!(h.e.store().positions_complete());
 }
+
+/// TEAL-1258: DOGE is listed between the page that misses it and the risk read that settles the list.
+#[test]
+fn a_market_listed_while_the_positions_read_is_out_is_read_again() {
+    let unlisted = POSITION.replace("BTC-USDT-SWAP", "DOGE-USDT-SWAP");
+    let mut h = started(Options::default());
+    h.read(72);
+    h.answer(POSITIONS, &envelope(&unlisted));
+    let mut markets = h.e.store().markets().to_vec();
+    let btc = markets.iter().find(|m| m.id == "BTC-USDT-SWAP").unwrap();
+    let mut doge = btc.clone();
+    (doge.symbol, doge.id) = ("DOGEUSDT".into(), "DOGE-USDT-SWAP".into());
+    let btc = btc.symbol.clone();
+    markets.push(doge);
+    h.e.store_mut().set_markets(markets);
+    h.answer(RISK_PATH, &envelope(RISK));
+    for symbol in ["DOGEUSDT", &btc] {
+        assert!(!h.e.store().positions_complete_for(symbol), "{symbol}");
+    }
+    h.advance(h.now + 500.0);
+    h.read_all(POSITION);
+    assert!(h.e.store().positions_complete());
+}
