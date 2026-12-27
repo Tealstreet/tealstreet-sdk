@@ -482,8 +482,7 @@ function startWatchAccount(exchange: Exchange, rl: readline.Interface): void {
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderMonitor();
+  watch.enter(renderMonitor);
   monitorInterval = setInterval(renderMonitor, 1000);
 
   // Store exit function for external cleanup
@@ -609,8 +608,7 @@ async function startWatchChart(
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderChart();
+  watch.enter(renderChart);
   chartRenderInterval = setInterval(renderChart, 1000);
 
   // Subscribe to live updates
@@ -715,15 +713,14 @@ function startWatchChase(rl: readline.Interface): void {
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderChasers();
+  watch.enter(renderChasers);
 
   chaseInterval = setInterval(() => {
     renderChasers();
     // Auto-stop when all chasers are done
     if (getActiveChasers().length === 0) {
+      addWatchMessage('info', 'All chasers completed.');
       watch.exit();
-      originalConsoleLog('\nAll chasers completed.\n');
     }
   }, 500);
 
@@ -826,8 +823,7 @@ function startWatchTableMultiAccount(
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderTable();
+  watch.enter(renderTable);
   watchInterval = setInterval(renderTable, 1000);
 
   // Store exit function for external cleanup
@@ -872,8 +868,7 @@ function startWatchAccountMultiAccount(accounts: AccountExchange[], rl: readline
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderMonitor();
+  watch.enter(renderMonitor);
   watchInterval = setInterval(renderMonitor, 1000);
 
   // Store exit function for external cleanup
@@ -940,8 +935,7 @@ function startWatchTable(exchange: Exchange, rl: readline.Interface, tableType: 
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderTable();
+  watch.enter(renderTable);
   watchInterval = setInterval(renderTable, 1000);
 
   // Store exit function for external cleanup
