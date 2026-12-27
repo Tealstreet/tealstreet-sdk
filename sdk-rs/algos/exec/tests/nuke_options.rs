@@ -142,6 +142,7 @@ fn port(positions: Vec<Position>, band: Option<f64>) -> Rc<Port> {
             positions: true,
             positions_complete: true,
             orders_stale: false,
+            positions_stale: false,
         }),
         positions,
         instrument_classifications: Some(Default::default()),

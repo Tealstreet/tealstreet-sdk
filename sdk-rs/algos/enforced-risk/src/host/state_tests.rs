@@ -97,6 +97,7 @@ fn owns_only_tagged_stops() {
         extra: Some(OrderExtra {
             stop_scope: Some(crate::types::OrderStopScope::Standalone),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..attached
     };
@@ -111,6 +112,7 @@ fn a_marked_stop_is_not_read_as_an_entrys_leg() {
         extra: Some(OrderExtra {
             stop_scope: scope,
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..untagged(stop("stop", 59_000.0))
     };
@@ -141,6 +143,7 @@ fn keeps_the_same_whole_stop_on_every_device() {
         extra: Some(OrderExtra {
             stop_scope: Some(crate::types::OrderStopScope::Position),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..numbered("z")
     };
@@ -417,6 +420,7 @@ fn hands_the_slot_to_the_trader_by_id_on_their_account_only() {
         extra: Some(OrderExtra {
             stop_scope: Some(crate::types::OrderStopScope::Position),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..untagged(stop("full", 59_000.0))
     };
@@ -572,6 +576,7 @@ fn owns_a_legs_partial_only_on_its_own_account() {
         extra: Some(OrderExtra {
             stop_scope: Some(crate::types::OrderStopScope::Position),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         amount: 0.001,
         remaining: 0.001,
@@ -1092,6 +1097,7 @@ fn orderly_owns_a_stop_under_an_own_entrys_group() {
         extra: Some(OrderExtra {
             stop_scope: Some(crate::types::OrderStopScope::Standalone),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..bitunix_slot("s1", 58_000.0)
     });
@@ -1397,4 +1403,33 @@ fn a_resident_drops_a_mark_seen_flat_from_later_settings() {
     let mut state = seen_flat(&pending);
     state.set_auto_stop_excluded(&excluded);
     assert_eq!(mark(&state), Some(ExclusionMark::Excluded));
+}
+
+// TEAL-1043: a verdict stands until the settings say something newer
+#[test]
+fn a_residents_verdict_on_a_pending_side_outlives_redeliveries() {
+    let long = PositionSide::Long;
+    let marked = |mark: Value| json!({ACCOUNT: {SYMBOL: {"long": mark}}});
+    let (pending, excluded) = (marked(json!("pending")), marked(json!(true)));
+    let mark = |state: &AutoStopState| state.exclusion_mark(ACCOUNT, SYMBOL, long);
+    for (past, held) in [(true, Some(ExclusionMark::Excluded)), (false, None)] {
+        let mut state = state().resident();
+        assert!(state.judges_pending());
+        state.set_auto_stop_excluded(&pending);
+        state.settle_pending_exclusion(ACCOUNT, SYMBOL, long, past);
+        for _ in 0..2 {
+            assert_eq!(mark(&state), held);
+            state.set_auto_stop_excluded(&pending);
+        }
+        // the side closes: the settings' mark stays settled, whichever the verdict was
+        state.forget_auto_stop_exclusion(ACCOUNT, SYMBOL, long);
+        state.set_auto_stop_excluded(&pending);
+        assert_eq!(mark(&state), None, "past {past}");
+
+        // a page's word wins either way
+        state.set_auto_stop_excluded(&excluded);
+        assert_eq!(mark(&state), Some(ExclusionMark::Excluded));
+        state.set_auto_stop_excluded(&json!({}));
+        assert_eq!(mark(&state), None);
+    }
 }
