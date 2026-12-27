@@ -349,7 +349,10 @@ fn a_batch_holding_a_reduce_only_buy_is_refused_whole() {
     );
     assert!(!sent.iter().any(|action| matches!(action, Action::Http(_))));
     let error = failed(sent);
-    assert_eq!(error.message, REDUCE_ONLY_BUY);
+    assert_eq!(
+        error.message,
+        format!("Order 2 of 3 (BTCUSDT buy): {REDUCE_ONLY_BUY}")
+    );
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
 }
 

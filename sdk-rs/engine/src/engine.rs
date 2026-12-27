@@ -7949,17 +7949,27 @@ impl<V: Venue> Engine<V> {
                 }
                 // TEAL-1255: Spot has no short, so such a buy would spend cash; nothing is sent.
                 if let Command::PlaceOrders { command, orders } = &command
-                    && let Some(reason) = orders.iter().find_map(|order| {
-                        order.position_only_buy().filter(|_| {
-                            cx.store
-                                .market(&order.symbol)
-                                .is_some_and(|market| market.is_spot == Some(true))
+                    && let Some((index, order, reason)) =
+                        orders.iter().enumerate().find_map(|(index, order)| {
+                            let spot = cx.store.market(&order.symbol)?.is_spot == Some(true);
+                            let reason = order.position_only_buy().filter(|_| spot)?;
+                            Some((index, order, reason))
                         })
-                    })
                 {
+                    // The whole batch is refused, so say which order caused it.
+                    let message = if orders.len() == 1 {
+                        reason.to_owned()
+                    } else {
+                        format!(
+                            "Order {} of {} ({} buy): {reason}",
+                            index + 1,
+                            orders.len(),
+                            order.symbol
+                        )
+                    };
                     cx.refuse_before_entry(
                         *command,
-                        VenueError::new(reason)
+                        VenueError::new(message)
                             .kind(ErrorKind::InvalidInput)
                             .outcome(crate::Outcome::NotSent),
                     );
