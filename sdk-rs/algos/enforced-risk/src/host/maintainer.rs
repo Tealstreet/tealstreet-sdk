@@ -528,6 +528,8 @@ struct WantedRead {
     refused_at: Option<f64>,
     asks: u32,
     asked_at: f64,
+    /// Asked for the last time. Kept until a list read since shows, or an entry price that keeps moving would start over.
+    over: bool,
 }
 
 fn seen_position(view: StoreView<'_>, symbol: &str, side: PositionSide) -> Option<SeenPosition> {
@@ -1895,6 +1897,9 @@ impl MaintainerState {
         }
         // a sized stop ends the hold but not this backoff
         self.blofin_stop_slot_retries.retain(|m, _| !closed(m, 1));
+        // whatever opens there next is a new trade, and no read is wanted for the last one
+        self.trades_seen.retain(|k, _| !closed(k, 0));
+        self.wanted_reads.retain(|k, _| !closed(k, 0));
     }
 
     fn whole_pending(&self, k: &str, now: f64) -> bool {
@@ -2006,7 +2011,7 @@ impl MaintainerState {
 
     /// Whether a side waits on an orders read or wants one, so a cover landing should run its pass.
     pub fn awaits_orders_read(&self) -> bool {
-        !self.first_stop_reads.is_empty() || !self.wanted_reads.is_empty()
+        !self.first_stop_reads.is_empty() || self.wanted_reads.values().any(|wanted| !wanted.over)
     }
 
     /// Whether the side of `m` still waits on an orders read.
@@ -2017,7 +2022,10 @@ impl MaintainerState {
     /// Whether a side still waits on this read or wants it.
     pub fn awaits_read(&self, read: u64) -> bool {
         self.first_stop_reads.values().any(|held| held.read == read)
-            || self.wanted_reads.values().any(|wanted| wanted.read == read)
+            || self
+                .wanted_reads
+                .values()
+                .any(|wanted| wanted.read == read && !wanted.over)
     }
 
     /// TS: noteActingChanged. Another writer may have placed a stop this store has not shown, so
@@ -2035,6 +2043,7 @@ impl MaintainerState {
                 refused_at,
                 asks: 0,
                 asked_at: f64::NEG_INFINITY,
+                over: false,
             };
             self.wanted_reads.insert(k.to_owned(), wanted);
         }
@@ -2050,12 +2059,16 @@ impl MaintainerState {
             Some(at) => view.account_orders_read_at.is_some_and(|read| read > at),
             None => !view.orders_stale,
         };
-        let waits = !listed && (view.orders_read)(wanted.read) == OrdersRead::Pending;
+        if listed {
+            self.wanted_reads.remove(k);
+            return;
+        }
         // a clock set back asks again rather than waiting it out
         let since = now - wanted.asked_at;
         let due = !(0.0..ORDERS_WANTED_RETRY_MS).contains(&since);
-        if !waits || (due && wanted.asks >= ORDERS_WANTED_ASKS) {
-            self.wanted_reads.remove(k);
+        wanted.over |= (view.orders_read)(wanted.read) != OrdersRead::Pending
+            || (due && wanted.asks >= ORDERS_WANTED_ASKS);
+        if wanted.over {
             return;
         }
         let mut left = ORDERS_WANTED_RETRY_MS - since;
@@ -2071,7 +2084,7 @@ impl MaintainerState {
         self.recheck_after(k, left);
     }
 
-    /// TS: noteNewTrades, for one side; a close is noted by the round ([`Self::begin_account_round`]).
+    /// TS: noteNewTrades, for one side; a close is noted by the round ([`Self::end_closed_waits`]).
     fn note_new_trade(&mut self, k: &str, symbol: &str, side: PositionSide, view: &StoreView<'_>) {
         if !view.positions_loaded {
             return;
@@ -2080,7 +2093,11 @@ impl MaintainerState {
             return;
         };
         let last = self.trades_seen.insert(k.to_owned(), seen);
-        if view.orders_stale && last.is_none_or(|last| last.reopened_as(&seen)) {
+        // an entry can move on every view (TEAL-1063): only a proven close starts the asks over
+        if view.orders_stale
+            && last.is_none_or(|last| last.reopened_as(&seen))
+            && !self.wanted_reads.contains_key(k)
+        {
             self.want_orders(k, None);
         }
     }
@@ -2375,24 +2392,6 @@ impl MaintainerState {
                 state.forget_own_auto_stop_legs(account, exchange_name, &parts[2], side, now);
             }
         }
-        // a side with no position left: whatever opens there next is a new trade, and no read is wanted for the last
-        let closed = |k: &str| {
-            let parts = parts(k);
-            positions_proven
-                && parts.get(1).map(String::as_str) == Some(account)
-                && !positions.iter().map(|row| &row.position).any(|p| {
-                    let side = if p.side == PositionSide::Short {
-                        "short"
-                    } else {
-                        "long"
-                    };
-                    parts.get(2) == Some(&p.symbol)
-                        && parts.get(3).map(String::as_str) == Some(side)
-                        && !(p.contracts == 0.0 && p.notional == Some(0.0))
-                })
-        };
-        self.trades_seen.retain(|k, _| !closed(k));
-        self.wanted_reads.retain(|k, _| !closed(k));
         self.first_stop_reads.retain(|m, _| !gone(m, 2));
         self.first_stop_refusals.retain(|m, _| !gone(m, 2));
         self.part_refusals.retain(|m, _| !gone(m, 2));

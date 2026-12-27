@@ -1214,6 +1214,80 @@ fn a_new_trades_read_is_asked_for_three_times_at_most() {
     }
 }
 
+// TEAL-1011: REST and WebSocket rows that round the entry differently move it on every view (TEAL-1063). That never
+// starts the three asks over; only a proven close does, for the next trade.
+#[test]
+fn an_entry_that_keeps_moving_never_starts_the_asks_over() {
+    // the read never lands, or the venue says once it was asked that it cannot prove one
+    for (answer, most) in [(OrdersRead::Pending, 3), (OrdersRead::Unprovable, 1)] {
+        let mut world = protected_then_stale("bybit");
+        let asked = std::cell::RefCell::new(BTreeSet::new());
+        world.orders_read = Box::new(move |read| {
+            if asked.borrow_mut().insert(read) {
+                OrdersRead::Pending
+            } else {
+                answer
+            }
+        });
+        for trade in 1..=2 {
+            let mut asked_at = Vec::new();
+            for look in 0..60 {
+                let mut row = long(1.0);
+                row.position.entry_price += if look % 2 == 0 { 0.01 } else { 0.0 };
+                world.positions = vec![row];
+                let before = reads(&world).len();
+                read_round(&mut world);
+                asked_at.extend((before..reads(&world).len()).map(|_| world.now));
+                world.advance(1_000.0);
+            }
+            assert_eq!(asked_at.len(), most, "{answer:?}, trade {trade}");
+            assert!(asked_at.windows(2).all(|at| at[1] - at[0] >= 3_000.0));
+            assert!(!world.maintainer.awaits_orders_read());
+            world.positions = Vec::new();
+            read_round(&mut world);
+        }
+    }
+}
+
+// TEAL-1011: the side alone counts, not its symbol, and its row at zero proves it closed on an incomplete list too
+#[test]
+fn a_close_beside_an_open_hedge_makes_only_its_own_side_a_new_trade() {
+    let short = HostPosition {
+        position: crate::types::Position {
+            side: PositionSide::Short,
+            ..long(1.0).position
+        },
+        liquidation_price: None,
+    };
+    for (complete, zero_row) in [(true, false), (true, true), (false, true), (false, false)] {
+        let mut world = protected_then_stale("bybit");
+        let (short_k, short_m) = (K.replace("long", "short"), M.replace("long", "short"));
+        let look = |world: &mut World| {
+            read_round(world);
+            world.pass_on(PositionSide::Short, &short_k, &short_m);
+            reads(world).len()
+        };
+        world.positions = vec![long(2.0), short.clone()];
+        for _ in 0..20 {
+            look(&mut world);
+            world.advance(1_000.0);
+        }
+        let shorts = look(&mut world);
+        assert!(shorts >= 3, "the short is a new trade itself");
+        world.positions_complete = complete;
+        world.positions = vec![short.clone()];
+        world.positions.extend(zero_row.then(|| long(0.0)));
+        assert_eq!(look(&mut world), shorts, "nothing for the short");
+        world.positions = vec![long(1.0), short.clone()];
+        let asked = usize::from(complete || zero_row);
+        assert_eq!(
+            look(&mut world),
+            shorts + asked,
+            "complete {complete}, zero row {zero_row}"
+        );
+    }
+}
+
 // TEAL-1011: BloFin said a stop rests: the orders are read at once, whether the list is out of date or not
 #[test]
 fn blofins_refusal_has_the_orders_read_at_once() {
