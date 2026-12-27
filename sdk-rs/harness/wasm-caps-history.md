@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4759 raises the Hyperliquid and combined ceilings
+
+Giving a partly filled entry's filled part its own stop before the entry is cancelled (TEAL-1267). CI measured
+`7ca3d4826c` at the sizes below. Each cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| hyperliquid | [2752492](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52106061507/job/161118905479) | 2727936 | 2762752 |
+| combined | [20272489](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52106061507/job/161118905194) | 20242432 | 20283392 |
+
 ## 2026-12-26 — #4652 raises the Bitget and combined ceilings
 
 Keeping the other leg of a whole-position stop right when it changes around a placement, and sizing one
