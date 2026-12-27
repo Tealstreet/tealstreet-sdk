@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4724 raises the Blofin and combined ceilings
+
+Moving an attached BloFin stop through its level and keeping mark price on edits (TEAL-1252). CI measured `1d32acc3` at the sizes below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| blofin | [2470874](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52054059593/job/160952441015) | 2461696 | 2481152 |
+| combined | [20149093](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52054059593/job/160952440898) | 20145152 | 20159488 |
+
 ## 2026-12-26 — #4652 raises the Bitget and combined ceilings
 
 Keeping the other leg of a whole-position stop right when it changes around a placement, and sizing one
