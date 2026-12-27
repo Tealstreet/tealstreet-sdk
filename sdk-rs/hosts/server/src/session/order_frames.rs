@@ -462,6 +462,7 @@ pub(crate) fn intent_receipt(
             let message = capped(message, MESSAGE_CHARS_MAX);
             data["error"] = json!({"message":message,"outcome":outcome});
             order_contract::copy_error_classification(&error, &mut data["error"]);
+            order_contract::copy_refusal_code(&error, &mut data);
             // The receipt stays unknown; the legs' results only let the client say which landed.
             if outcome == "unknown"
                 && let Some(elements) = leg_results(&error["elements"], leg_roles)
@@ -839,6 +840,46 @@ mod tests {
         .await;
         assert_eq!(counted["outcome"], "refused");
         assert_eq!(counted["error"]["outcome"], "notSent");
+    }
+
+    // TEAL-1273: the page groups an expected refusal by the exchange's own code.
+    #[tokio::test]
+    async fn a_refused_order_names_the_exchanges_code_beside_an_unchanged_error() {
+        let refusal = |code: Value| json!({"message":"no margin","kind":"rejected","outcome":"rejected","venueCode":code});
+        let plain = settled(refusal(Value::Null)).await;
+        assert_eq!(plain.get("venueCode"), None);
+        let coded = settled(refusal("51008".into())).await;
+        assert_eq!(coded["venueCode"], "51008");
+        assert_eq!(coded["outcome"], plain["outcome"]);
+        assert_eq!(
+            coded["error"],
+            json!({"message":"no margin","outcome":"rejected"})
+        );
+        let row = settled(json!({"message":"no margin","outcome":"rejected","elements":[
+            {"index":0,"status":"notSent","error":{"message":"no margin","outcome":"rejected","venueCode":"-4164"}}]}))
+        .await;
+        assert_eq!(row["venueCode"], "-4164");
+        for unreadable in [
+            json!(""),
+            json!("x".repeat(33)),
+            json!("two words"),
+            json!(51008),
+        ] {
+            assert_eq!(
+                settled(refusal(unreadable.clone())).await,
+                plain,
+                "{unreadable}"
+            );
+        }
+        // Only a refusal has one: a partly placed or unconfirmed order never does.
+        for error in [
+            json!({"message":"x","outcome":"rejected","venueCode":"51008","partialOrderIds":["a"]}),
+            json!({"message":"x","outcome":"unknown","venueCode":"51008"}),
+        ] {
+            let frame = settled(error).await;
+            assert_eq!(frame["outcome"], "unknown");
+            assert_eq!(frame.get("venueCode"), None);
+        }
     }
 
     #[tokio::test]
