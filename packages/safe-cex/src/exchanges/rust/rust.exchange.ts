@@ -67,6 +67,7 @@ import type { ChaseEnd } from './algoControlWatch';
 import type { AsterDEXPublicSetup } from './asterdexSignerSetup';
 import type { PageCandleLease } from './pageCandleSources';
 import type { RustPublicFeedPort } from './publicFeed';
+import type { BracketLinkFacts, RestartRestore } from './restartState';
 import type { FailedPrivateReadKind } from './startupDiagnostics';
 
 import {
@@ -181,7 +182,7 @@ import {
   rustPublicFeedIdentity,
   serveInProcessPublicData,
 } from './publicFeed';
-import { restartStateScope, restoreRestartState, saveRestartState } from './restartState';
+import { releaseRestartState, restartStateScope, restoreRestartState, saveRestartState } from './restartState';
 import { RUST_SOCKET_STALE_MS, RustSocketHandle } from './rustSockets';
 import { failedPrivateReadKind, startupDiagnosticTags } from './startupDiagnostics';
 
@@ -950,6 +951,7 @@ export class RustEngineExchange extends BaseExchange {
   /** This page engine's account scope for restart state; undefined keeps none. */
   private restartScope?: string;
   private restartStateSaved?: string;
+  private restartRestore?: RestartRestore & { at: number };
   private sourceBaseline = false;
   /** The page write engine's own baseline: it takes frames the UI rejected for display (TEAL-290). */
   private pageBaseline = false;
@@ -2472,8 +2474,9 @@ export class RustEngineExchange extends BaseExchange {
       ? restartStateScope(this.name, this.options.key, this.options.testnet === true)
       : undefined;
     if (this.restartScope) {
-      // A breadcrumb for a later "order IDs aren't known here" warning: whether this tab had any.
-      diagnosticConsole.info(`${this.name} bracket links on restart: ${restoreRestartState(host, this.restartScope)}`);
+      // A failed cancel reports this too: the breadcrumb scrolls out of a busy page's report.
+      this.restartRestore = { ...restoreRestartState(host, this.restartScope), at: transport.now() };
+      diagnosticConsole.info(`${this.name} bracket links on restart: ${this.restartRestore.outcome}`);
     }
   };
 
@@ -3661,9 +3664,19 @@ export class RustEngineExchange extends BaseExchange {
       }
       const transientRead =
         op !== undefined && TRANSIENT_READ_OPS.has(op) && isTransportFailure(classifiedError(error));
+      const bracketLinks = (error as { bracketLinks?: BracketLinkFacts } | null | undefined)?.bracketLinks;
       this.emitAndLogError(error instanceof Error ? error : String(error), undefined, {
         ...(transientRead ? { transientRead, sentryTags: { transient_read_op: op } } : {}),
         ...(cancelRequestId ? { cancelRequestId } : {}),
+        ...(bracketLinks
+          ? {
+              sentryTags: {
+                bracket_links_restore: bracketLinks.outcome,
+                ...(bracketLinks.refusal ? { bracket_links_refusal: bracketLinks.refusal } : {}),
+              },
+              sentryExtra: { bracketLinks },
+            }
+          : {}),
       });
     } catch {
       /* Diagnostic listeners cannot replace the original write outcome. */
@@ -3723,6 +3736,7 @@ export class RustEngineExchange extends BaseExchange {
         ? this.host.command(command, options)
         : this.host.command(command))) as T;
     } catch (error) {
+      if (command.op === 'cancelOrders' || command.op === 'cancelOrdersWithSymbols') this.noteBracketLinks(error);
       // The web's placement failure names the order; a second raw report would only repeat it.
       const callerReports = command.op === 'placeOrders' && this.options.callerReportsPlacementFailures;
       // Nothing was sent and the caller gets the rejection: break-even tries again and may still succeed.
@@ -3754,6 +3768,25 @@ export class RustEngineExchange extends BaseExchange {
       if (RESTART_STATE_OPS.has(command.op)) this.saveRestartState();
     }
   };
+
+  /** Put on a failed order cancel why this page engine may not know a bracket's legs (TEAL-501). */
+  private noteBracketLinks(error: unknown) {
+    const restore = this.restartRestore;
+    if (!restore || !(error instanceof Error) || !Object.isExtensible(error)) return;
+    const { at, ...facts } = restore;
+    let held: number | undefined;
+    try {
+      held = this.host?.restartLinks?.()?.held;
+    } catch {
+      /* A dead engine still reports its restore. */
+    }
+    const bracketLinks: BracketLinkFacts = {
+      ...facts,
+      ...(held !== undefined ? { held } : {}),
+      engineAgeSeconds: Math.round((this.engineNow() - at) / 1000),
+    };
+    Object.assign(error, { bracketLinks });
+  }
 
   /** Keep this page engine's restart state for the next engine on this account. */
   private saveRestartState() {
@@ -5227,6 +5260,7 @@ export class RustEngineExchange extends BaseExchange {
     this.flushTimers = [];
     this.saveRestartState();
     const host = this.host;
+    if (host && this.restartScope) releaseRestartState(host, this.restartScope);
     this.host = undefined;
     // Running chases cancel their resting orders first (bounded by the engine).
     if (host?.algosRunning) {
