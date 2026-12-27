@@ -10,6 +10,7 @@ import { baseToNativeContracts } from '@tealstreet/safe-cex/src/utils/baseToNati
 import { deserializeCommandError, serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
 import { nativeCloseSize, prepareCliAmendPrice } from '../../order/prepareCliOrder';
+import { requireCliMarket } from '../../order/requireCliMarket';
 import type { Market, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import { nativeAmountRules } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
 import { roundPercentageCloseSize } from '@tealstreet/script-api-core/src/order/orderPricing';
@@ -23,13 +24,8 @@ import {
 } from '../../order/orderTokens';
 
 // Preserve MEXC's original native intent until shared preparation can validate it.
-const roundParsedSize = (
-  exchange: ExchangeLike,
-  market: Market | undefined,
-  raw: number,
-  roundDown = false,
-): number => {
-  const rules = market ? nativeAmountRules(market, exchange.name) : undefined;
+const roundParsedSize = (exchange: ExchangeLike, market: Market, raw: number, roundDown = false): number => {
+  const rules = nativeAmountRules(market, exchange.name);
   if (roundDown) return roundToNearestMultipleDown(raw, rules?.step ?? amountPrecisionOf(market));
   return rules?.basePerContract !== undefined ? raw : adjust(raw, amountPrecisionOf(market));
 };
@@ -97,7 +93,9 @@ export abstract class TradingBaseCommand extends BaseCommand {
       if (token === '%all%') return;
       const listed = token
         .split(',')
-        .every((symbol) => !this.tokenLooksLikeNonSymbol(symbol) && resolveMarketSymbol(exchange, symbol) !== undefined);
+        .every(
+          (symbol) => !this.tokenLooksLikeNonSymbol(symbol) && resolveMarketSymbol(exchange, symbol) !== undefined,
+        );
       if (listed === false) continue;
       if (modifiers.includes(token.toLowerCase())) candidates.push(token);
       else return;
@@ -259,10 +257,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
 
     if (parsed.size.kind === 'percent') {
       const { percent: pct, scope } = parsed.size;
-      const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
-      if (!market) {
-        throw new Error(`Market data not found for symbol ${symbol}`);
-      }
+      const market = requireCliMarket(exchange, symbol);
 
       if (scope === 'position') {
         const position = exchange.store?.positions?.find(
@@ -346,9 +341,10 @@ export abstract class TradingBaseCommand extends BaseCommand {
     price?: number,
     roundDown = false,
   ): number {
-    const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
+    // Without it a contract would be sized as one coin, and a chase would start unchecked by enforced risk mode.
+    const market = requireCliMarket(exchange, symbol);
 
-    if (market?.isInverse) {
+    if (market.isInverse) {
       const contractSize = market.contractSize && market.contractSize > 0 ? market.contractSize : 1;
       return roundParsedSize(exchange, market, notional / contractSize, roundDown);
     }
@@ -365,12 +361,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
     // on its linear swaps (1000 DOGE, 0.01 BTC), so the base amount has to be
     // divided by it to get the native contract count.
     const baseAmount = notional / conversionPrice;
-    return roundParsedSize(
-      exchange,
-      market,
-      baseToNativeContracts(market ?? { contractSize: 1 }, baseAmount),
-      roundDown,
-    );
+    return roundParsedSize(exchange, market, baseToNativeContracts(market, baseAmount), roundDown);
   }
 
   /**

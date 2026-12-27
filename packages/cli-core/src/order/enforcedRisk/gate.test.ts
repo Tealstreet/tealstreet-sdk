@@ -223,6 +223,32 @@ describe('Auto SL waits for the settings itself (review of #4355)', () => {
   });
 });
 
+describe('an opening whose market has not loaded (TEAL-1250)', () => {
+  const unloaded = (): ExchangeLike => {
+    const exchange = exchangeWith();
+    exchange.store!.markets = [];
+    return exchange;
+  };
+
+  it('refuses with the cause, where it would have passed as ungoverned', () => {
+    const cause = 'the market for BTCUSDT has not loaded; try again in a moment';
+    expect(() => admitCliOpeningOrders(unloaded(), [marketBuy(1)])).toThrow(
+      `Not sent. Enforced risk mode could not check this order: ${cause}.`,
+    );
+    expect(() => gateCliAlgoStart(unloaded(), algo())).toThrow(
+      `Not started. Enforced risk mode could not check this TWAP: ${cause}.`,
+    );
+  });
+
+  it('lets a close through, and an opening with the mode off', () => {
+    expect(admitCliOpeningOrders(unloaded(), [marketBuy(1, { reduceOnly: true })])).toBeUndefined();
+    expect(gateCliAlgoStart(unloaded(), algo(true))).toBe(2);
+    settings = { status: 'known', settings: { enabled: false }, plannedStops: {} };
+    expect(admitCliOpeningOrders(unloaded(), [marketBuy(1)])).toBeUndefined();
+    expect(gateCliAlgoStart(unloaded(), algo())).toBe(2);
+  });
+});
+
 describe('the wire', () => {
   it('carries non-finite numbers as $f both ways, as the parity oracle does', () => {
     const text = encodeWire({ a: NaN, b: Infinity, c: -Infinity, d: 1, e: undefined });

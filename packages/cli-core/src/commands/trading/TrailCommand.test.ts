@@ -90,7 +90,7 @@ describe('TrailCommand', () => {
   // Spot holds no short, so a full-position buy there would spend cash (TEAL-1255).
   it('refuses a trailing buy on a spot market and still trails a spot sell', async () => {
     const spot = (side: PositionSide) => {
-      const ex = makeExchange([pos({ side })], 'bybitspot');
+      const ex = makeExchange([pos({ side })], 'binance');
       Object.assign(ex.store!.markets![0], { isSpot: true });
       return ex;
     };
