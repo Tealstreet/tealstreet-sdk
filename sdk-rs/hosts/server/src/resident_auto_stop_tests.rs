@@ -586,7 +586,7 @@ async fn business_gap_waits_for_current_orders_before_resident_writes() {
         store.loaded.as_mut().unwrap().orders_stale = true;
     }
     world.resident.deliver(&delivery(1, true));
-    world.resident.round(true).await;
+    world.round(true).await;
     assert!(
         world.placed().is_empty(),
         "the stale book can omit an existing stop"
@@ -606,7 +606,7 @@ async fn business_gap_waits_for_current_orders_before_resident_writes() {
         world.resident.wakes(&Change::default()),
         "freshness alone wakes the round"
     );
-    world.resident.round(true).await;
+    world.round(true).await;
     assert_eq!(
         world.placed().len(),
         1,
@@ -629,7 +629,7 @@ async fn a_gap_during_a_resident_send_waits_for_a_freshness_only_frame() {
             .orders_stale = true;
     })));
     world.resident.deliver(&delivery(1, true));
-    world.resident.round(true).await;
+    world.round(true).await;
     assert_eq!(world.placed().len(), 1);
     assert!(world.resident.waiting_for_orders.is_some());
     assert!(!world.resident.wakes(&Change::default()));
@@ -644,7 +644,7 @@ async fn a_gap_during_a_resident_send_waits_for_a_freshness_only_frame() {
         .orders_stale = false;
     assert!(world.resident.wakes(&Change::default()));
     world.venue.after_send.take();
-    world.resident.round(true).await;
+    world.round(true).await;
     assert_eq!(
         world.placed().len(),
         1,
@@ -3623,7 +3623,7 @@ async fn an_aged_restored_hold_waits_for_native_coverage_before_publishing_relea
     *first.venue.answer.borrow_mut() =
         Some(Box::new(|_| Err(refusal(Some(Outcome::Unknown), &[]))));
     first.resident.deliver(&delivery(1, true));
-    first.resident.round(true).await;
+    first.round(true).await;
     let record = first.joined_record().await;
 
     let mut restarted = world();
@@ -6201,7 +6201,7 @@ async fn a_list_stale_for_good_still_places_and_moves_the_stop_where_nothing_is_
         world.venue.store.borrow_mut().venue = "bybit".into();
         set_loaded(&world, |loaded| loaded.orders_stale = true);
         world.resident.deliver(&delivery(1, true));
-        world.resident.round(true).await;
+        world.round(true).await;
         if coverage == OrderCoverage::Current {
             assert!(world.writes().is_empty(), "control: the told venue waits");
             assert!(world.resident.waiting_for_orders.is_some());
@@ -6214,7 +6214,7 @@ async fn a_list_stale_for_good_still_places_and_moves_the_stop_where_nothing_is_
         assert!(world.resident.held().is_empty(), "the stale list shows it");
         world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
         clock.set(1_400_000.0);
-        world.resident.round(true).await;
+        world.round(true).await;
         assert_eq!(
             world.writes(),
             ["place", "amend"],
