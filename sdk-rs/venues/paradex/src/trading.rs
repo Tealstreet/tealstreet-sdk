@@ -351,7 +351,7 @@ pub struct Trading {
 /// The same goes for a stop placed after a cancel: accepted, then closed at once.
 struct TriggerProof {
     /// The acknowledged edit or placement, completed once the re-read settles it.
-    request: Request,
+    acknowledged: Request,
     /// The order it names.
     id: String,
     expires: TimerId,
@@ -1373,7 +1373,7 @@ impl Trading {
             return;
         };
         let row = row.filter(|row| row.id == proof.id);
-        if matches!(proof.request.kind, Kind::Place { .. }) {
+        if matches!(proof.acknowledged.kind, Kind::Place { .. }) {
             self.placed_stop_read(cx, account, job, row);
             return;
         }
@@ -1447,7 +1447,7 @@ impl Trading {
         self.trigger_proofs.insert(
             job,
             TriggerProof {
-                request,
+                acknowledged: request,
                 id,
                 expires,
                 retry: None,
@@ -1473,7 +1473,7 @@ impl Trading {
         let rejected = result
             .as_ref()
             .is_err_and(|error| error.outcome == Some(Outcome::Rejected));
-        self.complete(cx, account, proof.request, result, rejected);
+        self.complete(cx, account, proof.acknowledged, result, rejected);
     }
     pub(crate) fn on_timer(
         &mut self,
@@ -1487,7 +1487,7 @@ impl Trading {
             .find(|(_, proof)| proof.expires == timer || proof.retry == Some(timer))
         {
             if proof.expires == timer {
-                let error = match proof.request.kind {
+                let error = match proof.acknowledged.kind {
                     Kind::Place { .. } => unread_stop(),
                     _ => unconfirmed_trigger(),
                 };
