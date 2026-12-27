@@ -139,7 +139,8 @@ reference that moved or aged after admission still refuses `notSent`.
 A reply with a successful `cancelResult` whose `newOrderResult`/`replaceResult` says
 the new order failed, with nothing beside it that contradicts that, is a refusal: the
 cancel is reported as applied, the replacement as `Rejected` with BingX's reason, and the
-command is not Unknown. A successful cancel with a missing, unread or contradictory result,
+command is not Unknown (unlike legacy TS, which gave no reason and kept the original in its
+store until a re-read). A successful cancel with a missing, unread or contradictory result,
 or a duplicate client ID, says the order was cancelled and is Unknown.
 `cancelReplace` is sent only for an order proven free of TP/SL, so a failure that placed
 nothing names TP/SL only when they, or an open row that could not rule them out, were seen

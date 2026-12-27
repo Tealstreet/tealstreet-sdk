@@ -3093,6 +3093,10 @@ fn a_limit_replace_bingx_declined_is_refused_with_its_own_reason() {
         serde_json::json!({"code":0,"data":{"cancelResult":"SUCCESS","cancelOrderId":id,"newOrderResult":"FAILED","newOrderId":0,"replaceMsg":LIMIT}}),
         serde_json::json!({"code":0,"data":{"cancelResult":"true","replaceResult":"false","replaceMsg":LIMIT}}),
         serde_json::json!({"code":101419,"msg":LIMIT,"data":{"cancelResult":"SUCCESS","newOrderResult":"FAILED"}}),
+        // The new order's reason outranks the cancel's, and a refusing code's own text both.
+        serde_json::json!({"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"FAILED","cancelMsg":LIMIT}}),
+        serde_json::json!({"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"FAILED","cancelMsg":"other","replaceMsg":LIMIT}}),
+        serde_json::json!({"code":101419,"msg":LIMIT,"data":{"cancelResult":"SUCCESS","newOrderResult":"FAILED","replaceMsg":"other"}}),
     ] {
         let h = replaced_with(reply.clone());
         assert_replacement_refused(&h);
@@ -3130,6 +3134,60 @@ fn a_limit_replace_with_a_contradictory_or_unread_result_stays_unknown() {
             safe_cex_engine::error::order_gone_text("BTCUSDT", true),
             "{data}"
         );
+    }
+}
+
+/// A busy, internal or unlisted code is no refusal, even beside a named failure.
+#[test]
+fn a_limit_replace_failed_under_an_unlisted_code_stays_unknown_and_rereads() {
+    for code in [109500, 100500, 987654] {
+        let h = replaced_with(
+            serde_json::json!({"code":code,"msg":"system busy","data":{"cancelResult":"SUCCESS","newOrderResult":"FAILED"}}),
+        );
+        let [error] = h.failures.as_slice() else {
+            panic!("{code}: {:?}", h.failures);
+        };
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{code}"
+        );
+        assert_eq!(
+            error.message,
+            safe_cex_engine::error::order_gone_text("BTCUSDT", true),
+            "{code}"
+        );
+        assert!(h.engine.venue().reconciles > 0, "{code}: no orders re-read");
+        assert!(h.requests.is_empty(), "{code}: no resend and no put-back");
+    }
+}
+
+/// Without a confirmed cancel the original may still rest, whatever became of the new order.
+#[test]
+fn a_limit_replace_without_a_confirmed_cancel_stays_unknown_and_keeps_the_original() {
+    for data in [
+        serde_json::json!({"cancelResult":"FAILED","newOrderResult":"FAILED"}),
+        serde_json::json!({"cancelResult":"false","replaceResult":"false"}),
+        serde_json::json!({"cancelResult":"","newOrderResult":"FAILED"}),
+        serde_json::json!({"newOrderResult":"FAILED"}),
+    ] {
+        let h = replaced_with(serde_json::json!({"code":0,"data":data}));
+        let [error] = h.failures.as_slice() else {
+            panic!("{data}: {:?}", h.failures);
+        };
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{data}"
+        );
+        assert!(!error.message.contains("declined"), "{data}: {error:?}");
+        assert_eq!(
+            h.engine.store().order(&order().id).unwrap().status,
+            OrderStatus::Open,
+            "{data}"
+        );
+        assert!(h.engine.venue().reconciles > 0, "{data}: no orders re-read");
+        assert!(h.requests.is_empty(), "{data}: no resend and no put-back");
     }
 }
 
