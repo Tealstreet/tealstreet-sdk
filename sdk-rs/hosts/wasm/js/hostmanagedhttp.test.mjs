@@ -141,6 +141,59 @@ test('command owner fence rejects a retired response before native continuation'
   await result;
 });
 
+const guarded = (beforeSend, prepareHttp, requestClass = 2) => {
+  let command;
+  const r = rig(prepareHttp);
+  r.host.engine.command = (json) => { command = JSON.parse(json).command; return ''; };
+  r.host.engine.httpCommandOwner = () => command;
+  const result = r.host.command({ op: 'placeOrders', orders: [] }, { beforeSend }).catch((error) => error);
+  const send = () => { r.host.execute({ ...prepare, requestClass }); return tick(); };
+  const done = (fields) => { r.host.execute({ op: 'done', command, ...fields }); return result; };
+  return { ...r, send, done };
+};
+const old = () => { throw Object.assign(new Error('prices may be old'), { kind: 'timeout' }); };
+
+test('a send check never throws away an answer that arrived', async () => {
+  let stale = false, answer;
+  const r = guarded(() => { if (stale) old(); }, () => ({ bind: () => ({ ready: () => true, dispatch: () => new Promise((resolve) => { answer = resolve; }) }) }));
+  await r.send();
+  stale = true;
+  answer({ status: 200, body: new Uint8Array([1]) });
+  await tick();
+  assert.deepEqual(r.events.map(([kind]) => kind).filter((kind) => /^(start|chunk|end|httpFailed)$/.test(kind)), ['start', 'chunk', 'end']);
+  assert.deepEqual(await r.done({ result: '["placed-1"]' }), ['placed-1']);
+  r.host.dispose();
+});
+
+test('a send check stops a request that waited, and the caller hears its reason', async () => {
+  for (const when of ['prepare', 'route', 'claim']) {
+    let stale = when === 'prepare';
+    const r = guarded(() => { if (stale) old(); }, async () => {
+      stale ||= when === 'route';
+      return { bind: () => ({ ready() { stale = true; return true; }, dispatch() { assert.fail('sent on old data'); } }) };
+    });
+    await r.send();
+    assert.deepEqual(r.events.filter(([kind]) => /failed/i.test(kind)), [['failed', token, 'invalid']]);
+    const error = await r.done({ error: 'preparation failed', detail: { message: 'preparation failed', outcome: 'notSent', kind: 'network' } });
+    assert.deepEqual([error.message, error.outcome, error.kind], ['prices may be old', 'notSent', 'timeout']);
+    r.host.dispose();
+  }
+});
+
+test('a send check is told once a write of its command has gone out, and not for a read', async () => {
+  for (const [requestClass, wrote] of [[1, false], [2, true]]) {
+    const asked = [];
+    const r = guarded((written) => { asked.push(written); }, () => ({ bind: () => ({ ready: () => true, dispatch: () => Promise.resolve({ status: 200, body: new Uint8Array() }) }) }), requestClass);
+    await r.send();
+    assert.equal(asked.every((written) => written === false), true);
+    asked.length = 0;
+    await r.send();
+    assert.equal(asked.length > 0 && asked.every((written) => written === wrote), true);
+    await r.done({ result: '[]' });
+    r.host.dispose();
+  }
+});
+
 test('an owner-checked command refuses an older engine without native command metadata', async () => {
   const r = rig(() => { assert.fail('older engine prepared'); });
   r.host.engine.command = () => { assert.fail('older engine admitted'); };

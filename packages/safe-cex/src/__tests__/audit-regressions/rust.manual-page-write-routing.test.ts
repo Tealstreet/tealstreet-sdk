@@ -361,7 +361,7 @@ describe('manual page writes never fall back to the hosted RPC', () => {
     });
   });
 
-  it('asks about the account data again as a waiting order goes out, never for a plain limit', async () => {
+  it('has the engine host ask about the account data before each send, and not of an answer', async () => {
     const fake = fakeEngine();
     exchange = mirrorWith(fake).exchange;
     await exchange.frameFedReady;
@@ -369,16 +369,25 @@ describe('manual page writes never fall back to the hosted RPC', () => {
     exchange.setAccountDataSource(() => data);
     const { host } = exchange as unknown as { host: { command: (...args: unknown[]) => Promise<unknown> } };
     const command = vi.spyOn(host, 'command').mockResolvedValue(['placed-1']);
+    const resting = { id: 'o-1', symbol: 'BTCUSDT', type: OrderType.Limit } as never;
     await exchange.placeOrder({ ...order, type: OrderType.Market });
+    await exchange.updateOrder({ order: resting, update: { amount: 2 } } as never);
     await exchange.placeOrder(order);
-    const [market, limit] = command.mock.calls
-      .filter(([sent]) => (sent as { op: string }).op === 'placeOrders')
-      .map(([, options]) => (options as { assertCurrent?(): void }).assertCurrent);
-    // The engine host calls this right before the request leaves.
-    expect(market!()).toBeUndefined();
+    await exchange.cancelOrders([resting]);
+    const [market, edit, limit, cancel] = command.mock.calls
+      .filter(([sent]) => /^(place|amend|cancel)/.test((sent as { op: string }).op))
+      .map(([, options]) => options as { assertCurrent?(): void; beforeSend?(wrote: boolean): void });
+    // `assertCurrent` is asked of answers too: old data must never cost one.
+    for (const options of [market, edit, limit, cancel]) expect(options.assertCurrent).toBeUndefined();
+    expect([limit.beforeSend, cancel.beforeSend]).toEqual([undefined, undefined]);
+    market.beforeSend!(false);
+    edit.beforeSend!(false);
     data = 2;
-    expect(market).toThrow('may be old');
-    expect(limit).toBeUndefined();
+    expect(() => market.beforeSend!(false)).toThrow('may be old');
+    expect(() => market.beforeSend!(true)).toThrow('may be old');
+    expect(() => edit.beforeSend!(false)).toThrow('may be old');
+    // Its old order may be gone by now: the replacement still goes out.
+    expect(() => edit.beforeSend!(true)).not.toThrow();
   });
 
   it('times out locally and never sends after late readiness', async () => {

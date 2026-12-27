@@ -256,21 +256,36 @@ describe('HOWWebSocket reconnect recovery (real socket stack, fake tunnel)', () 
     expect(FakeTunnelSocket.latest().sent.filter((frame) => frame.type === 'rpc.http')).toHaveLength(1);
   });
 
-  it('replaces a socket that slept: a request in flight fails and is never sent again', async () => {
+  it('replaces a socket that slept: a request nobody answered fails and is never sent again', async () => {
     FakeTunnelSocket.nextModes = [{ holdHttp: true }];
     const inFlight = track(adapter({ ...instrumentsInfo(), method: 'POST', data: '{}' }));
     await advance(3_000);
     const slept = FakeTunnelSocket.latest();
     expect(slept.sent.filter((frame) => frame.type === 'rpc.http')).toHaveLength(1);
     adapter.reconnect();
-    await advance(1);
+    // The old socket takes nothing new while it waits for that answer.
+    const next = track(adapter(instrumentsInfo()));
+    await advance(1_900);
+    expect([inFlight.state(), next.state()]).toEqual(['pending', 'pending']);
+    await advance(200);
     expect(inFlight.state()).toBe('rejected');
-    await advance(3_000);
+    await expectOk(next);
     const replacement = FakeTunnelSocket.latest();
     expect(replacement).not.toBe(slept);
-    expect(replacement.sent.filter((frame) => frame.type === 'rpc.http')).toEqual([]);
-    await expectOk(track(adapter(instrumentsInfo())));
     expect(replacement.sent.filter((frame) => frame.type === 'rpc.http')).toHaveLength(1);
+    expect(slept.sent.filter((frame) => frame.type === 'rpc.http')).toHaveLength(1);
+  });
+
+  it('keeps an answer that was already on its way when a slept socket is replaced', async () => {
+    FakeTunnelSocket.nextModes = [{ replyAfterMs: 3_000 }];
+    const inFlight = track(adapter({ ...instrumentsInfo(), method: 'POST', data: '{}' }));
+    while (!FakeTunnelSocket.latest()?.sent.some((frame) => frame.type === 'rpc.http')) await advance(100);
+    const slept = FakeTunnelSocket.latest();
+    await advance(2_000);
+    adapter.reconnect();
+    await expectOk(inFlight, 1_200);
+    await advance(100);
+    expect(FakeTunnelSocket.latest()).not.toBe(slept);
   });
 
   it('stale native state waits under the original deadline and never sends expired work', async () => {
