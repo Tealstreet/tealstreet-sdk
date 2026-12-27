@@ -64,13 +64,13 @@ for(const [price,mark,last] of fallbackCases){
  const context={market:base,exchangeName:'hyperliquid',positions,restingOrders,ticker};
  capture('clampReduceOnlyOrder',{order,context},()=>prep.clampReduceOnlyOrder(order,context));
 }
-// A market close under one lot: refused when it is part of the position, sent when it is all of it.
-for(const [amount,contracts] of [[0.03,5],[0.03,0.03],[0.03,0.02],[0.049,0.05],[0.05,5],[0.3,5],[0,5],[-0.2,5],[NaN,5],[Infinity,5]])for(const side of ['buy','sell'])for(const exchangeName of [undefined,'','bybit','hyperliquid'])for(const variant of ['held','none','opposite','other-symbol','fractional','inverse','unknown-native','not-reduce']){
+// A market close under one lot: refused when it is part of the position, sent when a current list shows it is all of it.
+for(const [amount,contracts] of [[0.03,5],[0.03,0.03],[0.03,0.02],[0.049,0.05],[0.05,5],[0.3,5],[0,5],[-0.2,5],[NaN,5],[Infinity,5]])for(const side of ['buy','sell'])for(const exchangeName of [undefined,'','bybit','hyperliquid'])for(const variant of ['held','none','opposite','other-symbol','fractional','inverse','unknown-native','not-reduce','stale']){
  const market={...base,...(variant==='fractional'?{contractSize:0.001}:variant==='inverse'?{isInverse:true,contractSize:1}:{})};
  const closes=side==='buy'?'short':'long';
  const position={...p,contracts:variant==='fractional'?contracts*0.001:contracts,notional:variant==='inverse'?contracts:1000,side:variant==='opposite'?(closes==='long'?'short':'long'):closes,symbol:variant==='other-symbol'?'ETH':'BTC',...(variant==='unknown-native'?{extra:{contractsNative:contracts*2}}:{})};
  const order={symbol:'BTC',type:'market',side,amount,reduceOnly:variant!=='not-reduce'};
- const context={market,exchangeName,positions:variant==='none'?[]:[position],restingOrders:[],ticker:undefined};
+ const context={market,exchangeName,positions:variant==='none'?[]:[position],loaded:{positionsStale:variant==='stale'},restingOrders:[],ticker:undefined};
  capture('clampReduceOnlyOrder',{order,context},()=>prep.clampReduceOnlyOrder(order,context));
 }
 for(const message of ['', 'refusal', 'invalid 😀 price'])capture('ScriptValidationError',{message},()=>{const e=new ScriptValidationError(message);return {name:e.name,message:e.message};});

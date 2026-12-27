@@ -3,10 +3,11 @@ import type { ExchangeName, Market, Order, PlaceOrderOpts, Position, Ticker } fr
 import { OrderType } from '@tealstreet/safe-cex/src/types';
 import { downSizeReduceOrder, type ReduceOrderLock } from './downSizeReduceOrder';
 import {
+  type ListedPositions,
   assertCloseLikeOrderAmount,
   assertMinimumPrice,
   assertSendableOrderSize,
-  isPartialSubLotClose,
+  assertWholeSubLotClose,
   isStopLikeOrderType,
   roundMarketOrderSize,
   roundOrderPrice,
@@ -50,6 +51,8 @@ export interface OrderPolicyContext {
 
 export interface ReduceOnlyClampContext extends OrderPolicyContext {
   readonly positions: readonly Position[];
+  /** The `loaded` flags of the store `positions` came from: an out-of-date list can't prove a whole close. */
+  readonly loaded?: ListedPositions['loaded'];
   readonly restingOrders: readonly Order[];
   readonly ticker?: Ticker;
   /** The exchange's detected mode, which decides whether sized stops hold position size. */
@@ -126,12 +129,12 @@ export const prepareOrder = <T extends { symbol: string; type: OrderType; amount
  */
 export const clampReduceOnlyOrder = (
   order: PlaceOrderOpts,
-  { market, exchangeName, positions, restingOrders, ticker, bitgetAccountMode, onCut }: ReduceOnlyClampContext,
+  { market, exchangeName, positions, loaded, restingOrders, ticker, bitgetAccountMode, onCut }: ReduceOnlyClampContext,
 ): PlaceOrderOpts => {
   if (!order.reduceOnly) return order;
   // `prepareOrder` let a market close under one lot through raw, without the positions to tell a leftover from a sliver.
-  if (order.type === OrderType.Market && isPartialSubLotClose(order.amount, order, market, positions, exchangeName)) {
-    assertSendableOrderSize(order.amount, 0, order);
+  if (order.type === OrderType.Market) {
+    assertWholeSubLotClose(order.amount, order, market, { positions, loaded }, exchangeName);
   }
   if (!exchangeName) return order;
   if (!venueAutoDownsizesReduceOrders(exchangeName)) return order;

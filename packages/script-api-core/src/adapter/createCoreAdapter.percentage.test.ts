@@ -81,7 +81,7 @@ it('refuses ambiguous explicit amount plus percentage before sending', async () 
 
 describe('a close under one lot goes out only when it is the whole position (TEAL-1044)', () => {
   const symbol = 'BTCUSDT';
-  const sized = (contracts: number) => {
+  const sized = (contracts: number, positionsStale?: boolean) => {
     const placeOrder = vi.fn(async (_order: unknown) => ['close']);
     const market = {
       id: symbol,
@@ -92,6 +92,7 @@ describe('a close under one lot goes out only when it is the whole position (TEA
     const store = {
       markets: [market],
       positions: [{ symbol, side: PositionSide.Long, contracts }],
+      loaded: { positionsStale },
       orders: [],
       tickers: [],
     };
@@ -120,5 +121,15 @@ describe('a close under one lot goes out only when it is the whole position (TEA
     expect(leftover.placeOrder).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ side: OrderSide.Sell, amount: 0.0004, reduceOnly: true }),
     );
+  });
+
+  it.each(['placeOrder', 'closePosition'] as const)('%s sends no leftover from an out-of-date list', async (path) => {
+    const stale = sized(0.0004, true);
+    await expect(stale.paths[path](0.0004)).rejects.toThrow('position is out of date');
+    expect(stale.placeOrder).not.toHaveBeenCalled();
+
+    const whole = sized(0.5, true);
+    await whole.paths[path](0.5);
+    expect(whole.placeOrder).toHaveBeenCalledOnce();
   });
 });

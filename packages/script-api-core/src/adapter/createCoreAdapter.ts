@@ -48,7 +48,7 @@ import {
   assertCloseLikeOrderAmount,
   assertMinimumPrice,
   assertSendableOrderSize,
-  isPartialSubLotClose,
+  assertWholeSubLotClose,
   roundMarketCloseSize,
   roundPercentageCloseSize,
   roundOrderPrice,
@@ -152,13 +152,16 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
   ): PlaceOrderOpts => {
     const exchange = host.getExchange(account);
     let cut: ReduceOrderLock | undefined;
+    // `getStore` first: the CLI's exchange handle and a mobile bridge do not
+    // both carry a `store`, and an empty position list clamps to nothing at
+    // all rather than failing loudly.
+    const store = host.getStore(account);
+    const listed = store?.positions ? store : exchange?.store;
     const clamped = clampReduceOnlyOrder(order, {
       market,
       exchangeName: exchange?.name,
-      // `getStore` first: the CLI's exchange handle and a mobile bridge do not
-      // both carry a `store`, and an empty position list clamps to nothing at
-      // all rather than failing loudly.
-      positions: host.getStore(account)?.positions ?? exchange?.store?.positions ?? EMPTY,
+      positions: listed?.positions ?? EMPTY,
+      loaded: listed?.loaded,
       // A binding because web holds OPTIMISTIC in-progress rows that exist
       // nowhere else. A host without it clamps against the store, which is
       // correct — just less current.
@@ -764,9 +767,8 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           }
           const side = position.side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy;
           const close = { symbol: opts.symbol, side, type: OrderType.Market };
-          if (isPartialSubLotClose(closeAmount, close, market, [position], exchange.name)) {
-            assertSendableOrderSize(closeAmount, 0, close);
-          }
+          const { loaded } = host.getStore(account) ?? {};
+          assertWholeSubLotClose(closeAmount, close, market, { positions: [position], loaded }, exchange.name);
           const placeOrder = requireMethod(exchange, 'placeOrder', account);
           const child = intent
             ? placementLegIntent(intent, JSON.stringify([position.symbol, position.side, position.id]))

@@ -121,14 +121,24 @@ export const roundMarketOrderSize = (
   });
 };
 
-/** Whether a reduce-only amount covers all of a position `side` closes. An unknown position size proves nothing. */
+/** A store's positions, with whether the list is current. */
+export interface ListedPositions {
+  readonly positions?: readonly Position[];
+  readonly loaded?: { readonly positionsStale?: boolean };
+}
+
+/**
+ * Whether a reduce-only amount covers all of a position `side` closes. An unknown position size proves nothing, and
+ * neither does an out-of-date list.
+ */
 export const coversWholePosition = (
   amount: number,
   { symbol, side }: Pick<PlaceOrderOpts, 'symbol' | 'side'>,
   market: Market,
-  positions: readonly Position[],
+  list: ListedPositions | undefined,
 ): boolean =>
-  positions.some((position) => {
+  !list?.loaded?.positionsStale &&
+  !!list?.positions?.some((position) => {
     if (position.symbol !== symbol) return false;
     if (position.side !== (side === OrderSide.Sell ? PositionSide.Long : PositionSide.Short)) return false;
     const full = nativePositionSize(position, market);
@@ -143,11 +153,35 @@ export const isPartialSubLotClose = (
   amount: number,
   order: Pick<PlaceOrderOpts, 'symbol' | 'side'>,
   market: Market,
-  positions: readonly Position[],
+  list: ListedPositions | undefined,
   exchangeName?: string,
 ): boolean =>
   roundToNearestMultiple(amount, nativeAmountRules(market, exchangeName).step) <= 0 &&
-  !coversWholePosition(amount, order, market, positions);
+  !coversWholePosition(amount, order, market, list);
+
+/** Why a sound amount can't be proven a whole close: the positions are out of date. */
+export const outOfDateCloseMessage = (
+  amount: number,
+  symbol: string,
+  list: ListedPositions | undefined,
+): string | undefined =>
+  amount > 0 && list?.loaded?.positionsStale
+    ? `Your ${symbol} position is out of date, so this close under one lot wasn’t sent. Try again in a moment.`
+    : undefined;
+
+/** Refuses an `isPartialSubLotClose`, saying so when only an out-of-date list stands in the way. */
+export const assertWholeSubLotClose = (
+  amount: number,
+  order: Pick<PlaceOrderOpts, 'symbol' | 'side' | 'type'>,
+  market: Market,
+  list: ListedPositions | undefined,
+  exchangeName?: string,
+): void => {
+  if (!isPartialSubLotClose(amount, order, market, list, exchangeName)) return;
+  const outOfDate = outOfDateCloseMessage(amount, order.symbol, list);
+  if (outOfDate) throw new ScriptValidationError(outOfDate);
+  assertSendableOrderSize(amount, 0, order);
+};
 
 const STOP_LIKE_ORDER_TYPES: ReadonlySet<OrderType> = new Set([
   OrderTypes.StopLoss,

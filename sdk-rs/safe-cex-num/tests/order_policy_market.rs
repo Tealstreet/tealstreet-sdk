@@ -178,7 +178,7 @@ fn market_order_policy_matches_native_source_values() {
     // 50 current venue records plus 14 prototype/unknown witnesses, for two predicates.
     // Retired venues are excluded; every remaining source row is compared.
     // 12*8*2*2*5*2 + (50+14)*2 + 6 + 6*7*7*2+24 + 6*2*2*2*11*5 + 8 + 3.
-    assert_eq!(rows.len(), 7877, "ORDER market source cardinality");
+    assert_eq!(rows.len(), 7957, "ORDER market source cardinality");
     let mut compared = [0; 12];
     for row in &rows {
         let input = &row["input"];
@@ -323,6 +323,7 @@ fn market_order_policy_matches_native_source_values() {
                                     exchange_name: context["exchangeName"].as_str(),
                                 },
                                 positions: &positions,
+                                positions_stale: context["loaded"]["positionsStale"] == true,
                                 resting_orders: &orders,
                                 ticker: ticker.as_ref(),
                             },
@@ -369,7 +370,7 @@ fn market_order_policy_matches_native_source_values() {
     }
     assert_eq!(
         compared,
-        [768, 768, 768, 768, 768, 64, 64, 6, 612, 528, 2760, 3],
+        [768, 768, 768, 768, 768, 64, 64, 6, 612, 528, 2840, 3],
         "ORDER market compared cardinality"
     );
 }
