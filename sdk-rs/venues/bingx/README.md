@@ -147,10 +147,15 @@ Gateway codes (100xxx), stale timestamps and missing-order replies precede the
 cancel: they claim neither and keep their outcome. None is ever resent.
 Protective edits are cancel, confirm, place (#3828). When BingX definitely refuses
 the replacement of a moved stop or take profit, the original goes back once at its old
-trigger, with its own size and enabled native flags, and the edit ends Rejected with
-protection Restored (TEALSTREET-NEXT-EK1). A put-back that is refused too ends
-Unprotected; an unclear replacement, one whose TP/SL links went unconfirmed during
-the move, or one sent in several parts (Unprotected if refused) puts nothing back. A disabled `stopGuaranteed`/`priceProtect` is BingX's
+trigger, with its own type, size and enabled native flags, and the edit fails with
+protection Restored and no single outcome, since every step is known
+(TEALSTREET-NEXT-EK1). Without BingX's own copy of the order the result says the stop did
+not move, never "unchanged", and names a size the market's step changed.
+A put-back that is refused too ends Unprotected; an unclear replacement, or one sent in
+several parts (Unprotected if refused), puts nothing back. A TP/SL link seen during the move
+stops the put-back until it is sent, and after that keeps the "check TP/SL" warning. The
+stream dropping the cancelled row is no such link: one read of that order settles it, before
+the put-back if the row was already gone. A disabled `stopGuaranteed`/`priceProtect` is BingX's
 default and is not replayed: its JSON `false` drew 109400 after the cancel had landed.
 The cancel reply alone must prove the id, terminal status and zero fill. A local
 row that changed or filled contradicts it; a row an orders snapshot dropped after

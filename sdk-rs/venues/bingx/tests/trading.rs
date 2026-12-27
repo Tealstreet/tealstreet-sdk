@@ -2705,6 +2705,49 @@ fn a_refused_split_replacement_reports_unprotected_instead_of_a_partial_put_back
     assert!(error.contains("position is unprotected"), "{error}");
 }
 
+/// Without BingX's own copy of the order, the put-back keeps its type, and the result names
+/// a size the market's step changed instead of calling the stop unchanged.
+#[test]
+fn a_put_back_without_a_snapshot_keeps_its_type_and_names_a_changed_size() {
+    for (amount, sent, change) in [
+        (1.0, 1.0, "."),
+        (1.0004, 1.0, " with size 1 instead of 1.0004"),
+    ] {
+        let mut stop = order();
+        stop.kind = OrderType::StopLoss;
+        stop.side = OrderSide::Sell;
+        stop.price = 90.0;
+        (stop.amount, stop.remaining) = (amount, amount);
+        stop.reduce_only = true;
+        stop.client_order_id = None;
+        stop.trigger_type = Some(StopTriggerType::MarkPrice);
+        let mut h = Harness::new(Some((stop, "TRIGGER_MARKET")));
+        h.engine.store_mut().set_positions(vec![position()]);
+        h.command(Command::AmendOrder {
+            command: 1,
+            id: order().id,
+            price: Some(91.0),
+            amount: None,
+        });
+        cancel_stop(&mut h);
+        h.reply(r#"{"code":101204,"msg":"insufficient margin"}"#);
+        let body: serde_json::Value = serde_json::from_str(h.body()).unwrap();
+        assert_eq!(body["type"], "TRIGGER_MARKET", "{body}");
+        assert_eq!(body["quantity"].as_f64(), Some(sent), "{body}");
+        assert_eq!(body["stopPrice"].as_f64(), Some(90.0), "{body}");
+        assert_eq!(body["reduceOnly"], true, "{body}");
+        placed_stop(&mut h);
+        let error = h.done[0].as_ref().unwrap_err();
+        assert!(!error.contains("unchanged"), "{error}");
+        assert!(
+            error.contains("the old stop was put back as a new order"),
+            "{error}"
+        );
+        assert_eq!(error.contains("instead of"), change != ".", "{error}");
+        assert!(change == "." || error.contains(change), "{error}");
+    }
+}
+
 #[test]
 fn write_failures_are_classified_without_changing_their_text() {
     use safe_cex_engine::{ErrorKind, Outcome};

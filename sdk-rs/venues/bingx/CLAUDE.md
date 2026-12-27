@@ -48,5 +48,6 @@ Proof membership uses per-query sets to avoid nested proof scans during import.
 
 A moved stop or take profit whose replacement BingX definitely refuses puts the original
 back once at its old trigger (protection Restored, TEALSTREET-NEXT-EK1); #3828's "no
-put-back" still holds for unclear outcomes and unconfirmed TP/SL links. Replays never send
+put-back" still holds for unclear outcomes and TP/SL links seen during the move; a row the
+stream only dropped is read once first. Replays never send
 a disabled `stopGuaranteed`/`priceProtect`: placement never does, and its `false` drew 109400.

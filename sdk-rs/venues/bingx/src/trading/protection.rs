@@ -353,6 +353,21 @@ impl Trading {
                 "BingX linked protection was observed during amendment; pending write not sent. Check the order and protection.",
             ));
         }
+        // The put-back sends the stop without its links, so doubt that arrives while it is
+        // queued stops it; an omission a read already settled is no doubt (EK1).
+        if !request.confirms_protection()
+            && job.is_some_and(|job| {
+                job.restoring.is_some()
+                    && (job.attachment_evidence
+                        || job.attachment_unconfirmed && !job.attachment_reproved
+                        || job
+                            .source_in_doubt(&self.native_protection, &self.unconfirmed_protection))
+            })
+        {
+            return Err(not_sent(
+                "BingX linked protection was observed while the old order was being put back; put-back not sent",
+            ));
+        }
         if request.banded {
             job.and_then(|job| job.band.as_ref())
                 .ok_or_else(|| not_sent("Limit price band proof is no longer available"))?
@@ -372,14 +387,52 @@ impl Trading {
 }
 
 impl Job {
+    /// Whether the amended order has a TP/SL link, or may have one no read has ruled out.
+    pub(super) fn source_in_doubt(
+        &self,
+        linked: &HashSet<String>,
+        unconfirmed: &HashSet<String>,
+    ) -> bool {
+        self.amend_source.as_ref().is_some_and(|id| {
+            linked.contains(id) || (unconfirmed.contains(id) && !self.attachment_reproved)
+        })
+    }
     /// The placed-replacement warning, naming why protection stayed unconfirmed (F94).
     pub(super) fn replaced_unconfirmed(&self, fallback: Option<&str>) -> String {
-        match self.attachment_cause.as_deref().or(fallback) {
+        let cause = self.attachment_cause.as_deref().or(fallback);
+        if self.restoring.is_some() {
+            return NOT_REPLACED_UNCONFIRMED.into();
+        }
+        if self.restored {
+            let because = cause.map_or_else(String::new, |cause| format!(" because {cause}"));
+            return format!(
+                "{}. Attached protection could not be confirmed{because}. Check open orders and TP/SL.",
+                self.put_back_words(true)
+            );
+        }
+        match cause {
             Some(cause) => {
                 REPLACED_UNCONFIRMED.replace("; check", &format!(" because {cause}; check"))
             }
             None => REPLACED_UNCONFIRMED.into(),
         }
+    }
+    /// What a put-back did. "Unchanged" only for BingX's own copy whose TP/SL is not in doubt.
+    pub(super) fn put_back_words(&self, doubt: bool) -> String {
+        let (symbol, what) = match &self.replaces_cancelled {
+            Some((symbol, _, OrderType::TakeProfit)) => (symbol.as_str(), "take profit"),
+            Some((symbol, ..)) => (symbol.as_str(), "stop"),
+            None => ("order", "stop"),
+        };
+        let state = if self.restore_change.is_none() && !doubt {
+            "is unchanged"
+        } else {
+            "did not move"
+        };
+        let change = self.restore_change.as_deref().unwrap_or_default();
+        format!(
+            "Your {symbol} {what} {state}: its replacement was refused, so the old {what} was put back as a new order{change}"
+        )
     }
     pub(super) fn unknown_words(&self) -> Option<String> {
         self.guard.as_ref().map(|guard| {
