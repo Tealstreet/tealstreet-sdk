@@ -1,4 +1,6 @@
 //! Restart recovery uses a router interruption, not persisted server algo/key state.
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 
 fn record_restart(f: &Fixture, user: &str) {
@@ -80,6 +82,7 @@ async fn delegated_restart_ambiguous_unjoined_request_requires_an_explicit_venue
     .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_restart_key_availability_does_not_require_a_retained_marker() {
     let f = fixture().await;
@@ -98,6 +101,7 @@ async fn delegated_restart_key_availability_does_not_require_a_retained_marker()
     session.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_restart_waits_then_clears_only_after_admitted_handover() {
     let f = fixture().await;
@@ -233,6 +237,7 @@ async fn delegated_restart_waits_then_clears_only_after_admitted_handover() {
     session.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_restart_refuses_untagged_client_held_twap() {
     let f = fixture().await;
@@ -370,6 +375,7 @@ async fn delegated_restart_refusal_does_not_clear_wait_or_consume_another_users_
     bob.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_restart_owner_switch_during_proof_cannot_clear_the_old_wait() {
     let f = fixture().await;
@@ -405,6 +411,7 @@ async fn delegated_restart_owner_switch_during_proof_cannot_clear_the_old_wait()
 
 // Review B on #3844 (round 3): the host must drop a released TWAP from a restore before it
 // dispatches, tell every holder it ended, and restore the rest.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_restore_drops_a_released_twap_and_reports_it_stopped() {
     let f = fixture().await;
@@ -483,6 +490,7 @@ async fn a_restore_drops_a_released_twap_and_reports_it_stopped() {
 
 /// TEAL-206 through the production proof path: the waiting notice before the proof
 /// (`deliver_waiting_for_key`) and the one at completion (`verification_completed`).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn per_device_restart_notice_reaches_every_opted_in_delegated_handover() {
     for (per_device, heard) in [(true, [2, 2]), (false, [1, 0])] {
@@ -528,6 +536,7 @@ async fn per_device_restart_notice_reaches_every_opted_in_delegated_handover() {
 
 /// A later init that is refused cannot rewrite the preference of the init whose proof is
 /// still pending: the completion uses the verified init's own `serverNoticesPerDevice`.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_refused_later_init_keeps_the_pending_inits_per_device_notice() {
     let f = fixture().await;

@@ -32,7 +32,7 @@ function makeExchange(positions: Position[] = [], name = 'bybit'): ExchangeLike 
   return {
     name,
     store: {
-      markets: [{ symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } }],
+      markets: [{ id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } }],
       tickers: [{ symbol: 'BTCUSDT', last: 60_000, mark: 60_000 }],
       orders: [],
       positions,

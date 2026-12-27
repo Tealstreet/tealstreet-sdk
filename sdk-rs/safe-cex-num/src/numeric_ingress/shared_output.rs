@@ -77,7 +77,7 @@ impl JsNumberOutput for safe_cex_types::DataProvenance {
 impl JsNumberOutput for safe_cex_types::ExchangeName {
     fn check_number_output(&self) {
         // #3034 restores Binance Options to the strict metadata roster; output eligibility must match.
-        crate::js_number_output!(self, enum { Apexomni, Asterdex, Backpack, Binance, Binanceinverse, Binancespot, Binancepm, Binanceoptions, Bingx, Bingxspot, Bitget, Bitgetinverse, Bitgetusdc, Bitrue, Bitunix, Blofin, Bybit, Bybitdemo, Bybitinverse, Bybitspot, Hyrotrader, Paper, Coinbase, Coinbasespot, Cryptocom, Derive, Grvt, Hyperliquid, Hyperliquidspot, Lighter, LighterRobinhood, Mexc, Okx, Okxdemo, Okxeu, Okxeudemo, Paradex, Phemex, Polymarket, Kodiakfi, Mode, Txflow, What, Weex, Woo, Woofi, Kucoin, Kucoinspot, Kraken, Krakenspot });
+        crate::js_number_output!(self, enum { Apexomni, Asterdex, Backpack, Binance, Binanceinverse, Binancespot, Binancepm, Binanceoptions, Bingx, Bingxspot, Bitget, Bitgetinverse, Bitgetusdc, Bitrue, Bitunix, Blofin, Bybit, Bybitdemo, Bybitinverse, Bybitspot, Hyrotrader, Paper, Coinbase, Coinbasespot, Cryptocom, Derive, Grvt, Hyperliquid, Hyperliquidspot, Lighter, LighterRobinhood, Mexc, Okx, Okxdemo, Okxeu, Okxeudemo, Okxspot, Okxdemospot, Paradex, Phemex, Polymarket, Kodiakfi, Mode, Txflow, What, Weex, Woo, Woofi, Kucoin, Kucoinspot, Kraken, Krakenspot });
     }
 }
 
@@ -311,7 +311,7 @@ impl JsNumberOutput for safe_cex_types::OrderType {
 
 impl JsNumberOutput for safe_cex_types::PlaceOrderOpts {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { symbol, r#type, side, amount, price, trigger_price, stop_loss, take_profit, reduce_only, time_in_force, trigger_type, tp_trigger_type, sl_trigger_type, client_order_id, max_slippage_pct, close, implied_volatility, attached_stop_scope });
+        crate::js_number_output!(self, struct { symbol, r#type, side, amount, price, trigger_price, stop_loss, take_profit, reduce_only, time_in_force, trigger_type, tp_trigger_type, sl_trigger_type, client_order_id, max_slippage_pct, close, implied_volatility, attached_stop_scope, replaces_order_id });
     }
 }
 

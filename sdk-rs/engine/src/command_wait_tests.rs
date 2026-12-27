@@ -220,6 +220,29 @@ fn the_envelope_wait_reaches_the_fresh_entry_and_absence_is_the_sdk_default() {
 }
 
 #[test]
+fn the_default_wait_grows_with_the_orders_a_command_places() {
+    use super::command_entry::default_wait;
+    let place = |legs: usize| {
+        let order = r#"{"symbol":"X","type":"limit","side":"buy","amount":1,"price":1}"#;
+        let orders = vec![order; legs].join(",");
+        let json = format!(r#"{{"op":"placeOrders","command":7,"orders":[{orders}]}}"#);
+        match decode_host_input(&json).expect("valid envelope") {
+            HostInput::Command { command, .. } => command,
+            _ => panic!("command envelope"),
+        }
+    };
+    for (legs, wait) in [
+        (1, 120_000),
+        (32, 120_000),
+        (33, 122_000),
+        (106, 268_000),
+        (341, 738_000),
+    ] {
+        assert_eq!(default_wait(&place(legs)), wait, "{legs} orders");
+    }
+}
+
+#[test]
 fn a_deferred_command_sees_the_time_left_from_its_receipt() {
     for (wait, left) in [(Some(300_000), 295_000), (None, 115_000)] {
         let mut e = engine(Probe::default());

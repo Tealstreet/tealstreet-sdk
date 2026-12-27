@@ -1,10 +1,10 @@
 // Fail-complete native CI runner: every command line runs after earlier failures,
 // then one summary names each failing test per crate. PR #3640 surfaced ~124
 // failures across 14 crates over four runs because the first failure hid the rest.
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { createTestClock, overBudgetMessage } from './test-time-cap.mjs';
+import { createTestClock, overBudgetMessage, reportedTests, unreportedTests } from './test-time-cap.mjs';
 
 const ANSI = /\u001b\[[0-9;]*m/g;
 
@@ -62,12 +62,47 @@ export function summarize(results) {
         for (const name of names) lines.push(`    ${name}`);
       }
     }
+    for (const line of result.incomplete ?? []) lines.push(`  ${line}`);
     for (const violation of result.overBudget ?? []) lines.push(`  ${overBudgetMessage(violation)}`);
     if (!crates.size && !compile.length && !result.overBudget?.length) {
       lines.push('  (no cargo test failures parsed; see this command\'s log above)');
     }
   }
   return lines.join('\n');
+}
+
+const LISTING_TIMEOUT_MS = 300_000;
+
+// The tests a command would have run, from libtest's own listing. Only a plain `cargo test`
+// line can be asked again with `--list`; anything else reports that its names are unknown.
+export function listCommands(command) {
+  if (!/^(?:[A-Z_][A-Z0-9_]*=(?:"[^"]*"|\S*) )*cargo test\b[^;&|<>]*$/.test(command)) return undefined;
+  const list = command.includes(' -- ') ? `${command} --list` : `${command} -- --list`;
+  // libtest lists ignored tests too; a default run skips them, so they are not missing.
+  const all = / --(?:include-)?ignored\b/.test(command);
+  return { list, ignored: all ? undefined : `${list} --ignored` };
+}
+
+const capture = (command) => new Promise((resolve) => {
+  execFile('bash', ['-ec', `exec 2>&1\n${command}`], { timeout: LISTING_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 },
+    (error, stdout) => resolve(error ? undefined : stdout));
+});
+
+// A run the cap stopped looks like a short, finished one: say what it left out, and what had failed by then.
+async function incompleteRun(command, output) {
+  const failed = reportedTests(output).filter(({ ok }) => !ok).map(({ name }) => name);
+  const lines = failed.length ? [`failed before the stop (${failed.length}): ${failed.join(', ')}`] : [];
+  const commands = listCommands(command);
+  const [listing, ignored] = commands
+    ? [await capture(commands.list), commands.ignored ? await capture(commands.ignored) : '']
+    : [];
+  if (listing === undefined || ignored === undefined) {
+    return ['INCOMPLETE RUN: stopped by the time cap; the tests without a result could not be listed.', ...lines];
+  }
+  const missing = unreportedTests({ listing, ignored, output });
+  const count = missing.reduce((sum, { names }) => sum + names.length, 0);
+  return [`INCOMPLETE RUN: stopped by the time cap; ${count} test(s) gave no result:`,
+    ...missing.map(({ target, names }) => `  ${target}: ${names.join(', ')}`), ...lines];
 }
 
 const seconds = () => performance.now() / 1000;
@@ -95,14 +130,17 @@ export function run(command, clock = createTestClock(), out = process.stdout) {
       clock.terminate(seconds());
       try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
     }, 1000);
-    child.on('close', (code, signal) => {
+    child.on('close', async (code, signal) => {
       clearInterval(timer);
       const overBudget = clock.violations;
       // A terminated single-threaded test leaves `test NAME ... ` without a newline.
       if (terminated) out.write('\n');
       for (const violation of overBudget) out.write(`::error title=Test time cap::${overBudgetMessage(violation)}\n`);
+      const output = Buffer.concat(chunks).toString('utf8');
+      const incomplete = terminated ? await incompleteRun(command, output) : [];
+      if (terminated) out.write(`::error title=Incomplete test run::${incomplete.join('%0A')}\n`);
       const exit = code ?? (signal ? 128 : 1);
-      resolve({ command, code: exit === 0 && overBudget.length ? 1 : exit, output: Buffer.concat(chunks).toString('utf8'), overBudget });
+      resolve({ command, code: exit === 0 && overBudget.length ? 1 : exit, output, overBudget, incomplete });
     });
   });
 }

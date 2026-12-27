@@ -137,7 +137,10 @@ on any re-sign. It uses the release time and current receipts, with no I/O, so a
 reference that moved or aged after admission still refuses `notSent`.
 
 A reply with a successful `cancelResult` and no accepted replacement says the
-order was cancelled, and is Unknown. Every other non-gateway refusal of the whole
+order was cancelled, and is Unknown. That statement stays when the order's TP/SL also
+became unconfirmed, as when the stream drops its row before the reply; the TP/SL warning
+is added to it (FG0/FFZ). `cancelMsg`/`replaceMsg` are kept as the venue's reason. BingX's
+limit on open orders is not checked first, so it can still cost the original. Every other non-gateway refusal of the whole
 request says the order may have been cancelled. It is also Unknown, so the orders
 are re-read, even when the code table lists the code as a definite refusal.
 Gateway codes (100xxx), stale timestamps and missing-order replies precede the
@@ -181,8 +184,10 @@ cascade").
 **The link.** A single-lot bracket shares one client ID stem: `tslk` and 32
 lowercase hex characters. The entry's `clientOrderId` adds `e` and a mark naming
 the legs it was placed with (`b` both, `s` stop-loss, `t` take-profit); each leg's
-adds `s` or `t`. Generated plain IDs are 24 characters, so none has this shape,
-and a caller client ID starting with `tslk` is refused before any write.
+adds `s` or `t`. A caller client ID starting with `tslk` and 32 hex digits is
+refused before any write, whatever follows. The prefix alone reserves nothing: a
+plain `ts` ID starts with `tslk` by chance once in 961 mints (TEAL-1272), and it is
+at most 23 characters, so none has the full shape.
 
 BingX documents `clientOrderId` for LIMIT and MARKET orders only (Place Order),
 so a TRIGGER_MARKET leg never answers to its link. TEALSTREET-NEXT-ET2: reading
@@ -372,7 +377,10 @@ sessionStorage under `bingx:` and a SHA-256 of the environment and API key (neve
 gives it to the next page engine for that account
 (`packages/safe-cex/src/exchanges/rust/restartState.ts`). It is saved after
 every order write and every source frame the page engine applies, since a
-reload runs no dispose, and an engine that exports nothing removes it. Restored links go
+reload runs no dispose. An engine that died exports nothing and leaves the last
+record, as a reload does. Two page engines for one account can overlap in a tab:
+the newest keeps the record and takes in the links an older one still saves, so
+neither drops the other's. Restored links go
 through the handoff import above, so a leg is still cancelled only by the exact
 order ID it was placed with, after the checks of step 3. The ruling stands:
 legs are never matched by price, size or order-ID adjacency.
@@ -395,9 +403,14 @@ legs are never matched by price, size or order-ID adjacency.
   engine starts without it, as every restarted engine did before.
 
 Each new page engine logs `bingx bracket links on restart: restored | none | refused |
-unavailable`, so an "order IDs aren’t known here" warning shows whether this tab had a
-record (TEALSTREET-NEXT-F5X recurred on 2026-12-16 with `none`: its ladder was placed
-before restart links shipped). Residuals: the tab's sessionStorage does not reach a new tab or another device,
+unavailable`, and a failed order cancel carries the same on its error and Sentry report,
+since the log scrolls out of a busy page's breadcrumbs: tags `bracket_links_restore` and
+`bracket_links_refusal` (`account`, `version`, `malformed`, `tooLarge` or `lostEvidence`),
+and extra `bracketLinks` with the legs `restored`, the legs `held` now and
+`engineAgeSeconds`. Counts are legs whose exact order ID is known; no IDs. So an "order IDs
+aren’t known here" warning shows whether this tab had a record (TEALSTREET-NEXT-F5X
+recurred on 2026-12-16 with `none`: its ladder was placed before restart links shipped).
+Residuals: past 256 brackets the oldest links are dropped even if still open; the tab's sessionStorage does not reach a new tab or another device,
 which still name their legs; a hosted (DELEGATED) engine keeps its own links in
 memory and is unaffected. Live check: not yet run, for want of a team BingX key;
 `tests/trading/entry_cancel_cascade.rs` covers a bracket placed before a restart,

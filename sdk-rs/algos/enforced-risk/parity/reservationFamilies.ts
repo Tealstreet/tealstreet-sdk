@@ -5,6 +5,7 @@ import type {
   NewReservation,
   ReservationAck,
   ReservationAmend,
+  ReservationBaseline,
   ReservationFillEvent,
   ReservationLeg,
   ReservationLegPositions,
@@ -19,6 +20,7 @@ import {
   clearReservation,
   EnforcedRiskReservationError,
   NO_RESERVATIONS,
+  openFillJournal,
   recordFill,
   releaseNotSent,
   reserveAmend,
@@ -38,6 +40,7 @@ import { genBook } from './generate';
 
 export type Op =
   | { readonly op: 'reserveSend'; readonly send: NewReservation }
+  | { readonly op: 'openFillJournal'; readonly baseline: ReservationBaseline }
   | { readonly op: 'acknowledgeSend'; readonly id: string; readonly ack: ReservationAck }
   | { readonly op: 'releaseNotSent'; readonly id: string }
   | { readonly op: 'clearReservation'; readonly sendId: string; readonly at: number }
@@ -64,6 +67,8 @@ const apply = (state: EnforcedRiskReservations, op: Op): EnforcedRiskReservation
   switch (op.op) {
     case 'reserveSend':
       return reserveSend(state, op.send);
+    case 'openFillJournal':
+      return openFillJournal(state, op.baseline);
     case 'acknowledgeSend':
       return acknowledgeSend(state, op.id, op.ack);
     case 'releaseNotSent':
@@ -253,12 +258,21 @@ const genAck = (rng: Rng, state: EnforcedRiskReservations, world: World, id: str
     (holder?.bracketStop === null ? undefined : holder?.bracketStop);
   const confirm = accepted === true && stop !== undefined && stop !== null && rng.chance(world.stops ? 0.85 : 0.6);
   const exact = world.stops ? 0.95 : 0.85;
+  // often the id a fill was already heard under: the answer that claims it (TEAL-1150)
+  const heard = state.journals
+    .filter((j) => holder && j.account === holder.account && j.symbol === holder.symbol && j.leg === holder.leg)
+    .flatMap((j) => [...j.fills, ...(j.landedFills ?? [])])
+    .flatMap((fill) => (fill.sendId === undefined && fill.orderId !== undefined ? [fill.orderId] : []));
   return {
     ...(timedOut
       ? {}
       : {
           venueOrderIds:
-            holder?.venueOrderIds.length && rng.chance(0.6) ? [holder.venueOrderIds[0]] : [`v${++world.seq}`],
+            heard.length > 0 && rng.chance(0.6)
+              ? [rng.pick(heard)]
+              : holder?.venueOrderIds.length && rng.chance(0.6)
+                ? [holder.venueOrderIds[0]]
+                : [`v${++world.seq}`],
         }),
     readAfter: timedOut ? at + 10 : at,
     ...(accepted === undefined ? {} : { accepted }),
@@ -281,7 +295,15 @@ const genAmend = (rng: Rng, u: Universe, state: EnforcedRiskReservations, world:
   const taken = state.sends.flatMap((s) => [s.sendId, ...(s.pendingAmends ?? []).map((a) => a.amendId)]);
   const amendId = taken.length > 0 && rng.chance(0.05) ? rng.pick(taken) : `a${++world.seq}`;
   const side = r?.side ?? (rng.chance(0.5) ? OrderSide.Buy : OrderSide.Sell);
-  const venueOrderId = r?.venueOrderIds.length ? rng.pick(r.venueOrderIds) : `v${++world.seq}`;
+  const unclaimed = state.journals.flatMap((j) =>
+    j.fills.flatMap((fill) => (fill.sendId === undefined && fill.orderId !== undefined ? [fill.orderId] : [])),
+  );
+  // a row may name an unanswered order, known by its client id, under the id its fills were heard with
+  const venueOrderId = r?.venueOrderIds.length
+    ? rng.pick(r.venueOrderIds)
+    : unclaimed.length > 0 && rng.chance(0.5)
+      ? rng.pick(unclaimed)
+      : `v${++world.seq}`;
   const clientOrderId =
     r?.clientIds.length && (r.venueOrderIds.length === 0 || rng.chance(0.5)) ? r.clientIds[0] : undefined;
   const stopOnly = r !== undefined && rng.chance(world.stops ? 0.85 : 0.4);
@@ -393,6 +415,12 @@ const genOp = (rng: Rng, u: Universe, state: EnforcedRiskReservations, world: Wo
   }
   const [send, answer, refusal, clear, amend, fill, frame] = world.stops ? STOP_ODDS : ODDS;
   if (roll < send || state.sends.length === 0) return { op: 'reserveSend', send: genSend(rng, u, state, world) };
+  // beside a send, from the position the host reads as it reserves
+  if (rng.chance(0.08)) {
+    const { account, symbol, leg } = rng.pick(state.sends);
+    const position = positionsOf(rng, world)[leg] ?? null;
+    return { op: 'openFillJournal', baseline: { account, symbol, leg, position, at: tick(rng, world) } };
+  }
   if (roll < answer) {
     const id = pickId(rng, state, world);
     return { op: 'acknowledgeSend', id, ack: genAck(rng, state, world, id) };
