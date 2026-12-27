@@ -291,6 +291,22 @@ it('waits for the Rust host deadline and reply delivery before declaring a worke
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it('waits longer for a long ladder than for one order (TEAL-1219)', async () => {
+  vi.useFakeTimers();
+  const exchange = account(true, { publicDataOnly: true });
+  const order = { symbol: 'BTCUSDT', type: OrderType.Limit, side: OrderSide.Buy, amount: 1, price: 1 };
+  let settled = false;
+  const failure = exchange.callMethodInWorker('placeOrders', Array(341).fill(order)).catch((error: unknown) => {
+    settled = true;
+    return error;
+  });
+  // 120 s for the first 32 orders, 2 s for each of the other 309, and 1 s for the bridge.
+  await vi.advanceTimersByTimeAsync(738_999);
+  expect(settled).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  await expect(failure).resolves.toMatchObject({ code: 'COMMAND_TIMEOUT', command: 'placeOrders', outcome: 'unknown' });
+});
+
 it('uses the configured Rust deadline and keeps reads distinct from interrupted writes', async () => {
   vi.useFakeTimers();
   const exchange = account(true, { publicDataOnly: true, extra: { rustCommandTimeoutMs: 6000 } });

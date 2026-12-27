@@ -71,6 +71,7 @@ import {
   WhenCommand,
 } from './utility';
 import type { PromptConfig } from '../utils/PromptFormatter';
+import { marketRefusal, resolveMarketSymbol } from '../utils/resolveMarketSymbol';
 
 // Register all built-in commands
 let commandsRegistered = false;
@@ -271,21 +272,21 @@ export async function executeCommand(
     }
   }
 
-  // Bare-instrument shorthand: typing `BTCUSDT` (or any other known
-  // market on the active exchange) acts as `switch BTCUSDT`. Only kicks
-  // in when (a) the input is a single positional token, (b) we're
-  // connected, and (c) the token matches a market — so a typo like
-  // `buyy 100$` still falls through to "unknown command" rather than
-  // getting absorbed silently.
+  // Bare-instrument shorthand: a lone token acts as `symbol <token>` when it
+  // names a market on the active exchange (`resolveMarketSymbol`), or reads
+  // like one this exchange refuses (`marketRefusal`: another venue, quote or
+  // product, or several fits), so it prints the same refusal and choices.
+  // Only kicks in when (a) the input is a single positional token, (b) we're
+  // connected, and (c) one of those holds — so a typo like `buyy 100$` still
+  // falls through to "unknown command". A bare number is never a market here,
+  // though Lighter's ids are numbers.
   let bareInstrumentSymbol: string | null = null;
-  if (!command && positionalArgs.length === 1 && exchange) {
-    const raw = positionalArgs[0];
-    const upper = raw.toUpperCase();
-    const markets = exchange.store?.markets ?? [];
-    const hit = markets.find((m) => m.symbol === upper || m.symbol === raw);
+  if (!command && positionalArgs.length === 1 && exchange && !/^\d+$/.test(positionalArgs[0])) {
+    const typed = positionalArgs[0];
+    const hit = resolveMarketSymbol(exchange, typed) ?? (marketRefusal(exchange, typed) ? typed : undefined);
     if (hit) {
       command = commandRegistry.find('symbol');
-      bareInstrumentSymbol = hit.symbol;
+      bareInstrumentSymbol = hit;
     }
   }
 

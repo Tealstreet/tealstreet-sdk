@@ -327,6 +327,9 @@ registers one, so the web worker and `exchange-mcp` never gate here (web refuses
 placement. Position percentages use the same wrapper, so neither full nor
 percentage closes can turn unknown evidence into a guessed quantity.
 
+Pass a percent size its position side through `TradingBaseCommand.sizingSide`: a hedge
+account can hold both legs of a symbol, and without a side the first one listed wins.
+
 Position percentages for close-like commands use shared `roundPercentageCloseSize`:
 under 100% floors to the native step and refuses a zero result with size/step;
 100% preserves the full native size. Explicit notional/native amounts keep their
@@ -361,13 +364,43 @@ is why the web **order form** was never affected. Don't "unify" by adding the
 conversion inside an exchange's `placeOrder` — the web order path would then
 double-convert. `BuyCommand.test.ts` now covers both linear ctVal directions.
 
+## Symbol resolution is safe-cex `resolveMarket`, and nothing else
+
+Every typed symbol (order commands' `validateSymbols`, `transformSymbol`,
+`symbol` and the bare-symbol prompt shorthand, `position`, `cancel`,
+`whitelist`/`fatfinger`, and the `wait`/`if`/`when` conditions) goes
+through `utils/resolveMarketSymbol.ts`, over safe-cex `resolveMarket` (TEAL-582)
+with a USDT default for a bare base. Do not add a local matcher beside it: the
+old base-prefix one took `SFPUSDT` and `stop` for `SUSDT`, and the old exact-only
+check in `scale` was a second policy.
+
+**`resolveMarket` guesses; `readTypedMarket` (`utils/typedMarket.ts`) does not.** The
+resolver treats a prefix and a product as hints, swaps an unlisted quote and breaks
+ties by volume. An order may not: a venue, builder DEX, product or quote the user
+typed must be the market's, and several equal fits are a refusal. Such text resolves
+to `undefined`, so every "unknown symbol" path already sends nothing, and
+`marketRefusal` words the error with the choices. Conditions throw it, because `if not
+long X` would act on a market nobody could read. **Every part of an `either`/`both`
+resolves its markets (`ParsedCondition.resolveMarkets`) before the parts combine**:
+`some`/`every` stop early, so a refused part that never ran used to let
+`if (either (price > 1) or (long BINANCE:BTCUSDT.P)) (buy …)` send. `when` resolves at
+arm time and refuses rather than arming. The bare-symbol shorthand sends a refused
+token to `symbol`, so it prints the refusal rather than "Unknown command". The rule and the refused fixture
+rows are the command bar's (NX `command-core` `args/typedMarket.ts`, TEAL-581):
+change both together.
+
+`resolveMarketSymbol.parity.test.ts` holds it to the shared resolver fixture and
+to real listings from every venue. Test fixtures need real market `id`s and a
+real venue `name`: since TEAL-676 an unknown name is refused (`unknownExchange`),
+so a fixture with an invented venue resolves nothing.
+
 ## The trigger order-command allowlist (`src/order/orderCommandAllowlist.ts`)
 
 `classifyOrderCommand(text)` turns a webhook trigger's command into typed actions
 (`buy`/`sell`/`close`, sizes and prices left unconverted) or one typed refusal. The
 router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), so:
 
-- **Its runtime imports are import-free modules only** (`order/orderTokens.ts`,
+- **Its runtime imports are import-free modules only** (`order/orderNumber.ts`, `order/orderTokens.ts`,
   `commands/parseArgs.ts`, `preprocess/tokenize.ts`), held by
   `orderCommandPurity.test.ts`. Do not import safe-cex, script-api-core or the
   registry there. `orderCommandAllowlist.workerBudget.test.ts` bundles it as the Worker does
@@ -390,6 +423,11 @@ router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), s
   fails if a classified command places different orders, or if a grammar refusal
   is one the CLI accepts. It lists markets spelled like modifiers and close selectors,
   because a keyword read as a market is the misparse it exists to catch.
+- **The box runs exactly what it returns.** `orderCommandAllowlist.dispatchFixture.test.ts` keeps
+  `sdk-rs/hosts/server/tests/data/automation-dispatch-v1.json` equal to its output for every
+  TEAL-566 example, and the box's automation route parses and plans each one. Its `fingerprints` rows
+  are the action hashes the box and the router must both compute. A changed action
+  shape fails here first; regenerate with `WRITE_DISPATCH_FIXTURE=1` and change the Rust wire with it.
 - **A price amount offset adds with safe-math `add` on both CLI paths**: `processPrice`
   (`at +0.005`) and the preprocessor's anchor fold (`$last +0.005`). The two forms
   share one `PriceSpec`, and float addition at a half tick rounds a whole tick away,
@@ -399,27 +437,57 @@ router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), s
   market, since a trigger has no focus), and only `;` chains. `webhook/webhookGuard.ts`
   is a different thing, the CLI REPL's denylist for relayed commands, and stays.
 
+## Typed numbers have one reader (`src/order/orderNumber.ts`, TEAL-1156)
+
+`parseOrderNumber` (also `BaseCommand.parseOrderNumber`) reads the whole text or answers NaN; build a new token
+shape from `ORDER_NUMBER`. **Never `parseFloat`, `parseInt` or `Number` on text a trader typed**: `set @x 87,500`
+then `@x*2` once placed a limit at 174. Only clear grouping is taken (`1,000,000`, `1,234.56`).
+
+- A variable's text goes through `parseSubstitutedNumber`, which also reads the exponent `String(1e-7)` writes.
+- `commaNumberHint` words a refusal as the command bar does. `refusedOrderToken` applies it to every order command
+  before parsing, except to the first argument of `cancel` and `move`, which may be a comma list of numeric ids.
+- `typedNumbers.test.ts` runs every slot of every command with plain, grouped and unreadable numbers. Add a row for
+  a new number slot.
+
 ## Token detection gotcha — `validateSymbols` rejects size-shaped strings
 
-`TradingBaseCommand.transformSymbol` does fuzzy base-prefix matching:
-if `'$1000$'.startsWith(market.base)` is true for any market, that
-market is returned as the resolved symbol. This was load-bearing
-when users typed half-baked tickers like `BTC` and expected the
-resolver to find `BTCUSDT`.
+Tokens like `'1000$'` (suffix-USD size) and `'5%'` (percent) must never reach
+symbol resolution. Some chains list a coin with base `'1000'`, and the old
+prefix matcher absorbed `1000$` as that market, so `buy 1000$` reached the
+exchange with no `qty` ("orderQty is required" from Bybit).
 
-The trap: tokens like `'1000$'` (suffix-USD size) and `'5%'` (percent)
-can also accidentally prefix-match real markets. On exchanges that
-list a coin with base `'1000'` (some chains do — literal "1000"
-tokens exist) or base `'1'` / `'10'` / `'100'`, `'1000$'` gets
-absorbed by the symbol resolver. The downstream effect was `buy
-1000$` reaching the exchange with no `qty` → "orderQty is required"
-errors from Bybit.
+`validateSymbols` runs a `tokenLooksLikeNonSymbol` filter first. Anything that
+already parses as a size (`$N` / `N$` / `N%` / `N%bal` / `N%pos`), a
+signed/unsigned numeric, or a relative percent (`+1%` / `-1.1%`) is rejected
+upfront. It stays load-bearing with `resolveMarket`, which matches a venue's
+numeric market id exactly (Lighter's `69`): `assertUnambiguousOrderModifiers`,
+the prompt shorthand and `wait fill` apply the same refusal. Conditions memoise
+their resolution per exchange and market list, because `wait` checks every 100 ms and an
+unknown symbol costs about 2 ms to refuse.
 
-Fix is in `validateSymbols`: a `tokenLooksLikeNonSymbol` filter runs
-before `transformSymbol`. Anything that already parses as a size
-(`$N` / `N$` / `N%` / `N%bal` / `N%pos`), a signed/unsigned numeric,
-or a relative percent (`+1%` / `-1.1%`) is rejected upfront so it
-never reaches the fuzzy matcher.
+**A held market decides only `pos`, and only for a bare base.**
+`resolveMarketSymbol`'s `preferred` (held markets) is passed by `pos` alone,
+which only displays. Conditions read a symbol exactly as orders do, or
+`buy eth; wait long eth` released on a held ETHPERP while the buy traded
+ETHUSDT. `preferred` is consulted only when the resolver answered by
+base + quote for a plain alphanumeric base with no perp tag (`isBareBase`, not
+`baseQuote(input).quote === null`: that misses `EXCHANGE:` and `.P`, so a
+TradingView ticker or `BTC-PERP` read a held quarterly; a market's whole base,
+`TUSD`, is bare too), and only for a held
+listing of the same asset. Filtering the list to held markets first let the
+stablecoin stand-in turn `BTCUSDT` into a held `BTCPERP`. `unwhitelist` and
+`unfatfinger` remove an entry named exactly before the resolved one, because
+those lists are shared by every account.
+
+**`whitelist` / `fatfinger` take a market only when the focused account names
+it on its own** (`resolveSharedListSymbol`: step `exact`, a bare base, or step
+`tradingView` with a prefix naming this venue; the resolver reads a prefix only
+as a hint). Text that reads as a market here only by translation is refused
+(stored as typed it caps nothing here, as the market it may mean another
+account's); text nothing here matches is kept as typed. Translating it put the guard on the wrong market:
+`fatfinger 0.01 BTCUSDT` on a Hyperliquid focus capped `BTC-PERP` and left
+Bybit's `BTCUSDT` uncapped, and `fatfinger 10 HYPERLIQUID:BTCUSDC.P` on Bybit
+loosened the `BTCPERP` cap.
 
 If you add a new size-shaped or price-shaped token to the user-
 facing surface, also extend `tokenLooksLikeNonSymbol` so the symbol
@@ -628,11 +696,34 @@ That sentence should have been impossible to commit.
 `be +3%` locks a little in on a long and WIDENS a short's stop; the short
 equivalent is `be -3%`.
 
-**It warns when break-even lands beyond the mark.** The order then becomes a
-take-profit and the stop this command just cancelled has no replacement, so
-reporting only "Stop moved" would claim protection the position does not have.
+**It never cancels first (TEAL-1171).** Break-even right after an entry sits at the
+mark, so exchanges refuse it often, and a cancelled stop was then gone.
+`order/moveStop.ts` edits a stop that covers the position with `updateOrder`, since
+OKX, Bitunix and the Binance family hold one whole-position stop. The engine edits in
+place, or cancels and places again; when it can't put the old stop back it reports
+`unprotected`, and `be` then never says the stop is unchanged. BingX never puts it
+back and Derive edits only limit orders, so there, and where no market stop covers the position, the new stop goes first.
+An edit sends only the price, so the stop keeps its trigger type and its reduce-only flag.
 
-**It cancels stop losses only.** `cancel stops; stop $entry` is not the same
+**A stored row is not proof that the exchange lists an order.** Bybit and MEXC add an
+accepted order themselves (`publish_local_create` in `venues/bybit/src/trading.rs`). Old
+stops go only after `requestOrdersRead` + `hasOrdersReadCover`: a read sent after the
+order replaces the rows. Engines without `refreshes_orders` can't prove that, so the old
+stops stay. The new order is found only by its returned id (or `<id>_…`, as OKX lists it).
+Bybit's whole-position stop returns none; then it must be the one row that is new since the send,
+has the new price and size, and is no open entry's leg (`attachedLegEntry`). Reads are cut off at
+the 10 s limit, as the engine's own runs to 120 s. "Position closed" needs a fresh `readPositions`
+where the venue has one, else `loaded.positionsComplete` (`order/positionProof.ts`, shared with
+`close`); `loaded.positions` only means a table arrived. Derive never
+sets that flag, so there a position that closes meanwhile ends `unknown`. OKX lists
+a market stop with `conditionalOrderPrice: -1`; only a positive one is a limit.
+
+**Beyond the mark it adds a take profit and keeps every stop.** A take profit protects
+nothing, so it never replaces a stop.
+
+**Hosted accounts differ.** `sdk-rs/algos/exec/src/protection.rs` still cancels first.
+
+**It replaces stop losses only.** `cancel stops; stop $entry` is not the same
 thing — `cancel stops` means "not a limit, not a market", which takes out every
 rung of a TP ladder.
 
@@ -736,8 +827,8 @@ unconsumed number here means anything, so the magnitude test is gone.
 **The limit path skips `stop` in its trailing-symbol scan.** The market and
 `best` paths already did; this one skipped only `reduce` and `po`. So
 `buy 100$ at 0.051124 stop 0.049570` walked back from the end, hit the literal
-token `stop`, and `resolveMarketSymbol` prefix-matched `STOP` against any base
-a venue lists — reproduced in a test as an entire bracket placed on `SUSDT`
+token `stop`, and the old `resolveMarketSymbol` prefix-matched `STOP` against
+any base a venue lists — reproduced in a test as an entire bracket placed on `SUSDT`
 instead of `BTCUSDT`. Note the reproduction needs a TICKER, not just a market:
 `validateSymbol` checks `store.tickers`, which is why the default fixture hid
 this.
@@ -762,9 +853,22 @@ so it cannot guarantee the user sees a re-run rejection. The worker router skips
 its own extra `exec-log` because the executor line already reached the stream.
 
 This outer-executor contract covers errors that propagate from awaited order
-calls. Commands which aggregate or log errors internally (global close and
-fire-and-forget nuke) keep their existing result semantics; the outer
-executor cannot recover metadata those command implementations have discarded.
+calls. Fire-and-forget nuke logs errors internally and keeps its existing result
+semantics; the outer executor cannot recover metadata it has discarded.
+A full `close` succeeds only when the position is proven gone (`order/confirmClosed.ts`,
+TEAL-1174): acceptance is not a close, and neither is a row missing from the store, which a
+resync also empties. One rule says what the current list is, `currentPositions` in
+`order/positionProof.ts`, for `close`, its confirmation and `be`. `confirmClosed` waits 5 s, up to
+10 s for a read still out (Bitget holds one for up to 5 s after a fill), then fails naming what is
+still open or could not be confirmed, always `unknown`: an accepted close never reads as having had
+no effect. Derive never sets `positionsComplete`, so its full closes end unconfirmed.
+Listed positions are sent before the read that looks for missing ones (a partial close of one symbol
+reads first), and what it shows is closed too. When nothing is open, `close` says "No open position
+on X" and exits 0, never "Positions closed", but only on that proof. Without it, it ends `unknown`.
+A close of several positions also fails when any leg was refused, `notSent` only when nothing
+was accepted or in doubt. This is the CLI on the user's own
+machine only: the typed `close` that runs in Rust (web terminal, hosted) does none of it yet (TEAL-1180).
+Every `prepareCliOrder` caller passes `cutNotice`, so a reduced order is always printed.
 Swarm returns `errorDetails` for all its orders (`order/swarmOutcome.ts`, TEAL-1082),
 the twin of `swarm::settle` in `sdk-rs/algos/exec/src/swarm.rs`: `notSent` only when
 every order is proven not sent, `unknown` when any may be live. An unknown swarm fails even when

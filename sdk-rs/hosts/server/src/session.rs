@@ -27,7 +27,7 @@ mod settings;
 use bounds::EARLY_TOPICS;
 use bounds::{SESSION_LABELS, SESSION_NAME_BYTES};
 use history_completeness::HistoryCompleteness;
-pub(crate) use order_frames::strip_roles;
+pub(crate) use order_frames::{delegated_intent_receipt, strip_roles};
 
 #[cfg(test)]
 mod history_completeness_tests;
@@ -146,6 +146,8 @@ pub struct Session {
     proven_resume: Option<String>,
     out: Out,
     joined: HashMap<String, Joined>,
+    /// Links of accounts this page removed, open only for their algos' stop cancels.
+    stopping: Vec<Arc<safe_cex_remote_signer::SignerLink>>,
     /// Current fallback reply registration, independent of live account authority.
     registration_outputs: HashMap<String, Out>,
     /// A held client's account has loaded: `(account name, client id)`.
@@ -326,6 +328,7 @@ impl Session {
             proven_resume: None,
             out,
             joined: HashMap::new(),
+            stopping: Vec::new(),
             registration_outputs: HashMap::new(),
             loaded,
             loaded_rx: Some(loaded_rx),
@@ -1480,7 +1483,7 @@ impl Session {
                 );
                 out.send(envelope::error(name, "not sent: invalid order frame"));
             }
-            Log::warn("invalid envelope");
+            Log::warn(&format!("invalid envelope: {}", envelope::frame_kind(text)));
             return Ok(());
         };
         let authenticated = self.identity.user.is_some();
@@ -1623,9 +1626,20 @@ impl Session {
                         return Ok(());
                     }
                 }
+                self.stopping.retain(|link| link.stop_open());
+                if self
+                    .stopping
+                    .iter()
+                    .any(|link| link.resolve(self.socket, response.clone()))
+                {
+                    return Ok(());
+                }
                 self.sign_responses.unmatched(&response);
             }
-            Inbound::Dispose { account_name } => {
+            Inbound::Dispose {
+                account_name,
+                sign_stop,
+            } => {
                 if account_name.len() > SESSION_NAME_BYTES {
                     self.refuse_session(&account_name, envelope::SessionRefusal::NameTooLong);
                     return Ok(());
@@ -1647,7 +1661,11 @@ impl Session {
                         self.socket
                     ));
                     self.metrics.note_dispose();
-                    self.leave(joined, Disposal::PageDisposed);
+                    if sign_stop && joined.account.delegated().is_none() {
+                        self.leave_signing_stop(joined);
+                    } else {
+                        self.leave(joined, Disposal::PageDisposed);
+                    }
                 }
             }
             Inbound::EchoRes(response) => {
@@ -2279,6 +2297,28 @@ impl Session {
         self.drop_unconfirmed_join(name, account);
         out.send(refusal);
         false
+    }
+
+    /// A page removal whose page still signs the cancels of the algos it stops, if any.
+    fn leave_signing_stop(&mut self, joined: Joined) {
+        let account = joined.account.clone();
+        let label = joined.out.account_label(&account.name).to_owned();
+        let page = crate::algos::LeavingPage::new(
+            self.socket,
+            account.name.clone(),
+            joined.out.after_dispose().outbox(),
+        );
+        Self::leave_engine(joined);
+        self.registry.release_page(
+            &account,
+            self.socket,
+            &label,
+            Disposal::PageDisposed,
+            Some(page),
+        );
+        self.stopping.retain(|link| link.stop_open());
+        self.stopping
+            .extend(account.link.clone().filter(|link| link.stop_open()));
     }
 
     fn leave_engine(joined: Joined) {
@@ -3859,6 +3899,8 @@ pub fn socket_health(summary: SocketSummary) -> Value {
         "privateHealthy": summary.private_healthy,
         "publicInitialized": summary.public_initialized,
         "privateInitialized": summary.private_initialized,
+        "businessInitialized": summary.business_initialized,
+        "businessDisconnectCount": summary.business_disconnect_count,
         "publicLastMessage": summary.public_last_message,
         "privateLastMessage": summary.private_last_message,
         "publicCloseCode": summary.public.close_code,
@@ -4093,6 +4135,7 @@ fn notice_to_msg(
     notice: &Value,
     pending: &Arc<Mutex<HashMap<u32, Pending>>>,
 ) {
+    use safe_cex_engine::exchange_cancel::EXCHANGE_CANCEL;
     let kind = notice["type"].as_str().unwrap_or("");
     // As the SDK bridge: a partial history read is answered with its rows and a
     // positive `completeness` marker, never as complete.
@@ -4171,9 +4214,24 @@ fn notice_to_msg(
             }
             let _ = out.send(envelope::msg(name, "engine-event", notice.clone()));
             if notice["code"] == "order.rejected" && notice["level"] == "error" {
-                let _ = out.send(envelope::msg(name, "error", json!([notice["message"]])));
+                // An exchange cancel is on the event with its order (TEAL-1190). The text still goes
+                // out for apps that predate that, marked so an app that reads the event drops it.
+                let marked = notice["fields"].get(EXCHANGE_CANCEL).is_some();
+                let data = if marked {
+                    json!([notice["message"], { EXCHANGE_CANCEL: true }])
+                } else {
+                    json!([notice["message"]])
+                };
+                let _ = out.send(envelope::msg(name, "error", data));
             } else if notice["code"] == "order.partially_filled" {
-                let _ = out.send(envelope::msg(name, "warning", json!([notice["message"]])));
+                // Only the fill's own notice has numbers; the others with this code are text alone.
+                let fields = &notice["fields"];
+                let data = if fields.get("filled").is_some() {
+                    json!([notice["message"], fields])
+                } else {
+                    json!([notice["message"]])
+                };
+                let _ = out.send(envelope::msg(name, "warning", data));
             }
         }
         ("deactivate", _) => {
@@ -4800,7 +4858,13 @@ mod tests {
             public_only: Some(true),
             ..init
         };
+        let standalone_spot = || InitPayload {
+            exchange_name: "hyperliquidspot".into(),
+            ..hyperliquid_init()
+        };
         for init in [
+            standalone_spot(),
+            public(standalone_spot()),
             acct_init(),
             public(acct_init()),
             InitPayload {
@@ -4817,7 +4881,14 @@ mod tests {
             assert!(flowstack.pending_verifications.is_empty(), "no proof began");
         }
         assert_eq!(registry.account_count(), 0);
-        flowstack.init(public(hyperliquid_init())).await.unwrap();
+        // Spot opens inside the one Hyperliquid account.
+        let with_spot = flowstack.permitted_settings(InitPayload {
+            enable_spot_markets: Some(true),
+            ..hyperliquid_init()
+        });
+        let options = crate::accounts::engine_options(&with_spot, false);
+        assert_eq!(options["enableSpotMarkets"], true);
+        flowstack.init(public(with_spot)).await.unwrap();
         assert_eq!(delegated_answer(&mut sent).0, None);
         assert_eq!(registry.account_count(), 1);
         // Moving that account to another exchange is refused, and leaves it running.
@@ -5506,6 +5577,95 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         assert_eq!(registry.running_algos(), (1, 0), "the chase runs");
         (account, session, sent)
+    }
+
+    /// The one `account:stopped` a removing page hears.
+    async fn stop_report(sent: &mut crate::out::Receiver) -> Value {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+                if frame["d"]["op"] == "account:stopped" {
+                    return frame["d"].clone();
+                }
+            }
+        })
+        .await
+        .expect("the removal is answered")
+    }
+
+    const REMOVE: &str = r#"{"t":"dispose","d":{"accountName":"acct","signStop":true}}"#;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_pages_removal_stops_the_chase_and_names_the_order_left() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let (account, mut session, mut sent) = chasing_session(&registry).await;
+                // The fixture holds the account as socket 7 too.
+                registry.release(&account, 7, Disposal::PageDisposed);
+                assert_eq!(account.link.as_ref().unwrap().socket(), session.socket);
+                assert!(session.handle(REMOVE).await.is_ok());
+                assert!(!registry.holds(&account, session.socket));
+                let report = stop_report(&mut sent).await;
+                assert_eq!(report["accountName"], "acct");
+                // This venue refuses the cancel, so the page is told which order is left.
+                assert_eq!(
+                    report["data"],
+                    json!({"outcome": "stopped", "open": [
+                        {"symbol": "BTCUSDT", "side": "buy", "orderId": "o-0"}
+                    ]})
+                );
+                assert_eq!(registry.running_algos(), (0, 0));
+                assert!(!account.link.as_ref().unwrap().stop_open());
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_removal_leaves_another_tabs_chase_running_and_opens_no_window() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let (account, mut session, mut sent) = chasing_session(&registry).await;
+                let (mut other, _other_sent) = user_session(registry.clone(), "u");
+                assert!(other.init(acct_init()).await.is_ok());
+                assert!(session.handle(REMOVE).await.is_ok());
+                assert_eq!(
+                    stop_report(&mut sent).await["data"],
+                    json!({"outcome": "held", "open": []})
+                );
+                assert!(session.stopping.is_empty());
+                tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+                assert_eq!(registry.running_algos(), (1, 0), "the other tab's chase");
+                assert!(registry.holds(&account, other.socket));
+                assert!(other.handle(REMOVE).await.is_ok());
+            })
+            .await;
+    }
+
+    /// An older page: nothing new reaches it, and its account stops as before.
+    #[tokio::test(start_paused = true)]
+    async fn a_removal_without_sign_stop_gets_no_answer_and_no_window() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let (account, mut session, mut sent) = chasing_session(&registry).await;
+                registry.release(&account, 7, Disposal::PageDisposed);
+                while sent.try_recv().is_ok() {}
+                assert!(
+                    session
+                        .handle(r#"{"t":"dispose","d":{"accountName":"acct"}}"#)
+                        .await
+                        .is_ok()
+                );
+                assert!(session.stopping.is_empty());
+                tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+                assert_eq!(registry.running_algos(), (0, 0));
+                while let Ok(frame) = sent.try_recv() {
+                    assert!(!frame.contains("account:stopped"), "{frame}");
+                }
+            })
+            .await;
     }
 
     /// A key or routing edit rebuilds the account: the old one's algos stop on purpose,
@@ -7678,6 +7838,19 @@ mod tests {
         assert_eq!(error["d"]["op"], "error");
         assert_eq!(error["d"]["data"], json!(["EC_PostOnlyWillTakeLiquidity"]));
 
+        // An exchange cancel says so beside the text, so an app shows it once (TEAL-1190).
+        notice_to_msg(
+            &out,
+            "acct",
+            &json!({"type":"event","level":"error","code":"order.rejected","message":"m",
+                "fields":{"exchangeCancel":"postOnly","orderId":"1"}}),
+            &pending,
+        );
+        let event: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(event["d"]["data"]["fields"]["orderId"], "1");
+        let error: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(error["d"]["data"], json!(["m", {"exchangeCancel": true}]));
+
         // A partial market fill is a warning the user must see (TEAL-1057).
         let partial =
             json!({"type":"event","level":"warn","code":"order.partially_filled","message":"m"});
@@ -7686,6 +7859,16 @@ mod tests {
         let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(warning["d"]["op"], "warning");
         assert_eq!(warning["d"]["data"], json!(["m"]));
+
+        // Its numbers go beside the text, when the engine gave them.
+        let fill =
+            json!({"orderId":"1","symbol":"BTC-PERP","side":"sell","amount":2.0,"filled":0.5});
+        let mut detailed = partial.clone();
+        detailed["fields"] = fill.clone();
+        notice_to_msg(&out, "acct", &detailed, &pending);
+        sent.try_recv().unwrap();
+        let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(warning["d"]["data"], json!(["m", fill]));
 
         // Any other warning or code stays on `engine-event` only.
         for event in [
@@ -7824,6 +8007,8 @@ mod tests {
             private_healthy: true,
             public_initialized: true,
             private_initialized: true,
+            business_initialized: false,
+            business_disconnect_count: 2,
             public_last_message: Some(5),
             private_last_message: Some(7),
             public: safe_cex_native::SocketDiagnostics {
@@ -7836,7 +8021,8 @@ mod tests {
         assert_eq!(
             health,
             json!({"publicHealthy":true,"privateHealthy":true,"publicInitialized":true,
-                "privateInitialized":true,"publicLastMessage":5,"privateLastMessage":7,
+                "privateInitialized":true,"businessInitialized":false,"businessDisconnectCount":2,
+                "publicLastMessage":5,"privateLastMessage":7,
                 "publicCloseCode":1006,"publicCloseCountTotal":3,"publicCloseStreak":1,
                 "publicReconnectPaused":false,"privateCloseCode":null,"privateCloseCountTotal":0,
                 "privateCloseStreak":0,"privateReconnectPaused":false})

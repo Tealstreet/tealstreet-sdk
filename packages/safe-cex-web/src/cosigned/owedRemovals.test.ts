@@ -39,3 +39,13 @@ it('owes nothing once the account is back or its session is gone', () => {
   expect(removals.has('Other')).toBe(false);
   expect(send).not.toHaveBeenCalled();
 });
+
+it('asks to sign the stop only on the removal itself, and says whether that was sent', () => {
+  const send = vi.fn(() => true);
+  const removals = createOwedRemovals(send);
+  expect(removals.remove('Main', true)).toBe(true);
+  removals.connectionOpened(true);
+  expect(send.mock.calls).toEqual([[{ t: 'dispose', d: { accountName: 'Main', signStop: true } }], dispose('Main')]);
+  send.mockReturnValue(false);
+  expect(removals.remove('Main', true)).toBe(false);
+});

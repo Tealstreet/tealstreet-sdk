@@ -15,6 +15,9 @@ use tokio::sync::mpsc;
 #[path = "session_delegated_activation_tests.rs"]
 mod activation;
 
+#[path = "automation_dispatch_tests.rs"]
+mod automation_dispatch;
+
 #[cfg(feature = "delegated-order-frames")]
 #[path = "session_order_frames_tests.rs"]
 mod order_frames;
@@ -35,11 +38,18 @@ struct Tape {
     closing_limit: bool,
     close_unknown: bool,
     full_stop: bool,
+    /// A stop on half the position, which `be` must replace rather than edit.
+    half_stop: bool,
+    private_socket: Arc<Mutex<Option<(SocketId, Events)>>>,
     closed_positions: Arc<std::sync::atomic::AtomicBool>,
     defer_positions: Arc<std::sync::atomic::AtomicBool>,
     held_positions: Arc<Mutex<Vec<(RequestId, Events)>>>,
     expected_key: Option<String>,
     waiting: Arc<Mutex<Vec<(RequestId, Events)>>>,
+    /// The census lists a working order `map_order` cannot type (TEAL-935 review B).
+    unmappable_order: bool,
+    /// Private sockets opened, to push frames on or drop.
+    private_sockets: Arc<Mutex<Vec<(SocketId, Events)>>>,
 }
 
 fn answer(events: &Events, id: RequestId, body: String) {
@@ -61,13 +71,32 @@ impl Tape {
             answer(&events, id, synthetic_positions().to_string());
         }
     }
+    /// An order update on the account's private stream.
+    #[cfg(feature = "delegated-order-frames")]
+    fn push_order(&self, mut row: Value) {
+        row["category"] = "linear".into();
+        row["updatedTime"] = "2000".into();
+        let (socket, events) = self.private_socket.lock().unwrap().clone().unwrap();
+        let frame = json!({"topic":"order","creationTime":2000,"data":[row]});
+        events
+            .send(HostEvent::WsMessage(socket, frame.to_string()))
+            .unwrap();
+    }
     fn finish_unknown(&self) {
+        self.finish(json!({}));
+    }
+    #[cfg(feature = "delegated-order-frames")]
+    fn finish_placed(&self) {
+        let link = self.client_order_ids.lock().unwrap().last().cloned();
+        self.finish(json!({"list":[
+            {"orderId":"native-one","orderLinkId":link,"symbol":"BTCUSDT"}
+        ]}));
+    }
+    fn finish(&self, result: Value) {
         for (id, events) in self.waiting.lock().unwrap().drain(..) {
-            answer(
-                &events,
-                id,
-                json!({"retCode":0,"retMsg":"OK","result":{}}).to_string(),
-            );
+            let reply = json!({"retCode":0,"retMsg":"OK","result":result,
+                "retExtInfo":{"list":[{"code":0,"msg":"OK"}]}});
+            answer(&events, id, reply.to_string());
         }
     }
 }
@@ -85,11 +114,20 @@ impl Transport for Tape {
     fn connect(
         &self,
         socket: SocketId,
-        _: String,
+        url: String,
         events: Events,
     ) -> mpsc::UnboundedSender<String> {
+        if url.contains("/private") {
+            self.private_sockets
+                .lock()
+                .unwrap()
+                .push((socket, events.clone()));
+        }
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let _ = events.send(HostEvent::WsOpened(socket));
+        if url.contains("/private") {
+            *self.private_socket.lock().unwrap() = Some((socket, events.clone()));
+        }
         tokio::task::spawn_local(async move {
             while let Some(text) = rx.recv().await {
                 let value: Value = serde_json::from_str(&text).unwrap();
@@ -230,17 +268,28 @@ impl Transport for Tape {
                 result["result"]["list"][0]["reduceOnly"] = true.into();
             }
             if self.full_stop && request.url.contains("settleCoin=USDT") {
-                // Bybit's Full position stop: a position setting with no own order quantity.
+                let list = result["result"]["list"].as_array_mut().unwrap();
+                list.push(full_stop_row("full-stop", "49000"));
+            }
+            if self.half_stop && request.url.contains("settleCoin=USDT") {
+                let mut row = full_stop_row("half-stop", "49000");
+                row["createType"] = "CreateByPartialStopLoss".into();
+                row["tpslMode"] = "Partial".into();
+                row["qty"] = "0.0005".into();
+                row["leavesQty"] = "0.0005".into();
+                let list = result["result"]["list"].as_array_mut().unwrap();
+                list.push(row);
+            }
+            if self.unmappable_order {
                 result["result"]["list"]
                     .as_array_mut()
                     .unwrap()
                     .push(json!({
-                    "orderId":"full-stop","orderLinkId":"","symbol":"BTCUSDT",
-                    "orderType":"Market","stopOrderType":"StopLoss","tpslMode":"Full",
-                    "createType":"CreateByStopLoss","side":"Sell","orderStatus":"Untriggered",
-                    "price":"0","qty":"0","cumExecQty":"0","leavesQty":"0",
-                    "triggerPrice":"49000","triggerBy":"MarkPrice","reduceOnly":true,
-                    "closeOnTrigger":true,"timeInForce":"IOC","positionIdx":0,
+                    "orderId":"unmappable","orderLinkId":"","symbol":"BTCUSDT",
+                    "orderType":"FutureType","stopOrderType":"UNKNOWN","tpslMode":"Full",
+                    "side":"Buy","orderStatus":"New","price":"40000","qty":"0.001",
+                    "cumExecQty":"0","leavesQty":"0.001","triggerPrice":"0.00",
+                    "reduceOnly":false,"timeInForce":"GTC","positionIdx":0,
                     "createdTime":"1000","updatedTime":"1000"}));
             }
             if self.paced_cancel_orders != 0 && request.url.contains("settleCoin=USDT") {
@@ -287,6 +336,17 @@ impl Transport for Tape {
         };
         answer(&events, request.id, result.to_string());
     }
+}
+
+/// Bybit's Full position stop: a position setting with no own order quantity.
+fn full_stop_row(id: &str, trigger: &str) -> Value {
+    json!({"orderId":id,"orderLinkId":"","symbol":"BTCUSDT",
+        "orderType":"Market","stopOrderType":"StopLoss","tpslMode":"Full",
+        "createType":"CreateByStopLoss","side":"Sell","orderStatus":"Untriggered",
+        "price":"0","qty":"0","cumExecQty":"0","leavesQty":"0",
+        "triggerPrice":trigger,"triggerBy":"MarkPrice","reduceOnly":true,
+        "closeOnTrigger":true,"timeInForce":"IOC","positionIdx":0,
+        "createdTime":"1000","updatedTime":"1000"})
 }
 
 fn synthetic_positions() -> Value {
@@ -891,6 +951,7 @@ async fn an_unanswered_resident_write_lets_go_of_the_key_when_its_host_ends() {
                         reason: "test".into(),
                         stopped: None,
                         server_stopped: None,
+                        signer_failed: false,
                     })
                     .is_ok()
             );
@@ -904,6 +965,105 @@ async fn an_unanswered_resident_write_lets_go_of_the_key_when_its_host_ends() {
             registry.dispose(&account, Disposal::PageDisposed);
         })
         .await;
+}
+
+/// TEAL-935 review B: Bybit never tells `orders.unreadable`, so a working order it cannot map
+/// keeps its list stale after a reconnect without anyone being told. The resident keeps master's
+/// gate there and still places its stop, rather than waiting silently on a list that never
+/// clears. Moving it on that list is `a_list_stale_for_good_still_places_and_moves_the_stop_where_nothing_is_told`:
+/// here Bybit's id-less Full stop holds its side, as on master (TEAL-871).
+#[tokio::test]
+async fn a_bybit_resident_keeps_its_stops_while_an_unmappable_order_keeps_the_list_stale() {
+    tokio::task::LocalSet::new()
+        .run_until(bybit_resident_after_an_unmappable_reconnect())
+        .await;
+}
+
+async fn bybit_resident_after_an_unmappable_reconnect() {
+    let registry = crate::accounts::tests::registry();
+    let tape = Tape {
+        unmappable_order: true,
+        ..Tape::default()
+    };
+    let (requests, sockets) = (tape.requests.clone(), tape.private_sockets.clone());
+    let (account, inbox) = delegated_account_with_algo_inbox(&registry, "A", "bybit", tape);
+    let gate = testing::resident_auto_stop_gate_on(&registry, &account);
+    let account = testing::run_algos_with(
+        account,
+        SignerLink::new(0, Arc::new(|_| false)),
+        inbox,
+        None,
+        gate,
+    );
+    let until = |what: &'static str, done: Box<dyn Fn() -> bool>| async move {
+        let met = tokio::time::timeout(Duration::from_secs(10), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(met.is_ok(), "{what}");
+    };
+    {
+        let sockets = sockets.clone();
+        until(
+            "the private socket opens",
+            Box::new(move || !sockets.lock().unwrap().is_empty()),
+        )
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (socket, events) = sockets.lock().unwrap()[0].clone();
+    let _ = events.send(HostEvent::WsClosed(socket, 1006));
+    {
+        let sockets = sockets.clone();
+        until(
+            "the private socket reopens",
+            Box::new(move || sockets.lock().unwrap().len() > 1),
+        )
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let loaded = account.handle.read(|store| store.loaded()).await.unwrap();
+    assert!(
+        loaded.orders && loaded.orders_stale,
+        "control: the unmappable order keeps the list stale: {loaded:?}"
+    );
+    assert!(
+        !account.handle.reports_unreadable_orders(),
+        "control: Bybit tells no one of its unreadable orders"
+    );
+
+    assert!(
+        account.deliver_risk_policy(crate::resident_auto_stop::Delivery {
+            revision: 1,
+            mode: json!({
+                "enabled": true,
+                "maxLoss": {"kind": "amount", "value": 1},
+                "bufferBps": 5,
+                "accountOverrides": {},
+                "autoStopLoss": true,
+            }),
+            ..Default::default()
+        })
+    );
+    {
+        let requests = requests.clone();
+        until(
+            "the resident writes its stop",
+            Box::new(move || !requests.lock().unwrap().is_empty()),
+        )
+        .await;
+    }
+    let written = requests.lock().unwrap()[0].clone();
+    assert!(
+        written["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/position/trading-stop"),
+        "{written}"
+    );
+    registry.dispose(&account, Disposal::PageDisposed);
 }
 
 /// TEAL-835: the resident Auto SL task lives in the algo host's scope and ends with it, on a
@@ -961,6 +1121,7 @@ async fn the_resident_auto_stop_ends_with_its_algo_host() {
                         reason: "test".into(),
                         stopped: None,
                         server_stopped: None,
+                        signer_failed: false,
                     }
                 };
                 assert!(algos.send(input).is_ok());

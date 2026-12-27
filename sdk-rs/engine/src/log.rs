@@ -207,6 +207,11 @@ pub mod code {
     pub const SUBSCRIPTION_REPAIRED: &str = "subscription.repaired";
     /// The subscriptions one account's socket holds, against a venue's per-IP cap.
     pub const SUBSCRIPTION_COUNT: &str = "subscription.count";
+    /// A working order the SDK cannot read holds the account's order list stale, so
+    /// order-based protection (Auto SL) waits; once per order, with `orderId` and `symbol`.
+    pub const ORDERS_UNREADABLE: &str = "orders.unreadable";
+    /// An `orders.unreadable` order has ended or become readable; same fields.
+    pub const ORDERS_READABLE: &str = "orders.readable";
     /// A REST read failed; the venue retries on its own schedule.
     pub const REQUEST_FAILED: &str = "request.failed";
     /// Reads are paused after the venue limited them.
@@ -233,6 +238,12 @@ pub mod code {
     pub const STARTUP_PROGRESS: &str = "startup.progress";
     /// A routine account summary, logged at Debug.
     pub const BALANCE_SUMMARY: &str = "balance.summary";
+    /// Hyperliquid refused this start's referral code, logged at Info.
+    pub const REFERRER_UNSET: &str = "referrer.unset";
+    /// An account's referral code was set, logged at Info.
+    pub const REFERRER_SET: &str = "referrer.set";
+    /// This start's referral write has no proven outcome, logged at Info.
+    pub const REFERRER_UNCONFIRMED: &str = "referrer.unconfirmed";
 
     /// The code for a startup refusal, from the error's kind: only a
     /// credential rejection is `auth.rejected`.
