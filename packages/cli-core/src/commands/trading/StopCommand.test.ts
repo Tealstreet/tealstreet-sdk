@@ -36,8 +36,8 @@ function makeExchange(positions: Position[] = []): ExchangeLike {
     name: 'binance',
     store: {
       markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-        { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+        { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+        { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
       ],
       tickers: [
         { symbol: 'BTCUSDT', last: 50_000, mark: 50_000 },
@@ -351,7 +351,7 @@ describe('StopCommand — sized stops (partial)', () => {
 
   it('sizes a USD stop at its tick-rounded limit price', async () => {
     const ex = makeExchange([pos({ symbol: 'MEMEUSDT', contracts: 100_000 })]);
-    Object.assign(ex.store!.markets![0], { symbol: 'MEMEUSDT', base: 'MEME', precision: { amount: 1, price: 0.001 } });
+    Object.assign(ex.store!.markets![0], { id: 'MEMEUSDT', symbol: 'MEMEUSDT', base: 'MEME', precision: { amount: 1, price: 0.001 } });
     Object.assign(ex.store!.tickers![0], { symbol: 'MEMEUSDT', last: 0.002, mark: 0.002 });
 
     const result = await cmd.execute(ctx(['stop', '$20', 'at', '0.0015', 'trigger', '0.003'], ex, 'MEMEUSDT'));
@@ -377,7 +377,7 @@ describe('StopCommand — sized stops (partial)', () => {
 
   it('sizes a USD stop at its tick-rounded limit price', async () => {
     const ex = makeExchange([pos({ symbol: 'MEMEUSDT', contracts: 100_000 })]);
-    Object.assign(ex.store!.markets![0], { symbol: 'MEMEUSDT', base: 'MEME', precision: { amount: 1, price: 0.001 } });
+    Object.assign(ex.store!.markets![0], { id: 'MEMEUSDT', symbol: 'MEMEUSDT', base: 'MEME', precision: { amount: 1, price: 0.001 } });
     Object.assign(ex.store!.tickers![0], { symbol: 'MEMEUSDT', last: 0.002, mark: 0.002 });
 
     const result = await cmd.execute(ctx(['stop', '$20', 'at', '0.0015', 'trigger', '0.003'], ex, 'MEMEUSDT'));
@@ -564,7 +564,7 @@ describe('StopCommand — suffix-USD size regression', () => {
     const ex = makeExchange([pos({ side: PositionSide.Long, contracts: 1 })]);
     ex.store!.markets = [
       ...(ex.store!.markets ?? []),
-      { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
+      { id: '1000USDT', symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
     ];
     ex.store!.tickers = [...(ex.store!.tickers ?? []), { symbol: '1000USDT', last: 0.5 } as never];
     await cmd.execute(ctx(['stop', '1000$', 'at', '49000'], ex));

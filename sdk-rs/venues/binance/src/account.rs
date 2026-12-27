@@ -562,9 +562,7 @@ impl BinanceFutures {
 
     fn fetch_positions(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.is_spot() {
-            cx.store.set_positions(Vec::new());
-            // A spot account holds no derivative positions: its empty table is complete.
-            cx.store.reconcile_positions(true);
+            cx.store.set_no_positions();
             return;
         }
         if self.account.positions.is_some() {
@@ -1746,6 +1744,8 @@ impl BinanceFutures {
                 .collect();
             cx.store.set_settings(rows);
         }
+        // A list asked for before the stream reopened: the next one is 75 s away.
+        self.account.pending_position_events |= cx.store.loaded().positions_stale;
         if std::mem::take(&mut self.account.valuation_repair_pending) {
             self.fetch_positions(cx);
         } else if self.account.pending_position_events {

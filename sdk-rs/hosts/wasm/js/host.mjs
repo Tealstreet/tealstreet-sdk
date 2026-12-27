@@ -512,6 +512,9 @@ const engineUnusable = (error) => !(error instanceof Error)
   || error instanceof RangeError || error.name === 'InternalError'
   || BORROW_GUARD.test(error.message);
 
+/** By number, as `safe_cex_engine::restart_state::Refusal`. */
+const RESTART_REFUSALS = [undefined, 'account', 'version', 'malformed', 'tooLarge', 'lostEvidence'];
+
 export class EngineHost {
   constructor(engine, transport, handlers = {}, options = {}) {
     this.commandTimeoutMs = commandTimeout(options.commandTimeoutMs === undefined ? DEFAULT_COMMAND_TIMEOUT_MS : options.commandTimeoutMs);
@@ -925,7 +928,19 @@ export class EngineHost {
     this.assertHttpHandoffIdle();
     if (this.disposed || typeof this.engine.restoreRestartState !== 'function') return false;
     const bytes = record instanceof Uint8Array ? record : new Uint8Array(record);
-    return this.invoke(this.engine.restoreRestartState, scope, bytes) === true;
+    const refused = this.invoke(this.engine.restoreRestartState, scope, bytes);
+    this.restartRefusal = RESTART_REFUSALS[-refused];
+    // An engine built before refusals had reasons answers true or false.
+    return refused === 0 || refused === true;
+  }
+
+  /** Diagnostics only: how many restart links the engine holds now, and why it refused the
+   * last record given to it, if it did. `undefined` without restart state or an engine. */
+  restartLinks() {
+    if (this.disposed || typeof this.engine.restartLinkCount !== 'function') return undefined;
+    const held = this.invoke(this.engine.restartLinkCount);
+    if (held === undefined) return undefined;
+    return { held, ...(this.restartRefusal ? { refusal: this.restartRefusal } : {}) };
   }
 
   /** The whole current state as one frame (an ArrayBuffer), for a consumer
