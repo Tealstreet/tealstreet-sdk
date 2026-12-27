@@ -553,8 +553,8 @@ trigger requires an execution limit because OKX documents base-currency
 market buy sizing for `conditional` and regular market orders only.
 A sell with `reduceOnly` or `close` is sent as a plain cash sell: it can only
 spend held coins, and OKX refuses more. A buy with either is refused before
-sending, whatever its kind, because Spot has no short to reduce. In a batch,
-only that buy is refused: the rest is sent, and the result names each order.
+sending, whatever its kind, because Spot has no short to reduce. The engine
+refuses it for every Spot venue, and a batch holding one is refused whole.
 A stop needs a size, so `supportsInfinityStops` is false, and a resting sell
 stop holds its coins.
 See [OKX place order](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-place-order)

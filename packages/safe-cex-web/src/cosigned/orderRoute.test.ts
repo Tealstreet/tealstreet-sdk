@@ -167,6 +167,31 @@ describe('whether orders can get through', () => {
     expect(said()).toEqual([true]);
   });
 
+  it('is false at once when a slept connection is replaced, also while an answer is awaited', async () => {
+    const opened = vi.fn();
+    const route = createOrderRoute(flowstack, () => true, opened);
+    route.warmUp();
+    await pass(1000);
+    const sent = route.transport.restAdapter({} as never)!({
+      method: 'POST',
+      url: 'https://api.hyperliquid.xyz/exchange',
+      data: '{}',
+      headers: {},
+    } as never);
+    const ended = Promise.resolve(sent).then(
+      () => 'answered',
+      () => 'unanswered',
+    );
+    await pass(100);
+    expect(route.open).toBe(true);
+    route.reconnect();
+    expect(route.open).toBe(false);
+    await pass(3_000);
+    await expect(ended).resolves.toBe('unanswered');
+    expect(opened.mock.calls).toEqual([[true], [false], [true]]);
+    route.dispose();
+  });
+
   it('is false once on close, and silent after', async () => {
     connect();
     await pass(1000);
