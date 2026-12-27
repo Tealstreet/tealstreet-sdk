@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 
 const copyFile = fs.copyFile;
-const cache = `${process.argv[process.argv.indexOf('--cache-folder') + 1]}/`;
+const cache = `${process.env.YARN_CACHE_FOLDER}/`;
 fs.copyFile = (source, target, flags, done) => {
   if (!String(source).startsWith(cache)) return copyFile(source, target, flags, done);
   fs.link(source, target, (error) => (error ? copyFile(source, target, flags, done) : done(null)));

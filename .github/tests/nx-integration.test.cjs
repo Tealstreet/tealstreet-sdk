@@ -32,7 +32,7 @@ test('SDK PRs run the NX caller gate on free hosted runners without publication 
 test('NX is checked out by one action alone, and no credential persists', () => {
   assert.doesNotMatch(workflow, /Tealstreet\/tealstreet-next|ssh-key/);
   assert.equal([...candidate.matchAll(/repository: Tealstreet\/tealstreet-next/g)].length, 1);
-  assert.match(candidate, /repository: Tealstreet\/tealstreet-next\n        ref: \$\{\{ inputs\.master \|\| 'master' \}\}\n        path: nx\n        fetch-depth: 1\n        ssh-key: \$\{\{ inputs\.nx-key \}\}\n        persist-credentials: false/);
+  assert.match(candidate, /repository: Tealstreet\/tealstreet-next\n        ref: \$\{\{ inputs\.master \|\| 'master' \}\}\n        path: nx\n        fetch-depth: 1\n        filter: blob:none\n        ssh-key: \$\{\{ inputs\.nx-key \}\}\n        persist-credentials: false/);
   for (const text of [workflow, candidate]) {
     assert.equal([...text.matchAll(/uses: actions\/checkout@/g)].length, [...text.matchAll(/persist-credentials: false/g)].length);
     assert.doesNotMatch(text, /gh api|GH_TOKEN|token: \$\{\{ secrets\./);

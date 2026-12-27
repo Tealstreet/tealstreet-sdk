@@ -60,6 +60,7 @@ export function selectNxBase({ sdk, nx, prBase, readyRef = READY_REF }) {
 
 // Only the refs the base needs, and quietly. Commits and trees are enough to test ancestry; Git fetches a file it merges.
 export function fetchHistory(nx, pin = '', readyRef = READY_REF) {
+  run(nx, ['config', 'maintenance.auto', 'false']);
   const branch = readyRef.replace('refs/remotes/origin/', 'refs/heads/');
   const staged = !pin && run(nx, ['ls-remote', 'origin', branch]) ? [`+${branch}:${readyRef}`] : [];
   const shallow = run(nx, ['rev-parse', '--is-shallow-repository']) === 'true' ? ['--unshallow'] : [];

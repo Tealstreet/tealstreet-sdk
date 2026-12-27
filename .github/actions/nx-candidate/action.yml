@@ -72,6 +72,7 @@ runs:
         ref: ${{ inputs.master || 'master' }}
         path: nx
         fetch-depth: 1
+        filter: blob:none
         ssh-key: ${{ inputs.nx-key }}
         persist-credentials: false
     # A staged, unadmitted SDK import makes NX master lag SDK master; PR deltas touching
@@ -135,16 +136,24 @@ runs:
         mkdir -p "$RUNNER_TEMP/nx-yarn"
         if [ -d "$SEED" ]; then mv "$SEED" "$RUNNER_TEMP/nx-yarn/$(basename "$SEED")"; fi
         # EXPERIMENT, not for merge: each job tries one install setting and prints phase times only.
-        variant=$GITHUB_JOB; hook=(); net=()
-        if [ "$variant" = web-tests ]; then variant="web-$NX_TEST_SHARD"; fi
+        variant=$GITHUB_JOB; if [ "$variant" = web-tests ]; then variant="web-$NX_TEST_SHARD"; fi
         case "$variant" in
-          static) name=baseline ;;
-          tests) name=skip-browsers; export CYPRESS_INSTALL_BINARY=0 PUPPETEER_SKIP_DOWNLOAD=1 ;;
-          risk) name=net-64; net=(--network-concurrency 64) ;;
-          web-1) name=threads-16; export UV_THREADPOOL_SIZE=16 ;;
-          web-2) name=links; hook=(--require "$GITHUB_WORKSPACE/gate/.github/scripts/link-yarn-cache.cjs") ;;
-          *) name=all; export CYPRESS_INSTALL_BINARY=0 PUPPETEER_SKIP_DOWNLOAD=1 UV_THREADPOOL_SIZE=16
-             net=(--network-concurrency 64); hook=(--require "$GITHUB_WORKSPACE/gate/.github/scripts/link-yarn-cache.cjs") ;;
+          static) name=queue ;;
+          tests) name=queue+links ;;
+          risk) name=queue+web-only ;;
+          web-1) name=queue+links+web-only ;;
+          web-2) name=web-only ;;
+          web-3) name=queue+links+threads; export UV_THREADPOOL_SIZE=16 ;;
+          *) name=queue+links+threads+web-only; export UV_THREADPOOL_SIZE=16 ;;
+        esac
+        export YARN_CACHE_FOLDER="$RUNNER_TEMP/nx-yarn"
+        corepack yarn --version
+        case "$name" in *queue*)
+          node gate/.github/scripts/fast-yarn.mjs "$HOME/.cache/node/corepack/v1/yarn/1.22.21" "$RUNNER_TEMP/fast-yarn"
+          export PATH="$RUNNER_TEMP/fast-yarn/bin:$PATH" ;;
+        esac
+        case "$name" in *links*)
+          sed -i "s#exec node #exec node --require $GITHUB_WORKSPACE/gate/.github/scripts/link-yarn-cache.cjs #" "$RUNNER_TEMP/fast-yarn/bin/yarn" ;;
         esac
         log="$RUNNER_TEMP/nx-install.log"
         ( last=''; start=$SECONDS
@@ -152,7 +161,10 @@ runs:
             now=$(grep -aoE '^\[[0-9]/[0-9]\] (Resolving|Fetching|Linking|Building)' "$log" 2>/dev/null | tail -1 || true)
             if [ "$now" != "$last" ]; then echo "NX install $name: $now at $((SECONDS - start)) s"; last=$now; fi
           done ) & watcher=$!
-        node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" install node "${hook[@]}" "$(readlink -f "$(command -v corepack)")" yarn install --frozen-lockfile --non-interactive --network-timeout 600000 "${net[@]}" --cache-folder "$RUNNER_TEMP/nx-yarn"
+        case "$name" in
+          *web-only*) node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx/apps/web" install node ../../scripts/vercel-install.mjs; git -C nx checkout --quiet -- package.json ;;
+          *) node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" install yarn install --frozen-lockfile --non-interactive --network-timeout 600000 ;;
+        esac
         kill "$watcher"
         echo "NX install $name: total $SECONDS s, cache $(du -sm "$RUNNER_TEMP/nx-yarn" | cut -f1) MB"
         corepack yarn global add bun@1.4.3
