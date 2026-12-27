@@ -622,8 +622,8 @@ of many gone orders therefore never sends one read per order at once.
 
 Edits and stop moves that cancel first are never held: they settle their own cancel. A command that
 fails for another reason ends at once without reads, so the venue must record its gone rows as
-Unknown (`closed_unconfirmed`), never as applied. Wired: AsterDEX, BingX, Bybit, Kraken futures, OKX
-and Paradex. Hyperliquid has its own read (`trading/cancel_check.rs`) with the same words.
+Unknown (`closed_unconfirmed`), never as applied. Wired: AsterDEX, Binance, BingX, Bitget, Bitunix,
+BloFin, Bybit, Kraken futures, OKX, Paradex and Phemex. Hyperliquid has its own read (`trading/cancel_check.rs`) with the same words.
 
 ## Independent cascade cleanup (TEAL-362)
 

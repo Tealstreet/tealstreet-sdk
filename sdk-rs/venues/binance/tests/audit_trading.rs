@@ -408,6 +408,17 @@ fn pm_reused_client_id_is_not_changed_by_an_old_incarnations_cancel_ack() {
             };
             h.reply(cancel.id, if unknown { 400 } else { 200 }, "", &reply);
             assert_eq!(h.engine.store().order("maker"), Some(&before));
+            if unknown && !amend_order {
+                h.answer_gone(
+                    "/papi/v1/um/order?",
+                    "orderId=3&",
+                    "BTCUSDT",
+                    ("3", "maker"),
+                    "CANCELED",
+                );
+                assert!(h.result(91).unwrap().is_ok(), "{:?}", h.result(91));
+                assert_eq!(h.engine.store().order("maker"), Some(&before));
+            }
             assert!(h.only_reconcile_reads());
             if amend_order || !unknown {
                 assert!(h.result(91).unwrap().is_err());
@@ -579,6 +590,15 @@ fn pm_cross_symbol_client_reuse_fences_the_captured_native_after_row_removal() {
             h.reply(cancel.id, 400, "", unknown);
             if let Some(cancel) = conditional {
                 h.reply(cancel.id, 400, "", unknown);
+            }
+            if !bulk {
+                h.answer_gone(
+                    "/papi/v1/um/order?",
+                    &format!("orderId={native}&"),
+                    symbol,
+                    (&native.to_string(), "maker"),
+                    "CANCELED",
+                );
             }
             assert!(h.result(command).unwrap().is_ok());
             h.message("/pm/ws", &new(symbol, "refresh", 102 + u64::from(round)));
@@ -1163,7 +1183,7 @@ fn cancel_named(h: &mut Harness, command: u32, id: &str, own_orders: bool) {
 
 /// An algo's own order the store holds no row of is cancelled by its named symbol
 /// (AGT-394): by Binance's order id on USD-M, by our client id on PM. Its ack proves
-/// the cancel, -2011 says it is no longer open, and no row is invented either way.
+/// the cancel, -2011 needs the order's own row (TEAL-1262), and no row is invented either way.
 #[test]
 fn an_own_order_never_listed_is_cancelled_by_its_named_symbol() {
     for (variant, id, named) in [
@@ -1193,6 +1213,14 @@ fn an_own_order_never_listed_is_cancelled_by_its_named_symbol() {
                 let read = h.take("/fapi/v1/order");
                 assert_eq!(read.method, Method::Get, "{}", read.url);
                 h.reply(read.id, 200, "", r#"{"orderId":31,"symbol":"BTCUSDT","status":"CANCELED","clientOrderId":"chaser-31","executedQty":"0","side":"BUY","positionSide":"BOTH","time":1}"#);
+            } else if unknown {
+                h.answer_gone(
+                    "/papi/v1/um/order?",
+                    named,
+                    "BTCUSDT",
+                    ("31", id),
+                    "CANCELED",
+                );
             }
             assert!(
                 h.result(120).unwrap().is_ok(),

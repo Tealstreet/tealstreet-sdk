@@ -76,6 +76,34 @@ impl Harness {
         );
         self.pump();
     }
+    /// The one status read of an order a cancel found gone (TEAL-1262).
+    fn take_gone_read(&mut self, id: &str) -> HttpRequest {
+        let index = self
+            .actions
+            .iter()
+            .position(
+                |a| matches!(a, Action::Http(r) if r.url.contains("/trade/get_order_detail?")),
+            )
+            .unwrap_or_else(|| panic!("no status read: {:?}", self.actions));
+        let Action::Http(request) = self.actions.remove(index) else {
+            unreachable!()
+        };
+        assert!(
+            request.url.ends_with(&format!("orderId={id}")),
+            "{}",
+            request.url
+        );
+        request
+    }
+    fn answer_gone(&mut self, id: &str, status: &str, filled: &str) {
+        let read = self.take_gone_read(id);
+        self.reply(
+            read.id,
+            &format!(
+                r#"{{"code":0,"data":{{"orderId":"{id}","symbol":"BTCUSDT","qty":"3","tradeQty":"{filled}","status":"{status}"}}}}"#
+            ),
+        );
+    }
     fn result(&self, command: u32) -> Option<Result<&String, &VenueError>> {
         self.actions.iter().rev().find_map(|a| match a {
             Action::Notice(safe_cex_engine::Notice::CommandDone { command: c, result })
@@ -251,6 +279,8 @@ fn a_dropped_row_the_venue_no_longer_has_ends_its_copy() {
     listed.cancel(7, "one");
     let request = listed.take_cancel();
     listed.reply(request.id, NOT_FOUND);
+    assert!(listed.result(7).is_none(), "held until the status");
+    listed.answer_gone("one", "CANCELED", "0");
     assert!(
         matches!(listed.result(7), Some(Ok(_))),
         "{:?}",
@@ -261,9 +291,76 @@ fn a_dropped_row_the_venue_no_longer_has_ends_its_copy() {
     h.cancel(7, "one");
     let request = h.take_cancel();
     h.reply(request.id, NOT_FOUND);
+    h.answer_gone("one", "CANCELED", "1");
     assert!(matches!(h.result(7), Some(Ok(_))), "{:?}", h.result(7));
     assert!(h.engine.store().lost_order("one").is_none());
     assert!(h.engine.store().order("one").is_none());
+}
+
+/// TEAL-1262: 20007 covers a fill too, so the order's own status decides.
+#[test]
+fn a_cancel_that_found_its_order_gone_says_what_the_status_proves() {
+    use safe_cex_engine::error::ErrorCause;
+    let whole = r#"{"code":20007,"msg":"Order not found"}"#;
+    for answer in [NOT_FOUND, whole] {
+        let mut h = ready().0;
+        h.cancel(7, "one");
+        let request = h.take_cancel();
+        h.reply(request.id, answer);
+        assert!(h.result(7).is_none(), "held until the status");
+        h.answer_gone("one", "FILLED", "3");
+        let error = h.failure(7);
+        assert_eq!(error.outcome, Some(Outcome::Rejected), "{answer}");
+        assert_eq!(error.cause_code, Some(ErrorCause::OrderGone));
+        assert!(
+            error.message.contains("already filled (3 of 3)"),
+            "{}",
+            error.message
+        );
+        assert_eq!(h.cancels(), 0, "never resent");
+    }
+}
+
+/// An entry's fill arms its legs on the position, so one named with it is not proven gone.
+#[test]
+fn a_leg_named_with_its_filled_entry_is_unknown() {
+    let mut h = ready().0;
+    h.command(Command::CancelOrders {
+        command: 7,
+        ids: vec!["one".into(), "one__sl".into()],
+    });
+    let request = h.take_cancel();
+    h.reply(request.id, NOT_FOUND);
+    h.answer_gone("one", "FILLED", "3");
+    h.answer_gone("one", "FILLED", "3");
+    assert!(h.result(7).is_none());
+    h.advance(5_000.0);
+    let error = h.failure(7);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(error.cause_code, None);
+}
+
+/// An open row or a failed read proves nothing: unknown at the bound.
+#[test]
+fn an_unread_status_is_unknown_and_says_to_check_fills() {
+    let mut h = ready().0;
+    h.cancel(7, "one");
+    let request = h.take_cancel();
+    h.reply(request.id, NOT_FOUND);
+    h.answer_gone("one", "PART_FILLED", "1");
+    h.advance(450.0);
+    let read = h.take_gone_read("one");
+    h.reply(read.id, r#"{"code":10001,"msg":"Network error"}"#);
+    assert!(h.result(7).is_none());
+    h.advance(5_000.0);
+    let error = h.failure(7);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(error.cause_code, None);
+    assert!(
+        error.message.contains("Check your fills"),
+        "{}",
+        error.message
+    );
 }
 
 /// An unknown cancel of a kept copy is never resent: the copy stays for the census.
@@ -419,6 +516,9 @@ fn dropped_tree_ends_on(answer: &str) -> Harness {
         body(&request)
     );
     h.reply(request.id, answer);
+    if answer == NOT_FOUND {
+        h.answer_gone("one", "CANCELED", "0");
+    }
     assert!(h.result(7).is_some());
     for id in TREE {
         assert!(ended(&h, id), "{id} still open");

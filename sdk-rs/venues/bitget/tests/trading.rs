@@ -770,6 +770,15 @@ fn uta_client_only_cancel_omits_native_id_and_strategy_absence_is_idempotent() {
         ids: vec!["stop".into()],
     });
     h.respond("/cancel-strategy-order",400,r#"{"code":"45001","msg":"Failed to stop the strategy because the corresponding strategy ID could not be found","data":null}"#);
+    assert!(
+        !h.done.iter().any(|(id, _)| *id == 2),
+        "held for its history"
+    );
+    h.respond(
+        "/api/v3/trade/history-strategy-orders?category=USDT-FUTURES&type=tpsl",
+        200,
+        r#"{"code":"00000","data":{"list":[{"orderId":"stop","symbol":"BTCUSDT","qty":"1","status":"cancelled"}],"cursor":"1"}}"#,
+    );
     assert!(h.done.last().unwrap().1.is_ok());
 }
 
@@ -1748,6 +1757,7 @@ fn a_symbol_cancel_finding_an_order_gone_succeeds() {
         200,
         r#"{"code":"25204","msg":"Order does not exist"}"#,
     );
+    h.answer_gone("ack-only", "canceled", "0");
     assert!(
         h.done.iter().any(|(id, r)| *id == 2 && r.is_ok()),
         "{:?}",

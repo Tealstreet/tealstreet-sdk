@@ -15,6 +15,9 @@ const BOTH_LEGS: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"B
 const ATTACHED: &str = r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"13","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"59000","state":"live","tpTriggerPrice":"65000"}]}"#;
 const NOT_EXISTS: &str = r#"{"code":"1","data":[{"orderId":"12","code":"1000","msg":"Cancel failed as the order has been filled, triggered, canceled or does not exist"}]}"#;
 
+const ORDER_12_CANCELED: &str = r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","size":"10","filledSize":"0"}}"#;
+const ORDER_13_CANCELED: &str = r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"13","state":"canceled","size":"10","filledSize":"0"}}"#;
+
 fn cancel(h: &mut Harness, command: u32, ids: &[&str]) {
     h.handle(
         h.now.max(1.0) + 1.0,
@@ -221,22 +224,75 @@ fn attached_dropped() -> Harness {
     drop_listed(attached_listed(), &["13", "13__take_profit"])
 }
 
-/// BloFin's "does not exist" proves the order already ended: the copy goes and the
-/// cancel answers exactly as a listed row's does.
+/// BloFin's "does not exist" proves only that the order ended: the copy goes and the
+/// cancel answers from the order's own status, exactly as a listed row's does.
 #[test]
 fn a_dropped_row_the_venue_no_longer_has_ends_its_copy() {
     let mut row = listed(&[LIMIT]);
     row.actions.clear();
     cancel(&mut row, 7, &["12"]);
     row.reply("cancel-batch-orders", NOT_EXISTS);
+    row.reply("order-detail", ORDER_12_CANCELED);
     let listed_answer = answer(&row, 7);
 
     let mut h = dropped(&[LIMIT], &["12"]);
     cancel(&mut h, 7, &["12"]);
     h.reply("cancel-batch-orders", NOT_EXISTS);
+    h.reply("order-detail", ORDER_12_CANCELED);
     assert_eq!(answer(&h, 7), listed_answer);
     assert!(h.e.store().lost_order("12").is_none());
     assert!(h.e.store().order("12").is_none());
+}
+
+/// TEAL-1262: BloFin's one text covers a fill too, so the order's own status decides.
+#[test]
+fn a_cancel_that_found_its_order_gone_says_what_the_status_proves() {
+    let mut h = listed(&[LIMIT]);
+    cancel(&mut h, 7, &["12"]);
+    h.reply("cancel-batch-orders", NOT_EXISTS);
+    h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"filled","size":"10","filledSize":"10"}}"#);
+    let error = failure(&h, 7);
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::error::ErrorCause::OrderGone)
+    );
+    assert!(
+        error.message.contains("already filled"),
+        "{}",
+        error.message
+    );
+    assert_eq!(cancels(&h), 1, "never resent: {:?}", h.requests);
+}
+
+/// An open row, a failed read or silence proves nothing: unknown at the bound.
+#[test]
+fn an_unread_status_is_unknown_and_says_to_check_fills() {
+    let mut h = listed(&[LIMIT]);
+    cancel(&mut h, 7, &["12"]);
+    h.reply("cancel-batch-orders", NOT_EXISTS);
+    h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"live","size":"10","filledSize":"0"}}"#);
+    let until = h.now + 5_000.0;
+    let timers: Vec<_> = h
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms <= until => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .collect();
+    for (timer, at) in timers {
+        h.handle(at.max(h.now), Event::TimerFired { timer });
+        h.collect();
+    }
+    let error = failure(&h, 7);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(error.cause_code, None);
+    assert!(
+        error.message.contains("Check your fills"),
+        "{}",
+        error.message
+    );
 }
 
 /// An unknown cancel of a kept copy is never resent: the copy stays for the census.
@@ -633,6 +689,11 @@ fn acknowledged_pair_ends_both(reply: &str, ids: [&str; 2]) {
     assert_eq!(payload.as_array().map(Vec::len), Some(1), "{payload}");
     assert_eq!(payload[0]["orderId"], "13", "{payload}");
     h.respond(request, reply);
+    if reply == ENTRY_13_GONE {
+        for _ in ids {
+            h.reply("order-detail", ORDER_13_CANCELED);
+        }
+    }
     assert!(answer(&h, 7).is_ok(), "{ids:?}: {:?}", answer(&h, 7));
     assert_eq!(cancels(&h), 1, "{ids:?}: {:?}", h.requests);
     assert_ended(&h, "13");

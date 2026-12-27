@@ -3,6 +3,7 @@ use safe_cex_engine::ControlFrame;
 mod account;
 mod codes;
 mod error;
+mod gone_order;
 mod history;
 mod recovery;
 #[cfg(test)]
@@ -75,6 +76,7 @@ pub enum Pending {
         position_id: String,
         custody: Option<account::ReadCustody>,
     },
+    GoneOrder(gone_order::Read),
 }
 impl Pending {
     pub(crate) fn with_custody(self, custody: account::ReadCustody) -> Self {
@@ -98,12 +100,17 @@ impl Pending {
                 position_id,
                 custody: Some(custody),
             },
+            Self::GoneOrder(mut read) => {
+                read.custody = Some(custody);
+                Self::GoneOrder(read)
+            }
             other => other,
         }
     }
     fn custody(&self) -> Option<&account::ReadCustody> {
         match self {
             Self::Private(read) => read.custody.as_ref(),
+            Self::GoneOrder(read) => read.custody.as_ref(),
             Self::SymbolSettings { custody, .. } | Self::PositionFills { custody, .. } => {
                 custody.as_ref()
             }
@@ -115,6 +122,7 @@ impl Pending {
     pub(crate) fn release(&mut self, cx: &mut Cx<'_, Pending>) {
         let custody = match self {
             Self::Private(read) => &mut read.custody,
+            Self::GoneOrder(read) => &mut read.custody,
             Self::SymbolSettings { custody, .. } | Self::PositionFills { custody, .. } => custody,
             _ => return,
         };
@@ -853,6 +861,10 @@ impl Venue for BitunixFutures {
                 self.position_fills_answer(cx, &position_id, Some(&response));
                 return;
             }
+            Pending::GoneOrder(read) => {
+                self.gone_order_settled(cx, read, Some(&response));
+                return;
+            }
             other => other,
         };
         match &pending {
@@ -980,6 +992,10 @@ impl Venue for BitunixFutures {
                 self.position_fills_answer(cx, &position_id, Some(&response));
                 return;
             }
+            Pending::GoneOrder(read) => {
+                self.gone_order_settled(cx, read, Some(&response));
+                return;
+            }
             pending => pending,
         };
         if matches!(pending, Pending::Markets { .. } | Pending::Tickers { .. }) {
@@ -1032,6 +1048,10 @@ impl Venue for BitunixFutures {
                 self.position_fills_answer(cx, &position_id, Some(&response));
                 return;
             }
+            Pending::GoneOrder(read) => {
+                self.gone_order_settled(cx, read, Some(&response));
+                return;
+            }
             pending => pending,
         };
         if matches!(pending, Pending::Markets { .. } | Pending::Tickers { .. }) {
@@ -1048,6 +1068,13 @@ impl Venue for BitunixFutures {
                 VenueError::new(error).kind(ErrorKind::Internal),
             );
         }
+    }
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.gone_order_get(cx, read);
     }
     fn read_root_retired(
         &mut self,
@@ -1100,6 +1127,7 @@ impl Venue for BitunixFutures {
             Pending::PositionFills { position_id, .. } => {
                 self.position_fills_answer(cx, &position_id, None)
             }
+            Pending::GoneOrder(read) => self.gone_order_settled(cx, read, None),
             pending @ (Pending::Markets { .. } | Pending::Tickers { .. }) => {
                 let failure = classify::read(&codes::BITUNIX, Released::Transport, None, error);
                 self.public_read_failed(cx, pending, failure, 0.0);

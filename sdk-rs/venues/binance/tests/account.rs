@@ -2527,9 +2527,16 @@ fn review_b_d_a_partly_filled_lost_rows_cancel_answered_unknown_order_forgets_it
         "",
         r#"{"code":-2011,"msg":"Unknown order sent."}"#,
     );
+    h.answer_gone(
+        "/fapi/v1/order?",
+        "orderId=8389765519993909000",
+        "BTCUSDT",
+        ("8389765519993909000", "abc"),
+        "CANCELED",
+    );
     assert!(
         h.result(76).is_some_and(|result| result.is_ok()),
-        "-2011 is reported as a cancel success"
+        "-2011 and a cancelled status are a cancel success"
     );
     let kept = h.engine.store().lost_order("8389765519993909000").cloned();
     assert!(

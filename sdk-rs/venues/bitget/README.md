@@ -179,6 +179,12 @@ and would reach the regular batch, so they stay unsent and kept, named or swept.
 placement already reached by a listed or kept row under its native, parent or
 client id is not sent again, and a "does not exist" for an order the same command
 already confirmed cancelled is done.
+
+**Already gone.** Wherever "does not exist" ends an order above, a plain cancel succeeds only once the
+order's own row says cancelled (TEAL-1262, `src/gone_order.rs`): `order/detail` or UTA `order-info` for a
+regular order, `orders-plan-history` for a Classic plan, `history-strategy-orders` (its newest 100) for a
+UTA strategy. A plan that left the pending list after an empty cancel answer is read the same way: it may
+have fired. Bitget's per-order "does not exist" for a listed row stays a refusal. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
 An id with no row, acknowledgement or kept copy is still refused NotSent and
 never guessed onto a symbol: "Open orders are still loading" while the store's
 orders are unloaded, otherwise "isn’t among your open orders".

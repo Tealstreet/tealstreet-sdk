@@ -6,6 +6,7 @@ pub use repair::RepairRequest;
 use safe_cex_engine::Level;
 use safe_cex_engine::classify::{CodeTable, Key, Native, NativeCode, Row, Verdict, WriteFact};
 use safe_cex_engine::credential_selection::CredentialRole;
+use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
     CancelOrderRef, MarginType, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide,
@@ -27,6 +28,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) gone: crate::gone_order::GoneSymbols,
     /// The venue answered the current write with a code.
     answered: bool,
     acknowledged: HashMap<String, Order>,
@@ -419,6 +421,9 @@ enum Call {
     Cancel {
         before: Vec<Order>,
         ids: Vec<String>,
+        /// The caller's own ids behind `ids`: an attached leg is cancelled as its order.
+        named: Vec<String>,
+        symbol: String,
     },
     /// A plain limit's native price move; the order keeps its id.
     Amend {
@@ -699,7 +704,7 @@ pub(crate) fn valid_client(id: &str) -> bool {
 }
 /// A row's id until its placement is answered: no venue call can name it.
 const CREATING_PREFIX: &str = "__phemex_creating_";
-fn native(id: &str) -> Result<&str, String> {
+pub(crate) fn native(id: &str) -> Result<&str, String> {
     if id.starts_with(CREATING_PREFIX) {
         return Err(
             "This Phemex order is still being placed. Try again once it has a venue order ID, or use Cancel All, which waits for it"
@@ -1066,6 +1071,7 @@ impl PhemexPerpetuals {
     ) -> Result<VecDeque<Step>, String> {
         let mut groups: Vec<(String, String, Vec<String>)> = Vec::new();
         let mut seen = HashSet::new();
+        let named: Vec<String> = orders.iter().map(|(id, _)| id.clone()).collect();
         for (id, named_symbol) in orders {
             let base = native(&id)?.to_owned();
             if !seen.insert(base.clone()) {
@@ -1186,6 +1192,12 @@ impl PhemexPerpetuals {
                     call: Call::Cancel {
                         before,
                         ids: chunk.to_vec(),
+                        named: named
+                            .iter()
+                            .filter(|id| native(id).is_ok_and(|id| chunk.iter().any(|x| x == id)))
+                            .cloned()
+                            .collect(),
+                        symbol: symbol.clone(),
                     },
                     replacement: None,
                 });
@@ -2634,10 +2646,11 @@ impl PhemexPerpetuals {
             }
             let code = env.code.ok_or("Phemex’s reply couldn’t be read")?;
             if code == ORDER_NOT_FOUND
-                && let Call::Cancel { before, ids } = &request.call
+                && let Call::Cancel { before, ids, .. } = &request.call
             {
                 let ack = gone_ack(ids);
                 known_effects = true;
+                self.note_gone(cx, &request, &ack);
                 self.apply_cancel_ack(cx, before, &ack);
                 return Ok(());
             }
@@ -2816,7 +2829,7 @@ impl PhemexPerpetuals {
                     );
                     job.ids.push(identity.order_id);
                 }
-                Call::Cancel { before, ids } => {
+                Call::Cancel { before, ids, .. } => {
                     // A socket frame may beat this ack: apply_cancel_ack only moves
                     // orders still Canceling, so the newer state stands.
                     let raw = env
@@ -2825,6 +2838,7 @@ impl PhemexPerpetuals {
                         .ok_or("Phemex missing cancel acknowledgement")?;
                     let ack = decode_cancel_ack(raw.get(), ids)?;
                     known_effects = !ack.accepted.is_empty();
+                    self.note_gone(cx, &request, &ack);
                     self.apply_cancel_ack(cx, before, &ack);
                     if let Some(error) = ack.problem {
                         return Err(error);
@@ -3314,6 +3328,22 @@ impl PhemexPerpetuals {
             None => cx.fail_plan(&job.plan, error),
         };
         self.orders_reconcile(cx);
+    }
+
+    /// The engine keeps a plain cancel open until each of these orders proves how it ended.
+    fn note_gone(&mut self, cx: &mut Cx<'_, Pending>, request: &Request, ack: &CancelAck) {
+        let (Some(command), Call::Cancel { named, symbol, .. }) = (request.command, &request.call)
+        else {
+            return;
+        };
+        for id in named {
+            let Ok(order) = native(id) else { continue };
+            let filled = ack.finalized.get(order) == Some(&OrderStatus::Closed);
+            if filled || ack.gone.contains(order) {
+                let end = filled.then_some(OrderEnd::Filled(None));
+                self.cancel_found_gone(cx, command, id, symbol, end);
+            }
+        }
     }
 
     fn apply_cancel_ack(&mut self, cx: &mut Cx<'_, Pending>, before: &[Order], ack: &CancelAck) {

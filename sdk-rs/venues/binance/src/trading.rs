@@ -12,6 +12,8 @@ use safe_cex_engine::classify::{
     CodeTable, Intent, Key, Native, NativeCode, Row, Verdict, WriteFact,
 };
 use safe_cex_engine::credential_selection::CredentialRole;
+use safe_cex_engine::error::{GONE_ORDER_TEXT, closed_unconfirmed};
+use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::json::{ArrayAt, ArraySplitter, ItemCheck};
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
@@ -992,10 +994,10 @@ struct Amendment {
 }
 
 #[derive(Clone)]
-struct CancelTarget {
-    id: String,
-    symbol: String,
-    native: Option<u64>,
+pub(crate) struct CancelTarget {
+    pub(crate) id: String,
+    pub(crate) symbol: String,
+    pub(crate) native: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -1027,6 +1029,7 @@ pub struct TradingState {
     jobs: HashMap<CommandId, Job>,
     mutation_epoch: u64,
     uncertain_modifies: VecDeque<(CommandId, ModifyIntent)>,
+    pub(crate) gone: crate::gone_order::GoneTargets,
     /// Fills reported for linked orders, kept past their command (TEAL-178).
     reported_fills: ReportedFills,
     /// While an amendment plans its replacement: the original row's hedge side.
@@ -2270,6 +2273,8 @@ impl BinanceFutures {
         let mut evidence_ids = Vec::new();
         let mut reported_rows = Vec::new();
         let mut known_cancel_effects = false;
+        // Not open, by an answer that doesn't say whether it filled (TEAL-1262).
+        let mut found_gone = false;
         let mut restore_planned = false;
         // A modify answer that moved the order, or one that proves it ended instead.
         let mut modified = None;
@@ -2458,9 +2463,15 @@ impl BinanceFutures {
                 },
                 Ok(body),
             ) => match proof {
-                Some(proof) => {
-                    self.confirm_cancel(cx, proof, body, &mut known_cancel_effects, &mut unproven)
-                }
+                Some(proof) => self.confirm_cancel(
+                    cx,
+                    command,
+                    proof,
+                    body,
+                    &mut known_cancel_effects,
+                    &mut unproven,
+                    &mut found_gone,
+                ),
                 None => {
                     self.mark_canceled(cx, &canceled);
                     None
@@ -2496,6 +2507,14 @@ impl BinanceFutures {
                 } else {
                     if let Some(proof) = &proof {
                         self.note_unknown_cancel_proof(cx, proof);
+                    }
+                    // A cascade's own leg is no order the caller named.
+                    if let Some(CancelProof::One(target) | CancelProof::Algo(target)) = &proof
+                        && leg.is_none()
+                    {
+                        let algo = matches!(proof, Some(CancelProof::Algo(_)));
+                        self.cancel_found_gone(cx, command, target, algo, None);
+                        found_gone = true;
                     }
                     match proof {
                         Some(CancelProof::One(target)) => {
@@ -2874,6 +2893,10 @@ impl BinanceFutures {
                     }
                     Some(error) => ElementResult::Unknown {
                         error: Box::new(error.clone()),
+                    },
+                    // Seen only when the command failed over another order.
+                    None if found_gone => ElementResult::Unknown {
+                        error: Box::new(closed_unconfirmed("", GONE_ORDER_TEXT, false)),
                     },
                     None => match &reporting_call {
                         Call::Cancel { ids, .. } => ElementResult::Applied {
@@ -3376,6 +3399,16 @@ impl BinanceFutures {
         }
         match request.call {
             Call::CascadeEntry(index) => {
+                // Read here already: the gone entry's cancel needs no second read.
+                let entry = &job.cascade[index];
+                let read = CancelTarget {
+                    id: entry.entry.clone(),
+                    symbol: entry.symbol.clone(),
+                    native: self.entry_native(entry),
+                };
+                if let Some(end) = body.as_ref().ok().and_then(|b| self.order_end(b, &read)) {
+                    cx.cancel_found_gone(request.command, &read.id, Some(end));
+                }
                 let cascade = &job.cascade[index];
                 let decided = body.map_err(|(_, message)| message).and_then(|body| {
                     let row = serde_json::from_str::<EntryRow>(body)
@@ -6658,18 +6691,43 @@ impl BinanceFutures {
         current
     }
 
+    /// An accepted cancel whose own row says it filled cancelled nothing.
+    fn cancel_ack_filled(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        target: &CancelTarget,
+        ack: &CancelAck,
+    ) -> bool {
+        let filled = ack.status == "FILLED";
+        if filled {
+            // COIN-M and Options count contracts, so the message leaves the amounts out.
+            let end = match cancel_quantities(ack) {
+                Some((amount, filled)) if !self.is_inverse() && !self.is_options() => {
+                    OrderEnd::filled(filled, amount)
+                }
+                _ => OrderEnd::Filled(None),
+            };
+            self.cancel_found_gone(cx, command, target, false, Some(end));
+        }
+        filled
+    }
+
     fn remember_cancel_all_row(&mut self, cx: &mut Cx<'_, Pending>, target: &CancelTarget) {
         let current = self.cancel_target_is_current(cx, target, false);
         self.observe_captured_cancel(cx, target, false, current);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn confirm_cancel(
         &mut self,
         cx: &mut Cx<'_, Pending>,
+        command: CommandId,
         proof: CancelProof,
         body: &str,
         known_effects: &mut bool,
         unproven: &mut bool,
+        found_gone: &mut bool,
     ) -> Option<(i64, String)> {
         let invalid = || {
             Some((
@@ -6693,6 +6751,7 @@ impl BinanceFutures {
                 if !self.apply_cancel_ack(cx, &target, &ack) && !stand_in {
                     return invalid();
                 }
+                *found_gone |= self.cancel_ack_filled(cx, command, &target, &ack);
             }
             CancelProof::Algo(target) => {
                 #[derive(serde::Deserialize)]
@@ -6762,6 +6821,7 @@ impl BinanceFutures {
                             }
                             if self.apply_cancel_ack(cx, target, &ack) {
                                 *known_effects = true;
+                                *found_gone |= self.cancel_ack_filled(cx, command, target, &ack);
                             } else {
                                 *unproven = true;
                                 error.get_or_insert_with(|| invalid().unwrap());
@@ -6787,6 +6847,10 @@ impl BinanceFutures {
                         .filter(|target| target.native.is_none_or(|native| !seen.contains(&native)))
                         .collect();
                     self.note_unknown_cancel_targets(cx, &gone, false);
+                    for target in &gone {
+                        self.cancel_found_gone(cx, command, target, false, None);
+                    }
+                    *found_gone = true;
                     self.mark_captured_canceled(cx, &gone, false);
                 }
                 return error;

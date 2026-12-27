@@ -68,8 +68,8 @@ fn a_dropped_open_limit_is_cancelled_on_its_own_symbol() {
     assert!(h.engine.store().lost_order("1").is_none());
 }
 
-/// Bitget's "does not exist" proves the order already ended: the kept copy goes, and
-/// the cancel answers as done, as it does for a listed row (`25204`).
+/// Bitget's "does not exist" proves only that the order ended: the kept copy goes, and
+/// the cancel answers as its status says, as it does for a listed row (`25204`).
 #[test]
 fn a_dropped_row_the_venue_no_longer_has_ends_quietly() {
     {
@@ -80,6 +80,11 @@ fn a_dropped_row_the_venue_no_longer_has_ends_quietly() {
         cancel(&mut h, 7, "1");
         let request = h.take("/batch-cancel-orders");
         h.reply(request.id, 200, reply);
+        assert!(
+            !h.done.iter().any(|(id, _)| *id == 7),
+            "held for the status"
+        );
+        h.answer_gone("1", "canceled", "0");
         assert!(
             h.done.iter().any(|(id, r)| *id == 7 && r.is_ok()),
             "{reply}: {:?}",
@@ -583,6 +588,9 @@ fn assert_dropped_entry_cancel_ends_its_kept_legs(reply: &str) {
     cancel(&mut h, 7, "1");
     let request = take_entry_cancel(&mut h);
     h.reply(request, 200, reply);
+    if reply == GONE {
+        h.answer_gone("1", "canceled", "0");
+    }
     assert!(
         h.done.iter().any(|(id, r)| *id == 7 && r.is_ok()),
         "{reply}: {:?}",
@@ -604,6 +612,89 @@ fn an_already_gone_dropped_entry_ends_its_kept_preset_legs() {
     assert_dropped_entry_cancel_ends_its_kept_legs(GONE);
 }
 
+/// TEAL-1262: 25204 covers a fill too, so the order's own status decides.
+#[test]
+fn a_cancel_that_found_its_order_gone_says_what_the_status_proves() {
+    let mut h = Harness::classic();
+    h.requests.clear();
+    cancel(&mut h, 7, "1");
+    let request = take_entry_cancel(&mut h);
+    h.reply(request, 200, GONE);
+    h.answer_gone("1", "filled", "1");
+    let error = failure(&h);
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::error::ErrorCause::OrderGone)
+    );
+    assert!(
+        error.message.contains("already filled (1 of 1)"),
+        "{}",
+        error.message
+    );
+    assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+}
+
+/// A Cancel All that swept in a kept copy cannot say it cancelled one that filled.
+#[test]
+fn a_symbol_cancel_whose_dropped_row_had_filled_is_unknown() {
+    let mut h = listed_beside_dropped();
+    h.command(Command::CancelSymbolOrders {
+        command: 82,
+        symbol: "BTCUSDT".into(),
+    });
+    let request = h.take("/batch-cancel-orders");
+    h.reply(
+        request.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[{"orderId":"1"}],"failureList":[{"orderId":"2","errorCode":"40768","errorMsg":"Order does not exist"}]}}"#,
+    );
+    h.answer_gone("2", "filled", "1");
+    let error = failure(&h);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert!(
+        error.message.contains("already filled"),
+        "{}",
+        error.message
+    );
+}
+
+/// An open row or a failed read proves nothing: unknown at the bound.
+#[test]
+fn an_unread_status_is_unknown_and_says_to_check_fills() {
+    let mut h = Harness::classic();
+    h.requests.clear();
+    cancel(&mut h, 7, "1");
+    let request = take_entry_cancel(&mut h);
+    h.reply(request, 200, GONE);
+    h.answer_gone("1", "live", "0");
+    let until = h.now + 5_000.0;
+    while !h.done.iter().any(|(id, _)| *id == 7) {
+        if h.requests.iter().any(|r| r.url.contains("/order/detail?")) {
+            h.respond("/order/detail?", 503, "unavailable");
+            continue;
+        }
+        let (timer, at) = h
+            .timers
+            .iter()
+            .copied()
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("a bounded wait");
+        assert!(at <= until, "the wait is bounded");
+        h.timers.retain(|(held, _)| *held != timer);
+        h.now = h.now.max(at);
+        h.event(safe_cex_engine::Event::TimerFired { timer });
+    }
+    let error = failure(&h);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(error.cause_code, None);
+    assert!(
+        error.message.contains("Check your fills"),
+        "{}",
+        error.message
+    );
+}
+
 /// Naming the entry and its legs still sends one cancel for the shared native id.
 #[test]
 fn a_dropped_entry_named_with_its_legs_is_cancelled_once() {
@@ -612,6 +703,11 @@ fn a_dropped_entry_named_with_its_legs_is_cancelled_once() {
         cancel_ids(&mut h, 7, &PRESET_TREE);
         let request = take_entry_cancel(&mut h);
         h.reply(request, 200, reply);
+        if reply == GONE {
+            for _ in PRESET_TREE {
+                h.answer_gone("1", "canceled", "0");
+            }
+        }
         assert!(
             h.done.iter().any(|(id, r)| *id == 7 && r.is_ok()),
             "{reply}"
@@ -651,6 +747,9 @@ fn a_listed_entrys_cancel_ends_its_listed_preset_legs() {
         cancel(&mut h, 7, "1");
         let request = take_entry_cancel(&mut h);
         h.reply(request, 200, reply);
+        if reply == GONE {
+            h.answer_gone("1", "canceled", "0");
+        }
         assert!(
             h.done.iter().any(|(id, r)| *id == 7 && r.is_ok()),
             "{reply}"
@@ -932,6 +1031,17 @@ fn a_stale_dropped_plan_ends_quietly_in_a_symbol_cancel() {
         200,
         r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"target","errorMsg":"notExistend"}]}}"#,
     );
+    let read = h.take("/api/v2/mix/order/orders-plan-history?");
+    assert!(
+        read.url.contains("planType=profit_loss") && read.url.ends_with("orderId=target"),
+        "{}",
+        read.url
+    );
+    h.reply(
+        read.id,
+        200,
+        r#"{"code":"00000","data":{"entrustedList":[{"orderId":"target","planType":"pos_loss","planStatus":"cancelled"}],"endId":"target"}}"#,
+    );
     assert!(
         h.done.iter().any(|(id, r)| *id == 80 && r.is_ok()),
         "{:?}",
@@ -985,6 +1095,7 @@ fn a_stale_dropped_row_in_a_listed_batch_ends_quietly() {
         );
         let reply = serde_json::json!({"code":"00000","data":{"successList":[{"orderId":"1"}],"failureList":[{"orderId":"2","errorCode":code,"errorMsg":message}]}});
         h.reply(request.id, 200, &reply.to_string());
+        h.answer_gone("2", "canceled", "0");
         assert!(
             h.done.iter().any(|(id, r)| *id == 82 && r.is_ok()),
             "{code}: {:?}",
@@ -1145,6 +1256,11 @@ fn uta_a_stale_dropped_row_ends_quietly_in_a_symbol_cancel() {
         }
         let symbol = h.take("/api/v3/trade/cancel-symbol-order");
         h.reply(symbol.id, 200, r#"{"code":"00000","data":{"list":[]}}"#);
+        h.respond(
+            "/api/v3/trade/order-info?orderId=2",
+            200,
+            r#"{"code":"00000","data":{"orderId":"2","qty":"1","cumExecQty":"0","orderStatus":"cancelled"}}"#,
+        );
         assert!(
             h.done.iter().any(|(id, r)| *id == 95 && r.is_ok()),
             "{:?}",

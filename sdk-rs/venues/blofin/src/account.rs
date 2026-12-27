@@ -321,6 +321,12 @@ pub struct Leverage {
     positions_revision: u64,
 }
 pub enum Request {
+    /// How an order a cancel found gone ended (`Venue::read_gone_order`).
+    GoneOrder {
+        token: u64,
+        family: u8,
+        id: String,
+    },
     Margin {
         revision: u64,
     },
@@ -658,7 +664,7 @@ impl Blofin {
     /// One Background read per account leg, signed by the #2084 recipe; the
     /// native revision checks stay the join. A refused selection, admission or
     /// queue settles the leg through `account_failed` before any send.
-    fn private_read(
+    pub(crate) fn private_read(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         path: &str,
@@ -1723,6 +1729,10 @@ impl Blofin {
         }
         self.account.auth_failures = 0;
         match request {
+            Request::GoneOrder { token, family, id } => {
+                let end = crate::gone_order::order_end(response.body, family, &id);
+                cx.gone_order_read(token, end);
+            }
             Request::Margin { revision } => {
                 if let Ok(Data { data: m }) =
                     serde_json::from_str::<Data<ModeRow<'_>>>(response.body)
@@ -2229,6 +2239,7 @@ impl Blofin {
                 self.account.fresh_positions.failed(cx, 0, read, &fresh);
                 self.read_fresh_positions_again(cx, read);
             }
+            Request::GoneOrder { token, .. } => return cx.gone_order_read(token, None),
             Request::Margin { .. } => self.setting_unsettled(cx, StartupRead::Margin),
             Request::Mode { .. } => self.setting_unsettled(cx, StartupRead::Mode),
         }
@@ -2942,6 +2953,7 @@ impl Request {
             Self::Positions { .. } => S::BALANCE.union(S::POSITIONS),
             Self::Orders { .. } => S::ORDERS,
             Self::Margin { .. } | Self::Mode { .. } => S::ACCOUNT,
+            Self::GoneOrder { .. } => S::NONE,
         }
     }
 }
