@@ -1403,7 +1403,10 @@ Router time is not on this line: the box sees a frame only once the router has
 forwarded it. `/health` `typedOutcomes` counts every typed `order.outcome` and
 `order.actionOutcome` this process handed to a live output (`settled`) and
 those that were `unknown`; the box-wide unknown rate is their ratio since
-`bootId` changed. Box Slack alerting stays deferred, so nothing alerts on it yet.
+`bootId` changed. A chase or TWAP start or edit handed to its job still reads
+`unknown` on the wire (its job reports the outcome), but counts as `dispatched`,
+never `unknown`; an algo receipt that was interrupted, expired or found no host
+stays `unknown` (TEAL-1265). Box Slack alerting stays deferred, so nothing alerts on it yet.
 
 ## Accounts and runtime (fe7lgm)
 
@@ -1609,7 +1612,11 @@ Account construction, from `init`:
 2. Build options JSON for `safe_cex_venues::build_with_signer`:
    - credential refs only;
    - the remote signer's `options_json` (`remoteSigning: true`, `payloadSigner: false`);
-   - `hyperliquidBuilder` validated as in `server.ts`;
+   - `hyperliquidBuilder` with a whole, non-negative fee; an explicit 0 stays 0, and an
+     unusable one is dropped so the engine uses its default (TEAL-927). The account
+     fingerprint leaves out a builder that is the engine's own default (wallet and fee), so an
+     init that names it and one that names none join the same account (TEAL-965). An explicit 0,
+     another fee or another wallet still differs;
    - on OKX venues (`okx`, `okxeu`, `okxdemo`, `okxeudemo`) of a private account, the init's
      optional `okxBrokerId` becomes `extra.okxBrokerId` only when it is 1-16 ASCII
      alphanumerics (a valid OKX `tag`). Anything else, including a non-string, is dropped
@@ -2335,6 +2342,14 @@ server by its `callMethod` name, using the same list as LOCAL
   probe and resident; client endpoint JSON and browser overrides are never used.
   Native Bybit-shaped private HMAC startup proves the exact `hyrotrader` name.
   Testnet remains unsupported, with no Bybit origin fallback or network I/O.
+- Tealstreet Demo (`paper`, TEAL-594) runs COSIGNED and DELEGATED like any Bybit-shaped
+  account. Its REST and private socket origins are compiled into the venue
+  (`Variant::Paper`), so a demo key reaches only the paper service, and no other venue
+  resolves to that origin. `routing_plan` ignores the account's saved proxy, tunnel and
+  relay flags, and a testnet flag refuses. It sends no broker header and reads no
+  identity, income or closed-PnL. Its credential scope is its own, apart from Bybit's.
+  A stop or attached leg sends no caller ID, as on Bybit (`bybit_protection`).
+  Its native private startup proves the exact `paper` name.
 
 ## Not in v1 (after cutover)
 
