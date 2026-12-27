@@ -17,7 +17,13 @@ You also need the address of an exchange server and an access token it accepts.
 Connect a Hyperliquid account and place a limit order:
 
 ```ts
-import { type BaseExchange, createCosignedClient, OrderSide, OrderType } from '@tealstreet/cosigned-client';
+import {
+  type BaseExchange,
+  createCosignedClient,
+  OrderSide,
+  OrderType,
+  type PartialFill,
+} from '@tealstreet/cosigned-client';
 import { hyperliquid } from '@tealstreet/cosigned-client/hyperliquid';
 
 export async function connect(server: {
@@ -42,6 +48,10 @@ export async function connect(server: {
   });
   if (keyUnchecked) console.warn(keyUnchecked);
   exchange.on('error', (message: string) => console.error(message));
+  exchange.on('warning', (message: string, partialFill?: PartialFill) => {
+    if (partialFill) console.warn(`${partialFill.symbol}: ${partialFill.filled} of ${partialFill.amount} filled`);
+    else console.warn(message);
+  });
   await ready; // the server's first snapshot is in exchange.store
   return { client, exchange };
 }
@@ -80,6 +90,25 @@ export async function buyLimit(exchange: BaseExchange, symbol: string, amount: n
   every order in the report's `open`: it may still rest on the exchange. Removed while disconnected,
   the report says `unknown`, and those orders may still rest too.
 - The newest client to register an account signs for it.
+
+## When an order fills only partly
+
+A market order fills what it can within 5% of the current price, and Hyperliquid cancels the rest. The
+`warning` event then has a second argument, `partialFill`, beside its message:
+
+| Field     | Value                                |
+| --------- | ------------------------------------ |
+| `orderId` | the order's id, as in `placeOrder`   |
+| `symbol`  | the market                           |
+| `side`    | `'buy'` or `'sell'`                  |
+| `amount`  | the size asked for                   |
+| `filled`  | the part of `amount` that was filled |
+
+- Read these instead of the message, whose wording may change.
+- Every other warning is its message alone, so `partialFill` is absent. Show the message then.
+- The warning comes before `placeOrder` resolves, so its `orderId` can be one your code hasn't been
+  given yet.
+- Orders of an algo that the server runs are reported the same way.
 
 ## When it can't connect
 

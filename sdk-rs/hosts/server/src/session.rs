@@ -4222,7 +4222,14 @@ fn notice_to_msg(
                 };
                 let _ = out.send(envelope::msg(name, "error", data));
             } else if notice["code"] == "order.partially_filled" {
-                let _ = out.send(envelope::msg(name, "warning", json!([notice["message"]])));
+                // Only the fill's own notice has numbers; the others with this code are text alone.
+                let fields = &notice["fields"];
+                let data = if fields.get("filled").is_some() {
+                    json!([notice["message"], fields])
+                } else {
+                    json!([notice["message"]])
+                };
+                let _ = out.send(envelope::msg(name, "warning", data));
             }
         }
         ("deactivate", _) => {

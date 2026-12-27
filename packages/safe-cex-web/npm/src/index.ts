@@ -88,4 +88,4 @@ export { TokenRefusedError } from '../../src/cosigned/accessTokens';
 export type { HostSignRefusalReport } from '../../src/cosigned/signRefusal';
 export { ExchangeError };
 export { OrderSide, OrderStatus, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
-export type { Balance, Market, Order, Position, Ticker } from '@tealstreet/safe-cex/src/types';
+export type { Balance, Market, Order, PartialFill, Position, Ticker } from '@tealstreet/safe-cex/src/types';
