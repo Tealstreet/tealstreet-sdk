@@ -410,19 +410,28 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Require every NX part
+        # Only the values read here: step env is printed in the public log.
         env:
-          PARTS: ${{ toJSON(needs) }}
+          SOURCE: ${{ needs.base.outputs.wasm-source }}
+          SUFFIX: ${{ needs.base.outputs.suffix }}
+          RESULT_base: ${{ needs.base.result }}
+          RESULT_wasm: ${{ needs.wasm.result }}
+          RESULT_static: ${{ needs.static.result }}
+          RESULT_risk: ${{ needs.risk.result }}
+          RESULT_tests: ${{ needs.tests.result }}
+          RESULT_web_tests: ${{ needs.web-tests.result }}
+          RESULT_build: ${{ needs.build.result }}
         run: |
-          part() { jq -r --arg name "$1" "$2" <<<"$PARTS"; }
-          source=$(part base '.[$name].outputs["wasm-source"] // ""')
-          suffix=$(part base '.[$name].outputs.suffix // ""')
+          source=$SOURCE
+          suffix=$SUFFIX
           wasm=skipped
           [ "$source" != shared ] || wasm=success
           web=skipped
           [ -n "$suffix" ] || web=success
           failed=0
           while read -r name expected; do
-            result=$(part "$name" '.[$name].result // "missing"')
+            var="RESULT_${name//-/_}"
+            result=${!var:-missing}
             printf 'NX part %s: %s (required: %s)\n' "$name" "$result" "$expected"
             [ "$result" = "$expected" ] || failed=1
           done <<EOF

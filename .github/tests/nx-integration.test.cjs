@@ -299,6 +299,12 @@ test('the NX summary keeps its name, needs every part and is red for any wrong r
   assert.match(jobs.nx, /^    if: \$\{\{ always\(\) \}\}$/m);
   const needs = jobs.nx.match(/^    needs: \[(.*)\]$/m)[1].split(', ');
   assert.deepEqual([...needs, 'nx'].sort(), Object.keys(jobs).sort());
+  // Step env is printed in the public log, so the summary is handed only what it reads.
+  assert.doesNotMatch(jobs.nx, /toJSON\(needs\)/);
+  const resultVar = (name) => `RESULT_${name.replace(/-/g, '_')}`;
+  for (const name of needs) {
+    assert.match(jobs.nx, new RegExp(`^          ${resultVar(name)}: \\$\\{\\{ needs\\.${name}\\.result \\}\\}$`, 'm'));
+  }
   const script = jobs.nx.match(/        run: \|\n([\s\S]*)$/)[1].replace(/^          /gm, '');
   // One shell runs every combination: a process per case would take minutes.
   const cases = [];
@@ -321,7 +327,12 @@ test('the NX summary keeps its name, needs every part and is red for any wrong r
   add('shared', ':other', false); // an unknown test scope
   const { spawnSync } = require('node:child_process');
   for (const { passes, parts, label } of cases) {
-    const out = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], { encoding: 'utf8', env: { ...process.env, PARTS: JSON.stringify(parts) } });
+    const out = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], { encoding: 'utf8', env: {
+      ...process.env,
+      SOURCE: parts.base.outputs['wasm-source'],
+      SUFFIX: parts.base.outputs.suffix,
+      ...Object.fromEntries(needs.map((name) => [resultVar(name), parts[name].result])),
+    } });
     assert.equal(out.status === 0, passes, `${label}\n${out.stdout}${out.stderr}`);
   }
 });
