@@ -543,8 +543,11 @@ impl Hyperliquid {
         let slot = custody.slot.as_ref().unwrap().clone();
         let context = if matches!(effect, Effect::Cancel(_)) && job.protection.is_some() {
             cx.plan_protection_cancel_leg_context(&plan, &slot)
-        } else if matches!(effect, Effect::Place(_)) && job.cover.is_some() {
-            cx.plan_cancel_cover_leg_context(&plan, &slot)
+        } else if let Effect::Place(records) = &effect
+            && job.cover.is_some()
+        {
+            let orders = records.iter().map(|record| &record.order);
+            cx.plan_cancel_cover_leg_context(&plan, &slot, orders)
         } else {
             cx.plan_leg_context_with_intent(
                 &plan,

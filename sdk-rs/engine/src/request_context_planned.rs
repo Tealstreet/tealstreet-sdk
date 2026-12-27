@@ -1228,12 +1228,21 @@ impl<P> Cx<'_, P> {
 
     /// A cancel command's reduce-only stop, placed for the filled part before
     /// the order whose own stop would go with it is cancelled. Its refusals read
-    /// as a placement's. Never declare it for a leg that can open a position.
-    pub fn plan_cancel_cover_leg_context(
+    /// as a placement's. `orders` is what the leg places: anything but a
+    /// reduce-only stop is refused before the leg is issued.
+    pub fn plan_cancel_cover_leg_context<'a>(
         &mut self,
         plan: &Plan,
         slot: &Slot,
+        orders: impl IntoIterator<Item = &'a crate::model::Order>,
     ) -> Result<Context, Error> {
+        let mut orders = orders.into_iter().peekable();
+        if orders.peek().is_none()
+            || !orders
+                .all(|order| order.reduce_only && order.kind == crate::model::OrderType::StopLoss)
+        {
+            return Err(Error::Invalid);
+        }
         self.core().make_plan_leg_context(
             plan,
             slot,

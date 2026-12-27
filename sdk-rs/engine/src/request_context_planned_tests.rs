@@ -18,6 +18,8 @@ mod planned_calls {
         // Issue the first leg as a declared protection cancel (amend commands).
         protection: bool,
         amend: bool,
+        /// Issue the first leg as the stop a cancel places first.
+        covering: bool,
         check_intent_refusals: bool,
         expected_intents: std::collections::VecDeque<crate::classify::Intent>,
         continue_failure: bool,
@@ -103,6 +105,16 @@ mod planned_calls {
             )
         }
     }
+    fn cover_order(kind: crate::model::OrderType, reduce_only: bool) -> crate::model::Order {
+        let mut order: crate::model::Order = serde_json::from_value(serde_json::json!({
+            "id": "", "status": "open", "symbol": "BTCUSD", "type": "limit", "side": "sell",
+            "price": 80.0, "amount": 1.0, "filled": 0.0, "remaining": 1.0, "reduceOnly": reduce_only,
+            "lastUpdate": 0.0
+        }))
+        .unwrap();
+        order.kind = kind;
+        order
+    }
     struct BadHeaders;
     impl crate::SignStep for BadHeaders {
         fn freshness_ms(&self) -> f64 {
@@ -158,7 +170,7 @@ mod planned_calls {
                             Err(Error::Invalid)
                         );
                         // Only a cancel may declare the stop it places first.
-                        assert_eq!(cx.plan_cancel_cover_leg_context(plan, &slot), Err(Error::Invalid));
+                        assert_eq!(cx.plan_cancel_cover_leg_context(plan, &slot, [&cover_order(crate::model::OrderType::StopLoss, true)]), Err(Error::Invalid));
                         assert_eq!(cx.io.core.next_id, ids);
                     }
                     let result = cx.plan_protection_cancel_leg_context(plan, &slot);
@@ -174,6 +186,20 @@ mod planned_calls {
                         );
                         context
                     }
+                } else if std::mem::take(&mut self.covering) {
+                    use crate::model::OrderType;
+                    let ids = cx.io.core.next_id;
+                    let actions = cx.io.core.actions.len();
+                    let stop = cover_order(OrderType::StopLoss, true);
+                    let opening = cover_order(OrderType::StopLoss, false);
+                    let limit = cover_order(OrderType::Limit, true);
+                    let target = cover_order(OrderType::TakeProfit, true);
+                    for refused in [vec![], vec![&opening], vec![&limit], vec![&target], vec![&stop, &opening]] {
+                        assert_eq!(cx.plan_cancel_cover_leg_context(plan, &slot, refused), Err(Error::Invalid));
+                        assert_eq!(cx.io.core.next_id, ids);
+                        assert_eq!(cx.io.core.actions.len(), actions);
+                    }
+                    cx.plan_cancel_cover_leg_context(plan, &slot, [&stop]).unwrap()
                 } else if let Some(intent) = self.leg_intent.take() {
                     let result = context_with_intent(cx, plan, &slot, intent);
                     assert!(result.is_ok(), "declared Plan intent must precede journal registration: {result:?}");
@@ -753,6 +779,8 @@ mod planned_calls {
         engine.start(now);
         let command = if engine.venue.amend {
             Command::AmendOrder { command: 7, id: "old".into(), price: Some(1.), amount: None }
+        } else if engine.venue.covering {
+            Command::CancelOrders { command: 7, ids: vec!["old".into()] }
         } else if engine.venue.write {
             Command::Venue { command: 7, action: VenueAction::FetchBalanceInfo }
         } else {
@@ -1501,6 +1529,23 @@ mod planned_calls {
         release(&mut place, first, 0.);
         response(&mut place, first, 1., "ok");
         assert!(place.venue.expected_intents.is_empty());
+    }
+    #[test]
+    fn a_cancels_covering_leg_must_be_a_reduce_only_stop() {
+        let mut e = crate::test_support::seeded_engine(Plans {
+            write: true, covering: true,
+            expected_intents: [crate::classify::Intent::Place, crate::classify::Intent::Cancel].into(),
+            ..Default::default()
+        });
+        start(&mut e, 0.);
+        let (first, _) = prepared(&e.drain_actions().collect::<Vec<_>>());
+        release(&mut e, first, 0.);
+        response(&mut e, first, 1., "ok");
+        let (second, _) = prepared(&e.drain_actions().collect::<Vec<_>>());
+        release(&mut e, second, 1.);
+        response(&mut e, second, 2., "ok");
+        assert!(e.venue.expected_intents.is_empty());
+        assert_eq!(e.venue.responses, 2);
     }
     #[test]
     fn generic_plan_retry_refuses_a_real_classified_write_grant() {
