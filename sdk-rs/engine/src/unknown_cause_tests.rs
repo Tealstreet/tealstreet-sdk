@@ -172,6 +172,53 @@ fn exchange_text_is_scrubbed_bounded_and_never_a_page() {
     );
 }
 
+/// Both ways the exchange's text is kept: from a reply body, and from a replaced message.
+#[test]
+fn exchange_text_is_cleaned_before_it_is_kept() {
+    use crate::RequestId;
+    use crate::request_context::CommandWrites;
+    let from_body = |text: &str| {
+        let mut writes = CommandWrites::new(1).unwrap();
+        let mut plan = WritePlan::new(vec![Element {
+            index: 0,
+            client_order_id: None,
+            role: None,
+        }]);
+        released(&mut writes, 1);
+        plan.record(0, waiting()).unwrap();
+        let body = serde_json::json!({ "code": "7", "msg": text }).to_string();
+        writes
+            .unproven_result(RequestId(1), 503, |evidence| {
+                evidence.write_plan(&plan);
+                evidence.common_body(&body);
+            })
+            .unwrap();
+        writes.failed_attempt_error(RequestId(1)).unwrap()
+    };
+    let from_message = |text: &str| {
+        VenueError::new(text)
+            .outcome(Outcome::Unknown)
+            .unconfirmed(UNKNOWN_OUTCOME_TEXT)
+    };
+    let echoed = "Bad request GET https://venue.example/order?symbol=ABC&signature=madeupsig \
+                  Authorization: Bearer madeuptoken";
+    let refusal = "Order price is too far from the mark price (limit 5%).";
+    for keep in [&from_body as &dyn Fn(&str) -> VenueError, &from_message] {
+        let error = keep(echoed);
+        let kept = error.venue_message.as_deref().unwrap();
+        assert!(kept.starts_with("Bad request GET "), "{kept}");
+        for secret in ["madeupsig", "madeuptoken"] {
+            assert!(!kept.contains(secret), "{kept}");
+        }
+        assert_eq!(keep(refusal).venue_message.as_deref(), Some(refusal));
+    }
+    // The leg that request answered keeps the same cleaned text.
+    for text in [echoed, refusal] {
+        let error = from_body(text);
+        assert_eq!(leg(&error, 0).venue_message, error.venue_message);
+    }
+}
+
 /// TEAL-1221 ruling: the command's facts may be another leg's reply, so a leg without its
 /// own never shows them, nor their kind or cause code.
 #[test]

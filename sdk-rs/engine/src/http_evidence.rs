@@ -141,7 +141,7 @@ impl UnprovenEvidence {
             self.venue_code(code);
         }
         if let Some(message) = &message {
-            self.venue_message(message);
+            self.venue_message(&crate::diagnostic::scrub_text(message));
         }
         let Some(rows) = self.error.elements.as_mut() else {
             return;

@@ -937,7 +937,7 @@ impl VenueError {
             && !said.trim().is_empty()
             && !crate::unknown_cause::generic(&said)
         {
-            self.venue_message = Some(said.into());
+            self.venue_message = Some(crate::diagnostic::scrub_text(&said).into());
         }
         self
     }
