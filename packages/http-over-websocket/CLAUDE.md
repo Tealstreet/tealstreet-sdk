@@ -141,6 +141,9 @@ yarn test           # Vitest
   sleep. Each actual open resets clock/token readiness. Bind/ready reject stale
   resources with `HTTP_PREPARATION_STALE` before claim, so the engine re-prepares
   and re-signs within the original deadline; no post-send failure is replayed.
+- An adapter's `reconnect()` replaces only the sockets it owns, for a page that slept and can't tell a dead
+  one. The old socket takes nothing new and gets up to 2 s to deliver answers to requests it already took;
+  one still unanswered fails and is not replayed. The shared module sockets are untouched.
 - `requestBudget.ts` is the TS/Rust HTTP budget reference: discovery/catalogue
   60 s, history pages 30 s, order reads and writes 20 s, other reads 20 s.
   GETs accept closed `requestClass` hints or use exact path components, never
@@ -193,12 +196,19 @@ yarn test           # Vitest
   of inheriting that disposal.
 - **The tunnel may ask for a new token before the current one ends**, by pushing
   `rpc.auth` with `ExpiredSignature` on a signed-in socket. While `acceptedToken` is
-  unexpired that is a request to renew (`renewal: 'due'`), not a Bad state: the next
-  requests wait while `renewBeforeExpiry` renews once, and requests already sent are
-  untouched. If the fetch fails or takes 5 s, or the new token is refused (a refusal ends
-  the session, so the old token is sent again), the old token keeps serving. Once it
-  ends, the next request takes the Bad path above. `RelayWebSocket` and the native relay
-  ignore such a push once signed in, because a relay cannot renew.
+  unexpired that is a request to renew (`renewal: 'due'`), not a Bad state:
+  `renewBeforeExpiry` starts at once, with the token lookup that signed the session in
+  (`HOWWebSocket.renew`), and runs once per notice. Requests keep going out on the old token
+  while the new one is fetched; only those that arrive between the new `rpc.auth` and its answer
+  wait. Requests already sent are untouched. A second notice within 30 s of the last renewal
+  means tokens too short-lived to chase: the next request renews, not the notice. If the fetch
+  fails or takes 5 s, or the new token is refused (a refusal ends the session, so the old token
+  is sent again), the old token keeps serving. Once it ends, the next request takes the Bad path
+  above. `RelayWebSocket` and the native relay ignore such a push once signed in, because a relay
+  cannot renew.
+- **`onState` tells an adapter's owner how its own socket is** (`HOWWebSocket.reportState`): `ready` is open,
+  time-synced and signed in, and lasts through a renewal while the old token works; `open` is not signed in,
+  `refused` was turned down. `closed` repeats for each failed dial.
 - TradeTunnel can auto-authenticate backend-whitelisted client IPs by sending an
   unsolicited successful `rpc.auth` frame after connect. The Axios adapter must
   honor an already-`Good` socket before fetching a JWT; otherwise trusted

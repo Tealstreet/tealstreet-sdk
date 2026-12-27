@@ -303,7 +303,8 @@ export function consumerFrame(
           (Number(data.loaded?.tickers ?? false) << 3) |
           (Number(data.loaded?.positions ?? false) << 4) |
           (Number(data.loaded?.positionsComplete ?? false) << 5) |
-          (Number(data.loaded?.ordersStale ?? false) << 6),
+          (Number(data.loaded?.ordersStale ?? false) << 6) |
+          (Number(data.loaded?.positionsStale ?? false) << 7),
         Number(data.options?.isHedged) | (data.latency != null ? 2 : 0),
       ],
       [[data.latency ?? 0]],

@@ -66,6 +66,26 @@ not at all after a failed read. An older source never sends the bit.
 - A list read while the socket is still down clears the flag until the socket
   reopens.
 
+`loaded.positionsStale` (STATUS loaded bit 7, TEAL-1099) says the same of positions: the
+Private socket closed or reopened, and the account's positions have not been listed since.
+The last rows stay visible, and `positionsComplete` keeps what the last list proved, so
+neither flag stands in for the other. An older source never sends the bit.
+
+- `reconcile_positions` ends the gap, true or false: the list was read, whatever rows it
+  could not map. `set_positions` and row updates never do. A venue that commits a whole
+  list must call it, or the flag stays set.
+- Only a list asked for at or after the gap counts, or one a stream sent. A list built from
+  several reads is as old as the oldest that landed since that part's last list, before the
+  gap or after it, so any older read can keep the flag for one more list.
+- A venue that lists the account in parts calls `reconcile_positions_part`; every part must
+  be listed since the gap (Hyperliquid dexes, Phemex currencies, Bybit categories). A part
+  whose read keeps failing keeps the whole list marked out of date, on purpose.
+- A venue must list positions again while the flag is set. OKX and GRVT ask 5 s later,
+  Binance through its 10 s repair throttle, and Bybit and Bitget on their account poll.
+- A private spot account holds no positions: `set_no_positions` keeps the flag off.
+- A read sent after the socket opens but before its position topic is confirmed clears the
+  flag early. The first private open after a start counts as a reopen.
+
 ## Crates
 
 ### Hosted account stop diagnostics
@@ -517,6 +537,39 @@ buffered continuations, suppresses recovery on missing lists, and emits ordered
 `Notice::AccountAuth` context to the host. Public/unsigned/trading requests remain
 untagged; generic HTTP or business success is not credential evidence.
 
+
+## Orders decided after the placement answer (TEAL-1172)
+
+Some venues answer a placement before they accept or refuse the order. Such a venue
+reports each decision from its account stream: `Cx::order_accepted` emits an Info
+`order.accepted` event and `Cx::order_rejected` the Error `order.rejected`, both with
+`fields.orderId` (the id the placement returned), the latter also with `orderType`, and with
+`filled` when part of the order had executed. A row that is still undecided emits neither, and
+an order's acceptance is reported once. `Cx::order_stream_live` emits `orders.stream_live` when
+the account's order stream has subscribed. Emission does not depend on any host option.
+
+A host that sets `ExchangeOptions.confirmPlacements` has `RustEngineExchange` hold the
+placement's result for those decisions (`placementConfirmation.ts`), up to 5 seconds. It
+first waits up to 3 seconds for `orders.stream_live`, because a decision made before the
+stream subscribes is never sent again; the order is sent either way. A refusal overrides an
+earlier acceptance unless part of the order filled, and the list gives how long an unfilled
+order must stay accepted on venues that show an order as open and then cancel it.
+
+It applies only to venues in that file's list: Paradex, ApeX, KuCoin, MEXC, BloFin and
+Lighter. Add one only when its stream is known to decide every order: elsewhere a good
+placement would read as unknown.
+
+| Venue   | Undecided     | Refused                                                                                 |
+| ------- | ------------- | --------------------------------------------------------------------------------------- |
+| Paradex | `NEW`         | `CLOSED` with a reason                                                                  |
+| ApeX    | `PENDING`     | `CANCELED` with a reason                                                                |
+| KuCoin  | no event      | the order's first event is an unfilled `canceled`, which gives no reason                 |
+| MEXC    | state 1       | `errorCode` on an unfilled cancel, a few ms after the order showed as open              |
+| BloFin  | no row        | an unfilled `canceled` within 5 s of `live`: reduce-only, or a source other than the user |
+| Lighter | `in-progress` | a `canceled-*` refusal status on a grouped leg; other placements are proven by the venue |
+
+Paradex, ApeX, BloFin, KuCoin and MEXC were checked live. Lighter follows its documented
+rows and earlier captures.
 
 ## Expected order refusal causes (TEAL-208)
 

@@ -680,7 +680,11 @@ async fn router_heartbeat(
         return refuse(StatusCode::BAD_REQUEST);
     };
     match proof.registry.router_leases.accept_budgeted(&heartbeat) {
-        Ok(ack) => {
+        Ok(mut ack) => {
+            // The reply names no user, so only a one-user heartbeat can carry them.
+            if let [assertion] = heartbeat.users.as_slice() {
+                ack.open_addresses = proof.registry.partner_accounts.open(&assertion.user_id);
+            }
             let mut response = axum::Json(ack).into_response();
             response
                 .headers_mut()
@@ -1109,6 +1113,39 @@ async fn trusted_interruption(
 /// Flowstack's sockets may take one in this many of the box's connections.
 const FLOWSTACK_CONNECTION_SHARE: usize = 8;
 
+fn flowstack_share_full() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Too many Flowstack connections",
+    )
+        .into_response()
+}
+
+/// A browser cannot read a 401 on an upgrade, so this opens the socket only to close it with the
+/// reason. It never becomes a session, and while it lasts it counts as a Flowstack connection.
+fn refuse_flowstack(app: Arc<App>, upgrade: WebSocketUpgrade) -> Response {
+    let Ok(share) = app.registry.open_flowstack_socket(
+        crate::auth::FLOWSTACK_USER_PREFIX,
+        app.config.max_connections / FLOWSTACK_CONNECTION_SHARE,
+    ) else {
+        return flowstack_share_full();
+    };
+    upgrade.on_upgrade(move |mut socket| async move {
+        app.metrics.connections.fetch_add(1, Ordering::Relaxed);
+        let _ = tokio::time::timeout(
+            SEND_TIMEOUT,
+            socket.send(Message::Close(Some(CloseFrame {
+                code: 1008,
+                reason: crate::auth::TOKEN_REFUSED.into(),
+            }))),
+        )
+        .await;
+        drop(socket);
+        app.metrics.connections.fetch_sub(1, Ordering::Relaxed);
+        drop(share);
+    })
+}
+
 async fn upgrade(
     State(app): State<Arc<App>>,
     axum::Extension(access): axum::Extension<Arc<crate::access::Verifier>>,
@@ -1131,6 +1168,10 @@ async fn upgrade(
         Some(token) => {
             // A resume re-verifies here too: an expired token never takes a session back.
             let Some(verified) = app.verifier.verify(&token, now_ms()) else {
+                // Tealstreet's own clients read an open socket as signed in, so theirs stays a 401.
+                if crate::auth::names_flowstack(&token) {
+                    return refuse_flowstack(app, upgrade);
+                }
                 return (
                     StatusCode::UNAUTHORIZED,
                     "Valid Tealstreet proxy token required",
@@ -1161,11 +1202,7 @@ async fn upgrade(
         identity.user.as_deref().unwrap_or_default(),
         app.config.max_connections / FLOWSTACK_CONNECTION_SHARE,
     ) else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Too many Flowstack connections",
-        )
-            .into_response();
+        return flowstack_share_full();
     };
     let pending_socket = match identity
         .user
@@ -2138,6 +2175,62 @@ mod tests {
         );
         assert!(permit.allowed());
         assert_eq!(lease.status().sequence, Some(2));
+    }
+
+    async fn heartbeat_json(reply: Response) -> serde_json::Value {
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// Boxes and routers of different versions meet during a roll: an older router's
+    /// named fields must be unchanged, and a reply with nothing to report is the older one.
+    #[tokio::test]
+    async fn router_heartbeat_open_addresses_only_add_a_field_to_one_partner_users_reply() {
+        const PARTNER: &str = "fs:one:0123456789abcdef0123456789abcdef";
+        let address = format!("0x{}", "a".repeat(40));
+        let proof = heartbeat_test_proof(true).await;
+        let named = [
+            "accepted",
+            "bootId",
+            "checkedAt",
+            "enforcing",
+            "graceUntil",
+            "untracked",
+        ];
+        let keys = |reply: &serde_json::Value| -> Vec<String> {
+            let mut keys: Vec<_> = reply.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        let before = heartbeat_json(test_heartbeat(&proof, PARTNER, 1).await).await;
+        assert_eq!(keys(&before), named);
+
+        let partners = &proof.registry.partner_accounts;
+        partners.report_for_test(PARTNER, &address);
+        let with = heartbeat_json(test_heartbeat(&proof, PARTNER, 2).await).await;
+        assert_eq!(with["openAddresses"], json!([address]));
+        let mut older = with.clone();
+        older.as_object_mut().unwrap().remove("openAddresses");
+        older["checkedAt"] = before["checkedAt"].clone();
+        assert_eq!(older, before, "an older router reads the same reply");
+
+        let other = heartbeat_json(test_heartbeat(&proof, "auth0|someone", 1).await).await;
+        assert_eq!(keys(&other), named);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "Cf-Access-Jwt-Assertion",
+            HeaderValue::from_str(&crate::access::tests::token(json!({}), "test")).unwrap(),
+        );
+        let now = now_ms();
+        let user = |id: &str, sequence: u64| json!({"userId":id,"ownerEpoch":1,"sequence":sequence,"notAfter":now+45000});
+        let batch = json!({"box":"exchange-01","issuedAt":now,
+            "users":[user(PARTNER, 3), user("auth0|someone", 2)]});
+        let peer = ConnectInfo("127.0.0.1:5000".parse().unwrap());
+        let batch = batch.to_string().into();
+        let reply = router_heartbeat(State(proof.clone()), peer, headers, batch).await;
+        assert_eq!(keys(&heartbeat_json(reply).await), named);
     }
 
     #[tokio::test(start_paused = true)]
