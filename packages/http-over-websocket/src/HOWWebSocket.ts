@@ -347,6 +347,7 @@ export class HOWWebSocket {
     const until = Date.now() + ANSWER_GRACE_MS;
     this.epoch++;
     this.isOpen = false;
+    this.reportState();
     const replace = () => {
       if (this.isDisposed || this.ws !== socket || this.isOpen || socket.loopState.phase !== 'connected') return;
       if (this._activeEventHandlers.size && Date.now() < until) setTimeout(replace, 25);
