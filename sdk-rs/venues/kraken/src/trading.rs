@@ -108,7 +108,8 @@ struct ApiError {
 struct Status {
     #[serde(default)]
     status: String,
-    #[serde(default, alias = "orderId")]
+    /// Null or absent on some refusals: `editStatus.orderId` is documented as nullable.
+    #[serde(default, alias = "orderId", deserialize_with = "nullable_text")]
     order_id: String,
     #[serde(default, rename = "orderEvents", deserialize_with = "nullable_events")]
     events: Vec<OrderEvent>,
@@ -116,12 +117,12 @@ struct Status {
 fn nullable_events<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<OrderEvent>, D::Error> {
     Ok(Option::<Vec<OrderEvent>>::deserialize(d)?.unwrap_or_default())
 }
-fn nullable_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+fn nullable_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
 }
 #[derive(Deserialize)]
 struct OrderEvent {
-    #[serde(default, rename = "type", deserialize_with = "nullable_kind")]
+    #[serde(default, rename = "type", deserialize_with = "nullable_text")]
     kind: String,
     // Other event types carry other fields; only an execution's number counts.
     #[serde(default)]
@@ -1086,7 +1087,9 @@ impl Kraken {
                         "Kraken amendment rejected or identity mismatch: {}",
                         status.status
                     );
-                    return Err(if status.order_id == original.id {
+                    // A refusal that names no order answers this edit; one naming another does not.
+                    let ours = status.order_id == original.id || status.order_id.is_empty();
+                    return Err(if ours {
                         status_failure(message, &status.status, true)
                     } else {
                         unproven(message)
@@ -1593,6 +1596,18 @@ const STATUS_CODES: CodeTable = CodeTable {
         },
         Row {
             key: Key::Text("cannotEditLimitPriceOfTrailingStop"),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
+        // "The edit was refused because": the market's maker protection window.
+        // docs.kraken.com/api/docs/futures-api/trading/edit-order-spring/
+        Row {
+            key: Key::Text("makerProtectionOrderLimitExceeded"),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
+        Row {
+            key: Key::Text("editAlreadyHeld"),
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },

@@ -30,7 +30,8 @@ override explicit pending legs or the transported pending-overflow bit.
 Placement links also survive an engine restart (TEAL-501): the engine exports them as
 scoped restart state and the web page engine restores them per account from the tab's
 sessionStorage. Other scopes and unreadable records apply nothing; closed brackets are
-pruned. See README "Bracket links across an engine restart".
+pruned. A dead engine leaves the last record, and overlapping page engines merge into
+one. A failed cancel's error and report carry the restore result and leg counts, never IDs. See README "Bracket links across an engine restart".
 
 BingX sent cancel/amend invalid-input diagnostics carry only closed request shape;
 its bounds and replacement-provenance semantics live in `sdk-rs/venues/bingx/README.md`.
