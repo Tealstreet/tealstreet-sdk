@@ -1487,6 +1487,15 @@ impl Hyperliquid {
             );
         }
     }
+    /// An order write waits on this list: a fence read, critical and unstaged, so it never
+    /// waits behind background reads or history (TEAL-797).
+    pub(crate) fn read_orders_for_write(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.spot {
+            self.schedule_orders(cx);
+        } else {
+            self.reconcile_order_scopes(cx, None);
+        }
+    }
     pub(crate) fn schedule_position_refresh(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
         if cx.frame_fed() {
             return;

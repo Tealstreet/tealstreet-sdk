@@ -41,6 +41,13 @@ listed, or an unknown answer, keeps the old one and says both may still be open;
 that fails, naming both prices. If the position looks closed meanwhile, a position read issued after
 that decides: flat cancels both stops, still open cancels only the old one. Sized stops, a whole stop
 given a size and every take profit still cancel first; the put-back below serves all three.
+The order list it waits on is a fence read: critical and unstaged, so a history backfill or
+background reads holding the shared `/info` budget cannot hold it back (TEAL-797). The old stop's
+cancel follows the listed new stop, not the amend's 5 s sizing bound: inheriting that bound left a
+cancel listed after it never sent ("HTTP request was not released") and both stops open (live
+2026-12-27). A cancel proven unsent says the old stop is still open, not "may be". It is not tried
+again: the engine seals a command whose write failed as failed, and its only resend is the
+classifier's one per leg for a venue refusal.
 A moved stop keeps the first eight hex digits of its cloid on both paths, so Auto SL's stays Auto
 SL's, as on venues whose amend keeps the order.
 HL accepts a whole stop already past the mark and fires it at once (live 2026-12-24), so the engine's own
