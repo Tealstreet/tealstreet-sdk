@@ -1067,6 +1067,7 @@ fn a_hedged_long_ends_without_its_short() {
         &max_loss,
         Some(100.0),
         false,
+        "USD",
     );
     trade.frame(vec![long(0.1), short.clone()], trade_stop(59_000.0));
     trade.frame(vec![short], vec![]);
@@ -1074,7 +1075,7 @@ fn a_hedged_long_ends_without_its_short() {
     let left = trade
         .scene
         .state
-        .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false);
+        .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false, None);
     assert_eq!((left.long, left.short), (None, Some(100.0)));
 }
 

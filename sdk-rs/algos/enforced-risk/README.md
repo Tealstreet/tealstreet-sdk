@@ -157,8 +157,8 @@ ENFORCED_RISK_NX_ROOT=<nx checkout with node_modules> \
 `ENFORCED_RISK_PARITY_SCALE` and `_SEED` work as for the mirror tier. Each case starts with an empty diagnostic
 ring: `autoStopTelemetry` only records, but the ring re-redacts all of its entries on every write.
 
-**The four slowest families run a sample by default (TEAL-1213).** At their full 200-600 cases, `web.maintainer`,
-`web.blofinSlot`, `web.closedTrade` and `web.lateReplacement` took 60 to over 120 s a test on slow CI runners, and
+**The five slowest families run a sample by default (TEAL-1213).** At their full 200-600 cases, `web.maintainer`,
+`web.blofinSlot`, `web.closedTrade`, `web.savedMaxLoss` and `web.lateReplacement` took 60 to over 120 s a test on slow CI runners, and
 the cap then stopped the run. Each now draws its `sample` in `oracle.ts`: the first cases, plus `keep`, later ones CI has
 named as divergent or that catch a broken rule. When a case outside the sample finds a difference, add its id to `keep`.
 After changing `host/`, run them all, which no cap limits outside CI:
@@ -404,10 +404,20 @@ move never amends them (TEAL-633). The rule and its cases are the web's (NX `app
 a side not proven flat freezes too without touching an open trade's record, a percentage max loss is read
 without the walk when the walk cannot price the entries, and an opening the live book holds, in its
 `extra_entries` or its own rows, counts as an entry until the venue's list shows it.
+The record is dropped only once the order list and the positions list are both loaded and up to date and show
+neither the entry nor a position: never while either is out of date, and never because time passed (TEAL-1099). An
+entry such a list missed is then still at its own stop when it shows again. A list can come up to date
+with no row changed, so a host that wakes only on rows runs a round then too (`both_lists_current`). The web does the same.
 `host/flat_side_tests.rs` holds the cases, and `web.restingMaxLoss` replays them against the web: the balance
 moves, the entry is resized and repriced, positions go incomplete and the order list goes out of date (TEAL-1011).
 
-The wait on an out-of-date order list is the web's (`staleOrdersWaited`): 15 s, counted apart while the
+**An out-of-date positions list proves no side flat** (`side_open` answers `None`, TEAL-1099), whether the side has no row
+there or one at zero, and however long it lasts. Until the next current list an exclusion or a pending one stays, a stop
+the exchange may put back is still waited for, the side's own legs stay ours, its unprotected window stays open, no
+leftover stop is cancelled, and the resident keeps a held write and a side's "already told" mark (`proven_flat`). A
+position such a list does show still counts as open.
+
+The wait on an out-of-date order list, for everything but that record, is the web's (`staleOrdersWaited`): 15 s, counted apart while the
 private connection is up and down, and started over once by an outage that long or by a drop after a
 steady minute. The host tells the connection with `note_connection`; without it the wait runs on the
 clock alone. A host that runs no round on every frame runs one when the wait ends
@@ -467,6 +477,32 @@ drops an open record when its side is flat. The web cannot date a list, so for a
 takes any positions update, one row's too, that lands 2 s after the side was first seen empty. And a page counts a
 record from a settings read sent before its engine asked for the list. A delivery does not say when its settings were
 read, so it counts from its arrival.
+
+### The currency of a saved max loss
+
+A trade's saved max loss is an amount of one currency (`host/saved_max_loss.rs`, the web's TEAL-1135). A market margined
+in a coin is priced in dollars while the venue lists no currencies and in the coin once it does, so the record also
+stores `currency` and a number is never read in another. There is no conversion. `with_frozen_max_loss` decides it on
+the book, so the maintainer, the opening decision and a pending side's verdict agree; never read the record itself.
+
+- **Another currency:** not used, and kept: it applies again once that currency is back. Dollar currencies are one.
+- **No currency, on a dollar market:** used as it is.
+- **No currency, margined in a coin, the coin's balance read:** the saved or the current max loss, whichever stop is nearer
+  the market, until the trade is proven closed.
+  - Where only the saved one has a stop, nothing is admitted on it: the book takes the smaller of the two. The maintainer
+    may place it or move a stop nearer to it, never farther, an entry's own stop included (`SidePlan::loosens_none`), and
+    still says that none fits (`current_refusal`).
+- **No currency, that balance not readable:** the saved number is not priced. A percentage waits (`waits_for_balance`); a
+  fixed max loss prices the side itself and loosens nothing.
+
+Where only the saved number has a stop, none is placed farther than the
+last price auto stop loss wrote for that trade, though that stop was cancelled. With the market past that price none is placed, it is said,
+and the side is looked at again every 10 s. The price is kept with the trade's record (`Watch::last_stop`), so it ends with the trade and goes
+with `trade_memory` to a rebuilt engine. It is
+memory: a host that restarts with no stop resting prices the next one from the saved max loss and the current list.
+
+`web.savedMaxLoss` draws all of it: a coin's row that goes and comes, records in each currency or none, prices no stop
+fits, and a stop that is gone. The CLI's orders and algo starts (`cli_gate.rs`) read a saved max loss by the same rule.
 
 ### Auto SL resize amounts
 
