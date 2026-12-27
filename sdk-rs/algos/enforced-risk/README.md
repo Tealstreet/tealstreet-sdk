@@ -362,10 +362,10 @@ own balance (TEAL-1071), also on an account whose positions are never proven com
 it**: never time, what was sent from here, or a failed read. Dropping an open trade's record would freeze it again at
 another balance. The rule is the web's (`host/closed_trade.rs`, NX `autoStopClosedTrade.ts`). The proofs:
 
-- A position this host saw leaves a current positions list, whatever the order list says. If the list was out of date at
-  any point since the position last showed (`Watch::gap`), its leaving alone proves nothing: it takes a complete current
-  list, a row at zero on a current one, or the exchange's answer, which is asked for again at once when the list is
-  current (TEAL-1099).
+- A position this host saw is missing from a complete and current positions list, or shows there at zero, whatever the
+  order list says. Its leaving any other list proves nothing (TEAL-1258): a list that is not complete may lack a row it
+  could not read, and one that is out of date may be older than the trade (TEAL-1099). The exchange is then asked at once,
+  and again when an out-of-date list is current.
 - The exchange answers that the side is flat (`take_side_asks`, `note_side_answer`). It counts for the record it was
   asked about, though a row shows by the time it arrives. `Open`, `Unlisted` and a failed read keep the record; the
   host asks again after 15 s, doubling to 5 min.
@@ -395,7 +395,8 @@ delivery that still carries it. `note_auto_stop_trade` and `forget_frozen_max_lo
 records only.
 
 **Known limits**, all but the last keeping the record: a venue without the read, on an account never proven complete,
-keeps a trade that closed unwatched; the next trade there keeps its max loss, with its stop held as above. So does one
+keeps every trade that closed; the next trade there keeps its max loss, with its stop held as above. So does one that
+opens before the next complete list, on such a venue whose list a close leaves incomplete, and one
 whose next trade fills before the exchange was asked. A trade closed and reopened between two frames, or unwatched,
 looks like one trade. And the hold is memory: a host that restarts and finds the row in its first list has no doubt to
 hold on to, so that stop may then move to the record's max loss.

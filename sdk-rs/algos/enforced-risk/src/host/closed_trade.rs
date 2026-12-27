@@ -40,8 +40,6 @@ pub(super) struct Watch {
     unproven: bool,
     /// The list was out of date at the last look.
     out_of_date: bool,
-    /// It was since the row last showed on a current one, so the row's leaving alone ends nothing (TEAL-1099).
-    gap: bool,
     absent: Option<Absent>,
     /// The last look found no row at all, so the exchange may be asked.
     askable: bool,
@@ -114,7 +112,6 @@ impl Watch {
             missing: false,
             unproven: false,
             out_of_date: false,
-            gap: false,
             absent: None,
             askable: false,
             ask_at: 0.0,
@@ -141,7 +138,6 @@ impl Watch {
             (self.ask_at, self.ask_delay) = (0.0, ASK_AGAIN_MS);
         }
         self.out_of_date = stale;
-        self.gap |= stale;
         let rows = || {
             view.positions
                 .iter()
@@ -150,7 +146,6 @@ impl Watch {
         };
         if rows().any(|p| p.contracts.is_finite() && p.contracts != 0.0) {
             self.seen = true;
-            self.gap = stale;
             self.missing = false;
             self.held_since = now;
             self.at_start = false;
@@ -164,7 +159,7 @@ impl Watch {
         }
         // TS sideOpen's `false`: a complete list, or a row at zero, on a current one
         let flat = !stale && (view.positions_complete || rows().next().is_some());
-        if self.seen && (!self.gap || flat) {
+        if self.seen && flat {
             return true;
         }
         // a list on its way before the record was held here may be older than the trade

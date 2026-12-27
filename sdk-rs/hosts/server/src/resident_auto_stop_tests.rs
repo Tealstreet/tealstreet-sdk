@@ -1488,11 +1488,20 @@ async fn a_newer_delivery_replaces_the_frozen_max_loss() {
 impl Venue {
     /// A frame that brought these positions, on a list never proven complete.
     fn show(&self, positions: Vec<engine::Position>) {
+        self.list(positions, false);
+    }
+
+    /// The position closed: a complete list no longer has its row (TEAL-1258).
+    fn close(&self) {
+        self.list(Vec::new(), true);
+    }
+
+    fn list(&self, positions: Vec<engine::Position>, complete: bool) {
         {
             let mut store = self.store.borrow_mut();
             store.positions = positions;
             store.update_ids.positions += 1;
-            store.loaded.as_mut().unwrap().positions_complete = false;
+            store.loaded.as_mut().unwrap().positions_complete = complete;
         }
         for subscriber in self.subscribers.borrow().iter() {
             let _ = subscriber.send(Change {
@@ -1553,6 +1562,8 @@ async fn a_closed_trades_max_loss_goes_whoever_writes() {
             .unwrap()
             .orders_stale = true;
         world.venue.show(vec![]);
+        assert!(!world.resident.follow_trades(false), "not complete");
+        world.venue.close();
         assert!(world.resident.follow_trades(false), "held {held}");
         assert_eq!(frozen_value(&world.resident), None);
         world.venue.show(long);
@@ -1719,7 +1730,11 @@ async fn a_rebuilt_resident_keeps_what_its_predecessor_knew_of_the_trades() {
         }
         first.resident.deliver(&frozen_long(1));
         first.resident.follow_trades(true);
-        first.venue.show(if ended { vec![] } else { long });
+        if ended {
+            first.venue.close();
+        } else {
+            first.venue.show(long);
+        }
         first.resident.follow_trades(false);
         drop(first);
         holds
@@ -1794,7 +1809,7 @@ fn closed_on_a_nan_balance(frozen: &Delivery) -> World {
     let mut store = world.venue.store.borrow_mut();
     store.balance.as_mut().unwrap().total = f64::NAN;
     drop(store);
-    world.venue.show(vec![]);
+    world.venue.close();
     assert_eq!(frozen_value(&world.resident), Some(25.0));
     world
 }
@@ -1870,7 +1885,7 @@ async fn a_trade_that_closes_during_a_write_is_over() {
             tokio::task::spawn_local(async move {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 assert_eq!(venue.sent.borrow().len(), 1, "the write is out");
-                venue.show(vec![]);
+                venue.close();
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 venue.show(long);
             });
