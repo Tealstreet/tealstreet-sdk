@@ -7,7 +7,7 @@ use safe_cex_crypto::admission::{
 use safe_cex_engine::signing::{
     Identities, KeyRef, SignError, SignReceipt, SignRequest, SignResult,
 };
-use safe_cex_engine::{ErrorCause, ErrorKind, Outcome, VenueError};
+use safe_cex_engine::{ErrorKind, Outcome};
 
 const MAX_AGE_MS: u64 = 15_000;
 // The page clock ignores drift under 1 s, so a fresh challenge can read as issued
@@ -15,23 +15,55 @@ const MAX_AGE_MS: u64 = 15_000;
 const MAX_AHEAD_MS: u64 = 5_000;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
-fn refused(message: String, cause: ErrorCause) -> VenueError {
-    VenueError::new(message)
-        .kind(ErrorKind::InvalidInput)
-        .outcome(Outcome::NotSent)
-        .cause_code(cause)
+/// Why this device did not sign a join, in the shape hosts read from an engine error.
+/// Its causes are not `ErrorCause`s: growing that shared list added 17 KB to the GRVT module.
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Refusal {
+    pub message: String,
+    kind: Option<ErrorKind>,
+    outcome: Option<Outcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause_code: Option<&'static str>,
 }
 
-fn key_unreadable() -> VenueError {
-    refused(
-        "This account's API key could not be read on this device, so it could not connect. Enter the key again, then reconnect the account.".into(),
-        ErrorCause::SigningKeyUnreadable,
-    )
+impl Refusal {
+    fn shown(message: String, cause_code: &'static str) -> Self {
+        Self {
+            message,
+            kind: Some(ErrorKind::InvalidInput),
+            outcome: Some(Outcome::NotSent),
+            cause_code: Some(cause_code),
+        }
+    }
+
+    /// What to say when `Account::capture` failed.
+    pub fn of_capture(error: SignError) -> Self {
+        if error == SignError::Unsupported {
+            return error.into();
+        }
+        Self::shown(
+            "This account's API key could not be read on this device, so it could not connect. Enter the key again, then reconnect the account.".into(),
+            "SIGNING_KEY_UNREADABLE",
+        )
+    }
+}
+
+impl From<SignError> for Refusal {
+    fn from(error: SignError) -> Self {
+        let error = error.venue_error();
+        Self {
+            message: error.message,
+            kind: error.kind,
+            outcome: error.outcome,
+            cause_code: None,
+        }
+    }
 }
 
 /// Only a slow clock can read a request as sent in the future. One that reads as old
 /// may also have arrived late (the computer slept), so that wording covers both.
-fn out_of_date(issued_ms: u64, now_ms: u64) -> VenueError {
+fn out_of_date(issued_ms: u64, now_ms: u64) -> Refusal {
     let apart = about(issued_ms.abs_diff(now_ms));
     let message = if issued_ms > now_ms {
         format!(
@@ -42,7 +74,7 @@ fn out_of_date(issued_ms: u64, now_ms: u64) -> VenueError {
             "This account could not connect. Either your computer's clock is about {apart} ahead, or the connection request arrived late. Check that automatic date and time is on, then reconnect the account."
         )
     };
-    refused(message, ErrorCause::DeviceClock)
+    Refusal::shown(message, "DEVICE_CLOCK")
 }
 
 /// The largest unit that still reads as two or more.
@@ -71,17 +103,6 @@ pub struct Pending {
 
 impl Account {
     pub fn capture(
-        venue: &str,
-        identities: &Identities,
-        options: &crate::EngineOptions,
-    ) -> Result<Self, VenueError> {
-        Self::read(venue, identities, options).map_err(|error| match error {
-            SignError::Unsupported => error.venue_error(),
-            _ => key_unreadable(),
-        })
-    }
-
-    fn read(
         venue: &str,
         identities: &Identities,
         options: &crate::EngineOptions,
@@ -130,10 +151,10 @@ impl Account {
         raw: &str,
         now_ms: u64,
         entropy: &[u8; 32],
-    ) -> Result<(SignRequest, Pending), VenueError> {
-        let request = Request::from_json(raw).map_err(SignError::venue_error)?;
+    ) -> Result<(SignRequest, Pending), Refusal> {
+        let request = Request::from_json(raw)?;
         if request.venue() != self.venue {
-            return Err(SignError::InvalidRequest.venue_error());
+            return Err(SignError::InvalidRequest.into());
         }
         if !request
             .statement()
@@ -141,7 +162,7 @@ impl Account {
         {
             return Err(out_of_date(request.statement().issued_at_ms(), now_ms));
         }
-        self.work(&request, entropy).map_err(SignError::venue_error)
+        Ok(self.work(&request, entropy)?)
     }
 
     fn work(

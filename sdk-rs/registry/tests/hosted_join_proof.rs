@@ -9,7 +9,7 @@ use safe_cex_crypto::{
     signer::LocalSigner,
 };
 use safe_cex_engine::signing::{Identities, Identity, KeyRef, Operation, Provider, SignResult};
-use safe_cex_venues::hosted_join_proof::Account;
+use safe_cex_venues::hosted_join_proof::{Account, Refusal};
 use std::sync::Arc;
 
 const NOW: u64 = 1_700_000_000_000;
@@ -158,7 +158,7 @@ fn refusal(now: u64) -> String {
     let Err(error) = account.prepare(&raw, now, &[9; 32]) else {
         panic!("an out-of-date challenge must be refused")
     };
-    error.to_string()
+    error.message
 }
 
 #[test]
@@ -199,7 +199,7 @@ fn a_malformed_or_foreign_request_never_blames_the_clock() {
         let Err(error) = account.prepare(invalid, NOW - 180_000, &[9; 32]) else {
             panic!("an invalid request must be refused")
         };
-        assert_eq!(error.to_string(), "Invalid signing request");
+        assert_eq!(error.message, "Invalid signing request");
     }
 }
 
@@ -214,14 +214,17 @@ fn an_unread_key_is_named_without_showing_it() {
             panic!("an account without a key must be refused")
         };
         assert_eq!(
-            error.to_string(),
+            Refusal::of_capture(error).message,
             "This account's API key could not be read on this device, so it could not connect. Enter the key again, then reconnect the account."
         );
     }
     let Err(error) = Account::capture("bybit", &Default::default(), &options()) else {
         panic!("a venue without this proof must be refused")
     };
-    assert_eq!(error.to_string(), "Signing operation is not supported");
+    assert_eq!(
+        Refusal::of_capture(error).message,
+        "Signing operation is not supported"
+    );
 }
 
 #[test]
