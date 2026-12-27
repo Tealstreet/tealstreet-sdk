@@ -244,6 +244,39 @@ describe('Rust journal paths follow the TS venue declarations', () => {
     expect(await exchange.fetchHistoricalPositions(window)).toHaveProperty('incompleteReason', 'unresolvedLifecycle');
   });
 
+  it('TEAL-7 Y2 reconciles funding over both closed-PnL rows of one order', async () => {
+    const fills = [
+      fill('open', 1000, 'buy'),
+      { ...fill('tp-1', 2000, 'sell', 'tp'), qty: 0.5 },
+      { ...fill('tp-2', 4000, 'sell', 'tp'), qty: 0.5 },
+    ];
+    const half = { qty: '1', closedSize: '0.5', openFee: '0.2', closeFee: '0.3' };
+    const { exchange } = make('bybit', {
+      fetchClosedPositions: [
+        { ...close('tp', 4000), ...half, closedPnl: '9.5' },
+        { ...close('tp', 2000), ...half, closedPnl: '4.5' },
+      ],
+      fetchOrderHistory: ['open', 'tp'].map((id) => ({ id, positionSide: 'both' })),
+      fetchFills: fills,
+      fetchIncome: [
+        ...positionEvidence(fills, [1, 0.5, 0], [0, 5, 5]),
+        {
+          symbol: 'BTCUSDT',
+          asset: 'USDT',
+          category: 'funding',
+          incomeType: 'FUNDING_FEE',
+          income: 5,
+          timestamp: 3000,
+          tranId: 'funding',
+        },
+      ],
+    });
+    const records = await exchange.fetchHistoricalPositions({ account: 'acct', from: 1000, to: 5000 });
+    expect(records).toMatchObject([
+      { closedSize: 1, realizedPnl: 10, fees: 1, funding: 5, closeCount: 2, closingOrderIds: ['tp'], openedAt: 1000 },
+    ]);
+  });
+
   describe('TEAL-7 Y2 hedge legs held through symbol funding', () => {
     const openLong = fill('open-long', 1000, 'buy');
     const openShort = fill('open-short', 1500, 'sell', 'open-short', 120);
@@ -591,6 +624,22 @@ describe('Rust journal paths follow the TS venue declarations', () => {
       expect(historyCompletenessOf(records)).toBeUndefined();
       const passing = bybit(trades, refusing('network'));
       await expect(passing.exchange.fetchHistoricalPositions(passing.window)).rejects.toThrow('no');
+    });
+
+    it('reports rows that exceed their order once, without naming the order', async () => {
+      const row = { ...close('tp-private', from + 1000), qty: '1' };
+      const { exchange, window } = bybit([], (c) =>
+        c.op === 'fetchClosedPositions'
+          ? [row, { ...row, createdTime: String(from + 2000), updatedTime: String(from + 2000) }]
+          : undefined,
+      );
+      const log = vi.spyOn(exchange as unknown as { log: (...args: unknown[]) => void }, 'log');
+      const records = await exchange.fetchHistoricalPositions(window);
+      expect(records).toMatchObject([{ closedAt: from + 2000, closedSize: 1 }]);
+      expect(await exchange.fetchHistoricalPositions(window)).toEqual(records);
+      const reports = log.mock.calls.filter(([message]) => String(message).includes('exceed its size'));
+      expect(reports).toHaveLength(1);
+      expect(JSON.stringify(reports)).not.toMatch(/tp-private|acct|BTCUSDT/);
     });
 
     it('finds the earlier position a resting order also closed', async () => {

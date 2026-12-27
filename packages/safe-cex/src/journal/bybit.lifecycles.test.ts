@@ -2,7 +2,7 @@ import type { Execution } from '../types';
 import type { BybitExecutionEvidence } from './bybit.lifecycles';
 import type { PositionRecord } from './position.types';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { historyCompletenessOf } from '../historyCompleteness';
 import { OrderSide } from '../types';
@@ -53,12 +53,14 @@ const fold = (
   closed: Record<string, unknown>[] = rows,
   anchors: ReadonlyMap<string, BybitExecutionEvidence> = positions,
   now = LATER,
+  more: { from?: number; to?: number; onOverfullOrder?: () => void } = {},
 ) =>
   aggregateBybitClosedLifecycles(closed, {
     account: 'account',
     resolveSettleCurrency: () => 'USDT',
     resolveLeg,
     now,
+    ...more,
     ...reconstructBybitLifecycles(source, resolveLeg, anchors),
   });
 
@@ -143,6 +145,93 @@ describe('Bybit fills-proven lifecycle membership', () => {
   it('keeps the newest version of a repeated closing row and ignores one outside the window', () => {
     const older = { ...rows[0], closedSize: '0.5', closedPnl: '5', updatedTime: '19000' };
     expect(fold(fills, [older, ...rows])).toEqual(fold(fills));
+  });
+
+  describe('several closed-PnL rows of one order (Bybit may write one per order or one per partial close)', () => {
+    // A take profit of 1 that fills in halves, on a position whose opening is never found.
+    const part = (createdTime: number, size: string, more = {}) => ({
+      ...rows[0],
+      orderId: 'tp',
+      qty: '1',
+      closedSize: size,
+      closedPnl: String(10 * Number(size)),
+      createdTime: String(createdTime),
+      updatedTime: String(createdTime),
+      ...more,
+    });
+    const first = part(20_000, '0.5');
+    const second = part(30_000, '0.5');
+    const alone = (closed: Record<string, unknown>[], more = {}) => fold([], closed, new Map(), LATER, more);
+
+    it('keeps only the newest version of one close, whichever comes first', () => {
+      const newer = part(20_000, '1', { updatedTime: '30000' });
+      for (const versions of [
+        [first, newer],
+        [newer, first],
+      ]) {
+        const records = alone(versions);
+        expect(records).toMatchObject([{ closedSize: 1, realizedPnl: 10, closedAt: 30_000 }]);
+        expect(records[0].key).toBe(alone([first])[0].key);
+      }
+    });
+
+    it('keeps both separate closes, each with its own key', () => {
+      const onOverfullOrder = vi.fn();
+      const records = alone([second, first], { onOverfullOrder });
+      expect(records).toMatchObject([
+        { closedSize: 0.5, realizedPnl: 5, closedAt: 20_000, closingOrderIds: ['tp'], venueId: 'tp' },
+        { closedSize: 0.5, realizedPnl: 5, closedAt: 30_000, closingOrderIds: ['tp'], venueId: 'tp' },
+      ]);
+      expect(new Set(records.map(({ key }) => key)).size).toBe(2);
+      expect(historyCompletenessOf(records)).toBeUndefined();
+      expect(onOverfullOrder).not.toHaveBeenCalled();
+    });
+
+    it('keeps the newest when separate rows would close more than the order', () => {
+      const onOverfullOrder = vi.fn();
+      const records = alone([part(30_000, '1'), first], { onOverfullOrder });
+      expect(records).toMatchObject([{ closedSize: 1, realizedPnl: 10, closedAt: 30_000 }]);
+      expect(onOverfullOrder).toHaveBeenCalledOnce();
+    });
+
+    it.each([undefined, '', '0'])('keeps both when the order size is unknown: %j', (qty) => {
+      expect(alone([part(20_000, '0.5', { qty }), part(30_000, '1', { qty })])).toHaveLength(2);
+    });
+
+    it('gives the same keys on a replay and in overlapping windows', () => {
+      const early = alone([first], { from: 0, to: 25_000 });
+      const both = alone([first, second, first], { from: 15_000, to: 35_000 });
+      expect(alone([first], { from: 0, to: 25_000 })).toEqual(early);
+      expect(both).toHaveLength(2);
+      expect(both[0]).toEqual(early[0]);
+    });
+
+    describe('inside a proven position', () => {
+      const source = [
+        fill('open', 'open', 10, OrderSide.Buy),
+        { ...fill('tp-1', 'tp', 20, OrderSide.Sell), qty: 0.5 },
+        { ...fill('tp-2', 'tp', 30, OrderSide.Sell), qty: 0.5 },
+      ];
+      const anchors = new Map([
+        ['open', evidence('1')],
+        ['tp-1', { ...evidence('0.5'), quantity: '0.5' }],
+        ['tp-2', { ...evidence('0'), quantity: '0.5' }],
+      ]);
+
+      it('sums both closes into the one position', () => {
+        const records = fold(source, [first, second], anchors);
+        expect(records).toMatchObject([
+          { closedSize: 1, realizedPnl: 10, closeCount: 2, closingOrderIds: ['tp'], provenance: 'reported' },
+        ]);
+        expect(records[0].openedAt).toBe(10_000);
+      });
+
+      it('waits for the second row while it may still arrive', () => {
+        const fresh = fold(source, [first], anchors, 30_000 + 60_000);
+        expect(fresh).toMatchObject([{ closedSize: 0.5, closingOrderIds: ['tp'], openedAt: undefined }]);
+        expect(historyCompletenessOf(fresh)).toEqual({ incomplete: true, reason: 'unresolvedLifecycle' });
+      });
+    });
   });
 
   it('takes the close reason from the last close, and the venue id from the first', () => {
