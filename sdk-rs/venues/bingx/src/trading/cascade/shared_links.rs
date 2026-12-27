@@ -239,7 +239,7 @@ impl Links {
             .iter()
             .map(|(key, (at, open))| (key.clone(), *at, *open))
             .collect();
-        removed.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        removed.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         // An evicted tombstone's own bracket still stays out of this record.
         self.drop_removed(&mut links);
         removed.drain(..removed.len().saturating_sub(REMOVED_CAP));
@@ -260,7 +260,7 @@ impl Links {
             .filter(|(key, _)| kept.contains(key.as_str()))
             .map(|(key, at)| (key.clone(), *at))
             .collect();
-        at.sort_by(|a, b| a.0.cmp(&b.0));
+        at.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut revisions: Vec<_> = self
             .shared
             .revisions
@@ -268,14 +268,14 @@ impl Links {
             .filter(|(client, _)| kept.contains(&client[..STEM_LEN]))
             .map(|(client, revision)| (client.clone(), *revision))
             .collect();
-        revisions.sort();
+        revisions.sort_unstable();
         let age = |row: &(String, Option<String>)| {
             let key = bracket(&row.0, row.1.as_deref());
             self.shared.at.get(key).copied().unwrap_or_default()
         };
         links
             .placed
-            .sort_by(|a, b| age(a).total_cmp(&age(b)).then_with(|| a.0.cmp(&b.0)));
+            .sort_unstable_by(|a, b| age(a).total_cmp(&age(b)).then_with(|| a.0.cmp(&b.0)));
         let live: HashSet<&str> = self
             .placed
             .iter()
