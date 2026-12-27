@@ -505,6 +505,11 @@ export interface CommandOptions {
    * Checked at command-owned managed HTTP continuations/handoffs until native terminal, even after caller timeout.
    * Requires native httpCommandOwner metadata. */
   assertCurrent?(): void;
+  /** Synchronously return undefined, or throw to keep a request of this command from being sent; the
+   * command then fails NotSent with that error's message and kind. Asked before each request until the
+   * command's first write has gone out, and never of an answer: a command that has begun must finish.
+   * Requires native httpCommandOwner metadata. */
+  beforeSend?(): void;
   /** Override the host deadline for this call only; same bounds as commandTimeoutMs.
    * The effective wait also enters the engine as receipt metadata; never the venue. */
   timeoutMs?: number;
@@ -626,8 +631,10 @@ export interface WasmEngineLike {
   setSourceClockOffset?(offsetMs: number | undefined): void;
   /** Venue state kept across an engine restart for one account scope. */
   exportRestartState?(scope: string): Uint8Array | undefined;
-  /** Restore an earlier engine's export for the same scope; false applies nothing. */
-  restoreRestartState?(scope: string, record: Uint8Array): boolean;
+  /** Restore an earlier engine's export for the same scope: 0 applied, a negated refusal applies nothing. */
+  restoreRestartState?(scope: string, record: Uint8Array): number;
+  /** How many restart links the engine holds now. */
+  restartLinkCount?(): number | undefined;
   /** `[step, minimum, contracts]` for each slice now, in order units; absent on older builds. */
   sliceMinimum?(symbol: string, marketOrder: boolean, reduceOnly: boolean, slices: number): Float64Array | undefined;
   takeFrame(now: number, marketOnly: boolean): Uint8Array | undefined;
@@ -683,6 +690,9 @@ export interface WasmEngineLike {
   timer(timer: number, now: number): string;
 }
 
+/** Why an engine refused a restart record. */
+export type RestartRefusal = 'account' | 'version' | 'malformed' | 'tooLarge' | 'lostEvidence';
+
 export class EngineHost {
   readonly dead: boolean;
   readonly deadError?: EngineDeadError;
@@ -714,6 +724,8 @@ export class EngineHost {
   exportRestartState(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */
   restoreRestartState(scope: string, record: ArrayBuffer | Uint8Array): boolean;
+  /** Diagnostics: links held now, and why the last record given was refused. */
+  restartLinks(): { held: number; refusal?: RestartRefusal } | undefined;
   /** The step and smallest order the venue takes now, as a TWAP start is gated on them, and
    * whether they count contracts (`Market.contractSize` coin each) rather than coin. */
   sliceMinimum(

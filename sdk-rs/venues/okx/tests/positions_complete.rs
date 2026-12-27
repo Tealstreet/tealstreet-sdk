@@ -135,6 +135,8 @@ impl H {
         self.pump();
         self.ws(LOGIN);
         self.advance(0.0);
+        // Unconfirmed, the order topic would retire the socket after 10 s (TEAL-935).
+        self.ws(r#"{"event":"subscribe","arg":{"channel":"orders","instType":"SWAP"}}"#);
     }
     fn read_soon(&mut self) {
         self.advance(500.0);
@@ -241,12 +243,16 @@ fn a_push_it_cannot_read_ends_the_proof_until_a_full_read() {
 }
 
 #[test]
-fn a_push_on_an_unlisted_market_ends_the_proof() {
+fn a_push_on_an_unlisted_market_ends_the_proof_and_is_read_once() {
     let mut h = started(HEDGE, &[]);
-    h.ws(&change(&[
-        leg("long", "1").replace("BTC-USDT-SWAP", "NEW-USDT-SWAP")
-    ]));
+    let unlisted = leg("long", "1").replace("BTC-USDT-SWAP", "NEW-USDT-SWAP");
+    h.ws(&change(std::slice::from_ref(&unlisted)));
     assert!(!h.complete());
+    h.read_soon();
+    h.answer(&[unlisted]);
+    assert!(!h.complete(), "the read lists it too");
+    h.advance(1_000.0);
+    assert!(!h.has(POSITIONS), "not read in a loop");
 }
 
 #[test]

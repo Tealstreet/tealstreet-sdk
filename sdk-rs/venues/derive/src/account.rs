@@ -56,6 +56,9 @@ pub(crate) struct Account {
     rpc: Cell<u64>,
     snapshot_inflight: bool,
     snapshot_due: bool,
+    /// Positions may have changed since the last subaccount read was asked for: asking for the
+    /// next one withdraws the list's proof, and a read already in flight cannot restore it.
+    pub(crate) positions_moved: bool,
     loaded: bool,
     refresh: Option<TimerId>,
     /// The venue rate-limited a read; `refresh` ends the wait it asked for.
@@ -122,8 +125,12 @@ struct TriggerOrders {
 #[derive(Deserialize)]
 struct Subaccount {
     subaccount_id: u64,
+    risk_universe_id: Option<u32>,
     subaccount_value: N,
     initial_margin: N,
+    /// Derive could not build the portfolio: the lists are placeholders, not an empty account.
+    #[serde(default)]
+    failed_to_fetch: bool,
     positions: Vec<WirePosition>,
     open_orders: Vec<WireOrder>,
 }
@@ -309,7 +316,7 @@ impl Derive {
             Err(_) => {
                 // Nothing was queued, so no reply will clear the in-flight mark.
                 if matches!(kind, Kind::Snapshot { .. } | Kind::Triggers) {
-                    self.account.snapshot_inflight = false;
+                    self.snapshot_ended(cx);
                 }
                 self.account_read_failed(cx, "Derive private read unavailable", None);
                 return;
@@ -410,6 +417,9 @@ impl Derive {
         let Some(id) = self.account.subaccount else {
             return;
         };
+        if self.account.positions_moved {
+            cx.store.invalidate_positions();
+        }
         if self.account.snapshot_inflight || self.account.limited {
             self.account.snapshot_due = true;
             return;
@@ -428,12 +438,19 @@ impl Derive {
     /// do not wait for the trigger list.
     fn read_subaccount(&mut self, cx: &mut Cx<'_, Pending>, triggers: Option<TriggerRows>) {
         let id = self.account.subaccount.unwrap_or_default();
+        self.account.positions_moved = false;
         self.private_read(
             cx,
             "get_subaccount",
             format!(r#"{{"subaccount_id":{id}}}"#),
             Kind::Snapshot { triggers },
         );
+    }
+
+    /// The snapshot is over. Until one commits its positions, a missing row proves nothing.
+    fn snapshot_ended(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.snapshot_inflight = false;
+        cx.store.invalidate_positions();
     }
 
     fn connect_private(&mut self, cx: &mut Cx<'_, Pending>) -> Result<(), SocketError> {
@@ -627,7 +644,11 @@ impl Derive {
         match channel {
             "orders" => self.stream_orders(cx, params.data.get()),
             "trades" => self.stream_trades(cx, params.data.get()),
-            "balances" => self.request_snapshot(cx),
+            // Despite its name this channel also reports position changes, such as a liquidation.
+            "balances" => {
+                self.account.positions_moved = true;
+                self.request_snapshot(cx);
+            }
             _ => {}
         }
     }
@@ -654,6 +675,7 @@ impl Derive {
     }
 
     fn stream_trades(&mut self, cx: &mut Cx<'_, Pending>, data: &str) {
+        self.account.positions_moved = true;
         let Ok(rows) = serde_json::from_str::<Vec<WireTrade>>(data) else {
             cx.notice(
                 Level::Warn,
@@ -665,7 +687,9 @@ impl Derive {
         };
         for row in rows {
             let (Some(market), Some(side)) = (
-                cx.store.market_by_id(&row.instrument_name),
+                cx.store
+                    .market_by_id(&row.instrument_name)
+                    .filter(|market| market.is_read_only != Some(true)),
                 side(&row.direction),
             ) else {
                 continue;
@@ -699,7 +723,10 @@ impl Derive {
     }
 
     pub(crate) fn order_row(&self, cx: &Cx<'_, Pending>, row: &WireOrder) -> Option<Order> {
-        let market = cx.store.market_by_id(&row.instrument_name)?;
+        let market = cx
+            .store
+            .market_by_id(&row.instrument_name)
+            .filter(|market| market.is_read_only != Some(true))?;
         let side = side(&row.direction)?;
         let status = match row.order_status.as_str() {
             "open" | "untriggered" => OrderStatus::Open,
@@ -780,9 +807,7 @@ impl Derive {
     ) {
         if cx.validate_http_context(job.read().context()).is_err() {
             match job {
-                Request::Snapshot { .. } | Request::Triggers { .. } => {
-                    self.account.snapshot_inflight = false
-                }
+                Request::Snapshot { .. } | Request::Triggers { .. } => self.snapshot_ended(cx),
                 Request::Subaccounts { .. } => self.retry_selection(cx),
             }
             return;
@@ -859,7 +884,7 @@ impl Derive {
                             Some(error),
                         );
                         if auth {
-                            self.account.snapshot_inflight = false;
+                            self.snapshot_ended(cx);
                             return;
                         }
                         None
@@ -879,14 +904,17 @@ impl Derive {
                 self.read_subaccount(cx, triggers);
             }
             Request::Snapshot { triggers, .. } => {
-                self.account.snapshot_inflight = false;
+                self.snapshot_ended(cx);
                 let parsed = serde_json::from_str::<Envelope<Subaccount>>(response.body);
                 match parsed {
                     Ok(Envelope {
                         result: Some(row), ..
                     }) if (200..300).contains(&response.status)
+                        && !row.failed_to_fetch
                         && Some(row.subaccount_id) == self.account.subaccount =>
                     {
+                        self.option_markets.universe = row.risk_universe_id;
+                        self.load_option_catalogue(cx);
                         self.commit_snapshot(cx, &row);
                         if let Some(triggers) = triggers {
                             self.commit_orders(cx, &row.open_orders, triggers);
@@ -984,7 +1012,19 @@ impl Derive {
         let upnl = positions.iter().map(|p| p.unrealized_pnl).sum::<f64>();
         let total = row.subaccount_value.0;
         let free = row.initial_margin.0.max(0.);
+        // An unported instrument, an unlisted market or a zero size that still carries value is
+        // exposure the table does not show.
+        let complete = !self.account.positions_moved
+            && row.positions.iter().all(|p| {
+                if p.amount.0 == 0. {
+                    p.mark_value.0 == 0.
+                } else {
+                    p.instrument_type == "perp"
+                        && cx.store.market_by_id(&p.instrument_name).is_some()
+                }
+            });
         cx.store.set_positions(positions);
+        cx.store.reconcile_positions(complete);
         cx.store.set_balance(Balance {
             used: (total - free).max(0.),
             free,
@@ -1009,6 +1049,7 @@ impl Derive {
                     // The cover never speaks for a market this client does not carry, such as
                     // an option; a row naming no market might be on a carried one.
                     match cx.store.market_by_id(&row.instrument_name) {
+                        Some(market) if market.is_read_only == Some(true) => {}
                         Some(market) => unproven.push(market.symbol.clone()),
                         None if row.instrument_name.is_empty() => unproven.push(String::new()),
                         None => {}
@@ -1030,7 +1071,7 @@ impl Derive {
         };
         let _ = cx.finish_http_context(job.read().context());
         if matches!(job, Request::Snapshot { .. }) {
-            self.account.snapshot_inflight = false;
+            self.snapshot_ended(cx);
         }
         self.account_read_failed(cx, &format!("Derive account read failed: {error}"), None);
         if matches!(job, Request::Triggers { .. }) {
@@ -1068,7 +1109,7 @@ impl Derive {
             code::RATE_LIMITED,
             format!("Derive rate-limited an account read; reading again in {pause} ms"),
         );
-        self.account.snapshot_inflight = false;
+        self.snapshot_ended(cx);
         self.account.limited = true;
         if self.account.subaccount.is_none() {
             self.account.started = false;

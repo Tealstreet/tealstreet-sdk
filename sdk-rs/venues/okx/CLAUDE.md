@@ -1,5 +1,25 @@
 # OKX agent notes
 
+The Business socket carries `orders-algo`. Its close and reopen invalidate the orders list.
+Hosted and LOCAL store frames report `businessInitialized` and `businessDisconnectCount`
+separately so order consumers can detect an outage while the Private socket stays up (TEAL-935).
+The counter includes closed open transports even when the host has no venue close code.
+Startup and order-bearing socket gaps hold the SDK freshness marker until each affected socket
+acknowledges its order topics and a subsequent census covers regular and algo orders.
+An acknowledgement timeout or a channel connection-limit termination prompts a managed reconnect.
+An unreadable algo page marks coverage incomplete and schedules a paced retry. A working order the
+private stream reports but cannot read (undecodable, or mapping to no order) does the same: the stream
+decodes row by row, holds coverage and asks for a census, as it does for a working row with no `instId`. Each unreadable working order is told once
+through `orders.unreadable`; a readable row or a committed census without it sends `orders.readable`.
+Iceberg, TWAP and chase algo rows (`unmodelled_algo`) are out of scope: skipped, never
+unreadable, and no census lists them; any other unknown type still holds coverage.
+A symbol-wide cancel on a stale list first reads that symbol's pending orders and algos from OKX,
+then cancels what the read lists (known rows by store id, so legs and brackets follow; others by
+native id). A refused, unreadable or timed-out read cancels nothing and fails `NotSent`, saying the
+orders may still be open (TEAL-935 review B). An uncovered census retains acknowledged order IDs for cancellation.
+OKX Spot holds only cash orders, and OKX lists margin orders under the same `instId`. So every one of these paths
+skips a row whose `tdMode` is not cash: census, stream (undecodable rows too) and the symbol-wide cancel's read.
+
 OKX amend and algo edit acks answer the command and move no row; each burst gets a census at
 250 ms and a confirming one at 2 s (TEAL-226). See
 [`sdk-rs/venues/okx/README.md`](README.md#amend-acknowledgements-teal-226).
@@ -46,7 +66,8 @@ on. Web takes a missing row on a complete list as a flat side and may treat its 
 OKX's `positions` channel sends two kinds of push: `event_update` holds only what changed (a close is `pos` 0), and
 `snapshot`, first and then about every 5 s while anything is open, lists everything, in pages (docs, and recorded live
 2026-12-27). Clean pushes change rows in place and leave the mark alone. An unreadable push, a lost or renewed private
-stream, or a snapshot without a held position ends it, and a read follows within 500 ms. Reads are ordered against
-position pushes by `positions_heard`, never `revision`, which every order event moves too. Clearing the mark on every
-push left it off for up to the 30 s config poll, so a flat account's first entry counted twice in the web app. Pinned by
-`tests/positions_complete.rs`.
+stream, or a snapshot without a held position ends it, and a read follows within 500 ms (`reread_positions`, TEAL-1258).
+Reads are ordered against position pushes by `positions_heard`, never `revision`, which every order event moves too; a
+clean push during a read keeps a list that was already proven. Clearing the mark on every push left it off for up to the
+30 s config poll, so a flat account's first entry counted twice in the web app. Spot is left out of the stream-gap rule:
+its empty table is proven once and never read again. Pinned by `tests/positions_complete.rs`.
