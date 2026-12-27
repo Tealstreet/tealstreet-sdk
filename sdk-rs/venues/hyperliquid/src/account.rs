@@ -1357,15 +1357,7 @@ impl Hyperliquid {
             .options
             .builder
             .clone()
-            .unwrap_or_else(|| crate::Builder {
-                b: if self.options.testnet {
-                    "0x76676949EA8f83A3a461AdfefD9a8C35d8e41fba"
-                } else {
-                    "0xea629e1e8534B82f704A818643F2DAF38cB7Fd4d"
-                }
-                .into(),
-                f: 10,
-            });
+            .unwrap_or_else(|| crate::Builder::default_for(self.options.testnet));
         builder.b.make_ascii_lowercase();
         builder
     }
