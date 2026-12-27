@@ -13,7 +13,7 @@ use super::client_order_id::{AUTO_STOP_CLOID_PREFIX, is_auto_stop_client_order_i
 use super::closed_trade::{Watch, WatchKey};
 use super::owned_record::{
     AutoStopOwned, MAX_RECORDED_PER_ACCOUNT, OwnedMap, OwnedTimes, merge_auto_stop_owned,
-    read_auto_stop_owned, recorded_at,
+    read_auto_stop_owned, read_auto_stop_owned_for, recorded_at,
 };
 use crate::attached_legs::is_working_opening_row;
 use crate::settings::{
@@ -199,6 +199,11 @@ pub struct AutoStopState {
     stored: AutoStopOwned,
     page: AutoStopOwned,
     owned: AutoStopOwned,
+    /// The resident reconciled these ids from a hold, so a trader claim can veto their ownership.
+    reconciled_held_ids: BTreeMap<String, BTreeSet<String>>,
+    /// The claims a client took back, by account and id: the time of the claim, which one delivered
+    /// copy followed with a newer own record, both on that client's clock.
+    claims_taken_back: OwnedTimes,
     pub(super) frozen: Value,
     /// TS: watches (TEAL-1071). The open trades whose records may have to go.
     pub(super) closed_trades: BTreeMap<WatchKey, Watch>,
@@ -229,6 +234,9 @@ pub struct AutoStopState {
     reads: Vec<OwnershipRead>,
     /// Rust only (TEAL-871): a DELEGATED resident's state ([`AutoStopState::resident`]).
     resident: bool,
+    /// Rust only: this host saves an ended trade's record itself, so settings read before that land
+    /// still carry it ([`AutoStopState::keeps_ended_trades`]).
+    settings_lag: bool,
     /// The resident's own stops by `ScopeKey`: the side each was placed on, when it was
     /// remembered, and when it was last seen resting (what the cap keeps the newest of). One id on
     /// two symbols or sides is two stops (#4464 CodeRabbit): a venue's ids may repeat across them.
@@ -296,6 +304,25 @@ pub fn stop_guards_side(order: &Order) -> PositionSide {
 /// TS: isLossStopFor.
 pub fn is_loss_stop_for(order: &Order, symbol: &str, side: PositionSide) -> bool {
     order.symbol == symbol && is_protective_stop(order) && stop_guards_side(order) == side
+}
+
+/// Whether a live `order` limits the side's loss, whoever placed it: a loss stop, or a closing
+/// trigger order proven to sit on the loss side of `last`. A take profit never does.
+pub fn limits_loss(order: &Order, symbol: &str, side: PositionSide, last: Option<f64>) -> bool {
+    if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+        return false;
+    }
+    is_loss_stop_for(order, symbol, side)
+        || order.symbol == symbol
+            && order.order_type == OrderType::Conditional
+            && stop_guards_side(order) == side
+            && (order.reduce_only || order.close == Some(true))
+            && stop_trigger_of(order)
+                .zip(last)
+                .is_some_and(|(at, last)| match side {
+                    PositionSide::Long => at < last,
+                    PositionSide::Short => at > last,
+                })
 }
 
 /// TS: stopTriggerOf.
@@ -622,6 +649,8 @@ impl AutoStopState {
             owned: stored.clone(),
             stored,
             page: AutoStopOwned::default(),
+            reconciled_held_ids: BTreeMap::new(),
+            claims_taken_back: OwnedTimes::new(),
             delivered_frozen: frozen.clone(),
             frozen,
             closed_trades: BTreeMap::new(),
@@ -642,6 +671,7 @@ impl AutoStopState {
             owned_changes: Vec::new(),
             reads: Vec::new(),
             resident: false,
+            settings_lag: false,
             scoped: BTreeMap::new(),
         }
     }
@@ -653,6 +683,16 @@ impl AutoStopState {
     pub fn resident(self) -> Self {
         AutoStopState {
             resident: true,
+            settings_lag: true,
+            ..self
+        }
+    }
+
+    /// For a host whose settings reads lag its own writes (the CLI): a trade it knows ended stays ended
+    /// while a read still carries its record (TEAL-1071), without a resident's ownership rules.
+    pub fn keeps_ended_trades(self) -> Self {
+        AutoStopState {
+            settings_lag: true,
             ..self
         }
     }
@@ -704,6 +744,42 @@ impl AutoStopState {
     pub fn set_stored_owned(&mut self, value: &Value) {
         self.stored = read_auto_stop_owned(value);
         self.owned = merge_auto_stop_owned(&self.stored, &self.page).unwrap_or_default();
+    }
+
+    /// Merge another copy of the resident account's shared ownership record.
+    pub fn merge_stored_owned(&mut self, value: &Value, account: &str) {
+        let incoming = read_auto_stop_owned_for(value, Some(account));
+        self.stored = merge_auto_stop_owned(&self.stored, &incoming).unwrap_or_default();
+        self.owned = merge_auto_stop_owned(&self.stored, &self.page).unwrap_or_default();
+        self.note_claims_taken_back(&incoming, account);
+    }
+
+    /// A page whose trader's stop was refused owns the id again after its claim. Only one copy's two
+    /// times are compared: across copies an own record may predate the claim on another clock.
+    fn note_claims_taken_back(&mut self, incoming: &AutoStopOwned, account: &str) {
+        let claims = incoming.disowned.iter().filter_map(|all| all.get(account));
+        let taken_back = self
+            .claims_taken_back
+            .entry(account.to_owned())
+            .or_default();
+        for (id, claimed) in claims.flatten() {
+            if recorded_at(incoming, OwnedMap::Ids, account, id).is_some_and(|own| own > *claimed) {
+                let last = taken_back.entry(id.clone()).or_insert(*claimed);
+                *last = math_max(*last, *claimed);
+            }
+        }
+        taken_back
+            .retain(|id, _| recorded_at(&self.owned, OwnedMap::Disowned, account, id).is_some());
+    }
+
+    /// The trader claimed the id and no client took that claim back.
+    fn is_claimed(&self, account: &str, id: &str) -> bool {
+        let taken_back = self
+            .claims_taken_back
+            .get(account)
+            .and_then(|claims| claims.get(id));
+        recorded_at(&self.owned, OwnedMap::Disowned, account, id)
+            .is_some_and(|claimed| taken_back.is_none_or(|back| claimed > *back))
     }
 
     /// The record every ownership read sees (TS `readOwned`).
@@ -851,25 +927,33 @@ impl AutoStopState {
             })
     }
 
-    /// Rust only (TEAL-875): `remember_own_auto_stop` for a placement recorded held at `held_at`
-    /// and restored later. An id the trader took after that stays the trader's, under either of
-    /// a Bitunix stop's names (TEAL-959). It was placed on `symbol`'s `side`
-    /// (`remember_own_auto_stop_on`).
-    pub fn remember_restored_auto_stop(
+    /// Rust only (TEAL-931): reconcile an unresolved resident placement on `symbol`'s `side`. A
+    /// held venue id alone cannot tell the original placement from a reused slot. Keep that fact
+    /// after releasing the hold so a trader claim, before or after, vetoes its ownership whatever
+    /// the browser's clock says, under either of a Bitunix stop's names (TEAL-959).
+    pub fn reconcile_held_auto_stop(
         &mut self,
         id: &str,
         account: &str,
         (symbol, side): (&str, PositionSide),
-        held_at: f64,
         now: f64,
     ) {
-        let disowned = recorded_ids_of(id)
-            .iter()
-            .filter_map(|name| recorded_at(&self.owned, OwnedMap::Disowned, account, name))
-            .reduce(math_max);
-        if disowned.is_none_or(|at| at <= held_at) {
+        let names = recorded_ids_of(id);
+        if !names.iter().any(|name| self.is_claimed(account, name)) {
             self.remember_own_auto_stop_on(id, account, symbol, side, now);
         }
+
+        let reconciled = self
+            .reconciled_held_ids
+            .entry(account.to_owned())
+            .or_default();
+        reconciled.extend(names);
+        // Keep the provenance while either record knows this id. A delayed ownership copy
+        // can arrive after a claim prevented the hold from recording ownership here.
+        reconciled.retain(|name| {
+            recorded_at(&self.owned, OwnedMap::Ids, account, name).is_some()
+                || recorded_at(&self.owned, OwnedMap::Disowned, account, name).is_some()
+        });
     }
 
     /// TS: keepOwnAutoStopsRecorded. Own stops still resting stay among the newest recorded ids.
@@ -911,6 +995,30 @@ impl AutoStopState {
     pub fn disown_auto_stops(&mut self, ids: &[String], account: &str, now: f64) {
         let names: Vec<String> = ids.iter().flat_map(|id| recorded_ids_of(id)).collect();
         self.record_ids(OwnedMap::Disowned, account, &names, now);
+    }
+
+    /// Rust only (TEAL-931): a trader's whole stop that took `id`'s slot at `taken_at` proved to have
+    /// done nothing, so the resident's own stop still rests there. This box's note of the taking goes,
+    /// or it would veto the stop for good; a claim the trader's client recorded stays.
+    pub fn reown_after_refused_take(
+        &mut self,
+        id: &str,
+        account: &str,
+        (symbol, side): (&str, PositionSide),
+        taken_at: f64,
+        now: f64,
+    ) {
+        for record in [&mut self.stored, &mut self.page, &mut self.owned] {
+            let disowned = record.disowned.as_mut();
+            if let Some(times) = disowned.and_then(|accounts| accounts.get_mut(account)) {
+                for name in recorded_ids_of(id) {
+                    if times.get(&name) == Some(&taken_at) {
+                        times.remove(&name);
+                    }
+                }
+            }
+        }
+        self.remember_own_auto_stop_on(id, account, symbol, side, now);
     }
 
     /// TS: rememberOwnAutoStopEntries.
@@ -978,6 +1086,7 @@ impl AutoStopState {
     /// id remembered on another symbol or side records nothing of `order` (TEAL-871).
     fn recorded_ownership(&self, account: &str, order: &Order) -> Option<bool> {
         let id = order.id.as_str();
+        let names = recorded_ids_of(id);
         let here = scope_key(account, id, &order.symbol, stop_guards_side(order));
         let elsewhere = !self.scoped.contains_key(&here)
             && self
@@ -985,7 +1094,7 @@ impl AutoStopState {
                 .keys()
                 .any(|(on, scoped, ..)| on == account && scoped == id);
         let newest = |map: OwnedMap| {
-            recorded_ids_of(id)
+            names
                 .iter()
                 .filter_map(|name| recorded_at(&self.owned, map, account, name))
                 .reduce(math_max)
@@ -994,6 +1103,14 @@ impl AutoStopState {
         // an id scoped elsewhere owns nothing here, but a disown of it still stands (#4464 review)
         if elsewhere {
             return disowned.map(|_| false);
+        }
+        if names.iter().any(|name| self.is_claimed(account, name))
+            && self
+                .reconciled_held_ids
+                .get(account)
+                .is_some_and(|reconciled| names.iter().any(|name| reconciled.contains(name)))
+        {
+            return Some(false);
         }
         let own = newest(OwnedMap::Ids);
         if own.is_none() && disowned.is_none() {
@@ -2096,7 +2213,7 @@ impl AutoStopState {
                 .frozen_side(account, symbol, side)
                 .is_some_and(|record| !is_resting(record));
         if ends
-            && self.resident
+            && self.settings_lag
             && frozen_record(&self.delivered_frozen, account, symbol, name)
                 .is_some_and(|record| !is_resting(record))
         {

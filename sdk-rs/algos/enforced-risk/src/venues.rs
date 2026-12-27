@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::auto_stop::AUTO_STOP_MAX_ADVERSE_MOVE_BPS;
 use crate::messages::{AutoStopUnavailableParams, AutoStopUnavailableReason, MessageInfo};
-use crate::types::Literal;
+use crate::types::{EntryStopRefused, Literal};
 
 /// Every `exchangeMetadata` key in safe-cex `exchangeMetadata.ts`, pinned to the TS source.
 pub(crate) const KNOWN_VENUES: [&str; 50] = [
@@ -256,6 +256,32 @@ pub fn attached_stop_held_by(exchange_name: &str) -> Option<AttachedStopHeld> {
 pub fn leaves_entry_stops(exchange_name: &str) -> bool {
     exchange_name == "kucoin"
         || attached_stop_held_by(exchange_name) == Some(AttachedStopHeld::AttachedStop)
+}
+
+/// TS: entryStopRefusedOn. Which entries the venue's engine refuses, before sending, when they carry a stop loss
+/// (TEAL-1038); each venue's order builder is cited beside its TS entry. An unlisted venue refuses none.
+pub fn entry_stop_refused_on(exchange_name: &str, symbol: &str) -> EntryStopRefused {
+    let every = match exchange_name {
+        "cryptocom" | "derive" | "txflow" | "polymarket" => true,
+        "coinbase" => !is_coinbase_drb_perp(exchange_name, symbol),
+        _ => false,
+    };
+    EntryStopRefused {
+        resting: every,
+        market: every || exchange_name == "kraken",
+    }
+}
+
+/// TS: marketEntryStopLimit. The largest native size a market entry can carry its stop loss at: 0 where the venue takes
+/// none, else no bound. ApeX splits an entry above its largest order, and refuses to split one that carries a stop.
+pub fn market_entry_stop_limit(exchange_name: &str, symbol: &str, maximum_amount: f64) -> f64 {
+    if entry_stop_refused_on(exchange_name, symbol).market {
+        0.0
+    } else if exchange_name == "apexomni" && maximum_amount > 0.0 {
+        maximum_amount
+    } else {
+        f64::INFINITY
+    }
 }
 
 /// TS: placesRealStopWhileFlat. No venue has met the bar yet (2026-12-12 probes).

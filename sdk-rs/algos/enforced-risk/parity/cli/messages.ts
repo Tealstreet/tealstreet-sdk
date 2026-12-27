@@ -1,3 +1,7 @@
+// The CLI gate's TypeScript as it shipped before TEAL-751 moved it into the crate, kept here only as the
+// parity oracle for `cliFamilies.ts`; nothing else imports it. Change it only with `src/cli_gate.rs`,
+// for a deliberate change of the CLI's rule.
+
 /**
  * The CLI's enforced-risk wording. Where web says the same thing (`enforcedRiskRuntimeMessages.ts`, English
  * defaults) the text matches it; the refusals themselves come from the shared core's `message`.

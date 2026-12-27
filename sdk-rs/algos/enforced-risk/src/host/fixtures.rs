@@ -8,8 +8,8 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 
 use super::maintainer::{
-    Action, AmountLimits, Connection, Event, MaintainerState, PassContext, PassStep, Pricing,
-    SendResult, SidePass, StoreView,
+    Action, AmountLimits, Connection, Event, MaintainerState, OrdersRead, PassContext, PassStep,
+    Pricing, SendResult, SidePass, StoreView,
 };
 use super::state::{AutoStopState, HostPosition};
 use crate::currency::RiskCurrencyContext;
@@ -181,6 +181,7 @@ pub fn book(orders: &[Rc<Order>], max_loss: MaxLoss) -> Book {
         farthest_brackets: PerSide::default(),
         reduce_only_market: false,
         attached_stop_on_resting: false,
+        entry_stop_refused: None,
         entry_stop_replacement_of: None,
         bracket_stop_of: None,
         known_stops_of: None,
@@ -292,9 +293,12 @@ pub struct World {
     /// `StoreView::orders_stale` and `account_orders_read_at`, as the venue's census sets them.
     pub orders_stale: bool,
     pub orders_read_at: Option<f64>,
+    pub count_may_be_low: bool,
     pub now: f64,
     pub sent: Vec<Action>,
     pub events: Vec<Event>,
+    /// Where each orders read stands.
+    pub orders_read: Box<dyn Fn(u64) -> OrdersRead>,
     /// The venue's answer to each write; `Done { ids: ["stop"] }` for a placement by default.
     pub venue: VenueAnswer,
 }
@@ -333,9 +337,11 @@ impl World {
             settings_current: true,
             orders_stale: false,
             orders_read_at: None,
+            count_may_be_low: false,
             now: T0,
             sent: Vec::new(),
             events: Vec::new(),
+            orders_read: Box::new(|_| OrdersRead::Pending),
             venue: Box::new(ok_venue),
         }
     }
@@ -379,11 +385,14 @@ impl World {
             private_live: true,
             orders_loaded: true,
             orders_stale: self.orders_stale,
+            positions_stale: false,
             account_orders_read_at: self.orders_read_at,
+            orders_read: &|read| (self.orders_read)(read),
             market: Some(&self.market),
             amount_limits: self.amount_limits,
             live_book: Some(&book),
             remaining_native: &remaining_native,
+            count_may_be_low: self.count_may_be_low,
         };
         let mut ctx = PassContext {
             pricing: &self.pricing,

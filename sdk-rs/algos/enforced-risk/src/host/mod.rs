@@ -5,7 +5,7 @@ pub mod closed_trade;
 #[cfg(test)]
 mod closed_trade_tests;
 #[cfg(test)]
-mod fixtures;
+pub(crate) mod fixtures;
 #[cfg(test)]
 mod flat_side_tests;
 pub mod lease_key;
@@ -13,5 +13,7 @@ pub mod maintainer;
 pub mod messages;
 pub mod opening;
 pub mod owned_record;
+#[cfg(test)]
+mod refused_move_tests;
 pub mod state;
 pub mod telemetry;
