@@ -1706,6 +1706,18 @@ async fn a_part_filled_entry_counts_once_whatever_arrives_first() {
     assert!(unproven > right, "{unproven} against {right}");
 }
 
+// TEAL-1099: a dropped private stream changes no row, and a gap the tracker never saw would be taken for a move
+#[tokio::test]
+async fn a_positions_list_going_out_of_date_reaches_the_landed_fills_with_no_row_changed() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    for stale in [false, true, false] {
+        set_loaded(&world, |loaded| loaded.positions_stale = stale);
+        world.resident.note_landed(&Change::default());
+        assert_eq!(world.resident.landed.out_of_date(), stale);
+    }
+}
+
 // TEAL-1150: an order from elsewhere shows in the position before its own fill, and ours is taken for it. The stop
 // placed for all three stays, however long that lasts, until a read asked for after the fill agrees.
 #[tokio::test]
