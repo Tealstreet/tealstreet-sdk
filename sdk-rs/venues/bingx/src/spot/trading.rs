@@ -200,8 +200,6 @@ impl BingxSpot {
             || o.trigger_type.is_some()
             || o.tp_trigger_type.is_some()
             || o.sl_trigger_type.is_some()
-            || o.reduce_only == Some(true)
-            || o.close == Some(true)
             || o.stp_mode.is_some()
             || o.bybit_bbo.is_some()
             || o.bybit_slippage_tolerance_ticks.is_some()

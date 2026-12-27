@@ -2786,6 +2786,25 @@ fn spot_reduce_only_sell_is_a_plain_sell() {
     assert!(!s.e.store().order("spot-sell").unwrap().reduce_only);
 }
 
+#[test]
+fn spot_reduce_only_or_close_buy_is_refused_unsent() {
+    for close in [false, true] {
+        let mut s = Session::new("DEFAULT", true).ready();
+        let mut buy = opts("BTC-USD", OrderType::Limit, OrderSide::Buy, 1.0);
+        buy.reduce_only = Some(!close);
+        buy.close = Some(close);
+        s.command(Command::PlaceOrders {
+            command: 316,
+            orders: vec![buy],
+        });
+        assert!(s.done(316).unwrap_err().contains("on a Spot buy"));
+        assert_eq!(
+            s.failures[&316].outcome,
+            Some(safe_cex_engine::Outcome::NotSent)
+        );
+    }
+}
+
 const BRACKET_REST: &str = r#"{"order_id":"bracket-1","client_order_id":"site","product_id":"BTC-PERP-INTX","side":"SELL","status":"OPEN","order_type":"BRACKET","filled_size":"0","average_filled_price":"0","order_configuration":{"trigger_bracket_gtc":{"base_size":"1","limit_price":"120","stop_trigger_price":"90"}}}"#;
 
 #[test]
