@@ -1979,14 +1979,15 @@ fn a_symbol_cancel_ends_a_long_scaled_order_within_a_turn() {
         (r.url.contains("/fapi/v1/order?")).then(|| format!(r#"{{"orderId":{}}}"#, n + 1))
     });
     let (placed, words) = run.stopped(LADDER);
-    assert_eq!(placed, 50, "{words}");
+    // One of the first 50 requests is a clock read.
+    assert_eq!(placed, 49, "{words}");
     assert!(
         words.contains("weren’t sent because you cancelled the orders"),
         "{words}"
     );
     let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
     assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
-    assert_eq!(run.count("Post"), 50);
+    assert_eq!(run.count("Post"), 49);
     let cancelled = run.at("Delete");
     let waited = cancelled - run.sent[49].0;
     assert!(waited > 0. && waited <= 100., "{waited}");
