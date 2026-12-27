@@ -8845,3 +8845,44 @@ fn a_released_cancel_that_never_left_the_host_is_not_sent() {
     assert_eq!((partial.total, partial.failed_index), (Some(1), Some(0)));
     assert!(!h.has_request("/v5/order/cancel"), "never sent again");
 }
+
+/// TEAL-1262: on an inverse-only account a cancel by id whose order filled just before
+/// Bybit's absent answer has no symbol left to read by; it ends unknown, never panics.
+#[test]
+fn inverse_cancel_by_id_of_an_order_that_just_filled_ends_unknown() {
+    let mut h = ready(Variant::Inverse);
+    let row = |status: &str, filled: &str| {
+        format!(
+            r#"{{"topic":"order.inverse","data":[{{"category":"inverse","symbol":"BTCUSD","orderId":"gone","orderStatus":"{status}","orderType":"Limit","side":"Buy","price":"50000","qty":"1000","cumExecQty":"{filled}","leavesQty":"0"}}]}}"#
+        )
+    };
+    h.message("/v5/private", &row("New", "0"));
+    h.command(Command::CancelOrders {
+        command: 130,
+        ids: vec!["gone".into()],
+    });
+    let cancel = h.take("/v5/order/cancel");
+    // The fill lands first and its row leaves the store with no kept copy.
+    h.message("/v5/private", &row("Filled", "1000"));
+    h.engine.store_mut().remove_orders(&["gone"]);
+    assert!(h.engine.store().order("gone").is_none());
+    assert!(h.engine.store().lost_order("gone").is_none());
+    let gone = if cancel.url.contains("cancel-batch") {
+        r#"{"retCode":0,"result":{"list":[{"orderId":"","orderLinkId":""}]},"retExtInfo":{"list":[{"code":110001,"msg":"order not exists or too late to cancel"}]}}"#
+    } else {
+        r#"{"retCode":110001,"retMsg":"order not exists or too late to cancel"}"#
+    };
+    h.reply(cancel.id, 200, gone);
+    assert!(
+        !h.has_request("orderId=gone"),
+        "no status read without a symbol"
+    );
+    while h.has_request("/v5/order/realtime") {
+        h.respond("/v5/order/realtime", 200, EMPTY);
+    }
+    h.advance(5_000.0);
+    assert!(h.result(130).unwrap().is_err(), "{:?}", h.result(130));
+    assert!(h.unknown.contains(&130));
+    assert!(!h.has_request("orderId=gone"));
+    assert!(!h.has_request("/v5/order/cancel"), "never resent");
+}

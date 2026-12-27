@@ -3522,7 +3522,13 @@ impl Venue for BybitLinear {
         cx: &mut Cx<'_, Pending>,
         read: safe_cex_engine::gone_order::GoneRead,
     ) {
-        self.select_category(self.category_for(&read.symbol));
+        // An unnamed symbol maps to linear, which an inverse-only account does not hold.
+        let category = self.category_for(&read.symbol);
+        if read.symbol.is_empty() || !self.category_enabled(category) {
+            cx.gone_order_read(read.token, None);
+            return;
+        }
+        self.select_category(category);
         let query = sign::Query::new()
             .str("category", self.paths.category)
             .str("symbol", &read.symbol)
