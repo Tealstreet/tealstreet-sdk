@@ -20,6 +20,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # A fetch that goes silent ends after a minute, and actions/checkout then tries again.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1
+  GIT_HTTP_LOW_SPEED_TIME: 60
+
 jobs:
   nx-integration:
     if: ${{ github.event_name == 'pull_request' }}
@@ -31,7 +36,8 @@ jobs:
     name: SDK checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - timeout-minutes: 5
+        uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -79,7 +85,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - timeout-minutes: 5
+        uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -132,7 +139,8 @@ jobs:
       GITLEAKS_VERSION: 8.30.1
       GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
     steps:
-      - uses: actions/checkout@v4
+      - timeout-minutes: 5
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
           filter: blob:none

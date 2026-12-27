@@ -14,6 +14,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # A fetch that goes silent ends after a minute, and actions/checkout then tries again.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1
+  GIT_HTTP_LOW_SPEED_TIME: 60
   HUSKY: '0'
   TURBO_TELEMETRY_DISABLED: '1'
   TURBO_CACHE: 'local:rw'
@@ -42,6 +45,7 @@ jobs:
       wasm-groups: ${{ steps.wasm.outputs.groups }}
     steps:
       - id: gate
+        timeout-minutes: 5
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
@@ -51,6 +55,7 @@ jobs:
             .github/actions
           persist-credentials: false
       - id: nx
+        timeout-minutes: 10
         uses: ./gate/.github/actions/nx-candidate
         with:
           nx-key: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
@@ -102,7 +107,8 @@ jobs:
       FINGERPRINT: ${{ needs.base.outputs.wasm-fingerprint }}
       FAMILIES: ${{ fromJSON(needs.base.outputs.wasm-groups)[matrix.index] }}
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           path: gate
@@ -120,6 +126,7 @@ jobs:
           path: ${{ runner.temp }}/nx-wasm
           key: nx-wasm-${{ runner.os }}-${{ runner.arch }}-${{ needs.base.outputs.wasm-fingerprint }}-${{ hashFiles('gate/.github/scripts/nx-wasm.mjs') }}-${{ matrix.index }}
       - if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+        timeout-minutes: 5
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
@@ -161,6 +168,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - id: gate
+        timeout-minutes: 5
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
@@ -170,6 +178,7 @@ jobs:
             .github/actions
           persist-credentials: false
       - id: nx
+        timeout-minutes: 20
         uses: ./gate/.github/actions/nx-candidate
         with:
           nx-key: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
@@ -210,6 +219,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - id: gate
+        timeout-minutes: 5
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
@@ -219,6 +229,7 @@ jobs:
             .github/actions
           persist-credentials: false
       - id: nx
+        timeout-minutes: 20
         uses: ./gate/.github/actions/nx-candidate
         with:
           nx-key: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
@@ -254,6 +265,7 @@ jobs:
     timeout-minutes: 75
     steps:
       - id: gate
+        timeout-minutes: 5
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
@@ -263,6 +275,7 @@ jobs:
             .github/actions
           persist-credentials: false
       - id: nx
+        timeout-minutes: 20
         uses: ./gate/.github/actions/nx-candidate
         with:
           nx-key: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
@@ -306,6 +319,7 @@ jobs:
         shard: [1, 2, 3]
     steps:
       - id: gate
+        timeout-minutes: 5
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
@@ -315,6 +329,7 @@ jobs:
             .github/actions
           persist-credentials: false
       - id: nx
+        timeout-minutes: 20
         uses: ./gate/.github/actions/nx-candidate
         with:
           nx-key: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
@@ -346,6 +361,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - id: gate
+        timeout-minutes: 5
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
@@ -355,6 +371,7 @@ jobs:
             .github/actions
           persist-credentials: false
       - id: nx
+        timeout-minutes: 20
         uses: ./gate/.github/actions/nx-candidate
         with:
           nx-key: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}

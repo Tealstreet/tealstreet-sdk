@@ -15,13 +15,19 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # A fetch that goes silent ends after a minute, and actions/checkout then tries again.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1
+  GIT_HTTP_LOW_SPEED_TIME: 60
+
 jobs:
   build:
     name: Build and test the release
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - timeout-minutes: 5
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
       # Before any repo script runs: only reviewed, landed source is released.
