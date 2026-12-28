@@ -925,9 +925,12 @@ impl VenueError {
     }
 
     /// Replaces the message. When a bare unconfirmed sentence takes its place, what it said
-    /// moves to an empty `venue_message`, so the engine can still name it (TEAL-1221).
+    /// moves to an empty `venue_message`, so the engine can still name it (TEAL-1221). Without a
+    /// code that can be our own text, so it is named here and never quoted as the exchange's:
+    /// set `venue_message` first when the text is a reply's.
     pub fn unconfirmed(mut self, guidance: impl Into<String>) -> Self {
         let said = std::mem::replace(&mut self.message, guidance.into());
+        let mut ours = crate::unknown_cause::named_as_ours(&said, self.venue_message.as_deref());
         if self
             .venue_message
             .as_deref()
@@ -937,6 +940,18 @@ impl VenueError {
             && !crate::unknown_cause::generic(&said)
         {
             self.venue_message = Some(crate::diagnostic::clean_message(&said).into());
+            ours = self.venue_code.is_none();
+        }
+        if ours && let Some(text) = &self.venue_message {
+            crate::unknown_cause::name_as_ours(&mut self.message, text);
+        }
+        self
+    }
+
+    /// The message is a reply's text, so it is also kept as the exchange's.
+    pub fn from_reply(mut self) -> Self {
+        if self.venue_message.is_none() {
+            self.venue_message = Some(self.message.as_str().into());
         }
         self
     }

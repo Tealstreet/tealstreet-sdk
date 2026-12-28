@@ -381,6 +381,42 @@ fn a_reply_that_claims_a_result_is_quoted() {
             );
         }
     }
+    // What the message said can be our own text: it is the reason, but never the exchange's words.
+    for said in [
+        "KuCoin Spot cancel-all failed for some symbols",
+        "BloFin order refused before its reply was read",
+    ] {
+        let error = presented(
+            VenueError::new(said)
+                .outcome(Outcome::Unknown)
+                .unconfirmed(UNKNOWN_OUTCOME_TEXT),
+        );
+        assert_eq!(
+            error.message,
+            format!(
+                "We couldn’t confirm this change: {said}. Check your open orders before trying again."
+            )
+        );
+        // Guidance given twice, or a leg's reason shown by its command, still quotes nobody.
+        assert_eq!(
+            presented(error.clone().unconfirmed(UNKNOWN_OUTCOME_TEXT)).message,
+            error.message
+        );
+        let leg = ElementResult::Unknown {
+            error: Box::new(error.clone()),
+        };
+        assert_eq!(
+            presented(with_rows(unknown(), vec![leg])).message,
+            error.message
+        );
+        assert_eq!(presented(error.clone()), error);
+    }
+    // Our own account of the status stays outside the quote.
+    let status = VenueError::new("Paradex HTTP 408: order refused").outcome(Outcome::Unknown);
+    assert_eq!(
+        presented(status.from_reply().unconfirmed(UNKNOWN_OUTCOME_TEXT)).message,
+        "We couldn’t confirm this change: Paradex HTTP 408: the exchange said \"order refused\". Check your open orders before trying again."
+    );
     // Our own account of a lost connection is not the exchange's.
     let ours = presented(
         unknown()

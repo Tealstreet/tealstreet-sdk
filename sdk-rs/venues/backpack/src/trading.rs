@@ -2938,7 +2938,7 @@ fn refused_in_body(body: &str) -> bool {
 pub(crate) fn http_failure(status: u16, message: String) -> VenueError {
     let error = VenueError::new(message);
     with_unknown_guidance(match status {
-        408 | 500.. => error.outcome(Outcome::Unknown),
+        408 | 500.. => error.outcome(Outcome::Unknown).from_reply(),
         401 => error
             .kind(ErrorKind::AuthInvalid)
             .outcome(Outcome::Rejected),

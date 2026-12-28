@@ -94,6 +94,22 @@ fn code_shaped(code: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
 }
 
+/// Whether one of our unconfirmed sentences already names `text` without quoting the exchange.
+pub(crate) fn named_as_ours(message: &str, text: Option<&str>) -> bool {
+    let Some(text) = text.and_then(readable) else {
+        return false;
+    };
+    gap_before_detail(message)
+        .is_some_and(|start| message[start..].starts_with(text.trim_end_matches('.')))
+}
+
+/// Names a text that can be our own in a sentence that names nothing yet.
+pub(crate) fn name_as_ours(message: &mut String, text: &str) {
+    if let Some(text) = readable(text) {
+        insert(message, text.trim_end_matches('.'));
+    }
+}
+
 fn cause(error: &VenueError) -> Option<String> {
     // Some venues keep a whole reply body as the text: only its own code and text are a reason,
     // since the rest can echo the request.
@@ -116,7 +132,10 @@ fn cause(error: &VenueError) -> Option<String> {
     // A reply that claims a definite result is quoted: the change is still unconfirmed.
     let quoted = text
         .filter(|text| claims(error, code.is_some(), text))
-        .map(|text| format!("the exchange said \"{text}\""));
+        .map(|text| {
+            let (ours, said) = after_status(text);
+            format!("{ours}the exchange said \"{said}\"")
+        });
     let text = quoted.as_deref().or(text);
     match (text, code) {
         (Some(text), Some(code)) if !text.contains(&code) => Some(format!("{text} ({code})")),
@@ -126,10 +145,23 @@ fn cause(error: &VenueError) -> Option<String> {
     }
 }
 
+/// Our own "OKX HTTP 503: " before a reply's words, and those words.
+fn after_status(text: &str) -> (&str, &str) {
+    let ours = text.find("HTTP ").and_then(|at| {
+        let end = at + "HTTP 000: ".len();
+        let status = text.get(at + "HTTP ".len()..end)?.strip_suffix(": ")?;
+        status.bytes().all(|b| b.is_ascii_digit()).then_some(end)
+    });
+    text.split_at(ours.unwrap_or(0))
+}
+
 /// Whether the text is an exchange's reply that reads as a definite failure, which an unknown
 /// outcome is not. Only an exchange refuses; a failure can also be ours or the connection's.
 fn claims(error: &VenueError, coded: bool, text: &str) -> bool {
     use crate::ErrorKind as K;
+    if named_as_ours(&error.message, Some(text)) {
+        return false;
+    }
     let text = text.to_ascii_lowercase();
     let says = |words: &[&str]| words.iter().any(|word| text.contains(word));
     let ours = matches!(error.kind, Some(K::Network | K::Internal));

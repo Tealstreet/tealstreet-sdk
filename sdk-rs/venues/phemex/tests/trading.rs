@@ -834,7 +834,7 @@ fn assert_split_unknown(unknown: usize, body: Value, cause: &str) {
             assert_eq!(row.result, ElementResult::NotSent { error: None });
         }
     }
-    assert_eq!(actions.iter().filter(|a| matches!(a, Action::Notice(Notice::CommandError { command: 93, message }) if message == GUIDANCE)).count(), 1);
+    assert_eq!(actions.iter().filter(|a| matches!(a, Action::Notice(Notice::CommandError { command: 93, message }) if message == GUIDANCE || message == &error.message)).count(), 1);
     let events: Vec<_> = actions
         .iter()
         .filter_map(|a| match a {

@@ -603,6 +603,8 @@ leaves the engine (`finish_sealed_command`), so no venue composes it.
   cause may be another leg's.
 - A reply that claims a result ("refused", "failed") is quoted as the exchange's words:
   `the exchange said "refused" (-1103)`.
+  Only a reply's own text is: `unconfirmed` names an uncoded message it moved without a quote, so
+  a venue holding a reply's text marks it with `VenueError::from_reply` first.
 - The command's queued `order.outcome_unknown` and `child_leg.failed` events name the same cause in
   their message; their fields are unchanged.
 - The exchange's words quoted in the sentence are cleaned, capped at 160 characters, and dropped

@@ -1287,7 +1287,11 @@ impl Orderly {
         let write = request.step.method != Method::Get;
         if write && (response.status == 408 || (500..600).contains(&response.status)) {
             let error = format!("Orderly HTTP {}: {}", response.status, response.body);
-            self.trade_lost(cx, request, ambiguous_write(VenueError::new(error)));
+            self.trade_lost(
+                cx,
+                request,
+                ambiguous_write(VenueError::new(error).from_reply()),
+            );
             return;
         }
         // A successful envelope with an unusable ACK cannot prove a write was rejected.
@@ -2001,7 +2005,7 @@ fn answer_failure(response: Response<'_>, message: String, write: bool) -> Venue
     // HTTP status outranks even a documented native refusal. Reads keep their
     // existing classification below.
     if write && (response.status == 429 || code == Some(-1003)) {
-        return ambiguous_write(error.kind(ErrorKind::RateLimited));
+        return ambiguous_write(error.kind(ErrorKind::RateLimited).from_reply());
     }
     let rejected = |error: VenueError, kind| error.kind(kind).outcome(Outcome::Rejected);
     match (response.status, code) {

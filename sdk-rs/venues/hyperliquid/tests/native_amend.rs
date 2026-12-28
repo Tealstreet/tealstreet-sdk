@@ -1822,7 +1822,7 @@ fn late_linkage_warning_survives_unknown_replacement_results() {
                 );
             } else {
                 let cause = if lost_reply {
-                    "reply lost after replacement release"
+                    "reply lost after replacement release; Your BTC-PERP order was cancelled, but its replacement wasn’t confirmed"
                 } else {
                     ""
                 };

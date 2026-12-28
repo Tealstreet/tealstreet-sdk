@@ -1122,7 +1122,12 @@ fn cancel_all_with_a_failed_symbol_is_not_reported_done() {
                 r#"{{"code":"200000","data":{{"succeedSymbols":["BTC-USDT"],"failedSymbols":{failed}}}}}"#
             ),
         );
-        assert!(h.done(1).is_err(), "{failed}");
+        // The sentence is ours, so it is named without quoting KuCoin.
+        assert_eq!(
+            h.done(1).unwrap_err(),
+            "We couldn’t confirm this change: KuCoin Spot cancel-all failed for some symbols. Check your open orders before trying again.",
+            "{failed}"
+        );
     }
 }
 
@@ -1787,7 +1792,7 @@ fn failed_write_diagnostic_precedes_done_without_a_second_uncorrelated_log() {
         request: request.id,
         error: "failed write transport",
     });
-    let error=h.actions.iter().position(|a| matches!(a,Action::Notice(Notice::CommandError{command:91,message}) if message=="We couldn’t confirm this change. Check your open orders before trying again.")).unwrap();
+    let error=h.actions.iter().position(|a| matches!(a,Action::Notice(Notice::CommandError{command:91,message}) if message=="We couldn’t confirm this change: failed write transport. Check your open orders before trying again.")).unwrap();
     let done=h.actions.iter().position(|a| matches!(a,Action::Notice(Notice::CommandFailed { command: 91, error: message }) if safe_cex_engine::error::carries_guidance(&message.legacy_text(), "We couldn’t confirm this change. Check your open orders before trying again."))).unwrap();
     assert!(
         error < done,

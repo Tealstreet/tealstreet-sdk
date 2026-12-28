@@ -1362,7 +1362,7 @@ pub(crate) fn http_failure(status: u16, message: String) -> VenueError {
 fn write_failure(status: u16, message: String) -> VenueError {
     let error = http_failure(status, message);
     if matches!(status, 408 | 429 | 500..) {
-        ambiguous_write(error)
+        ambiguous_write(error.from_reply())
     } else {
         error
     }

@@ -2808,7 +2808,7 @@ fn reduce_only_refusal(status: u16, body: &str) -> Option<VenueError> {
 fn write_failure(status: u16, message: String) -> VenueError {
     let error = answer_failure(status, message);
     if matches!(status, 408 | 429 | 500..) {
-        ambiguous_write(error)
+        ambiguous_write(error.from_reply())
     } else {
         error
     }
