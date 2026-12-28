@@ -358,6 +358,8 @@ const ERROR_CAUSES: readonly string[] = [
   'HISTORY_WINDOW_MISMATCH',
   'HISTORY_NETWORK',
   'HISTORY_TIMEOUT',
+  'DEVICE_CLOCK',
+  'SIGNING_KEY_UNREADABLE',
 ];
 
 /** Detached, closed cause and history evidence for diagnostics; never copies a row or request. */
