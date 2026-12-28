@@ -1672,7 +1672,8 @@ hold time before it counts.
 On Paradex a Local or Cosigned page always waits, using the decisions its worker or exchange server
 relays (`confirmsOnPage`). `RefusalNotices` drops the source's own error for a refusal the placement
 already reports, so it is told once; that error is a separate message, so it is expected for up to 1 s
-after the placement ends. Other orders' refusals are still shown. DELEGATED does not wait.
+after the placement ends. Other orders' refusals are still shown. TWAP, chase and
+DELEGATED placements on Paradex wait in Rust, by the same rules (`sdk-rs/algos/runtime/src/decisions.rs`).
 Venue side: `sdk-rs/README.md`, "Orders decided after the placement answer".
 
 ## Automatic retries are for reads only

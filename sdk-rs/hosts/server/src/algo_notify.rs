@@ -940,6 +940,10 @@ impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
         let target = placement_target(&command);
         self.tap_rejection(target, self.port.command(command))
     }
+    fn place(&self, command: Command) -> CommandFuture {
+        let target = placement_target(&command);
+        self.tap_rejection(target, self.port.place(command))
+    }
     fn command_with_authority(
         &self,
         command: Command,

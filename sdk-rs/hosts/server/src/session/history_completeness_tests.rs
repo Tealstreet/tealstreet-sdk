@@ -14,6 +14,7 @@ fn hosted_replies(reads: &[(u32, &str, &str)], notices: &[Value]) -> Vec<Value> 
                 incomplete: None,
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
     }

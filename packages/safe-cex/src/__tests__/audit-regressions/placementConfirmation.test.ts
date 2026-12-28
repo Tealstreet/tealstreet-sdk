@@ -3,6 +3,7 @@ import type { ExchangeName, PlaceOrderOpts } from '../../types';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import sharedCases from '../../../../../sdk-rs/algos/runtime/tests/fixtures/placement-decisions.json';
 import {
   decidesAfterAnswer,
   PLACEMENT_DECISION_WAIT_MS,
@@ -88,6 +89,31 @@ describe('settle', () => {
     expect(await watch.settle(['a'])).toMatchObject({ live: ['a'], refused: [], undecided: [] });
   });
 });
+
+// The same cases run against the Rust copy of these rules, in `sdk-rs/algos/runtime/src/decisions.rs`.
+it.each(sharedCases)(
+  'shared with Rust: $name',
+  async ({ orders, ids, heard, endsWait, live, refused: gone, undecided }) => {
+    const sent = orders.map((order) => ({ ...market, ...order }) as PlaceOrderOpts);
+    const watch = watchOn('paradex', sent);
+    for (const event of heard as Record<string, string>[]) {
+      if (event.fill) watch.receiveFill({ orderId: event.fill } as Parameters<PlacementWatch['receiveFill']>[0]);
+      else if (event.accepted) watch.receiveEvent(accepted(event.accepted));
+      else {
+        const { fields, ...row } = refused(event.refused, event.refused, event.orderType);
+        watch.receiveEvent({ ...row, fields: { ...fields, filled: event.filled } } as never);
+      }
+    }
+    let done = false;
+    const settled = watch.settle(ids).finally(() => (done = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).toBe(endsWait);
+    await vi.advanceTimersByTimeAsync(PLACEMENT_DECISION_WAIT_MS);
+    const decisions = await settled;
+    expect(decisions).toMatchObject({ live, undecided });
+    expect(decisions.refused.map(({ id }) => id)).toEqual(gone);
+  },
+);
 
 describe('placementFailure', () => {
   it('is nothing when every order was taken', async () => {
