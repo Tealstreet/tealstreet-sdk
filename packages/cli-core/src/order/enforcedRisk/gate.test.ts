@@ -52,6 +52,7 @@ const exchangeWith = (placeOrder: ExchangeLike['placeOrder'] = vi.fn(async () =>
       orders: [],
       loaded: { positions: true },
     },
+    sliceMinimum: () => ({ step: 0.001, minimum: 0.001, contracts: false }),
     placeOrder,
   }) as unknown as ExchangeLike;
 
@@ -335,6 +336,17 @@ describe('the host sends the store as data and applies the answer', () => {
     });
     // no balance loaded: NaN crosses the wire and comes back NaN
     expect((input.trade as { adjustedBalance: number }).adjustedBalance).toBeNaN();
+  });
+
+  it("hands the crate the engine's smallest order, never the published amount, which OKX states in coins", () => {
+    const exchange = Object.assign(exchangeWith(), {
+      sliceMinimum: (_symbol: string, order?: { market?: boolean; reduceOnly?: boolean }) =>
+        order?.reduceOnly ? { step: 0.01, minimum: order.market ? 0.02 : 0.01, contracts: true } : undefined,
+    });
+    exchange.store!.markets = [{ ...MARKET, limits: { ...MARKET.limits, amount: { min: 10, max: 1_000 } } }];
+    prepareCliOrder(exchange, marketBuy(0.06));
+    const input = calls.find((c) => c.op === 'cliAdmitOrder')!.input as Record<string, never>;
+    expect(input.trade).toMatchObject({ minimumAmount: 0.01 });
   });
 
   it('sends the size and stop the crate admitted, holds its ledger and prints its sizing line', () => {

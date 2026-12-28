@@ -453,21 +453,6 @@ pub fn cli_governed_account(
     Ok(governed_policy(scene, host, None)?.map(|governed| governed.account.to_owned()))
 }
 
-/// TS: nativeMinimumOf. The market's minimum order size in native units, or 0 (MEXC publishes base).
-fn native_minimum_of(trade: &TradeRead, exchange_name: &str) -> f64 {
-    let min = trade.minimum_amount;
-    if !positive(min) {
-        return 0.0;
-    }
-    if exchange_name != "mexc" {
-        return min;
-    }
-    match trade.market.contract_size {
-        Some(size) if positive(size) => min / size,
-        _ => 0.0,
-    }
-}
-
 /// TS (web): isHedgedTrade. Whether the symbol trades in hedge mode: the one rule for the leg an order is held on and
 /// the leg its fill is booked on, which must agree or the order counts again beside itself (TEAL-1266). A flat account
 /// may list no row, so what the ledger holds answers next, then the account-wide report, which a one-way row outranks.
@@ -884,15 +869,11 @@ fn opening_sent(outcome: &SentOutcome) -> f64 {
 }
 
 /// TS: assertAboveMinimum.
-fn assert_above_minimum(
-    sizing: Option<&Sizing>,
-    trade: &TradeRead,
-    exchange_name: &str,
-) -> Result<(), String> {
+fn assert_above_minimum(sizing: Option<&Sizing>, trade: &TradeRead) -> Result<(), String> {
     let Some(sizing) = sizing.filter(|sizing| sizing.sent > 0.0) else {
         return Ok(());
     };
-    let minimum = native_minimum_of(trade, exchange_name);
+    let minimum = trade.minimum_amount;
     if sizing.sent < minimum * (1.0 - 1e-9) {
         let description = match sizing.max_loss {
             None => messages::mode(),
@@ -1230,7 +1211,7 @@ fn algo_decision(
         return Err(messages::algo_needs_stop(input.kind));
     }
     let sizing = sizing_of(&decision_book, &candidate, &outcome);
-    assert_above_minimum(sizing.as_ref(), trade, scene.exchange_name)?;
+    assert_above_minimum(sizing.as_ref(), trade)?;
     Ok(AlgoDecision::Start {
         native_size: part.native_size,
         report: sizing.map(|sizing| messages::algo_sized_down(input.kind, &sizing.reason)),
@@ -1691,7 +1672,7 @@ fn order_decision(
             market_stop_taken(scene, &leg, &part)?;
         }
         let sizing = sizing_of(&decision_book, &candidate, &outcome);
-        assert_above_minimum(sizing.as_ref(), trade, scene.exchange_name)?;
+        assert_above_minimum(sizing.as_ref(), trade)?;
         return Ok(OrderDecision {
             part,
             leg,
@@ -1860,7 +1841,7 @@ fn auto_order_decision(
             currency,
         }
     });
-    assert_above_minimum(sizing.as_ref(), trade, scene.exchange_name)?;
+    assert_above_minimum(sizing.as_ref(), trade)?;
     // As web's gate (`applyBracketStop`): every entry carries the stop it was priced with, the trader's own or Auto
     // SL's, except where the side's Full stop already covers its fill. Beside the trader's Full stop farther out,
     // or over it on HyroTrader (whose entry stop takes the Full slot on fill), no stop of Auto SL's can go.

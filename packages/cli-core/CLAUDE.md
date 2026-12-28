@@ -319,6 +319,10 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
   stand-in also expires after 15 s). The proof is `readPositions` (fresh, only where `capabilities.freshPositions`);
   `refreshAccountOrders` is only a reconcile ask. `fetchPositions` is never evidence. A timed-out send needs a read
   issued 10 s past its timeout. The CLI has no Clear: a restart drops the ledger.
+- **The minimum a sized-down order is held to is the engine's** (`cliSmallestOrder` over `exchange.sliceMinimum`; the Rust
+  hosts read the same `Venue::order_minimum`). Never `market.limits.amount.min`: OKX, BloFin and MEXC publish it in coins
+  and take orders in contracts, so an order far above the minimum was refused. Read it in the gate only, never in
+  `cliTradeSpec`, which store listeners call.
 - **An order and its fill must be on the same leg (TEAL-1266, web TEAL-1252).** The crate's `isHedgedTrade` is the one
   rule for both: a listed hedge row, else the leg the ledger holds on the symbol, else a listed one-way row, else the
   account's reported mode (`store.options.isHedged`, the trade spec's `accountHedged`). A flat hedge account may list no
