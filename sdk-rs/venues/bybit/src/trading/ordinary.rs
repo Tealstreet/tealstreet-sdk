@@ -2892,6 +2892,17 @@ impl BybitLinear {
         }
         match (verdict, &planned.call) {
             (Verdict::Satisfied(_), call) => {
+                if let Call::Cancel { ids } = call
+                    && ids.len() > 1
+                    && !ids.iter().all(|id| evidence.contains(id))
+                {
+                    // "Order not exists" for a whole batch, naming no order, proves none ended.
+                    if let Some(report) = cancellations {
+                        report.already_gone(error.clone());
+                    }
+                    self.satisfied_effects(cx, call);
+                    return Decision::Failed(error.outcome(Outcome::Unknown));
+                }
                 if let Call::Cancel { ids } = call {
                     // Absent at Bybit: a dropped row's kept copy ends; the order read relists it if live.
                     super::forget_lost_trees(

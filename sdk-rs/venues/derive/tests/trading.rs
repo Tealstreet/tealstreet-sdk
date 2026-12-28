@@ -162,6 +162,9 @@ impl Harness {
     }
 }
 
+#[path = "trading/cancel_several.rs"]
+mod cancel_several;
+
 fn opts(value: serde_json::Value) -> PlaceOrderOpts {
     serde_json::from_value(value).unwrap()
 }

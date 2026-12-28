@@ -40,7 +40,7 @@ struct Scope {
     all_symbol: Option<String>,
 }
 
-fn native(id: &str) -> &str {
+pub(crate) fn native(id: &str) -> &str {
     [
         "__stop_loss",
         "__take_profit",

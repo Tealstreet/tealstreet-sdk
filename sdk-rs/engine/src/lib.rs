@@ -3,6 +3,8 @@ pub mod backoff;
 pub mod book;
 pub mod book_output;
 pub mod bracket_link;
+#[cfg(feature = "cancel-split")]
+pub mod cancel_split;
 pub mod candle_output;
 pub mod capabilities;
 pub mod classify;

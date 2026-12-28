@@ -128,6 +128,11 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
 - A native `110001` cancel answer satisfies the cancellation intent without a
   resend. Existing fresh-read, fill-retention and unknown-outcome protections
   remain authoritative; it does not invent a cancellation or fill event.
+  That answer for a whole batch, without naming its orders, proves none of them ended, so
+  each stays Unknown (TEAL-1306).
+- A cancel of several orders goes out in parts of up to ten orders of one category, or one
+  order each without a batch endpoint, and a refused part or row stops no other; see
+  [Cancelling several orders at once](../../README.md#cancelling-several-orders-at-once-teal-1306).
 - `CancelOrdersWithSymbols` cancels an id the store holds no row for only when
   the command carries `own_orders`: the chaser or a TWAP naming an order it placed,
   so the symbol is proven. Any other caller's rowless id is refused NotSent before

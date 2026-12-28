@@ -1,0 +1,592 @@
+//! One cancel command for several orders, given to its venue in parts (TEAL-1306), so a
+//! refusal about one order never keeps another from its cancel. The parts share the command
+//! ID and run one after another; the caller gets one terminal with every order's own result.
+use crate::error::{ErrorKind, Outcome, Partial, VenueError, with_detail};
+use crate::model::{CancelOrderRef, Order};
+use crate::write_plan::{AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult};
+use crate::{Command, CommandId, Store};
+use std::collections::VecDeque;
+
+/// Which cancels may share one request: those with an equal key, up to `max` orders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CancelGroup {
+    pub key: u8,
+    pub max: usize,
+}
+
+impl CancelGroup {
+    pub const ALONE: Self = Self { key: 0, max: 1 };
+}
+
+/// Why an order was not cancelled, as the trader reads it.
+#[derive(Clone, PartialEq)]
+enum Why {
+    Refused(String),
+    NotSent(String),
+    Unconfirmed,
+    /// Not in the open orders list, which is complete or still loading.
+    Missing {
+        loaded: bool,
+    },
+}
+
+#[derive(Clone)]
+enum Ending {
+    Cancelled,
+    Failed(Why, Box<VenueError>),
+}
+
+struct Target {
+    id: String,
+    /// The symbol its row or the caller names, for the texts.
+    symbol: String,
+    /// The order it ends with: an entry and its own stop-loss and take-profit are one family.
+    family: String,
+    known: bool,
+    ending: Option<Ending>,
+}
+
+struct Split {
+    command: CommandId,
+    /// `own_orders` of a cancel that names each symbol.
+    named: Option<bool>,
+    targets: Vec<Target>,
+    queue: VecDeque<Vec<usize>>,
+    /// The part the venue has now; empty between two parts.
+    running: Vec<usize>,
+    loaded: bool,
+    /// It arrived under its host's send authority.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fenced: bool,
+    stopped: Option<VenueError>,
+    done: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Splits {
+    active: Vec<Split>,
+    dispatching: Option<CommandId>,
+}
+
+/// What a venue's terminal means for its command.
+pub(crate) enum Terminal {
+    /// The caller's own terminal.
+    Ends(Result<String, VenueError>),
+    /// One part's: the next part is still to be sent.
+    Held,
+}
+
+/// The host ended the command between two parts, so no further cancel goes out.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn withdrawn() -> VenueError {
+    VenueError::new("The request ended before this cancel was sent")
+        .kind(ErrorKind::Timeout)
+        .outcome(Outcome::NotSent)
+}
+
+impl Splits {
+    /// Takes a cancel of several orders over and returns its first part; `None` leaves the
+    /// command as it is.
+    pub(crate) fn begin(
+        &mut self,
+        command: &Command,
+        store: &Store,
+        fenced: bool,
+        group: impl Fn(&Order) -> CancelGroup,
+    ) -> Option<Command> {
+        let id = command.completion_id()?;
+        if self.active.iter().any(|split| split.command == id) {
+            return None;
+        }
+        let (named, asked): (_, Vec<(&str, &str)>) = match command {
+            Command::CancelOrders { ids, .. } => {
+                (None, ids.iter().map(|id| (id.as_str(), "")).collect())
+            }
+            Command::CancelOrdersWithSymbols {
+                orders, own_orders, ..
+            } => (
+                Some(*own_orders),
+                orders.iter().map(|o| (&*o.id, &*o.symbol)).collect(),
+            ),
+            _ => return None,
+        };
+        if asked.len() < 2 {
+            return None;
+        }
+        let targets: Vec<Target> = asked
+            .into_iter()
+            .map(|(id, symbol)| {
+                let row = store.last_known_order(id);
+                let own = row.and_then(|row| row.parent_id.as_deref()).unwrap_or(id);
+                Target {
+                    id: id.to_owned(),
+                    symbol: row.map_or(symbol, |row| &row.symbol).to_owned(),
+                    family: crate::order_locks::native(own).to_owned(),
+                    known: row.is_some(),
+                    ending: None,
+                }
+            })
+            .collect();
+        // An order named twice gets one cancel, and both places its result.
+        let first = |at: &usize| (0..*at).all(|own| targets[own].id != targets[*at].id);
+        let mut parts: Vec<(CancelGroup, Vec<usize>)> = Vec::new();
+        for family in families(
+            &targets,
+            (0..targets.len()).filter(|at| targets[*at].known && first(at)),
+        ) {
+            let whole = family
+                .iter()
+                .find(|at| targets[**at].id == targets[**at].family);
+            let row = store.last_known_order(&targets[*whole.unwrap_or(&family[0])].id);
+            let group = row.map_or(CancelGroup::ALONE, &group);
+            match parts
+                .iter_mut()
+                .find(|(own, part)| *own == group && part.len() + family.len() <= group.max)
+            {
+                Some((_, part)) => part.extend(family),
+                None => parts.push((group, family)),
+            }
+        }
+        let mut queue: VecDeque<Vec<usize>> = parts.into_iter().map(|(_, part)| part).collect();
+        queue.extend(
+            (0..targets.len())
+                .filter(|at| !targets[*at].known && first(at))
+                .map(|at| vec![at]),
+        );
+        self.active.push(Split {
+            command: id,
+            named,
+            targets,
+            queue,
+            running: Vec::new(),
+            loaded: store.loaded().orders,
+            fenced,
+            stopped: None,
+            done: None,
+        });
+        self.active.last_mut().and_then(|split| split.next(store))
+    }
+
+    /// Whether `command` waits here between two parts, so a new one may not reuse its ID.
+    pub(crate) fn waits(&self, command: CommandId) -> bool {
+        self.dispatching != Some(command)
+            && self
+                .active
+                .iter()
+                .any(|split| split.command == command && split.running.is_empty())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn fenced(&self, command: CommandId) -> bool {
+        let mut own = self.active.iter().filter(|s| s.command == command);
+        own.next().is_some_and(|split| split.fenced)
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.active.iter().any(|split| split.running.is_empty())
+    }
+
+    /// The next part to dispatch. `dispatched` ends the dispatch it opens.
+    pub(crate) fn next(&mut self, store: &Store) -> Option<Command> {
+        let split = self.active.iter_mut().find(|s| s.running.is_empty())?;
+        self.dispatching = Some(split.command);
+        split.next(store)
+    }
+
+    pub(crate) fn dispatched(&mut self) {
+        self.dispatching = None;
+    }
+
+    /// The venue's terminal for `command`: its caller's own, or one part's.
+    pub(crate) fn terminal(
+        &mut self,
+        command: CommandId,
+        result: Result<String, VenueError>,
+    ) -> Terminal {
+        let Some(at) = self.active.iter().position(|s| s.command == command) else {
+            return Terminal::Ends(result);
+        };
+        if self.active[at].answers_whole(&result) {
+            self.active.swap_remove(at);
+            return Terminal::Ends(result);
+        }
+        self.active[at].settle(result);
+        if self.active[at].stopped.is_none() && !self.active[at].queue.is_empty() {
+            return Terminal::Held;
+        }
+        Terminal::Ends(self.active.swap_remove(at).join())
+    }
+}
+
+/// `members` by family, in the caller's order.
+fn families(targets: &[Target], members: impl Iterator<Item = usize>) -> Vec<Vec<usize>> {
+    let mut families: Vec<Vec<usize>> = Vec::new();
+    for at in members {
+        match families
+            .iter_mut()
+            .find(|own| targets[own[0]].family == targets[at].family)
+        {
+            Some(own) => own.push(at),
+            None => families.push(vec![at]),
+        }
+    }
+    families
+}
+
+/// The next cancel would get the same answer: a rate limit, a login, key or signing problem,
+/// or no connection. Any other failure is about its own order.
+fn stops_the_rest(error: &VenueError) -> bool {
+    use crate::signing::SignError;
+    matches!(
+        error.kind,
+        Some(
+            ErrorKind::RateLimited
+                | ErrorKind::AuthInvalid
+                | ErrorKind::AuthExpired
+                | ErrorKind::AuthPermission
+                | ErrorKind::Network
+                | ErrorKind::Timeout
+                | ErrorKind::VenueUnavailable
+        )
+    ) || error.outcome == Some(Outcome::NotSent)
+        && [
+            SignError::Unavailable,
+            SignError::Refused,
+            SignError::TimedOut,
+            SignError::MissingKey,
+            SignError::SigningNotConfigured,
+        ]
+        .iter()
+        .any(|own| error.message == own.to_string())
+}
+
+fn cancelled(result: &ElementResult) -> bool {
+    matches!(
+        result,
+        ElementResult::Applied { .. } | ElementResult::Placed { .. }
+    )
+}
+
+/// Why nothing more was sent. An unproven cancel's own text is about that cancel.
+fn stop_reason(stop: &VenueError) -> String {
+    if stop.outcome != Some(Outcome::Unknown) {
+        return stop.message.clone();
+    }
+    match stop.kind {
+        Some(ErrorKind::RateLimited) => "The exchange is limiting requests",
+        Some(ErrorKind::AuthInvalid | ErrorKind::AuthExpired | ErrorKind::AuthPermission) => {
+            "The exchange didn’t accept the API key"
+        }
+        _ => "The exchange didn’t answer an earlier cancel",
+    }
+    .to_owned()
+}
+
+impl Split {
+    fn next(&mut self, store: &Store) -> Option<Command> {
+        self.running = self.queue.pop_front()?;
+        self.loaded = store.loaded().orders;
+        for at in &self.running {
+            let target = &mut self.targets[*at];
+            target.known = store.last_known_order(&target.id).is_some();
+        }
+        let part = self.running.iter().map(|at| &self.targets[*at]);
+        Some(match self.named {
+            None => Command::CancelOrders {
+                command: self.command,
+                ids: part.map(|target| target.id.clone()).collect(),
+            },
+            Some(own_orders) => Command::CancelOrdersWithSymbols {
+                command: self.command,
+                orders: part
+                    .map(|target| CancelOrderRef {
+                        id: target.id.clone(),
+                        symbol: target.symbol.clone(),
+                    })
+                    .collect(),
+                own_orders,
+            },
+        })
+    }
+
+    /// The venue had the whole request at once and gave every order's own result itself.
+    fn answers_whole(&self, result: &Result<String, VenueError>) -> bool {
+        self.running.len() == self.targets.len()
+            && match result {
+                Ok(_) => true,
+                Err(error) => error
+                    .elements
+                    .as_ref()
+                    .is_some_and(|rows| rows.len() == self.targets.len()),
+            }
+    }
+
+    fn settle(&mut self, result: Result<String, VenueError>) {
+        let part = std::mem::take(&mut self.running);
+        let mut error = match result {
+            Ok(data) => {
+                self.done = Some(data);
+                for at in part {
+                    self.targets[at].ending = Some(Ending::Cancelled);
+                }
+                return;
+            }
+            Err(error) => error,
+        };
+        let rows = error.elements.take();
+        let rows = rows.map_or_else(Vec::new, |rows| rows.0);
+        // A venue that cancelled one order of the part is up: the failure is its row's own.
+        let up = rows.iter().any(|row| cancelled(&row.result));
+        let account = |error: &VenueError| {
+            stops_the_rest(error) && !(up && error.kind == Some(ErrorKind::VenueUnavailable))
+        };
+        let stops = if account(&error) {
+            Some(error.clone())
+        } else {
+            rows.iter().find_map(|row| match &row.result {
+                ElementResult::NotSent { error: Some(own) }
+                | ElementResult::Unknown { error: own }
+                    if account(own) =>
+                {
+                    Some((**own).clone())
+                }
+                _ => None,
+            })
+        };
+        if error.outcome == Some(Outcome::NotSent) && stops.is_none() {
+            // Nothing went out, so the refusal may be about any one of them.
+            let families = families(&self.targets, part.iter().copied());
+            if families.len() > 1 {
+                for family in families.into_iter().rev() {
+                    self.queue.push_front(family);
+                }
+                return;
+            }
+        }
+        error.partial = None;
+        for row in rows {
+            let Some(at) = part.get(row.element.index) else {
+                continue;
+            };
+            let ending = match row.result {
+                result if cancelled(&result) => Ending::Cancelled,
+                ElementResult::NotSent { error: Some(own) }
+                | ElementResult::Unknown { error: own } => self.failed(*at, *own),
+                ElementResult::NotSent { error: None } => {
+                    self.failed(*at, error.clone().outcome(Outcome::NotSent))
+                }
+                _ => continue,
+            };
+            self.targets[*at].ending = Some(ending);
+        }
+        // One the venue has no row for ends with its family, else like the whole part.
+        for at in &part {
+            if self.targets[*at].ending.is_some() {
+                continue;
+            }
+            let ending = match part
+                .iter()
+                .map(|own| &self.targets[*own])
+                .find(|own| own.family == self.targets[*at].family && own.ending.is_some())
+                .and_then(|own| own.ending.as_ref())
+            {
+                Some(Ending::Cancelled) => Ending::Cancelled,
+                Some(Ending::Failed(why, own)) => Ending::Failed(why.clone(), own.clone()),
+                None => self.failed(*at, error.clone()),
+            };
+            self.targets[*at].ending = Some(ending);
+        }
+        self.stopped = stops;
+    }
+
+    /// `error` in words that name the order. Only a refusal or an unsent cancel is definite.
+    fn failed(&self, at: usize, mut error: VenueError) -> Ending {
+        error.elements = None;
+        let why = match error.outcome {
+            Some(Outcome::NotSent) if !self.targets[at].known && !stops_the_rest(&error) => {
+                Why::Missing {
+                    loaded: self.loaded,
+                }
+            }
+            Some(Outcome::NotSent) => Why::NotSent(error.message.clone()),
+            Some(Outcome::Rejected) => Why::Refused(error.message.clone()),
+            Some(Outcome::Unknown) | None => Why::Unconfirmed,
+        };
+        if why == Why::Unconfirmed {
+            error.outcome = Some(Outcome::Unknown);
+            error
+                .venue_message
+                .get_or_insert_with(|| error.message.clone().into());
+        }
+        error.message = said(&why, &[&self.targets[at]]);
+        error.presents = true;
+        Ending::Failed(why, Box::new(error))
+    }
+
+    fn join(mut self) -> Result<String, VenueError> {
+        let unsent: Vec<usize> = std::mem::take(&mut self.queue)
+            .into_iter()
+            .flatten()
+            .collect();
+        if let Some(stop) = &self.stopped {
+            let mut cause = VenueError::new(stop_reason(stop)).outcome(Outcome::NotSent);
+            cause.kind = stop.kind;
+            cause.retry_after_ms = stop.retry_after_ms;
+            for at in unsent {
+                let ending = if self.targets[at].known {
+                    self.failed(at, cause.clone())
+                } else {
+                    let missing = VenueError::new(String::new()).outcome(Outcome::NotSent);
+                    self.failed(at, missing)
+                };
+                self.targets[at].ending = Some(ending);
+            }
+        }
+        for at in 1..self.targets.len() {
+            if self.targets[at].ending.is_none() {
+                let mut own = self.targets[..at].iter();
+                self.targets[at].ending = own
+                    .find(|own| own.id == self.targets[at].id)
+                    .and_then(|own| own.ending.clone());
+            }
+        }
+        let mut failed: Vec<&VenueError> = Vec::new();
+        let mut texts: Vec<(&Why, Vec<&Target>)> = Vec::new();
+        let mut elements = Vec::new();
+        for (index, target) in self.targets.iter().enumerate() {
+            let result = match &target.ending {
+                Some(Ending::Failed(why, error)) => {
+                    failed.push(error);
+                    let missing = matches!(why, Why::Missing { .. });
+                    match texts.iter_mut().find(|(own, rows)| {
+                        *own == why && (missing || rows[0].symbol == target.symbol)
+                    }) {
+                        Some((_, rows)) => rows.push(target),
+                        None => texts.push((why, vec![target])),
+                    }
+                    if error.outcome == Some(Outcome::Unknown) {
+                        ElementResult::Unknown {
+                            error: error.clone(),
+                        }
+                    } else {
+                        ElementResult::NotSent {
+                            error: Some(error.clone()),
+                        }
+                    }
+                }
+                _ => ElementResult::Applied {
+                    effect: AppliedEffect::Cancel,
+                    target_order_id: Some(target.id.clone()),
+                    position_key: None,
+                },
+            };
+            elements.push(ElementOutcome {
+                element: Element {
+                    index,
+                    client_order_id: None,
+                    role: None,
+                },
+                result,
+            });
+        }
+        let Some(first) = failed.first() else {
+            return Ok(self.done.unwrap_or_default());
+        };
+        let same = |read: fn(&VenueError) -> Option<Outcome>| {
+            failed.iter().all(|error| read(error) == read(first))
+        };
+        let outcome = if failed.iter().any(|e| e.outcome == Some(Outcome::Unknown)) {
+            Some(Outcome::Unknown)
+        } else if failed.len() == self.targets.len() && same(|error| error.outcome) {
+            first.outcome
+        } else {
+            // Some cancelled and some not, each one proven: a partial result.
+            None
+        };
+        let mut whole = self.stopped.as_ref().unwrap_or(first).clone();
+        if self.stopped.is_none() && failed.iter().any(|error| error.kind != first.kind) {
+            whole.kind = None;
+        }
+        if failed
+            .iter()
+            .any(|error| error.cause_code != first.cause_code)
+        {
+            whole.cause_code = None;
+        }
+        // Refused as a whole before anything was sent: the reason alone says it.
+        let whole_reason = texts.iter().all(|(why, _)| matches!(why, Why::NotSent(_)))
+            && self.stopped.is_some()
+            && outcome == Some(Outcome::NotSent);
+        if !whole_reason {
+            whole.message = texts
+                .iter()
+                .map(|(why, rows)| said(why, rows))
+                .map(|text| text.trim_end_matches('.').to_owned() + ".")
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        whole.presents = true;
+        whole.outcome = outcome;
+        whole.partial = Some(Box::new(Partial {
+            order_ids: Vec::new(),
+            total: Some(self.targets.len()),
+            failed_index: elements
+                .iter()
+                .find(|row| !matches!(row.result, ElementResult::Applied { .. }))
+                .map(|row| row.element.index),
+        }));
+        whole.elements = Some(Box::new(ElementOutcomes(elements)));
+        Err(whole)
+    }
+}
+
+/// How many order IDs one sentence lists.
+const LISTED: usize = 3;
+
+fn said(why: &Why, rows: &[&Target]) -> String {
+    let count = rows.len();
+    let symbol = match rows[0].symbol.as_str() {
+        "" => String::new(),
+        symbol => format!("{symbol} "),
+    };
+    let (theirs, they) = if count == 1 {
+        (format!("your {symbol}order"), "it")
+    } else {
+        (format!("{count} of your {symbol}orders"), "they")
+    };
+    match why {
+        Why::Refused(reason) => with_detail(
+            &format!("The cancel of {theirs} was refused, so {they} may still be open"),
+            reason,
+        ),
+        Why::NotSent(reason) => with_detail(
+            &format!("The cancel of {theirs} was not sent, so {they} may still be open"),
+            reason,
+        ),
+        Why::Unconfirmed => format!(
+            "We couldn’t confirm the cancel of {theirs}, so {they} may still be open. Check your open orders and fills before trying again."
+        ),
+        Why::Missing { loaded } => {
+            let mut ids: Vec<&str> = rows.iter().take(LISTED).map(|row| &*row.id).collect();
+            let more = format!("{} more", count.saturating_sub(LISTED));
+            if count > LISTED {
+                ids.push(&more);
+            }
+            let ids = ids.join(", ");
+            match (loaded, count) {
+                (true, 1) => format!(
+                    "Order {ids} isn’t in your open orders list, so nothing was sent for it."
+                ),
+                (true, _) => format!(
+                    "{count} orders aren’t in your open orders list, so nothing was sent for them: {ids}."
+                ),
+                (false, 1) => format!(
+                    "Order {ids} isn’t in your open orders list, which is still loading, so nothing was sent for it. Try again in a moment."
+                ),
+                (false, _) => format!(
+                    "{count} orders aren’t in your open orders list, which is still loading, so nothing was sent for them: {ids}. Try again in a moment."
+                ),
+            }
+        }
+    }
+}

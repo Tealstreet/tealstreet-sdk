@@ -636,6 +636,27 @@ case; their command errors stay untyped. Backpack's REST error schema likewise
 has no documented dedicated code, so its new mapping uses documented stream
 expiry reasons only. No speculative code or message-substring mapping is added.
 
+## Cancelling several orders at once (TEAL-1306)
+
+A venue with the engine feature `cancel-split` that answers `Venue::splits_cancels` gets a
+cancel of several orders in parts (`engine/src/cancel_split.rs`), one after another under the
+same command ID. The caller still hears one terminal, with every order's result in its own order.
+
+- Every order that can still be cancelled gets its cancel. An order missing from the open orders
+  list, or refused by the exchange, stops no other. A row a list read dropped still counts as
+  known through its kept copy (`Store::last_known_order`).
+- A rate limit, a login, key or signing problem, or no answer from the exchange stops the rest:
+  those orders are `notSent`. An unknown cancel is never sent again.
+- The whole request is `unknown` when one order can't be proven, `notSent` when nothing was sent,
+  and has no outcome when each order's end is proven but they differ.
+- `Venue::cancel_group` says which orders may share one request. The default sends each alone; an
+  entry and its own stop-loss and take-profit always stay together.
+- Each part is admitted like a command of its own and needs the host's send authority again (TEAL-872). A
+  host that takes it back between two parts leaves the rest `notSent`.
+
+Only a venue that refuses with `notSent` before anything went out may turn it on: a part refused
+that way is tried again order by order. Bybit and Derive have it.
+
 ## Independent cascade cleanup (TEAL-362)
 
 After a venue proves an entry cancelled without a fill, managed cascade calls can

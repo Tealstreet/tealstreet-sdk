@@ -978,6 +978,12 @@ impl Store {
             })
     }
 
+    /// The open row of `id`, or the last one an out-of-date list dropped: enough to
+    /// address its cancel.
+    pub fn last_known_order(&self, id: &str) -> Option<&Order> {
+        self.order(id).or_else(|| self.lost_order(id))
+    }
+
     /// Pin a UI-only row until its cancel settles without evicting native lost copies.
     /// A snapshot may catch up after the bulk cancel planned: current native identity
     /// wins, but that row still needs the extra cancel.
