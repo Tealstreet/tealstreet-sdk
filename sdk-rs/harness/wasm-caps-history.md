@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4714 combined ceiling after #4747
+
+The expected size adds CI figures; it is not a measurement of the merge. This PR's venue stop rule (TEAL-1038)
+adds 7055 B: `d257ae3598` at [23026250](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52199971409/job/161425624269) B
+over its master `5b3024dc21` at 23019195 B. Master with #4747 is expected at 23057825 B. The cap is rule 17 on the sum: plus
+the 10240 B reserve, rounded up to a KiB. No family cap changes.
+
+| module | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 23064880 | 23068672 | 23075840 |
+
 ## 2026-12-28 — #4747 combined ceiling after #4671
 
 The expected size adds CI figures; it is not a measurement of the merge. This PR (TEAL-1266, TEAL-1163, TEAL-1099)
