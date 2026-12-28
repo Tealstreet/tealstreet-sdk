@@ -541,6 +541,52 @@ fn an_order_is_admitted_through_the_op_and_under_auto_stop_loss_through_the_main
     assert_eq!(auto["ledger"]["sends"][0]["sendId"], "send-1");
 }
 
+/// A percentage max loss, and no balance read for the coin the market is margined in (TEAL-1136).
+fn unread_balance_input(order: Value) -> Value {
+    let mut input = admit_input(order, vec![own_stop("own", 59_800.0, 0.0)]);
+    input["settings"]["settings"]["maxLoss"] =
+        json!({ "kind": "percentOfAdjustedBalance", "value": 5 });
+    input["trade"]["adjustedBalance"] = json!({ "$f": "NaN" });
+    input
+}
+
+const NOT_LOADED: &str = "Not sent. The account’s data is not loaded yet.";
+
+#[test]
+fn an_opening_priced_from_an_unread_balance_is_refused_as_not_loaded() {
+    let order = |side: &str, amount: f64| json!({ "symbol": "BTCUSDT", "side": side, "type": "market", "amount": amount });
+    let plain = ok("cliAdmitOrder", unread_balance_input(order("buy", 0.2)));
+    assert_eq!(plain["message"], NOT_LOADED, "{plain}");
+    assert_eq!(plain["ledger"]["sends"], json!([]), "nothing is reserved");
+    // an order that only closes needs no max loss
+    let closes = ok("cliAdmitOrder", unread_balance_input(order("sell", 0.5)));
+    assert_eq!(closes["kind"], "admitted", "{closes}");
+    assert_eq!(closes["reduceOnly"], true, "{closes}");
+    let mut fixed = unread_balance_input(order("buy", 0.2));
+    fixed["settings"]["settings"]["maxLoss"] = json!({ "kind": "amount", "value": 500 });
+    let fixed = ok("cliAdmitOrder", fixed);
+    assert_eq!(fixed["kind"], "admitted", "{fixed}");
+}
+
+#[test]
+fn auto_stop_loss_waits_for_an_unread_balance_unless_the_trades_max_loss_is_frozen() {
+    let percent = json!({ "kind": "percentOfAdjustedBalance", "value": 5 });
+    let mode = json!({ "enabled": true, "autoStopLoss": true, "maxLoss": percent });
+    let order = json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.2 });
+    let admit = |settings: Value| -> Value {
+        let mut m = Maintainer::new(&settings.to_string()).unwrap();
+        let input = unread_balance_input(order.clone()).to_string();
+        serde_json::from_str(&m.admit_order(&input).unwrap()).unwrap()
+    };
+    let unread = admit(json!({ "mode": mode }));
+    assert_eq!(unread["message"], NOT_LOADED, "{unread}");
+    let frozen = admit(json!({
+        "mode": mode,
+        "frozen": { "main": { "BTCUSDT": { "long": { "value": 500, "from": percent } } } },
+    }));
+    assert_eq!(frozen["kind"], "admitted", "{frozen}");
+}
+
 #[test]
 fn an_algo_start_reserves_a_twap_under_the_hosts_send_id() {
     let mut input = admit_input(Value::Null, vec![own_stop("keep", 59_800.0, 0.0)]);
@@ -1776,4 +1822,158 @@ fn an_answer_a_held_order_caused_names_it() {
     let whole = answer(&stopped, 0.001, &held);
     assert_eq!(whole["amount"].as_f64(), Some(0.001), "{whole}");
     assert!(!named(&whole), "{whole}");
+}
+
+/// A whole firing through the spike engine's one entry, as a page drives it (TEAL-750).
+#[test]
+fn a_spike_rule_fires_over_json_and_names_what_a_closing_page_leaves() {
+    let setup = json!({"host": "web-1", "account": "Main", "accountKey": "key"}).to_string();
+    let mut host = super::spike::SpikeHost::new(&setup).unwrap();
+    let view = json!({
+        "venue": "binance",
+        "markets": [serde_json::to_value(crate::spike::plan::fixtures::market("BTCUSDT", 0.001, 0.1, None)).unwrap()],
+        "autoStopLabels": ["Main"],
+    });
+    let mut call = |now: f64, call: Value| -> Value {
+        let input = json!({"now": now, "view": view, "call": call}).to_string();
+        serde_json::from_str(&host.call(&input).unwrap()).unwrap()
+    };
+    let rule = json!({
+        "id": "r1", "account": "Main", "accountKey": "key", "symbol": "BTCUSDT",
+        "armed": true, "armedAt": T0, "updatedAt": T0,
+        "trigger": {"windowMs": 60_000, "threshold": {"kind": "absolute", "value": 300}, "direction": "either"},
+        "repeat": {"mode": "once"},
+        "actions": [{"kind": "open", "side": "buy", "size": 0.5, "execution": {"style": "limit"}}],
+    });
+    call(
+        0.0,
+        json!({"op": "setSettingsCurrent", "current": true, "revision": 7}),
+    );
+    call(
+        0.0,
+        json!({"op": "setStanding", "standing": "holder", "takeover": false}),
+    );
+    let idle = call(
+        0.0,
+        json!({"op": "configure", "rules": [rule], "firings": {}}),
+    );
+    assert_eq!(idle["watchedSymbols"], json!(["BTCUSDT"]));
+    assert_eq!(
+        (&idle["steps"], &idle["unfinished"]),
+        (&json!([]), &json!([]))
+    );
+    call(
+        0.0,
+        json!({"op": "observe", "symbol": "BTCUSDT", "last": 42_400.0}),
+    );
+    let fired = call(
+        1_000.0,
+        json!({"op": "observe", "symbol": "BTCUSDT", "last": 42_000.0}),
+    );
+    assert_eq!(fired["steps"][0]["step"], "record");
+    assert_eq!(fired["steps"][0]["criticalRevision"], 7);
+    assert_eq!(fired["unfinished"][0]["claimed"], false);
+    let firing = fired["steps"][0]["id"].clone();
+    let sent = call(
+        1_000.0,
+        json!({"op": "recordResult", "firing": firing, "result": "landed"}),
+    );
+    let send = sent["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["step"] == "send")
+        .unwrap()
+        .clone();
+    assert_eq!(send["action"]["execution"]["style"], "limit");
+    assert_eq!(
+        sent["unfinished"][0]["message"]["key"],
+        "trade.spike-trigger-page-closed"
+    );
+    let resting = call(
+        1_000.0,
+        json!({"op": "resolve", "id": send["id"], "result":
+        {"kind": "placed", "orderIds": ["o1"], "sent": 0.5}}),
+    );
+    assert_eq!(resting["nextWake"], 61_000.0);
+    assert_eq!(resting["unfinished"][0]["message"], Value::Null);
+    assert_eq!(
+        resting["unfinished"][0]["resting"][0]["orderIds"],
+        json!(["o1"])
+    );
+    let due = call(61_000.0, json!({"op": "tick"}));
+    assert_eq!(due["steps"][0]["target"]["orderIds"], json!(["o1"]));
+    let kept = call(
+        61_000.0,
+        json!({"op": "resolve", "id": send["id"], "result":
+        {"kind": "kept", "filled": 0.2}}),
+    );
+    assert_eq!(kept["steps"][0]["kind"], "kept");
+    assert_eq!(
+        kept["unfinished"][0]["resting"][0]["orderIds"],
+        json!(["o1"])
+    );
+}
+
+#[test]
+fn the_spike_host_refuses_what_it_does_not_know() {
+    let setup = json!({"host": "h", "account": "Main"});
+    let mut host = super::spike::SpikeHost::new(&setup.to_string()).unwrap();
+    let mut misspelt = setup;
+    misspelt["accountkey"] = json!("key");
+    assert!(super::spike::SpikeHost::new(&misspelt.to_string()).is_err());
+
+    let input = |call: Value| json!({"now": 0, "view": {"venue": "x"}, "call": call});
+    let kept = json!({"op": "resolve", "id": 1, "result": {"kind": "kept", "filled": 0.1}});
+    let firings =
+        json!({"op": "configure", "rules": [], "firings": {"r": [{"id": "f", "armedAt": 1}]}});
+    let observe = json!({"op": "observe", "symbol": "A", "last": null});
+    for (call, path) in [
+        (json!({"op": "tick"}), ""),
+        (json!({"op": "tick"}), "/view"),
+        (json!({"op": "tick"}), "/call"),
+        (json!({"op": "onAccount"}), "/call"),
+        (observe.clone(), "/call"),
+        (kept, "/call/result"),
+        (firings, "/call/firings/r/0"),
+    ] {
+        let mut input = input(call);
+        host.call(&input.to_string()).unwrap();
+        input.pointer_mut(path).unwrap()["lockedLegs"] = json!([]);
+        let error = host.call(&input.to_string()).unwrap_err();
+        assert!(
+            error.contains("unknown field `lockedLegs`"),
+            "{path}: {error}"
+        );
+    }
+    let mut leg = input(json!({"op": "tick"}));
+    leg["view"]["locked"] = json!([{"symbol": "A", "side": "long"}]);
+    host.call(&leg.to_string()).unwrap();
+    leg["view"]["locked"][0]["leg"] = json!("long");
+    assert!(host.call(&leg.to_string()).is_err());
+
+    let mut missing = observe;
+    missing.as_object_mut().unwrap().remove("last");
+    let error = host.call(&input(missing).to_string()).unwrap_err();
+    assert!(error.contains("missing field `last`"), "{error}");
+    assert!(
+        host.call(&input(json!({"op": "nope"})).to_string())
+            .is_err()
+    );
+}
+
+#[test]
+fn a_replacement_tells_the_host_which_stop_it_replaces() {
+    let sent = |replaces: Option<&str>| {
+        let action = crate::host::maintainer::Action::PlaceStop {
+            symbol: "BTC-CDE".into(),
+            side: crate::types::OrderSide::Sell,
+            price: 59_000.0,
+            amount: 1.0,
+            replaces: replaces.map(str::to_owned),
+        };
+        super::maintainer::action_wire(&action, "coinbase").to_json()
+    };
+    assert_eq!(sent(Some("old"))["replacesOrderId"], "old");
+    assert!(sent(None).get("replacesOrderId").is_none());
 }

@@ -40,11 +40,18 @@ mod legacy {
         SetTickerSymbols {
             symbols: Vec<String>,
         },
+        SetTickerReceipts {
+            symbols: Vec<String>,
+        },
         #[cfg(feature = "command-ticker-interest")]
         SetTickerInterest {
             symbols: Option<Vec<String>>,
             #[serde(default)]
             all: bool,
+        },
+        #[cfg(feature = "command-builder-fee")]
+        SetBuilderFee {
+            bps: crate::builder_fee::BuilderFee,
         },
         SubscribeOrderBook {
             symbol: String,
@@ -298,6 +305,7 @@ mod legacy {
                     },
                 },
                 CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
+                CommandIn::SetTickerReceipts { symbols } => Self::SetTickerReceipts { symbols },
                 #[cfg(feature = "command-ticker-interest")]
                 CommandIn::SetTickerInterest { symbols, all } => Self::SetTickerInterest {
                     interest: match symbols {
@@ -309,6 +317,8 @@ mod legacy {
                         }
                     },
                 },
+                #[cfg(feature = "command-builder-fee")]
+                CommandIn::SetBuilderFee { bps } => Self::SetBuilderFee { fee: bps },
                 CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
                 CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
                 CommandIn::SubscribeCandles { symbol, interval } => {
@@ -729,6 +739,10 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("clientOrderId", r#""c""#),
         ],
         vec![
+            ("op", r#""setTickerReceipts""#),
+            ("symbols", r#"["BTCUSDT"]"#),
+        ],
+        vec![
             ("op", r#""fetchPublicTrades""#),
             ("command", "20"),
             ("symbol", r#""BTCUSDT""#),
@@ -756,6 +770,11 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("symbols", r#"["BTCUSDT"]"#),
             ("all", "true"),
         ],
+    ]);
+    #[cfg(feature = "command-builder-fee")]
+    all.extend([
+        vec![("op", r#""setBuilderFee""#), ("bps", "null")],
+        vec![("op", r#""setBuilderFee""#), ("bps", "1.5")],
     ]);
     #[cfg(feature = "command-options")]
     all.extend([
