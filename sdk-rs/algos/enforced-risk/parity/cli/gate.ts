@@ -16,10 +16,10 @@ import type { EnforcedRiskAccountPolicy } from '@tealstreet/script-api-core/src/
 import type { OpeningOrderSizing } from '@tealstreet/script-api-core/src/api/CoreApi.types';
 import type { HostOpeningAdmission } from '@tealstreet/script-api-core/src/adapter/HostBindings';
 
-import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
-import { enforceOpeningRisk } from '@tealstreet/script-api-core/src/order/enforcedRisk';
+import { enforceOpeningRisk, readEnforcedRiskBudget } from '@tealstreet/script-api-core/src/order/enforcedRisk';
 import {
   EnforcedRiskReservationError,
   reserveRestingEntries,
@@ -238,6 +238,29 @@ const withOwnStop = (book: EnforcedRiskBook, side: OrderSide, own: number | unde
   };
 };
 
+/**
+ * The core reads a planned stop only while flat, so beside a position whose stops are all sized an order's own stop goes
+ * in as its attached one; the fold alone left it without a stop, and it was refused.
+ */
+const openingWithOwnStop = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate, own: number | undefined) => {
+  const folded = withOwnStop(book, candidate.side, own);
+  const outcome = enforceOpeningRisk(folded, candidate, 'cap');
+  const sentWithIt =
+    outcome.send && !outcome.capped && outcome.sends.every((part) => part.reduceOnly || part.bracketStop === own);
+  const atOnce = candidate.legs.every((leg) => leg.marketFilled && leg.trigger === undefined);
+  const attachable = atOnce || book.attachedStopOnResting === true;
+  const side = candidate.side === OrderSide.Buy ? PositionSide.Long : PositionSide.Short;
+  if (
+    own === undefined ||
+    sentWithIt ||
+    !attachable ||
+    readEnforcedRiskBudget(book, side)?.stopState !== 'sizedLadder'
+  )
+    return { decisionBook: folded, candidate, outcome };
+  const attached: EnforcedRiskCandidate = { ...candidate, attachedStop: own };
+  return { decisionBook: book, candidate: attached, outcome: enforceOpeningRisk(book, attached, 'cap') };
+};
+
 interface Sizing {
   readonly requested: number;
   readonly sent: number;
@@ -342,10 +365,8 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   const { account, policy, host } = governed;
   const { book, hedged } = readBook(exchange, account, market, policy);
   const own = positive(order.stopLoss) ? order.stopLoss : undefined;
-  const decisionBook = withOwnStop(book, order.side, own);
   const leg = legOf(exchange, order);
-  const candidate: EnforcedRiskCandidate = { side: order.side, legs: [leg] };
-  const outcome = enforceOpeningRisk(decisionBook, candidate, 'cap');
+  const { decisionBook, candidate, outcome } = openingWithOwnStop(book, { side: order.side, legs: [leg] }, own);
   if (waitsForBalance(book, policy, outcome)) return refuse(cliRiskMessages.accountNotLoaded());
   if (!outcome.send) return refuse(refusalText(outcome.message, decisionBook));
   // one order in, one order out: a flip the core would split into a close and a new order is refused, as on web

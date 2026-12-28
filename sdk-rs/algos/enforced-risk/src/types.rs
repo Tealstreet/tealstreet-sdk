@@ -390,6 +390,9 @@ pub struct Candidate {
     pub position_side: Option<PositionSide>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_stop: Option<f64>,
+    /// `ownStop?: true`. `attached_stop` is the trader's own, on a side Auto SL does not manage.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_stop: bool,
 }
 
 /// `Omit<EnforcedRiskCandidate, 'legs' | 'attachedStop'>` (`EnforcedRiskAutoStopOptions.candidate`).

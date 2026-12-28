@@ -406,6 +406,15 @@ export const genCandidate = (rng: Rng, book: BookSpec): EnforcedRiskCandidate =>
 };
 
 /**
+ * The candidate, half the time marked as carrying the trader's own stop: only where auto stop loss takes no part. Read
+ * off the size, not drawn, so no case after it moves.
+ */
+export const withOwnStopMark = (candidate: EnforcedRiskCandidate, book: BookSpec): EnforcedRiskCandidate => {
+  const lots = Math.round(candidate.legs[0].nativeSize / book.ctx.market.precision.amount);
+  return candidate.attachedStop !== undefined && lots % 2 === 0 ? { ...candidate, ownStop: true } : candidate;
+};
+
+/**
  * A well-kept book: an enforced policy with readable costs, loaded positions each carrying a whole stop, working
  * rows, and none of the unread or alternate terms. Most real books look like this, and it is where the gate fits,
  * caps and walks its exact worlds rather than refusing.
