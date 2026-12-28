@@ -113,11 +113,35 @@ fn startup_on(
             prepared(&mut e, 4.0);
         }
     }
-    let pending = pending
+    // The order topics' acknowledgements restart the census; the earlier reads answer stale.
+    let mut superseded: Vec<Action> = pending
         .into_iter()
         .filter(|a| matches!(a, Action::Http(_)))
-        .map(|a| (a, 3.0))
         .collect();
+    let mut live = Vec::new();
+    let instrument_types: &[&str] = if eea { &["SWAP", "FUTURES"] } else { &["SWAP"] };
+    for (socket, topic) in [
+        (private, "orders"),
+        (business, "orders-algo"),
+        (business, "algo-advance"),
+    ] {
+        for kind in instrument_types {
+            superseded.append(&mut live);
+            live = acknowledge_order_topic(&mut e, socket, 4.0, topic, kind)
+                .into_iter()
+                .filter(|a| matches!(a, Action::Http(_)))
+                .collect();
+        }
+    }
+    for action in superseded {
+        reply(&mut e, &action, &envelope(""), 4.0);
+        live.extend(
+            prepared(&mut e, 4.0)
+                .into_iter()
+                .filter(|a| matches!(a, Action::Http(_))),
+        );
+    }
+    let pending = live.into_iter().map(|a| (a, 4.0)).collect();
     (e, private, pending)
 }
 
