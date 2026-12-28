@@ -155,7 +155,7 @@ venue failures and malformed-frame proof leaks were observed before their fixes.
 Proof that was taken away has to come back without a reconnect, since hosts end a
 closed trade on a complete list (TEAL-1258). Nothing polls positions on OKX and
 GRVT, so they ask again themselves. An OKX push whose every row can be stored keeps
-the proof the list had; any other push, or a push of positions or balance during a
-read, has the list read again 0.5 s later. GRVT reads again 0.5 s after any position
+the proof the list had, even during a read. Any other push, or a positions push that
+overtakes the read of an unproven list, has it read again 0.5 s later. GRVT reads again 0.5 s after any position
 message and 5 s after a read that failed. A list that is incomplete only because of a
 row in a market the engine does not list is not read again until the next push.

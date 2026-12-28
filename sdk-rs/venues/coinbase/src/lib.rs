@@ -475,6 +475,9 @@ impl Venue for Coinbase {
             self.private_on_timer(cx, timer);
         }
     }
+    fn refresh_uncovered_orders(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.private_refresh_orders(cx);
+    }
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         if let Command::FetchAccount { .. } = command {
             local_context::complete(

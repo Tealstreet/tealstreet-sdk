@@ -66,17 +66,12 @@ buy $100; wait position; stop at 49500 trigger 49550
 `stop` can run first and fail with "No position found", leaving you with no stop.
 
 Limit stop, placed as its own `stop` command because `buy` has no `trigger`
-option. The order rests at 49500 but only activates when mark crosses 49550. See
+option. It activates when mark crosses 49550 and then rests as a limit at 49500. See
 [`stop`](../reference/commands.md#stop) for the trigger grammar.
 
-Not every exchange takes a limit stop:
-
-- **Phemex, Bitget, Bitunix, Bitrue, and BingX and Kraken (perps and spot)** refuse it.
-  The entry has already filled, so the position is left **without a stop**.
-- **OKX** places a market stop at 49500 and ignores the trigger.
-- **Bybit** rests it as a market stop at the trigger.
-
-On these, use a market stop: `buy $100; wait position; stop 49500`.
+Only OKX, Phemex and Bitget take a limit stop. Every other exchange refuses it. The entry
+has already filled by then, so the position is left **without a stop**. There, use a
+market stop: `buy $100; wait position; stop 49500`.
 
 ## Gotchas
 

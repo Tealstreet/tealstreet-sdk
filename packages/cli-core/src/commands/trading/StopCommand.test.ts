@@ -505,6 +505,34 @@ describe('StopCommand — Phase 3: limit stops via `trigger <abs>`', () => {
     expect(order.triggerPrice).toBe(49000);
   });
 
+  it('sizes a limit stop with no typed size to the position it closes', async () => {
+    const ex = makeExchange([
+      pos({ id: 'l', side: PositionSide.Long, contracts: 1 }),
+      pos({ id: 's', side: PositionSide.Short, contracts: 0.5 }),
+    ]);
+    await cmd.execute(ctx(['stop', 'sell', 'at', '48900', 'trigger', '49000'], ex));
+    expect(lastOrder(ex)).toMatchObject({ side: OrderSide.Sell, amount: 1, price: 48_900, triggerPrice: 49_000 });
+    await cmd.execute(ctx(['stop', 'buy', 'at', '51100', 'trigger', '51000'], ex));
+    expect(lastOrder(ex)).toMatchObject({ side: OrderSide.Buy, amount: 0.5, price: 51_100, triggerPrice: 51_000 });
+    // one price is still a market stop over the whole position
+    await cmd.execute(ctx(['stop', 'sell', 'at', '49000', 'trigger', '49000'], ex));
+    expect(lastOrder(ex)).toMatchObject({ amount: 0, price: 49_000, triggerPrice: 49_000 });
+  });
+
+  it('keeps a market stop typed off the tick over the whole position', async () => {
+    const ex = makeExchange([pos({ side: PositionSide.Long, contracts: 1 })]);
+    await cmd.execute(ctx(['stop', 'at', '48999.1234'], ex));
+    expect(lastOrder(ex)).toMatchObject({ amount: 0, price: 48_999.12, triggerPrice: 48_999.12 });
+  });
+
+  it('refuses an unsized limit stop when the side it closes is not open', async () => {
+    const ex = makeExchange([pos({ side: PositionSide.Long })]);
+    const r = await cmd.execute(ctx(['stop', 'buy', 'at', '51100', 'trigger', '51000'], ex));
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/No open short/);
+    expect(ex.placeOrder).not.toHaveBeenCalled();
+  });
+
   it('hedge mode trigger stop on the long side', async () => {
     const ex = makeExchange([
       pos({ id: 'l', side: PositionSide.Long, contracts: 1 }),
@@ -608,11 +636,15 @@ describe('StopCommand — says what it placed (TEAL-1175)', () => {
     [['stop', '49000'], PositionSide.Long, 'Placing a stop order'],
     [['stop', '1%'], PositionSide.Long, 'Placing a take profit order, not a stop: 50500 is above the market'],
     [['stop', '49000'], PositionSide.Short, 'Placing a take profit order, not a stop: 49000 is at or below the market'],
-    [['stop', '48900', 'trigger', '49000'], PositionSide.Long, 'Placing a limit stop order'],
+    [
+      ['stop', '48900', 'trigger', '49000'],
+      PositionSide.Long,
+      'Placing a limit stop order. It covers the 1 you hold now. If you add to the position, set the stop again.',
+    ],
     [
       ['stop', '51000', 'trigger', '50900'],
       PositionSide.Long,
-      'Placing a limit take profit order, not a stop: 50900 is above the market',
+      'Placing a limit take profit order, not a stop: 50900 is above the market. It covers the 1 you hold now. If you add to the position, set the stop again.',
     ],
   ])('%j on a %s', async (args, side, message) => {
     const c = ctx(args, makeExchange([pos({ side })]));

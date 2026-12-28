@@ -370,7 +370,13 @@ impl Coinbase {
                     )?,
                     m.precision.price
                 ))?);
-                p["trigger"] = json!(trigger(o.trigger_type));
+                // hosts name a standalone stop's source as its leg's, as on every other venue (TEAL-755)
+                let source = if o.kind == OrderType::StopLoss {
+                    o.sl_trigger_type
+                } else {
+                    o.tp_trigger_type
+                };
+                p["trigger"] = json!(trigger(source.or(o.trigger_type)));
             }
             _ => {
                 return Err(invalid(
@@ -385,8 +391,9 @@ impl Coinbase {
                 "drb ordinary entry cannot carry a standalone trigger",
             ));
         }
-        if o.tp_trigger_type.is_some() && o.take_profit.is_none()
-            || o.sl_trigger_type.is_some() && o.stop_loss.is_none()
+        if matches!(o.kind, OrderType::Market | OrderType::Limit)
+            && (o.tp_trigger_type.is_some() && o.take_profit.is_none()
+                || o.sl_trigger_type.is_some() && o.stop_loss.is_none())
         {
             return Err(invalid("drb bracket trigger type requires its exit price"));
         }

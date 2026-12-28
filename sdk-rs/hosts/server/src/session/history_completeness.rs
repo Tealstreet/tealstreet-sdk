@@ -23,26 +23,27 @@ struct HistoryFailure {
     outcome: Option<safe_cex_engine::Outcome>,
 }
 
+/// The `history.incomplete` event's reason, if it is one the engine defines.
+pub(crate) fn known_reason(fields: &Value) -> Option<&'static str> {
+    let raw = fields.get("reason")?.as_str()?;
+    [
+        IncompleteReason::PageFull,
+        IncompleteReason::CursorStalled,
+        IncompleteReason::PageBudget,
+        IncompleteReason::RequestBudget,
+        IncompleteReason::LaterPageFailed,
+        IncompleteReason::CoverageGap,
+        IncompleteReason::RetentionLimit,
+        IncompleteReason::NoNativeRead,
+    ]
+    .into_iter()
+    .map(IncompleteReason::code)
+    .find(|known| *known == raw)
+}
+
 impl HistoryCompleteness {
     pub(super) fn from_fields(fields: &Value) -> Self {
-        let reason = fields
-            .get("reason")
-            .and_then(Value::as_str)
-            .and_then(|raw| {
-                [
-                    IncompleteReason::PageFull,
-                    IncompleteReason::CursorStalled,
-                    IncompleteReason::PageBudget,
-                    IncompleteReason::RequestBudget,
-                    IncompleteReason::LaterPageFailed,
-                    IncompleteReason::CoverageGap,
-                    IncompleteReason::RetentionLimit,
-                    IncompleteReason::NoNativeRead,
-                ]
-                .into_iter()
-                .map(IncompleteReason::code)
-                .find(|known| *known == raw)
-            });
+        let reason = known_reason(fields);
         let failure = (reason == Some(IncompleteReason::LaterPageFailed.code())
             || fields.get("requestBudgetRefused").and_then(Value::as_bool) == Some(true))
         .then(|| HistoryFailure::from_fields(fields))
@@ -117,7 +118,7 @@ impl HistoryFailure {
 }
 
 // Native NoticeFields serializes bounded integral command IDs as floating JSON numbers.
-pub(super) fn command_owner(value: &Value) -> Option<u32> {
+pub(crate) fn command_owner(value: &Value) -> Option<u32> {
     let command = value.as_f64()?;
     if !command.is_finite()
         || command.fract() != 0.0

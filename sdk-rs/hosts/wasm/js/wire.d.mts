@@ -363,6 +363,8 @@ export class Frame {
   /** The venue's names for the only symbols a STATUS without POSITIONS_COMPLETE misses; undefined proves nothing. */
   positionsCompleteExcept(): string[] | undefined;
   capabilities(): EngineCapabilities | undefined;
+  /** The fields `capabilities()` read as not available because their number is newer than this reader. */
+  unknownCapabilities(): Array<{ field: string; value: number }>;
   settings(): SettingTable | undefined;
   fills(): FillRows | undefined;
 }
@@ -410,3 +412,6 @@ export class OrderRows<Row> {
     context?: unknown,
   ): Row[] | undefined;
 }
+
+/** The fields of a record received as JSON whose value this reader does not know and need not refuse. */
+export function unknownCapabilityFields(record: Partial<EngineCapabilities>): string[];
