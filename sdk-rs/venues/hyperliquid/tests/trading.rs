@@ -1,6 +1,7 @@
 // Rule 5 (#3726): display pins follow the new copy; outcome and no-send guards remain.
 //! Command contract cases derived from the official exchange endpoint shapes.
 mod support;
+use safe_cex_engine::engine::Query;
 use safe_cex_engine::model::PlaceOrderOpts;
 use safe_cex_engine::{Action, Command, Engine, Event, HttpRequest, Notice, Response};
 use safe_cex_venue_hyperliquid::Hyperliquid;
@@ -347,6 +348,122 @@ fn a_position_stop_is_sent_reduce_only_even_unasked() {
     assert_eq!(b["action"]["grouping"], "positionTpsl");
     assert_eq!(b["action"]["orders"][0]["s"], "0");
     assert_eq!(b["action"]["orders"][0]["r"], true);
+}
+
+/// A stop for the whole position would also close what the trader adds to it later.
+#[test]
+fn a_stop_scoped_to_its_order_keeps_its_size() {
+    for (scope, grouping, size) in [("position", "positionTpsl", "0"), ("order", "na", "2")] {
+        let (mut e, _) = ready("disabled");
+        e.handle(
+            2000.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts(&format!(
+                    r#"{{"symbol":"BTC-PERP","type":"stop_market","side":"sell","price":80,"amount":2,"reduceOnly":true,"attachedStopScope":"{scope}"}}"#
+                ))],
+            }),
+        );
+        let b = body(&write(&mut e));
+        assert_eq!(b["action"]["grouping"], grouping, "{scope}");
+        assert_eq!(b["action"]["orders"][0]["s"], size, "{scope}");
+        assert_eq!(b["action"]["orders"][0]["r"], true, "{scope}");
+    }
+}
+
+/// A stop never shares an action with another order, whatever its scope, so the entry's
+/// look-up cannot name one sent beside it.
+#[test]
+fn a_stop_asked_for_beside_an_entry_goes_alone_and_is_not_named_as_its_own() {
+    let (mut e, _) = ready("disabled");
+    e.handle(
+        2000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![
+                opts(&format!(
+                    r#"{{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1,"clientOrderId":"{CLOID}"}}"#
+                )),
+                // As large as the position, which only a stop scoped to its order may be here.
+                opts(
+                    r#"{"symbol":"BTC-PERP","type":"stop_market","side":"sell","price":80,"amount":2,"reduceOnly":true,"attachedStopScope":"order","clientOrderId":"0x00000000000000000000000000000002"}"#,
+                ),
+            ],
+        }),
+    );
+    for (oid, size) in [(9, "1"), (10, "2")] {
+        let r = write(&mut e);
+        let action = &body(&r)["action"];
+        assert_eq!(action["orders"].as_array().unwrap().len(), 1, "{action}");
+        assert_eq!(
+            (&action["grouping"], &action["orders"][0]["s"]),
+            (&"na".into(), &size.into())
+        );
+        reply(
+            &mut e,
+            &r,
+            200,
+            &format!(
+                r#"{{"status":"ok","response":{{"type":"order","data":{{"statuses":[{{"resting":{{"oid":{oid}}}}}]}}}}}}"#
+            ),
+        );
+    }
+    let answer = look_up(&mut e);
+    assert_eq!(answer["order"]["id"], "9");
+    assert!(answer.get("attachedStopClientId").is_none(), "{answer}");
+}
+
+/// What a look-up of `CLOID` answers.
+fn look_up(e: &mut Engine<Hyperliquid>) -> Value {
+    e.handle(
+        2100.0,
+        Event::Command(Command::Query {
+            command: 2,
+            query: Query::OrderByClientId {
+                symbol: "BTC-PERP".into(),
+                client_order_id: CLOID.into(),
+            },
+        }),
+    );
+    prepared_now(e)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandDone {
+                command: 2, result, ..
+            }) => Some(serde_json::from_str::<Value>(&result).unwrap()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// The open orders may never list the stop, so the entry's look-up says what to look for.
+#[test]
+fn a_look_up_names_the_stop_sent_with_an_entry_until_a_list_does() {
+    let (mut e, _) = ready("disabled");
+    e.handle(
+        2000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts(&format!(
+                r#"{{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1,"stopLoss":80,"takeProfit":120,"clientOrderId":"{CLOID}"}}"#
+            ))],
+        }),
+    );
+    let r = write(&mut e);
+    let b = body(&r);
+    reply(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":9}},"waitingForFill","waitingForFill"]}}}"#,
+    );
+    let answer = look_up(&mut e);
+    assert_eq!(answer["order"]["id"], "9");
+    assert_eq!(b["action"]["orders"][1]["t"]["trigger"]["tpsl"], "sl");
+    assert_eq!(
+        answer["attachedStopClientId"],
+        b["action"]["orders"][1]["c"]
+    );
 }
 
 #[test]

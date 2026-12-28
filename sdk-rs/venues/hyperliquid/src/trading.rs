@@ -1128,6 +1128,7 @@ impl Hyperliquid {
         let positional = trigger
             && (opts.amount == 0.0
                 || (opts.reduce_only == Some(true)
+                    && opts.attached_stop_scope != Some(AttachedStopScope::Order)
                     && cx.store.positions().iter().any(|p| {
                         p.symbol == opts.symbol
                             && p.contracts > 0.0
@@ -1427,6 +1428,17 @@ impl Hyperliquid {
             self.account.records.insert(c.clone(), (**record).clone());
         }
         if let Effect::Place(records) = effect {
+            // The stop's client ID was minted here, and the open orders may never list it.
+            if let [entry, legs @ ..] = records.as_slice()
+                && matches!(entry.order.kind, OrderType::Limit | OrderType::Market)
+                && let Some(stop) = legs
+                    .iter()
+                    .find(|leg| leg.order.kind == OrderType::StopLoss)
+                && let (Some(entry), Some(stop)) =
+                    (&entry.order.client_order_id, &stop.order.client_order_id)
+            {
+                self.account.minted_stop(entry, stop);
+            }
             for record in records {
                 if let Some(c) = &record.order.client_order_id {
                     self.account.records.insert(c.clone(), record.clone());
