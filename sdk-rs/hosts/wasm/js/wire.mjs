@@ -41,6 +41,7 @@ export const SECTION = {
   REQUEST_STATS: 35,
   ORDERS_READ_TOKEN: 36,
   OPTION_TICKERS: 37,
+  TICKER_RECEIPTS: 38,
 };
 
 export const NONE = 0xffffffff;
@@ -49,6 +50,9 @@ export const TICKER_FIELDS = [
   'bid', 'ask', 'last', 'mark', 'index', 'percentage',
   'openInterest', 'fundingRate', 'fundingTime', 'volume', 'quoteVolume', 'midPrice',
 ];
+
+/** `wire::ticker_receipt_flag`: last is a trade print, and last itself was reported. */
+export const TICKER_RECEIPT = Object.freeze({ LAST_IS_TRADE: 1, LAST_REPORTED: 2 });
 
 const LEGACY_TICKER_FIELDS = TICKER_FIELDS.slice(0, 11);
 const REVISED_SECTIONS = new Set([SECTION.MARKETS, SECTION.TICKERS, SECTION.TICKER_DELTAS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.FILLS, SECTION.SETTINGS, SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
@@ -66,9 +70,9 @@ export const MARKET_COLUMNS = [
 ];
 // ORDERS' per-row trigger word (crate::model::order_trigger_word): bits 0-7 take-profit
 // trigger, 8-15 stop-loss trigger, 16 the Rust-only native_algo routing flag, 17-18 the
-// stop scope, 19 the venue's own "no stop-loss" (TEAL-963). Each field is masked, so a
-// bit this decoder does not know is ignored.
-export const ORDER_TRIGGER_WORD = { TP_SHIFT: 0, SL_SHIFT: 8, TRIGGER_MASK: 0xff, NATIVE_ALGO: 1 << 16, STOP_SCOPE_SHIFT: 17, STOP_SCOPE_MASK: 3, STOP_LOSS_ABSENT: 1 << 19 };
+// stop scope, 19 the venue's own "no stop-loss" (TEAL-963), 20-21 the hedge leg
+// (TEAL-487). Each field is masked, so a bit this decoder does not know is ignored.
+export const ORDER_TRIGGER_WORD = { TP_SHIFT: 0, SL_SHIFT: 8, TRIGGER_MASK: 0xff, NATIVE_ALGO: 1 << 16, STOP_SCOPE_SHIFT: 17, STOP_SCOPE_MASK: 3, STOP_LOSS_ABSENT: 1 << 19, POSITION_SIDE_SHIFT: 20, POSITION_SIDE_MASK: 3 };
 export const MARKET_FLAG = { ACTIVE: 1, INVERSE: 2, SPOT: 4, PERPETUAL: 8, EXPIRING: 16, READ_ONLY: 32, ISOLATED_ONLY: 64, REDUCE_ONLY_MARKET: 128 };
 // Bits 8..12 of a market's flags: how its order and position quantities are expressed.
 export const QUANTITY_UNITS = ['base', 'nativePlacement', 'inverseNative', 'contractCount', 'inverseContractSized'];
@@ -99,6 +103,9 @@ const CAPABILITY_ENUMS = [
   ['closedPositionFormat', ['unsupported', 'bybit', 'okx', 'blofin', 'bitunix']],
   ['fillHistoryTime', ['asProvided', 'secondsOrMilliseconds', 'nonnegativeSecondsOrMilliseconds']],
 ];
+// A newer engine's value for these only turns off one history read, so the account still loads.
+// `unknown` is no engine value: the fills read refuses it. Any other unknown value is refused.
+const UNKNOWN_ENUMS = { positionHistory: 'unsupported', closedPositionFormat: 'unsupported', fillHistoryTime: 'unknown' };
 // CAPABILITIES' optional third word: the option record, absent from older engines.
 const OPTION_FLAGS = ['chain', 'ivOrders', 'marketOrders', 'triggerOrders', 'restingReduceOnly', 'nativeAmend'];
 const OPTION_TIME_IN_FORCE = ['GoodTillCancel', 'ImmediateOrCancel', 'FillOrKill', 'PostOnly'];
@@ -110,11 +117,20 @@ const optionCapabilities = (word) => {
     record[name] = ((word >>> bit) & 1) === 1;
   });
   record.timeInForce = OPTION_TIME_IN_FORCE.filter((_, bit) => ((word >>> (8 + bit)) & 1) === 1);
-  record.accountGreeks = OPTION_GREEKS[(word >>> 12) & 0xf];
-  record.rfq = OPTION_RFQ[(word >>> 16) & 0xf];
-  if (record.accountGreeks === undefined) throw new Error('unknown capability optionCapabilities.accountGreeks');
-  if (record.rfq === undefined) throw new Error('unknown capability optionCapabilities.rfq');
+  // A newer engine's value is one this reader cannot use, so that feature is not available.
+  record.accountGreeks = OPTION_GREEKS[(word >>> 12) & 0xf] ?? 'none';
+  record.rfq = OPTION_RFQ[(word >>> 16) & 0xf] ?? 'none';
   return record;
+};
+/** The fields of a record received as JSON whose value this reader does not know and need not refuse. */
+export const unknownCapabilityFields = (record) => {
+  const options = record.optionCapabilities ?? {};
+  const known = [
+    ...CAPABILITY_ENUMS.filter(([name]) => name in UNKNOWN_ENUMS).map(([name, values]) => [name, values, record[name]]),
+    ['accountGreeks', OPTION_GREEKS, options.accountGreeks],
+    ['rfq', OPTION_RFQ, options.rfq],
+  ];
+  return known.filter(([, values, value]) => value !== undefined && !values.includes(value)).map(([name]) => name);
 };
 export const LOADED_FLAG = { BALANCE: 1, ORDERS: 2, MARKETS: 4, TICKERS: 8, POSITIONS: 16, POSITIONS_COMPLETE: 32, ORDERS_STALE: 64, POSITIONS_STALE: 128 };
 export const STATUS_FLAG = { HEDGED: 1, LATENCY_MEASURED: 2 };
@@ -985,6 +1001,14 @@ export class Frame {
       subscribed: (i) => Boolean(flags(i) & 1), active: (i) => Boolean(flags(i) & 2), ageMs };
   }
 
+  /** Watched rows the venue delivered since the last frame, changed or not: [row, TICKER_RECEIPT flags]. */
+  tickerReceipts() {
+    const section = this.first(SECTION.TICKER_RECEIPTS);
+    if (!section) return undefined;
+    if (section.length % 8) throw new Error('invalid ticker receipt length');
+    return new Uint32Array(this.buffer, section.offset, section.length / 4);
+  }
+
   /** Source receipt times, independent of price changes: [row, last, mark, index]. */
   tickerObservations() {
     const section = this.first(SECTION.TICKER_OBSERVATIONS);
@@ -1097,6 +1121,7 @@ export class Frame {
         conditionalOrderPrice: new Float64Array(buffer, native + count * 24, count),
         stopScope: (i) => [undefined, 'position', 'standalone'][(brackets[i] >>> ORDER_TRIGGER_WORD.STOP_SCOPE_SHIFT) & ORDER_TRIGGER_WORD.STOP_SCOPE_MASK],
         stopLossAbsent: (i) => (brackets[i] & ORDER_TRIGGER_WORD.STOP_LOSS_ABSENT) !== 0,
+        positionSide: (i) => [undefined, 'long', 'short'][(brackets[i] >>> ORDER_TRIGGER_WORD.POSITION_SIDE_SHIFT) & ORDER_TRIGGER_WORD.POSITION_SIDE_MASK],
         tpTriggerType: (i) =>
           TRIGGER_TYPE[(brackets[i] >>> ORDER_TRIGGER_WORD.TP_SHIFT) & ORDER_TRIGGER_WORD.TRIGGER_MASK],
         slTriggerType: (i) =>
@@ -1209,7 +1234,7 @@ export class Frame {
       if (name !== null) record[name] = ((flags >>> bit) & 1) === 1;
     });
     CAPABILITY_ENUMS.forEach(([name, values], field) => {
-      const value = values[(enums >>> (field * 4)) & 0xf];
+      const value = values[(enums >>> (field * 4)) & 0xf] ?? UNKNOWN_ENUMS[name];
       if (value === undefined) throw new Error(`unknown capability ${name}`);
       record[name] = value;
     });
@@ -1220,11 +1245,27 @@ export class Frame {
     const extra = section.length >= 16 ? this.view.getUint32(section.offset + 12, true) : 0;
     record.reduceOnlyMarket = (extra & 1) !== 0;
     record.refusesRestingEntryLegs = (extra & 2) !== 0;
-    record.linkedSellExits = (extra & 4) !== 0;
-    record.linksRestingExits = (extra & 8) !== 0;
+    record.attachedStopStartsWhenWhole = (extra & 4) !== 0;
+    record.linkedSellExits = (extra & 8) !== 0;
+    record.linksRestingExits = (extra & 16) !== 0;
     // Never framed: a mirror never asks for the referral code, only the engine that signs does.
     record.referrer = false;
     return record;
+  }
+
+  /** The fields `capabilities()` read as not available because their number is newer than this reader. */
+  unknownCapabilities() {
+    const section = this.first(SECTION.CAPABILITIES);
+    if (!section) return [];
+    requireEnd(section, section.offset + 8);
+    const enums = this.view.getUint32(section.offset + 4, true);
+    const numbers = CAPABILITY_ENUMS.map(([name, values], field) => [name, values, (enums >>> (field * 4)) & 0xf])
+      .filter(([name]) => name in UNKNOWN_ENUMS);
+    if (section.length >= 12 && (this.view.getUint32(section.offset, true) >>> CAPABILITY_FLAGS.indexOf('options')) & 1) {
+      const word = this.view.getUint32(section.offset + 8, true);
+      numbers.push(['accountGreeks', OPTION_GREEKS, (word >>> 12) & 0xf], ['rfq', OPTION_RFQ, (word >>> 16) & 0xf]);
+    }
+    return numbers.filter(([, values, value]) => values[value] === undefined).map(([field, , value]) => ({ field, value }));
   }
 
   status() {

@@ -135,16 +135,25 @@ impl ContextRegistry {
     }
 }
 
+/// A leg intent the command does not imply, declared by the venue for one leg.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Declared {
+    Nothing,
+    /// `Cx::http_write_protection_cancel_leg`.
+    ProtectionCancel,
+    /// `Cx::plan_cancel_cover_leg_context`.
+    CancelCover,
+}
+
 impl CommandOwner {
     /// One policy for issued Contexts and prospective Plan legs. Callers hold
     /// the exact live owner and commit synchronously, without a callback gap.
-    /// `protection_cancel` is the one declared amend-cancel exception (see
-    /// `Cx::http_write_protection_cancel_leg`); every other caller passes false.
+    /// `declared` names the caller's one declared exception, if any.
     fn prepare_leg_intent(
         &self,
         context: &Context,
         intent: crate::classify::Intent,
-        protection_cancel: bool,
+        declared: Declared,
     ) -> Result<bool, Error> {
         use crate::classify::Intent;
         if self
@@ -165,9 +174,12 @@ impl CommandOwner {
             return Ok(false);
         }
         let allowed = match (self.intent, intent) {
-            (Some(Intent::Amend), Intent::Cancel) => protection_cancel,
+            (Some(Intent::Amend), Intent::Cancel) => declared == Declared::ProtectionCancel,
+            (Some(Intent::Cancel), Intent::Place) => declared == Declared::CancelCover,
             (Some(Intent::Amend), Intent::Place | Intent::Setting)
-            | (Some(Intent::Place), Intent::Cancel | Intent::Setting) => !protection_cancel,
+            | (Some(Intent::Place), Intent::Cancel | Intent::Setting) => {
+                declared == Declared::Nothing
+            }
             _ => false,
         };
         if !allowed || context.operation() != Operation::Mutation {
@@ -1431,7 +1443,6 @@ impl ContextRegistry {
     }
 
     /// Undo a release the host proved never left it. An error leaves the release standing.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn withdraw_release(
         &mut self,
         context: &Context,
@@ -2501,17 +2512,36 @@ impl<P> Cx<'_, P> {
         receipt: crate::request_context::PendingPlacement,
         error: VenueError,
     ) -> Result<(), Error> {
+        self.reject_pending(&receipt.context, receipt.attempt, error)
+    }
+
+    /// `reject_pending_placement` for a cancellation: an authoritative read proves the
+    /// order had already filled, so this cancel took no effect (TEAL-1262).
+    pub fn reject_pending_cancel(
+        &mut self,
+        receipt: crate::request_context::PendingCancel,
+        error: VenueError,
+    ) -> Result<(), Error> {
+        self.reject_pending(&receipt.context, receipt.attempt, error)
+    }
+
+    fn reject_pending(
+        &mut self,
+        context: &Context,
+        attempt: RequestId,
+        error: VenueError,
+    ) -> Result<(), Error> {
         let registry = &mut self.io.core.request_contexts;
-        if registry.latest_write(&receipt.context)? != Some(receipt.attempt) {
+        if registry.latest_write(context)? != Some(attempt) {
             return Err(Error::Revoked);
         }
         registry
-            .owner_entry_mut(receipt.context.owner())
+            .owner_entry_mut(context.owner())
             .ok_or(Error::Revoked)?
             .writes
             .as_mut()
             .ok_or(Error::State)?
-            .reject_placement(receipt.attempt, error)
+            .reject_pending(attempt, error)
     }
 
     /// Check normalized native facts before synchronous codec-selected effects.
@@ -2757,7 +2787,7 @@ impl<P> Cx<'_, P> {
         context: &Context,
         intent: crate::classify::Intent,
     ) -> Result<(), Error> {
-        self.narrow_leg(context, intent, false)
+        self.narrow_leg(context, intent, Declared::Nothing)
     }
 
     /// The one declared exception for an amend's cancel leg: the old order of a
@@ -2766,14 +2796,18 @@ impl<P> Cx<'_, P> {
     /// replace. Never declare it for any other replacement. Plan legs use it on
     /// the leg Context before its first request.
     pub fn http_write_protection_cancel_leg(&mut self, context: &Context) -> Result<(), Error> {
-        self.narrow_leg(context, crate::classify::Intent::Cancel, true)
+        self.narrow_leg(
+            context,
+            crate::classify::Intent::Cancel,
+            Declared::ProtectionCancel,
+        )
     }
 
     fn narrow_leg(
         &mut self,
         context: &Context,
         intent: crate::classify::Intent,
-        protection_cancel: bool,
+        declared: Declared,
     ) -> Result<(), Error> {
         self.validate_preflight_ready_owner(context.owner())?;
         self.io.core.request_contexts.validate(context, self.now)?;
@@ -2788,7 +2822,7 @@ impl<P> Cx<'_, P> {
             .get_mut(&id)
             .filter(|owner| owner.generation == generation)
             .ok_or(Error::Revoked)?;
-        if owner.prepare_leg_intent(context, intent, protection_cancel)? {
+        if owner.prepare_leg_intent(context, intent, declared)? {
             owner.leg_intents.push((context.leg(), intent));
         }
         Ok(())
@@ -4799,6 +4833,32 @@ mod write_tests {
                 "{commanded:?}"
             );
             let expected = if allowed { Intent::Cancel } else { commanded };
+            assert_eq!(cx.core_ref().write_intent(&context), Ok(expected));
+        }
+
+        // The stop a cancel places first: only a cancel's leg may declare it.
+        for (commanded, allowed) in [
+            (Intent::Cancel, true),
+            (Intent::Amend, false),
+            (Intent::Setting, false),
+        ] {
+            let mut io = super::super::Io::<()>::default();
+            let mut store = Store::default();
+            io.core.request_contexts.dispatch = Some((7, commanded));
+            let context = io
+                .core
+                .request_contexts
+                .issue(1, Scope::Command(7), policy(), 0.)
+                .unwrap();
+            io.core.request_contexts.dispatch = None;
+            let mut cx = Cx {
+                now: 1.,
+                store: &mut store,
+                io: &mut io,
+            };
+            let declared = cx.narrow_leg(&context, Intent::Place, Declared::CancelCover);
+            assert_eq!(declared.is_ok(), allowed, "{commanded:?}");
+            let expected = if allowed { Intent::Place } else { commanded };
             assert_eq!(cx.core_ref().write_intent(&context), Ok(expected));
         }
     }

@@ -564,6 +564,121 @@ describe('amend_order', () => {
     const result = resolve(plan({ kind: 'amend_order', account: 'binance-main', orderId: 'nope', amount: 1 }));
     expect(result.rejections[0].reason).toMatch(/no open order nope/);
   });
+
+  describe('the fat-finger limit (TEAL-1167)', () => {
+    type Order = OemsContext['orders'][number];
+    // Ten contracts at 40, by coins a contract: the limit is in dollars, so each size must be measured in coins.
+    const contractSizes = [0.0001, 1, 10, 100];
+    const amend = (
+      steps: readonly { amount?: number; price?: number }[],
+      limit: number,
+      {
+        contractSize = 1,
+        isInverse = false,
+        ...row
+      }: Partial<Order> & { contractSize?: number; isInverse?: boolean } = {},
+    ) => {
+      const base = context();
+      const coins = 10 * contractSize;
+      return resolve(
+        plan(
+          ...steps.map((step) => ({ kind: 'amend_order' as const, account: 'binance-main', orderId: 'o1', ...step })),
+        ),
+        {
+          fatFingerNotional: limit,
+          orders: [{ ...base.orders[0], price: 40, amount: coins, remaining: coins, nativeRemaining: 10, ...row }],
+          markets: [{ ...base.markets[0], amountStep: 1, priceStep: 0.01, contractSize, isInverse }],
+        },
+      );
+    };
+
+    it.each(contractSizes)('refuses only a raise past it, at %s coins a contract', (contractSize) => {
+      const value = 10 * contractSize * 40;
+      for (const step of [{ amount: 12 }, { price: 45 }]) {
+        const result = amend([step], value * 1.1, { contractSize });
+        expect(result.commands).toEqual([]);
+        expect(result.rejections[0].reason).toMatch(/over your .* fat-finger limit/);
+      }
+      for (const step of [{ amount: 11 }, { price: 43 }]) {
+        expect(amend([step], value * 1.1, { contractSize }).rejections).toEqual([]);
+      }
+      // Already over it: lowering passes, raising does not.
+      for (const step of [{ amount: 9 }, { price: 39 }]) {
+        expect(amend([step], value * 0.5, { contractSize }).rejections).toEqual([]);
+      }
+      for (const step of [{ amount: 11 }, { price: 41 }]) {
+        expect(amend([step], value * 0.5, { contractSize }).commands).toEqual([]);
+      }
+    });
+
+    it('counts what has already filled', () => {
+      const partFilled = { filled: 4, remaining: 6, nativeRemaining: 6 };
+      expect(amend([{ amount: 8 }], 440, partFilled).commands).toEqual([]);
+      expect(amend([{ amount: 7 }], 440, partFilled).rejections).toEqual([]);
+    });
+
+    it('measures a coin-margined order in dollars a contract, whatever its price', () => {
+      const inverse = { contractSize: 100, isInverse: true };
+      expect(amend([{ amount: 12 }], 1100, inverse).commands).toEqual([]);
+      expect(amend([{ amount: 11 }], 1100, inverse).rejections).toEqual([]);
+      expect(amend([{ price: 45 }], 500, inverse).rejections).toEqual([]);
+    });
+
+    it.each(['stop_market', 'trailing_stop_market'] as const)(
+      'checks the size of an opening %s, not its trigger',
+      (type) => {
+        expect(amend([{ amount: 12 }], 440, { type }).commands).toEqual([]);
+        expect(amend([{ amount: 11 }], 440, { type }).rejections).toEqual([]);
+        expect(amend([{ price: 45 }], 1, { type }).rejections).toEqual([]);
+      },
+    );
+
+    it.each<[string, Partial<Order>]>([
+      ['a reduce-only order', { reduceOnly: true }],
+      ['a take profit', { type: 'take_profit_market' }],
+      ['a stop that can only close', { type: 'stop_market', closesPosition: true }],
+    ])('never refuses %s', (_name, row) => {
+      for (const step of [{ amount: 12 }, { price: 45 }]) expect(amend([step], 1, row).rejections).toEqual([]);
+    });
+
+    it('adds up a size and a price change to one order', () => {
+      const raised = amend([{ amount: 11 }, { price: 43 }], 440);
+      expect(raised.commands.map((command) => command.step)).toEqual([0]);
+      expect(raised.rejections).toEqual([
+        { step: 1, kind: 'amend_order', reason: expect.stringMatching(/about 473 notional/) },
+      ]);
+      // Lowered first, the larger size fits.
+      expect(amend([{ price: 30 }, { amount: 14 }], 440).rejections).toEqual([]);
+    });
+
+    it('refuses a raise it cannot measure, and checks nothing with the limit off', () => {
+      const unknown = { nativeRemaining: null };
+      expect(amend([{ price: 45 }], 440, unknown).rejections[0].reason).toMatch(/cannot be checked/);
+      expect(amend([{ price: 39 }], 440, unknown).rejections).toEqual([]);
+      expect(amend([{ price: 45 }], 0, unknown).rejections).toEqual([]);
+    });
+
+    it('shows the refusal beside the plan’s other order, before anything is sent', () => {
+      const result = resolve(
+        plan(
+          {
+            kind: 'place_order',
+            account: 'binance-main',
+            symbol: 'BTCUSDT',
+            side: 'buy',
+            orderType: 'limit',
+            amount: 0.5,
+            price: 58_000,
+          },
+          { kind: 'amend_order', account: 'binance-main', orderId: 'o1', amount: 2 },
+        ),
+      );
+      expect(result.commands.map((command) => command.method)).toEqual(['placeOrder']);
+      expect(result.rejections).toEqual([
+        { step: 1, kind: 'amend_order', reason: expect.stringMatching(/over your 100000 fat-finger limit/) },
+      ]);
+    });
+  });
 });
 
 describe('set_leverage', () => {

@@ -10,9 +10,12 @@ mod cascade;
 mod context;
 #[path = "trading/diagnostics.rs"]
 mod diagnostics;
+#[path = "trading/position_mode.rs"]
+pub(crate) mod position_mode;
 #[path = "trading/reference.rs"]
 mod reference;
 pub use band::{BandRead, PriceBand};
+pub use position_mode::ModeRead;
 pub use reference::ReferenceRead;
 #[path = "trading/protection.rs"]
 pub(crate) mod protection;
@@ -25,15 +28,17 @@ mod write_plan;
 /// incorrect key, IP not whitelisted. Reads and writes share this one list.
 pub(crate) const KEY_REFUSALS: [i64; 4] = [100001, 100004, 100413, 100419];
 use crate::sign::{Credentials, Params};
+pub(crate) use cascade::order_end;
 use context::{Entry, SERIAL, TABLE};
 use safe_cex_engine::classify::{Intent, Native, NativeCode, Verdict, WriteFact};
+use safe_cex_engine::error::{GONE_ORDER_TEXT, closed_unconfirmed};
 use safe_cex_engine::model::{
     MarginType, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus, OrderType,
     PlaceOrderOpts, PositionSide, StopTriggerType, TimeInForce,
 };
 use safe_cex_engine::request_context::plan::Slot;
 use safe_cex_engine::request_context::{
-    Context, Error, HttpOwnerRetirement, Plan, ReconciliationData,
+    Context, Error, HttpOwnerRetirement, Plan, Preflight, ReconciliationData,
 };
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::write_plan::LegRole;
@@ -47,7 +52,7 @@ use std::{
 };
 use write_plan::Journals;
 
-const ORDER: &str = "/openApi/swap/v2/trade/order";
+pub(crate) const ORDER: &str = "/openApi/swap/v2/trade/order";
 /// Whether one REST order row is the given id and proves it carried no protection.
 pub type ReprovesRow = fn(&str, &str, &Cx<'_, Pending>) -> bool;
 const REPLACED_UNCONFIRMED: &str =
@@ -130,6 +135,8 @@ enum Call {
     Reprove {
         id: String,
     },
+    /// The position mode, re-read after BingX refused leverage for it.
+    ReadMode,
     Amend {
         id: String,
         symbol: String,
@@ -167,6 +174,7 @@ struct Job {
     continue_on_error: bool,
     continue_after_refusal: bool,
     sets_both_hedged_sides: bool,
+    leverage: Option<position_mode::LeverageChange>,
     // A trigger move cancels before placing; a failed placement must say so.
     replaces_cancelled: Option<(String, OrderSide, OrderType)>,
     // A limit's cancelReplace may cancel and then refuse the placement.
@@ -430,8 +438,18 @@ pub struct Trading {
     unconfirmed_protection: HashSet<String>,
     /// Frame-fed: source observations whose order has not been ingested yet.
     pending_observed: HashMap<String, NativeMetadata>,
-    /// Frame-fed: the data source knows the position mode (VENUE_STATE).
+    /// The account's mode was read: by this engine, or by its data source (VENUE_STATE).
     mode_known: bool,
+    /// Set by this engine's own evidence: `Some(true)` read or written, `Some(false)`
+    /// refused by BingX, so the stored mode is unknown until read again.
+    mode_change: Option<bool>,
+    /// Completed mode writes, and refusals that overtook a read: a read sent before the
+    /// latest one may answer with the old mode.
+    mode_writes: u64,
+    /// The command whose mode read is in flight, and the commands waiting on it, in order.
+    mode_read: Option<Preflight>,
+    mode_waiters: Vec<position_mode::ModeWaiter>,
+    mode_blank_reported: bool,
     /// tradeMinUSDT by contract id. Market limits carry no value minimum.
     min_order_value: HashMap<String, f64>,
     /// tradingRules limit-price ratios by contract id, with their receipt time.
@@ -869,9 +887,28 @@ impl Trading {
                 || !cascade::unidentified(cx, &self.links, ids).is_empty());
         // A price move may re-read the replaced order's TP/SL (TEAL-510).
         let reads = cascades || matches!(&command, Command::AmendOrder { price: Some(_), .. });
+        let needs_mode = self.needs_mode(cx, &command);
+        let reads = reads || needs_mode || matches!(&command, Command::SetLeverage { .. });
         let Some(entry) = Entry::begin(cx, credentials, reads) else {
             return true;
         };
+        if let Some(credentials) = credentials.filter(|_| needs_mode) {
+            on_entry(cx);
+            self.await_mode(cx, credentials, entry, command);
+            return true;
+        }
+        self.run_command(cx, credentials, entry, command, on_entry)
+    }
+
+    /// Plans a command whose position mode, where it needs one, is known.
+    fn run_command(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        credentials: Option<&Credentials>,
+        entry: Entry,
+        command: Command,
+        on_entry: impl FnOnce(&mut Cx<'_, Pending>),
+    ) -> bool {
         let (id, result) = match command {
             Command::PlaceOrders { command, orders } => {
                 (command, self.place(cx, &orders).map_err(VenueError::from))
@@ -927,7 +964,7 @@ impl Trading {
                 } else {
                     Ok(one(
                         Method::Post,
-                        "/openApi/swap/v1/positionSide/dual",
+                        crate::paths::POSITION_MODE,
                         Params::new()
                             .str("dualSidePosition", if hedged { "true" } else { "false" }),
                         Call::Mode { hedged },
@@ -990,7 +1027,9 @@ impl Trading {
             entry.admit_independent(cx, count).map(|plan| (plan, None))
         } else {
             entry
-                .admit_serial(cx, count)
+                // A repeated leverage change completes despite the refusal it answers;
+                // `advance` still fails any job holding an error.
+                .admit_serial(cx, count, job.leverage.is_some())
                 .map(|(plan, slot)| (plan, Some(slot)))
         };
         if let Some((plan, next)) = admitted {
@@ -1143,6 +1182,11 @@ impl Trading {
                     .job
                     .replaced_unconfirmed(Some("the BingX re-read did not answer"));
             }
+            if matches!(step.call, Call::ReadMode)
+                && let Some(refusal) = run.job.mode_refusal()
+            {
+                words = refusal.message;
+            }
             if cx.independent_write_plan_active(&context) {
                 words = UNKNOWN_WORDS.into();
             }
@@ -1275,6 +1319,12 @@ impl Trading {
             let _ = cx.fail_plan(&request.plan, error);
             return;
         }
+        // A lost mode re-read leaves BingX's refusal as the answer: nothing was set.
+        if matches!(request.call, Call::ReadMode) {
+            let error = run.failure(run.job.mode_refusal().unwrap_or(error));
+            let _ = cx.fail_plan(&request.plan, error);
+            return;
+        }
         // A lost cascade read writes nothing: the entry cancel already settled.
         if matches!(request.call, Call::Read { .. }) {
             let error = VenueError::new(format!(
@@ -1396,7 +1446,8 @@ impl Trading {
             unknown(error).kind(ErrorKind::Network),
         );
     }
-    pub(crate) fn retired(&mut self, retired: &HttpOwnerRetirement) {
+    /// Returns the waiting command to wake, if the retired one held its mode read.
+    pub(crate) fn retired(&mut self, retired: &HttpOwnerRetirement) -> Option<Preflight> {
         let commands = self
             .jobs
             .iter()
@@ -1417,6 +1468,7 @@ impl Trading {
             }
             self.retired_settings.push(command);
         }
+        self.mode_owner_retired(retired)
     }
 
     pub(crate) fn unproven_evidence(
@@ -1463,6 +1515,9 @@ impl Trading {
         if let Call::Reprove { id } = &request.call {
             let id = id.clone();
             return self.reprove_read(cx, credentials, request, &id, response, reproves);
+        }
+        if matches!(request.call, Call::ReadMode) {
+            return self.mode_reread(cx, credentials, request, response);
         }
         let envelope = parse_envelope(response.body);
         let data = envelope.as_ref().ok().and_then(|e| e.data.as_ref());
@@ -1801,6 +1856,24 @@ impl Trading {
             }
         };
         cx.store.metadata_write_finished(request.command);
+        if absent
+            && result.is_ok()
+            && let Call::Cancel { ids, .. } = &request.call
+        {
+            for id in ids {
+                cx.cancel_found_gone(request.command, id, None);
+            }
+        }
+        if let Err(error) = &result
+            && envelope
+                .as_ref()
+                .is_ok_and(|e| position_mode::refused_for_mode(e.code, &e.msg))
+        {
+            self.doubt_mode();
+            if self.reread_mode(cx, credentials, &request, error) {
+                return;
+            }
+        }
         if !absent
             && (result.is_ok() || canceled)
             && cx.validate_http_write_effects(&request.context).is_ok()
@@ -1842,7 +1915,14 @@ impl Trading {
             || result
                 .as_ref()
                 .is_err_and(|error| error.outcome == Some(Outcome::Unknown)));
-        run.writes.settle(&request, &result, canceled);
+        if absent {
+            // Seen only when the command fails over another order: a success waits for
+            // each gone order's own status (TEAL-1262).
+            let gone = closed_unconfirmed("", GONE_ORDER_TEXT, false);
+            run.writes.settle(&request, &Err(gone), canceled);
+        } else {
+            run.writes.settle(&request, &result, canceled);
+        }
         let uncertain = result
             .as_ref()
             .is_err_and(|error| error.outcome == Some(Outcome::Unknown));
@@ -2089,6 +2169,13 @@ impl Trading {
             return;
         };
         if let Some(cascade) = run.job.cascade.as_mut() {
+            if let Some(id) = cascade.entry_id(link)
+                && (200..300).contains(&response.status)
+                && let Some(end) = order_end(response.body, id)
+            {
+                // Read here already: the gone entry's cancel needs no second read.
+                cx.cancel_found_gone(request.command, id, Some(end));
+            }
             let follow = cascade.after_read(link, response.status, response.body, &facts);
             if !follow.is_empty()
                 && let Err(error) = cx.plan_independent_writes(&request.context, 120, 120_000)
@@ -2113,10 +2200,6 @@ impl Trading {
     }
 
     fn place(&self, cx: &Cx<'_, Pending>, orders: &[PlaceOrderOpts]) -> Result<Job, String> {
-        // Position side and reduce-only follow the mode; never guess one-way.
-        if cx.frame_fed() && !self.mode_known {
-            return Err("BingX position mode is not loaded yet".into());
-        }
         if orders.iter().any(|order| {
             order.bybit_bbo.is_some() || order.bybit_slippage_tolerance_ticks.is_some()
         }) {
@@ -2185,9 +2268,7 @@ impl Trading {
             .store
             .market(&o.symbol)
             .ok_or_else(|| format!("Market {} not found", o.symbol))?;
-        if !market.active {
-            return Err("Market is not active".into());
-        }
+        position_mode::takes_orders(market, cx.store.hedged())?;
         if [o.trigger_type, o.tp_trigger_type, o.sl_trigger_type]
             .contains(&Some(StopTriggerType::IndexPrice))
         {
@@ -2204,21 +2285,6 @@ impl Trading {
         let amount = num::adjust(o.amount, market.precision.amount);
         if !amount.is_finite() {
             return Err("Normalized order quantity must be finite".into());
-        }
-        let contract = market
-            .id
-            .split('-')
-            .next()
-            .unwrap_or(&market.base)
-            .to_ascii_uppercase();
-        if !cx.store.hedged()
-            && contract.ends_with("USD")
-            && !contract.ends_with("USDT")
-            && !contract.ends_with("USDC")
-        {
-            return Err(
-                "BingX OpenAPI requires Hedged position mode for non-crypto symbols".into(),
-            );
         }
         let stop = matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit);
         let full = stop && (o.close == Some(true) || amount == 0.0);
@@ -2508,6 +2574,13 @@ impl Trading {
             return Err("Amend requires an exactly reconciled unfilled order".into());
         }
         let market = cx.store.market(&o.symbol).ok_or("Market not found")?;
+        if price.is_some() && position_mode::contradicts(&meta.position_side, cx.store.hedged()) {
+            return Err("BingX’s position mode doesn’t match this order; order unchanged. Refresh open orders, then try again".into());
+        }
+        // Every price move cancels first, so refuse here what the new order would be refused for.
+        if price.is_some() {
+            position_mode::takes_orders(market, cx.store.hedged())?;
+        }
         if price.is_some() && (self.native_protection.contains(id) || o.parent_id.is_some()) {
             return Err("BingX cannot safely replace an order with native linked protection; order unchanged".into());
         }
@@ -2848,7 +2921,10 @@ impl Trading {
             },
             role: None,
         };
-        let mut job = Job::default();
+        let mut job = Job {
+            leverage: Some(position_mode::LeverageChange::new(symbol, input, side)),
+            ..Job::default()
+        };
         if cx.store.hedged() && side.is_none() {
             job.sets_both_hedged_sides = true;
             job.steps.push_back(step(Some(PositionSide::Long)));
@@ -3060,6 +3136,7 @@ fn decode(call: &Call, data: &Data<'_>, absent: bool) -> Result<Vec<String>, Ven
         | Call::Margin { .. }
         | Call::Mode { .. }
         | Call::Read { .. }
+        | Call::ReadMode
         | Call::Reprove { .. } => Ok(Vec::new()),
     }
 }
@@ -3091,7 +3168,7 @@ fn apply(trading: &mut Trading, cx: &mut Cx<'_, Pending>, call: &Call, canceled:
             }
             trading.observed.remove(old_id);
         }
-        Call::Replace { .. } | Call::Read { .. } | Call::Reprove { .. } => {}
+        Call::Replace { .. } | Call::Read { .. } | Call::ReadMode | Call::Reprove { .. } => {}
         Call::Leverage {
             symbol,
             leverage,
@@ -3127,8 +3204,8 @@ fn apply(trading: &mut Trading, cx: &mut Cx<'_, Pending>, call: &Call, canceled:
             cx.hold_setting(SettingKey::MarginType(symbol.clone()));
         }
         Call::Mode { hedged } => {
-            cx.store.set_hedged(*hedged);
-            cx.hold_setting(SettingKey::Hedged);
+            trading.mode_writes += 1;
+            trading.learn_mode(cx, *hedged);
         }
     }
 }

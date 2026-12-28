@@ -151,6 +151,8 @@ pub struct Account {
     order_revision: HashMap<String, u64>,
     settings_revision: HashMap<String, u64>,
     suppressed: HashSet<String>,
+    /// Orders the venue showed cancelled, not filled.
+    pub(crate) cancelled: HashSet<String>,
     pub snapshot_inflight: bool,
     snapshot_serial: u64,
     pub(crate) fresh_positions: FreshPositions,
@@ -231,6 +233,14 @@ struct Status<'a> {
 impl Status<'_> {
     fn valid(&self) -> bool {
         self.code.as_ref().is_none_or(|c| c.0 == "200") && self.success != Some(false)
+    }
+
+    /// Lighter's own refusal number.
+    fn number(&self) -> Option<u32> {
+        self.code
+            .as_ref()
+            .and_then(|c| c.0.parse().ok())
+            .filter(|code| *code != 200)
     }
 }
 #[derive(Deserialize)]
@@ -605,6 +615,24 @@ fn client_order_index(raw: &RawValue) -> Option<String> {
         .and_then(|a| index(&a.0))
         .filter(|n| *n > 0)
         .map(|n| n.to_string())
+}
+/// Whether the row's native status is `expired`, which `OrderStatus::Closed` shares with
+/// `filled`.
+fn row_expired(raw: &RawValue) -> bool {
+    #[derive(Deserialize)]
+    struct Row<'a> {
+        #[serde(default, borrow)]
+        order: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        status: Cow<'a, str>,
+    }
+    let Ok(row) = serde_json::from_str::<Row<'_>>(raw.get()) else {
+        return false;
+    };
+    match row.order {
+        Some(order) => row_expired(order),
+        None => normalized(&row.status) == "EXPIRED",
+    }
 }
 fn index(text: &str) -> Option<u64> {
     let n = text.parse::<u64>().ok()?;
@@ -1121,6 +1149,12 @@ impl Lighter {
             },
             Some(sign::AuthPlacement::Query),
         );
+    }
+    pub(crate) fn note_cancelled(&mut self, id: &str) {
+        if self.account.cancelled.len() >= 1_000 {
+            self.account.cancelled.clear();
+        }
+        self.account.cancelled.insert(id.to_owned());
     }
     pub(crate) fn account_order_terminal(&self, id: &str) -> bool {
         self.account.suppressed.contains(id)
@@ -2514,11 +2548,8 @@ impl Lighter {
                     }
                 } else {
                     self.trade_account_ready(cx, serial, false);
-                    cx.notice(
-                        Level::Warn,
-                        code::SNAPSHOT_DISCARDED,
-                        "Lighter account snapshot failed; preserving account state",
-                    );
+                    let code = status.as_ref().and_then(Status::number);
+                    snapshot_discarded(cx, response.status, code, ok, "account", "account state");
                     let error = snapshot_read_error(&response, ok);
                     let read = serial as u32;
                     self.account.fresh_positions.failed(cx, 0, read, &error);
@@ -2599,11 +2630,8 @@ impl Lighter {
                 } else {
                     self.account.batch = None;
                     self.orders_settled(cx);
-                    cx.notice(
-                        Level::Warn,
-                        code::SNAPSHOT_DISCARDED,
-                        "Lighter order snapshot failed; preserving all orders",
-                    );
+                    let code = status.as_ref().and_then(Status::number);
+                    snapshot_discarded(cx, response.status, code, ok, "order", "all orders");
                 }
             }
         }
@@ -2874,6 +2902,9 @@ impl Lighter {
                         }
                     }
                     let group_leg = group_leg.is_some();
+                    if order.status == OrderStatus::Closed && row_expired(row) {
+                        self.note_cancelled(&order.id);
+                    }
                     self.trade_order_observed(
                         cx,
                         &order.id,
@@ -3149,6 +3180,38 @@ impl Lighter {
             Some(sign::AuthPlacement::Header),
         );
     }
+}
+
+/// Lighter's edge sends 405 or 429, usually as a page; its API sends its own codes.
+pub(crate) fn rate_limited(status: u16, venue_code: Option<u32>) -> bool {
+    matches!(status, 405 | 429) || matches!(venue_code, Some(23000 | 23100))
+}
+
+/// Lighter answered a snapshot read with nothing usable: say its HTTP status and why.
+fn snapshot_discarded(
+    cx: &mut Cx<'_, Pending>,
+    status: u16,
+    venue_code: Option<u32>,
+    ok: bool,
+    read: &'static str,
+    kept: &'static str,
+) {
+    let reason = match status {
+        _ if rate_limited(status, venue_code) => "rate limited",
+        200..300 if ok => "unreadable rows",
+        200..300 => "refused in the answer",
+        _ => "HTTP error",
+    };
+    let mut fields = vec![("reason", reason.into()), ("status", status.into())];
+    if let Some(code) = venue_code {
+        fields.push(("venue_code", code.into()));
+    }
+    cx.event(
+        Level::Warn,
+        code::SNAPSHOT_DISCARDED,
+        format!("Lighter {read} snapshot failed ({reason}, HTTP {status}); preserving {kept}"),
+        fields,
+    );
 }
 
 /// The reply's own error for a positions read that cannot answer.

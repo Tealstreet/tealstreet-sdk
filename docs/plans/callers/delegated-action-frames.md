@@ -248,7 +248,7 @@ existing hosted WebSocket.
 | --- | --- |
 | Single/batch placements, bracket/TP/SL/trailing/opening triggers | `place {orders:[DelegatedOrderParams]}` |
 | Native amend | Existing `amend {order,update}` |
-| Single/batch venue cancel | Existing `cancel {order}`, or `cancelOrders {orders:[{id,symbol,type?}]}` |
+| Single/batch venue cancel | Existing `cancel {order}`, or `cancelOrders {orders:[{id,symbol,type?}], withoutStop?:true}`; `withoutStop` is the trader's "cancel anyway" after a held cancel (TEAL-1267) and is only ever `true` |
 | Cancel symbol / account | `cancelSymbol {symbol}`; `cancelAll {symbols?:string[]}` adds explicit coverage to known and attempted symbols |
 | Native account-wide cancel (also used internally by nuke) | `cancelAccountOrders {}`; requires `nukeAccountCancel`, with no symbol-census fallback |
 | Symbol/hedge leverage | `setLeverage {symbol,leverage,side?:'long'|'short'}` |

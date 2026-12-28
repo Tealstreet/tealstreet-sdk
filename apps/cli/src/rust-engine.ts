@@ -5,11 +5,15 @@ import engineAsset from '../../../sdk-rs/hosts/wasm/pkg/web/safe_cex_wasm_bg.was
 import { setWasmEngineLoader } from '@tealstreet/safe-cex/src/exchanges/rust/rust.exchange';
 import { setEnforcedRiskPolicy } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
 import { setAutoStopMaintainerClass, type WasmAutoStopMaintainerClass } from './auto-stop/core';
+import type { SpikeEngineHostClass } from '@tealstreet/script-api-core/src/order/spikeTriggers/wasmEngine';
+import { setSpikeEngineHostClass } from './spike-triggers/core';
 
 /** The enforced-risk exports of the combined engine (feature `enforced-risk`, TEAL-751). */
 interface EnforcedRiskExports {
   readonly enforcedRiskCall?: (op: string, input: string) => string;
   readonly AutoStopMaintainer?: WasmAutoStopMaintainerClass;
+  /** The spike rule engine (TEAL-1316). */
+  readonly SpikeEngineHost?: SpikeEngineHostClass;
 }
 
 const enforcedRiskExports = engine as unknown as EnforcedRiskExports;
@@ -26,6 +30,8 @@ export const loadBundledRustEngine = () =>
     if (typeof call === 'function') setEnforcedRiskPolicy((op, input) => call(op, input));
     const Maintainer = enforcedRiskExports.AutoStopMaintainer;
     if (typeof Maintainer === 'function') setAutoStopMaintainerClass(Maintainer);
+    const SpikeHost = enforcedRiskExports.SpikeEngineHost;
+    if (typeof SpikeHost === 'function') setSpikeEngineHostClass(SpikeHost);
     return engine;
   })().catch((error) => {
     initialization = undefined;

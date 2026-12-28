@@ -83,6 +83,7 @@ export type { HistoryCompleteness, HistoricalRows } from './historyCompleteness'
 export { ExchangeError, builderAuthorizationOf } from '@tealstreet/safe-cex-wasm/host';
 export type { BuilderAuthorizationDetail } from '@tealstreet/safe-cex-wasm/host';
 
+export { forgetRestartState } from './exchanges/rust/restartState';
 export { RustPublicFeedProvider } from './exchanges/rust/publicFeed';
 export type { RustPublicFeedPolicy } from './exchanges/rust/publicFeed';
 
@@ -259,6 +260,8 @@ export const createPublicExchange = async (
   return createExchange(exchangeName, buildPublicExchangeOptions(exchangeName, options), store);
 };
 
+export { CANCEL_HELD, isCancelHeld } from './cancelHeld';
+export type { CancelOrdersOptions } from './cancelHeld';
 export { createCancelTelemetry, setTelemetrySink } from './telemetry';
 export type { CancelTelemetry, TelemetryContext, TelemetrySink } from './telemetry';
 
@@ -319,11 +322,26 @@ export type {
 } from './exchanges/hyperliquid/hyperliquid.types';
 
 /**
+ * Per-trader builder rates (Lighter and AsterDEX)
+ */
+export {
+  asterBuilderFeeRate,
+  builderFeeRateProtocol,
+  chargeableBuilderFeeBps,
+  isBuilderFeeBps,
+  lighterApprovalFeeCaps,
+  MAX_BUILDER_FEE_BPS,
+  STANDARD_BUILDER_FEE_BPS,
+} from './exchanges/builderFeeRate';
+export type { BuilderFeeRateProtocol } from './exchanges/builderFeeRate';
+
+/**
  * Aster builder attribution and approval utilities
  */
 export {
   approveAsterBuilderFeeWithBrowserWallet,
   buildAsterApproveBuilderTypedData,
+  buildAsterUpdateBuilderTypedData,
   checkAsterBuilderApproved,
   getAsterBuilderApprovalConfig,
 } from './exchanges/asterdex/asterdex.builder-approval';
@@ -451,6 +469,7 @@ export type { TxflowAgentOptions, TxflowAgentApproval, TxflowAgentAuthorization 
 
 export type { OHLCVFrameRejection, OrderBookFrameRejection } from './exchanges/base';
 export {
+  attachedStopStartsWhenWhole,
   enforcesReduceOnly,
   linkedSellExits,
   linksRestingExits,

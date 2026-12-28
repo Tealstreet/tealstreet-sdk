@@ -61,6 +61,9 @@ A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is r
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
 every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
 
+A stop-loss or take-profit whose `price` differs from its `triggerPrice` is a stop-limit; the engine
+refuses it `NotSent` unless the venue declares `Venue::places_stop_limits` (TEAL-1178, `sdk-rs/README.md`).
+
 A `reduceOnly` or `close` buy on a Spot market (`Market.is_spot`) is refused `NotSent` by the engine,
 for every venue and order kind (`PlaceOrderOpts::position_only_buy`, TEAL-1255): Spot holds no short,
 so it would spend cash. The whole command is refused. A Spot sell with either flag is sent as a plain
@@ -68,14 +71,23 @@ cash sell, so an adapter must accept it and leave the flag off the wire.
 
 The capability `refusesRestingEntryLegs` (TEAL-1181, extension word bit 1) says the venue cannot tie
 a stop-loss or take-profit to a limit that may rest. The engine refuses such an order whole, `NotSent`,
-on that flag alone, so forms and the refusal cannot disagree. Unknown or older records read `false`.
+before any venue sees it. Binance Spot and Kraken Spot report it too (TEAL-1285); without
+`enforcesReduceOnly` an IOC or FOK limit is refused as well, so a form that mirrors the refusal reads
+both flags. Unknown or older records read `false`.
 A host that adds its own stop to entries must read it and place that stop after the fill.
 
-The capability `linkedSellExits` (TEAL-1285, extension word bit 2) says one `conditional` sell with a
+The capability `attachedStopStartsWhenWhole` (TEAL-1267, extension word bit 2; Hyperliquid perps) says an
+entry's attached stop works only once the entry has filled whole and is cancelled with a partly filled one.
+There a cancel first gives the filled part its own stop. When it cannot, that order is kept and the error
+contains `CANCEL_HELD` (`isCancelHeld` in safe-cex); the other orders still go. Only a trader's own
+"cancel anyway" sends `withoutStop`; scripts, algos and hosted code report the kept order instead.
+Unknown or older records read `false`.
+
+The capability `linkedSellExits` (TEAL-1285, extension word bit 3) says one `conditional` sell with a
 stop-loss and a take-profit, and no price or trigger of its own, is placed as one linked pair (OCO). The
 engine refuses that shape `NotSent` for a buy and on every other venue, and never sends it as two orders,
 because on Spot both could fill. `reduceOnly` is accepted on it. Unknown or older records read `false`.
-`linksRestingExits` (bit 3) says that pair may name a resting stop-loss or take-profit in `replacesOrderId`,
+`linksRestingExits` (bit 4) says that pair may name a resting stop-loss or take-profit in `replacesOrderId`,
 which becomes one side. OKX Spot must cancel it first, and puts it back if the pair is refused. Hosts must check it first: an engine without it would leave the resting order.
 
 The capability `enforcesReduceOnly` (`Capabilities::enforces_reduce_only`, flag bit 31, TEAL-486) says
