@@ -84,7 +84,7 @@ pub(super) fn mark_whole(store: &Store, orders: &mut [PlaceOrderOpts]) {
         }
         let step = market.precision.amount;
         // With no position seen, only a trusted list says that the entry is all of it.
-        if closable(store, &[], &order.symbol, order.side, step) <= 0. && !is_known(store) {
+        if !holds_closable(store, order, step) && !is_known(store) {
             continue;
         }
         let whole = closable(store, orders, &order.symbol, order.side, step);
@@ -104,6 +104,16 @@ fn closes_whole(order: &PlaceOrderOpts, size: f64, closable: f64) -> bool {
 
 fn is_known(store: &Store) -> bool {
     store.positions_complete() && !store.loaded().positions_stale
+}
+
+fn holds_closable(store: &Store, order: &PlaceOrderOpts, step: f64) -> bool {
+    closable(store, &[], &order.symbol, order.side, step) > 0.
+}
+
+/// Whether `order` could close a position, seen or not: Hyperliquid lets one under $10 close a
+/// whole one.
+pub(super) fn may_close(store: &Store, order: &PlaceOrderOpts, step: f64) -> bool {
+    !is_known(store) || holds_closable(store, order, step)
 }
 
 fn is_auto_stop(order: &PlaceOrderOpts) -> bool {

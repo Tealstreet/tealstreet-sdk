@@ -687,3 +687,21 @@ separate, and refuses it only when it fires (`minTradeNtlRejected`). The positio
   Hyperliquid's own. Only a reduce-only one says the position may still be open; any other is called a
   stop entry. The stream's row names no trigger and `triggered` arrives in the same frame, so the stored
   order says what it was. `reduceOnlyRejected` (the position was already closed) stays silent.
+
+## New orders under $10
+
+Hyperliquid refuses a new order worth under $10. `trading/small_order.rs` refuses it first, `notSent`,
+and names a size that works. Rounding to the size step alone can put a $10 order there. This check is
+Rust-only: `packages/safe-cex` has no Hyperliquid order placement of its own.
+
+- An order that crosses the book is valued at the market, not at its limit. Live 2026-12-28 on BTC, sent
+  as limits 5% through the market: a sell worth $10.18 at the mark and $9.67 at its limit filled; a buy
+  worth $9.70 at the mark and $10.18 at its limit was refused.
+- So a market order counts at the market price, a sell limit at the higher of its own and the market
+  price, and a buy limit at its own. Which market price HL reads is not published: the highest of mark,
+  last, mid and oracle decides, and the size named is enough at the lowest.
+- A stop entry (a trigger that is not reduce-only) counts at its trigger price, when placed and when
+  edited alike.
+- Left to HL: reduce-only orders, an order that could close a position (`small_stop::may_close`, which
+  also covers a position list that is incomplete or stale), spot, and a batch with one order HL may take.
+- An entry that passes can still be refused by the small-stop check above for the stop sent with it.
