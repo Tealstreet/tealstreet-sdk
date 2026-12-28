@@ -92,6 +92,12 @@ const TAKEOVER_SETTLE: Duration = Duration::from_secs(2);
 const COVER_KEPT_MS: f64 = 8_000.0;
 /// A read after a takeover not answered for this long is logged, once.
 const LATE_TAKEOVER_READ_MS: f64 = 60_000.0;
+/// The `rechecks` key of the look for stops of its own with no position behind them (`cancel_orphans`).
+const ORPHAN_RECHECK: &str = "orphans";
+const ORPHAN_LOOK_MS: f64 = 1_000.0;
+/// How long a refused cancel of one waits before the next, twice as long each time.
+const ORPHAN_RETRY_MS: f64 = 2_000.0;
+const ORPHAN_RETRY_MAX_MS: f64 = 60_000.0;
 /// The `rechecks` key that wakes the resident when its takeover settle ends; no venue key is empty.
 const TAKEOVER_RECHECK: &str = "";
 /// The `rechecks` key that wakes the resident when its wait on an out-of-date order list ends.
@@ -922,6 +928,8 @@ pub(crate) struct Resident {
     page_placed: bool,
     /// The last round left the stops to that page.
     yielding: bool,
+    /// Stops of its own that page leaves resting with no position behind them, by id.
+    orphans: BTreeMap<String, Orphan>,
     /// Set by the algo host when the account's disposal begins.
     stopped: Rc<Cell<bool>>,
     /// Taken out for the length of a round; see `delivered`.
@@ -1071,6 +1079,15 @@ struct Replacing {
     /// The new stop's price.
     price: f64,
     since: f64,
+}
+
+/// A stop with no position behind it, since when it was seen so and what the store had read by then.
+struct Orphan {
+    since: f64,
+    undated: u64,
+    again_at: f64,
+    delay: f64,
+    told: bool,
 }
 
 /// A placement the venue may have taken and no orders read has shown: its symbol, stop side and price.
@@ -1742,6 +1759,7 @@ impl Resident {
             withheld: false,
             page_placed: false,
             yielding: false,
+            orphans: BTreeMap::new(),
             stopped,
             policy: None,
             delivered: false,
@@ -1996,6 +2014,114 @@ impl Resident {
         match self.cover.as_ref().filter(|_| self.withheld)?.page() {
             Page::Places(left) => Some(left),
             Page::Free | Page::Unheard => None,
+        }
+    }
+
+    /// The stops the resident itself placed that guard a side proven flat, where reduce-only is not enforced:
+    /// one that fires opens a position the other way.
+    fn own_orphans(&self, state: &AutoStopState) -> Vec<Rc<Order>> {
+        let placed = self.held().confirmed();
+        let store = self.port.store();
+        let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
+        let now = executor::now_ms();
+        let orphan = |order: &Order| {
+            placed.iter().any(|stop| {
+                stop.id == order.id
+                    && is_loss_stop_for(order, &stop.symbol, stop.side)
+                    && proven_flat(&store, &stop.symbol, stop.side, self.coverage)
+            })
+        };
+        store
+            .orders
+            .iter()
+            .zip(&orders)
+            .filter(|(row, order)| {
+                row.status == engine::OrderStatus::Open
+                    && lists_its_own_sends(&store, &row.symbol)
+                    && !order.is_attached()
+                    && orphan(order)
+                    && state.owns_auto_stop(order, &orders, &self.account, now)
+            })
+            .map(|(_, order)| order.clone())
+            .collect()
+    }
+
+    fn cancels_orphans_alone(&self, state: &AutoStopState, action: &Action) -> bool {
+        let Action::Cancel { orders } = action else {
+            return false;
+        };
+        let orphans = self.own_orphans(state);
+        orders
+            .iter()
+            .all(|order| orphans.iter().any(|orphan| orphan.id == order.id))
+    }
+
+    /// The one write left to it while a page places the stops: that page takes the resident's own for the
+    /// trader's and never cancels them. Each goes once both lists were read again since it was seen so.
+    async fn cancel_orphans(&mut self, policy: &mut Policy) {
+        let left = self.own_orphans(&policy.state);
+        self.orphans
+            .retain(|id, _| left.iter().any(|order| order.id == *id));
+        if left.is_empty() {
+            return;
+        }
+        let now = executor::now_ms();
+        let undated = self.port.store().positions_undated;
+        let new: Vec<String> = left
+            .iter()
+            .filter(|order| !self.orphans.contains_key(&order.id))
+            .map(|order| side_key(&order.symbol, engine_side(order.side)))
+            .collect();
+        for order in &left {
+            self.orphans.entry(order.id.clone()).or_insert(Orphan {
+                since: now,
+                undated,
+                again_at: now,
+                delay: ORPHAN_RETRY_MS,
+                told: false,
+            });
+        }
+        self.ask_orders(new.iter());
+        self.rechecks
+            .insert(ORPHAN_RECHECK.to_owned(), now + ORPHAN_LOOK_MS);
+        let due: Vec<Rc<Order>> = {
+            let store = self.port.store();
+            let after = |at: Option<f64>, since: f64| at.is_some_and(|at| at > since);
+            left.into_iter()
+                .filter(|order| {
+                    let seen = &self.orphans[&order.id];
+                    now >= seen.again_at
+                        && after(store.account_orders_read_at, seen.since)
+                        && (after(store.positions_requested_at, seen.since)
+                            || store.positions_undated > seen.undated)
+                })
+                .collect()
+        };
+        self.round_revision = policy.revision;
+        for order in due {
+            let planned = self.held().keys().cloned().collect();
+            self.planned_held = planned;
+            let (id, symbol, side) = (order.id.clone(), order.symbol.clone(), order.side);
+            let action = Action::Cancel {
+                orders: vec![order],
+            };
+            let failed = matches!(
+                self.send(&mut policy.state, action).await,
+                SendResult::Failed { .. }
+            );
+            let now = executor::now_ms();
+            let Some(orphan) = self.orphans.get_mut(&id) else {
+                continue;
+            };
+            orphan.again_at = now + orphan.delay;
+            let tell = failed && !orphan.told;
+            orphan.told |= failed;
+            if failed {
+                orphan.delay = (orphan.delay * 2.0).min(ORPHAN_RETRY_MAX_MS);
+            }
+            if tell {
+                self.tell_failed(&policy.state, &symbol, engine_side(side), None, UNCONFIRMED);
+            }
         }
     }
 
@@ -2542,6 +2668,10 @@ impl Resident {
         }
         let yielded = self.yielding;
         if writer == Writer::Resident && self.yields_to_page() {
+            if order_view_confirmed && let Some(mut policy) = self.policy.take() {
+                self.cancel_orphans(&mut policy).await;
+                self.policy = Some(policy);
+            }
             return;
         }
         let became = became || yielded;
@@ -3573,7 +3703,7 @@ impl Resident {
         if self.take_inputs()
             || (self.gate.delivered)() > self.round_revision
             || self.writer_now() != Writer::Resident
-            || self.page_places().is_some()
+            || self.page_places().is_some() && !self.cancels_orphans_alone(state, &action)
         {
             return SendResult::AccountChanged;
         }

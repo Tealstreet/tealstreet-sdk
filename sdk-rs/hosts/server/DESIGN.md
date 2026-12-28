@@ -1902,6 +1902,9 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   (`page_places`), so with no page, an older page or an older hub it writes as before. The cover comes back once the lists
   are current and the failed side holds its stop, is flat or is excluded, with the takeover below. The settle is skipped
   only when the hub just said no page places them and none did meanwhile.
+  **One write stays its own (`cancel_orphans`):** on Coinbase US futures, where reduce-only is not enforced, it still
+  cancels a stop it placed whose side is flat, once both lists were read again since it saw that. The page cannot: the
+  stop has no tag, so it takes it for the trader's. A refused cancel is told once and tried again after 2 s, then up to 60 s.
 - **Takeover from a page it could not see.** When it starts saying so, its first write waits `TAKEOVER_SETTLE`, and the
   maintainer (`MaintainerState::take_over`) removes no extra stop on a symbol until a complete positions list and an
   orders read, both later than that, are in. An extra that read shows goes only at the kept stop's price or farther: the

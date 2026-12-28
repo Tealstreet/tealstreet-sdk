@@ -964,6 +964,102 @@ async fn an_unknown_placement_keeps_the_cover_until_a_read_settles_it() {
     assert_eq!(world.placed().len(), 1);
 }
 
+// Coinbase US futures enforce no reduce-only, and a page takes the resident's untagged stop for the trader's:
+// it never cancels it, so the resident still does once nothing is behind it.
+#[tokio::test]
+async fn while_a_page_places_the_stops_only_its_own_orphan_is_cancelled() {
+    const OTHER: &str = "ETHUSDT";
+    for (venue, closed, fresh, cancels) in [
+        ("coinbase", true, true, true),
+        ("coinbase", false, true, false),
+        ("coinbase", true, false, false),
+        ("bybit", true, true, false),
+    ] {
+        let case = format!("{venue} closed {closed} fresh {fresh}");
+        let clock = ClockGuard::at(1_000_000.0);
+        let outbox = crate::event_link::Outbox::new("box-1");
+        let mut world = telling(world(), &outbox);
+        world.venue.store.borrow_mut().venue = venue.into();
+        world
+            .resident
+            .deliver(&delivery_known_as("asl:one", 1, true));
+        world.round(true).await;
+        clock.set(1_002_100.0);
+        world.round(true).await;
+        assert_eq!(world.writes(), ["place"], "{case}");
+        // it rests beside one of the trader's
+        let own = placed_row(&world, "auto-1", None, engine::OrderStatus::Open);
+        let trader = engine::Order {
+            id: "trader-1".into(),
+            price: 50_000.0,
+            ..own.clone()
+        };
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.orders = vec![own, trader];
+            store.account_orders_read_at = Some(1_002_500.0);
+            let other = engine::Position {
+                id: format!("{OTHER}:long"),
+                symbol: OTHER.into(),
+                ..store.positions[0].clone()
+            };
+            store.positions.push(other);
+        }
+        clock.set(1_003_000.0);
+        world.round(true).await;
+        assert_eq!(world.resident.held().confirmed().len(), 1, "{case}");
+        // the other side's stop is refused, and a page places the account's stops
+        let refused = (OTHER.to_owned(), true);
+        let resident = &mut world.resident;
+        resident.failed.insert(refused.clone(), BTreeSet::new());
+        resident.unplaced.insert(refused, 1_003_000.0);
+        world.round(false).await;
+        assert_eq!(outbox.asked_pages(), ["asl:one"], "{case}");
+        hear_page(&outbox, &[StopCover::AutoStop], 8_000);
+        let before = world.writes().len();
+        if closed {
+            let mut store = world.venue.store.borrow_mut();
+            store.positions.retain(|position| position.symbol != SYMBOL);
+        }
+        for step in 1..6 {
+            clock.set(1_003_000.0 + 3_000.0 * f64::from(step));
+            world.round(true).await;
+            assert!(world.resident.yielding, "{case}");
+            if step == 1 {
+                assert_eq!(
+                    world.writes().len(),
+                    before,
+                    "{case}: not on the list it has"
+                );
+            }
+            if fresh {
+                let mut store = world.venue.store.borrow_mut();
+                store.positions_undated += 1;
+                store.account_orders_read_at = Some(executor::now_ms() + 1.0);
+            }
+        }
+        let sent = world.venue.sent.borrow();
+        let cancelled: BTreeSet<String> = sent
+            .iter()
+            .flat_map(|command| match command {
+                Command::CancelOrders { ids, .. } => ids.clone(),
+                Command::CancelOrdersWithSymbols { orders, .. } => {
+                    orders.iter().map(|order| order.id.clone()).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        let expected: &[&str] = if cancels { &["auto-1"] } else { &[] };
+        assert!(cancelled.iter().eq(expected), "{case}: {cancelled:?}");
+        drop(sent);
+        let added = &world.writes()[before..];
+        assert!(
+            added.iter().all(|write| *write == "cancel"),
+            "{case}: {added:?}"
+        );
+    }
+}
+
 // The round that waits for the answer says nothing itself
 #[tokio::test(start_paused = true)]
 async fn an_unanswered_placement_drops_the_cover_while_it_waits() {
