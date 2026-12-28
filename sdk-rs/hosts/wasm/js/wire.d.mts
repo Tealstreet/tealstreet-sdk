@@ -43,9 +43,12 @@ export const SECTION: {
   REQUEST_STATS: 35;
   ORDERS_READ_TOKEN: 36;
   OPTION_TICKERS: 37;
+  TICKER_RECEIPTS: 38;
   POSITIONS_COMPLETE_EXCEPT: 39;
 };
 export const NONE: number;
+/** `wire::ticker_receipt_flag`: last is a trade print, and last itself was reported. */
+export const TICKER_RECEIPT: Readonly<{ LAST_IS_TRADE: 1; LAST_REPORTED: 2 }>;
 export const TICKER_FIELDS: readonly [
   'bid', 'ask', 'last', 'mark', 'index', 'percentage',
   'openInterest', 'fundingRate', 'fundingTime', 'volume', 'quoteVolume', 'midPrice',
@@ -332,6 +335,8 @@ export class Frame {
   }]> | undefined;
   messageHandlerStats(): MessageHandlerStatsTable | undefined;
   publicMessageHandlerStats(): MessageHandlerStatsTable | undefined;
+  /** Watched rows the venue delivered since the last frame, changed or not: [row, TICKER_RECEIPT flags]. */
+  tickerReceipts(): Uint32Array | undefined;
   tickerObservations(): Float64Array | undefined;
   books(): Generator<BookRows>;
   bookDeltas(): Generator<BookDeltaRows>;

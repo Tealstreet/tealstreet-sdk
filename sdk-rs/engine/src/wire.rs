@@ -68,9 +68,19 @@ pub mod section {
     pub const ORDERS_READ_TOKEN: u16 = 36;
     /// Sparse option fields keyed by the same ticker row as TICKER_DELTAS.
     pub const OPTION_TICKERS: u16 = 37;
+    /// Opt-in [ticker row, `ticker_receipt_flag`s] u32 pairs, one per watched row the
+    /// venue delivered since the previous frame, changed or not. Never in a snapshot.
+    pub const TICKER_RECEIPTS: u16 = 38;
     /// Directly after a STATUS without POSITIONS_COMPLETE: u32 count, then count u32 string refs,
     /// the venue's names for the only symbols the position list is not whole for (TEAL-1258).
     pub const POSITIONS_COMPLETE_EXCEPT: u16 = 39;
+}
+
+pub mod ticker_receipt_flag {
+    /// The row's last is a trade print, not a mid or mark standing in for one.
+    pub const LAST_IS_TRADE: u32 = 1;
+    /// A delivery reported last itself, so it is current rather than kept.
+    pub const LAST_REPORTED: u32 = 1 << 1;
 }
 
 pub mod status_flag {
