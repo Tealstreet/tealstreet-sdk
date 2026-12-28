@@ -7,6 +7,15 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4714 combined ceiling from CI's measurement
+
+CI measured `d257ae3598`, this PR merged with master `5b3024dc21` (#4728 included), at the size below. It replaces the two
+derived #4714 rows that follow. Rule 17 adds the 10240 B reserve and rounds up to a KiB. No family cap changes.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [23026250](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52199971409/job/161425624269) | 23023616 | 23036928 |
+
 ## 2026-12-27 — #4714 merged with master `af9d20b7ee`: combined ceiling
 
 Derived, not measured: master's cap plus this PR's own growth over its old base `e3eebb617c`
