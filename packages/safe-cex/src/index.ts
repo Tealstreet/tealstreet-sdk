@@ -83,6 +83,7 @@ export type { HistoryCompleteness, HistoricalRows } from './historyCompleteness'
 export { ExchangeError, builderAuthorizationOf } from '@tealstreet/safe-cex-wasm/host';
 export type { BuilderAuthorizationDetail } from '@tealstreet/safe-cex-wasm/host';
 
+export { forgetRestartState } from './exchanges/rust/restartState';
 export { RustPublicFeedProvider } from './exchanges/rust/publicFeed';
 export type { RustPublicFeedPolicy } from './exchanges/rust/publicFeed';
 
