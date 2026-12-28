@@ -179,6 +179,13 @@ and would reach the regular batch, so they stay unsent and kept, named or swept.
 placement already reached by a listed or kept row under its native, parent or
 client id is not sent again, and a "does not exist" for an order the same command
 already confirmed cancelled is done.
+
+**Already gone.** Wherever "does not exist" ends an order above, a plain cancel succeeds only once the
+order's own row says cancelled (TEAL-1262, `src/gone_order.rs`): `order/detail` or UTA `order-info` for a
+regular order, `orders-plan-history` for a Classic plan, `history-strategy-orders` (its newest 100) for a
+UTA strategy. A preset leg its caller named counts as cancelled only when the entry's row says cancelled with a
+zero fill. A plan that left the pending list after an empty cancel answer is read the same way: it may
+have fired. Bitget's per-order "does not exist" for a listed row stays a refusal. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
 An id with no row, acknowledgement or kept copy is still refused NotSent and
 never guessed onto a symbol: "Open orders are still loading" while the store's
 orders are unloaded, otherwise "isn’t among your open orders".
@@ -404,6 +411,13 @@ never carry the order's own legs; they are position TP/SL or trailing closes. Su
 with an attached stop-loss/take-profit used to place without it (live, 2026-11-21); the
 whole command now refuses in `preflight` before any I/O with the engine's shared `stop_entry_legs_refusal` copy.
 
+## Stop-limits (TEAL-1178)
+
+A sized stop whose `price` differs from its `triggerPrice` runs at a limit: Classic sends
+`executePrice` on `place-tpsl-order`, UTA sends `slOrderType`/`tpOrderType` `limit` with
+`slLimitPrice`/`tpLimitPrice`. Without a seen position it is still sent, at the typed size
+(TEAL-1165). With size 0 it is refused unsent, because a whole-position stop only runs at market.
+
 ## Refused native modifies (TEAL-31)
 
 A Classic plain limit amends with one `modify-order`. When Bitget refuses it, only
@@ -433,3 +447,16 @@ Stop triggers are not checked. An accepted native modify is itself cancel-then-c
 on Bitget's side ("Modifying size and price will cancel the old order; then create a new
 order asynchronously"), so an asynchronous create failure can still end the order; the
 band check narrows that before the write.
+
+## A sized stop before its position is seen (TEAL-1165)
+
+A stop or take profit with a size is sent with that size even when the SDK sees no position
+yet, or one under a lot. Only a typed 0 means the whole position. The
+engine's `order_minimum` refuses a lone stop, or an edit, whose size rounds to 0; a command
+that mixes one with an entry passes that check, so `place_calls` refuses all of it. The
+entry never goes out without its stop.
+
+The typed size is kept because an entry sent just before the stop can fill first, and a
+whole-position stop would then close all of it. While the side is flat Bitget refuses both kinds with `31008`.
+Checked live on a unified account on 2026-12-24: right after an entry of 16, a whole-position
+stop covered all 16 and one of size 4 stayed at 4. No Classic account was available to check.

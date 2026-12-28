@@ -11,7 +11,7 @@ use safe_cex_engine::{
     Cx, ErrorKind, Fill, FillFinancials, Method, Response, TimerId, VenueError, json,
 };
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// How soon `readPositions` tries again after a read a newer stream frame held.
 const UNREADABLE_ORDER: &str = "Hyperliquid returned an open order this account cannot read, so a fresh read cannot clear this. Cancel that order on Hyperliquid to resume";
@@ -120,6 +120,12 @@ pub enum Request {
         id: String,
         amend: crate::trading::AmendRead,
     },
+    /// A cancelled order HL called already gone: its final status says whether it filled
+    /// (TEAL-1262).
+    CancelCheck {
+        id: String,
+        check: crate::trading::AmendRead,
+    },
     /// A protective amend's mark, read on demand when the stream's is too old.
     AmendMark {
         id: String,
@@ -158,6 +164,7 @@ impl Request {
             | Self::AmendLinks { .. }
             | Self::AmendOpen { .. }
             | Self::AmendFinal { .. }
+            | Self::CancelCheck { .. }
             | Self::AmendMark { .. } => (ReadPriority::Foreground, false),
         };
         ReadClass { priority, staged }
@@ -180,6 +187,7 @@ impl Request {
             Self::AmendLinks { .. } => "amendLinks",
             Self::AmendOpen { .. } => "amendOpen",
             Self::AmendFinal { .. } => "amendFinal",
+            Self::CancelCheck { .. } => "cancelCheck",
             Self::AmendMark { .. } => "amendMark",
         }
     }
@@ -216,6 +224,8 @@ impl ReadContinuation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ReadPriority {
     Foreground,
+    /// The fills of orders already cancelled, which the next order waits for (TEAL-1311).
+    Settlement,
     Core,
     Financial,
     Background,
@@ -252,13 +262,15 @@ impl QueuedRead {
     fn capacity(&self) -> u32 {
         match self.priority {
             ReadPriority::Foreground | ReadPriority::Core | ReadPriority::Financial => 1000,
+            // A stop's own check (20 at most) always fits beside it.
+            ReadPriority::Settlement => 980,
             _ => 800,
         }
     }
     fn read_class(&self) -> safe_cex_engine::HttpReadClass {
         match self.priority {
             ReadPriority::Foreground => safe_cex_engine::HttpReadClass::Critical,
-            ReadPriority::Core | ReadPriority::Financial => {
+            ReadPriority::Settlement | ReadPriority::Core | ReadPriority::Financial => {
                 safe_cex_engine::HttpReadClass::Reconciliation
             }
             ReadPriority::Bulk => safe_cex_engine::HttpReadClass::Bulk,
@@ -280,6 +292,12 @@ struct PendingSpotCollateral {
 
 /// Account lookups at start: tries before the failure is shown, and the wait before each retry.
 const LOOKUP_TRIES: u32 = 4;
+/// How long after a one-exchange order re-read the whole account's orders are re-read.
+const CENSUS_AFTER_MS: f64 = 60_000.0;
+/// The exchange a coin trades on, "" the main one.
+fn coin_dex(coin: &str) -> &str {
+    coin.split_once(':').map_or("", |(dex, _)| dex)
+}
 fn backoff_ms(tries: u32) -> f64 {
     2_000.0 * f64::from(1u32 << tries.min(4).saturating_sub(1))
 }
@@ -288,6 +306,19 @@ fn backoff_ms(tries: u32) -> f64 {
 /// `tokenToAvailableAfterMaintenance` has no such limit, only its hold, but the venue always lists
 /// USDC: a list without it was not reported, so every coin is unknown.
 type SpotHolding = (String, f64, f64, Option<f64>);
+
+/// Entries whose attached orders are remembered.
+const KEPT_ATTACHED_ENTRIES: usize = 1_000;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AttachedOrder {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_order_id: Option<String>,
+    price: f64,
+    amount: f64,
+}
 
 #[derive(Default)]
 pub struct Account {
@@ -319,6 +350,11 @@ pub struct Account {
     admission_waiting: Option<(u32, u32)>,
     admission_ready: Option<(u32, f64, u32)>,
     pub refresh_timer: Option<TimerId>,
+    /// What `refresh_timer` re-reads: every exchange, or only these ("" the main one).
+    refresh_every_dex: bool,
+    refresh_dexes: std::collections::BTreeSet<String>,
+    /// The full re-read owed after one that covered a single exchange.
+    census_timer: Option<TimerId>,
     spot_at: f64,
     spot_forced_at: Option<f64>,
     spot_inflight: bool,
@@ -358,6 +394,9 @@ pub struct Account {
     pub native_linked_orders: HashSet<String>,
     /// The entries among `native_linked_orders`, each seen with its own `children`.
     pub native_linked_parents: HashSet<String>,
+    /// The attached orders last listed under each entry, by the entry's oid. A waiting stop
+    /// has no row of its own, so this is what names it to a client-ID lookup.
+    attached: BTreeMap<u64, Vec<AttachedOrder>>,
     inflight: HashSet<String>,
     orders_refresh_due: HashSet<String>,
     pub suppressed: HashMap<String, f64>,
@@ -519,6 +558,7 @@ impl Hyperliquid {
                 | Request::AmendLinks { .. }
                 | Request::AmendOpen { .. }
                 | Request::AmendFinal { .. }
+                | Request::CancelCheck { .. }
                 | Request::AmendMark { .. } => {}
                 _ => return,
             }
@@ -529,6 +569,7 @@ impl Hyperliquid {
             | Request::Spot { .. }
             | Request::AmendSource { .. }
             | Request::AmendFinal { .. }
+            | Request::CancelCheck { .. }
             | Request::AmendQuote { .. } => 2,
             _ => 20,
         };
@@ -558,7 +599,9 @@ impl Hyperliquid {
         let weight = if streamed { 120 } else { 2 };
         // The client-ID lookup settles a write whose answer was lost (TEAL-797): it is order
         // work, not history, and must not wait behind every account's reconciliation debt.
-        let priority = if streamed {
+        let priority = if request.settles_orders() {
+            ReadPriority::Settlement
+        } else if streamed {
             ReadPriority::Bulk
         } else {
             ReadPriority::Foreground
@@ -607,7 +650,6 @@ impl Hyperliquid {
             self.account.read_weight = self.account.read_weight.saturating_sub(100);
         }
         self.account.read_weight = self.account.read_weight.saturating_add(rows.div_ceil(20));
-        self.pump_reads(cx);
     }
     pub(crate) fn background_read_admission(
         &mut self,
@@ -634,7 +676,7 @@ impl Hyperliquid {
             cx.background_read(token, 0, None, false);
         }
     }
-    fn pump_reads(&mut self, cx: &mut Cx<'_, Pending>) {
+    pub(crate) fn pump_reads(&mut self, cx: &mut Cx<'_, Pending>) {
         self.refill_read_weight(cx.now);
         while let Some(index) = self
             .account
@@ -1271,6 +1313,29 @@ impl Hyperliquid {
         );
         self.account.fence_read = false;
     }
+    /// The final status of an order a cancel found already gone, as a fence read.
+    pub(crate) fn read_cancel_check(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        check: crate::trading::AmendRead,
+    ) {
+        let (Some(user), Ok(oid)) = (self.user(), id.parse::<u64>()) else {
+            self.cancel_check_read(cx, id, check, Err("the account is not resolved"));
+            return;
+        };
+        let body = order_status_body(user, oid);
+        self.account.fence_read = true;
+        self.read_body(
+            cx,
+            body,
+            Request::CancelCheck {
+                id: id.to_owned(),
+                check,
+            },
+        );
+        self.account.fence_read = false;
+    }
     /// Full-precision depth provides amend evidence without a UI subscription.
     pub(crate) fn read_amend_quote(
         &mut self,
@@ -1477,6 +1542,22 @@ impl Hyperliquid {
         );
     }
     pub(crate) fn schedule_orders(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.refresh_every_dex = true;
+        self.arm_order_refresh(cx);
+    }
+    /// Re-reads one exchange's orders ("" the main one). Every other exchange is still re-read
+    /// within `CENSUS_AFTER_MS`, so an update missed there is corrected (TEAL-1311).
+    fn schedule_dex_orders(&mut self, cx: &mut Cx<'_, Pending>, dex: &str) {
+        self.account.refresh_dexes.insert(dex.to_owned());
+        self.arm_order_refresh(cx);
+        if !self.dex_names.is_empty()
+            && self.account.census_timer.is_none()
+            && self.user().is_some()
+        {
+            self.account.census_timer = Some(cx.set_timer(CENSUS_AFTER_MS));
+        }
+    }
+    fn arm_order_refresh(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.spot {
             // Spot ignores orderUpdates, so open orders are only proven by this read.
             self.refresh_spot(cx, true);
@@ -1487,6 +1568,15 @@ impl Hyperliquid {
             self.account.refresh_timer = Some(
                 cx.set_timer(500.0f64.max(1000.0 - (cx.now - self.account.last_order_refresh))),
             );
+        }
+    }
+    /// An order write waits on this list. On perps it is a fence read, critical and unstaged, so
+    /// it never waits behind background reads or history (TEAL-797); spot keeps its own refresh.
+    pub(crate) fn read_orders_for_write(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.spot {
+            self.schedule_orders(cx);
+        } else {
+            self.reconcile_order_scopes(cx, None);
         }
     }
     pub(crate) fn schedule_position_refresh(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
@@ -1943,6 +2033,22 @@ impl Hyperliquid {
                     .ok_or("the order read was unreadable");
                 self.final_fills_read(cx, &id, amend, read);
             }
+            Request::CancelCheck { id, check } => {
+                #[derive(serde::Deserialize)]
+                struct Lookup<'a> {
+                    #[serde(default, borrow)]
+                    order: Option<crate::wire::OrderUpdate<'a>>,
+                }
+                let row = serde_json::from_str::<Lookup>(raw)
+                    .ok()
+                    .and_then(|lookup| lookup.order)
+                    .filter(|row| row.order.oid.to_string() == id);
+                let read = row
+                    .as_ref()
+                    .map(|row| (row.status.as_ref(), row.order.orig_sz, row.order.sz))
+                    .ok_or("the order read was unreadable");
+                self.cancel_check_read(cx, &id, check, read);
+            }
             Request::AmendMark {
                 id,
                 amend,
@@ -2048,7 +2154,7 @@ impl Hyperliquid {
                 }
                 self.account.orders_retry.succeeded(cx, &dex);
                 if self.account.orders_revision.get(&dex).copied().unwrap_or(0) != revision {
-                    self.schedule_orders(cx);
+                    self.schedule_dex_orders(cx, &dex);
                     self.refresh_owed_orders(cx, &dex);
                     return;
                 }
@@ -2148,7 +2254,7 @@ impl Hyperliquid {
                     }
                 } else {
                     if readable {
-                        self.schedule_orders(cx);
+                        self.schedule_dex_orders(cx, &dex);
                     } else {
                         cx.orders_fence_held(Some(UNREADABLE_ORDER));
                     }
@@ -2411,6 +2517,9 @@ impl Hyperliquid {
                     self.final_fills_read(cx, &id, amend, Err(error));
                 }
             }
+            Request::CancelCheck { id, check } => {
+                self.cancel_check_read(cx, &id, check, Err(error))
+            }
             Request::AmendQuote { id, amend, symbol } => {
                 self.amend_quote_answered(cx, &id, amend, &symbol, None);
             }
@@ -2492,10 +2601,23 @@ impl Hyperliquid {
             .get(dex)
             .is_some_and(|committed| *committed >= read)
     }
-    /// Reads `symbol`'s dex unless a read of it is already out.
+    /// Reads `symbol`'s dex unless a read of it is already out. A stop move waits on it, so it
+    /// is a fence read and a queued one is promoted: never behind background reads (TEAL-797).
     pub(crate) fn read_state_of(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
         let dex = self.dex_of(cx, symbol).to_owned();
+        if self.account.inflight.contains(&format!("state:{dex}")) {
+            if let Some(read) = self.account.reads.iter_mut().find(|read| {
+                matches!(&read.continuation,
+                    ReadContinuation::Account(Request::State { dex: queued, .. }) if queued == &dex)
+            }) {
+                read.priority = ReadPriority::Foreground;
+                self.pump_reads(cx);
+            }
+            return;
+        }
+        self.account.fence_read = true;
         self.refresh_state(cx, &dex);
+        self.account.fence_read = false;
     }
     fn dex_key(&self, dex: &str) -> u8 {
         self.dex_names
@@ -2598,6 +2720,20 @@ impl Hyperliquid {
         if self.account.refresh_timer == Some(timer) {
             self.account.refresh_timer = None;
             self.account.last_order_refresh = cx.now;
+            let dexes = std::mem::take(&mut self.account.refresh_dexes);
+            if std::mem::take(&mut self.account.refresh_every_dex) {
+                if let Some(timer) = self.account.census_timer.take() {
+                    cx.clear_timer(timer);
+                }
+                self.refresh_orders(cx);
+            } else {
+                for dex in dexes {
+                    self.refresh_orders_scope(cx, &dex);
+                }
+            }
+        }
+        if self.account.census_timer == Some(timer) {
+            self.account.census_timer = None;
             self.refresh_orders(cx);
         }
         if self.account.sync_timer == Some(timer) && self.spot {
@@ -3338,6 +3474,11 @@ impl Hyperliquid {
             }
             cx.store.set_balance(balance);
             cx.store.set_currency_balances(currencies);
+            if ws {
+                cx.store.currency_balances_streamed();
+            } else {
+                cx.store.currency_balances_read();
+            }
             cx.store.set_coin_balances(coins);
             self.account.spot_revision += 1;
             return;
@@ -3480,14 +3621,41 @@ impl Hyperliquid {
             struct Child {
                 oid: u64,
             }
+            let mut attached = Vec::new();
             for child in children {
                 if let Ok(child) = serde_json::from_str::<Child>(child.get()) {
                     self.account
                         .native_linked_orders
                         .insert(child.oid.to_string());
                 }
+                if let Ok(child) = serde_json::from_str::<OrderRow>(child.get())
+                    && let Some(price) = child.trigger_px
+                {
+                    attached.push(AttachedOrder {
+                        id: child.oid.to_string(),
+                        client_order_id: child
+                            .cloid
+                            .as_deref()
+                            .filter(|cloid| valid_cloid(cloid))
+                            .map(str::to_owned),
+                        price,
+                        amount: child.orig_sz,
+                    });
+                }
+            }
+            self.account.attached.insert(row.oid, attached);
+            // Oids only grow, so the first is the oldest.
+            if self.account.attached.len() > KEPT_ATTACHED_ENTRIES {
+                self.account.attached.pop_first();
             }
         }
+    }
+    /// The TP/SL orders last listed under the entry `id`; empty when none was seen.
+    pub(crate) fn attached_orders(&self, id: &str) -> &[AttachedOrder] {
+        id.parse()
+            .ok()
+            .and_then(|oid: u64| self.account.attached.get(&oid))
+            .map_or(&[], Vec::as_slice)
     }
     pub(crate) fn map_order(
         &mut self,
@@ -4031,7 +4199,7 @@ impl Hyperliquid {
                 } else {
                     self.optimistic_fill(cx, &symbol, &fill);
                     // Partial fills send no orderUpdates: only a read shows what is left.
-                    self.schedule_orders(cx);
+                    self.schedule_dex_orders(cx, coin_dex(&fill.coin));
                 }
             }
         }
@@ -4135,7 +4303,7 @@ impl Hyperliquid {
             .entry(String::new())
             .or_default() += 1;
         if end.abs() <= 1e-10 {
-            self.schedule_orders(cx);
+            self.schedule_dex_orders(cx, "");
         }
     }
 }

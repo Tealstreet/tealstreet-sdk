@@ -117,6 +117,9 @@ two more image builds.
 Standard public-repository hosted minutes are free ([GitHub runner reference](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)).
 In one job this took 55 to 95 minutes, 20 of them building every beta family and 28 running tests. The jobs
 above run up to ten at a time per PR and cost more runner minutes in total, since each NX job installs NX again.
+Most of an install was Yarn 1 taking about 430,000 files off the front of one list. `.github/scripts/fast-yarn.mjs`
+runs the install with a copy of the pinned Yarn that reads the list from the end and links files from its cache. It
+refuses any other Yarn, and a test compares its result with the unedited one.
 The aggregate adds one job with a five-minute ceiling and no checkout/install.
 The two existing image jobs each retain their 30-minute ceiling. No extra
 Vultr runner capacity is consumed.

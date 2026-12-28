@@ -144,6 +144,14 @@ describe('UiStateHandler', () => {
         expect(setTickerInterest.mock.calls).toEqual([[['BTCUSDT']], [[]], ['all'], ['all', ['ETHUSDT']]]);
       });
 
+      it('forwards a builder rate or null, and nothing malformed', () => {
+        const setBuilderFeeBps = vi.fn();
+        (mockExchange as { setBuilderFeeBps?: unknown }).setBuilderFeeBps = setBuilderFeeBps;
+        for (const builderFeeBps of [1, 0, null, '1', 11, Number.NaN, undefined])
+          handler.handle({ op: 'ui:state', data: { builderFeeBps } });
+        expect(setBuilderFeeBps.mock.calls).toEqual([[1], [0], [null]]);
+      });
+
       it('forwards the tickers whose deliveries are counted, and an empty list to stop', () => {
         const setTickerReceipts = vi.fn();
         (mockExchange as { setTickerReceipts?: unknown }).setTickerReceipts = setTickerReceipts;
