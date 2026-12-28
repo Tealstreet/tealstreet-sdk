@@ -287,6 +287,7 @@ fn scope(init: &InitPayload) -> String {
             "demo"
         }
         "bybitdemo" if !testnet => "demo",
+        _ if init.is_hyrotrader_demo() => "demo",
         "binancespot" if testnet => "spot-testnet",
         _ if testnet => "testnet",
         _ => "mainnet",

@@ -809,7 +809,10 @@ pub fn sort_candles_by_time(rows: &mut [Candle]) {
 
 /// Which quantity an entry's attached stop-loss/take-profit covers once the entry fills
 /// (TEAL-644). `Position` asks for one whole-position stop that each fill replaces; `Order`
-/// covers only that order. Only Bybit linear/inverse reads it; every other venue ignores it.
+/// covers only that order. Bybit linear/inverse reads it. On a standalone Hyperliquid stop,
+/// `Order` keeps the size as sent (contract: Strategy Bots, section 12): without it a
+/// reduce-only stop at least as large as the position is sent for the whole position. Every
+/// other venue ignores it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AttachedStopScope {

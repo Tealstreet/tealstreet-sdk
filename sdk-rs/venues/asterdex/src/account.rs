@@ -331,8 +331,12 @@ fn reject_position(
         if stored { Level::Warn } else { Level::Error },
         format!("Aster skipped malformed position row {label}"),
     );
+    let missing = match cx.store.market(symbol) {
+        Some(_) => "",
+        None => symbol,
+    };
     for id in ids {
-        rows.reject(Some(id));
+        rows.reject_in(Some(id), missing);
     }
 }
 /// Logs a skipped position once per `key` until it maps again; polls would otherwise repeat it.
@@ -1214,6 +1218,7 @@ impl AsterDex {
                 self.account.last_positions = cx.now;
                 if valid && version == self.account.position_version {
                     let rejected = rows.rejected() != 0;
+                    let missing = rows.unproven().to_vec();
                     self.account.positions_clean = !rejected;
                     if !rejected {
                         self.account.skip_logged.clear();
@@ -1221,13 +1226,13 @@ impl AsterDex {
                     // A skipped row cannot prove its leg flat; keep what the store knows.
                     let rows = rows.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     cx.store.set_positions(rows);
-                    cx.store.reconcile_positions(!rejected);
+                    cx.store.reconcile_positions_except(true, &missing);
                     for (symbol, setting) in settings {
                         cx.store.update_setting(&symbol, |s| *s = setting);
                     }
                     if rejected {
                         let error = VenueError::new("Aster positions: a row could not be mapped");
-                        self.account.fresh_positions.failed(cx, 0, read, &error);
+                        self.account.fresh_positions.unmapped(cx, 0, read, &error);
                     } else {
                         self.account.fresh_positions.committed(cx, 0, read, &[]);
                     }

@@ -221,3 +221,19 @@ fn a_row_on_an_unknown_market_commits_to_the_store_rather_than_being_dropped() {
     assert!(h.succeeded(70), "{:?}", h.done);
     assert_eq!(h.open(), 0.01, "the row is shown, not skipped");
 }
+
+/// TEAL-1258: the list says which symbol it misses, and that nothing else is missing.
+#[test]
+fn an_unreadable_row_is_named_only_on_an_unlisted_market() {
+    for (symbol, missing) in [("DOGEUSDT", "DOGEUSDT"), ("BTCUSDT", "")] {
+        let mut h = started();
+        h.read(71);
+        let row = format!(r#"{{"symbol":"{symbol}","qty":"nope","side":"SELL"}}"#);
+        h.answer(
+            200,
+            &format!(r#"{{"code":0,"data":{{"positionList":[{row}]}}}}"#),
+        );
+        assert!(!h.e.store().positions_complete(), "{symbol}");
+        assert_eq!(h.e.store().positions_complete_except().join(","), missing);
+    }
+}
