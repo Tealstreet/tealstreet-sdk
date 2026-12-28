@@ -76,6 +76,8 @@ struct Pending {
     audit: Option<Audit>,
     /// Tells the account's resident Auto SL how the whole orders this placed ended.
     whole_orders: Option<crate::resident_auto_stop::WholeOrdersWatch>,
+    /// Which orders it places are stops or targets, on a venue that decides after its answer.
+    legs: safe_cex_algos::decisions::Legs,
 }
 
 struct Audit {
@@ -3453,6 +3455,7 @@ impl Session {
             incomplete: None,
             audit: None,
             whole_orders: None,
+            legs: Default::default(),
         };
         if !self.joined[name].account.running.io_allowed() {
             self.command_failure(
@@ -3523,6 +3526,7 @@ impl Session {
         });
         completion.audit = audit;
         completion.whole_orders = joined.account.watch_whole_orders(&command);
+        completion.legs = late_decisions::legs(&joined.account.venue, &command);
         joined.client.pending.lock().unwrap().insert(id, completion);
         let (client, handle) = (joined.client.id, joined.account.handle.clone());
         let server_run =
@@ -4188,7 +4192,11 @@ async fn pump(
         };
         match item {
             Outgoing::Frame(bytes) => {
+                let heard = late.receive_fills(&out, &name, &bytes, &pending);
                 if draining.load(Ordering::Relaxed) {
+                    if heard && pending.lock().unwrap().is_empty() {
+                        break;
+                    }
                     continue;
                 }
                 // An unloaded private account sends nothing yet: the client keeps
@@ -4255,6 +4263,7 @@ async fn pump(
         );
         settle(&out, &name, pending, Err(detail));
     }
+    late.close(&out, &name);
 }
 
 /// The engine's notices that startup is still waiting or retrying a read, for the journal
@@ -8231,6 +8240,7 @@ mod tests {
                 incomplete: None,
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
         notice_to_msg(&out, "acct", &json!({"type":"event","command":1}), &pending);
@@ -8269,6 +8279,7 @@ mod tests {
                 incomplete: None,
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
         let event = json!({"type":"event","level":"info","code":"history.incomplete","message":"partial","fields":{"command":3}});
@@ -8346,6 +8357,7 @@ mod tests {
                 incomplete: None,
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
         let notice =
@@ -8374,6 +8386,7 @@ mod tests {
                 incomplete: None,
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
         let message = "Your BTCUSDT edit was sent before the old stop’s cancellation was confirmed ({}). Check your open orders for a second stop.";
@@ -8440,6 +8453,7 @@ mod tests {
                     incomplete: None,
                     audit: None,
                     whole_orders: watch,
+                    legs: Default::default(),
                 },
             )])));
             assert!(matches!(
@@ -8473,6 +8487,7 @@ mod tests {
                 incomplete: None,
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
         let notice = json!({"type":"done","command":3,"result":"[\"o1\"]"});

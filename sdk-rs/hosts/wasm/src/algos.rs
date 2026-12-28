@@ -135,12 +135,13 @@ impl AccountPort for Port {
     }
     #[cfg(feature = "paradex")]
     fn place(&self, command: Command) -> CommandFuture {
+        let legs = safe_cex_algos::decisions::Legs::of(&command);
         let sent = self.command(command);
         if !safe_cex_algos::decisions::decides_after_answer(&self.store.borrow().venue) {
             return sent;
         }
         let decisions = self.decisions.clone();
-        Box::pin(async move { decisions.decided(sent).await })
+        Box::pin(async move { decisions.decided(sent, legs).await })
     }
     fn emit(&self, op: &str, data: String) {
         self.emits.borrow_mut().push((op.to_owned(), data));
@@ -166,6 +167,9 @@ impl Port {
     /// Engines without a store (host test doubles) have nothing to project.
     #[cfg_attr(not(feature = "ticker-interest"), allow(unused_variables))]
     fn refresh(&self, engine: &dyn AnyEngine, now_ms: f64, fills: Vec<Fill>) {
+        #[cfg(feature = "paradex")]
+        self.decisions
+            .note_fills(fills.iter().map(|fill| fill.order_id.as_str()));
         let Some(store) = engine.store() else { return };
         let since = self.store.borrow().engine_read;
         #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]

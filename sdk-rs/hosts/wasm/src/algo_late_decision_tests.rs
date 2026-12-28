@@ -1,10 +1,33 @@
 //! TEAL-1287: Paradex answers a placement first and takes or refuses the order afterwards.
 use super::*;
 
-/// `take <id>` accepts an order; `refuse <id> <reason>` closes it unfilled, as Paradex's stream does.
+/// `take <id>` accepts an order; `part <id>` fills a tenth of it, which Paradex reports with no
+/// acceptance; `refuse <id> <reason>` closes it unfilled, as Paradex's stream does.
 pub(super) fn message(cx: &mut Cx<'_, ()>, text: &str) -> bool {
     if let Some(id) = text.strip_prefix("take ") {
         cx.order_accepted(id);
+        return true;
+    }
+    if let Some(id) = text.strip_prefix("part ") {
+        let mut order = cx
+            .store
+            .orders()
+            .iter()
+            .find(|o| o.id == id)
+            .unwrap()
+            .clone();
+        let amount = order.amount / 10.0;
+        cx.fill(Fill {
+            id: None,
+            order_id: order.id.clone(),
+            symbol: order.symbol.clone(),
+            side: order.side,
+            price: order.price,
+            amount,
+        });
+        order.filled = amount;
+        order.remaining = order.amount - amount;
+        cx.store.upsert_order(order);
         return true;
     }
     let Some((id, reason)) = text
@@ -93,6 +116,22 @@ fn a_slice_refused_after_its_answer_is_not_counted_as_traded() {
     page.hear("take o2", 31_200.0);
     let emits = self::emits(&mut page.engine);
     assert!(told(&emits, "ended with 1 of 2 slices placed"), "{emits:?}");
+}
+
+#[test]
+fn a_slice_first_seen_partly_filled_is_placed_and_the_schedule_goes_on() {
+    let mut page = Page::twap();
+    page.engine.ws_message(1.0, "part o1", 200.0).unwrap();
+    // Fills reach the algos with the frame that carries them.
+    page.engine
+        .take_frame_with(200.0, false, <[u8]>::to_vec)
+        .unwrap();
+    page.advance(200.0);
+    page.advance(6_000.0);
+    let emits = emits(&mut page.engine);
+    assert_eq!(row(&emits, "activeTWAPs")["ordersExecuted"], 1.0);
+    page.advance(31_000.0);
+    assert_eq!(page.placed(), 2, "the TWAP was not stopped as unknown");
 }
 
 #[test]

@@ -593,9 +593,11 @@ A host that sets `ExchangeOptions.confirmPlacements` has `RustEngineExchange` ho
 placement's result for those decisions (`placementConfirmation.ts`), up to 5 seconds. It
 first waits up to 3 seconds for `orders.stream_live`, because a decision made before the
 stream subscribes is never sent again; the order is sent either way. A refusal overrides an
-earlier acceptance unless part of the order filled, and the list gives how long an unfilled
-order must stay accepted on venues that show an order as open and then cancel it. A stop or
-take profit is refused even when part of it filled, since the rest of the position has none.
+earlier acceptance unless part of the order filled. A fill counts as an acceptance, because
+Paradex reports none for an order first seen open and partly filled; a stop's or take profit's
+fill doesn't end the wait. The list gives how long an unfilled order must stay accepted on
+venues that show an order as open and then cancel it. A stop or take profit is refused even
+when part of it filled, since the rest of the position has none.
 
 A frame-fed page engine (Local and Cosigned) has no order stream of its own, so it takes the
 decisions its account's source engine relays as `engine-event` (TEAL-1283). `CONFIRMED_ON_PAGE`
@@ -607,12 +609,16 @@ TWAP slices, chase orders and DELEGATED placements are sent from Rust, where tha
 run, so `safe_cex_algos::decisions` holds them by the same rules and the same 5 seconds
 (TEAL-1287), on Paradex. An algo places through `AlgoCx::place`; a DELEGATED client's answer is
 held in the server's `session/late_decisions.rs`, which also drops the separate error for a
-refusal the receipt tells; one for an order that filled in part is still sent. An automation's
-orders are independent, so all are sent first and then share one wait (`run_automation_orders`).
-Audit lines of all of these record the decided result. A slice refused late counts as not traded, one never decided halts the
-TWAP as unknown, and a chase stops with the venue's reason or prices a post-only refusal again.
-Exec's own orders and Auto SL's writes do not wait. Change both files together. The Cargo feature
-`late-decisions` keeps the code out of every other venue's WASM.
+refusal the receipt tells; one for an order that filled in part is still sent. Another order's
+refusal goes out at once, or, while a placement is still unanswered and so could be its own, with
+that answer or after 5 seconds. A batch that failed part-way also waits, for the orders that got
+through. An automation's orders are independent, so all are sent first and then share one wait
+(`run_automation_orders`). Audit lines of all of these record the decided result. A slice refused
+late counts as not traded, one never decided halts the TWAP as unknown, and a chase stops with the
+venue's reason or prices a post-only refusal again. Exec's own orders and Auto SL's writes do not
+wait. Change both files together: both test suites read
+`algos/runtime/tests/fixtures/placement-decisions.json`. The Cargo feature `late-decisions` keeps
+the code out of every other venue's WASM.
 
 It applies only to venues in that file's list: Paradex, ApeX, KuCoin, MEXC, BloFin and
 Lighter. Add one only when its stream is known to decide every order: elsewhere a good

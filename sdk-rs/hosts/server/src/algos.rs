@@ -1,6 +1,6 @@
 //! Server-side algos (chaser, TWAP, exec) for one private account: an
 //! `AccountPort` over `AccountHandle`, run on an engine thread's `LocalSet`.
-use safe_cex_algos::decisions::decides_after_answer;
+use safe_cex_algos::decisions::{Legs, decides_after_answer};
 use safe_cex_algos::projection::{self, Snapshot};
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoStore, Change, CommandFuture, Registry, Scope};
 use safe_cex_chaser::ActiveChaser;
@@ -1351,6 +1351,7 @@ async fn run_automation_orders(
             )));
             continue;
         };
+        let placed = Legs::of(&typed);
         // Every check and the hand-off run under one admission.
         // A leg starting past the envelope's life, or once the resident key stopped signing,
         // is not sent; earlier legs keep their outcome. The key is held until the answer.
@@ -1396,7 +1397,7 @@ async fn run_automation_orders(
                 continue;
             }
         };
-        answers.push(sent.await);
+        answers.push((sent.await, placed));
         drop(key);
         outcomes.push(Ok(SentOrder {
             client_id,
@@ -1984,26 +1985,34 @@ impl Port {
     }
 
     /// `sent`, a placement, once this venue has taken or refused its orders (TEAL-1287).
-    fn once_decided(&self, sent: CommandFuture) -> CommandFuture {
+    fn once_decided(&self, sent: CommandFuture, legs: Legs) -> CommandFuture {
         if !decides_after_answer(&self.who.venue) {
             return sent;
         }
         let decisions = self.decisions.clone();
-        Box::pin(async move { decisions.decided(sent).await })
+        Box::pin(async move { decisions.decided(sent, legs).await })
     }
 
     /// `answers` in order, once this venue has decided the orders of each. They share one wait.
     async fn all_decided(
         &self,
-        answers: Vec<Result<String, VenueError>>,
+        answers: Vec<(Result<String, VenueError>, Legs)>,
     ) -> Vec<Result<String, VenueError>> {
         if !decides_after_answer(&self.who.venue) {
-            return answers;
+            return answers.into_iter().map(|(answer, _)| answer).collect();
         }
         let waits = answers
             .into_iter()
-            .map(|answer| self.decisions.confirm(answer));
+            .map(|(answer, legs)| self.decisions.confirm(answer, legs));
         futures_util::future::join_all(waits).await
+    }
+
+    /// Notes a batch's fills before its notices, so a refusal in it knows that part had filled.
+    fn hear_fills(&self, fills: &[Fill]) {
+        if decides_after_answer(&self.who.venue) {
+            self.decisions
+                .note_fills(fills.iter().map(|fill| fill.order_id.as_str()));
+        }
     }
 
     fn settle(&self, notice: &Value) {
@@ -2877,6 +2886,7 @@ pub(crate) async fn run_with_identity(
         tokio::select! {
             batch = feed.next() => {
                 let Some(batch) = batch else { break None };
+                port.hear_fills(&batch.fills);
                 for notice in &batch.notices {
                     port.settle(notice);
                 }
@@ -3432,6 +3442,7 @@ pub(crate) async fn run_with_identity(
                         feed_open = false;
                         continue;
                     };
+                    port.hear_fills(&batch.fills);
                     for notice in &batch.notices {
                         port.settle(notice);
                     }
@@ -3547,7 +3558,7 @@ impl Drop for NukeReply {
 
 /// A command's completion as the chaser sees it. The Phemex capacity cause
 /// distinguishes local saturation from venue throttling for retry decisions.
-fn completion(notice: &Value) -> Result<String, VenueError> {
+pub(crate) fn completion(notice: &Value) -> Result<String, VenueError> {
     match (notice["result"].as_str(), notice["error"].as_str()) {
         (Some(result), _) => Ok(result.to_owned()),
         (None, Some(message)) => {
@@ -3719,7 +3730,7 @@ mod tests {
                     if refused_first {
                         port.settle(&refusal);
                     }
-                    let placed = port.once_decided(answered());
+                    let placed = port.once_decided(answered(), Legs::default());
                     tokio::pin!(placed);
                     if !refused_first {
                         let early = tokio::time::timeout(Duration::from_secs(1), &mut placed).await;

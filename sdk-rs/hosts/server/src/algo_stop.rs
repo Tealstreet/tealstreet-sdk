@@ -83,8 +83,9 @@ impl AccountPort for OwnOrdersPort {
         self.0.command_with_authority(command, authority)
     }
     fn place(&self, command: Command) -> CommandFuture {
+        let legs = Legs::of(&command);
         let (answer, audit) = self.hand_off(command);
-        audited(self.0.once_decided(answer), audit)
+        audited(self.0.once_decided(answer, legs), audit)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.0.capabilities()

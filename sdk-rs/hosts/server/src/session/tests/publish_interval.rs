@@ -447,6 +447,7 @@ async fn resnapshot_keeps_rate_and_stops_the_old_pending_publication() {
                         incomplete: None,
                         audit: None,
                         whole_orders: None,
+                        legs: Default::default(),
                     },
                 );
             assert!(session.resnapshot("acct", None).await);

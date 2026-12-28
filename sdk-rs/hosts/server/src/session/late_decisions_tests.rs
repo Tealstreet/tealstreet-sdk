@@ -22,6 +22,7 @@ impl Client {
                 incomplete: None,
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             };
             (id, pending)
         });
@@ -127,18 +128,131 @@ async fn a_late_refusal_is_the_receipt_and_is_told_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn another_orders_refusal_is_still_shown() {
+async fn another_orders_refusal_is_shown_at_once() {
     let mut client = Client::placing("paradex", vec![intent(0)]);
     client.hears(answer(1, &["a"]));
     let frames = client.hears(refused("other", "elsewhere"));
-    assert_eq!(ops(&frames), ["engine-event"]);
+    assert_eq!(ops(&frames), ["engine-event", "error"]);
+    assert_eq!(errors(&frames), ["elsewhere"]);
     let frames = client.hears(taken("a"));
     assert_eq!(outcome(&frames)["outcome"], "placed");
-    assert_eq!(frames.last().unwrap().0, "error");
-    assert_eq!(frames.last().unwrap().1, json!(["elsewhere"]));
+    assert!(errors(&frames).is_empty(), "told once: {frames:?}");
+}
 
-    let frames = client.hears(refused("later", "nothing is open"));
-    assert_eq!(ops(&frames), ["engine-event", "error"]);
+/// Before its answer, a placement's own refusal and another order's look the same.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_before_the_answer_is_shown_once_the_answer_is_another_order() {
+    let mut client = Client::placing("paradex", vec![intent(0)]);
+    let frames = client.hears(refused("other", "elsewhere"));
+    assert_eq!(ops(&frames), ["engine-event"]);
+    let frames = client.hears(answer(1, &["a"]));
+    assert_eq!(errors(&frames), ["elsewhere"], "{frames:?}");
+    assert_eq!(client.pending.lock().unwrap().len(), 1, "a still waits");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kept_refusal_is_never_lost() {
+    // The placement ended elsewhere, such as on an expired token, or is never answered.
+    for is_ended in [true, false] {
+        let mut client = Client::placing("paradex", vec![intent(0)]);
+        client.hears(refused("other", "elsewhere"));
+        if is_ended {
+            client.pending.lock().unwrap().clear();
+        }
+        let due = client
+            .late
+            .deadline()
+            .expect("a kept refusal has its own time");
+        tokio::time::advance(due - tokio::time::Instant::now()).await;
+        client.late.settle(&client.out, "acct", &client.pending);
+        assert_eq!(errors(&client.sent()), ["elsewhere"]);
+        assert!(client.late.deadline().is_none());
+    }
+
+    // The account dropped the client, whose placement may or may not have been answered.
+    for is_answered in [true, false] {
+        let mut client = Client::placing("paradex", vec![intent(0)]);
+        if is_answered {
+            client.hears(answer(1, &["a", "b"]));
+        }
+        client.hears(refused("a", "no margin"));
+        client.late.close(&client.out, "acct");
+        assert_eq!(errors(&client.sent()), ["no margin"]);
+    }
+}
+
+/// Every frame the client is sent after a fill of the order `id`.
+fn filled(client: &mut Client, id: &str) -> Vec<(String, Value)> {
+    client.late.log.note_fill(id);
+    client.late.settle(&client.out, "acct", &client.pending);
+    client.sent()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fill_is_a_decision_except_on_a_stop() {
+    let mut client = Client::placing("paradex", vec![intent(0)]);
+    client.hears(answer(1, &["a"]));
+    let frames = filled(&mut client, "a");
+    assert_eq!(outcome(&frames)["outcome"], "placed", "{frames:?}");
+
+    let mut client = Client::placing("paradex", vec![intent(1)]);
+    client.pending.lock().unwrap().get_mut(&1).unwrap().legs = legs(
+        "paradex",
+        &json!({"op": "placeOrders", "orders": [{"symbol": "BTC-USD-PERP", "type": "market",
+            "side": "buy", "amount": 1, "stopLoss": 90}]}),
+    );
+    client.hears(answer(1, &["entry", "stop"]));
+    client.hears(taken("entry"));
+    assert!(filled(&mut client, "stop").is_empty());
+    let frames = client.hears(taken("stop"));
+    assert_eq!(outcome(&frames)["outcome"], "placed", "{frames:?}");
+}
+
+/// Two orders went out and the second was refused at once, so the answer is an error naming `a`.
+fn failed_part_way() -> (Client, Value) {
+    let place = methods::Reply::Action {
+        kind: "place",
+        seq: 1,
+        unit: false,
+        idless_protection: false,
+    };
+    let error = safe_cex_engine::VenueError::new("second refused")
+        .outcome(safe_cex_engine::Outcome::Rejected)
+        .partial_ids(&["a".to_owned()]);
+    let notice =
+        json!({"type": "done", "command": 1, "error": error.legacy_text(), "detail": error});
+    (Client::placing("paradex", vec![place]), notice)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_that_failed_part_way_waits_for_the_orders_that_got_through() {
+    let (mut client, notice) = failed_part_way();
+    assert!(client.hears(notice.clone()).is_empty());
+    let frames = client.hears(taken("a"));
+    assert_eq!(
+        outcome(&frames)["outcome"],
+        "unknown",
+        "a is open: {frames:?}"
+    );
+
+    let (mut client, notice) = failed_part_way();
+    client.hears(notice.clone());
+    let frames = client.hears(refused("a", "no margin"));
+    assert_eq!(outcome(&frames)["outcome"], "refused", "{frames:?}");
+    assert_eq!(
+        outcome(&frames)["error"]["message"],
+        "second refused. no margin"
+    );
+    assert!(errors(&frames).is_empty(), "told once: {frames:?}");
+
+    let (mut client, notice) = failed_part_way();
+    client.hears(notice);
+    tokio::time::advance(WAIT).await;
+    client.late.settle(&client.out, "acct", &client.pending);
+    let frames = client.sent();
+    assert_eq!(outcome(&frames)["outcome"], "unknown");
+    let told = outcome(&frames)["error"]["message"].as_str().unwrap();
+    assert!(told.contains("hasn’t confirmed ID a"), "{told}");
 }
 
 #[tokio::test(start_paused = true)]

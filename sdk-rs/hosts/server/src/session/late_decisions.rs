@@ -1,12 +1,34 @@
 //! A DELEGATED placement is answered once its venue has taken or refused every order (TEAL-1287).
 use super::*;
-use safe_cex_algos::decisions::{DECISION_WAIT_MS, DecisionLog, decides_after_answer};
+use safe_cex_algos::decisions::{DECISION_WAIT_MS, DecisionLog, Legs, decides_after_answer};
+use safe_cex_engine::error::{Partial, VenueError};
 use tokio::time::Instant;
+
+const WAIT: std::time::Duration = std::time::Duration::from_millis(DECISION_WAIT_MS);
+
+/// Which orders of the engine command `command` are stops or targets, where `venue` needs it.
+pub(super) fn legs(venue: &str, command: &Value) -> Legs {
+    if !decides_after_answer(venue) || command["op"] != "placeOrders" {
+        return Legs::default();
+    }
+    serde_json::from_value::<Vec<_>>(command["orders"].clone())
+        .map_or_else(|_| Legs::default(), |orders| Legs::new(&orders))
+}
 
 /// An answer that waits for its orders' decisions.
 struct Held {
     command: u32,
     ids: Vec<String>,
+    legs: Legs,
+    /// The answer's own error, when only some of its orders got through.
+    failure: Option<VenueError>,
+    notice: Value,
+    until: Instant,
+}
+
+/// A refusal's error text, kept back because a placement's receipt may tell it.
+struct Refusal {
+    id: String,
     notice: Value,
     until: Instant,
 }
@@ -16,9 +38,8 @@ pub(super) struct LateDecisions {
     applies: bool,
     log: DecisionLog,
     held: Vec<Held>,
-    /// Refusals heard while a placement is open: its own receipt tells them, or else they are
-    /// relayed when the last one ends.
-    refusals: Vec<(String, Value)>,
+    /// Relayed as soon as no receipt can tell them, or when their time is up.
+    refusals: Vec<Refusal>,
 }
 
 impl LateDecisions {
@@ -31,9 +52,36 @@ impl LateDecisions {
         }
     }
 
-    /// When the first waiting answer is due whatever the venue has said.
+    /// When the first waiting answer or refusal is due whatever the venue has said.
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.held.iter().map(|held| held.until).min()
+        // A held answer's own refusal goes when that answer does.
+        let refusals = self.refusals.iter().filter(|kept| !self.is_held(&kept.id));
+        self.held
+            .iter()
+            .map(|held| held.until)
+            .chain(refusals.map(|kept| kept.until))
+            .min()
+    }
+
+    /// Hears the fills a frame carries; false when it has none.
+    pub(super) fn receive_fills(
+        &mut self,
+        out: &Out,
+        name: &str,
+        frame: &[u8],
+        pending: &Arc<Mutex<HashMap<u32, Pending>>>,
+    ) -> bool {
+        if !self.applies {
+            return false;
+        }
+        let fills = safe_cex_engine::wire::fills(frame).unwrap_or_default();
+        for fill in &fills {
+            self.log.note_fill(&fill.order_id);
+        }
+        if !fills.is_empty() {
+            self.settle(out, name, pending);
+        }
+        !fills.is_empty()
     }
 
     /// Relays `notice`, unless it answers a placement the venue has yet to decide.
@@ -54,28 +102,27 @@ impl LateDecisions {
                 .log
                 .note(code, notice["message"].as_str().unwrap_or(""), field);
             match field("orderId").filter(|_| decided && refusal_is_shown(&notice)) {
-                Some(id) if self.is_open(pending) => {
+                Some(id) if self.is_held(&id) || self.awaits_answer(pending) => {
                     out.send(envelope::msg(name, "engine-event", notice.clone()));
-                    self.refusals.push((id, notice));
+                    self.refusals.push(Refusal {
+                        id,
+                        notice,
+                        until: Instant::now() + WAIT,
+                    });
                 }
                 _ => notice_to_msg(out, name, &notice, pending),
             }
-        } else if let Some((command, ids)) = placement_answer(&notice, pending) {
+        } else if let Some(held) = placement_answer(&notice, pending) {
             // The venue's answer, stamped now: the decision is a later stage of its own.
             if let Some(audit) = pending
                 .lock()
                 .unwrap()
-                .get_mut(&command)
+                .get_mut(&held.command)
                 .and_then(|waiting| waiting.audit.as_mut())
             {
                 audit.stages.responded = Some(std::time::Instant::now());
             }
-            self.held.push(Held {
-                command,
-                ids,
-                notice,
-                until: Instant::now() + std::time::Duration::from_millis(DECISION_WAIT_MS),
-            });
+            self.held.push(held);
         } else {
             notice_to_msg(out, name, &notice, pending);
         }
@@ -92,7 +139,9 @@ impl LateDecisions {
         let now = Instant::now();
         let mut index = 0;
         while let Some(held) = self.held.get(index) {
-            let Some(result) = self.log.result(&held.ids, None, held.until <= now) else {
+            let due = held.until <= now;
+            let Some(result) = (self.log).result(&held.ids, &held.legs, held.failure.as_ref(), due)
+            else {
                 index += 1;
                 continue;
             };
@@ -100,24 +149,59 @@ impl LateDecisions {
             let notice = match result {
                 Ok(()) => held.notice,
                 Err(error) => {
-                    json!({"type": "done", "command": held.command, "error": error.message, "detail": error})
+                    let is_refused = held.ids.iter().any(|id| self.log.refused(id));
+                    decided_notice(&held, error, is_refused)
                 }
             };
             // Only a refusal the receipt tells is dropped: a partly filled order reads as placed.
             self.refusals
-                .retain(|(id, _)| !(held.ids.contains(id) && self.log.refused(id)));
+                .retain(|kept| !(held.ids.contains(&kept.id) && self.log.refused(&kept.id)));
             notice_to_msg(out, name, &notice, pending);
         }
-        if !self.refusals.is_empty() && !self.is_open(pending) {
-            for (_, notice) in std::mem::take(&mut self.refusals) {
-                relay_refusal(out, name, &notice);
+        let waits = self.awaits_answer(pending);
+        for kept in std::mem::take(&mut self.refusals) {
+            if self.is_held(&kept.id) || (waits && now < kept.until) {
+                self.refusals.push(kept);
+            } else {
+                relay_refusal(out, name, &kept.notice);
             }
         }
     }
 
-    fn is_open(&self, pending: &Mutex<HashMap<u32, Pending>>) -> bool {
-        pending.lock().unwrap().values().any(is_placement)
+    /// The account dropped this client: no receipt will tell the refusals still kept.
+    pub(super) fn close(&mut self, out: &Out, name: &str) {
+        for kept in std::mem::take(&mut self.refusals) {
+            relay_refusal(out, name, &kept.notice);
+        }
     }
+
+    fn is_held(&self, id: &String) -> bool {
+        self.held.iter().any(|held| held.ids.contains(id))
+    }
+
+    /// Whether a placement is yet to be answered: until then, any order may be one of its own.
+    fn awaits_answer(&self, pending: &Mutex<HashMap<u32, Pending>>) -> bool {
+        pending.lock().unwrap().iter().any(|(command, pending)| {
+            is_placement(pending) && !self.held.iter().any(|held| held.command == *command)
+        })
+    }
+}
+
+/// `held`'s answer as the error its orders came to.
+fn decided_notice(held: &Held, error: VenueError, is_refused: bool) -> Value {
+    let mut detail = held.notice["detail"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    detail.remove("partial");
+    // These rows called the refused orders placed.
+    if is_refused {
+        detail.remove("elements");
+    }
+    if let Value::Object(told) = json!(error) {
+        detail.extend(told);
+    }
+    json!({"type": "done", "command": held.command, "error": error.message, "detail": detail})
 }
 
 /// A placement whose receipt says whether the order is placed.
@@ -132,22 +216,46 @@ fn is_placement(pending: &Pending) -> bool {
     )
 }
 
-/// The command and order IDs of a placement the venue has answered, but not decided.
-fn placement_answer(
-    notice: &Value,
-    pending: &Mutex<HashMap<u32, Pending>>,
-) -> Option<(u32, Vec<String>)> {
+/// The answer of a placement whose orders the venue has taken, but not decided: all of them, or
+/// those of a placement that failed part-way.
+fn placement_answer(notice: &Value, pending: &Mutex<HashMap<u32, Pending>>) -> Option<Held> {
     if notice["type"] != "done" {
         return None;
     }
     let command = u32::try_from(notice["command"].as_u64()?).ok()?;
-    let ids: Vec<String> = serde_json::from_str(notice["result"].as_str()?).ok()?;
-    let placement = pending
+    let legs = pending
         .lock()
         .unwrap()
         .get(&command)
-        .is_some_and(is_placement);
-    (placement && !ids.is_empty()).then_some((command, ids))
+        .filter(|waiting| is_placement(waiting))?
+        .legs
+        .clone();
+    let (ids, failure) = match crate::algos::completion(notice) {
+        Ok(result) => (serde_json::from_str(&result).ok()?, None),
+        Err(mut error) => {
+            let detail = &notice["detail"];
+            let ids: Vec<String> =
+                serde_json::from_value(detail["partial"]["orderIds"].clone()).ok()?;
+            // With counts attached, the `error` text is their JSON wrapper, not the reason.
+            if let Some(reason) = detail["message"].as_str() {
+                error.message = reason.to_owned();
+            }
+            error.partial = Some(Box::new(Partial {
+                order_ids: ids.clone(),
+                total: None,
+                failed_index: None,
+            }));
+            (ids, Some(error))
+        }
+    };
+    (!ids.is_empty()).then(|| Held {
+        command,
+        ids,
+        legs,
+        failure,
+        notice: notice.clone(),
+        until: Instant::now() + WAIT,
+    })
 }
 
 #[cfg(test)]
