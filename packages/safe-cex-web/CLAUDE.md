@@ -69,9 +69,12 @@ Usage is in [`README.md`](README.md).
   fail once it is replaced, dropped, silent or slept through; one that changes something fails as `unknown`.
   The exception is `nuke`, `nukePositions`, `nukeOrders` and `stopAccountAlgos`: the server answers those on
   whichever connection holds the account (`Account::notify`), so a renewal hands them to the new connection with
-  the time they have left. A drop still fails them. Nothing is sent again. Only
-  `findOrderByClientOrderId` has a limit of its own here (30 s), because a bot waits for it with an open question;
-  other calls keep the engine's 2 minutes, as a long history may need them. Never turn a failed lookup into a miss.
+  the time they have left. Two of their answers don't follow it: a refusal while the account is still loading, which
+  goes to the connection that asked, and one given while no connection holds the account, which is lost. Such a
+  call ends as `unknown` at the engine's limit: 2 minutes for `stopAccountAlgos`, 10 for the nukes. A drop still
+  fails them. Nothing is sent again. Only `findOrderByClientOrderId` has a limit of its own here (30 s), because a
+  bot waits for it with an open question; other calls keep the engine's limit (2 minutes for most), as a long
+  history may need it. Never turn a failed lookup into a miss.
 - **`current` is the only word on whether an account's data is fresh** (`updateCurrent`, TEAL-1245): the
   store's own `positionsComplete` and `ordersStale`, on a snapshot of this connection with no frame
   missed or refused since. Removing the account turns it false for good, and `onCurrent` hears that too.
