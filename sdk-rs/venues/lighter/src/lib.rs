@@ -55,6 +55,7 @@ pub struct Options {
     /// Builder-fee exempt: orders carry no integrator, with no tier check or approval read.
     /// Set only by the registry from `EngineOptions::builder_fee_exempt`.
     pub skip_builder_fee: bool,
+    pub builder_fee: safe_cex_engine::builder_fee::BuilderFee,
     pub stop_slippage_pct: f64,
     /// The host sends this account's sockets through Tealstreet's WS route, where
     /// read-only promotion does not apply: legacy promoted the direct route only.
@@ -76,6 +77,7 @@ impl Default for Options {
             api_key_index: None,
             integrator_account_index: None,
             skip_builder_fee: false,
+            builder_fee: Default::default(),
             stop_slippage_pct: 1.0,
             ws_routed: false,
         }
@@ -2160,6 +2162,9 @@ impl Venue for Lighter {
             }
             pending => self.public_failed(cx, pending, &error.message),
         });
+    }
+    fn on_builder_fee(&mut self, fee: safe_cex_engine::builder_fee::BuilderFee) {
+        self.options.builder_fee.update(fee);
     }
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
         self.settle_retired_trades(cx);

@@ -419,11 +419,18 @@ fn a_typed_stop_size_below_half_a_lot_is_refused_never_a_whole_position_stop() {
                         let Some(sent) = sent else {
                             assert!(h.requests.iter().all(|r| r.method == Method::Get), "{case}");
                             let error = h.failures.last().expect(&case);
-                            assert_eq!(
-                                error.message,
-                                "Order size 0.0004 BTC is below Bitget's smallest order step of 0.001 BTC.",
-                                "{case}"
-                            );
+                            let mut expected = "Order size 0.0004 BTC is below Bitget's smallest order step of 0.001 BTC.".to_owned();
+                            if with_entry {
+                                let leg = if kind == "stop_market" {
+                                    "stop loss"
+                                } else {
+                                    "take profit"
+                                };
+                                expected += &format!(
+                                    " That is the BTCUSDT {leg}, so none of the 2 orders were sent."
+                                );
+                            }
+                            assert_eq!(error.message, expected, "{case}");
                             assert_eq!(error.outcome, Some(Outcome::NotSent), "{case}");
                             assert_eq!(error.kind, Some(ErrorKind::InvalidInput), "{case}");
                             continue;
@@ -732,4 +739,63 @@ fn uta_isolated_hedge_margin_write_sends_side_leverage_and_cross_sends_plain() {
     let request = h.take("/set-leverage");
     let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
     assert!(payload.get("leverage").is_some() && payload.get("longLeverage").is_none());
+}
+
+/// TEAL-1165: beside a sendable order, a stop size that rounds to 0 became a
+/// whole-position plan (Classic `pos_loss`, UTA the position's full quantity).
+#[test]
+fn a_tiny_stop_in_a_batch_is_refused_whole_and_never_covers_the_position() {
+    for uta_account in [false, true] {
+        let batch = |amount: f64| {
+            let mut h = if uta_account {
+                uta()
+            } else {
+                Harness::classic()
+            };
+            h.command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![
+                    serde_json::from_value(json!({
+                        "symbol": "BTCUSDT", "type": "stop_market", "side": "sell",
+                        "amount": amount, "price": 80, "reduceOnly": true
+                    }))
+                    .unwrap(),
+                    order(0.002, None),
+                ],
+            });
+            h
+        };
+        let h = batch(0.0001);
+        assert!(h.requests.iter().all(|r| r.method == Method::Get));
+        let failure = h.failures.last().expect("refused");
+        assert_eq!(
+            failure.message,
+            "Order size 0.0001 BTC is below Bitget's smallest order step of 0.001 BTC. \
+             That is the BTCUSDT stop loss, so none of the 2 orders were sent."
+        );
+        assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::NotSent));
+
+        let mut h = batch(0.0);
+        let entry = h.take(if uta_account {
+            "/place-order"
+        } else {
+            "/batch-place-order"
+        });
+        h.reply(
+            entry.id,
+            200,
+            r#"{"code":"00000","data":{"orderId":"1","successList":[{"orderId":"1"}]}}"#,
+        );
+        let stop = h.take(if uta_account {
+            "/place-strategy-order"
+        } else {
+            "/place-tpsl-order"
+        });
+        let body: Value = serde_json::from_str(stop.body.as_deref().unwrap()).unwrap();
+        if uta_account {
+            assert_eq!(body["qty"], "1", "the whole position: {body}");
+        } else {
+            assert_eq!(body["planType"], "pos_loss", "{body}");
+        }
+    }
 }

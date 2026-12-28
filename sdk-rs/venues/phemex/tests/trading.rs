@@ -913,6 +913,78 @@ fn stop_brackets_and_hedged_reduce_side() {
     assert_eq!(p(r, "triggerType").as_deref(), Some("ByMarkPrice"));
 }
 
+/// TEAL-1178: Phemex documents StopLimit and LimitIfTouched, firing at `stopPxRp` and
+/// resting at `priceRp`; both prices go out, on the leg the stop closes.
+#[test]
+fn a_limit_stop_sends_its_trigger_and_its_limit_price() {
+    for (mode, hedged) in [("OneWay", false), ("Hedged", true)] {
+        for (kind, side, native, trigger, limit) in [
+            (
+                OrderType::StopLoss,
+                OrderSide::Sell,
+                "StopLimit",
+                68000.,
+                67900.,
+            ),
+            (
+                OrderType::StopLoss,
+                OrderSide::Buy,
+                "StopLimit",
+                71000.,
+                71100.,
+            ),
+            (
+                OrderType::TakeProfit,
+                OrderSide::Sell,
+                "LimitIfTouched",
+                71000.,
+                70900.,
+            ),
+            (
+                OrderType::TakeProfit,
+                OrderSide::Buy,
+                "LimitIfTouched",
+                68000.,
+                68100.,
+            ),
+        ] {
+            let mut e = engine_mode(mode);
+            let mut o = opts("");
+            (o.kind, o.side, o.reduce_only) = (kind, side, Some(true));
+            (o.trigger_price, o.price) = (Some(trigger), Some(limit));
+            let a = command(
+                &mut e,
+                Command::PlaceOrders {
+                    command: 1,
+                    orders: vec![o],
+                },
+            );
+            let r = &writes(&a)[0];
+            assert_eq!(p(r, "ordType").as_deref(), Some(native));
+            assert_eq!(p(r, "stopPxRp"), Some(trigger.to_string()));
+            assert_eq!(p(r, "priceRp"), Some(limit.to_string()));
+            assert_eq!(p(r, "timeInForce").as_deref(), Some("GoodTillCancel"));
+            assert_eq!(p(r, "closeOnTrigger").as_deref(), Some("true"));
+            assert_eq!(p(r, "orderQtyRq").as_deref(), Some("0.01"));
+            let leg = match (hedged, side) {
+                (false, _) => "Merged",
+                (true, OrderSide::Sell) => "Long",
+                (true, OrderSide::Buy) => "Short",
+            };
+            assert_eq!(p(r, "posSide").as_deref(), Some(leg));
+            // Live, 2026-12-24: the reply names the native limit-trigger type.
+            let mut reply = ack(r, "stop-limit");
+            reply["data"]["stopPxRp"] = json!(trigger.to_string());
+            let a = respond(&mut e, r, reply);
+            assert!(done(&a).is_ok(), "{native}: {a:?}");
+            let row = e.store().order("stop-limit").unwrap();
+            assert_eq!((row.kind, row.price), (kind, trigger));
+            let resting = row.extra.as_ref().unwrap().conditional_order_price;
+            assert_eq!(resting, Some(limit));
+        }
+    }
+}
+
 #[test]
 fn index_price_is_encoded_for_standalone_and_attached_protection() {
     for kind in [OrderType::StopLoss, OrderType::TakeProfit] {
@@ -1676,7 +1748,7 @@ fn live_row(id: &str) -> Value {
 }
 
 #[test]
-fn standalone_stop_loss_amend_preserves_last_price_trigger() {
+fn standalone_stop_loss_resize_preserves_last_price_trigger() {
     let mut e = engine();
     let mut o = order("old");
     o.kind = OrderType::StopLoss;
@@ -1692,7 +1764,7 @@ fn standalone_stop_loss_amend_preserves_last_price_trigger() {
             command: 1,
             id: "old".into(),
             price: Some(67900.),
-            amount: None,
+            amount: Some(0.2),
         },
     );
     let r = &writes(&a)[0];
@@ -1707,7 +1779,7 @@ fn standalone_stop_loss_amend_preserves_last_price_trigger() {
 }
 
 #[test]
-fn standalone_take_profit_amend_preserves_mark_price_trigger() {
+fn standalone_take_profit_resize_preserves_mark_price_trigger() {
     let mut e = engine();
     let mut o = order("old");
     o.kind = OrderType::TakeProfit;
@@ -1723,7 +1795,7 @@ fn standalone_take_profit_amend_preserves_mark_price_trigger() {
             command: 1,
             id: "old".into(),
             price: Some(71100.),
-            amount: None,
+            amount: Some(0.2),
         },
     );
     let r = &writes(&a)[0];
@@ -3259,10 +3331,6 @@ fn app_protective_payload_with_matching_trigger_price_places_like_price_only() {
         );
         assert_eq!(sent[0], sent[1], "{kind}");
     }
-    let mut e = engine();
-    let a = command(&mut e, app("stop_market", 68000., Some(67900.)));
-    assert!(writes(&a).is_empty());
-    assert!(done(&a).is_err());
 }
 
 fn at(e: &mut Engine<PhemexPerpetuals>, now: f64, event: Event<'_>) -> Vec<Action> {
@@ -3972,14 +4040,20 @@ fn canceled_row(id: &str) -> Value {
     json!({"orderID":id,"symbol":"BTCUSDT","side":"Buy","posSide":"Merged","ordType":"Limit","ordStatus":"Canceled","orderQty":"0.1","cumQty":"0","leavesQty":"0","priceRp":"69000"})
 }
 
+/// Moves "old" by cancel and re-place: a stop's trigger alone moves in place, so its
+/// edit resizes it as well.
 fn amend_old(e: &mut Engine<PhemexPerpetuals>) -> HttpRequest {
+    let stop = matches!(
+        e.store().order("old").unwrap().kind,
+        OrderType::StopLoss | OrderType::TakeProfit
+    );
     let a = command(
         e,
         Command::AmendOrder {
             command: 1,
             id: "old".into(),
             price: Some(67900.),
-            amount: None,
+            amount: stop.then_some(0.2),
         },
     );
     writes(&a)[0].clone()
@@ -4038,7 +4112,7 @@ fn a_socket_frame_that_beats_the_ack_does_not_make_it_unknown() {
 }
 
 #[test]
-fn a_moved_partial_stop_keeps_its_quantity_after_a_deactivated_ack() {
+fn a_resized_partial_stop_keeps_its_quantity_after_a_deactivated_ack() {
     let (mut e, socket) = authenticated("OneWay");
     // A stop row: leavesQtyRq 0 with orderQtyRq 1, as the socket sends it.
     ws_orders(
@@ -4058,7 +4132,7 @@ fn a_moved_partial_stop_keeps_its_quantity_after_a_deactivated_ack() {
     let replacement = &writes(&a)[0];
     assert_eq!(
         p(replacement, "orderQtyRq"),
-        Some("0.5".into()),
+        Some("0.2".into()),
         "a partial stop must not become a full close"
     );
     assert_eq!(p(replacement, "stopPxRp"), Some("67900".into()));
@@ -4605,7 +4679,7 @@ fn a_stale_crossed_filled_or_flat_stop_at_the_final_claim_cancels_nothing() {
                 command: 1,
                 id: "old".into(),
                 price: Some(67900.),
-                amount: None,
+                amount: Some(0.2),
             }),
         );
         // Between planning and the cancel's final claim.
@@ -5045,7 +5119,7 @@ fn protective_post_cancel_cross_symbol_fill_does_not_drop_the_replacement() {
         let a = protective_exit_frame(&mut e, socket, vec![protective_canceled_stop()]);
         assert_eq!(writes(&a).len(), 1, "before_cancel={before_cancel}: {a:?}");
         assert_eq!(p(&writes(&a)[0], "stopPxRp").as_deref(), Some("67900"));
-        assert_eq!(p(&writes(&a)[0], "orderQtyRq").as_deref(), Some("0.1"));
+        assert_eq!(p(&writes(&a)[0], "orderQtyRq").as_deref(), Some("0.2"));
     }
 }
 
@@ -5101,7 +5175,7 @@ fn protective_post_cancel_frame_fed_fill_refusal_is_explicit_even_on_another_sym
                 command: 1,
                 id: "old".into(),
                 price: Some(67900.),
-                amount: None,
+                amount: Some(0.2),
             }),
         );
         let cancel = writes(&a).remove(0);
@@ -5161,7 +5235,7 @@ fn an_unreconciled_same_symbol_fill_at_final_claim_vetoes_the_cancel() {
             command: 1,
             id: "old".into(),
             price: Some(67900.),
-            amount: None,
+            amount: Some(0.2),
         }),
     );
     // Planning succeeded; the sparse execution arrives before signing releases the cancel.
@@ -5360,7 +5434,7 @@ fn fresh_local_mark_allows_a_protective_edit_despite_old_shared_source_provenanc
             command: 10,
             id: "old".into(),
             price: Some(67900.),
-            amount: None,
+            amount: Some(0.2),
         }),
     );
     let actions: Vec<_> = e.drain_actions().collect();
@@ -5492,4 +5566,53 @@ fn review_b_d_a_lost_brackets_cancel_answered_filled_forgets_its_legs() {
     for leg in ["old__stop_loss", "old__take_profit"] {
         assert!(e.store().lost_order(leg).is_none(), "{leg} kept");
     }
+}
+
+/// TEAL-1165: a negative new total was clamped to 0, so the replacement covered the
+/// whole position.
+#[test]
+fn a_stop_resized_to_a_tiny_or_negative_size_is_refused_before_its_cancel() {
+    let resize = |amount: f64| {
+        let (mut e, _) = authenticated("OneWay");
+        let mut stop = order("old");
+        stop.kind = OrderType::StopLoss;
+        stop.side = OrderSide::Sell;
+        stop.reduce_only = true;
+        stop.trigger_type = Some(StopTriggerType::MarkPrice);
+        stop.time_in_force = Some(TimeInForce::GoodTillCancel);
+        stop.price = 68000.;
+        e.store_mut().upsert_order(stop);
+        protected_long(&mut e);
+        let actions = command(
+            &mut e,
+            Command::AmendOrder {
+                command: 1,
+                id: "old".into(),
+                price: None,
+                amount: Some(amount),
+            },
+        );
+        (e, actions)
+    };
+    for (amount, reason) in [
+        (1e-9, "smallest order step"),
+        (-1e-9, "is not a valid size."),
+        (-0.1, "Order size -0.1 for BTCUSDT is not a valid size."),
+    ] {
+        let (_, actions) = resize(amount);
+        assert!(writes(&actions).is_empty(), "{amount}");
+        let error = failure(&actions);
+        assert!(error.message.contains(reason), "{}", error.message);
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    }
+    let (mut e, actions) = resize(0.0);
+    let cancel = writes(&actions)[0].clone();
+    let actions = respond(
+        &mut e,
+        &cancel,
+        json!({"code":0,"data":{"orderID":"old","ordStatus":"Canceled"}}),
+    );
+    let whole = &writes(&actions)[0];
+    assert_eq!(p(whole, "orderQtyRq"), None);
+    assert_eq!(p(whole, "closeOnTrigger").as_deref(), Some("true"));
 }

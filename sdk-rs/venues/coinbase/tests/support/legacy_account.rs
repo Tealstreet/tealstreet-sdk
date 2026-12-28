@@ -2453,3 +2453,22 @@ fn a_refused_key_ends_the_start_with_the_reason() {
         Action::Notice(safe_cex_engine::Notice::StartupFailed { .. })
     )));
 }
+
+/// TEAL-566: a sale over a size cap counts only coins read since the stream's gap.
+#[test]
+fn currency_balances_are_current_again_once_read_after_a_reconnect() {
+    let mut s = Session::new("DEFAULT", true).ready();
+    let private = s.private.unwrap();
+    safe_cex_engine::test_support::balances_are_read_again_after_a_reconnect(
+        &mut s.e,
+        s.now,
+        private,
+        |r| r.url.contains("/portfolios/portfolio-one"),
+        |_| None,
+        |r| {
+            let url = &r.url;
+            url.contains("/portfolios/portfolio-one")
+                .then(|| BREAKDOWN.into())
+        },
+    );
+}

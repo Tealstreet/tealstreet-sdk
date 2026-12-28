@@ -7,6 +7,7 @@ pub use placement::ProofRead;
 pub(crate) use placement::leg_decision;
 pub(crate) use reference::PRICE_READ_PACING;
 pub use reference::ReferenceRead;
+use safe_cex_engine::builder_fee::BuilderFee;
 use safe_cex_engine::classify::{CodeTable, Key, Native, NativeCode, Row, Verdict, WriteFact};
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::plan::{CallAuth, SerialCall, SerialPolicy, Slot};
@@ -1012,12 +1013,18 @@ impl Lighter {
             .find_map(|(leg, shape)| (leg == id).then_some(*shape))
     }
 
-    /// None for a builder-fee exempt account: no integrator attributes, and the
-    /// fee gate's tier check and approval read are skipped with them.
+    /// None for an exempt account or a zero or unknown rate: no integrator attributes,
+    /// and the fee gate's tier check and approval read are skipped with them.
     fn builder(&self) -> Option<sign::Builder> {
         if self.options.skip_builder_fee {
             return None;
         }
+        // Lighter's fee unit is 1e-6 of notional: a hundredth of a basis point.
+        let taker_fee = match self.options.builder_fee {
+            BuilderFee::Standard => 250,
+            BuilderFee::Unknown | BuilderFee::Rate(0) => return None,
+            BuilderFee::Rate(rate) => rate,
+        };
         self.options
             .integrator_account_index
             .or(if self.options.robinhood {
@@ -1030,7 +1037,7 @@ impl Lighter {
             .map(|account_index| sign::Builder {
                 account_index,
                 maker_fee: 0,
-                taker_fee: 250,
+                taker_fee,
             })
     }
 

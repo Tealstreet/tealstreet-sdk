@@ -35,7 +35,9 @@ one key. Its tests pin keys the TypeScript produced. The TypeScript copy goes wh
 mark wherever the venue's exchange metadata lists it, else none, keeping the venue's default
 (after safe-cex `resolveEnforcedRiskStopTrigger`). Hosts send it as `sl_trigger_type`.
 KuCoin Futures is excepted (`MARK_UNMAINTAINABLE`): its mark goes stale without an open book, which a
-mark stop's amend refuses. The TypeScript resolver has no such exception and still picks mark there. Auto SL prices still reference last (`ticker_last`), not the trigger source.
+mark stop's amend refuses. The TypeScript resolver
+itself has no such exception; the web and the CLI gate each keep KuCoin on last. Coinbase lists mark only
+for a USDC perpetual's symbol: its US futures refuse a named source. Auto SL prices still reference last (`ticker_last`), not the trigger source.
 
 `decide_stop_edit` and `decide_opening_amend` judge captured stop terms and resting-entry amends.
 Both preserve the TypeScript decisions, including snap prices, capped sizes, cancellation advice
@@ -245,7 +247,9 @@ saw open (ruling D4), never a resting entry's. An old stop that refuses its canc
 then, on US futures, the new one is taken back only where `Action::ReadOrders` proves the old one covers as much, as near. A host
 that cannot prove a read answers `Failed` and keeps both. With `arriving_by_id` (the resident) an old stop is cancelled only once a
 current order list shows the side as covered without it, at the auto price or nearer; the web cancels on the acknowledgement.
-Untested on a live account.
+`Action::PlaceStop::replaces` names the old stop, which the engine needs to accept a second full-size one (TEAL-1122). A host that
+hears the new one fill first says so (`note_replacement_filled`): the old one is cancelled before anything else on the side, open or
+flat, with no settle wait. Untested on a live account.
 
 **Where a stop is moved by placing a new one (Hyperliquid, Bitrue), an accepted answer never proves the new one rests**
 (TEAL-1087): Hyperliquid answers the same for a stop that fires at once and is never listed. The old stop is cancelled only once

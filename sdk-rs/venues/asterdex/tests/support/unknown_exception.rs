@@ -82,6 +82,7 @@ fn check(path: Path, cases: &[Uncertain]) {
                 if matches!(path, Path::Conditional) {
                     second["type"] = json!("stop_market");
                     second["amount"] = json!(7.0);
+                    second["price"] = json!(0.5);
                     second["triggerPrice"] = json!(0.5);
                 } else if matches!(path, Path::Market) {
                     second["type"] = json!("market");

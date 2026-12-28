@@ -29,7 +29,7 @@ import { DevHandler } from './handlers/DevHandler';
 import { OHLCVSubscriptionsHandler } from './handlers/OHLCVSubscriptionsHandler';
 import { OrderBookSubscriptionsHandler } from './handlers/OrderBookSubscriptionsHandler';
 import { TwapHandler } from './handlers/TwapHandler';
-import { tickerInterestOf, tickerReceiptsOf, UiStateHandler } from './handlers/UiStateHandler';
+import { builderFeeBpsOf, tickerInterestOf, tickerReceiptsOf, UiStateHandler } from './handlers/UiStateHandler';
 import { UpdatePositionsHandler } from './handlers/UpdatePositionsHandler';
 import { captureTwapOwner } from './twap/TwapOwner';
 import { redactWorkerError } from './workerErrorSerialization';
@@ -166,6 +166,7 @@ export class ExchangeWorker {
    */
   private readonly _optionInterest = new Map<string, string[]>();
   private _tickerInterest?: ReturnType<typeof tickerInterestOf>;
+  private _builderFeeBps?: number | null;
   private _tickerReceipts?: string[];
   private _latestUiState: StoreWorkerPayload | null = null;
 
@@ -638,6 +639,7 @@ export class ExchangeWorker {
     this._latestUiState = null;
     this._optionInterest.clear();
     this._tickerInterest = undefined;
+    this._builderFeeBps = undefined;
     this._tickerReceipts = undefined;
     this._deferInterruptedRequests({
       message: 'The account closed before these actions were confirmed. Check your open orders before trying again.',
@@ -973,6 +975,7 @@ export class ExchangeWorker {
       if (!this._optionInterest.has(viewId)) exchange.setOptionInterest(viewId, []);
     for (const [viewId, symbols] of this._optionInterest) exchange.setOptionInterest(viewId, symbols);
     if (this._tickerInterest) exchange.setTickerInterest(...this._tickerInterest);
+    if (this._builderFeeBps !== undefined) exchange.setBuilderFeeBps(this._builderFeeBps);
     if (this._tickerReceipts) exchange.setTickerReceipts(this._tickerReceipts);
   }
 
@@ -982,11 +985,15 @@ export class ExchangeWorker {
           optionInterest?: { viewId?: unknown; symbols?: unknown };
           tickerInterest?: unknown;
           visibleTickers?: unknown;
+          builderFeeBps?: unknown;
           tickerReceipts?: unknown;
         }
       | undefined,
   ) {
     this._tickerInterest = tickerInterestOf(data) ?? this._tickerInterest;
+    const bps = builderFeeBpsOf(data);
+    // As the exchange: a failed read never clears a rate already known.
+    if (bps !== undefined) this._builderFeeBps = bps ?? this._builderFeeBps ?? null;
     this._tickerReceipts = tickerReceiptsOf(data) ?? this._tickerReceipts;
     const interest = data?.optionInterest;
     if (typeof interest?.viewId !== 'string' || !Array.isArray(interest.symbols)) return;
