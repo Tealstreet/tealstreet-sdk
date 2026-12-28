@@ -11,7 +11,7 @@ use crate::cli_gate::{
     CliOrder, CliScene, Gated, RunningChase, RunningTwap, SettingsRead, cli_algo_start,
     cli_governed_account, gate_cli_algo_start,
 };
-use crate::host::state::AutoStopState;
+use crate::host::state::{AutoStopState, HostPosition};
 use crate::port::{StoreExtras, TradeRead, read_trade};
 use crate::reservations::{Reservations, no_reservations};
 use crate::types::{Order, OrderSide, PerSide, Position};
@@ -37,6 +37,7 @@ struct Base {
     twaps: Vec<RunningTwap>,
     ledger: Option<Reservations>,
     sent_brackets: PerSide,
+    held: Vec<String>,
     at: f64,
 }
 
@@ -55,6 +56,7 @@ fn base_of(input: &Wire) -> Res<Base> {
         twaps: input.maybe("twaps")?.unwrap_or_default(),
         ledger: input.maybe("ledger")?,
         sent_brackets: input.maybe("sentBrackets")?.unwrap_or_default(),
+        held: input.maybe("held")?.unwrap_or_default(),
         at: input.get("at").num()?,
     })
 }
@@ -72,6 +74,7 @@ impl Base {
         CliLedger {
             state: self.ledger.as_ref(),
             sent_brackets: self.sent_brackets,
+            held: &self.held,
         }
     }
 
@@ -153,7 +156,7 @@ pub fn admit_order(input: &Wire, auto_stop: Option<&mut AutoStopHost>) -> Res<Wi
 
 /// `cliAlgoStart`: an algo start as cli-core's `gateCliAlgoStart` decides it. `trade` null is an
 /// unlisted market. `auto_stop` is the maintainer's state where the process runs one.
-pub fn algo_start(input: &Wire, auto_stop: Option<&AutoStopState>) -> Res<Wire> {
+pub fn algo_start(input: &Wire, auto_stop: Option<(&AutoStopState, &[HostPosition])>) -> Res<Wire> {
     let base = base_of(input)?;
     let start: CliAlgoStartInput = input.get("input").read()?;
     let trade = match input.opt("trade").filter(|trade| !trade.is_null()) {
@@ -317,6 +320,7 @@ fn store_of(name: &str, spec: &Wire) -> Res<(AlgoStore, StoreExtras)> {
     store.loaded = Some(engine::Loaded {
         positions: spec.get("loaded").get("positions").is_true(),
         positions_complete: spec.get("loaded").get("positionsComplete").is_true(),
+        positions_stale: spec.get("loaded").get("positionsStale").is_true(),
         ..Default::default()
     });
     Ok((store, extras))
@@ -413,8 +417,13 @@ fn order_case(case: &Wire) -> Res<Wire> {
     let (store, extras) = store_of(name, exchange.get("store"))?;
     let order = case.get("order");
     let symbol = order.get("symbol").str()?;
-    let trade =
+    let mut trade =
         read_trade(&store, &extras, symbol).ok_or_else(|| format!("{symbol} is not listed"))?;
+    trade.account_hedged = exchange
+        .get("store")
+        .get("options")
+        .get("isHedged")
+        .is_true();
     let chases = chases_of(case)?;
     let twaps = twaps_of(case)?;
     let host = case.opt("host").filter(|host| !host.is_null());

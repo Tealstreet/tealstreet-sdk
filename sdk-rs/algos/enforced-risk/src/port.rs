@@ -9,6 +9,7 @@ use safe_cex_engine::model as engine;
 pub use safe_cex_num::sizing::get_margin_currency;
 use serde_json::Value;
 
+use crate::currency::is_dollar_currency;
 use crate::types::{
     Market, Order, OrderExtra, OrderHook, OrderSide, OrderStatus, OrderStopScope, OrderType,
     Position, PositionExtra, PositionMode, PositionSide, Precision,
@@ -46,6 +47,10 @@ pub struct TradeRead {
     pub positions_loaded: bool,
     /// The list is known to hold every open position (TS `loaded.positionsComplete`).
     pub positions_complete: bool,
+    /// A stream gap may have outdated the list, which stays `positions_complete` (TS `loaded.positionsStale`).
+    pub positions_stale: bool,
+    /// The account reports hedge mode (TS `store.options.isHedged`), for a trade with no row to read it from.
+    pub account_hedged: bool,
     /// The symbol's rows in store order, attached legs not folded.
     pub orders: Vec<Rc<Order>>,
     pub native_remaining: OrderHook<f64>,
@@ -216,7 +221,7 @@ pub fn balance_slice(
 pub fn lacks_margin_row(extras: &StoreExtras, market: &Market) -> bool {
     let currency = get_margin_currency(Some(market), "");
     !currency.is_empty()
-        && !currency.contains("USD")
+        && !is_dollar_currency(currency)
         && extras
             .currency_balances
             .as_ref()
@@ -326,6 +331,9 @@ pub fn read_trade(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Opti
         positions,
         positions_loaded: store.loaded.is_some_and(|loaded| loaded.positions),
         positions_complete: store.loaded.is_some_and(|loaded| loaded.positions_complete),
+        positions_stale: store.loaded.is_some_and(|loaded| loaded.positions_stale),
+        // the algo store holds no account mode; a host that knows it sets it
+        account_hedged: false,
         orders: rows.iter().map(|row| Rc::new(order_of(row))).collect(),
         native_remaining: native_remaining_of(&rows),
         reference_price: ticker_last(store, symbol),

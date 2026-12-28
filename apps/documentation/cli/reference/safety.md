@@ -226,7 +226,9 @@ Kraken Spot, Paradex, Polymarket and Lighter. Give the stop an explicit size
 there.
 
 An order for a symbol whose market has not loaded yet is also refused rather
-than sent unrounded. On a global `close`, that refusal is per position — one
+than sent unrounded, and a `chase` does not start: `Markets have not loaded yet,
+so an order on BTCUSDT cannot be checked; try again in a moment`. A script's
+orders are refused the same way. On a global `close`, that refusal is per position — one
 symbol that is not ready does not stop the rest of the sweep.
 
 See [Sizing and prices](./sizing-and-prices.md#every-price-and-size-is-rounded-to-the-venue-before-it-is-sent)
@@ -324,12 +326,33 @@ account) and planned stops are matched by the account's name, so give the
 account the same name in the CLI as in the web app. Amending an order
 (`move`, `bump`) is not checked. Cross-trade copies (`cross-trade run`) are
 exempt, as in the web app: sizing a copy down would desync it from its leader.
+`cross-trade run` says so when it starts with the mode on.
 Spot and options are never governed. The last read setting is kept in `enforced-risk.json` (see
 [Config files](../operations/config-files.md#files)).
 
 `risk status` prints the settings the CLI is applying and how old its read is.
 The rules themselves come from the same engine the web app uses, so the CLI
 never applies a different version of them.
+
+### After a lost connection {#enforced-risk-lost-connection}
+
+An opening order that disappeared while the CLI was disconnected may have
+filled. Enforced risk keeps counting the part that was not filled, with or
+without Auto SL, so a new order on that market can be made smaller or refused.
+The message then says why.
+
+- The order counts until your orders and your positions have both been read
+  again, and the exchange shows your position on that market or confirms there
+  is none. A positions list that is current but not complete is
+  not enough when it leaves that market out. The order can therefore still count
+  after the [degraded-connection lock](#degraded-connection-lock) has lifted.
+- If this lasts more than about 3 seconds, the CLI prints one line naming the
+  market and side, and another once it is settled. A short reconnect that
+  changes nothing prints nothing.
+- If the exchange does not confirm it, the order keeps counting until you
+  restart the CLI. After a restart it no longer counts, so check your positions
+  first.
+- Closing and reduce-only orders are never held up.
 
 ---
 
@@ -378,6 +401,9 @@ so two devices never place a stop for the same position:
 - **Right after you start the CLI, an opening order waits for Auto SL.** It
   waits up to 5 seconds for Auto SL to be ready, then goes as above. If Auto SL
   is not ready by then, the order is refused and the message says why.
+- **Auto SL's stops trigger on mark price where the exchange offers it.** On
+  KuCoin they trigger on last price. Your own stop, or a planned stop sent with
+  your order, keeps the trigger price you chose.
 - **`breakeven` makes the stop yours.** Auto SL no longer moves a stop you set
   with `breakeven` or with `stop` for the whole position. `move` and `bump` do
   not do this: Auto SL moves its own stop back.

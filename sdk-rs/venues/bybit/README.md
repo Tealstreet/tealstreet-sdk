@@ -283,6 +283,24 @@ are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconci
 - A wallet push drops any wallet read still in flight, so an older read never
   overwrites it.
 
+## Spot free balance per coin (TEAL-1293)
+
+`bybitspot` publishes each coin of the unified wallet at `balance.currencies` (`total`, `used`,
+`free`), from the wallet read and every wallet push. Other Bybit engines publish none, so perp
+sizing never reads a coin row as margin. `free` follows
+[Bybit's wallet docs](https://bybit-exchange.github.io/docs/v5/account/wallet-balance):
+
+- `walletBalance - locked`, where `locked` is what resting Spot orders hold.
+- Isolated margin also subtracts `totalPositionIM`, `totalOrderIM` and `bonus`.
+- Cross and portfolio margin with margin in use (`totalInitialMargin` not 0): no more than
+  `totalAvailableBalance` in that coin, at the wallet's own `usdValue / equity`. This can offer
+  less than Bybit would take. A coin that backs no margin is not limited this way.
+
+A figure Bybit did not send makes `free` and `used` NaN, which hosts read as unknown. It is never
+0. Nothing is published before a whole wallet read, because a push may name only the changed
+coins and a coin missing from the list reads as not held; a push that overtakes that first read
+asks for it again. A classic account's contract wallet holds no Spot coins, so it publishes none.
+
 ## Amend acknowledgements (TEAL-226)
 
 Before a Partial TP/SL edit, the guard still requires the captured order (apart
