@@ -1095,7 +1095,7 @@
     "inverseClosedPositions": false,
     "scheduleCancel": false,
     "orderHistoryNeedsSymbol": false,
-    "freshPositions": false,
+    "freshPositions": true,
     "nukeAccountCancel": false,
     "symbolCancelMissesUnseen": false,
     "orderReadCovers": false,

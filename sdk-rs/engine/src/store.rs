@@ -257,6 +257,10 @@ pub struct Store {
     /// Host time each row's last, mark and index price was last observed: changed,
     /// or explicitly reported unchanged by its venue. -inf before any data.
     ticker_seen_at: Vec<[f64; 3]>,
+    /// Slots of `ticker_seen_at` observed since a frame last carried them.
+    ticker_untold: Vec<u8>,
+    /// When `TICKER_REFERENCES` was last written, on the engine's host clock.
+    references_sent_at: Option<f64>,
     /// Source-domain provenance, never the local protective-veto receipt clock.
     ticker_observed_at: Vec<[f64; 3]>,
     pub(crate) export_ticker_observations: bool,
@@ -361,6 +365,8 @@ pub struct Pending {
     ticker_deltas: Vec<(u32, u16)>,
     /// `(ticker index, last was reported)` per watched row the venue delivered.
     ticker_receipts: Vec<(u32, bool)>,
+    /// `(ticker index, last/mark/index ages)`: seen again, and not in `ticker_deltas`.
+    ticker_references: Vec<(u32, [f64; 3])>,
 }
 
 /// How far a consumer that keeps its own copy of a [`Store`] has read it.
@@ -690,6 +696,7 @@ impl Store {
         let previous_index = std::mem::take(&mut self.ticker_by_symbol);
         let previous_seen = std::mem::take(&mut self.ticker_seen_at);
         let previous_observed = std::mem::take(&mut self.ticker_observed_at);
+        let previous_untold = std::mem::take(&mut self.ticker_untold);
         // Input-order insertion keeps the last duplicate as the lookup winner.
         // Rebuilding releases obsolete keys and capacity after replacement.
         self.ticker_by_symbol = self
@@ -699,13 +706,14 @@ impl Store {
             .map(|(index, ticker)| (ticker.symbol.as_str().into(), index as u32))
             .collect();
         let clock = self.clock;
-        let (seen, observed) = self
+        let ((seen, observed), untold) = self
             .tickers
             .iter()
             .map(|ticker| {
                 let mut times = ([clock; 3], [clock; 3]);
+                let mut untold = 0;
                 let Some(&old) = previous_index.get(ticker.symbol.as_str()) else {
-                    return times;
+                    return (times, untold);
                 };
                 let old = old as usize;
                 let (Some(row), Some(seen), Some(observed)) = (
@@ -713,7 +721,7 @@ impl Store {
                     previous_seen.get(old),
                     previous_observed.get(old),
                 ) else {
-                    return times;
+                    return (times, untold);
                 };
                 let values = [
                     (ticker.last, row.last),
@@ -724,13 +732,15 @@ impl Store {
                     if value.to_bits() == before.to_bits() {
                         times.0[slot] = seen[slot];
                         times.1[slot] = observed[slot];
+                        untold |= previous_untold[old] & (1 << slot);
                     }
                 }
-                times
+                (times, untold)
             })
             .unzip();
         self.ticker_seen_at = seen;
         self.ticker_observed_at = observed;
+        self.ticker_untold = untold;
         self.changes.tickers_replaced = true;
         self.ticker_masks = vec![0; self.tickers.len()];
         self.ticker_table_revision = self.ticker_revision;
@@ -799,6 +809,7 @@ impl Store {
             for (slot, bit) in [2, 3, 4].into_iter().enumerate() {
                 if mask & (1 << bit) != 0 {
                     seen[slot] = self.clock;
+                    self.ticker_untold[index as usize] |= 1 << slot;
                 }
             }
         }
@@ -886,6 +897,7 @@ impl Store {
         self.ticker_masks.push(0);
         self.ticker_row_revisions.push(self.ticker_revision);
         self.ticker_seen_at.push([f64::NEG_INFINITY; 3]);
+        self.ticker_untold.push(0);
         self.ticker_observed_at.push([f64::NEG_INFINITY; 3]);
         self.ticker_by_symbol.insert(symbol.into(), index);
         self.changes.tickers_replaced = true;
@@ -1084,6 +1096,12 @@ impl Store {
                     .values()
                     .find(|order| order.id == id)
             })
+    }
+
+    /// The open row of `id`, or the last one an out-of-date list dropped: enough to
+    /// address its cancel.
+    pub fn last_known_order(&self, id: &str) -> Option<&Order> {
+        self.order(id).or_else(|| self.lost_order(id))
     }
 
     /// Pin a UI-only row until its cancel settles without evicting native lost copies.
@@ -2386,8 +2404,7 @@ impl Store {
                 settings: true,
                 status: true,
             },
-            ticker_deltas: Vec::new(),
-            ticker_receipts: Vec::new(),
+            ..Pending::default()
         }
     }
 
@@ -2404,8 +2421,57 @@ impl Store {
                 status: true,
                 ..Changes::default()
             },
-            ticker_deltas: Vec::new(),
-            ticker_receipts: Vec::new(),
+            ..Pending::default()
+        }
+    }
+
+    /// A consumer dates a price by the change it receives, so one the venue keeps reporting
+    /// unchanged would turn stale there. Only an edit or a stop needs it: orders and positions.
+    fn take_ticker_references(&mut self) -> Vec<(u32, [f64; 3])> {
+        const INTERVAL_MS: f64 = 1_000.0;
+        let sent = self.references_sent_at.unwrap_or(f64::NEG_INFINITY);
+        if self.clock - sent < INTERVAL_MS {
+            return Vec::new();
+        }
+        let orders = self.orders.iter().map(|order| &order.symbol);
+        let positions = self.positions.iter().map(|position| &position.symbol);
+        let mut rows: Vec<_> = orders
+            .chain(positions)
+            .filter_map(|symbol| self.ticker_index(symbol))
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter_map(|index| {
+                let seen = self.ticker_seen_at.get(index as usize)?;
+                let untold = std::mem::take(&mut self.ticker_untold[index as usize]);
+                let ages: [f64; 3] = std::array::from_fn(|slot| {
+                    if untold & (1 << slot) != 0 && seen[slot].is_finite() {
+                        (self.clock - seen[slot]).max(0.0)
+                    } else {
+                        f64::NAN
+                    }
+                });
+                ages.iter()
+                    .any(|age| !age.is_nan())
+                    .then_some((index, ages))
+            })
+            .collect();
+        if !rows.is_empty() {
+            self.references_sent_at = Some(self.clock);
+        }
+        rows
+    }
+
+    /// These prices were seen again unchanged `at` (NaN: not). Never makes one older.
+    pub(crate) fn see_references_again(&mut self, symbol: &str, at: [f64; 3]) {
+        if let Some(index) = self.ticker_index(symbol)
+            && let Some(seen) = self.ticker_seen_at.get_mut(index as usize)
+        {
+            for (seen, at) in seen.iter_mut().zip(at) {
+                *seen = seen.max(at);
+            }
         }
     }
 
@@ -2436,6 +2502,7 @@ impl Store {
         }
         for index in self.dirty_tickers.drain(..) {
             let mask = std::mem::take(&mut self.ticker_masks[index as usize]);
+            self.ticker_untold[index as usize] &= !((mask >> 2) as u8 & 0b111);
             // A replaced list already carries every value.
             if !changes.tickers_replaced {
                 ticker_deltas.push((index, mask));
@@ -2454,6 +2521,7 @@ impl Store {
             changes,
             ticker_deltas,
             ticker_receipts,
+            ticker_references: self.take_ticker_references(),
         }
     }
 
@@ -2581,6 +2649,16 @@ impl Store {
                         w.f64(*value);
                     }
                 }
+            }
+            w.end();
+        }
+        if !pending.ticker_references.is_empty() {
+            w.begin(section::TICKER_REFERENCES);
+            for &(index, ages) in &pending.ticker_references {
+                let symbol = w.string(&self.tickers[index as usize].symbol);
+                w.u32(symbol);
+                w.u32(0);
+                w.f64s(ages);
             }
             w.end();
         }

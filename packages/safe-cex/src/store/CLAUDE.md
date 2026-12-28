@@ -209,6 +209,12 @@ an existing value, a numeric value replaces it and explicit packed absence
 clears it. TICKER_OBSERVATIONS retains independent last/mark/index receipt times;
 processing or snapshot receipt does not make a cached quote fresh.
 
+TICKER_REFERENCES (section 40) is for a frame-fed engine only, so FrameStore skips it.
+That engine dates a price by the change it receives, and refuses to edit a stop against a
+price older than five seconds. The section tells it, at most once a second and only for
+symbols with an order or a position, that the venue sent the same price again and how long
+ago. A shared price feed is not the venue: its repeats never count. It rides ordinary frames; a stopped stream sends none, so its price still turns stale.
+
 Balance frames merge published fields while retaining omitted coins,
 currencies and info. Explicit empty maps replace them; native balance.info null
 clears it. No TS repair fabricates missing balance dictionaries.

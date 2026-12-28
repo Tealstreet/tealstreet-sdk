@@ -135,7 +135,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
     freshPositions: is(
       'bybit', 'bybitinverse', 'bybitdemo', 'hyrotrader', 'bitget', 'bitgetinverse', 'bitgetusdc',
       'binance', 'binancepm', 'binanceinverse', ...OKX, 'hyperliquid', 'kraken', 'lighter', 'paradex',
-      'bitunix', 'phemex', 'bingx', 'apexomni', 'blofin', 'cryptocom', 'asterdex',
+      'bitunix', 'phemex', 'bingx', 'apexomni', 'blofin', 'cryptocom', 'asterdex', 'coinbase',
     ),
     inverseClosedPositions: is('bybitinverse'),
     nukeAccountCancel: is('krakenspot', 'bitget', 'bitgetinverse', 'bitgetusdc', 'phemex'),

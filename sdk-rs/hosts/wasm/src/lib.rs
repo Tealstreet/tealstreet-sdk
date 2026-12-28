@@ -2766,6 +2766,7 @@ mod tests {
                         "bingx",
                         "bitunix",
                         "blofin",
+                        "coinbase",
                         "cryptocom",
                         "hyperliquid",
                         "kraken",

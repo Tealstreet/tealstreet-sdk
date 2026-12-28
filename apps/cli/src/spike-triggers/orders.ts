@@ -3,7 +3,11 @@ import type { ExchangeName, Market, OrderSide, PlaceOrderOpts } from '@tealstree
 import type { SpikeAction } from '@tealstreet/script-api-core/src/order/spikeTriggers/engine';
 import type { SpikeOrders, SpikeSent } from '@tealstreet/script-api-core/src/order/spikeTriggers/execute';
 
-import { cliOrderAsSent, mayHaveTakenEffect } from '@tealstreet/cli-core/src/order/enforcedRisk/gate';
+import {
+  checkCliOrderAtSend,
+  cliOrderAsSent,
+  mayHaveTakenEffect,
+} from '@tealstreet/cli-core/src/order/enforcedRisk/gate';
 import { accountHealthRefusal, checkBudget, enforceFatfinger } from '@tealstreet/cli-core/src/order/openingGuards';
 import { prepareCliOrder, prepareRuleClose } from '@tealstreet/cli-core/src/order/prepareCliOrder';
 import { startCliChase } from '@tealstreet/cli-core/src/order/startCliChase';
@@ -27,6 +31,8 @@ export interface SpikeOrdersHost {
   readonly fatFingerCeiling: () => number;
   /** Whether Auto SL keeps a stop on this side of the symbol: without it nothing opens. */
   readonly autoStopActive: (symbol: string, side: 'long' | 'short') => boolean;
+  /** Whether the symbol's price stopped arriving, by the limit this rule's trigger price is held to. */
+  readonly priceStalled: (symbol: string, ruleId: string) => boolean;
   readonly isLocked: (symbol: string, side: 'long' | 'short') => boolean;
   readonly notice: (text: string) => void;
 }
@@ -39,6 +45,7 @@ export const createCliSpikeOrders = ({
   simulating,
   fatFingerCeiling,
   autoStopActive,
+  priceStalled,
   isLocked,
   notice,
 }: SpikeOrdersHost): SpikeOrders => {
@@ -51,7 +58,7 @@ export const createCliSpikeOrders = ({
     if (simulating()) throw notSent(new Error('Simulation is on, so nothing is sent'));
   };
 
-  /** The web's order path asks this at every send, so a rule armed under it is asked again as it fires. */
+  /** The web's order path asks this at every send. Asked before Auto SL's wait, and again as the order goes out. */
   const enforceCeiling = ({ symbol, amount, price }: PlaceOrderOpts) => {
     const ceiling = fatFingerCeiling();
     if (!(ceiling > 0)) return;
@@ -74,13 +81,19 @@ export const createCliSpikeOrders = ({
     }
   };
 
-  const send = async (opts: PlaceOrderOpts): Promise<SpikeSent> => {
+  const send = async (opts: PlaceOrderOpts, ruleId?: string): Promise<SpikeSent> => {
+    // a limit is held to its own price; only a market opening has a rule to answer for
+    const refuseStalled = () => {
+      if (ruleId !== undefined && priceStalled(opts.symbol, ruleId))
+        throw new Error("The price is out of date, so the order's value could not be checked");
+    };
     refuseSimulated();
     let prepared: PlaceOrderOpts;
     let notional = 0;
     try {
       exchange.syncAccountState?.();
       if (!opts.reduceOnly) {
+        refuseStalled();
         enforceFatfinger(limits, opts.symbol, opts.amount);
         enforceCeiling(opts);
         notional = checkBudget(limits, exchange, opts.symbol, opts.amount, opts.price);
@@ -91,6 +104,16 @@ export const createCliSpikeOrders = ({
     } catch (error) {
       throw notSent(error);
     }
+    if (!opts.reduceOnly)
+      checkCliOrderAtSend(prepared, (sent) => {
+        refuseSimulated();
+        try {
+          refuseStalled();
+          enforceCeiling(sent);
+        } catch (error) {
+          throw notSent(error);
+        }
+      });
     if (!exchange.placeOrder) throw notSent(new Error('This exchange takes no orders here'));
     const ids = (await exchange.placeOrder(prepared)) ?? [];
     if (notional > 0) limits.addBudgetSpent(notional);
@@ -98,13 +121,13 @@ export const createCliSpikeOrders = ({
     return { ids, sent: amount, ...(stopLoss === undefined ? {} : { stopLoss }) };
   };
 
-  const place = (opts: PlaceOrderOpts): Promise<SpikeSent> =>
+  const place = (opts: PlaceOrderOpts, ruleId?: string): Promise<SpikeSent> =>
     audited(
       [opts.side, opts.amount, opts.symbol, opts.type, opts.price, opts.reduceOnly && 'reduce-only']
         .filter(Boolean)
         .join(' '),
       ({ ids }) => (ids.length > 0 ? { orderIds: [...ids] } : { ok: false, error: 'sent, not confirmed' }),
-      () => send(opts),
+      () => send(opts, ruleId),
     );
 
   const base = (action: SpikeAction) => ({
@@ -115,7 +138,7 @@ export const createCliSpikeOrders = ({
   });
 
   return {
-    market: (action) => place({ ...base(action), type: OrderType.Market }),
+    market: (action, ruleId) => place({ ...base(action), type: OrderType.Market }, ruleId),
     limit: async (action, price) => {
       const sent = await place({
         ...base(action),

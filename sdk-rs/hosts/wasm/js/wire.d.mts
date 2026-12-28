@@ -45,6 +45,7 @@ export const SECTION: {
   OPTION_TICKERS: 37;
   TICKER_RECEIPTS: 38;
   POSITIONS_COMPLETE_EXCEPT: 39;
+  TICKER_REFERENCES: 40;
 };
 export const NONE: number;
 /** `wire::ticker_receipt_flag`: last is a trade print, and last itself was reported. */

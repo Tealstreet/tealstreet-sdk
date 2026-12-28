@@ -116,7 +116,7 @@ asserted rules.
 | MARKET | null | caller's trigger_price, value or null | REDUCE_ONLY iff reduce_only, else null | kind MARKET |
 | STOP_LIMIT | value | value (required) | null (reduce-only refused natively) | Conditional |
 | STOP_LOSS_MARKET | null | value (the order's price) | ["REDUCE_ONLY"] | StopLoss |
-| STOP_MARKET | null | value | ["REDUCE_ONLY"] | put-back of an older stop |
+| STOP_MARKET | null | value | ["REDUCE_ONLY"] | StopLoss from engines before TEAL-1158 |
 | TAKE_PROFIT_MARKET | null | value (the order's price) | ["REDUCE_ONLY"] | TakeProfit |
 
 - instruction: "IOC" when an execution price converted the order; otherwise
