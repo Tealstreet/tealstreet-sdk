@@ -718,7 +718,7 @@ async fn how_honors_ip_auth_without_fetching_a_token_and_never_replays_a_lost_wr
 }
 
 /// The tunnel's half is `infra/tradetunnel`: at a token's `exp` it pushes an auth error, and
-/// closes with 1008 when the client does not renew on the same socket, as this one does not.
+/// closes with 1008 when no newer token reaches it on the same socket in time, as here.
 #[tokio::test]
 async fn how_redials_with_a_fresh_token_after_expiry_and_never_replays_a_lost_write() {
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
@@ -732,6 +732,7 @@ async fn how_redials_with_a_fresh_token_after_expiry_and_never_replays_a_lost_wr
             ws.send(Message::text(clock)).await.unwrap();
             let auth = rpc(&mut ws).await;
             assert_eq!(auth.kind, "rpc.auth");
+            let token = auth.token.unwrap();
             let accepted = r#"{"type":"rpc.auth","status":"success"}"#;
             ws.send(Message::text(accepted)).await.unwrap();
             let write = rpc(&mut ws).await;
@@ -752,7 +753,7 @@ async fn how_redials_with_a_fresh_token_after_expiry_and_never_replays_a_lost_wr
                 );
                 ws.send(Message::text(answer)).await.unwrap();
             }
-            seen.push(nonce);
+            seen.push((token, nonce));
             // Nothing else arrives on either connection.
             while let Some(Ok(message)) = ws.next().await {
                 assert!(!matches!(message, Message::Text(_)), "{message:?}");
@@ -760,10 +761,10 @@ async fn how_redials_with_a_fresh_token_after_expiry_and_never_replays_a_lost_wr
         }
         seen
     });
-    let fetched = Arc::new(AtomicUsize::new(0));
-    let count = fetched.clone();
+    let renewals = Arc::new(AtomicUsize::new(0));
+    let current = renewals.clone();
     let provider: ProxyTokenProvider = Arc::new(move || {
-        let token = format!("token-{}", count.fetch_add(1, Ordering::SeqCst));
+        let token = format!("token-{}", current.load(Ordering::SeqCst));
         Box::pin(async move { Ok(token) })
     });
     let mut plan = RoutingPlan::default();
@@ -778,13 +779,15 @@ async fn how_redials_with_a_fresh_token_after_expiry_and_never_replays_a_lost_wr
         next(&mut events).await,
         HostEvent::HttpFailed(RequestId(21), _)
     ));
+    renewals.fetch_add(1, Ordering::SeqCst);
     transport.request(http_request(22, order.into()), send);
     assert_eq!(http_body(&mut events).await, b"{}");
     assert!(events.try_recv().is_err());
     drop(transport);
     let seen = tokio::time::timeout(Duration::from_secs(3), server);
-    assert_eq!(seen.await.unwrap().unwrap(), ["native-21", "native-22"]);
-    assert_eq!(fetched.load(Ordering::SeqCst), 2);
+    let seen = seen.await.unwrap().unwrap();
+    let expected = [("token-0", "native-21"), ("token-1", "native-22")];
+    assert_eq!(seen, expected.map(|(t, n)| (t.to_owned(), n.to_owned())));
 }
 
 #[tokio::test]

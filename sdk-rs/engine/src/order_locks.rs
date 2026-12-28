@@ -121,10 +121,7 @@ fn scope_of(command: &Command, store: &Store) -> Option<(CommandId, Scope)> {
     };
     for id in &mut scope.ids {
         let normalized = native(id);
-        let order = store
-            .order(id)
-            .or_else(|| store.order(normalized))
-            .or_else(|| store.order_by_client_id(id));
+        let order = store.order(id).or_else(|| store.order(normalized));
         if let Some(order) = order {
             scope.symbols.push(order.symbol.clone());
             *id = native(order.parent_id.as_deref().unwrap_or(&order.id)).to_owned();
