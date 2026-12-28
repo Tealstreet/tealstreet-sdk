@@ -7,6 +7,54 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4717 merged with master: ceilings
+
+Merging master `b317ce4cf4` into #4717, last measured on base `1df925b6`. Each cap is master + PR - base, so the PR keeps the
+raise CI measured for it below. Families not listed are master's.
+
+| module | cap base | cap PR | cap master | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| bingx | 2656256 | 2667520 | 2656256 | 2667520 |
+| bitget | 3308544 | 3326976 | 3308544 | 3326976 |
+| bybit | 3061760 | 3080192 | 3061760 | 3080192 |
+| hyperliquid | 2727936 | 2740224 | 2727936 | 2740224 |
+| kraken | 2595840 | 2607104 | 2595840 | 2607104 |
+| kucoinspot | 2926592 | 2942976 | 2927616 | 2944000 |
+| orderly | 2073600 | 2084864 | 2073600 | 2084864 |
+| phemex | 2471936 | 2483200 | 2481152 | 2492416 |
+| woo | 3195904 | 3210240 | 3197952 | 3212288 |
+| combined | 20242432 | 20274176 | 23036928 | 23068672 |
+
+## 2026-12-27 — #4717 raises the Woo and Orderly and Phemex and Hyperliquid and Bingx and Kraken and Bybit and Kucoinspot and Bitget and combined ceilings
+
+feat(engine): report every delivery of a watched ticker and whether its last is a trade (TEAL-750) CI measured `a85d8192` at the sizes below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| woo | [3197762](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056691005) | 3193856 | 3208192 |
+| orderly | [2071569](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690947) | 2071552 | 2082816 |
+| phemex | [2469993](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690939) | 2469888 | 2481152 |
+| hyperliquid | [2726929](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690912) | 2725888 | 2738176 |
+| bingx | [2653346](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690888) | 2653184 | 2664448 |
+| kraken | [2594675](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690816) | 2593792 | 2605056 |
+| bybit | [3067095](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690797) | 3059712 | 3078144 |
+| kucoinspot | [2930639](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690794) | 2924544 | 2940928 |
+| bitget | [3314458](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690710) | 3306496 | 3324928 |
+| combined | [20254832](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690082) | 20234240 | 20265984 |
+
+## 2026-12-28 — #4671 raises the combined ceiling after #4728
+
+The expected size adds two CI figures; it is not a measurement of the merge. Master `5b3024dc21` has the same tree as
+#4728's `8a4919ee67`, measured at [23019195](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52190372287/job/161397472338) B.
+SDK #4671 (TEAL-1205) adds 7,250 B: `c28a214c1a` at [23007758](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52186786397/job/161387315119) B
+over its master `ca78efd16e` at [23000508](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180861878/job/161360870922) B.
+The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
+
+| module | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 23026445 | 23023616 | 23036928 |
+
 ## 2026-12-27 — #4728 raises the combined ceiling
 
 SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
