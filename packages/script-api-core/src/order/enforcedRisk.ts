@@ -2209,7 +2209,8 @@ const walkTrade = (
     return { loss: total, beyondEntries, candidateBeyond, exit: worstExit, beyondUnknown, causes };
   };
   const wide = wholePosition();
-  // With independently stopped held size and a known bracket on every resting fill, every scope closes the trade.
+  // With independently stopped held size and a known bracket on every resting fill, every scope closes the trade. An
+  // opening that brings its own stop is one more such fill, priced as it will read once it rests.
   // The whole-position price bounds each lot, including brackets that close size before the first flat.
   const bracketCoverage =
     wide !== undefined &&
@@ -2220,7 +2221,7 @@ const walkTrade = (
     !worldsUnpriced &&
     variants.length === 0 &&
     lots.length === position.lots.length &&
-    (options.candidateLegs ?? []).length === 0 &&
+    ((options.candidateLegs ?? []).length === 0 || validPrice(options.attachedStop)) &&
     restingEntries.length > 0 &&
     restingEntries.every(
       (leg) =>

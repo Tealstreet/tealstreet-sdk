@@ -2962,7 +2962,8 @@ pub(crate) fn walk_trade(
         })
     };
     let wide = whole_position();
-    // With independently stopped held size and a known bracket on every resting fill, every scope closes the trade.
+    // With independently stopped held size and a known bracket on every resting fill, every scope closes the trade. An
+    // opening that brings its own stop is one more such fill, priced as it will read once it rests.
     let bracket_coverage = wide.as_ref().is_some_and(|wide| {
         wide.beyond_entries == 0
             && !wide.candidate_beyond
@@ -2971,7 +2972,7 @@ pub(crate) fn walk_trade(
             && !worlds_unpriced
             && variants.is_empty()
             && lots.len() == position.lots.len()
-            && candidate_legs.is_empty()
+            && (candidate_legs.is_empty() || valid_price(options.attached_stop))
             && !resting_entries.is_empty()
             && resting_entries.iter().all(|leg| {
                 leg.valid_stop().is_some()
