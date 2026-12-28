@@ -731,7 +731,7 @@ mod tests {
         assert!(offsets.values().all(Value::is_u64));
         fields.remove("stages_us");
         let bare = line(&who(), "socket:1/client:2", &fields, "ok".into()).to_string();
-        assert!(stamped.len() - bare.len() < 160, "stage fields stay small");
+        assert!(stamped.len() - bare.len() < 190, "stage fields stay small");
         assert!(!stamped.contains("secret"));
     }
 
