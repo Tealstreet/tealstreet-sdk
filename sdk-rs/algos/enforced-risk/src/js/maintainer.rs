@@ -346,6 +346,7 @@ fn result_of(result: &Wire) -> Res<Option<SendResult>> {
             may_have_taken_effect: result.get("mayHaveTakenEffect").is_true(),
             fields: FailureFields {
                 venue_code: result.maybe("venueCode")?,
+                unprotected: result.get("unprotected").is_true(),
                 ..FailureFields::default()
             },
         }),
@@ -530,10 +531,6 @@ fn event_wire(event: Event) -> Option<Wire> {
 
 /// TS tightenFailedMessage: the venue's reason after the sentence, without its full stop.
 fn tighten_failed(reason: Param) -> RuntimeMessage {
-    let reason = match reason {
-        Param::Text(text) => Param::Text(text.trim_end_matches('.').to_owned()),
-        other => other,
-    };
     messages::auto_tighten_failed(Param::reason(reason))
 }
 
