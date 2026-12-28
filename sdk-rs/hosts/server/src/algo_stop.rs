@@ -259,6 +259,12 @@ impl OwnOrders {
         }
     }
 
+    /// A grid level still resting as the stop begins.
+    pub(super) fn owe_grid(&self, symbol: &str, opening: OrderSide, id: &str, store: &AlgoStore) {
+        let side = row(store, symbol, id).map_or(opening, |row| row.side);
+        self.0.borrow_mut().owe(symbol, side, id, store);
+    }
+
     /// Two tasks of a stopping chase can cancel one order: the later is refused at once, while
     /// the first still waits for the venue's answer.
     pub(super) async fn cancels_answered(&self) {

@@ -4147,6 +4147,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "ryu-js",
+ "safe-cex-algo-grid",
  "safe-cex-algo-twap",
  "safe-cex-algos",
  "safe-cex-chaser",

@@ -1,5 +1,7 @@
 //! Server-side algos (chaser, TWAP, exec) for one private account: an
 //! `AccountPort` over `AccountHandle`, run on an engine thread's `LocalSet`.
+use safe_cex_algo_grid::StopReason;
+use safe_cex_algo_grid::factory::GridJob;
 use safe_cex_algos::projection::{self, Snapshot};
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoStore, Change, CommandFuture, Registry, Scope};
 use safe_cex_chaser::ActiveChaser;
@@ -114,7 +116,7 @@ pub type Broadcast = Box<dyn Fn(Option<String>) -> Holding + Send>;
 /// `activeTWAPs` row names it, so the page can dedupe the notice exactly.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlgoRef {
-    /// `"chase"` or `"twap"`.
+    /// `"chase"`, `"twap"` or `"grid"`.
     pub kind: &'static str,
     pub id: String,
 }
@@ -187,6 +189,9 @@ pub struct Running {
     pub(crate) algo_snapshots: Mutex<crate::live_algo::Activities>,
     chases: AtomicUsize,
     twaps: AtomicUsize,
+    grids: Mutex<Vec<GridJob>>,
+    /// Why the account is going, for the grids it pauses.
+    grid_stop: OnceLock<crate::accounts::Disposal>,
     /// Bumped whenever an account's count falls, so drained sockets recheck.
     ended: Arc<tokio::sync::watch::Sender<u64>>,
     user: OnceLock<Arc<crate::user_drain::User>>,
@@ -231,6 +236,8 @@ impl Running {
             algo_snapshots: Mutex::default(),
             chases: AtomicUsize::new(0),
             twaps: AtomicUsize::new(0),
+            grids: Mutex::default(),
+            grid_stop: OnceLock::new(),
             ended,
             user: OnceLock::new(),
             work: Mutex::default(),
@@ -408,7 +415,62 @@ impl Running {
     }
 
     pub fn any(&self) -> bool {
-        self.counts() != (0, 0)
+        self.counts() != (0, 0) || self.busy_grids() > 0
+    }
+
+    /// Grids still trading or waiting for an order. A paused one waits for its user.
+    fn busy_grids(&self) -> usize {
+        busy(&self.grids.lock().unwrap())
+    }
+
+    pub(crate) fn refresh_grids(&self, jobs: Vec<GridJob>) {
+        let now = busy(&jobs);
+        let before = std::mem::replace(&mut *self.grids.lock().unwrap(), jobs);
+        if now < busy(&before) {
+            self.ended
+                .send_modify(|ended| *ended = ended.wrapping_add(1));
+        }
+    }
+
+    pub(crate) fn mark_disposal(&self, disposal: crate::accounts::Disposal) {
+        let _ = self.grid_stop.set(disposal);
+    }
+
+    /// Why a stop of this account pauses its grids. The operator's and the user's own changes
+    /// (settings, removal, leaving DELEGATED) all count as a restart (contract, section 9).
+    fn grid_stop_reason(&self) -> StopReason {
+        use crate::accounts::Disposal;
+        match self.grid_stop.get() {
+            Some(Disposal::NoClient48h) => StopReason::NoClient48h,
+            Some(Disposal::ProxyTokenExpired) => StopReason::ProxyTokenExpired,
+            Some(Disposal::Moving) => StopReason::OwnerMoved,
+            _ => StopReason::ServerRestart,
+        }
+    }
+
+    /// Whether the server signs for this account now. The account can change that in place, so
+    /// how it was built (`page_signs`) counts only where no signer was attached.
+    fn server_signs(&self, page_signs: bool) -> bool {
+        match self.resident_authority.get() {
+            Some(authority) => authority().is_some(),
+            None => !page_signs,
+        }
+    }
+
+    /// Set while every grid must be paused: this user or the box drains, or the account went
+    /// back to its browser's signature (contract, section 9).
+    fn grid_drain(&self, page_signs: bool) -> Option<StopReason> {
+        if !self.server_signs(page_signs) {
+            return Some(StopReason::ServerRestart);
+        }
+        let user = self.user.get()?;
+        user.admit().is_err().then(|| {
+            if user.box_draining() {
+                StopReason::ServerRestart
+            } else {
+                StopReason::OwnerMoved
+            }
+        })
     }
 
     pub(crate) fn attach(&self, user: Arc<crate::user_drain::User>) {
@@ -416,7 +478,15 @@ impl Running {
     }
 
     pub(crate) fn jobs(&self) -> (Vec<crate::user_drain::Job>, usize) {
-        let (jobs, pending) = self.work.lock().unwrap().clone();
+        let (mut jobs, mut pending) = self.work.lock().unwrap().clone();
+        for grid in &*self.grids.lock().unwrap() {
+            pending += usize::from(grid.paused && grid.settling);
+            jobs.push(crate::user_drain::Job {
+                kind: "grid",
+                id: grid.id.clone(),
+                parked: grid.paused,
+            });
+        }
         (jobs, pending + self.orders_sent.load(Ordering::Acquire))
     }
 
@@ -480,6 +550,11 @@ impl Running {
                 .send_modify(|ended| *ended = ended.wrapping_add(1));
         }
     }
+}
+
+fn busy(grids: &[GridJob]) -> usize {
+    let busy = |grid: &&GridJob| !grid.paused || grid.settling;
+    grids.iter().filter(busy).count()
 }
 
 impl Default for Running {
@@ -988,7 +1063,7 @@ const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 const _: () =
     assert!((safe_cex_algo_twap::CANCEL_BOUND_MS as u128) < SHUTDOWN_DEADLINE.as_millis());
 
-pub const OPS: [&str; 12] = [
+pub const OPS: [&str; 19] = [
     "chaser:start",
     "chaser:amend",
     "chaser:terminate",
@@ -1001,6 +1076,13 @@ pub const OPS: [&str; 12] = [
     "twap:stop",
     "twap:state",
     "exec",
+    "grid:plan",
+    "grid:state",
+    "grid:start",
+    "grid:update",
+    "grid:pause",
+    "grid:resume",
+    "grid:stop",
 ];
 
 pub(crate) struct Port {
@@ -1040,8 +1122,11 @@ pub(crate) struct Port {
     dispatched_authorities: RefCell<Vec<safe_cex_engine::CommandAuthority>>,
     /// The algos' own orders a stop has yet to see cancelled.
     own_orders: stop::OwnOrders,
+    grid_log: grids::GridLog,
 }
 
+#[path = "algo_grids.rs"]
+mod grids;
 #[path = "algo_stop.rs"]
 mod stop;
 pub(crate) use stop::LeavingPage;
@@ -1182,6 +1267,9 @@ impl AccountPort for Port {
             .observe(op, &data);
         if let Some(tap) = &self.tap {
             tap.observe(op, &data);
+        }
+        if op.starts_with("grid:") {
+            self.grid_log.observe(&self.who, op, &data);
         }
         drop_superseded(&mut self.unheard.borrow_mut(), op, &data);
         if op == "error" {
@@ -1437,6 +1525,7 @@ impl Port {
             tap: None,
             dispatched_authorities: RefCell::default(),
             own_orders: stop::OwnOrders::default(),
+            grid_log: grids::GridLog::default(),
         }
     }
 
@@ -2541,6 +2630,7 @@ pub(crate) async fn run_with_identity(
         #[cfg(test)]
         dispatched_authorities: RefCell::default(),
         own_orders: stop::OwnOrders::default(),
+        grid_log: grids::GridLog::default(),
     });
     let scope = Scope::new();
     let cx = AlgoCx::new(port.clone(), scope.clone());
@@ -2601,7 +2691,15 @@ pub(crate) async fn run_with_identity(
     // Exec's chase/TWAP handoff shares this account's book and TWAP schedule,
     // under the server's trusted account name, never one from the payload.
     // A nuke ends with the venue's cancel-all, scoped as hosted `cancelAllOrders`.
-    let sweep_handle = handle.clone();
+    let grids = grids::Grids::new(
+        port.clone(),
+        tapped(tealstreet_events::v1::AlgoType::Grid),
+        book.clone(),
+        twap.clone(),
+        // Checked at startup; a value that cannot be read never lets a grid start.
+        crate::config::grid_starts_from_env().unwrap_or(false),
+    );
+    let (sweep_handle, nuked_grids) = (handle.clone(), grids.clone());
     let exec = Rc::new(
         safe_cex_exec::native::ExecFactory::with_algos(name.clone(), book.clone(), (*twap).clone())
             .with_cancel_all(Rc::new(move || {
@@ -2613,18 +2711,32 @@ pub(crate) async fn run_with_identity(
                         CancelAllScope::Symbols(placed.symbols())
                     }
                 }
+            }))
+            .with_grids(Rc::new(move |cleanup| {
+                let grids = nuked_grids.clone();
+                Box::pin(async move { grids.stop_for_nuke(&cleanup).await })
             })),
     );
     let registry = Registry::new(vec![
         Box::new(chasers),
         Box::new(twap.clone()),
         Box::new(exec.clone()),
+        Box::new(grids.factory.clone()),
     ]);
+    let refresh_running = || {
+        running.refresh(
+            &book.active_chasers(),
+            &twap.active_twaps(&name),
+            exec.pending_operations() + twap.pending_placements(),
+        );
+        running.refresh_grids(grids.factory.jobs());
+    };
     // On its own task, since `feed.next()` must not be cancelled by a timer. Stopped
     // chases count until their cleanup ends: it may still need a signature.
     {
         let (book, twap, exec, name) = (book.clone(), twap.clone(), exec.clone(), name.clone());
-        let (running, tap) = (running.clone(), tap.clone());
+        let (running, tap, grids) = (running.clone(), tap.clone(), grids.clone());
+        let page_signs = port.page_signs;
         cx.spawn(async move {
             let mut every = tokio::time::interval(RECOUNT_EVERY);
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2636,9 +2748,15 @@ pub(crate) async fn run_with_identity(
                     &twaps,
                     exec.pending_operations() + twap.pending_placements(),
                 );
+                grids.follow_drain(running.grid_drain(page_signs));
+                // A grid can pause or end by its own clock, with no feed change to carry it.
+                grids.publish();
+                running.refresh_grids(grids.factory.jobs());
                 // Starts the resident's epoch, and lists its jobs on every change (§7).
                 if let Some(tap) = &tap {
-                    tap.list(crate::algo_notify::epoch_jobs(&chasers, &twaps));
+                    let mut jobs = crate::algo_notify::epoch_jobs(&chasers, &twaps);
+                    jobs.extend(crate::algo_notify::grid_jobs(&grids.factory.jobs()));
+                    tap.list(jobs);
                 }
             }
         });
@@ -2762,6 +2880,7 @@ pub(crate) async fn run_with_identity(
             }
         }
         handle.store_algos(&book.active_chasers(), &twap.active_twaps(&name));
+        grids.publish();
     };
     let capabilities = handle.capabilities();
     if capabilities.balance_info || capabilities.account_tier {
@@ -2830,7 +2949,10 @@ pub(crate) async fn run_with_identity(
                 }
                 Some(AlgoInput::RouterFence { stopped }) => {
                     // What the fence stops or pauses, read before it acts (§7).
-                    let listed = crate::algo_notify::epoch_jobs(&book.active_chasers(), &twap.active_twaps(&name));
+                    let mut listed = crate::algo_notify::epoch_jobs(&book.active_chasers(), &twap.active_twaps(&name));
+                    let running_grids = crate::algo_notify::grid_jobs(&grids.factory.jobs());
+                    let had_grids = !running_grids.is_empty();
+                    listed.extend(running_grids);
                     if let Some(tap) = &tap { tap.end(); tap.flush_fills(&port.store(), true); }
                     // The fence settles nothing: every live row's outcome is unknown from here.
                     running.algo_snapshots.lock().unwrap().invalidate();
@@ -2841,14 +2963,23 @@ pub(crate) async fn run_with_identity(
                             let _ = registry.dispatch("twap:pause", &serde_json::to_string(id).unwrap(), &cx);
                         }
                     }
+                    // Its new owner may be trading already, so nothing is sent.
+                    grids.factory.freeze(StopReason::OwnerMoved);
                     let paused = twap.active_twaps(&name);
                     running.record_released_twaps(&paused);
                     // No cancellation cleanup: already-dispatched orders may still rest or fill.
                     scope.dispose();
                     let mut kept = Kept::default();
-                    if had_algos {
+                    if had_algos || had_grids {
                         kept.notices.push(Notice {
-                            text: "The server connection expired: chases stopped and TWAPs paused without cancelling existing orders. Check your open orders before restarting them.".into(),
+                            text: format!(
+                                "The server connection expired: {} without cancelling existing orders. Check your open orders before restarting them.",
+                                match (had_algos, had_grids) {
+                                    (true, true) => "chases stopped, and TWAPs and grids paused",
+                                    (false, _) => "grids paused",
+                                    _ => "chases stopped and TWAPs paused",
+                                }
+                            ),
                             algo: None,
                             code: Some(crate::envelope::NoticeCode::ServerFenceAlgosStopped),
                         });
@@ -2859,9 +2990,11 @@ pub(crate) async fn run_with_identity(
                     kept.notices.extend(errors);
                     kept.ends = ends;
                     handle.store_algos(&Vec::<safe_cex_chaser::ActiveChaser>::new(), &paused);
+                    grids.publish();
                     handle.flush_store_frames().await;
                     stopped(kept);
                     running.refresh(&[], &paused, 0);
+                    running.refresh_grids(Vec::new());
                     if let Some(tap) = &tap {
                         tap.epoch_end(tealstreet_events::v1::EpochEnd::Fence, listed);
                     }
@@ -2871,7 +3004,7 @@ pub(crate) async fn run_with_identity(
                 }
                 Some(AlgoInput::Op { op, mut data, origin, twap_owner: captured_owner, action }) => {
                     let audit_refusal = |reason: &str| crate::audit::pre_dispatch_refused(Some(&who.venue), "algo", reason);
-                    if (op.starts_with("twap:") || op == "exec") && captured_owner != twap_owner.snapshot() {
+                    if owner_bound(&op) && captured_owner != twap_owner.snapshot() {
                         let message = "The automated-order request stopped because its account connection changed";
                         if action.is_some() { audit_refusal(message); }
                         port.emit("error", serde_json::json!(message).to_string());
@@ -2894,12 +3027,15 @@ pub(crate) async fn run_with_identity(
                         let change = port.apply(snapshot, Vec::new(), false);
                         port.subscribers.borrow_mut().retain(|tx| tx.send(change.clone()).is_ok());
                     }
+                    if op.starts_with("grid:") {
+                        grids.refresh(&data).await;
+                    }
                     if !running.io_allowed() {
                         if action.is_some() { audit_refusal("io_fenced"); }
                         port.emit("error", crate::user_drain::refusal().to_string());
                         continue;
                     }
-                    if (op.starts_with("twap:") || op == "exec") && captured_owner != twap_owner.snapshot() {
+                    if owner_bound(&op) && captured_owner != twap_owner.snapshot() {
                         let message = "The automated-order request stopped because its account connection changed";
                         if action.is_some() { audit_refusal(message); }
                         port.emit("error", serde_json::json!(message).to_string());
@@ -2929,7 +3065,8 @@ pub(crate) async fn run_with_identity(
                         data = serde_json::to_string(&rows).unwrap();
                     }
                     let resume = (op == "twap:resume").then(|| serde_json::from_str::<String>(&data).ok()).flatten()
-                        .filter(|id| twap.active_twaps(&name).iter().any(|row| row["id"] == id.as_str() && row["status"] == "paused"));
+                        .filter(|id| twap.active_twaps(&name).iter().any(|row| row["id"] == id.as_str() && row["status"] == "paused"))
+                        .or_else(|| (op == "grid:resume").then(|| paused_grid(&grids.factory.jobs(), &data)).flatten());
                     if let Some(id) = &resume && let Some(guard) = running.restores.get()
                         && let Err(error) = guard.reserve_resume(id, epoch) {
                         if action.is_some() { audit_refusal("restore_refused"); }
@@ -2945,8 +3082,12 @@ pub(crate) async fn run_with_identity(
                             let command_port = Rc::new(GuardedActionPort { port: port.clone(), guard: guard.clone(), keep_partial_effects: true });
                             Some(exec.handle_guarded(&data, &cx, command_port,
                                 Rc::new(move || guard.exec_fence())))
+                        } else if let Some(refused) = op.starts_with("grid:").then(|| grids.refusal(&op)).flatten() {
+                            Some(Err(refused.to_owned()))
+                        } else if op == "grid:plan" {
+                            Some(grids.plan(&data))
                         } else { registry.dispatch(&op, &data, &cx) };
-                        running.refresh(&book.active_chasers(), &twap.active_twaps(&name), exec.pending_operations() + twap.pending_placements());
+                        refresh_running();
                         result
                     };
                     let client_stop = tap.as_ref().filter(|_| matches!(op.as_str(), "twap:stop" | "twap:cleanup"))
@@ -2958,7 +3099,7 @@ pub(crate) async fn run_with_identity(
                         if let Some(user) = running.user.get() {
                             match user.admit() {
                                 // Admission can wait: re-check the owner after it, right before dispatch.
-                                Ok(_admission) if (op.starts_with("twap:") || op == "exec") && captured_owner != twap_owner.snapshot() => {
+                                Ok(_admission) if owner_bound(&op) && captured_owner != twap_owner.snapshot() => {
                                     let message = "The automated-order request stopped because its account connection changed";
                                     if action.is_some() { audit_refusal(message); }
                                     port.emit("error", serde_json::json!(message).to_string());
@@ -2980,7 +3121,8 @@ pub(crate) async fn run_with_identity(
                     } else { dispatch() };
                     if matches!(dispatched, Some(Ok(()))) && running.restore_epoch() == epoch
                         && let Some(id) = &resume && let Some(guard) = running.restores.get()
-                        && twap.active_twaps(&name).iter().any(|row| row["id"] == id.as_str() && row["status"] == "running") {
+                        && (twap.active_twaps(&name).iter().any(|row| row["id"] == id.as_str() && row["status"] == "running")
+                            || grids.factory.jobs().iter().any(|job| job.id == *id && !job.paused)) {
                         guard.acknowledge_resume(id, epoch);
                     }
                     if let Some((tap, id)) = &client_stop && !matches!(dispatched, Some(Ok(()))) {
@@ -2996,6 +3138,9 @@ pub(crate) async fn run_with_identity(
                     // An option refusal at start (TEAL-426) also started nothing.
                     let amend_refusal = match &dispatched {
                         Some(Err(error)) if matches!(op.as_str(), "chaser:amend" | "twap:amend")
+                            // A grid op checks everything before it sends anything; only a
+                            // restore can refuse one row and take another.
+                            || op.starts_with("grid:") && op != "grid:state"
                             || is_option_start_refusal(&op, &data, error) => Some(error.clone()),
                         _ => None,
                     };
@@ -3062,7 +3207,7 @@ pub(crate) async fn run_with_identity(
                                 .map_err(|_| "The chase wasn't started".to_owned())
                                 .and_then(|options| book.start(options));
                             // Listed as running under the same admission.
-                            running.refresh(&book.active_chasers(), &twap.active_twaps(&name), exec.pending_operations() + twap.pending_placements());
+                            refresh_running();
                             drop((key, admission));
                             let mut fields = audit;
                             fields.insert("op".into(), "chaser:start".into());
@@ -3169,7 +3314,7 @@ pub(crate) async fn run_with_identity(
                         }
                         },
                     };
-                    running.refresh(&book.active_chasers(), &twap.active_twaps(&name), exec.pending_operations() + twap.pending_placements());
+                    refresh_running();
                     drop(admission);
                     let (port, name, who) = (port.clone(), name.clone(), who.clone());
                     let action_started = action.is_some();
@@ -3188,7 +3333,7 @@ pub(crate) async fn run_with_identity(
                             // Every leg was accepted; the result names the algos stopped first.
                             Ok(done) => {
                                 let mut result = serde_json::json!({"stoppedChasers": done["stoppedChasers"], "stoppedTwaps": done["stoppedTwaps"]});
-                                for field in ["placedSymbols", "warning"] {
+                                for field in ["stoppedGrids", "placedSymbols", "warning"] {
                                     if let Some(value) = done.get(field) {
                                         result[field] = value.clone();
                                     }
@@ -3265,6 +3410,9 @@ pub(crate) async fn run_with_identity(
     };
     let reason = reason.as_str();
     let (chasers, twaps) = (book.active_chasers(), twap.active_twaps(&name));
+    let (grid_jobs, grid_reason) = (grids.factory.jobs(), running.grid_stop_reason());
+    let mut listed = crate::algo_notify::epoch_jobs(&chasers, &twaps);
+    listed.extend(crate::algo_notify::grid_jobs(&grid_jobs));
     // The epoch's end lists what was running where the host took the stop (§7).
     let epoch_end = (
         if server_stopped.is_some() {
@@ -3274,12 +3422,26 @@ pub(crate) async fn run_with_identity(
         } else {
             tealstreet_events::v1::EpochEnd::Stop
         },
-        crate::algo_notify::epoch_jobs(&chasers, &twaps),
+        listed,
     );
     running.record_released_twaps(&twaps);
     let leaving = disposing.then(|| running.take_leaving()).flatten();
     if leaving.is_some() {
         port.own_orders.begin_stop(&chasers, &twaps, &port.store());
+        let sides: HashMap<_, _> = grid_jobs
+            .iter()
+            .map(|job| (job.symbol.as_str(), grids::opening_side(job.side)))
+            .collect();
+        for (symbol, id) in grids.factory.resting() {
+            // One the venue never named is owed by its placement.
+            if let Some(id) = id {
+                let side = sides[symbol.as_str()];
+                port.own_orders.owe_grid(&symbol, side, &id, &port.store());
+            }
+        }
+    }
+    if let Some(tap) = &tap {
+        tap.grids_stopped(&grid_jobs, if disposing { Some(grid_reason) } else { None });
     }
     if let Some(queued) = server_stopped {
         if let Some(tap) = &tap {
@@ -3290,7 +3452,11 @@ pub(crate) async fn run_with_identity(
     if !disposing && let Some(tap) = &tap {
         tap.feed_failed(&chasers, &twaps);
     }
-    let stop_notices = |may_rest| stop_notices(&chasers, &twaps, &port.store(), reason, may_rest);
+    let stop_notices = |may_rest| {
+        let mut notices = stop_notices(&chasers, &twaps, &port.store(), reason, may_rest);
+        notices.extend(grids::notices(&grid_jobs, reason, may_rest));
+        notices
+    };
     let (stopped_notices, unsettled_notices) = (stop_notices(false), stop_notices(true));
     // Kept for the next init only when no browser is there to be sent them.
     let unheard_notices = || port.take_unheard_for_dispose();
@@ -3313,9 +3479,16 @@ pub(crate) async fn run_with_identity(
     }
     twap.terminate_all();
     let errors_before = port.errors.get();
+    let grids_settled = Cell::new(true);
     let settling = async {
-        twap.placements_settled().await;
-        book.shutdown(reason).await;
+        // One window for the whole account: the grids' cancels go out beside the chases'.
+        tokio::join!(
+            async {
+                twap.placements_settled().await;
+                book.shutdown(reason).await;
+            },
+            async { grids_settled.set(grids.factory.shutdown(grid_reason).await) },
+        );
         if running.draining() {
             running.sent_orders_settled().await;
         }
@@ -3393,11 +3566,24 @@ pub(crate) async fn run_with_identity(
             }
         }
     }
+    if !deadline_passed && !grids_settled.get() && stopped.is_none() {
+        for notice in grids::notices(&grid_jobs, reason, true) {
+            (port.broadcast)(Some(notice.frame(&name)));
+        }
+    }
+    // The client restores from this, so it goes out before the engine ends.
+    if !grid_jobs.is_empty() {
+        grids.publish();
+        handle.flush_store_frames().await;
+    }
     crate::audit::log(
         &who,
         reason,
         &crate::audit::algo_op("terminateAll", "{}"),
-        shutdown_result(deadline_passed, port.errors.get() != errors_before),
+        shutdown_result(
+            deadline_passed,
+            !grids_settled.get() || port.errors.get() != errors_before,
+        ),
     );
     // Its cancels can fail too, with no browser to tell: a fuller notice replaces the first.
     if let Some(stopped) = &stopped {
@@ -3412,6 +3598,7 @@ pub(crate) async fn run_with_identity(
     handle.leave(feed.client());
     *running.work.lock().unwrap() = (Vec::new(), 0);
     running.set(0, 0);
+    running.refresh_grids(Vec::new());
     if !disposing {
         crate::state::Log::warn(&format!(
             "{name}: algo feed ended; algos stopped, the account keeps running"
@@ -3549,9 +3736,26 @@ fn nuke_audit(mode: &str, outcome: &Result<Value, Value>) -> Value {
     }
 }
 
-/// A chase's or TWAP's own end: without it a page reads the vanished row as lost.
+/// A chase's, TWAP's or grid's own end: without it a page reads the vanished row as lost.
 fn is_algo_end(op: &str) -> bool {
-    matches!(op, "chaser:complete" | "twap:complete")
+    matches!(op, "chaser:complete" | "twap:complete" | "grid:complete")
+}
+
+/// An op that acts for the user who sent it, and is dropped once the account is another's.
+fn owner_bound(op: &str) -> bool {
+    op.starts_with("twap:") || op.starts_with("grid:") || op == "exec"
+}
+
+/// The paused grid a `grid:resume` names.
+fn paused_grid(jobs: &[GridJob], data: &str) -> Option<String> {
+    let data: Value = serde_json::from_str(data).ok()?;
+    let id = data["id"].as_str()?;
+    let paused = jobs.iter().any(|job| job.id == id && job.paused);
+    paused.then(|| id.to_owned())
+}
+
+fn order_ended(order: &safe_cex_engine::model::Order) -> bool {
+    matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
 }
 
 fn error_kind(kind: &str) -> Option<ErrorKind> {
@@ -4166,6 +4370,7 @@ mod tests {
                     tap: None,
                     dispatched_authorities: RefCell::default(),
                     own_orders: stop::OwnOrders::default(),
+                    grid_log: grids::GridLog::default(),
                 };
                 let place = |command| Command::PlaceOrders {
                     command,

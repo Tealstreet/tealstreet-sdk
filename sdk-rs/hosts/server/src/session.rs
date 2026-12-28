@@ -2693,13 +2693,15 @@ impl Session {
                             | "twap:start"
                             | "twap:amend"
                             | "twap:resume"
-                    ) || op == "twap:state"
-                        && msg.data.as_array().is_some_and(|rows| {
-                            rows.iter().any(|row| {
-                                serde_json::from_value::<PersistedTwap>(row.clone())
-                                    .is_ok_and(|entry| entry.state.status == TwapStatus::Running)
-                            })
-                        })) =>
+                    ) || op.starts_with("grid:")
+                        || op == "twap:state"
+                            && msg.data.as_array().is_some_and(|rows| {
+                                rows.iter().any(|row| {
+                                    serde_json::from_value::<PersistedTwap>(row.clone()).is_ok_and(
+                                        |entry| entry.state.status == TwapStatus::Running,
+                                    )
+                                })
+                            })) =>
             {
                 let message = format!(
                     "DelegatedActionUnavailable: DELEGATED {op} is unavailable; only place and reduce-only close are enabled"
