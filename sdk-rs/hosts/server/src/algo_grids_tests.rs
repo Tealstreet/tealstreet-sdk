@@ -539,6 +539,19 @@ async fn an_opening_chase_on_the_market_refuses_a_start() {
     .await;
 }
 
+#[test]
+fn the_operator_switch_refuses_a_start_before_anything_else() {
+    let refusal = |starts, chase, twap| start_refusal(starts, chase, twap, SYMBOL);
+    assert_eq!(refusal(true, false, false), None);
+    let off = refusal(false, false, false).unwrap();
+    assert!(off.contains("switched off"), "{off}");
+    assert_eq!(refusal(false, true, true), Some(off));
+    assert_eq!(
+        refusal(true, true, true).unwrap(),
+        "Stop the TWAP on BTC first"
+    );
+}
+
 #[tokio::test]
 async fn a_disposal_cancels_the_levels_and_leaves_a_paused_grid_to_restore() {
     run(async {

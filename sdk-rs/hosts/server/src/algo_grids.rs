@@ -274,9 +274,6 @@ impl GridHost for Host {
     }
 
     fn refuses_start(&self, symbol: &str) -> Option<String> {
-        if !self.starts {
-            return Some("Starting grids is switched off for now. Try again later.".into());
-        }
         // One that only reduces can't add to what the grid holds.
         let chase = self
             .book
@@ -288,13 +285,20 @@ impl GridHost for Host {
             .active_twaps(&self.port.name)
             .iter()
             .any(|twap| twap["activeMarket"]["symbol"] == symbol && twap["reduceOnly"] != true);
-        let other = match (chase, twap) {
-            (_, true) => "TWAP",
-            (true, _) => "chase",
-            _ => return None,
-        };
-        Some(format!("Stop the {other} on {symbol} first"))
+        start_refusal(self.starts, chase, twap, symbol)
     }
+}
+
+fn start_refusal(starts: bool, chase: bool, twap: bool, symbol: &str) -> Option<String> {
+    if !starts {
+        return Some("Starting grids is switched off for now. Try again later.".into());
+    }
+    let other = match (chase, twap) {
+        (_, true) => "TWAP",
+        (true, _) => "chase",
+        _ => return None,
+    };
+    Some(format!("Stop the {other} on {symbol} first"))
 }
 
 /// Half the initial margin at the market's highest leverage, as Hyperliquid sets it. Large
