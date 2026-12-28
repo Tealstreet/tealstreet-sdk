@@ -97,6 +97,9 @@ export function resolveConstruction(venue: string, optionsJson: string): string;
  * 'settingsMoved' | 'failed'}` | `{op:'resolve', id, result}` | `{op:'onAccount'}` (the view changed) |
  * `{op:'tick'}`.
  *
+ * The host must call `resetSymbol` after a reconnect or a wake, and pass `observe` a price only when the
+ * ticker receipt says the last is a current trade (`lastIsTrade`, and `lastReported` once since the reset).
+ *
  * `result` of a sent step: `{kind:'placed', orderIds, sent, filled?}` | `{kind:'chaseStarted', job, sent?}` |
  * `{kind:'ended', filled, reason?, unprotected?}` (`unprotected`: the filled size left with no stop) |
  * `{kind:'kept', filled, reason?}` (answers a cancel: the limit stays, its filled part's stop unconfirmed) |
