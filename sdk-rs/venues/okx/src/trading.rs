@@ -8,6 +8,7 @@ use safe_cex_engine::classify::{
 use safe_cex_engine::error::{ErrorCause, GONE_ORDER_TEXT, closed_unconfirmed};
 use safe_cex_engine::log::Level;
 use safe_cex_engine::model::*;
+use safe_cex_engine::protective_amend::{attached_leg_refusal, fresh_reference};
 use safe_cex_engine::request_context::plan::{SerialCall, SerialPolicy, Slot};
 use safe_cex_engine::request_context::{
     Context, Credential, HttpOwnerRetirement, Operation, Plan, Policy, Preflight, PreflightPolicy,
@@ -1423,7 +1424,32 @@ impl Okx {
                 .market(&o.symbol)
                 .ok_or_else(|| format!("Market {} not found on OKX", o.symbol))?;
             if self.is_spot() {
+                // Its only legs are a standalone OCO's, which close the order's own side.
                 crate::spot::validate_order(o, m)?;
+            } else if o.stop_loss.is_some() || o.take_profit.is_some() {
+                // The legs go out after the entry, so OKX would refuse one with the position open.
+                let sent = |price: Option<f64>| {
+                    price
+                        .filter(|price| *price != 0.0)
+                        .map(|price| adjusted(price, m.precision.price, false))
+                        .transpose()
+                };
+                let as_sent = PlaceOrderOpts {
+                    price: sent(o.price)?,
+                    stop_loss: sent(o.stop_loss)?,
+                    take_profit: sent(o.take_profit)?,
+                    ..o.clone()
+                };
+                let reference = |source| {
+                    self.price_delivered(&m.id, source)
+                        .then(|| fresh_reference(cx.store, &o.symbol, source, cx.now))
+                        .flatten()
+                };
+                if let Some(reason) =
+                    attached_leg_refusal(&as_sent, (SL_TRIGGER, TP_TRIGGER), reference)
+                {
+                    return Err(reason);
+                }
             }
             if let Some(id) = &o.client_order_id {
                 // A caller ID shaped as a bracket link would cascade to foreign legs.
@@ -2091,12 +2117,13 @@ impl Okx {
                     p.sl_ord_px = Some(execution);
                     p.sl_trigger_px_type = Some(trigger_name(
                         o.sl_trigger_type
-                            .or((!self.is_spot()).then_some(StopTriggerType::MarkPrice)),
+                            .or((!self.is_spot()).then_some(SL_TRIGGER)),
                     ));
                 } else {
                     p.tp_trigger_px = Some(price);
                     p.tp_ord_px = Some(execution);
-                    p.tp_trigger_px_type = Some(trigger_name(o.tp_trigger_type));
+                    p.tp_trigger_px_type =
+                        Some(trigger_name(o.tp_trigger_type.or(Some(TP_TRIGGER))));
                 }
             }
             OrderType::TrailingStopLoss => {
@@ -5336,6 +5363,10 @@ pub(crate) fn native_id(id: &str) -> &str {
         .or_else(|| id.strip_suffix("_tsl"))
         .unwrap_or(id)
 }
+/// What an unnamed stop or take profit triggers on.
+const SL_TRIGGER: StopTriggerType = StopTriggerType::MarkPrice;
+const TP_TRIGGER: StopTriggerType = StopTriggerType::LastPrice;
+
 fn trigger_name(value: Option<StopTriggerType>) -> &'static str {
     match value {
         Some(StopTriggerType::MarkPrice) => "mark",

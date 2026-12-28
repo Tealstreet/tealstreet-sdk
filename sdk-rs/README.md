@@ -593,8 +593,32 @@ A host that sets `ExchangeOptions.confirmPlacements` has `RustEngineExchange` ho
 placement's result for those decisions (`placementConfirmation.ts`), up to 5 seconds. It
 first waits up to 3 seconds for `orders.stream_live`, because a decision made before the
 stream subscribes is never sent again; the order is sent either way. A refusal overrides an
-earlier acceptance unless part of the order filled, and the list gives how long an unfilled
-order must stay accepted on venues that show an order as open and then cancel it.
+earlier acceptance unless part of the order filled. A fill counts as an acceptance, because
+Paradex reports none for an order first seen open and partly filled; a stop's or take profit's
+fill doesn't end the wait. The list gives how long an unfilled order must stay accepted on
+venues that show an order as open and then cancel it. A stop or take profit is refused even
+when part of it filled, since the rest of the position has none.
+
+A frame-fed page engine (Local and Cosigned) has no order stream of its own, so it takes the
+decisions its account's source engine relays as `engine-event` (TEAL-1283). `CONFIRMED_ON_PAGE`
+in that file lists the venues this is on for: Paradex. It needs no host option and no extra
+request. The source must be a build that emits `order.accepted`: with an older exchange server
+every good placement reads as unknown after 5 seconds, so roll the servers before the page.
+
+TWAP slices, chase orders and DELEGATED placements are sent from Rust, where that file cannot
+run, so `safe_cex_algos::decisions` holds them by the same rules and the same 5 seconds
+(TEAL-1287), on Paradex. An algo places through `AlgoCx::place`; a DELEGATED client's answer is
+held in the server's `session/late_decisions.rs`, which also drops the separate error for a
+refusal the receipt tells; one for an order that filled in part is still sent. Another order's
+refusal goes out at once, or, while a placement is still unanswered and so could be its own, with
+that answer or after 5 seconds. A batch that failed part-way also waits, for the orders that got
+through. An automation's orders are independent, so all are sent first and then share one wait
+(`run_automation_orders`). Audit lines of all of these record the decided result. A slice refused
+late counts as not traded, one never decided halts the TWAP as unknown, and a chase stops with the
+venue's reason or prices a post-only refusal again. Exec's own orders and Auto SL's writes do not
+wait. Change both files together: both test suites read
+`algos/runtime/tests/fixtures/placement-decisions.json`. The Cargo feature `late-decisions` keeps
+the code out of every other venue's WASM.
 
 It applies only to venues in that file's list: Paradex, ApeX, KuCoin, MEXC, BloFin and
 Lighter. Add one only when its stream is known to decide every order: elsewhere a good
@@ -706,6 +730,32 @@ Edits and stop moves that cancel first are never held: they settle their own can
 fails for another reason ends at once without reads, so the venue must record its gone rows as
 Unknown (`closed_unconfirmed`), never as applied. Wired: AsterDEX, Binance, BingX, Bitget, Bitunix,
 BloFin, Bybit, Kraken futures, OKX, Paradex and Phemex. Hyperliquid has its own read (`trading/cancel_check.rs`) with the same words.
+
+## Cancelling several orders at once (TEAL-1306)
+
+A venue with the engine feature `cancel-split` that answers `Venue::splits_cancels` gets a
+cancel of several orders in parts (`engine/src/cancel_split.rs`), one after another under the
+same command ID. The caller still hears one terminal, with every order's result in its own order.
+
+- Every order that can still be cancelled gets its cancel. An order missing from the open orders
+  list, or refused by the exchange, stops no other. A row a list read dropped still counts as
+  known through its kept copy (`Store::last_known_order`).
+- A rate limit, a login, key or signing problem, or no answer from the exchange stops the rest:
+  those orders are `notSent`. An unknown cancel is never sent again.
+- The whole request is `unknown` when one order can't be proven, `notSent` when nothing was sent,
+  and has no outcome when each order's end is proven but they differ.
+- `Venue::cancel_group` says which orders may share one request. The default sends each alone; an
+  entry and its own stop-loss and take-profit always stay together.
+- With `gone-orders`, a part that found an order already gone ends only with that order's proof (see
+  the section above): at most 5 s, or the caller's own deadline if sooner. The next part waits for it,
+  and the command keeps its ID, caller wait and send authority meanwhile. A filled order beside a
+  cancelled one is a proven difference, so the whole has no outcome there. An attached leg without
+  an order of its own is unknown when its entry was not proven cancelled.
+- Each part is admitted like a command of its own and needs the host's send authority again (TEAL-872). A
+  host that takes it back between two parts leaves the rest `notSent`.
+
+Only a venue that refuses with `notSent` before anything went out may turn it on: a part refused
+that way is tried again order by order. Bybit and Derive have it.
 
 ## Stop sizes that round to zero (TEAL-1165)
 

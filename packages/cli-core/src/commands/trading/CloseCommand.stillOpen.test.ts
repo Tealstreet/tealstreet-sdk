@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { executeCommand } from '../CommandExecutor';
 
 const market = (symbol: string) => ({
-  reduceOnlyMarket: false,
+  reduceOnlyMarket: true,
   symbol,
   id: symbol,
   base: symbol.slice(0, -4),
@@ -52,9 +52,11 @@ const fixture = ({
   loaded = { positions: true, positionsComplete: true } as Record<string, boolean>,
   /** The store learns of a fill only when the command synchronizes it. */
   lag = false,
+  /** Its markets take no reduce-only order, so a close is a plain one. */
+  plain = false,
 } = {}) => {
   const store = {
-    markets: ['XLMUSDT', 'ADAUSDT'].map(market),
+    markets: ['XLMUSDT', 'ADAUSDT'].map((symbol) => ({ ...market(symbol), reduceOnlyMarket: !plain })),
     tickers: ['XLMUSDT', 'ADAUSDT'].map((symbol) => ({ symbol, last: 0.12, mark: 0.12 })),
     orders,
     positions,
@@ -348,6 +350,79 @@ describe('close claims success only when the position is gone', () => {
       const { run, placeOrder } = fixture({ positions: [oneway], loaded, read: () => answer([long('XLMUSDT', 40)]) });
       await run(command);
       expect(placeOrder).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ amount: 20 }));
+    });
+
+    // Past the position's size a plain order opens the other side.
+    describe('where a close is a plain order', () => {
+      const stale = { positions: [oneway], loaded, plain: true };
+
+      it.each(['close', 'close long', 'close 100%', 'close all', 'close longs'])(
+        '%s is sized from a read first',
+        async (command) => {
+          let reads = 0;
+          const read = () => answer(reads++ === 0 ? [{ ...oneway, contracts: 40 }] : []);
+          const { run, placeOrder } = fixture({ ...stale, read });
+          expect((await run(command)).result.success).toBe(true);
+          expect(placeOrder).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ amount: 40 }));
+        },
+      );
+
+      it.each([
+        ['close', 'No open position on XLMUSDT'],
+        ['close long', 'No open long position on XLMUSDT'],
+        ['close all', 'No open positions'],
+      ])('%s sends nothing once the exchange has it closed', async (command, said) => {
+        const { run, placeOrder } = fixture({ ...stale, read: () => answer([]) });
+        expect(await run(command)).toMatchObject({ result: { success: true }, printed: said });
+        expect(placeOrder).not.toHaveBeenCalled();
+      });
+
+      it.each(['close', 'close 50%', 'close all', 'close all 50%'])(
+        '%s sends nothing once the position is on the other side',
+        async (command) => {
+          const { run, placeOrder } = fixture({ ...stale, read: () => answer([short]) });
+          expect((await run(command)).result).toMatchObject({
+            success: false,
+            error: expect.stringContaining('Your XLMUSDT position is now short, so the close wasn’t sent.'),
+            errorDetails: { outcome: 'notSent' },
+          });
+          expect(placeOrder).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each(
+        ['close', 'close long', 'close 50%', 'close all', 'close all 50%'].flatMap((command) => [
+          [command, 'fails', () => Promise.reject(new Error('down')), 'down.'] as const,
+          [command, 'hangs', () => new Promise(() => undefined), 'the exchange didn’t answer in time.'] as const,
+          [command, 'has another shape', () => ({}), 'Invalid positions read result.'] as const,
+          [
+            command,
+            'leaves it out',
+            () => ({ skipped: ['XLMUSDT'], open: [] }),
+            'the exchange’s answer left it out.',
+          ] as const,
+        ]),
+      )('%s is not sent, and says why, when the read %s', async (command, _, read, cause) => {
+        const { run, placeOrder } = fixture({ ...stale, read });
+        const { result, printed } = await run(command);
+        expect(`${result.error}${printed}`).toContain(
+          `Couldn’t read your XLMUSDT position, so the close wasn’t sent: ${cause}`,
+        );
+        // A sweep whose list left a symbol out can't say nothing else is open.
+        const others = cause.includes('left it out') && command.includes('all');
+        expect(result).toMatchObject({ success: false, errorDetails: { outcome: others ? 'unknown' : 'notSent' } });
+        expect(placeOrder).not.toHaveBeenCalled();
+      });
+
+      it('sends at once from a current list, and where the exchange has no such read', async () => {
+        const down = () => Promise.reject(new Error('down'));
+        const current = { positions: true, positionsComplete: true };
+        for (const options of [{ ...stale, loaded: current, read: down }, stale]) {
+          const { run, placeOrder } = fixture(options);
+          await run('close');
+          expect(placeOrder).toHaveBeenCalledOnce();
+        }
+      });
     });
   });
 

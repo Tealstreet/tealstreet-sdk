@@ -20,6 +20,9 @@ const TOO_SMALL: &str = "Order must have minimum value of $10.";
 pub(super) const NOT_REACHED: &str =
     "was not cancelled, because cancelling the other orders failed. Try it again.";
 
+/// Starts the text of an entry's own unconfirmed cancel, which also says what its filled part has.
+pub(super) const CANCEL_UNCONFIRMED: &str = "Cancelling your ";
+
 /// What a cancel reads before and after it is sent.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CoverRead {
@@ -69,7 +72,8 @@ struct Filled {
     /// Sized stops at least as near that already stand on this side.
     standing: f64,
     size: f64,
-    /// The separate stop's client ID, once it is sent.
+    /// The separate stop's client ID, once it is sent. `None` after that when the part was too
+    /// small for one.
     placed: Option<String>,
 }
 impl Filled {
@@ -78,6 +82,10 @@ impl Filled {
     }
     fn named(&self) -> String {
         entry_text(&self.entry)
+    }
+    /// Another stop already covers the rest of what filled.
+    fn is_partly_covered(&self) -> bool {
+        self.size < self.filled * (1. - 1e-9)
     }
 }
 
@@ -347,7 +355,13 @@ impl Hyperliquid {
             }
             // The stop for the late fills was accepted.
             Stage::Topping | Stage::Next | Stage::Dropping | Stage::Clearing | Stage::Closing => {
-                cover.now = None;
+                if let Some(filled) = cover.now.take()
+                    && cover.stage == Stage::Topping
+                    && filled.placed.is_none()
+                {
+                    let text = cancelled_text(&filled, &covered(&filled));
+                    cx.notice(Level::Info, code::ORDER_PARTIALLY_FILLED, text);
+                }
                 cover.gone = false;
                 cover.stage = Stage::Next;
                 let Some(mut filled) = cover.filled.pop_front() else {
@@ -363,6 +377,10 @@ impl Hyperliquid {
                     self.finish_trade(cx, Err(error));
                     return true;
                 };
+                if too_small(cx.store, &filled, filled.size) {
+                    job.steps.push_back(cover.clear_bare(cx.store, filled));
+                    return false;
+                }
                 match mint_cloid(cx) {
                     Ok(minted) => {
                         let cloid = keep_namespace(filled.tag.as_deref(), minted);
@@ -516,15 +534,14 @@ impl Hyperliquid {
                 both_stops(&filled)
             } else {
                 format!(
-                    "Your {} {}. A separate stop at {} covers the {} that had filled, but Hyperliquid did not confirm whether more filled. Check your position and its stop.",
+                    "Your {} {}. {}, but Hyperliquid did not confirm whether more filled. Check your position and its stop.",
                     filled.named(),
                     if gone {
                         "was already closed when the cancel arrived"
                     } else {
                         "was cancelled"
                     },
-                    filled.stop,
-                    filled.filled
+                    so_far(&filled)
                 )
             };
             cover.stage = Stage::Next;
@@ -867,7 +884,12 @@ impl Hyperliquid {
             let dex = self.dex_of(cx, &entry.symbol).to_owned();
             let sizes = Some((total, entry.amount));
             self.entry_ended_first(already_filled(&entry.symbol, sizes));
-            self.read_cover(cx, CoverRead::Orders(dex));
+            if self.cover().is_some_and(|cover| cover.is_bare()) {
+                self.end_cover_read(cx);
+                self.release_trade_builder(cx);
+            } else {
+                self.read_cover(cx, CoverRead::Orders(dex));
+            }
             return;
         }
         self.end_cover_read(cx);
@@ -878,9 +900,36 @@ impl Hyperliquid {
             .store
             .market(&filled.entry.symbol)
             .map_or(0., |market| market.precision.amount);
-        let missed = partial_fill::lot_floor((total - filled.filled).max(0.), step);
+        let mut missed = partial_fill::lot_floor((total - filled.filled).max(0.), step);
         cover.stage = Stage::Next;
-        if missed > 0. {
+        let bare = filled.placed.is_none();
+        // With nothing more filled, what made the part too small still stands.
+        let same = missed <= 0.;
+        if bare {
+            // Nothing covers the first part either, so one stop is for both.
+            missed = partial_fill::lot_floor(filled.size + missed, step);
+            filled.filled = partial_fill::lot_floor(total, step);
+            filled.size = missed;
+        }
+        let mut covers = "the filled part".to_owned();
+        if bare && (same || too_small(cx.store, filled, missed)) {
+            let what = if filled.is_partly_covered() {
+                format!("{missed} of it")
+            } else {
+                "That".into()
+            };
+            let none = format!("{what} is too small for a stop on Hyperliquid, so it has no stop.");
+            warn(cx, cancelled_text(filled, &none));
+        } else if missed > 0. && too_small(cx.store, filled, missed) {
+            covers = format!("{} of it", filled.size);
+            warn(
+                cx,
+                format!(
+                    "Your {} filled {missed} more while it was being cancelled. That is too small for a stop on Hyperliquid, so it has no stop.",
+                    filled.named()
+                ),
+            );
+        } else if missed > 0. {
             match mint_cloid(cx) {
                 Ok(minted) => {
                     let cloid = keep_namespace(filled.tag.as_deref(), minted);
@@ -892,15 +941,18 @@ impl Hyperliquid {
                 Err(_) => warn(cx, late_fill_bare(filled, missed)),
             }
         }
+        // Told already, or once its stop is answered.
+        if bare {
+            self.release_trade_builder(cx);
+            return;
+        }
         let mut text = format!(
-            "Your {} was cancelled after {total} filled. A separate stop at {} covers the filled part.",
+            "Your {} was cancelled after {total} filled. A separate stop at {} covers {covers}.",
             filled.named(),
             filled.stop
         );
         if filled.take_profit {
-            text.push_str(
-                " Its take profit was cancelled with the order, so add one if you still want it.",
-            );
+            text.push_str(TAKE_PROFIT_GONE);
         }
         cx.notice(Level::Info, code::ORDER_PARTIALLY_FILLED, text);
         self.release_trade_builder(cx);
@@ -958,10 +1010,9 @@ impl Hyperliquid {
             Stage::Judging | Stage::Next | Stage::Clearing | Stage::Closing => {
                 if let Some(filled) = cover.now.take() {
                     error.message = format!(
-                        "Cancelling your {} wasn’t confirmed, so it may still be open. A separate stop at {} covers the {} that had filled. {words}",
+                        "{CANCEL_UNCONFIRMED}{} wasn’t confirmed, so it may still be open. {}. {words}",
                         filled.named(),
-                        filled.stop,
-                        filled.filled
+                        so_far(&filled)
                     );
                     error.outcome = Some(Outcome::Unknown);
                     error.presents = true;
@@ -989,21 +1040,7 @@ impl Hyperliquid {
             Stage::Placing if definite => {
                 let filled = cover.now.take()?;
                 if custody::table_message(&words) == TOO_SMALL {
-                    let entry = cx
-                        .store
-                        .order(&filled.entry.id)
-                        .unwrap_or(&filled.entry)
-                        .clone();
-                    warn(
-                        cx,
-                        format!(
-                            "Cancelling your {}. The {} that filled is too small for a stop on Hyperliquid, so it has no stop.",
-                            filled.named(),
-                            filled.filled
-                        ),
-                    );
-                    cover.stage = Stage::Next;
-                    job.steps.push_back(Step::Cancel(vec![entry]));
+                    job.steps.push_back(cover.clear_bare(cx.store, filled));
                 } else {
                     let reason = if error.outcome == Some(Outcome::NotSent) {
                         format!("a separate stop for that part could not be sent ({words})")
@@ -1060,6 +1097,19 @@ impl Hyperliquid {
 }
 
 impl Cover {
+    /// Cancels an entry whose filled part is too small for a stop. Its end is still read: with
+    /// what fills meanwhile, that part can be large enough for one.
+    fn clear_bare(&mut self, store: &safe_cex_engine::Store, mut filled: Filled) -> Step {
+        filled.placed = None;
+        let entry = store.order(&filled.entry.id).unwrap_or(&filled.entry);
+        let entry = entry.clone();
+        self.now = Some(filled);
+        self.stage = Stage::Clearing;
+        Step::Cancel(vec![entry])
+    }
+    fn is_bare(&self) -> bool {
+        self.now.as_ref().is_some_and(|now| now.placed.is_none())
+    }
     fn reading_whole(&self) -> bool {
         self.stage == Stage::Closing && matches!(self.reading, Some(CoverRead::Orders(_)))
     }
@@ -1102,11 +1152,62 @@ fn both_stops(filled: &Filled) -> String {
         filled.stop
     )
 }
+const TAKE_PROFIT_GONE: &str =
+    " Its take profit was cancelled with the order, so add one if you still want it.";
+fn cancelled_text(filled: &Filled, stop: &str) -> String {
+    format!(
+        "Your {} was cancelled after {} filled. {stop}{}",
+        filled.named(),
+        filled.filled,
+        if filled.take_profit {
+            TAKE_PROFIT_GONE
+        } else {
+            ""
+        }
+    )
+}
+/// What the one stop for a part that was too small at first covers.
+fn covered(filled: &Filled) -> String {
+    if filled.is_partly_covered() {
+        format!(
+            "A separate stop at {} covers {} of it.",
+            filled.stop, filled.size
+        )
+    } else {
+        format!("A separate stop at {} covers the filled part.", filled.stop)
+    }
+}
+/// What stands behind the part that had filled when the entry's cancel was sent.
+fn so_far(filled: &Filled) -> String {
+    if filled.placed.is_some() {
+        return format!(
+            "A separate stop at {} covers the {} that had filled",
+            filled.stop, filled.filled
+        );
+    }
+    let part = if filled.is_partly_covered() {
+        format!("{} of what had filled", filled.size)
+    } else {
+        format!("The {} that had filled", filled.size)
+    };
+    format!("{part} is too small for a stop on Hyperliquid, so it has no stop")
+}
 fn late_fill_bare(filled: &Filled, size: f64) -> String {
+    if filled.placed.is_none() {
+        let none =
+            format!("A stop for {size} of it was not confirmed. Check your position and its stop.");
+        return cancelled_text(filled, &none);
+    }
     format!(
         "Your {} filled {size} more while it was being cancelled, and a stop for that part was not confirmed. Check your position and its stop.",
         filled.named()
     )
+}
+/// Hyperliquid accepts a sized stop worth under $10 and refuses it only when it fires (TEAL-1298).
+fn too_small(store: &safe_cex_engine::Store, filled: &Filled, size: f64) -> bool {
+    store.market(&filled.entry.symbol).is_some_and(|market| {
+        small_stop::worth_too_little(size, filled.stop, market.precision.amount).is_some()
+    })
 }
 fn warn(cx: &mut Cx<'_, Pending>, text: String) {
     cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);

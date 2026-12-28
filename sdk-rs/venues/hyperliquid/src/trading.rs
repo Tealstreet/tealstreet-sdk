@@ -8,6 +8,8 @@ mod protective;
 mod referrer;
 mod schedule;
 mod setting_slot;
+mod small_order;
+pub(crate) mod small_stop;
 mod stop_move;
 mod unknown_telemetry;
 mod write_plan;
@@ -79,6 +81,7 @@ pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
         LINKED_UNKNOWN_TEXT.trim_end_matches('.'),
         stop_move::UNCONFIRMED,
         protective::RESTORE_UNCONFIRMED,
+        cover::CANCEL_UNCONFIRMED,
     ]
     .iter()
     .any(|start| error.message.starts_with(start))
@@ -635,7 +638,10 @@ impl Hyperliquid {
         let mut amend_size = None;
         let mut cover = None;
         let (command, steps) = match command {
-            Command::PlaceOrders { command, orders } => {
+            Command::PlaceOrders {
+                command,
+                mut orders,
+            } => {
                 // HL accepts a cloid already on a live order, and a cloid lookup then
                 // cannot tell them apart; only a modify carries one forward (TEAL-29, TEAL-48).
                 if let Some(id) = orders
@@ -656,6 +662,24 @@ impl Hyperliquid {
                 }
                 if let Err(error) = self.preflight(cx, &orders) {
                     cx.refuse_command(Operation::Mutation, not_sent(error));
+                    return;
+                }
+                if !self.spot {
+                    small_stop::mark_whole(cx.store, &mut orders);
+                    let minimum = |market: &Market, kind| {
+                        safe_cex_engine::Venue::order_minimum(self, market, kind)
+                    };
+                    if let Some(reason) = small_order::refusal(cx.store, &orders, minimum) {
+                        let error = safe_cex_engine::order_minimum::refused(reason);
+                        cx.refuse_command(Operation::Mutation, error);
+                        return;
+                    }
+                }
+                if !self.spot
+                    && let Some(small) = small_stop::small_stop(cx.store, &orders)
+                {
+                    let refusal = not_sent(small.refusal("nothing was sent"));
+                    cx.refuse_command(Operation::Mutation, refusal.kind(ErrorKind::InvalidInput));
                     return;
                 }
                 (command, self.place_steps(orders))
@@ -1177,17 +1201,8 @@ impl Hyperliquid {
             .ok_or("Market asset index not found")?;
         let size = num::adjust(opts.amount, m.precision.amount);
         let trigger = matches!(opts.kind, OrderType::TakeProfit | OrderType::StopLoss);
-        let positional = trigger
-            && (opts.amount == 0.0
-                || (opts.reduce_only == Some(true)
-                    && opts.attached_stop_scope != Some(AttachedStopScope::Order)
-                    && cx.store.positions().iter().any(|p| {
-                        p.symbol == opts.symbol
-                            && p.contracts > 0.0
-                            && size >= p.contracts
-                            && ((p.side == PositionSide::Long && opts.side == OrderSide::Sell)
-                                || (p.side == PositionSide::Short && opts.side == OrderSide::Buy))
-                    })));
+        // `small_stop::mark_whole` decided this when the command arrived.
+        let positional = trigger && opts.amount == 0.0;
         let p = if opts.kind == OrderType::Limit {
             opts.price.unwrap_or(0.0)
         } else {
@@ -2865,7 +2880,8 @@ impl Hyperliquid {
             if job.linked_entry && filled > 0. {
                 return Err(protective::LINKED_ENTRY.into());
             }
-            let reduce_only = cx.store.order(id).ok_or(SOURCE_ENDED)?.reduce_only;
+            let source = cx.store.order(id).ok_or(SOURCE_ENDED)?;
+            let (reduce_only, old_price) = (source.reduce_only, source.price);
             let Some(opts) = job.steps.iter_mut().find_map(|step| match step {
                 Step::Place(opts) => Some(opts),
                 Step::Modify { source, opts } => {
@@ -2895,7 +2911,18 @@ impl Hyperliquid {
             if opts.amount > 0. && (remaining < min || remaining <= 0.) {
                 return Err("Hyperliquid replacement remainder is below the lot minimum; the order was not changed".into());
             }
-            if opts.amount > 0. && value < MIN_ORDER_VALUE {
+            let trigger = matches!(opts.kind, OrderType::StopLoss | OrderType::TakeProfit);
+            // A trigger that is not reduce-only is a stop entry, held to the minimum as when placed.
+            let too_small = if trigger {
+                small_order::worth_too_little(cx.store, opts).is_some()
+            } else {
+                opts.amount > 0. && value < MIN_ORDER_VALUE
+            };
+            if trigger && opts.reduce_only == Some(true) {
+                if let Some(small) = small_stop::small_move(cx.store, opts, (old_price, left)) {
+                    return Err(small.refusal("the old one was kept"));
+                }
+            } else if too_small {
                 return Err(format!("Hyperliquid would refuse the replacement: {} left is worth under ${MIN_ORDER_VALUE}; the order was not changed", opts.amount));
             }
             job.count_fills(filled);

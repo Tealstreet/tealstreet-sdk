@@ -409,7 +409,8 @@ the gap between cancel and place. A tick-size refusal now leaves the order intac
 and the client ID stays with the order. It does not protect against every
 placement refusal (TEAL-246):
 
-- **$10 minimum value.** Every amend (modify or cancel-then-replace) is refused
+- **$10 minimum value.** Every amend (modify or cancel-then-replace) of an order that is not a
+  reduce-only stop or take profit (see "Small stops and take profits") is refused
   `notSent` when its remaining size at the new price is worth under $10. A limit is
   valued at its wire price, after the five-significant-figure and decimal rounding,
   because that is the price HL checks: on a market with five size decimals, 0.11 at
@@ -517,8 +518,11 @@ and is told as not confirmed.
 A stop that is refused, unconfirmed or never listed, or a read with no answer, **holds that cancel**:
 the command fails with a message that names what was cancelled and contains `CANCEL_HELD`, the other orders still go, nothing waits for
 a person, and an unknown stop is never sent again. `Command::CancelOrdersWithoutStop` (wire
-`cancelOrders` with `withoutStop: true`) is the trader's "cancel anyway". A filled part Hyperliquid
-calls too small for a stop is cancelled with a notice.
+`cancelOrders` with `withoutStop: true`) is the trader's "cancel anyway". A filled part worth
+under $10 at the stop's price is cancelled with a notice and gets no stop: Hyperliquid would accept one
+and refuse it only when it fires (TEAL-1298). What fills during the cancel is valued the same way. When
+the first part was too small, both parts are valued together: one stop for all of it if that is enough,
+else the notice names all that has no stop.
 
 A stop named in the same cancel is one the trader gave up, so it is not replaced; a symbol or account
 cancel names them all and is unchanged. An entry cut elsewhere (another client, Hyperliquid itself)
@@ -698,3 +702,47 @@ or adds to a position, so it is edited with or without one (TEALSTREET-NEXT-DZG)
 replacement is refused after the cancel, it reads as a replaced order's loss with no
 protection claim, unless it also closes an open position.
 The frame-fed entry-linkage proof remains the earlier guard in both cases.
+
+## Small stops and take profits (TEAL-1298)
+
+Measured live 2026-12-27: Hyperliquid accepts a stop or take profit worth under $10, attached or
+separate, and refuses it only when it fires (`minTradeNtlRejected`). The position stays open.
+
+- `trading/small_stop.rs` refuses it `notSent`, for the whole command, when it is worth under $10 at its
+  trigger price and closes only part of the position. The position counts together with the market orders
+  and the adding limits in the same command. A move that would land there is refused before the cancel, so the old stop stays.
+- `mark_whole` decides once, when the command arrives, whether a reduce-only stop closes the whole
+  position, and takes its size away if so. The check and the wire (`s: "0"`, `positionTpsl`) both read
+  that. Market orders in the command count as filled whether or not the fill was seen; limits do not,
+  so a limit that closes the rest never makes a smaller stop whole.
+- A stop with `attachedStopScope: "order"` keeps its size, so it never counts as whole: under $10 it is
+  refused even when it covers everything open. On an entry the scope changes nothing.
+- While the position list is incomplete or stale a new stop is not refused, but a move of a sized one
+  under $10 is: it keeps the old stop. A whole-position stop still moves, and so does Auto SL's own when it
+  gets no looser and no smaller.
+- Auto SL's own stops (cloid prefix `0x74736173`) are otherwise never refused by this check, on their own or on
+  the entry whose client ID carries that prefix. The entry's take profit is still checked.
+- A resting stop or take profit that the venue refuses as it fires raises `child_leg.failed` with
+  `fired: true`, `orderType`, `reduceOnly` and, for a value refusal, `minimumValue` (`MIN_ORDER_VALUE`), so
+  hosts need no minimum of their own. The message gives the reason in plain words; `status` keeps
+  Hyperliquid's own. Only a reduce-only one says the position may still be open; any other is called a
+  stop entry. The stream's row names no trigger and `triggered` arrives in the same frame, so the stored
+  order says what it was. `reduceOnlyRejected` (the position was already closed) stays silent.
+
+## New orders under $10
+
+Hyperliquid refuses a new order worth under $10. `trading/small_order.rs` refuses it first, `notSent`,
+and names a size that works. Rounding to the size step alone can put a $10 order there. This check is
+Rust-only: `packages/safe-cex` has no Hyperliquid order placement of its own.
+
+- An order that crosses the book is valued at the market, not at its limit. Live 2026-12-28 on BTC, sent
+  as limits 5% through the market: a sell worth $10.18 at the mark and $9.67 at its limit filled; a buy
+  worth $9.70 at the mark and $10.18 at its limit was refused.
+- So a market order counts at the market price, a sell limit at the higher of its own and the market
+  price, and a buy limit at its own. Which market price HL reads is not published: the highest of mark,
+  last, mid and oracle decides, and the size named is enough at the lowest.
+- A stop entry (a trigger that is not reduce-only) counts at its trigger price, when placed and when
+  edited alike.
+- Left to HL: reduce-only orders, an order that could close a position (`small_stop::may_close`, which
+  also covers a position list that is incomplete or stale), spot, and a batch with one order HL may take.
+- An entry that passes can still be refused by the small-stop check above for the stop sent with it.
