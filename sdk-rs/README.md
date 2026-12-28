@@ -595,7 +595,14 @@ placement's result for those decisions (`placementConfirmation.ts`), up to 5 sec
 first waits up to 3 seconds for `orders.stream_live`, because a decision made before the
 stream subscribes is never sent again; the order is sent either way. A refusal overrides an
 earlier acceptance unless part of the order filled, and the list gives how long an unfilled
-order must stay accepted on venues that show an order as open and then cancel it.
+order must stay accepted on venues that show an order as open and then cancel it. A stop or
+take profit is refused even when part of it filled, since the rest of the position has none.
+
+A frame-fed page engine (Local and Cosigned) has no order stream of its own, so it takes the
+decisions its account's source engine relays as `engine-event` (TEAL-1283). `CONFIRMED_ON_PAGE`
+in that file lists the venues this is on for: Paradex. It needs no host option and no extra
+request. The source must be a build that emits `order.accepted`: with an older exchange server
+every good placement reads as unknown after 5 seconds, so roll the servers before the page.
 
 It applies only to venues in that file's list: Paradex, ApeX, KuCoin, MEXC, BloFin and
 Lighter. Add one only when its stream is known to decide every order: elsewhere a good

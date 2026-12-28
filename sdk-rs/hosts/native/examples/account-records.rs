@@ -236,8 +236,8 @@ impl Visit for Record<'_> {
         store.set_positions(positions());
         store.set_latency(12.0);
 
-        // The server's own snapshot path: the engine's frame, its display sections, then the label.
-        let frame = engine.snapshot_frame(NOW).to_vec();
+        // The server's own snapshot path: its frame for apps, the display sections, then the label.
+        let frame = safe_cex_native::app_snapshot_frame(&mut engine, NOW);
         let store = engine.store();
         let inputs = Inputs::new("server", self.name, false);
         let frame = Emitter::default().frame(frame, store, &inputs, true);
