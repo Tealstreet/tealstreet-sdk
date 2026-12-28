@@ -332,10 +332,11 @@ fn a_refused_chunk_stops_later_chunks_unsent() {
 #[test]
 fn grouped_brackets_and_triggers_never_join_a_batch() {
     let mut bracketed = limit("BTC-PERP", "buy", 60.);
+    bracketed.amount = 1.;
     bracketed.stop_loss = Some(40.);
     bracketed.take_profit = Some(90.);
     let mut stop: PlaceOrderOpts = serde_json::from_value(json!({
-        "symbol":"BTC-PERP","type":"stop_market","side":"sell","amount":0.001,"price":40,
+        "symbol":"BTC-PERP","type":"stop_market","side":"sell","amount":1,"price":40,
         "reduceOnly":true
     }))
     .unwrap();

@@ -601,6 +601,499 @@ async fn places_the_missing_auto_stop_once_the_policy_arrives_and_no_client_hold
     assert_eq!(world.writers(), vec![json!("resident")]);
 }
 
+/// The fixture's resident telling `outbox` which stops it places.
+fn telling(world: World, outbox: &std::sync::Arc<crate::event_link::Outbox>) -> World {
+    let teller = crate::event_link::CoverTeller::new(outbox.clone(), "user-1");
+    World {
+        resident: world.resident.telling(Some(teller)),
+        ..world
+    }
+}
+
+fn delivery_known_as(lease: &str, revision: u64, auto_stop_loss: bool) -> Delivery {
+    Delivery {
+        lease: Some(lease.to_owned()),
+        ..delivery(revision, auto_stop_loss)
+    }
+}
+
+// TEAL-1248: a page that never attaches to this box hears which stops it places, and may have had one
+// on its way when that starts
+#[tokio::test]
+async fn says_which_stops_it_places_and_settles_before_its_first() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let outbox = crate::event_link::Outbox::new("box-1");
+    let mut world = telling(world(), &outbox);
+    world.round(true).await;
+    assert!(outbox.said_covers().is_empty(), "no policy yet");
+    let covers = vec![("asl:one".to_owned(), vec![StopCover::AutoStop])];
+    world
+        .resident
+        .deliver(&delivery_known_as("asl:one", 1, true));
+    world.round(true).await;
+    assert_eq!(outbox.said_covers(), covers);
+    assert!(world.placed().is_empty(), "it says so first");
+    clock.set(1_000_000.0 + TAKEOVER_SETTLE.as_millis() as f64 + 200.0);
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+
+    // an older client's report names no key: the one known stays
+    world.resident.deliver(&delivery(2, true));
+    world.round(true).await;
+    assert_eq!(outbox.said_covers(), covers);
+    // Auto SL off places none, so it covers none
+    world.resident.deliver(&delivery(3, false));
+    world.round(true).await;
+    assert!(outbox.said_covers().is_empty());
+    world.resident.deliver(&delivery(4, true));
+    world.round(true).await;
+    assert_eq!(outbox.said_covers(), covers);
+    // a client that maintains took it back
+    world.held.set(true);
+    world.round(false).await;
+    assert!(outbox.said_covers().is_empty());
+    world.held.set(false);
+    world.round(false).await;
+    assert_eq!(outbox.said_covers(), covers);
+    drop(world);
+    assert!(outbox.said_covers().is_empty(), "nor once it is gone");
+}
+
+/// The hub's answer while the resident cannot place: what the page holding the lease places.
+fn hear_page(outbox: &crate::event_link::Outbox, covers: &[StopCover], expires_in_ms: u64) {
+    let page = tealstreet_events::v1::StopPage {
+        owner: "user-1".to_owned(),
+        lease: "asl:one".to_owned(),
+        covers: covers.to_vec(),
+        expires_in_ms,
+    };
+    outbox.hear_pages(vec![page], tokio::time::Instant::now());
+}
+
+/// The fixture telling `outbox` its stops under `asl:one`, its order list out of date from the start.
+fn waiting_world(outbox: &std::sync::Arc<crate::event_link::Outbox>) -> World {
+    let mut world = telling(world(), outbox);
+    set_orders_stale(&world, true);
+    world
+        .resident
+        .deliver(&delivery_known_as("asl:one", 1, true));
+    world
+}
+
+/// The stop a page on another device placed, as the venue lists it: Bybit's whole stop in the position's
+/// slot, or a sized one with the page's tag where a venue keeps it.
+fn page_stop(venue: &str) -> engine::Order {
+    let mut stop = full_stop_at("page-1", 59_000.0);
+    if venue == "bybit" {
+        stop.extra.get_or_insert_default().stop_scope = Some(engine::StopScope::Position);
+    } else {
+        stop.amount = 0.1;
+        stop.remaining = 0.1;
+        stop.client_order_id = auto_stop_tag(venue, 0.1, 100.0);
+    }
+    stop
+}
+
+fn set_orders_stale(world: &World, stale: bool) {
+    let mut store = world.venue.store.borrow_mut();
+    store.loaded.as_mut().unwrap().orders_stale = stale;
+}
+
+// TEAL-1248: a gap a reconnect leaves never flips who places the stops
+#[tokio::test]
+async fn a_short_wait_for_a_current_list_keeps_the_cover() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let outbox = crate::event_link::Outbox::new("box-1");
+    let mut world = waiting_world(&outbox);
+    world.round(true).await;
+    clock.set(1_000_000.0 + COVER_KEPT_MS - 100.0);
+    world.round(true).await;
+    assert_eq!(outbox.said_covers().len(), 1);
+    assert!(outbox.asked_pages().is_empty());
+    assert!(world.placed().is_empty());
+    set_orders_stale(&world, false);
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    clock.set(1_000_000.0 + COVER_KEPT_MS + 100.0);
+    world.round(false).await;
+    assert_eq!(outbox.said_covers().len(), 1, "that wait is over");
+}
+
+#[tokio::test]
+async fn a_long_wait_drops_the_cover_and_the_pages_stop_is_the_one_left() {
+    for venue in ["bybit", "bitget"] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let outbox = crate::event_link::Outbox::new("box-1");
+        let mut world = waiting_world(&outbox);
+        world.venue.store.borrow_mut().venue = venue.into();
+        world.round(true).await;
+        let due = world.resident.cover_due(1_000_000.0);
+        assert_eq!(due, Some(1_000_000.0 + COVER_KEPT_MS), "it wakes for it");
+        clock.set(1_000_000.0 + COVER_KEPT_MS);
+        world.round(false).await;
+        assert!(outbox.said_covers().is_empty());
+        assert_eq!(outbox.asked_pages(), ["asl:one"]);
+        // the page takes over and places its stop
+        hear_page(&outbox, &[StopCover::AutoStop], 8_000);
+        clock.set(1_010_000.0);
+        world.round(true).await;
+        assert!(world.resident.yielding);
+        let stop = page_stop(venue);
+        world.venue.store.borrow_mut().orders.push(stop);
+        // the list is current again: the resident says so first, and settles
+        set_orders_stale(&world, false);
+        world.round(true).await;
+        assert_eq!(outbox.said_covers().len(), 1);
+        assert!(world.writes().is_empty(), "{:?}", world.writes());
+        for step in 1..5 {
+            clock.set(1_010_000.0 + 5_000.0 * f64::from(step));
+            world.round(true).await;
+        }
+        let writes = world.writes();
+        assert!(
+            !writes.contains(&"place") && !writes.contains(&"cancel"),
+            "{venue}: the page's stop is the only one ({writes:?})"
+        );
+    }
+}
+
+// With no page open the server places as soon as it can. The control hears nothing from the hub, so
+// a page it cannot see may have a stop on its way.
+#[tokio::test]
+async fn after_a_long_wait_with_no_page_open_it_places_at_once() {
+    for hub_answers in [true, false] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let outbox = crate::event_link::Outbox::new("box-1");
+        let mut world = waiting_world(&outbox);
+        world.round(true).await;
+        clock.set(1_020_000.0);
+        world.round(false).await;
+        assert_eq!(outbox.asked_pages(), ["asl:one"]);
+        if hub_answers {
+            hear_page(&outbox, &[], 0);
+        }
+        set_orders_stale(&world, false);
+        world.round(true).await;
+        assert_eq!(outbox.said_covers().len(), 1);
+        assert_eq!(world.placed().len(), usize::from(hub_answers));
+        clock.set(1_022_100.0);
+        world.round(true).await;
+        assert_eq!(world.placed().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_placement_drops_the_cover_and_is_tried_until_a_page_places() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let outbox = crate::event_link::Outbox::new("box-1");
+    let mut world = telling(world(), &outbox);
+    *world.venue.answer.borrow_mut() = Some(refused_answer());
+    world
+        .resident
+        .deliver(&delivery_known_as("asl:one", 1, true));
+    world.round(true).await;
+    clock.set(1_002_100.0);
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    world.round(false).await;
+    assert!(outbox.said_covers().is_empty());
+    assert_eq!(outbox.asked_pages(), ["asl:one"]);
+    // no page places them, or the one there does not say so: it keeps trying
+    hear_page(&outbox, &[], 8_000);
+    clock.set(1_200_000.0);
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 2);
+    // a page does: it writes nothing more
+    hear_page(&outbox, &[StopCover::AutoStop], 8_000);
+    clock.set(1_400_000.0);
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 2);
+    // that page is gone, and may have had a stop on its way
+    hear_page(&outbox, &[], 0);
+    *world.venue.answer.borrow_mut() = None;
+    world.round(false).await;
+    assert_eq!(world.placed().len(), 2);
+    clock.set(1_402_200.0);
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 3);
+    world.round(false).await;
+    assert_eq!(outbox.said_covers().len(), 1, "it places them again");
+}
+
+// A rate limit, the venue's or the engine's own, passes by itself: a burst never flips the maintainer.
+#[tokio::test]
+async fn rate_limited_placements_keep_the_cover_for_its_eight_seconds() {
+    for outcome in [Outcome::Rejected, Outcome::NotSent] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let outbox = crate::event_link::Outbox::new("box-1");
+        let mut world = telling(world(), &outbox);
+        *world.venue.answer.borrow_mut() = Some(Box::new(move |_| {
+            Err(refusal(Some(outcome), &[]).kind(ErrorKind::RateLimited))
+        }));
+        world
+            .resident
+            .deliver(&delivery_known_as("asl:one", 1, true));
+        world.round(true).await;
+        for step in 0..8 {
+            clock.set(1_002_100.0 + 1_000.0 * f64::from(step));
+            world.round(true).await;
+            world.round(false).await;
+            assert!(!world.placed().is_empty());
+            assert_eq!(outbox.said_covers().len(), 1, "{outcome:?} {step}");
+            assert!(outbox.asked_pages().is_empty());
+        }
+        clock.set(1_002_100.0 + COVER_KEPT_MS);
+        world.round(false).await;
+        assert!(outbox.said_covers().is_empty(), "{outcome:?}");
+        assert_eq!(outbox.asked_pages(), ["asl:one"]);
+    }
+}
+
+fn set_positions_stale(world: &World, stale: bool) {
+    let mut store = world.venue.store.borrow_mut();
+    store.loaded.as_mut().unwrap().positions_stale = stale;
+}
+
+// The stream is down: any list out of date counts, also where the resident still plans on it.
+#[tokio::test]
+async fn any_list_out_of_date_for_eight_seconds_drops_the_cover() {
+    for (coverage, positions) in [
+        (OrderCoverage::Current, true),
+        (OrderCoverage::Loaded, true),
+        (OrderCoverage::Loaded, false),
+    ] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let outbox = crate::event_link::Outbox::new("box-1");
+        let mut world = telling(world(), &outbox);
+        world.resident.coverage = coverage;
+        if coverage == OrderCoverage::Loaded {
+            world.resident.check_order_view = None;
+        }
+        world.venue.store.borrow_mut().positions.clear();
+        world
+            .resident
+            .deliver(&delivery_known_as("asl:one", 1, true));
+        world.round(true).await;
+        clock.set(1_010_000.0);
+        world.round(false).await;
+        assert_eq!(outbox.said_covers().len(), 1, "control: lists are current");
+        if positions {
+            set_positions_stale(&world, true);
+        } else {
+            set_orders_stale(&world, true);
+        }
+        world.round(false).await;
+        clock.set(1_010_000.0 + COVER_KEPT_MS - 100.0);
+        world.round(false).await;
+        assert_eq!(outbox.said_covers().len(), 1);
+        clock.set(1_010_000.0 + COVER_KEPT_MS);
+        world.round(false).await;
+        assert!(outbox.said_covers().is_empty());
+        assert_eq!(outbox.asked_pages(), ["asl:one"]);
+    }
+}
+
+// Only a page can see a position opened while the stream is down. The control has no page.
+#[tokio::test]
+async fn a_position_opened_elsewhere_while_blind_gets_its_stop_from_the_page() {
+    for (venue, page_open) in [
+        ("bybit", true),
+        ("bitget", true),
+        ("bybit", false),
+        ("bitget", false),
+    ] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let outbox = crate::event_link::Outbox::new("box-1");
+        let mut world = telling(world(), &outbox);
+        world.venue.store.borrow_mut().venue = venue.into();
+        let position = world.venue.store.borrow_mut().positions.remove(0);
+        set_positions_stale(&world, true);
+        world
+            .resident
+            .deliver(&delivery_known_as("asl:one", 1, true));
+        world.round(true).await;
+        clock.set(1_000_000.0 + COVER_KEPT_MS);
+        world.round(false).await;
+        assert_eq!(outbox.asked_pages(), ["asl:one"]);
+        if page_open {
+            hear_page(&outbox, &[StopCover::AutoStop], 8_000);
+            world.round(false).await;
+            assert!(world.resident.yielding);
+            let stop = page_stop(venue);
+            world.venue.store.borrow_mut().orders.push(stop);
+        }
+        world.venue.store.borrow_mut().positions.push(position);
+        set_positions_stale(&world, false);
+        for step in 2..6 {
+            clock.set(1_000_000.0 + 5_000.0 * f64::from(step));
+            world.round(true).await;
+        }
+        assert_eq!(outbox.said_covers().len(), 1);
+        let writes = world.writes();
+        let places = writes.iter().filter(|write| **write == "place").count();
+        assert_eq!(places, usize::from(!page_open), "{venue} {writes:?}");
+        assert!(!writes.contains(&"cancel"), "{venue} {writes:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_placement_keeps_the_cover_until_a_read_settles_it() {
+    use engine::OrderStatus::Open;
+    let clock = ClockGuard::at(1_000_000.0);
+    let outbox = crate::event_link::Outbox::new("box-1");
+    let mut world = telling(world_on("bitget", unknown_answer()), &outbox);
+    world
+        .resident
+        .deliver(&delivery_known_as("asl:one", 2, true));
+    world.round(true).await;
+    clock.set(1_002_100.0);
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    clock.set(1_002_100.0 + COVER_KEPT_MS - 100.0);
+    world.round(false).await;
+    assert_eq!(outbox.said_covers().len(), 1);
+    clock.set(1_002_100.0 + COVER_KEPT_MS);
+    world.round(false).await;
+    assert!(outbox.said_covers().is_empty());
+    // it rested after all
+    let tag = world.placed()[0].client_order_id.clone();
+    let row = placed_row(&world, "v-1", tag, Open);
+    world.venue.store.borrow_mut().orders = vec![row];
+    world.round(true).await;
+    assert_eq!(outbox.said_covers().len(), 1);
+    assert_eq!(world.placed().len(), 1);
+}
+
+// Coinbase US futures enforce no reduce-only, and a page takes the resident's untagged stop for the trader's:
+// it never cancels it, so the resident still does once nothing is behind it.
+#[tokio::test]
+async fn while_a_page_places_the_stops_only_its_own_orphan_is_cancelled() {
+    const OTHER: &str = "ETHUSDT";
+    for (venue, closed, fresh, cancels) in [
+        ("coinbase", true, true, true),
+        ("coinbase", false, true, false),
+        ("coinbase", true, false, false),
+        ("bybit", true, true, false),
+    ] {
+        let case = format!("{venue} closed {closed} fresh {fresh}");
+        let clock = ClockGuard::at(1_000_000.0);
+        let outbox = crate::event_link::Outbox::new("box-1");
+        let mut world = telling(world(), &outbox);
+        world.venue.store.borrow_mut().venue = venue.into();
+        world
+            .resident
+            .deliver(&delivery_known_as("asl:one", 1, true));
+        world.round(true).await;
+        clock.set(1_002_100.0);
+        world.round(true).await;
+        assert_eq!(world.writes(), ["place"], "{case}");
+        // it rests beside one of the trader's
+        let own = placed_row(&world, "auto-1", None, engine::OrderStatus::Open);
+        let trader = engine::Order {
+            id: "trader-1".into(),
+            price: 50_000.0,
+            ..own.clone()
+        };
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.orders = vec![own, trader];
+            store.account_orders_read_at = Some(1_002_500.0);
+            let other = engine::Position {
+                id: format!("{OTHER}:long"),
+                symbol: OTHER.into(),
+                ..store.positions[0].clone()
+            };
+            store.positions.push(other);
+        }
+        clock.set(1_003_000.0);
+        world.round(true).await;
+        assert_eq!(world.resident.held().confirmed().len(), 1, "{case}");
+        // the other side's stop is refused, and a page places the account's stops
+        let refused = (OTHER.to_owned(), true);
+        let resident = &mut world.resident;
+        resident.failed.insert(refused.clone(), BTreeSet::new());
+        resident.unplaced.insert(refused, 1_003_000.0);
+        world.round(false).await;
+        assert_eq!(outbox.asked_pages(), ["asl:one"], "{case}");
+        hear_page(&outbox, &[StopCover::AutoStop], 8_000);
+        let before = world.writes().len();
+        if closed {
+            let mut store = world.venue.store.borrow_mut();
+            store.positions.retain(|position| position.symbol != SYMBOL);
+        }
+        for step in 1..6 {
+            clock.set(1_003_000.0 + 3_000.0 * f64::from(step));
+            world.round(true).await;
+            assert!(world.resident.yielding, "{case}");
+            if step == 1 {
+                assert_eq!(
+                    world.writes().len(),
+                    before,
+                    "{case}: not on the list it has"
+                );
+            }
+            if fresh {
+                let mut store = world.venue.store.borrow_mut();
+                store.positions_undated += 1;
+                store.account_orders_read_at = Some(executor::now_ms() + 1.0);
+            }
+        }
+        let sent = world.venue.sent.borrow();
+        let cancelled: BTreeSet<String> = sent
+            .iter()
+            .flat_map(|command| match command {
+                Command::CancelOrders { ids, .. } => ids.clone(),
+                Command::CancelOrdersWithSymbols { orders, .. } => {
+                    orders.iter().map(|order| order.id.clone()).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        let expected: &[&str] = if cancels { &["auto-1"] } else { &[] };
+        assert!(cancelled.iter().eq(expected), "{case}: {cancelled:?}");
+        drop(sent);
+        let added = &world.writes()[before..];
+        assert!(
+            added.iter().all(|write| *write == "cancel"),
+            "{case}: {added:?}"
+        );
+    }
+}
+
+// The round that waits for the answer says nothing itself
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_placement_drops_the_cover_while_it_waits() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let outbox = crate::event_link::Outbox::new("box-1");
+    let mut world = telling(world(), &outbox);
+    world.venue.silent.set(true);
+    world
+        .resident
+        .deliver(&delivery_known_as("asl:one", 1, true));
+    world.round(true).await;
+    clock.set(1_002_100.0);
+    let round = world.round(true);
+    tokio::pin!(round);
+    let within = Duration::from_secs(7);
+    assert!(tokio::time::timeout(within, &mut round).await.is_err());
+    assert_eq!(outbox.said_covers().len(), 1);
+    let within = Duration::from_secs(2);
+    assert!(tokio::time::timeout(within, &mut round).await.is_err());
+    assert!(outbox.said_covers().is_empty());
+    assert_eq!(outbox.asked_pages(), ["asl:one"]);
+}
+
+// Control: no client named the account's key, so no page can be told and none is waited for.
+#[tokio::test]
+async fn without_the_accounts_key_it_says_nothing_and_places_at_once() {
+    let outbox = crate::event_link::Outbox::new("box-1");
+    let mut world = telling(world(), &outbox);
+    world.resident.deliver(&delivery(1, true));
+    world.round(true).await;
+    assert!(outbox.said_covers().is_empty());
+    assert_eq!(world.placed().len(), 1);
+}
+
 #[tokio::test]
 async fn leaves_auto_stop_off_accounts_alone() {
     let mut world = world();

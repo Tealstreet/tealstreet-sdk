@@ -146,6 +146,11 @@ impl AlgoNotify {
         )
     }
 
+    /// Tells the hub which stops the account's resident places (TEAL-1248).
+    pub(crate) fn cover_teller(&self, owner: &str) -> crate::event_link::CoverTeller {
+        crate::event_link::CoverTeller::new(self.outbox.clone(), owner)
+    }
+
     /// A resident's `risk.*` event (TEAL-984), in the same outbox and under the same
     /// DELEGATED check as its other transitions.
     pub fn push_risk(&self, source: Source, body: AccountBody) {

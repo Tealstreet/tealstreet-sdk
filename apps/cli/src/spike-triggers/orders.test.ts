@@ -4,6 +4,8 @@ import type { SpikeAction } from '@tealstreet/script-api-core/src/order/spikeTri
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MemoryPreprocessStore } from '@tealstreet/cli-core';
+import { setCliEnforcedRiskHost } from '@tealstreet/cli-core/src/order/enforcedRisk/host';
+import { setEnforcedRiskPolicy } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
 import { recordSpikeEvent } from '../audit-log';
 import { createCliSpikeOrders } from './orders';
 
@@ -18,7 +20,7 @@ const market = {
 };
 
 const setup = () => {
-  const state = { simulating: false, autoStop: true, locked: false, ceiling: 0 };
+  const state = { simulating: false, autoStop: true, locked: false, ceiling: 0, stalled: false };
   const limits = new MemoryPreprocessStore();
   const exchange = {
     name: 'bybit',
@@ -39,6 +41,7 @@ const setup = () => {
     simulating: () => state.simulating,
     fatFingerCeiling: () => state.ceiling,
     autoStopActive: () => state.autoStop,
+    priceStalled: () => state.stalled,
     isLocked: () => state.locked,
     notice: vi.fn(),
   });
@@ -100,6 +103,48 @@ describe('a spike rule’s orders', () => {
     expect(the.exchange.placeOrder).toHaveBeenCalledTimes(1);
     await the.orders.market(action({ kind: 'reduceOnly', side: 'sell' }));
     expect(the.exchange.placeOrder).toHaveBeenCalledTimes(2);
+  });
+
+  it('checks the ceiling again once Auto SL has admitted the order, at the price of that moment', async () => {
+    let whileWaiting = () => undefined as void;
+    setEnforcedRiskPolicy(() => ({}) as never);
+    setCliEnforcedRiskHost({
+      readSettings: () => ({ status: 'on', settings: { enabled: true } }),
+      accountOf: () => 'main',
+      report: vi.fn(),
+      autoStop: {
+        active: () => true,
+        tightenThenAdmit: async ({ apply }: { apply: (outcome: object) => unknown }) => {
+          await Promise.resolve();
+          whileWaiting();
+          return apply({ kind: 'ungoverned' });
+        },
+      },
+    } as never);
+    try {
+      const { placeOrder } = the.exchange;
+      the.state.ceiling = 1.5;
+      await the.orders.market(action());
+      expect(placeOrder).toHaveBeenCalledTimes(1);
+      whileWaiting = () => void (the.exchange.store.tickers[0].last = 120);
+      await expect(the.orders.market(action())).rejects.toMatchObject({
+        outcome: 'notSent',
+        message: expect.stringContaining('Max allowed order size is $1.5'),
+      });
+      the.exchange.store.tickers[0].last = 100;
+      whileWaiting = () => void (the.state.stalled = true);
+      await expect(the.orders.market(action())).rejects.toMatchObject({
+        outcome: 'notSent',
+        message: expect.stringContaining('The price is out of date'),
+      });
+      the.state.ceiling = 0;
+      whileWaiting = () => void (the.state.simulating = true);
+      await expect(the.orders.market(action())).rejects.toMatchObject({ outcome: 'notSent' });
+      expect(placeOrder).toHaveBeenCalledTimes(1);
+    } finally {
+      setCliEnforcedRiskHost(undefined as never);
+      setEnforcedRiskPolicy(undefined as never);
+    }
   });
 
   it('never holds up a close on a TradFi market, and refuses an opening there', async () => {

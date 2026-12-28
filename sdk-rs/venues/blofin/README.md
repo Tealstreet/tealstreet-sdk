@@ -359,6 +359,14 @@ guessed onto a symbol: "Open orders are still loading" while the store's orders 
 unloaded, otherwise "isn’t among your open orders". BloFin does not answer
 `CancelOrdersWithSymbols`, so a named cancel is refused before planning.
 
+## A cancel that finds its order already gone (TEAL-1279)
+
+"Already gone" (1000, 102068, or 500 with BloFin's "does not exist" text) can mean the order
+filled. The engine reads the open orders once and new orders on the market go ahead meanwhile.
+An order that opens a position stays listed as `Canceling` until that read, so hosts keep
+counting its risk. A stop, take-profit or reduce-only order is removed at once: it adds no risk,
+and a new stop must not merge with one that is gone. An edit's own cancel is unchanged.
+
 ## Stale request timestamps (152405)
 
 BloFin refuses an `ACCESS-TIMESTAMP` more than 60 s behind its clock with 152405,
