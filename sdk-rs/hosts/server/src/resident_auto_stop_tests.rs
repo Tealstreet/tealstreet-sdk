@@ -656,6 +656,20 @@ fn waiting_world(outbox: &std::sync::Arc<crate::event_link::Outbox>) -> World {
     world
 }
 
+/// The stop a page on another device placed, as the venue lists it: Bybit's whole stop in the position's
+/// slot, or a sized one with the page's tag where a venue keeps it.
+fn page_stop(venue: &str) -> engine::Order {
+    let mut stop = full_stop_at("page-1", 59_000.0);
+    if venue == "bybit" {
+        stop.extra.get_or_insert_default().stop_scope = Some(engine::StopScope::Position);
+    } else {
+        stop.amount = 0.1;
+        stop.remaining = 0.1;
+        stop.client_order_id = auto_stop_tag(venue, 0.1, 100.0);
+    }
+    stop
+}
+
 fn set_orders_stale(world: &World, stale: bool) {
     let mut store = world.venue.store.borrow_mut();
     store.loaded.as_mut().unwrap().orders_stale = stale;
@@ -683,37 +697,40 @@ async fn a_short_wait_for_a_current_list_keeps_the_cover() {
 
 #[tokio::test]
 async fn a_long_wait_drops_the_cover_and_the_pages_stop_is_the_one_left() {
-    let clock = ClockGuard::at(1_000_000.0);
-    let outbox = crate::event_link::Outbox::new("box-1");
-    let mut world = waiting_world(&outbox);
-    world.round(true).await;
-    let due = world.resident.cover_due(1_000_000.0);
-    assert_eq!(due, Some(1_000_000.0 + COVER_KEPT_MS), "it wakes for it");
-    clock.set(1_000_000.0 + COVER_KEPT_MS);
-    world.round(false).await;
-    assert!(outbox.said_covers().is_empty());
-    assert_eq!(outbox.asked_pages(), ["asl:one"]);
-    // the page takes over and places its stop
-    hear_page(&outbox, &[StopCover::AutoStop], 8_000);
-    clock.set(1_010_000.0);
-    world.round(true).await;
-    assert!(world.resident.yielding);
-    let stop = full_stop_at("page-1", 59_000.0);
-    world.venue.store.borrow_mut().orders.push(stop);
-    // the list is current again: the resident says so first, and settles
-    set_orders_stale(&world, false);
-    world.round(true).await;
-    assert_eq!(outbox.said_covers().len(), 1);
-    assert!(world.writes().is_empty(), "{:?}", world.writes());
-    for step in 1..5 {
-        clock.set(1_010_000.0 + 5_000.0 * f64::from(step));
+    for venue in ["bybit", "bitget"] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let outbox = crate::event_link::Outbox::new("box-1");
+        let mut world = waiting_world(&outbox);
+        world.venue.store.borrow_mut().venue = venue.into();
         world.round(true).await;
+        let due = world.resident.cover_due(1_000_000.0);
+        assert_eq!(due, Some(1_000_000.0 + COVER_KEPT_MS), "it wakes for it");
+        clock.set(1_000_000.0 + COVER_KEPT_MS);
+        world.round(false).await;
+        assert!(outbox.said_covers().is_empty());
+        assert_eq!(outbox.asked_pages(), ["asl:one"]);
+        // the page takes over and places its stop
+        hear_page(&outbox, &[StopCover::AutoStop], 8_000);
+        clock.set(1_010_000.0);
+        world.round(true).await;
+        assert!(world.resident.yielding);
+        let stop = page_stop(venue);
+        world.venue.store.borrow_mut().orders.push(stop);
+        // the list is current again: the resident says so first, and settles
+        set_orders_stale(&world, false);
+        world.round(true).await;
+        assert_eq!(outbox.said_covers().len(), 1);
+        assert!(world.writes().is_empty(), "{:?}", world.writes());
+        for step in 1..5 {
+            clock.set(1_010_000.0 + 5_000.0 * f64::from(step));
+            world.round(true).await;
+        }
+        let writes = world.writes();
+        assert!(
+            !writes.contains(&"place") && !writes.contains(&"cancel"),
+            "{venue}: the page's stop is the only one ({writes:?})"
+        );
     }
-    let writes = world.writes();
-    assert!(
-        !writes.contains(&"place") && !writes.contains(&"cancel"),
-        "the page's stop is the only one ({writes:?})"
-    );
 }
 
 // With no page open the server places as soon as it can. The control hears nothing from the hub, so
@@ -855,10 +872,16 @@ async fn any_list_out_of_date_for_eight_seconds_drops_the_cover() {
 // Only a page can see a position opened while the stream is down. The control has no page.
 #[tokio::test]
 async fn a_position_opened_elsewhere_while_blind_gets_its_stop_from_the_page() {
-    for page_open in [true, false] {
+    for (venue, page_open) in [
+        ("bybit", true),
+        ("bitget", true),
+        ("bybit", false),
+        ("bitget", false),
+    ] {
         let clock = ClockGuard::at(1_000_000.0);
         let outbox = crate::event_link::Outbox::new("box-1");
         let mut world = telling(world(), &outbox);
+        world.venue.store.borrow_mut().venue = venue.into();
         let position = world.venue.store.borrow_mut().positions.remove(0);
         set_positions_stale(&world, true);
         world
@@ -872,7 +895,7 @@ async fn a_position_opened_elsewhere_while_blind_gets_its_stop_from_the_page() {
             hear_page(&outbox, &[StopCover::AutoStop], 8_000);
             world.round(false).await;
             assert!(world.resident.yielding);
-            let stop = full_stop_at("page-1", 59_000.0);
+            let stop = page_stop(venue);
             world.venue.store.borrow_mut().orders.push(stop);
         }
         world.venue.store.borrow_mut().positions.push(position);
@@ -884,8 +907,8 @@ async fn a_position_opened_elsewhere_while_blind_gets_its_stop_from_the_page() {
         assert_eq!(outbox.said_covers().len(), 1);
         let writes = world.writes();
         let places = writes.iter().filter(|write| **write == "place").count();
-        assert_eq!(places, usize::from(!page_open), "{writes:?}");
-        assert!(!writes.contains(&"cancel"), "{writes:?}");
+        assert_eq!(places, usize::from(!page_open), "{venue} {writes:?}");
+        assert!(!writes.contains(&"cancel"), "{venue} {writes:?}");
     }
 }
 

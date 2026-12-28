@@ -1894,6 +1894,8 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   orders read, both later than that, are in. An extra that read shows goes only at the kept stop's price or farther: the
   nearer one TEAL-692 would remove stays. Where the engine can prove no such read, the extra stays: the read is asked for
   again with a capped backoff for as long as it is wanted, and logged once when that passes a minute.
+  A page's stop is known by the auto stop tag, or as the whole stop holding the side's one slot. Where a venue lists it
+  with neither, the resident waits `OWNERSHIP_GIVE_UP_MS` (30 s) and then places its own beside it, and both stay.
 - **Not on Coinbase yet (TEAL-1074, `refuses_stop_amends`).** Its engine refuses every stop amend. The maintainer replaces
   a stop there instead (TEAL-1103), but on US futures the engine counts the old stop against the new one's reduce-only size
   and refuses it. So the resident sends nothing there, tells a joiner `client`, and logs why once per account host. Remove it once a replacement gets through.

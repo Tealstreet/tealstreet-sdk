@@ -3258,14 +3258,23 @@ impl Resident {
                     .filter(|cover| cover.covers_any())
                     .and_then(|_| self.cover_ends())
                     .map(|at| Duration::from_millis((at - executor::now_ms()).max(0.0) as u64));
+                let cover_ends = async {
+                    match cover_left {
+                        Some(left) => tokio::time::sleep(left).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                // with no input left to take, the cover still ends in time
                 let Some(open) = inputs.as_mut() else {
-                    break answer.as_mut().await;
+                    tokio::select! {
+                        output = answer.as_mut() => break output,
+                        () = cover_ends => self.withhold_cover(),
+                    }
+                    continue;
                 };
                 tokio::select! {
                     output = answer.as_mut() => break output,
-                    () = tokio::time::sleep(cover_left.unwrap_or_default()), if cover_left.is_some() => {
-                        self.withhold_cover();
-                    }
+                    () = cover_ends => self.withhold_cover(),
                     Some(_) = changes.recv() => {
                         if self.trades_moved() {
                             self.follow_trades_in_round(state);
