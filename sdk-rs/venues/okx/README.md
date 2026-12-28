@@ -209,6 +209,45 @@ and an update that moves one across the price removes its old-suffix row. Sized 
 take the same leg deletion, also verified live. Partial-size placements and
 other positions are unaffected.
 
+## Margin mode of a closing order (TEAL-1313)
+
+OKX keys a position by margin mode, and an order that closes one must name that mode in `tdMode`.
+This crate opens every position as cross, but a position opened in OKX's own app can be isolated.
+A stop sent as cross for it is refused with `51023` ("Position doesn't exist"), so the position had
+no stop (TEALSTREET-NEXT-FHT). Stop loss, take profit, trailing stop and reduce-only orders therefore
+take `tdMode` from the open position on the side they close (`closing_mode`). With no such position,
+and for every opening order, it stays `cross`. A new entry's own TP/SL legs stay cross with it, and so
+does a trigger order, even one asked for as reduce-only (TEAL-1232).
+
+A standalone TP/SL refused with `51023` is counted. The second one repeats the request, since OKX may
+not have had the position yet; after that every other one names the other margin mode, so a caller that
+keeps retrying never sends the same refused request for good. The count starts over when OKX takes a
+TP/SL for the position, and when its side, margin mode, entry price or size changes. Size is OKX's own
+contract count, because an inverse row's `contracts` follow the mark price. Each refusal still reaches the caller.
+
+Only TP/SL orders look for the other mode. A trailing stop and an ordinary close always name the mode the
+position shows, and every trailing stop is sent `reduceOnly`: without it, one-way mode could open a
+position when it triggers.
+
+The TypeScript reference (`packages/safe-cex/src/__tests__/reference/okx/okx.exchange.ts`) still sends every
+order as `cross`. This crate differs from it on purpose; do not restore that parity.
+
+A cross entry placed or cancelled beside an isolated position makes OKX push a size-0 row for the cross one.
+Both share our position id, so a size-0 row closes the held position only when its `mgnMode` matches
+(`closes_another`). In a full list, a size-0 row never replaces the live row that shares its id. A full list
+without the position still ends it.
+The TypeScript reference closes on any size-0 row; no parity case covers that.
+
+Known limit (TEAL-1317): the store keeps one row per symbol and side, so where OKX holds a cross and an isolated
+position on the same side, only the last one reported is shown and closed.
+
+## Stop-limits (TEAL-1178)
+
+A sized stop whose `price` differs from its `triggerPrice` goes out as a `conditional` algo
+with `slTriggerPx`/`tpTriggerPx` at the trigger and `slOrdPx`/`tpOrdPx` at the limit. An edit
+keeps the limit price from the row. `closeFraction` accepts market execution only (51330), so
+the engine refuses a whole-position stop-limit unsent.
+
 ## Native write refusal diagnostics
 
 One ACK decoder borrows plain messages and owns escaped messages. Owned text
@@ -544,6 +583,13 @@ Missing, null, blank, malformed and non-finite monetary strings remain absent;
 a reported zero remains zero. Non-financial order fields, query scope, paging
 and write behavior are unchanged. Adding these fields does not promote the
 orders axis from unmeasured: an independent financial check is still required.
+
+## Hedge leg on order rows (TEAL-487)
+
+OKX documents `reduceOnly` for net mode only, and ignores it in long/short mode. Every ordinary
+and algo row therefore carries its own `posSide` as `Order.positionSide`: `long` or `short` only,
+so `net` and rows without one leave it unset. Contract and
+frame bits: `sdk-rs/venues/binance/README.md` "Hedge leg on order rows".
 
 ## Global cash Spot
 

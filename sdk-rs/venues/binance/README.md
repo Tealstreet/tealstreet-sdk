@@ -75,6 +75,10 @@ quantity. For amount 11/max 5/step 1, the primary entry is `[3,3,3,1]` (sum 10),
 while SL and TP are each `[11]`. The kept entry under-allocation does not change
 attached protection quantities; standalone stops retain the primary split policy.
 
+A Spot limit order, IOC and FOK included, refuses attached SL/TP before anything is sent
+(`refusesRestingEntryLegs`, TEAL-1285): the children are orders of their own, sent without
+waiting for the fill, so one could fill although the entry never did. Market orders keep them.
+
 After a definite native batch item refusal in a successful HTTP response, USD-M
 and COIN-M continue later chunks and attached children, matching the reference's
 per-item logging loop. Returned signature-error rows also continue without
@@ -481,6 +485,19 @@ are preserved, and additional reads occur only when a physical page saturates.
 All pages retain that request's original read root and deadline. The fold
 reconstructs intervals after native draining and refuses an incomplete source.
 Other venues retain their existing fill-read windows.
+
+## Hedge leg on order rows (TEAL-487)
+
+A hedge-mode order closes through its position side, and Binance reports it with
+`reduceOnly: false`. Every USD-M, COIN-M and Portfolio Margin order row, from REST
+lists and private streams, ordinary, conditional and algo alike, therefore keeps the
+venue's own `positionSide` / `ps`: `LONG` or `SHORT` becomes `Order.positionSide`,
+and `BOTH`, a missing or an unknown value leaves it unset. `reduceOnly` still says only
+what Binance said. Spot and Options have no leg.
+
+In the engine it is `OrderExtra::position_side`. It crosses hosts in bits 20-21 of the
+ORDERS trigger word (`order_trigger_word`), which older readers mask off and older
+writers leave zero, so either side of a mixed release reads "no leg", as before.
 
 ## Lost-row cancels
 
