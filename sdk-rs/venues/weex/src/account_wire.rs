@@ -214,7 +214,8 @@ impl OrderRow<'_> {
             amount,
             filled,
             remaining: (amount - filled).max(0.0),
-            reduce_only: self.reduce_only,
+            // "This endpoint always closes positions": a TP/SL row closes even unmarked (TEAL-1145).
+            reduce_only: self.protective(),
             close: self.close_position,
             client_order_id: (!self.client_order_id.is_empty())
                 .then(|| self.client_order_id.to_string()),

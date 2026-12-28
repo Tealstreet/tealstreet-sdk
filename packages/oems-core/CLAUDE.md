@@ -306,9 +306,17 @@ Consequences that look like bugs and are not:
 The context carries `fatFingerNotional` for the same reason: the host ENFORCES
 it by throwing from inside the order path, so without it here an over-size
 order looks fine on the confirm card and then fails mid-batch. The exemptions
-have to match the host's exactly — reduce-only and stop/take-profit are exempt
-there, and refusing a close because the position is large would be the
-protection working backwards.
+have to match the host's exactly, because refusing a close when the position is
+large would be the protection working backwards.
+
+**An amend is checked too (TEAL-1167)**, by the same rule as the web host's
+`assertAmendWithinFatFinger`: refused only when it raises the order's value and
+the result is over the limit, so an order already over it can be lowered.
+Exempt: reduce-only orders, take profits, and stops that can only close
+(`closesPosition`, set by the producer for a whole-position stop or an entry's
+attached leg). Any other stop opens a position, so raising its size is checked;
+moving its trigger is not. Steps on one order add up, because a size and a price
+change are two steps. The host checks each amend again on the live order.
 
 **An opening order with no price reference is REFUSED, not waved through.** A
 linear notional needs a price; one with no limit price and no `lastPrice` used
@@ -423,8 +431,9 @@ number exactly as they would against the model's.
 twice.** `args[0]` is an options bag only for `placeOrder` — `cancelOrders` and
 `updateOrder` put an order ID there and `setLeverage` a symbol, so a blind patch
 corrupts them. And every check above is private to `resolvePlan.ts`, so a patch
-applied outside skips all of them. **Fat-finger is enforced nowhere else on this
-path**: `prepareOrder` excludes it by design and the Agent never calls the web
+applied outside skips all of them. **A placement's fat-finger limit is enforced
+nowhere else on this path** (the web host re-checks amends only): `prepareOrder`
+excludes it by design and the Agent never calls the web
 `createLimitOrder` that has it, so a post-hoc edit would reach a venue with the
 user's own limit unchecked.
 

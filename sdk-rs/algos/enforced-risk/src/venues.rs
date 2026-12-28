@@ -217,7 +217,7 @@ pub fn auto_stop_unavailable_message_info(
 }
 
 /// TS: attachesStopOnResting. Venue and resting kind where the gate's named stop rides the entry,
-/// measured live (TEAL-478); no trigger kind is listed anywhere.
+/// measured live (TEAL-478); a trigger entry only on Bybit linear (TEAL-1286).
 pub fn attaches_stop_on_resting(exchange_name: &str, conditional: bool) -> bool {
     let limit = matches!(
         exchange_name,
@@ -230,7 +230,11 @@ pub fn attaches_stop_on_resting(exchange_name: &str, conditional: bool) -> bool 
             | "bybit"
             | "bybitinverse"
     );
-    limit && !conditional
+    if conditional {
+        exchange_name == "bybit"
+    } else {
+        limit
+    }
 }
 
 /// TS: AttachedStopHeld.

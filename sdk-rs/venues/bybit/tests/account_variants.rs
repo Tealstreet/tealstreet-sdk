@@ -2265,3 +2265,35 @@ fn a_derivatives_engine_lists_no_spot_coins() {
     assert!(h.engine.store().loaded().balance);
     assert_eq!(h.engine.store().currency_balances(), None);
 }
+
+/// TEAL-566: a sale over a size cap counts only coins read since the stream's gap.
+#[test]
+fn currency_balances_are_current_again_once_read_after_a_reconnect() {
+    let mut h = startup(Variant::Spot);
+    h.respond("/v5/order/realtime", 200, SPOT_OPEN_ORDERS);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    authenticate(&mut h);
+    let private = h.socket("/v5/private").unwrap();
+    safe_cex_engine::test_support::balances_are_read_again_after_a_reconnect(
+        &mut h.engine,
+        h.now,
+        private,
+        |r| r.url.contains("/v5/account/wallet-balance"),
+        |sent| {
+            let sent: serde_json::Value = serde_json::from_str(sent).ok()?;
+            let op = sent["op"].as_str().filter(|op| *op != "ping")?;
+            Some(format!(r#"{{"success":true,"ret_msg":"","op":"{op}"}}"#))
+        },
+        |r| {
+            let url = &r.url;
+            let body = if url.contains("/v5/account/wallet-balance") {
+                WALLET
+            } else if url.contains("/v5/order/realtime") {
+                SPOT_OPEN_ORDERS
+            } else {
+                return None;
+            };
+            Some(body.into())
+        },
+    );
+}

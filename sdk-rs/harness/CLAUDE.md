@@ -73,6 +73,23 @@ the reader of the phone app people have today, and fails naming the exchange, fi
 - Not covered: values that only live exchange data produces, and the server's JSON messages.
 - Run it from `sdk-rs/` with the two commands of that row in `.github/workflows/rust.yml`.
 
+`released-server.mjs` checks ONE running server the same way, from the repository root:
+`node --import tsx sdk-rs/harness/released-server.mjs <server url> <account file>`. It joins with a
+test account as the released app does and prints a line each for balance, positions, orders and
+candles, or stops at the first one missing within 60 s and exits 1.
+
+- Use only one of the team's own test accounts from `yarn keys list` in tealstreet-next, never a
+  customer's, and one nobody has open in the app.
+- The account file holds `exchange`, `apiKey`, `secret`, optional `passphrase`, and `proxyToken`.
+  Keep it 0600 and delete it afterwards.
+- `proxyToken` is the test user's own token: run `yarn keys login` in tealstreet-next, sign in as the
+  test user, and copy `accessToken` from `~/.tealstreet-audit/auth.json`. It lasts 7 days.
+- A server that enforces router ownership also needs the router's lease for that token's user on
+  that server; without it the socket closes with 4100, as it does while draining.
+- It sends no order, cancel or setting. At the end it removes the account from the server, unless a
+  chase or TWAP runs or may run there, which that would stop. An account not confirmed as removed
+  is named with how to remove it, and the command exits 1.
+
 ## Binance replay isolation (Lever 9)
 
 The former eleven-case Binance suite is partitioned across `binance`,
@@ -105,9 +122,9 @@ recurring merge conflict.
   `combined`; aliases resolve through `venues.mjs`. `readWasmCaps` in
   `artifact-census.mjs` refuses raw duplicates, unknown/missing families (against
   `artifact-census.json` `budgetVenues`), non-KiB values and any reserve other
-  than 10 KiB. `wasm-budget.mjs` holds only the mechanism.
+  than 128 KiB. `wasm-budget.mjs` holds only the mechanism.
 - **PRs fail only on the byte ceiling** (`wasmBudgetError`: measured > current
-  cap). A reserve under 10 KiB is a `::warning::` and step-summary line
+  cap). A reserve under 128 KiB is a `::warning::` and step-summary line
   (`wasmReserveWarning`), never a failure, and the bot restores it.
 - **Over-cap uploads are PR-only (rule-17 owner, 2026-11-19).** On a PR a
   successfully sealed family stays downloadable after a failed byte ceiling or
@@ -117,16 +134,20 @@ recurring merge conflict.
   master already overran. Failed sealing or cancelled runs publish nothing.
   Retention is measurement evidence only: the family job still fails, required
   coverage still refuses, and replay still requires a successful family job.
-- **A PR that outgrows its cap raises it itself**, in a separate commit that
-  edits `wasm-caps.json`, adds a dated `wasm-caps-history.md` line, and carries
-  a CLEAR naming the growth. The bot is not a path for absorbing an overrun.
+- **Rule 17: a PR touches the caps only when CI fails it for exceeding one.** The
+  reserve is 128 KiB so ordinary growth fits. Do not raise a cap ahead of CI, for
+  a reserve warning, or because a merge from master moved the size; on a conflict
+  in `wasm-caps.json` take master's file. A PR that CI says is over raises that cap
+  itself, to rule 17 on CI's measured size, in a separate commit that adds a dated
+  `wasm-caps-history.md` row and carries a CLEAR naming the growth. The bot is not
+  a path for absorbing an overrun.
 - **The reserve is restored on master by a bot.** `.github/workflows/wasm-caps.yml`
   runs after every master push run of `Rust SDK`, downloads that run's
   `wasm-family-*` and `replay-combined-package` artifacts and runs
   `update-wasm-caps.mjs`: every family seal is validated with the MEASURED tree's
   own `validateCiWasm` (its input list defines that run's fingerprint), the Node
   module must match its seal, size = max(web, Node), and
-  cap = max(cap, ceil((measured + 10 KiB) / KiB) KiB). Caps are never lowered;
+  cap = max(cap, ceil((measured + 128 KiB) / KiB) KiB). Caps are never lowered;
   unmeasured families keep theirs; an unknown family refuses. Raised caps are
   pushed (lease-guarded, recreated from master, keeping raises it already
   carried) to the bot-owned branch `bot/wasm-caps` and written to the job

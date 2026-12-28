@@ -31,6 +31,8 @@ export class WasmEngine implements WasmEngineLike {
   httpChunk(request: number, data: Uint8Array, now: number): string;
   httpEnd(request: number, now: number): string;
   httpFailed(request: number, error: string, now: number): string;
+  /** Our proxy refused the login before forwarding: a write settles `notSent`, a read as `httpFailed`. */
+  httpProxyRefused?(request: number, error: string, now: number): string;
   reconnectRoutes(now: number): string;
   signingPending(attempt: number): boolean;
   /** Trusted pre-start negotiation; absent on builds without address-nonce. */
@@ -77,6 +79,49 @@ export default function init(module?: unknown): Promise<unknown>;
 
 /** Resolved account choices without construction or I/O. */
 export function resolveConstruction(venue: string, optionsJson: string): string;
+
+/**
+ * One account's spike rule engine (TEAL-750, `docs/plans/SPIKE_TRIGGERS_v1.md` in the web repo), in every
+ * build (feature `spike-triggers`). It sends nothing and reads no clock: the host feeds it prices
+ * and account state, performs the steps it answers and reports how each one ended. Both throw on an
+ * input they cannot read, an unknown field included (but not inside a `Market`, `Position` or stored
+ * rule); the engine is unchanged then.
+ *
+ * `call` takes `{now: number (monotonic ms), view, call}` and answers `{steps: Step[], nextWake:
+ * number | null (call `tick` then), watchedSymbols: string[], unfinished: Unfinished[]}`.
+ *
+ * `view`: `{venue, markets?, positions?, locked?: {symbol, side}[], hedged?, autoStopLabels?: string[]}`.
+ * `call`: `{op:'configure', rules (as stored), firings: {[ruleId]: {id, armedAt, firedAt?, host?}[]}}` |
+ * `{op:'setSettingsCurrent', current, revision}` | `{op:'setStanding', standing: 'holder' | 'standby' |
+ * 'pending' | 'fallback' | 'off', takeover}` | `{op:'observe', symbol, last: number | null}` (a trade
+ * price just delivered, equal ones included; null: a delivery without one) | `{op:'resetSymbol', symbol}`
+ * (its feed broke) | `{op:'recordResult', firing, result: 'landed' | 'claimedElsewhere' | 'ruleChanged' |
+ * 'settingsMoved' | 'failed'}` | `{op:'resolve', id, result}` | `{op:'onAccount'}` (the view changed) |
+ * `{op:'tick'}`.
+ *
+ * The host must call `resetSymbol` after a reconnect or a wake, and pass `observe` a price only when the
+ * ticker receipt says the last is a current trade (`lastIsTrade`, and `lastReported` once since the reset).
+ *
+ * `result` of a sent step: `{kind:'placed', orderIds, sent, filled?}` | `{kind:'chaseStarted', job, sent?}` |
+ * `{kind:'ended', filled, reason?, unprotected?}` (`unprotected`: the filled size left with no stop) |
+ * `{kind:'kept', filled, reason?}` (answers a cancel: the limit stays, its filled part's stop unconfirmed) |
+ * `{kind:'refused', reason}` | `{kind:'unknown', reason?}`.
+ *
+ * `Step`: `{step:'record', …the claim}` (nothing is sent before `landed`) | `{step:'send', id, ruleId,
+ * firingId, account, action}` | `{step:'cancel', id, ruleId, firingId, target}` | `{step:'event', kind,
+ * feed, message: RuntimeMessage, …}`.
+ *
+ * `Unfinished`: `{firingId, claimed, message: RuntimeMessage | null, resting: {orderIds, order:
+ * RuntimeMessage}[]}`: what a page closing now leaves behind. Store it on every change; the next page
+ * shows it. `claimed: false` fired only if the server holds the firing. A limit answered `kept` stays in
+ * `resting` for the engine's life: check it is still open before naming it.
+ */
+export class SpikeEngineHost {
+  /** `{host: string, account: string, accountKey?: string}`. */
+  constructor(setupJson: string);
+  call(inputJson: string): string;
+  free(): void;
+}
 
 /**
  * Enforced risk and Auto SL (TEAL-751), combined build only (feature `enforced-risk`): the
@@ -135,7 +180,7 @@ export function resolveConstruction(venue: string, optionsJson: string): string;
  * reduceOnlyMarket, balanceInQuote, adjustedBalance, positions, positionsLoaded,
  * positionsComplete (`=== true`), positionsStale (`=== true`: no size proves anything), accountHedged (`store.options.isHedged === true`), orders, nativeRemaining: {[orderId]: number}, referencePrice?, lotStep?, bid?, ask?, btcPrice?}`, where
  * `adjustedBalance` is the margin-currency slice plus its uPnL (NaN unloaded), `referencePrice` the
- * ticker's positive last, `lotStep` `cliNativeLotStep`, and `bid`/`ask` the raw ticker touch.
+ * ticker's positive last, `minimumAmount` the smallest order in the units orders are sized in (`sliceMinimum`; never `limits.amount.min`, which OKX, BloFin and MEXC publish in coins), `lotStep` `cliNativeLotStep`, and `bid`/`ask` the raw ticker touch.
  * `RunningChase`: `{id, symbol, side, reduceOnly, twapId?, isStopped, remainingSize}`;
  * `RunningTwap`: `{id, symbol, side, reduceOnly, completed, ordersSizes, inFlight?: number}`.
  */
@@ -165,8 +210,9 @@ export function enforcedRiskCall(op: string, input: string): string;
  * `tagAutoStopClientOrderId`) | `{kind:'cancel', orders}` | `{kind:'pause', delayMs}` (no write:
  * answer `done` after it) | `{kind:'readOrders', symbol}` (no write: `done` only once the store holds
  * a read of the symbol's orders sent after this ask, else `failed`).
- * A result: `{kind:'done', ids?}` | `{kind:'failed', message, mayHaveTakenEffect, venueCode?}` (false only for
- * a definitive notSent/rejected) | `{kind:'accountChanged'}` | `{kind:'poll'}`.
+ * A result: `{kind:'done', ids?}` | `{kind:'failed', message, mayHaveTakenEffect, venueCode?, unprotected?}`
+ * (`mayHaveTakenEffect` false only for a definitive notSent/rejected; `unprotected` where the error's `protection`
+ * says so) | `{kind:'accountChanged'}` | `{kind:'poll'}`.
  * `RuntimeMessage`: `{key, params, text}`, the web's i18n key and its English text.
  */
 export class AutoStopMaintainer {
@@ -247,6 +293,14 @@ export class AutoStopMaintainer {
    * timer too) | `{kind:'cancelPastLossCheck', k}` | `{kind:'passAgain', k}` (a round right after this one).
    */
   takeEvents(): string;
+  /**
+   * `{account, owner?, lifetime?, view, now, kept?}`: the shown positions Auto SL waits on, for the host to show, as
+   * `[{symbol, side: 'long' | 'short', reason, stop}]`. `stop`: `resting | unproven` (only an
+   * out-of-date list shows it) `| notSeen | none`. `reason`:
+   * `balanceUnread | turnOnPending | listOutOfDate | dataUnread | stopNotShown | placing`. `kept`: earlier
+   * answers for sides the position list no longer shows but cannot clear, answered again. Changes nothing.
+   */
+  waits(inputJson: string): string;
   /** The frozen max loss record as held now (`trade.enforcedRiskAutoStopFrozen`), JSON. */
   frozen(): string;
   excluded(): string;
