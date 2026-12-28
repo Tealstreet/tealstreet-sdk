@@ -136,6 +136,22 @@ pub struct GridPlan {
     pub shift: u32,
 }
 
+/// The part of [`PlanContext`] a grid keeps using after it is planned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Terms {
+    pub market: MarketRules,
+    pub fees: Fees,
+}
+
+impl PlanContext {
+    pub fn terms(&self) -> Terms {
+        Terms {
+            market: self.market,
+            fees: self.fees,
+        }
+    }
+}
+
 /// The market a level is checked against before it is sent.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quote {

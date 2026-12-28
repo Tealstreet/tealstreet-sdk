@@ -1500,6 +1500,7 @@ test('all native store sections survive transfer with explicit empty replacement
     ['SOCKET_HEALTH', 'socketHealth', { publicHealthy: true, privateHealthy: false, publicInitialized: true, privateInitialized: true, privateCloseCode: 1006 }],
     ['ACTIVE_CHASERS', 'activeChasers', [{ id: 'chase-1', symbol: 'BTCUSDT', size: 3, side: 'buy', currentOrderIds: ['o-1'] }]],
     ['ACTIVE_TWAPS', 'activeTWAPs', [{ id: 'twap-1', accountName: '账户', status: 'paused' }]],
+    ['ACTIVE_GRIDS', 'activeGrids', [{ id: 'grid-1', symbol: 'BTC', status: 'paused', reason: 'serverRestart', levels: [] }]],
     ['ORDERS_RISK', 'ordersRisk', { 'o-1': [{ orderPnl: -12.5, orderLineText: 'UPnL: -12.50', fee: 0.25 }] }],
     ['DISPLAYED_POSITIONS', 'displayedPositions', [{ id: 'p-1', account: '账户', ticker: { last: 100 }, oneMinUpnl: 8, fiveMinUpnl: -3 }]],
     ['DISPLAYED_MARGIN', 'displayedMargin', { longExposure: null, shortExposure: 120, totalNotional: null }],

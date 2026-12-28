@@ -1434,6 +1434,13 @@ pub(crate) const BUILDER_HOLD: safe_cex_engine::setting_holds::SettingKey =
 
 impl Venue for Hyperliquid {
     /// Every command write is a managed request its command owns (TEAL-872).
+    fn added_fee_rate(&self) -> f64 {
+        if self.options.skip_builder_fee {
+            return 0.0;
+        }
+        // In tenths of a basis point.
+        f64::from(self.builder().f) / 100_000.0
+    }
     fn fences_command_writes() -> bool {
         true
     }

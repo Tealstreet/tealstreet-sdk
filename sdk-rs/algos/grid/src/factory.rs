@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 use crate::answer;
 use crate::book::{Effect, GridBook, Key, OnDuration, Settings, View};
 use crate::outcome::{CancelOutcome, StopReason};
-use crate::plan::{GridParams, GridPlan, GridSide, PlanContext, Quote, Spacing, plan};
+use crate::plan::{GridParams, GridPlan, GridSide, PlanContext, Quote, Spacing, Terms, plan};
 
 /// The first eight hex digits of every grid order's client ID ("tsgd"), which an attached
 /// stop inherits.
@@ -47,6 +47,10 @@ pub const GRID_OPS: &[&str] = &[
 pub trait GridHost {
     /// Fees (a builder fee included), margin and maintenance for a grid on `symbol` now.
     fn context(&self, symbol: &str) -> Result<PlanContext, String>;
+    /// Fees and market rules alone, which a restored grid needs before its margin is known.
+    fn terms(&self, symbol: &str) -> Result<Terms, String> {
+        self.context(symbol).map(|context| context.terms())
+    }
     /// Why no grid may start on `symbol`: another algo is opening there, or a kill switch.
     fn refuses_start(&self, symbol: &str) -> Option<String> {
         let _ = symbol;
@@ -243,13 +247,52 @@ impl GridFactory {
     /// within [`CANCEL_ANSWER_MS`].
     pub async fn shutdown(&self, reason: StopReason) -> bool {
         self.0.closing.set(true);
+        self.pause_all(reason);
+        self.0.settled().await
+    }
+
+    /// Pauses every running grid and cancels its levels. Unlike a shutdown, they may resume.
+    pub fn pause_all(&self, reason: StopReason) {
         for id in self.0.ids() {
             let effects = self.0.with(&id, |grid, view| grid.suspend(reason, view));
             self.0.run(&id, effects.unwrap_or_default());
         }
         self.0.publish();
         self.0.woken.notify_one();
-        self.0.settled().await
+    }
+
+    /// The server may not trade for this account any more: every grid is shown as paused, and
+    /// nothing is cancelled.
+    pub fn freeze(&self, reason: StopReason) {
+        self.0.closing.set(true);
+        for grid in self.0.grids.borrow_mut().iter_mut() {
+            grid.freeze(reason);
+        }
+        self.0.publish();
+    }
+
+    /// Every grid here, for what the host counts and announces.
+    pub fn jobs(&self) -> Vec<GridJob> {
+        let grids = self.0.grids.borrow();
+        let job = |grid: &GridBook| GridJob {
+            id: grid.id.clone(),
+            symbol: grid.symbol.clone(),
+            side: grid.side(),
+            paused: grid.is_paused(),
+            settling: grid.is_settling(),
+        };
+        grids.iter().map(job).collect()
+    }
+
+    /// The symbol and ID of each order that can still trade. `None` was never named.
+    pub fn resting(&self) -> Vec<(String, Option<String>)> {
+        let grids = self.0.grids.borrow();
+        let named = |grid: &GridBook| {
+            let symbol = grid.symbol.clone();
+            let ids = grid.resting_ids().into_iter();
+            ids.map(move |id| (symbol.clone(), id)).collect::<Vec<_>>()
+        };
+        grids.iter().flat_map(named).collect()
     }
 
     /// A nuke's first step: ends every grid and waits for its levels to go. The nuke itself
@@ -276,6 +319,17 @@ impl GridFactory {
             stopped,
         }
     }
+}
+
+/// One grid, as the host counts it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridJob {
+    pub id: String,
+    pub symbol: String,
+    pub side: GridSide,
+    pub paused: bool,
+    /// It waits for an order that can still trade.
+    pub settling: bool,
 }
 
 /// What [`GridFactory::stop_for_nuke`] did.
@@ -408,16 +462,9 @@ impl Inner {
         {
             return Err("another grid is already on this market".into());
         }
-        let context = self.host.context(&row.symbol)?;
+        let terms = self.host.terms(&row.symbol)?;
         let now = self.cx.now_ms();
-        let grid = GridBook::restore(
-            row.id,
-            row.symbol,
-            row.saved,
-            &context,
-            CLIENT_ID_MARKER,
-            now,
-        )?;
+        let grid = GridBook::restore(row.id, row.symbol, row.saved, terms, CLIENT_ID_MARKER, now)?;
         self.grids.borrow_mut().push(grid);
         Ok(())
     }
@@ -473,7 +520,15 @@ impl Inner {
             duration_ms,
         };
         let now = self.cx.now_ms();
-        let grid = GridBook::new(start.id, symbol, params, settings, &context, plan, now);
+        let grid = GridBook::new(
+            start.id,
+            symbol,
+            params,
+            settings,
+            context.terms(),
+            plan,
+            now,
+        );
         self.grids.borrow_mut().push(grid);
         self.ensure_driver();
         self.advance(|_, _| {});

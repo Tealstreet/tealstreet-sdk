@@ -71,6 +71,7 @@ pub mod section {
     /// Opt-in [ticker row, `ticker_receipt_flag`s] u32 pairs, one per watched row the
     /// venue delivered since the previous frame, changed or not. Never in a snapshot.
     pub const TICKER_RECEIPTS: u16 = 38;
+    // 39 is `store_frame_wire::Section::ActiveGrids`.
 }
 
 pub mod ticker_receipt_flag {

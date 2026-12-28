@@ -1,5 +1,5 @@
 //! Decodes the native UI sections `safe_cex_engine::store_frame_wire` encodes
-//! (26..=33) into JSON text, for app hosts whose JSON parser is native (Hermes
+//! (26..=33 and 39) into JSON text, for app hosts whose JSON parser is native (Hermes
 //! `JSON.parse`, JSI `Value::createFromJsonUtf8`). The engine's frame ingest skips
 //! these sections. This crate has no dependencies, so tealstreet-mobile's
 //! `yarn sync` carries its sources without the engine; engine/tests/store_frame_json.rs
@@ -40,6 +40,17 @@ mod delta;
 /// `store_frame_wire::Section::SocketHealth`..`ManagedOrders`.
 pub const FIRST_KIND: u16 = 26;
 pub const LAST_KIND: u16 = 33;
+/// `Section::ActiveGrids`, apart from the others because 34..=38 were taken.
+pub const ACTIVE_GRIDS: u16 = 39;
+
+/// Every kind this decodes, in order.
+pub fn kinds() -> impl Iterator<Item = u16> {
+    (FIRST_KIND..=LAST_KIND).chain([ACTIVE_GRIDS])
+}
+
+fn slot(kind: u16) -> Option<usize> {
+    kinds().position(|known| known == kind)
+}
 const MAX_DEPTH: u32 = 128;
 /// Linear duplicate-key scans stay cheap up to this many keys.
 const LINEAR_KEY_SCAN: usize = 32;
@@ -92,7 +103,7 @@ pub struct Session {
     results: Vec<SectionResult>,
     arena: Vec<u8>,
     scratch: Scratch,
-    held: [Option<delta::Held>; (LAST_KIND - FIRST_KIND + 1) as usize],
+    held: [Option<delta::Held>; (LAST_KIND - FIRST_KIND + 2) as usize],
 }
 
 impl Session {
@@ -105,7 +116,7 @@ impl Session {
         self.results.clear();
         self.arena.clear();
         let sections = sections(frame)?;
-        for kind in FIRST_KIND..=LAST_KIND {
+        for kind in kinds() {
             let mut found = sections.iter().filter(|section| section.kind == kind);
             let Some(section) = found.next().copied() else {
                 continue;
@@ -134,8 +145,7 @@ impl Session {
 
     /// The revision-1 payload a kind's revision-2 patches now apply to.
     pub fn held(&self, kind: u16) -> Option<Vec<u8>> {
-        let slot = kind.checked_sub(FIRST_KIND)? as usize;
-        self.held.get(slot)?.as_ref().map(delta::Held::payload)
+        self.held[slot(kind)?].as_ref().map(delta::Held::payload)
     }
 
     /// Forgets every held section, as a client does on a snapshot.
@@ -150,7 +160,7 @@ impl Session {
             ..SectionResult::default()
         };
         let json_offset = self.arena.len();
-        let slot = (section.kind - FIRST_KIND) as usize;
+        let slot = slot(section.kind).expect("only known kinds are decoded");
         let decoded = if section.revision == delta::REVISION {
             delta::apply(frame, section, self.held[slot].take()).map(|mut held| {
                 held.write_json(&mut self.arena);
@@ -222,7 +232,7 @@ fn sections(frame: &[u8]) -> Result<Vec<Span>, FrameError> {
         {
             return Err(FrameError);
         }
-        if (FIRST_KIND..=LAST_KIND).contains(&kind) && revision > delta::REVISION {
+        if slot(kind).is_some() && revision > delta::REVISION {
             return Err(FrameError);
         }
         out.push(Span {

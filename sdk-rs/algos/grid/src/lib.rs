@@ -23,6 +23,6 @@ pub use outcome::{
 pub use plan::{
     Fees, GridLevel, GridParams, GridPlan, GridSide, LIQUIDATION_GAP, MAX_GRID_LEVELS,
     MIN_GRID_LEVELS, Margin, MarketRules, ORDERS_PER_LEVEL, PlanContext, Quote, Spacing,
-    StartRefusal, plan,
+    StartRefusal, Terms, plan,
 };
 pub use reanchor::{REANCHOR_INTERVAL_MS, Reanchor, ReanchorInput, StayReason, reanchor};

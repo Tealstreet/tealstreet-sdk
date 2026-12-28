@@ -42,6 +42,7 @@ export const SECTION = {
   ORDERS_READ_TOKEN: 36,
   OPTION_TICKERS: 37,
   TICKER_RECEIPTS: 38,
+  ACTIVE_GRIDS: 39,
 };
 
 export const NONE = 0xffffffff;
@@ -55,11 +56,11 @@ export const TICKER_FIELDS = [
 export const TICKER_RECEIPT = Object.freeze({ LAST_IS_TRADE: 1, LAST_REPORTED: 2 });
 
 const LEGACY_TICKER_FIELDS = TICKER_FIELDS.slice(0, 11);
-const REVISED_SECTIONS = new Set([SECTION.MARKETS, SECTION.TICKERS, SECTION.TICKER_DELTAS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.FILLS, SECTION.SETTINGS, SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
+const REVISED_SECTIONS = new Set([SECTION.MARKETS, SECTION.TICKERS, SECTION.TICKER_DELTAS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.FILLS, SECTION.SETTINGS, SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS, SECTION.ACTIVE_GRIDS]);
 // ORDERS_READ and VENUE_STATE are read leniently: another revision is absent, not a frame error.
 const KNOWN_SECTIONS = new Set(Object.values(SECTION).filter((kind) => kind !== SECTION.ORDERS_READ && kind !== SECTION.ORDERS_READ_TOKEN && kind !== SECTION.VENUE_STATE));
 /** Native-store sections a negotiated client may receive as revision-2 patches (TEAL-406). */
-const DELTA_SECTIONS = new Set([SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
+const DELTA_SECTIONS = new Set([SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS, SECTION.ACTIVE_GRIDS]);
 export const NATIVE_DELTA_REVISION = 2;
 /** POSITION_GREEKS convention codes (`Store::write_position_greeks`); NaN columns are unpublished. */
 export const GREEK_CONVENTIONS = Object.freeze(['unmeasured', 'bsQuote', 'paPremium']);
@@ -681,6 +682,8 @@ export class Frame {
   socketHealth(state) { return this.nativeStoreSection(SECTION.SOCKET_HEALTH, state); }
   activeChasers(state) { return this.nativeStoreSection(SECTION.ACTIVE_CHASERS, state); }
   activeTWAPs(state) { return this.nativeStoreSection(SECTION.ACTIVE_TWAPS, state); }
+  /** Absent until the account has had a grid. */
+  activeGrids(state) { return this.nativeStoreSection(SECTION.ACTIVE_GRIDS, state); }
   ordersRisk(state) { return this.nativeStoreSection(SECTION.ORDERS_RISK, state); }
   displayedPositions(state) { return this.nativeStoreSection(SECTION.DISPLAYED_POSITIONS, state); }
   displayedMargin(state) { return this.nativeStoreSection(SECTION.DISPLAYED_MARGIN, state); }

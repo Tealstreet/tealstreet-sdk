@@ -19,7 +19,7 @@ use crate::ledger::Ledger;
 use crate::outcome::*;
 use crate::plan::{
     Fees, GridParams, GridPlan, GridSide, MAX_GRID_LEVELS, MIN_GRID_LEVELS, MarketRules,
-    PlanContext, Quote,
+    PlanContext, Quote, Terms,
 };
 use crate::reanchor::{Reanchor, ReanchorInput, reanchor};
 use crate::rounding::{Round, steps, to_step};
@@ -311,7 +311,7 @@ impl GridBook {
         symbol: String,
         params: GridParams,
         settings: Settings,
-        context: &PlanContext,
+        terms: Terms,
         plan: GridPlan,
         now: f64,
     ) -> Self {
@@ -320,8 +320,8 @@ impl GridBook {
             symbol,
             params,
             settings,
-            market: context.market,
-            fees: context.fees,
+            market: terms.market,
+            fees: terms.fees,
             moving: None,
             moved_at: None,
             move_refused: None,
@@ -330,7 +330,7 @@ impl GridBook {
             ended: VecDeque::new(),
             strays: VecDeque::new(),
             next_key: 1,
-            ledger: Ledger::new(params.side, context.market.contract_size),
+            ledger: Ledger::new(params.side, terms.market.contract_size),
             start: plan.clone(),
             plan,
             mode: Mode::Running,
@@ -393,7 +393,7 @@ impl GridBook {
         id: String,
         symbol: String,
         saved: Value,
-        context: &PlanContext,
+        terms: Terms,
         marker: &str,
         now: f64,
     ) -> Result<Self, String> {
@@ -407,7 +407,7 @@ impl GridBook {
             symbol,
             saved.params,
             saved.settings,
-            context,
+            terms,
             saved.start,
             saved.started_at,
         );
@@ -452,6 +452,20 @@ impl GridBook {
             self.moving = None;
         }
         self.step(view)
+    }
+
+    /// The server lost the right to trade here: pauses without sending anything, so levels may
+    /// still rest and fill.
+    pub(crate) fn freeze(&mut self, reason: StopReason) {
+        if self.mode == Mode::Running {
+            self.mode = Mode::Paused;
+            self.reason = Some(reason);
+            self.detail.clear();
+        }
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.mode == Mode::Paused
     }
 
     /// An order that can still trade, or a stop that is not yet confirmed, and that an answer
