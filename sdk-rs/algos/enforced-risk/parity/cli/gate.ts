@@ -16,7 +16,7 @@ import type { EnforcedRiskAccountPolicy } from '@tealstreet/script-api-core/src/
 import type { OpeningOrderSizing } from '@tealstreet/script-api-core/src/api/CoreApi.types';
 import type { HostOpeningAdmission } from '@tealstreet/script-api-core/src/adapter/HostBindings';
 
-import { OrderSide, OrderType, PositionMode } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
 import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { enforceOpeningRisk } from '@tealstreet/script-api-core/src/order/enforcedRisk';
@@ -34,6 +34,7 @@ import {
   answerCliSend,
   cliLedgerOf,
   hasFreshPositionsRead,
+  isHedgedTrade,
   noteCliFill,
   noteCliPositions,
   noteSentBracket,
@@ -128,8 +129,6 @@ const nativeMinimumOf = (market: Market, exchangeName: string): number => {
   return positive(market.contractSize) ? min / market.contractSize : 0;
 };
 
-const isHedged = (book: EnforcedRiskBook) => book.positions.some((p) => p.positionMode === PositionMode.Hedged);
-
 interface ReadBook {
   readonly book: EnforcedRiskBook;
   readonly hedged: boolean;
@@ -202,7 +201,7 @@ const readBook = (
     plannedStops: plannedStopsOf(),
     sentBrackets: sentBracketsOf(account, market.symbol),
   });
-  const hedged = isHedged(base);
+  const hedged = isHedgedTrade(account, exchange, market.symbol);
   writeCliLedger(
     account,
     reserveRestingEntries(cliLedgerOf(account), base, account, market.symbol, { at: Date.now(), hedged }),
