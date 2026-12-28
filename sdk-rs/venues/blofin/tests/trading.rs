@@ -523,7 +523,7 @@ fn assert_dispatched_ambiguity_for<'a>(
                         "protective-create" => "stop_market",
                         _ => "conditional",
                     };
-                    let orders = serde_json::from_value(serde_json::json!([{"symbol":"BTCUSDT","type":kind,"side":"sell","amount":1,"price":55000,"triggerPrice":61000,"reduceOnly":operation != "algo-create"}])).unwrap();
+                    let orders = serde_json::from_value(serde_json::json!([{"symbol":"BTCUSDT","type":kind,"side":"sell","amount":1,"price":if kind == "stop_market" { 61000 } else { 55000 },"triggerPrice":61000,"reduceOnly":operation != "algo-create"}])).unwrap();
                     (
                         Command::PlaceOrders { command: 7, orders },
                         match operation {
@@ -3119,15 +3119,53 @@ fn a_partly_succeeded_cancel_envelope_stops_but_retains_applied_facts() {
             .as_ref()
             .is_none_or(|partial| partial.order_ids.is_empty())
     );
-    assert!(error.elements.as_ref().unwrap().iter().all(|row| matches!(
-        row.result,
-        safe_cex_engine::write_plan::ElementResult::Applied { .. }
-    )));
-    // The gone order stays listed until the order read answers (TEAL-1279).
+    // The gone one is not proven cancelled: it may have filled (TEAL-1262).
+    let applied: Vec<_> = error
+        .elements
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            matches!(
+                row.result,
+                safe_cex_engine::write_plan::ElementResult::Applied { .. }
+            )
+        })
+        .collect();
+    assert_eq!(applied, [false, true]);
+    // It stays listed until the order read answers (TEAL-1279).
     assert_eq!(
         h.e.store().order("1000171264712").unwrap().status,
         safe_cex_engine::model::OrderStatus::Canceling
     );
+}
+
+/// BloFin documents 1000 as an order already cancelled: without the ambiguous text it is
+/// the proof, and nothing is read (TEAL-1262).
+#[test]
+fn a_cancel_answered_already_cancelled_reads_nothing() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    seed_order(&mut h, "12", "");
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["12".into()],
+        }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-batch-orders",
+        r#"{"code":"1","data":[{"orderId":"12","code":"1000"}]}"#,
+    );
+    assert!(
+        h.actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. })))
+    );
+    assert!(!h.pending.iter().any(|r| r.url.contains("order-detail")));
 }
 
 /// AGT-46: reduce-only stop-market and stop-limit triggers were refused as an

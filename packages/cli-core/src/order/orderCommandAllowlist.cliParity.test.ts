@@ -39,7 +39,7 @@ import {
 // This compares the orders sent; the mock's positions never move, so do not wait for them to close.
 vi.mock('./confirmClosed', async (original) => ({
   ...(await original<typeof import('./confirmClosed')>()),
-  confirmClosed: vi.fn(async () => undefined),
+  confirmClosed: vi.fn(async () => ({})),
 }));
 
 const TICKERS: Record<string, { symbol: string; last: number; bid: number; ask: number; mark: number; index: number }> =

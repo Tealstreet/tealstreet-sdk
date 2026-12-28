@@ -1,5 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #![allow(dead_code)]
+#[path = "trading/gone_order.rs"]
+mod gone_order;
 #[path = "trading/lost_row_cancel.rs"]
 mod lost_row_cancel;
 mod support;
@@ -524,6 +526,11 @@ fn an_idempotent_cancel_51400_completes_without_an_error_and_reconciles() {
         );
         let out = prepared(&mut e, 6.);
         assert!(
+            terminals(&out, 2).is_empty(),
+            "held until each order's status"
+        );
+        let out = support::gone_reads(&mut e, out, 6., "canceled");
+        assert!(
             !out.iter().any(|action| matches!(
                 action,
                 Action::Notice(
@@ -587,6 +594,7 @@ fn a_gone_stop_does_not_block_the_replacement() {
         6.,
     );
     let reads = prepared(&mut e, 6.);
+    let reads = support::gone_reads(&mut e, reads, 6., "canceled");
     assert!(matches!(terminals(&reads, 2)[..], [Ok(_)]), "{reads:?}");
 
     let is = |method: Method| move |a: &&Action| matches!(a, Action::Http(r) if r.method == method);
@@ -1067,7 +1075,7 @@ fn positive_dust_protection_rejects_the_whole_batch_before_writes() {
             ],
         );
         assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(out.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.legacy_text().contains("too small"))));
+        assert!(out.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.legacy_text().contains("smallest order step"))));
     }
 }
 
@@ -2926,7 +2934,8 @@ fn review_cancel_two_rows(data: &str) -> Vec<Action> {
         &format!(r#"{{"code":"0","data":{data}}}"#),
         6.,
     );
-    prepared(&mut e, 6.)
+    let out = prepared(&mut e, 6.);
+    support::gone_reads(&mut e, out, 6., "canceled")
 }
 
 #[test]
@@ -3221,12 +3230,9 @@ fn cancel_batch_unknown_reporting_distinguishes_satisfied_and_refused_rows() {
         );
         let elements = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
         if code == "51400" {
-            assert_eq!(
-                elements[0],
-                serde_json::json!({
-                    "index": 0, "status": "applied", "effect": "cancel", "targetOrderId": "1"
-                })
-            );
+            // 51400 covers a fill too, and a failed command asks nothing more (TEAL-1262).
+            assert_eq!(elements[0]["status"], "unknown");
+            assert_eq!(elements[0]["error"]["venueCode"], "51400");
         } else {
             assert_eq!(elements[0]["status"], "notSent");
             assert_eq!(elements[0]["error"]["outcome"], "rejected");

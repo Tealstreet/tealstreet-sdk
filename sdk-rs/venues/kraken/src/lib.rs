@@ -48,6 +48,10 @@ pub enum Pending {
     Signing(Box<Pending>, Context),
     Account(account::Request),
     Trade(trading::Request),
+    GoneOrder {
+        token: u64,
+        id: String,
+    },
     History(Box<history::Request>),
     PublicTrades(Box<public_trades::Request>, Context),
     Markets {
@@ -986,7 +990,7 @@ impl Venue for Kraken {
             Pending::Account(r) => self.account_item(cx, r, item),
             Pending::History(r) => self.history_item(cx, r, item),
             Pending::PublicTrades(r, child) => self.public_trades_item(cx, r, child, item),
-            Pending::Trade(_) => {}
+            Pending::Trade(_) | Pending::GoneOrder { .. } => {}
             Pending::Markets { rows, .. } => match serde_json::from_str::<Instrument<'_>>(item) {
                 Ok(m) => {
                     if !m.symbol.starts_with("PF_") || m.tradeable == Some(false) {
@@ -1129,6 +1133,14 @@ impl Venue for Kraken {
             }
             Pending::Trade(r) => {
                 self.trading_http(cx, r, response);
+                return;
+            }
+            Pending::GoneOrder { token, id } => {
+                let end = (200..300)
+                    .contains(&response.status)
+                    .then(|| trading::order_end(response.body, &id))
+                    .flatten();
+                cx.gone_order_read(token, end);
                 return;
             }
             Pending::History(r) => {
@@ -1515,6 +1527,22 @@ impl Venue for Kraken {
             }
         }
     }
+    /// Futures only: spot's own cancel answers never say an order was already gone.
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        let token = read.token;
+        let form = sign::form(&[("orderIds", read.id.clone())]);
+        let pending = Pending::GoneOrder { token, id: read.id };
+        if self
+            .signed_request(cx, Method::Post, trading::ORDER_STATUS, form, pending)
+            .is_err()
+        {
+            cx.gone_order_read(token, None);
+        }
+    }
     fn on_request_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
         match pending {
             Pending::Signing(pending, context) => {
@@ -1523,6 +1551,7 @@ impl Venue for Kraken {
             }
             Pending::Account(r) => self.account_failed(cx, r, error),
             Pending::Trade(r) => self.trading_failed(cx, r, error),
+            Pending::GoneOrder { token, .. } => cx.gone_order_read(token, None),
             Pending::History(r) => self.history_failed(cx, *r, error),
             Pending::PublicTrades(r, child) => {
                 if r.delivery(cx, &child) {

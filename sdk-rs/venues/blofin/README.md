@@ -21,10 +21,15 @@ numeric `status` is emitted only in 100–599. No other fields, native diagnosti
 text, URL, endpoint, query, body or signed payload enter this projection.
 
 Both feeds use the engine-managed lifecycle with independent epochs and retries.
-Public keeps connect 20 s, idle 20 s, ping 5 s and backoff cap 16 s. Private keeps a 10 s
+Public keeps connect 10 s, idle 20 s, ping 5 s and backoff cap 16 s. Private keeps a 10 s
 connection deadline, separate 10 s authentication deadline, ping 5 s and idle 20 s.
 Pongs refresh liveness but never extend authentication. Only definitive code 0
 login proof enables subscriptions and private financial payload publication.
+
+The public connect deadline must stay well under the engine's 20 s `ws.public_unavailable` wait. At
+20 s one hung dial showed that notice before its first retry (TEAL-1226); at 10 s the retry goes out
+about 11 s in. BloFin documents one new connection per second per IP, but on 2026-12-26 it accepted six
+at once and eight back to back, and one socket carried all 1,030 ticker and funding topics.
 
 The unchanged Primary SessionAuth provider signs a fresh login per current
 Opened. The signed login is never an interest or replayed on reconnect. Public
@@ -168,7 +173,17 @@ overshoot: amount 6 with those bounds yields `[3,3,1]`.
 
 `WritePlan` reports per-element outcomes without selecting execution policy.
 The existing native amendment fast path retains its cancel/re-place fallback
-for a surviving TP/SL sibling after a definite refusal or failed verification.
+for a surviving TP/SL sibling after a definite refusal, or a read-back that answers
+without the kept leg. Accepting a leg removal does not prove it (TEAL-868): only a
+read-back without the removed leg ends its row and drops that leg from the kept leg's
+source, which the next edit's read-back compares against. When that read shows neither
+leg, the removed row still closes and the cancel/re-place fallback then runs. An HTTP
+answer that still lists both legs, is an error, or carries a malformed trigger is read
+again up to twice, 500 ms apart; the cancel then fails as unconfirmed and names the
+cause, both rows go back to what they were, a census is requested, and the kept
+leg is never cancelled for it. A read lost without an HTTP answer is not repeated. A frame sent
+before a proven removal does not bring the leg back, and a frame moving the leg after
+the removal was planned is newer than the proof.
 A cancel that removes a TP/SL leg it puts back (a sibling of a cancelled leg, or
 the held opposite leg a full-position placement merges) is re-checked when it is
 released: the kept leg must still be open on the same side at the same trigger, size
@@ -333,6 +348,12 @@ attached to it inline, and for a tpsl the kept copies of its legs. An accepted c
 or an already-gone answer (`1000`, `102068`) ends that whole set, answering as for
 a listed row; an Unknown answer keeps all of it and is never resent. A copy is
 never marked Canceling or reopened.
+
+**Already gone.** `1000` is documented as already cancelled, and is that proof unless its text is the
+"filled, triggered, canceled or does not exist" one, which `102068` and `500` carry too. That text says
+only that the order ended, so a plain cancel then reads it (TEAL-1262, `src/gone_order.rs`): `order-detail`,
+`orders-tpsl-history` or `orders-algo-history`, by its id. A leg attached inline counts as cancelled only when
+its entry's `order-detail` says cancelled with a zero `filledSize`. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
 An id with no row, acknowledgement or routable copy is refused NotSent and never
 guessed onto a symbol: "Open orders are still loading" while the store's orders are
 unloaded, otherwise "isn’t among your open orders". BloFin does not answer

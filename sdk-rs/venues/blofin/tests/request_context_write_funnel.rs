@@ -684,11 +684,19 @@ fn a_gone_stop_goes_at_once_and_a_new_order_is_accepted() {
             200,
             &format!(r#"{{"code":"0","data":[{row}]}}"#),
         );
-        succeeded(&h, 7);
         assert!(h.e.store().order("1009__stop_loss").is_none(), "{row}");
         assert_eq!(count(&h, "orders-pending?"), 1, "{row}");
         command(&mut h, place(9, 1.0));
         assert!(goes_ahead(&h, 9), "{row}");
+        // The cancel itself waits for how the stop ended (TEAL-1262); the new order does not.
+        assert!(terminals(&h, 7).is_empty(), "{row}");
+        reply(
+            &mut h,
+            "orders-tpsl-history",
+            200,
+            r#"{"code":"0","data":[{"tpslId":"1009","state":"canceled"}]}"#,
+        );
+        succeeded(&h, 7);
     }
 }
 
