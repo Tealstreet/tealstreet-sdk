@@ -38,6 +38,11 @@ above the new bullet points before running `yarn release`.
   everything has closed.**
 - **MEXC: closing orders and stops sized in dollars are rounded down to whole
   contracts** instead of being refused.
+- **OKX and BloFin: an order sized down to your max loss is no longer refused
+  as below the market's minimum** when it is above it.
+- **Switching to an account that is still connecting waits for that
+  connection.** Typing `account <name>` right after starting the CLI used to
+  open a second one, so every fill was shown twice.
 - **Closing a live view keeps your earlier output on screen.**
 - **Demo money is left out of totals across accounts.**
 - **Accounts load on slow connections** instead of starting over.
