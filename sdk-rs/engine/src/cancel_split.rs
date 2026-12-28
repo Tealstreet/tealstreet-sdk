@@ -458,18 +458,23 @@ impl Split {
                 _ => Ending::Cancelled,
             });
         }
-        // A leg without an order of its own went only if its entry did: a fill may have armed it.
+        // A leg without an order of its own went only if its entry did, unfilled: any fill may
+        // have armed it, so one that isn't proven gone may still be open.
         for at in &part {
             let target = &self.targets[*at];
             let entry = part.iter().map(|own| &self.targets[*own]).find(|own| {
                 own.id != target.id && crate::order_locks::native(&target.id) == own.id
             });
-            if matches!(target.ending, Some(Ending::Cancelled))
-                && matches!(
+            let unproven_leg = match &target.ending {
+                Some(Ending::Failed(_, own)) => {
+                    entry.is_some() && own.outcome == Some(Outcome::Unknown)
+                }
+                _ => matches!(
                     entry.and_then(|own| own.ending.as_ref()),
                     Some(Ending::Failed(..))
-                )
-            {
+                ),
+            };
+            if unproven_leg {
                 let unproven = VenueError::new(crate::error::GONE_ORDER_TEXT);
                 let ending = self.failed(*at, unproven.outcome(Outcome::Unknown));
                 self.targets[*at].ending = Some(ending);
