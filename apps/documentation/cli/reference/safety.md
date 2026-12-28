@@ -334,6 +334,26 @@ Spot and options are never governed. The last read setting is kept in `enforced-
 The rules themselves come from the same engine the web app uses, so the CLI
 never applies a different version of them.
 
+### After a lost connection {#enforced-risk-lost-connection}
+
+An opening order that disappeared while the CLI was disconnected may have
+filled. Enforced risk keeps counting the part that was not filled, with or
+without Auto SL, so a new order on that market can be made smaller or refused.
+The message then says why.
+
+- The order counts until your orders and your positions have both been read
+  again, and the exchange shows your position on that market or confirms there
+  is none. A positions list that is current but not complete is
+  not enough when it leaves that market out. The order can therefore still count
+  after the [degraded-connection lock](#degraded-connection-lock) has lifted.
+- If this lasts more than about 3 seconds, the CLI prints one line naming the
+  market and side, and another once it is settled. A short reconnect that
+  changes nothing prints nothing.
+- If the exchange does not confirm it, the order keeps counting until you
+  restart the CLI. After a restart it no longer counts, so check your positions
+  first.
+- Closing and reduce-only orders are never held up.
+
 ---
 
 ## Auto SL {#auto-sl}
@@ -381,6 +401,9 @@ so two devices never place a stop for the same position:
 - **Right after you start the CLI, an opening order waits for Auto SL.** It
   waits up to 5 seconds for Auto SL to be ready, then goes as above. If Auto SL
   is not ready by then, the order is refused and the message says why.
+- **Auto SL's stops trigger on mark price where the exchange offers it.** On
+  KuCoin they trigger on last price. Your own stop, or a planned stop sent with
+  your order, keeps the trigger price you chose.
 - **`breakeven` makes the stop yours.** Auto SL no longer moves a stop you set
   with `breakeven` or with `stop` for the whole position. `move` and `bump` do
   not do this: Auto SL moves its own stop back.
