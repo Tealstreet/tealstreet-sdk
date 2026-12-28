@@ -406,9 +406,10 @@ band check narrows that before the write.
 ## A sized stop before its position is seen (TEAL-1165)
 
 A stop or take profit with a size is sent with that size even when the SDK sees no position
-yet, or one under a lot. Only a typed 0 means the whole position. A size that rounds to 0
-is refused as below the smallest order step, together with the rest of its command, so an
-entry never goes out without its stop. The same goes for editing a stop's size.
+yet, or one under a lot. Only a typed 0 means the whole position. The
+engine's `order_minimum` refuses a lone stop, or an edit, whose size rounds to 0; a command
+that mixes one with an entry passes that check, so `place_calls` refuses all of it. The
+entry never goes out without its stop.
 
 The typed size is kept because an entry sent just before the stop can fill first, and a
 whole-position stop would then close all of it. While the side is flat Bitget refuses both kinds with `31008`.

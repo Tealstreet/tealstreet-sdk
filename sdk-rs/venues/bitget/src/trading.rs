@@ -3211,11 +3211,6 @@ impl BitgetFutures {
         {
             return Err("invalid Bitget amendment".into());
         }
-        if is_algo(order.kind)
-            && let Some(refusal) = amount.and_then(|amount| stop_below_lot(m, amount))
-        {
-            return Err(refusal);
-        }
         let linked: Vec<_> = cx
             .store
             .orders()
