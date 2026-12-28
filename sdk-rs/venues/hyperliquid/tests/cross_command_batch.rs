@@ -369,12 +369,13 @@ fn a_short_batch_reply_proves_nothing_for_any_command() {
 #[test]
 fn only_plain_placements_on_the_same_dex_join_and_queue_order_holds() {
     let mut stop: PlaceOrderOpts = serde_json::from_value(json!({
-        "symbol":"BTC-PERP","type":"stop_market","side":"sell","amount":0.001,"price":40,
+        "symbol":"BTC-PERP","type":"stop_market","side":"sell","amount":1,"price":40,
         "reduceOnly":true
     }))
     .unwrap();
     stop.client_order_id = None;
     let mut bracketed = limit("BTC-PERP", "buy", 60.);
+    bracketed.amount = 1.;
     bracketed.stop_loss = Some(40.);
     let commands = vec![
         vec![tap(0)],

@@ -1,62 +1,110 @@
 //! Hyperliquid refuses a new order worth under $10. Rounding to the size step alone can put one
-//! there: $10 of BTC at 48,500 is 0.00020619, sent as 0.0002, worth $9.70.
+//! there: $10 of BTC at 49,196 is 0.00020327, sent as 0.0002, worth $9.83.
 use super::*;
+use safe_cex_engine::Store;
+use safe_cex_engine::order_minimum::OrderMinimum;
 
 /// Why none of `orders` can be placed, if every one is an entry worth too little. As with the
 /// size minimum, a batch with one order Hyperliquid may take is left to Hyperliquid.
-pub(super) fn refusal(cx: &Cx<'_, Pending>, orders: &[PlaceOrderOpts]) -> Option<String> {
-    let mut reasons = orders.iter().map(|order| entry_refusal(cx, order));
-    let first = reasons.next()??;
-    reasons.all(|reason| reason.is_some()).then_some(first)
-}
-
-fn entry_refusal(cx: &Cx<'_, Pending>, order: &PlaceOrderOpts) -> Option<String> {
-    let market = cx.store.market(&order.symbol)?;
-    if market.is_spot == Some(true)
-        || order.reduce_only == Some(true)
-        || !matches!(order.kind, OrderType::Limit | OrderType::Market)
-        || may_close(cx.store, order)
-    {
+pub(super) fn refusal(
+    store: &Store,
+    orders: &[PlaceOrderOpts],
+    minimum: impl Fn(&Market, OrderType) -> OrderMinimum,
+) -> Option<String> {
+    let mut small = orders.iter().map(|order| worth_too_little(store, order));
+    let first = small.next()??;
+    if !small.all(|small| small.is_some()) {
         return None;
     }
-    let step = market.precision.amount;
-    let price = match order.kind {
-        OrderType::Limit => price_wire(order.price?, step, false).ok()?.parse().ok()?,
-        _ => market_value_price(cx.store.ticker(&order.symbol)?)?,
+    let order = &orders[0];
+    let market = store.market(&order.symbol)?;
+    let smallest = minimum(market, order.kind).required(market, first.lowest_price, false, 1);
+    let (what, at) = match order.kind {
+        OrderType::StopLoss | OrderType::TakeProfit => (
+            small_stop::trigger_word(order.kind, false),
+            " at its trigger price",
+        ),
+        _ => ("order", ""),
     };
-    let amount = num::adjust(order.amount, step);
-    let worth = amount * price;
-    if worth >= MIN_ORDER_VALUE || amount <= 0. {
-        return None;
-    }
-    let mut smallest = num::adjust(MIN_ORDER_VALUE / price, step);
-    if smallest * price < MIN_ORDER_VALUE {
-        smallest = num::adjust(smallest + step, step);
-    }
+    let batch = match orders.len() {
+        1 => String::new(),
+        count => format!(" All {count} orders are too small, so none were sent."),
+    };
     Some(format!(
-        "This order is worth ${:.2}, and Hyperliquid's minimum is ${MIN_ORDER_VALUE}. The smallest size at this price is {} {}.",
-        (worth * 100.).floor() / 100.,
-        num::format(smallest),
+        "This {what} is worth ${:.2}{at}, and Hyperliquid's minimum is ${MIN_ORDER_VALUE}. The smallest size that works here is {} {}.{batch}",
+        (first.worth * 100.).floor() / 100.,
+        num::format(round_up(smallest, market.precision.amount)),
         market.base
     ))
 }
 
-/// Hyperliquid lets an order under $10 close a whole position, so one that may is left to it.
-fn may_close(store: &safe_cex_engine::Store, order: &PlaceOrderOpts) -> bool {
-    !store.positions_complete_for(&order.symbol)
-        || store.loaded().positions_stale
-        || store.positions().iter().any(|position| {
-            position.symbol == order.symbol
-                && position.contracts > 0.
-                && (position.side == PositionSide::Long) == (order.side == OrderSide::Sell)
-        })
+pub(super) struct SmallOrder {
+    worth: f64,
+    /// The lowest price Hyperliquid may value it at: a size that is enough there always is.
+    lowest_price: f64,
 }
 
-/// Hyperliquid values a market order near the market price, not at the 5% cap it is sent with
-/// (live 2026-12-28). Which price it reads is not published, so the highest one decides.
-fn market_value_price(ticker: &Ticker) -> Option<f64> {
-    [ticker.mark, ticker.last, ticker.mid_price.unwrap_or(0.)]
-        .into_iter()
-        .filter(|price| price.is_finite() && *price > 0.)
-        .reduce(f64::max)
+/// An entry worth under $10 at every price Hyperliquid may value it at.
+pub(super) fn worth_too_little(store: &Store, order: &PlaceOrderOpts) -> Option<SmallOrder> {
+    let market = store.market(&order.symbol)?;
+    let step = market.precision.amount;
+    let amount = num::adjust(order.amount, step);
+    if market.is_spot == Some(true)
+        || order.reduce_only == Some(true)
+        || order.close == Some(true)
+        || amount <= 0.
+        || small_stop::may_close(store, order, step)
+    {
+        return None;
+    }
+    let (lowest_price, highest) = value_prices(store, order, step)?;
+    let worth = amount * highest;
+    (worth < MIN_ORDER_VALUE).then_some(SmallOrder {
+        worth,
+        lowest_price,
+    })
+}
+
+/// The lowest and highest price Hyperliquid may value `order` at. One that crosses the book is
+/// valued at the market, not at its limit (live 2026-12-28), so a sell never counts for less than
+/// the market. A buy priced above it may be let through, for Hyperliquid to refuse.
+fn value_prices(store: &Store, order: &PlaceOrderOpts, step: f64) -> Option<(f64, f64)> {
+    let market = store.ticker(&order.symbol).and_then(market_prices);
+    if order.kind == OrderType::Market {
+        return market;
+    }
+    let own: f64 = price_wire(order.price?, step, false).ok()?.parse().ok()?;
+    match (order.kind, order.side) {
+        (OrderType::StopLoss | OrderType::TakeProfit, _) => Some((own, own)),
+        (OrderType::Limit, OrderSide::Sell) => {
+            market.map(|(lowest, highest)| (own.max(lowest), own.max(highest)))
+        }
+        (OrderType::Limit, OrderSide::Buy) => {
+            Some((market.map_or(own, |(lowest, _)| own.min(lowest)), own))
+        }
+        _ => None,
+    }
+}
+
+/// Which market price Hyperliquid reads is not published, so all of them count.
+fn market_prices(ticker: &Ticker) -> Option<(f64, f64)> {
+    [
+        ticker.mark,
+        ticker.last,
+        ticker.mid_price.unwrap_or(0.),
+        ticker.index,
+    ]
+    .into_iter()
+    .filter(|price| price.is_finite() && *price > 0.)
+    .map(|price| (price, price))
+    .reduce(|(lowest, highest), (price, _)| (lowest.min(price), highest.max(price)))
+}
+
+fn round_up(size: f64, step: f64) -> f64 {
+    let nearest = num::adjust(size, step);
+    if nearest >= size * (1. - 1e-9) {
+        nearest
+    } else {
+        num::adjust(nearest + step, step)
+    }
 }
