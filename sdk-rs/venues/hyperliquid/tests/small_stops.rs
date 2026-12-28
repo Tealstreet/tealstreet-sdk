@@ -7,7 +7,7 @@ use safe_cex_engine::log::code::CHILD_LEG_FAILED;
 use safe_cex_engine::{Action, Command, Engine, Event, LogEvent, Notice, Outcome, VenueError};
 use safe_cex_venue_hyperliquid::Hyperliquid;
 use serde_json::{Value, json};
-use support::{kind, message, prepared_now, ready, reply};
+use support::{advance_packet_timers, kind, message, prepared_now, ready, reply};
 
 const AUTO_STOP_ID: &str = "0x74736173aaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -55,10 +55,21 @@ fn entry(symbol: &str, amount: f64, price: f64, stop_loss: f64) -> Value {
     json!({"symbol":symbol,"type":"limit","side":"buy","amount":amount,"price":price,"stopLoss":stop_loss})
 }
 
+fn market(amount: f64) -> Value {
+    json!({"symbol":"BTC-PERP","type":"market","side":"buy","amount":amount})
+}
+
+/// An add of 0.04 whose stop Auto SL set: the entry's client ID says so.
+fn auto_entry(take_profit: Value) -> Value {
+    let mut order = entry("BTC-PERP", 0.04, 95., 80.);
+    order["clientOrderId"] = json!(AUTO_STOP_ID);
+    order["takeProfit"] = take_profit;
+    order
+}
+
 #[test]
 fn a_partial_stop_under_ten_dollars_is_refused_before_sending() {
     let target = json!({"symbol":"BTC-PERP","type":"take_profit_market","side":"sell","amount":0.04,"price":120,"reduceOnly":true});
-    let plain = json!({"symbol":"BTC-PERP","type":"limit","side":"buy","amount":1,"price":90});
     for (name, held, orders, leg, worth) in [
         ("stop", 2., json!([stop(0.04)]), "stop loss", "$3.20"),
         ("target", 2., json!([target]), "take profit", "$4.80"),
@@ -70,11 +81,18 @@ fn a_partial_stop_under_ten_dollars_is_refused_before_sending() {
             "$8.80",
         ),
         (
-            "stop that covers the position but not the entry sent with it",
+            "stop that covers half of what a market entry makes",
             0.04,
-            json!([plain, stop(0.04)]),
+            json!([market(0.04), stop(0.04)]),
             "stop loss",
             "$3.20",
+        ),
+        (
+            "trader's target on an entry with Auto SL's stop",
+            2.,
+            json!([auto_entry(json!(120))]),
+            "take profit",
+            "$4.80",
         ),
     ] {
         let sent = place(&mut holding(held), orders);
@@ -101,6 +119,7 @@ fn a_stop_hyperliquid_would_carry_out_is_sent() {
         ("closes the whole position", 0.04, json!([stop(0.04)])),
         ("whole-position stop", 2., json!([stop(0.)])),
         ("Auto SL's own", 2., json!([auto_stop])),
+        ("Auto SL's own on an add", 2., json!([auto_entry(json!(0))])),
         (
             "entry from flat, closed whole by its own stop",
             2.,
@@ -110,6 +129,77 @@ fn a_stop_hyperliquid_would_carry_out_is_sent() {
         let sent = place(&mut holding(held), orders);
         assert!(sent.refusal.is_none(), "{name}: {:?}", sent.refusal);
         assert!(sent.write, "{name}");
+    }
+}
+
+/// The stop's wire after the orders before it are answered, their fill streamed first or not.
+fn stop_wire(held: f64, first: Value, stop_size: f64, is_fill_seen: bool) -> (Value, Value) {
+    let mut engine = holding(held);
+    let command = Command::PlaceOrders {
+        command: 77,
+        orders: serde_json::from_value(json!([first, stop(stop_size)])).unwrap(),
+    };
+    engine.handle(2000., Event::Command(command));
+    let write = |engine: &mut Engine<Hyperliquid>| {
+        let actions = prepared_now(engine);
+        // Writes are 334 ms apart.
+        let until = safe_cex_engine::test_support::dispatch_now(engine) + 400.;
+        advance_packet_timers(engine, actions, until)
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+                _ => None,
+            })
+            .expect("a write")
+    };
+    let entry = write(&mut engine);
+    let amount = first["amount"].as_f64().unwrap();
+    let is_market = first["type"] == "market";
+    if is_market && is_fill_seen {
+        engine
+            .store_mut()
+            .update_positions(|position| position.contracts = held + amount);
+    }
+    let status = if is_market {
+        json!({"filled":{"totalSz":amount.to_string(),"avgPx":"100","oid":12}})
+    } else {
+        json!({"resting":{"oid":12}})
+    };
+    let text = json!({"status":"ok","response":{"type":"order","data":{"statuses":[status]}}});
+    reply(&mut engine, &entry, 200, &text.to_string());
+    let body: Value = serde_json::from_str(write(&mut engine).body.as_deref().unwrap()).unwrap();
+    let action = &body["action"];
+    (action["orders"][0]["s"].clone(), action["grouping"].clone())
+}
+
+#[test]
+fn whether_a_stop_closes_the_whole_position_is_decided_once() {
+    let resting = json!({"symbol":"BTC-PERP","type":"limit","side":"buy","amount":1,"price":90});
+    for is_fill_seen in [false, true] {
+        for (name, held, first, size, wire) in [
+            ("half after the entry", 0.5, market(0.5), 0.5, ("0.5", "na")),
+            (
+                "all after the entry",
+                0.5,
+                market(0.5),
+                1.,
+                ("0", "positionTpsl"),
+            ),
+            // Worth $3.20, and allowed because it closes whatever is open when it fires.
+            (
+                "all but the resting entry",
+                0.04,
+                resting.clone(),
+                0.04,
+                ("0", "positionTpsl"),
+            ),
+        ] {
+            assert_eq!(
+                stop_wire(held, first, size, is_fill_seen),
+                (json!(wire.0), json!(wire.1)),
+                "{name}, fill seen first: {is_fill_seen}"
+            );
+        }
     }
 }
 
@@ -134,10 +224,15 @@ fn stream(engine: &mut Engine<Hyperliquid>, socket: safe_cex_engine::SocketId, r
 #[test]
 fn a_move_that_would_land_under_ten_dollars_keeps_the_old_stop() {
     const TRADER_ID: &str = "0x11111111111111111111111111111111";
-    for (client, held, refused) in [
-        (TRADER_ID, 2., true),
-        (TRADER_ID, 0.04, false),
-        (AUTO_STOP_ID, 2., false),
+    const PART: &str =
+        "at least $10 at its trigger price. This one is worth $3.00, so the old one was kept.";
+    const UNSURE: &str = "Your position list is out of date, and this stop loss is worth $3.00.";
+    for (client, held, is_known, refused) in [
+        (TRADER_ID, 2., true, Some(PART)),
+        (TRADER_ID, 0.04, true, None),
+        (AUTO_STOP_ID, 2., true, None),
+        (TRADER_ID, 2., false, Some(UNSURE)),
+        (TRADER_ID, 0.04, false, Some(UNSURE)),
     ] {
         let (mut engine, socket) = ready("disabled");
         let row = resting(client);
@@ -145,6 +240,9 @@ fn a_move_that_would_land_under_ten_dollars_keeps_the_old_stop() {
         engine
             .store_mut()
             .update_positions(|position| position.contracts = held);
+        if !is_known {
+            engine.store_mut().invalidate_positions();
+        }
         prepared_now(&mut engine);
         let command = Command::AmendOrder {
             command: 77,
@@ -163,16 +261,11 @@ fn a_move_that_would_land_under_ten_dollars_keeps_the_old_stop() {
         let text = json!({"status":"order","order":{"order":row,"status":"open"}}).to_string();
         reply(&mut engine, &read, 200, &text);
         let sent = outcome(&prepared_now(&mut engine));
-        assert_eq!(sent.write, !refused, "{client} {held}");
-        if refused {
+        assert_eq!(sent.write, refused.is_none(), "{client} {held} {is_known}");
+        if let Some(words) = refused {
             let refusal = sent.refusal.expect("visible refusal");
             assert_eq!(refusal.outcome, Some(Outcome::NotSent));
-            assert!(
-                refusal.message.contains(
-                    "at least $10 at its trigger price. This one is worth $3.00, so the old one was kept."
-                ),
-                "{refusal:?}"
-            );
+            assert!(refusal.message.contains(words), "{refusal:?}");
             assert_eq!(engine.store().order("9").unwrap().price, 80.);
         }
     }
@@ -228,7 +321,15 @@ fn a_resting_stop_refused_as_it_fires_is_told_once() {
             true,
             "perpMarginRejected",
             "stop loss",
-            "perpMarginRejected",
+            "there was not enough margin",
+            open,
+        ),
+        (
+            "Stop Market",
+            true,
+            "rejected",
+            "stop loss",
+            "it gave no reason",
             open,
         ),
         // Not reduce-only: a stop entry, so no position was waiting for it.
@@ -236,8 +337,8 @@ fn a_resting_stop_refused_as_it_fires_is_told_once() {
             "Stop Market",
             false,
             "perpMarginRejected",
-            "stop loss",
-            "perpMarginRejected",
+            "stop entry",
+            "there was not enough margin",
             "",
         ),
     ] {
@@ -249,10 +350,10 @@ fn a_resting_stop_refused_as_it_fires_is_told_once() {
                 "Your BTC-PERP {name} was triggered, but Hyperliquid refused it ({reason}).{risk} Check your position."
             )
         );
-        let kind = if name == "stop loss" {
-            "stop_market"
-        } else {
+        let kind = if name == "take profit" {
             "take_profit_market"
+        } else {
+            "stop_market"
         };
         let fields = &events[0].fields;
         for field in [

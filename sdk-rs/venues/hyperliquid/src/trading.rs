@@ -592,7 +592,10 @@ impl Hyperliquid {
         let mut replacing_order = None;
         let mut amend_size = None;
         let (command, steps) = match command {
-            Command::PlaceOrders { command, orders } => {
+            Command::PlaceOrders {
+                command,
+                mut orders,
+            } => {
                 // HL accepts a cloid already on a live order, and a cloid lookup then
                 // cannot tell them apart; only a modify carries one forward (TEAL-29, TEAL-48).
                 if let Some(id) = orders
@@ -614,6 +617,9 @@ impl Hyperliquid {
                 if let Err(error) = self.preflight(cx, &orders) {
                     cx.refuse_command(Operation::Mutation, not_sent(error));
                     return;
+                }
+                if !self.spot {
+                    small_stop::mark_whole(cx.store, &mut orders);
                 }
                 if !self.spot
                     && let Some(small) = small_stop::small_stop(cx.store, &orders)
@@ -1119,16 +1125,8 @@ impl Hyperliquid {
             .ok_or("Market asset index not found")?;
         let size = num::adjust(opts.amount, m.precision.amount);
         let trigger = matches!(opts.kind, OrderType::TakeProfit | OrderType::StopLoss);
-        let positional = trigger
-            && (opts.amount == 0.0
-                || (opts.reduce_only == Some(true)
-                    && cx.store.positions().iter().any(|p| {
-                        p.symbol == opts.symbol
-                            && p.contracts > 0.0
-                            && size >= p.contracts
-                            && ((p.side == PositionSide::Long && opts.side == OrderSide::Sell)
-                                || (p.side == PositionSide::Short && opts.side == OrderSide::Buy))
-                    })));
+        // `small_stop::mark_whole` decided this when the command arrived.
+        let positional = trigger && opts.amount == 0.0;
         let p = if opts.kind == OrderType::Limit {
             opts.price.unwrap_or(0.0)
         } else {
@@ -2612,7 +2610,7 @@ impl Hyperliquid {
             if opts.reduce_only == Some(true)
                 && matches!(opts.kind, OrderType::StopLoss | OrderType::TakeProfit)
             {
-                if let Some(small) = small_stop::small_stop(cx.store, std::slice::from_ref(&*opts)) {
+                if let Some(small) = small_stop::small_move(cx.store, opts) {
                     return Err(small.refusal("the old one was kept"));
                 }
             } else if opts.amount > 0. && value < MIN_ORDER_VALUE {

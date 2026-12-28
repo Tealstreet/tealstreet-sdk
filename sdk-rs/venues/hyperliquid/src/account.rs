@@ -3885,7 +3885,7 @@ impl Hyperliquid {
         let reason = if too_small {
             format!("it was worth under ${minimum}")
         } else {
-            status.to_owned()
+            crate::trading::small_stop::refusal_words(status).to_owned()
         };
         // A trigger that is not reduce-only is an entry: no position was waiting for it.
         let risk = if order.reduce_only {
@@ -3897,7 +3897,7 @@ impl Hyperliquid {
         let client_order_id = order.client_order_id.clone();
         let message = format!(
             "Your {symbol} {} was triggered, but Hyperliquid refused it ({reason}).{risk} Check your position.",
-            crate::trading::small_stop::stop_word(order.kind)
+            crate::trading::small_stop::trigger_word(order.kind, order.reduce_only)
         );
         let mut fields = vec![
             ("symbol", symbol.into()),

@@ -581,10 +581,16 @@ separate, and refuses it only when it fires (`minTradeNtlRejected`). The positio
 - `trading/small_stop.rs` refuses it `notSent`, for the whole command, when it is worth under $10 at its
   trigger price and closes only part of the position. The position counts together with the plain orders
   in the same command. A move that would land there is refused before the cancel, so the old stop stays.
-- Nothing is refused while the position list is incomplete or stale, or when the stop closes the whole
-  position.
-- Auto SL's own stops (cloid prefix `0x74736173`) are never refused by this check.
+- `mark_whole` decides once, when the command arrives, whether a reduce-only stop closes the whole
+  position, and takes its size away if so. The check and the wire (`s: "0"`, `positionTpsl`) both read
+  that. Market orders in the command count as filled whether or not the fill was seen; limits do not.
+- While the position list is incomplete or stale a new stop is not refused, but a move of a sized one
+  under $10 is: it keeps the old stop. A whole-position stop still moves.
+- Auto SL's own stops (cloid prefix `0x74736173`) are never refused by this check, on their own or on
+  the entry whose client ID carries that prefix. The entry's take profit is still checked.
 - A resting stop or take profit that the venue refuses as it fires raises `child_leg.failed` with
   `fired: true`, `orderType`, `reduceOnly` and, for a value refusal, `minimumValue` (`MIN_ORDER_VALUE`), so
-  hosts need no minimum of their own. Only a reduce-only one says the position may still be open. The stream's row names no trigger and `triggered` arrives in the same frame, so the
-  stored order says what it was. `reduceOnlyRejected` (the position was already closed) stays silent.
+  hosts need no minimum of their own. The message gives the reason in plain words; `status` keeps
+  Hyperliquid's own. Only a reduce-only one says the position may still be open; any other is called a
+  stop entry. The stream's row names no trigger and `triggered` arrives in the same frame, so the stored
+  order says what it was. `reduceOnlyRejected` (the position was already closed) stays silent.
