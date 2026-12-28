@@ -845,6 +845,10 @@ Stops monitors, listener, exchanges, then `process.exit(0)`.
 | `account enable --all`           | Start streaming for every account  |
 | `account disable acc1` / `--all` | Stop streaming                     |
 
+Switching to an account that is still connecting, for example right after the
+CLI starts, waits for that connection instead of opening a second one.
+If the connection fails, `account` fails too and a chain stops there.
+
 Disabling a Phemex account stops its scheduled TWAPs and blocks new orders
 while the CLI finishes chaser cleanup. Check any orders named in a warning.
 
@@ -967,12 +971,65 @@ the interactive CLI can maintain stops while the app is closed.
 | Command         | Does                                                                                                                                                           |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `autosl`        | Same as `autosl status`                                                                                                                                        |
-| `autosl status` | The setting, then per enabled account whether this CLI maintains it, another device does, or it is waiting for the lease, and the last stop it placed or moved |
+| `autosl status` | The setting, then per enabled account whether this CLI maintains it, another device does, or it is waiting for the lease, the last stop it placed or moved, and each position Auto SL [is waiting on](./safety.md#auto-sl), for what and since when |
 | `autosl off`    | Turn it off for every device. Stops already placed stay where they are                                                                                         |
 
 Type `autosl off` at the CLI prompt or run `tealstreet autosl off` in your
 shell. If your settings changed on another device since the CLI last read
 them, check `risk status` and try again.
+
+### `spike` {#spike}
+
+[Spike rules](./safety.md#spike-rules) place orders on their own when a price
+moves by a set amount within a set time. They are the same rules as in the web
+app and sync across your devices.
+
+| Command                | Does                                                                                                      |
+| ---------------------- | --------------------------------------------------------------------------------------------------------- |
+| `spike` / `spike list` | Your rules and their state, the last firings and which app fired them, and which accounts this CLI runs   |
+| `spike add …`          | Save a new rule. It starts turned off                                                                     |
+| `spike edit <rule> …`  | Change a rule: type only the parts that change. The rule is turned off                                    |
+| `spike arm <rule>`     | Turn a rule on                                                                                            |
+| `spike disarm <rule>`  | Turn a rule off. What it already started is stopped, and its open limits are cancelled                    |
+| `spike remove <rule>`  | Delete a rule                                                                                             |
+| `spike help`           | Show how to write a rule                                                                                  |
+
+`<rule>` is the rule's name, or the start of its id as `spike list` shows it.
+
+```
+spike add <symbol> move <300|1.5%> in <30s|5m> [up|down] [once|every <5m>]
+          [name <word>] [account <name>] do <action> [then <action>]
+```
+
+| Part             | Meaning                                                                                                   |
+| ---------------- | --------------------------------------------------------------------------------------------------------- |
+| `move 300`       | The price moves by 300 in the quote currency. `move 1.5%` is a percentage                                 |
+| `in 30s`         | Within this time, from `10s` to `15m`                                                                     |
+| `up` / `down`    | Only a rise or only a fall. Without it, both count (`either`)                                             |
+| `once`           | Fires once, then waits until you turn it on again (the default)                                           |
+| `every 5m`       | Fires again after at least this long, `1m` or more. `repeat` means `every 5m`                             |
+| `account <name>` | The account to trade on. Without it, the current one                                                      |
+| `do <action>`    | Up to five actions, separated by `then`. Each waits for the one before it                                 |
+
+| Action                                       | Does                                                                              |
+| -------------------------------------------- | --------------------------------------------------------------------------------- |
+| `close 50% [long\|short]`                    | Close part of the position                                                        |
+| `reduce buy\|sell <size>`                    | A reduce-only order of this size                                                  |
+| `open buy\|sell <size>`                      | Open or add to a position. [Auto SL](#autosl) must be on, so it carries a stop    |
+
+Sizes are in coins. Each action is sent as a market order; add `limit` for a
+limit at the trigger price (`limit 30s` cancels what is left after 30 seconds),
+or `chase` to chase the price, which cannot open a position.
+
+```bash
+spike add BTC move 1% in 30s down name dip do close 50%
+spike add ETH move 40 in 1m up every 10m do open buy 0.1 then close 100% short
+spike arm dip
+```
+
+In your shell, `tealstreet spike add`, `edit` and `arm` connect to the account
+first; add `-a <account>` for one that is not your default. Rules cannot be
+changed from a webhook or from the web app's command bar.
 
 ---
 
@@ -1104,11 +1161,15 @@ REPL. With a subcommand, it runs one-shot.
 | `logs`                                                                                | `log`                 | `-c` / `--clear`, `-n <N>` lines                                                     |
 | `commands`                                                                            | —                     | Every shell and trading command; `--json` for the full machine-readable catalog      |
 | `autosl [status\|off]`                                                            | —                     | Show [Auto SL](#autosl), or turn it off for every device                       |
+| `spike [command…]`                                                                    | —                     | Show and change your [spike rules](#spike). Accepts `-a` / `--json`                  |
 | `risk [status]`                                                                       | —                     | Show the [enforced risk](#risk) settings the CLI applies                             |
 
 > **`tealstreet autosl status` only reads the setting.** Auto SL is
 > maintained by the interactive CLI (and your other devices), never by a
 > shell command, so it reports no lease standing.
+
+> **`tealstreet spike` never runs a rule.** Rules run while the interactive
+> CLI or the web app is open.
 
 > **`tealstreet tasks` is different from REPL `tasks`.** Top-level reads
 > persisted task records from `~/.tealstreet/tasks.json`. REPL `tasks` lists

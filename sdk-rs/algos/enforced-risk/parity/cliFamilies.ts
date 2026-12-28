@@ -54,7 +54,7 @@ interface TwapSpec {
 }
 
 interface StoreSpec {
-  readonly markets: Market[];
+  readonly markets: ListedMarket[];
   readonly tickers: { symbol: string; last: number; bid: number; ask: number }[];
   readonly positions: Position[];
   readonly orders: Order[];
@@ -67,6 +67,9 @@ interface StoreSpec {
   /** The account's reported mode; the algo family leaves it out (its answer shows no leg). */
   readonly options?: { readonly isHedged: boolean };
 }
+
+/** A market with the smallest order its venue's engine states, in order units. */
+type ListedMarket = Market & { readonly orderMinimum: number };
 
 interface AlgoStartCase {
   readonly exchange: { readonly name: string; readonly store: StoreSpec; readonly freshPositionsRead: boolean };
@@ -127,9 +130,10 @@ const genStore = (rng: Rng, kept: boolean) => {
   // the Rust engine lists no quanto market, so a quanto scene is listed without its `info`
   const market = {
     ...listed,
-    limits: { ...listed.limits, amount: { ...listed.limits.amount, min: rng.pick([lot, lot, lot * 5, lot * 40, 0]) } },
+    // what the venue publishes, beside what its engine says an order must be (in contracts on OKX, BloFin and MEXC)
+    orderMinimum: rng.pick([lot, lot, lot * 5, lot * 40, 0]),
     ...(rng.chance(0.03) ? { option: { strike: center } } : {}),
-  } as Market;
+  } as ListedMarket;
   const orders = spec.orders.map((order) => {
     const conditional = order.type !== OrderType.Limit && order.type !== OrderType.Market;
     const extra = {
@@ -245,6 +249,9 @@ const fakeExchange = (c: Pick<AlgoStartCase, 'exchange' | 'chases' | 'twaps'>) =
     name: c.exchange.name,
     store: c.exchange.store,
     placeOrder: async () => [],
+    sliceMinimum: (symbol: string) => ({
+      minimum: c.exchange.store.markets.find((market) => market.symbol === symbol)?.orderMinimum ?? 0,
+    }),
     ...(c.exchange.freshPositionsRead
       ? { readPositions: async () => undefined, capabilities: { freshPositions: true } }
       : {}),

@@ -180,7 +180,7 @@ export class SpikeEngineHost {
  * reduceOnlyMarket, balanceInQuote, adjustedBalance, positions, positionsLoaded,
  * positionsComplete (`=== true`), positionsStale (`=== true`: no size proves anything), accountHedged (`store.options.isHedged === true`), orders, nativeRemaining: {[orderId]: number}, referencePrice?, lotStep?, bid?, ask?, btcPrice?}`, where
  * `adjustedBalance` is the margin-currency slice plus its uPnL (NaN unloaded), `referencePrice` the
- * ticker's positive last, `lotStep` `cliNativeLotStep`, and `bid`/`ask` the raw ticker touch.
+ * ticker's positive last, `minimumAmount` the smallest order in the units orders are sized in (`sliceMinimum`; never `limits.amount.min`, which OKX, BloFin and MEXC publish in coins), `lotStep` `cliNativeLotStep`, and `bid`/`ask` the raw ticker touch.
  * `RunningChase`: `{id, symbol, side, reduceOnly, twapId?, isStopped, remainingSize}`;
  * `RunningTwap`: `{id, symbol, side, reduceOnly, completed, ordersSizes, inFlight?: number}`.
  */
@@ -293,6 +293,14 @@ export class AutoStopMaintainer {
    * timer too) | `{kind:'cancelPastLossCheck', k}` | `{kind:'passAgain', k}` (a round right after this one).
    */
   takeEvents(): string;
+  /**
+   * `{account, owner?, lifetime?, view, now, kept?}`: the shown positions Auto SL waits on, for the host to show, as
+   * `[{symbol, side: 'long' | 'short', reason, stop}]`. `stop`: `resting | unproven` (only an
+   * out-of-date list shows it) `| notSeen | none`. `reason`:
+   * `balanceUnread | turnOnPending | listOutOfDate | dataUnread | stopNotShown | placing`. `kept`: earlier
+   * answers for sides the position list no longer shows but cannot clear, answered again. Changes nothing.
+   */
+  waits(inputJson: string): string;
   /** The frozen max loss record as held now (`trade.enforcedRiskAutoStopFrozen`), JSON. */
   frozen(): string;
   excluded(): string;

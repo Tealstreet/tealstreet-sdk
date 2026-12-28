@@ -392,7 +392,7 @@ impl Okx {
                 close_floors: &[],
                 // Tickers and books stream all session; a socket with only those gone quiet is dead.
                 data_silence: (channel == PUBLIC).then_some(DataSilence {
-                    after_ms: 60_000.,
+                    after_ms: DataSilence::AFTER_MS,
                     streams: &[r#"{"channel":"tickers""#, r#"{"channel":"books""#],
                 }),
             };
