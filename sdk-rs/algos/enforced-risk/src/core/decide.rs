@@ -760,8 +760,14 @@ pub(crate) fn decide_opening(
     }
     // a resting order with no stop of its own is sent with a bracket the host attaches; where it cannot attach one,
     // only an at-once order may go without its own
-    let carry_bracket = !has_attached && !executes_at_once(candidate);
-    if carry_bracket && !book.attached_stop_on_resting {
+    let rests = !executes_at_once(candidate);
+    let carry_bracket = !has_attached && rests;
+    if (carry_bracket && !book.attached_stop_on_resting)
+        || (rests
+            && book
+                .entry_stop_refused
+                .is_some_and(|refused| refused.resting))
+    {
         return refused(Refusal::RestingNeedsStop, sizes, Some(before_read), None);
     }
 
@@ -1566,8 +1572,9 @@ pub(crate) fn covering_whole_stop(book: &Book, side: PositionSide) -> Option<Rc<
     }))
 }
 
-/// TS: restingNeedsStopAdvice. What a `restingNeedsStop` refusal offers instead (TEAL-482).
-pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> Message {
+/// TS: restingNeedsStopAdvice. What a `restingNeedsStop` refusal offers instead (TEAL-482). `None` where the gate admits
+/// the market order with a stop the venue refuses on it (`entry_stop_refused`): the refusal then stands alone.
+pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> Option<Message> {
     let size = sum_sizes(&candidate.legs);
     let at_market = |on: &Book| {
         let market = Candidate {
@@ -1588,6 +1595,13 @@ pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> M
     };
     let market_result = at_market(book);
     let Decision::Refuse(market) = &market_result.decision else {
+        if book
+            .entry_stop_refused
+            .is_some_and(|refused| refused.market)
+            && valid_price(market_result.bracket_stop.flatten())
+        {
+            return None;
+        }
         let fits = fitting(&market_result.decision);
         let text = match &fits {
             None => "Send it as a market order instead.".to_string(),
@@ -1595,10 +1609,10 @@ pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> M
                 "Send a market order of {fits} instead; that size fits within the max loss."
             ),
         };
-        return risk_message(
+        return Some(risk_message(
             MessageInfo::MarketAlternative(MarketAlternativeParams { size: fits }),
             text,
-        );
+        ));
     };
     // under auto stop loss the trader is never offered a stop to add
     let stop = if market.reason == Refusal::NeedsAttachedStop && !book.auto_stop_loss {
@@ -1620,7 +1634,7 @@ pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> M
                 None => "it as a market order".to_string(),
                 Some(fits) => format!("a market order of {fits}"),
             };
-            return risk_message(
+            return Some(risk_message(
                 MessageInfo::MarketAlternativeWithStop(MarketAlternativeWithStopParams {
                     stop_price: stop.price,
                     size: fits,
@@ -1629,7 +1643,7 @@ pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> M
                     "A market order needs a stop loss for the whole position: add one at {}, then send {send}.",
                     js_number_string(stop.price)
                 ),
-            );
+            ));
         }
     }
     let why = match &market_result.refusal_advice {
@@ -1643,12 +1657,12 @@ pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> M
             advice.clone(),
         ),
     };
-    risk_message(
+    Some(risk_message(
         MessageInfo::MarketAlternativeRefused(WhyParams {
             why: Box::new(why.message_info),
         }),
         format!("A market order would not be sent either. {}", why.message),
-    )
+    ))
 }
 
 /// TS: openingRefusalMessage. `decision` is always `Cap` or `Refuse`. TS default: `holdsPosition` false.
@@ -2389,7 +2403,7 @@ pub fn enforce_opening_risk(book: &Book, candidate: &Candidate, mode: GateMode) 
     let not_sent = || {
         let resting_advice = match decision {
             Decision::Refuse(refuse) if refuse.reason == Refusal::RestingNeedsStop => {
-                Some(resting_needs_stop_advice(book, candidate))
+                resting_needs_stop_advice(book, candidate)
             }
             _ => None,
         };

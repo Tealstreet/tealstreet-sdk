@@ -6,6 +6,7 @@ use safe_cex_engine::fresh_positions;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
+use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::store::MarketSetting;
 use safe_cex_engine::{
     Cx, ErrorKind, Fill, FillFinancials, Method, Response, TimerId, VenueError, json,
@@ -320,6 +321,15 @@ pub(crate) struct AttachedOrder {
     amount: f64,
 }
 
+impl Account {
+    pub(crate) fn minted_stop(&mut self, entry: &str, stop: &str) {
+        self.minted_stops.push_back((entry.into(), stop.into()));
+        if self.minted_stops.len() > KEPT_ATTACHED_ENTRIES {
+            self.minted_stops.pop_front();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Account {
     pub started: bool,
@@ -394,15 +404,21 @@ pub struct Account {
     pub native_linked_orders: HashSet<String>,
     /// The entries among `native_linked_orders`, each seen with its own `children`.
     pub native_linked_parents: HashSet<String>,
+    /// Live orders some row or placement showed to be a stop or target. Once triggered, a
+    /// stop-limit reads as a plain limit order.
+    pub(crate) stops: HashSet<String>,
     /// The attached orders last listed under each entry, by the entry's oid. A waiting stop
     /// has no row of its own, so this is what names it to a client-ID lookup.
     attached: BTreeMap<u64, Vec<AttachedOrder>>,
+    /// The client IDs of recent entries and of the stop sent with each, oldest first.
+    minted_stops: VecDeque<(String, String)>,
     inflight: HashSet<String>,
     orders_refresh_due: HashSet<String>,
     pub suppressed: HashMap<String, f64>,
     /// The read epoch of each dex's last clean order census, "" the main one.
     pub clean_dexes: HashMap<String, u64>,
-    position_clean_dexes: HashSet<String>,
+    /// Each dex whose last position list was whole, with the coins it could not show.
+    position_clean_dexes: HashMap<String, Vec<String>>,
     position_rejection: u64,
     seen_fills: HashSet<u64>,
     fill_queue: VecDeque<u64>,
@@ -548,7 +564,8 @@ impl Hyperliquid {
         streamed: bool,
     ) {
         // Frame-fed: account state arrives as frames; only the builder approval
-        // a cancel-then-replace amend needs, and that amend's own reads, are read.
+        // a cancel-then-replace amend needs, that amend's own reads, and the settings of a
+        // coin whose change got no answer are read.
         if cx.frame_fed() {
             match &account_request {
                 Request::Builder { .. }
@@ -559,7 +576,8 @@ impl Hyperliquid {
                 | Request::AmendOpen { .. }
                 | Request::AmendFinal { .. }
                 | Request::CancelCheck { .. }
-                | Request::AmendMark { .. } => {}
+                | Request::AmendMark { .. }
+                | Request::Asset { .. } => {}
                 _ => return,
             }
         }
@@ -2298,6 +2316,9 @@ impl Hyperliquid {
                     && self.symbol(&row.coin) == Some(symbol.as_str())
                 {
                     self.apply_asset_setting(cx, &symbol, &row);
+                    // Frame-fed: the source's older rails must not come back over these.
+                    cx.hold_setting(SettingKey::Leverage(symbol.clone()));
+                    cx.hold_setting(SettingKey::MarginType(symbol));
                 } else {
                     self.account_failed(
                         cx,
@@ -2327,6 +2348,7 @@ impl Hyperliquid {
                     let id = row.oid.to_string();
                     // Linkage remains relevant even when a cancelled financial row is suppressed.
                     self.observe_order_links(&row);
+                    self.remember_stop(cx, &row, &id);
                     self.present_linked_amend(cx);
                     if !seen.insert(id.clone()) {
                         coverage.reject(Some(id));
@@ -2783,6 +2805,12 @@ impl Hyperliquid {
         );
     }
     pub(crate) fn refresh_uncertain_settings(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
+        if cx.frame_fed() {
+            if self.user().is_some() {
+                self.refresh_asset_setting(cx, symbol);
+            }
+            return;
+        }
         let dex = self.dex_of(cx, symbol).to_owned();
         self.account.state_dirty.insert(dex);
         if self.account.state_refresh_timer.is_none() {
@@ -3108,16 +3136,23 @@ impl Hyperliquid {
             .collect();
         // Any other frame may leave positions out: it stays unproven, and lists nothing.
         if authoritative || complete || !dex.is_empty() {
-            if unlisted.is_empty() {
-                self.account.position_clean_dexes.insert(dex.to_owned());
-            }
+            self.account
+                .position_clean_dexes
+                .insert(dex.to_owned(), unlisted.clone());
             let dexes = self.every_dex();
             let clean = self.discovery_settled()
                 && dexes
                     .iter()
-                    .all(|dex| self.account.position_clean_dexes.contains(dex));
+                    .all(|dex| self.account.position_clean_dexes.contains_key(dex));
+            let missing: Vec<String> = dexes
+                .iter()
+                .filter_map(|dex| self.account.position_clean_dexes.get(dex))
+                .flatten()
+                .cloned()
+                .collect();
             let dexes: Vec<&str> = dexes.iter().map(String::as_str).collect();
-            cx.store.reconcile_positions_part(clean, dex, &dexes);
+            cx.store
+                .reconcile_positions_part(clean, &missing, dex, &dexes);
         }
         StateApplied::Committed(unlisted)
     }
@@ -3650,6 +3685,15 @@ impl Hyperliquid {
             }
         }
     }
+    /// The client ID of the stop sent with the entry `client_id`. It does not say the venue
+    /// took it.
+    pub(crate) fn attached_stop_client_id(&self, client_id: &str) -> Option<&str> {
+        let minted = self.account.minted_stops.iter();
+        minted
+            .rev()
+            .find(|(entry, _)| entry == client_id)
+            .map(|(_, stop)| stop.as_str())
+    }
     /// The TP/SL orders last listed under the entry `id`; empty when none was seen.
     pub(crate) fn attached_orders(&self, id: &str) -> &[AttachedOrder] {
         id.parse()
@@ -3915,8 +3959,13 @@ impl Hyperliquid {
         });
     }
     fn order_event(&mut self, cx: &mut Cx<'_, Pending>, update: OrderUpdate<'_>) {
+        let id = update.order.oid.to_string();
+        self.remember_stop(cx, &update.order, &id);
+        if update.status == "triggered" {
+            self.account.stops.insert(id.clone());
+        }
+        self.note_exchange_cancel(cx, &update, &id);
         let row = update.order;
-        let id = row.oid.to_string();
         let Some(symbol) = self.symbol(&row.coin).map(str::to_owned) else {
             return;
         };
@@ -3925,6 +3974,7 @@ impl Hyperliquid {
         self.observe_order_links(&row);
         self.present_linked_amend(cx);
         if terminal(&update.status) {
+            self.notice_refused_on_firing(cx, &id, &update.status);
             if failed_protective_status(&update.status)
                 && cx.store.order(&id).is_none()
                 && !self.account.suppressed.contains_key(&id)
@@ -3959,6 +4009,7 @@ impl Hyperliquid {
             // an older order, and must not release a newer placement that reused the cloid.
             // A suppression since (our own cancel ack) is this order's (TEAL-48).
             let suppressed_at = self.account.suppressed.insert(id.clone(), cx.now);
+            self.account.stops.remove(&id);
             cx.store.remove_orders(&[&id]);
             if let Some(c) = row.cloid
                 && self.account.records.get(c.as_ref()).is_none_or(|record| {
@@ -4049,6 +4100,58 @@ impl Hyperliquid {
             self.schedule_orders(cx);
         }
         cx.store.upsert_order(order);
+    }
+    /// A resting stop or take profit the venue refused as it fired (TEAL-1298). The stream's row
+    /// names no trigger, so the stored order says what it was. `reduceOnlyRejected` means the
+    /// position was already closed.
+    fn notice_refused_on_firing(&self, cx: &mut Cx<'_, Pending>, id: &str, status: &str) {
+        if !failed_protective_status(status)
+            || !status.to_ascii_lowercase().ends_with("rejected")
+            || status == "reduceOnlyRejected"
+            || self.account.suppressed.contains_key(id)
+        {
+            return;
+        }
+        let Some(order) = cx.store.order(id) else {
+            return;
+        };
+        if !matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit) {
+            return;
+        }
+        let too_small = status == "minTradeNtlRejected";
+        let minimum = crate::trading::MIN_ORDER_VALUE;
+        let reason = if too_small {
+            format!("it was worth under ${minimum}")
+        } else {
+            crate::trading::small_stop::refusal_words(status).to_owned()
+        };
+        // A trigger that is not reduce-only is an entry: no position was waiting for it.
+        let risk = if order.reduce_only {
+            " Your position may still be open."
+        } else {
+            ""
+        };
+        let symbol = order.symbol.clone();
+        let client_order_id = order.client_order_id.clone();
+        let message = format!(
+            "Your {symbol} {} was triggered, but Hyperliquid refused it ({reason}).{risk} Check your position.",
+            crate::trading::small_stop::trigger_word(order.kind, order.reduce_only)
+        );
+        let mut fields = vec![
+            ("symbol", symbol.into()),
+            ("orderId", id.into()),
+            ("orderType", order.kind.as_str().into()),
+            ("reduceOnly", order.reduce_only.into()),
+            ("status", status.into()),
+            ("fired", true.into()),
+        ];
+        if too_small {
+            fields.push(("minimumValue", minimum.into()));
+        }
+        if let Some(client_order_id) = client_order_id {
+            fields.push(("clientOrderId", client_order_id.into()));
+        }
+        cx.event(Level::Warn, code::CHILD_LEG_FAILED, message, fields);
     }
     fn match_preplacement(
         &mut self,

@@ -1056,7 +1056,11 @@ entries } }` names every entry the trader can cancel (working rows and
   it says where auto stop loss cannot move such a stop afterwards, and why
   (TEAL-1004): a host whose stop follows the order refuses an add that needs one
   moved there. A venue admitted to the first list goes on the second until its
-  rows are proven to move; the test beside them enforces it. Its
+  rows are proven to move; the test beside them enforces it.
+  `entryStopRefusedOn` (TEAL-1038) says which entries the engine refuses when
+  they carry a stop: hosts pass it as the book's `entryStopRefused`, and a
+  resting one refuses `restingNeedsStop` even with its own `attachedStop`.
+  `marketEntryStopLimit` bounds a market entry's; the host refuses past it. Its
   `placesRealStopWhileFlat` (design Q8) is false everywhere: no venue was
   shown to keep a real full-position stop while flat, so a stop placed while
   flat stays a planned stop. Each entry cites its mainnet evidence; an unknown
@@ -2158,7 +2162,7 @@ amounts and amendments keep preserve-or-refuse; unknown native sizes refuse.
 `assertWholeSubLotClose` refuses any other as too small. On a store marked `positionsStale` nothing proves
 the whole position, so it is refused as out of date until the list is current: read first, or say it was not
 sent. Pass a store's `positions` and `loaded` together. The Rust `prepare_order_and_cut`
-(`sdk-rs/algos/exec/src/placement.rs`, hosted and web terminal closes) does not have this rule yet.
+(`sdk-rs/algos/exec/src/placement.rs`, hosted and web terminal closes) has the same rule and words.
 
 ## Combined exposure requires complete valuation
 

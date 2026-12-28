@@ -253,5 +253,9 @@ fn a_row_on_an_unknown_market_fails_the_command() {
         read(&mut h, 70);
         h.respond(CLASSIC, 200, &row);
         assert!(matches!(result(&h, 70), Some(Err(_))), "size {size}");
+        assert_eq!(
+            h.engine.store().positions_complete_except().join(","),
+            "DOGEUSDT"
+        );
     }
 }

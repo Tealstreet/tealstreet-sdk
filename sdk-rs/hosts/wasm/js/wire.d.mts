@@ -44,6 +44,8 @@ export const SECTION: {
   ORDERS_READ_TOKEN: 36;
   OPTION_TICKERS: 37;
   TICKER_RECEIPTS: 38;
+  POSITIONS_COMPLETE_EXCEPT: 39;
+  TICKER_REFERENCES: 40;
 };
 export const NONE: number;
 /** `wire::ticker_receipt_flag`: last is a trade print, and last itself was reported. */
@@ -363,6 +365,8 @@ export class Frame {
   managedOrders(state?: NativeSectionState): Readonly<Record<string, ManagedOrderOwnership>> | undefined;
   requestStats(): StoreData['requestStats'] | undefined;
   status(): Status | undefined;
+  /** The venue's names for the only symbols a STATUS without POSITIONS_COMPLETE misses; undefined proves nothing. */
+  positionsCompleteExcept(): string[] | undefined;
   capabilities(): EngineCapabilities | undefined;
   /** The fields `capabilities()` read as not available because their number is newer than this reader. */
   unknownCapabilities(): Array<{ field: string; value: number }>;

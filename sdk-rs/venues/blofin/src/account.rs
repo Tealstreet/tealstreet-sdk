@@ -1882,7 +1882,7 @@ impl Blofin {
                 if positions_revision == self.account.positions_revision {
                     self.account.position_skips.clear();
                     self.commit_positions(cx, positions.commit([], |p| p.id.clone()));
-                    cx.store.reconcile_positions(unlisted.is_empty());
+                    cx.store.reconcile_positions_except(true, &unlisted);
                     self.account
                         .fresh_positions
                         .committed(cx, 0, read, &unlisted);

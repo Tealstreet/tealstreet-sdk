@@ -136,9 +136,12 @@ command says so: on a long, `stop 1%` prints `Placing a take profit order, not a
 | `stop at 18500`                  | Same, with the optional `at`                 |
 | `stop $entry -1%`                | 1% below entry                               |
 | `stop buy at +100`               | Explicit side (when hedge-mode is ambiguous) |
-| `stop $500 at 1%`                | Partial-size stop                            |
+| `stop $500 at 18500`             | Partial-size stop                            |
 | `stop at 3000 ETHUSDT`           | Symbol override                              |
 | `stop at 18400 trigger 18500`    | **Limit** stop — trigger ≠ limit price       |
+
+On a spot market a `stop sell` needs a size (`stop sell $500 at 18500`), because
+there is no position for it to cover. Without one it is refused.
 
 Bare negative offsets such as `stop -1%` are
 [refused for now](./sizing-and-prices.md#negative-offsets).
@@ -297,6 +300,10 @@ connection. It closes what is listed first (a partial close checks
 first, and isn't sent if your position can't be read while the list is out of date), asks the exchange again where it can, and closes what that shows too. If the list
 can't be confirmed, `close` says a position may still be open and exits 1, even when it closed
 others.
+
+On exchanges with no reduce-only close, such as Coinbase US futures, every `close` and `nuke`
+checks the position first while the list is out of date. If it can't be read, or is now on the
+other side, `close` isn't sent and says why.
 
 Plain `close` closes both legs in hedge mode.
 
