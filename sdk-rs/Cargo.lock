@@ -4321,6 +4321,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-dyn-abi",
  "safe-cex-crypto",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "safe-cex-venue-binance",
  "safe-cex-venues",
@@ -4357,6 +4358,7 @@ name = "safe-cex-venue-bingx"
 version = "0.1.0"
 dependencies = [
  "safe-cex-crypto",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "serde",
  "serde_json",
@@ -4535,6 +4537,7 @@ name = "safe-cex-venue-okx"
 version = "0.1.0"
 dependencies = [
  "safe-cex-crypto",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "serde",
  "serde_json",
@@ -4570,6 +4573,7 @@ name = "safe-cex-venue-phemex"
 version = "0.1.0"
 dependencies = [
  "safe-cex-crypto",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "serde",
  "serde_json",

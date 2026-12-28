@@ -239,6 +239,10 @@ fn a_captured_full_position_stop_shows_from_the_socket_and_its_cancel_settles_wh
         "cancel-tpsl",
         r#"{"code":"0","msg":"","data":{"algoId":null,"clientOrderId":"","msg":"Cancel failed as the order has been filled, triggered, canceled or does not exist.","code":"102068"}}"#,
     );
+    h.reply(
+        "orders-tpsl-history",
+        r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"10029980452","state":"canceled"}]}"#,
+    );
     assert!(h.e.store().order("10029980452__stop_loss").is_none());
     assert!(
         !h.actions
