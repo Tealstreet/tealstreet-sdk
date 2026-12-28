@@ -7,6 +7,34 @@ use safe_cex_engine::de::lenient_optional_number;
 pub use safe_cex_engine::de::number;
 
 #[derive(Deserialize)]
+pub struct ModeEnvelope {
+    pub data: Mode,
+}
+#[derive(Deserialize)]
+pub struct Mode {
+    /// `None` when BingX answered with blank or null, which names no mode.
+    #[serde(rename = "dualSidePosition", deserialize_with = "dual_side")]
+    pub dual: Option<bool>,
+}
+fn dual_side<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flag<'a> {
+        Bare(bool),
+        Text(#[serde(borrow)] Str<'a>),
+    }
+    match Option::<Flag>::deserialize(d)? {
+        None => Ok(None),
+        Some(Flag::Bare(dual)) => Ok(Some(dual)),
+        Some(Flag::Text(text)) if text.is_empty() => Ok(None),
+        Some(Flag::Text(text)) => text
+            .parse()
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom("invalid position mode")),
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Contract<'a> {
     #[serde(borrow)]

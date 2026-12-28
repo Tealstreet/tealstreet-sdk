@@ -167,6 +167,50 @@ of the entry lots (`bingx.exchange.ts:1567-1595`). Failure text counts accepted
 entry lots from the journal: accepted children never confirm a refused entry,
 and an accepted subset is described as a partially placed entry.
 
+## Position mode (TEAL-1164)
+
+`Store::hedged` is false until the mode is read, so it alone never means one-way.
+`Trading::needs_mode` is the one test before a write picks a side or `reduceOnly`:
+orders, leverage and price moves with an unread or refused mode first sign one
+`GET /openApi/swap/v1/positionSide/dual` in their own preflight. A failed answer refuses
+the command `notSent`. Commands share that read: those that need the mode while it is in
+flight wait on it, then all run in order or are all refused `notSent`. If the reading
+command ends without an answer, the next waiting one reads. The account's own reads and a
+leverage re-read are separate requests.
+
+A blank answer names no mode and never changes the stored one. With no trusted mode it is
+read once more; a second blank settles on the stored mode, one-way if there is none, and
+logs `setting.caution` once. BingX refuses a write whose side doesn't fit its mode, so a wrong
+one opens nothing. The account's own read does the same and loads positions meanwhile.
+
+A read that a completed `SetPositionMode` overtook is ignored: the write's mode is newer.
+One that a refusal overtook proves nothing, so its commands are refused `notSent`.
+
+A price move also reads it when its order's `positionSide` contradicts the stored mode,
+and is refused if they still disagree, since a wrong side would lose a stop after its
+cancel. Cancels, size changes and margin type never wait.
+
+BingX takes API orders on a non-crypto contract (`<NAME>USD-USDT`) only in hedge mode, and
+the user may have just switched on BingX's site. An order, close or price move there with a
+saved one-way mode therefore reads the mode once and is refused only on that fresh answer,
+before anything is cancelled: `amend` runs placement's own market check
+(`position_mode::takes_orders`) ahead of every price move.
+Leverage has no such local refusal: BingX's own refusal re-reads the mode, as below.
+
+A 109400 starting "In the Hedge mode," or "In the One-way mode," or any refusal saying a
+"non-crypto symbol with one-way mode" isn't supported, proves the stored mode
+wrong, so it is unknown until read again; in a frame-fed engine that outlasts source
+frames repeating it. The refused write set nothing. Leverage sent as `BOTH` then
+re-reads the mode in the same Plan and repeats once if it is hedged; otherwise BingX's
+refusal stands. An order is never resent: the next one reads the mode first. The account
+also reads the mode again at once and keeps refreshing positions meanwhile, so a close can
+still read its position fresh.
+
+A private reconnect does not re-read the mode, because its answer always starts another
+positions read as well. As in the TypeScript exchange, a mode changed elsewhere while the
+socket was down stays stored until a position row, a position update or a refused write
+contradicts it. A write sent before then is refused by BingX, never put on the wrong side.
+
 ## Entry-cancel TP/SL cascade (TEAL-179)
 
 Attached SL and TP are standalone TRIGGER_MARKET orders, so cancelling only the

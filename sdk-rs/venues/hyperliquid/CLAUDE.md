@@ -77,6 +77,11 @@ A whole-stop move's cancel carries no amend sizing deadline and its listing read
 an unsent cancel says the old stop was not cancelled (keeping "may still be open" for NX). README "A whole-position stop moves by placing
 the new one first".
 
+**A chase's fills read is `Settlement` (TEAL-1311):** ahead of routine re-reads, never ahead of the
+critical ones above, and it fails rather than answer from a cut-off list. A fill re-reads only its
+own exchange's orders and owes a full re-read within 60 s; do not drop that one, nothing else
+re-reads the other builder exchanges' orders on a healthy socket. See the README, same place.
+
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.md`.
 

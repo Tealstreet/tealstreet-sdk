@@ -17,9 +17,9 @@ import {
   cliLedgerOf,
   hasFreshPositionsRead,
   followCliStore,
-  noteCliStore,
   onCliCountsProven,
   sentBracketsOf,
+  symbolsWithUnprovenFills,
   unprovenCliFills,
 } from '@tealstreet/cli-core/src/order/enforcedRisk/ledger';
 import {
@@ -32,6 +32,7 @@ import {
   type EnforcedRiskModeSettings,
   type EnforcedRiskPlannedStops,
 } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
+import { getMarginCurrency } from '@tealstreet/safe-cex/src/utils/sizing';
 import { answered, READ_LIMIT_MS } from '@tealstreet/cli-core/src/order/positionProof';
 import type { ExchangeAccountConfig, ExchangeLike } from '@tealstreet/cli-core';
 import type {
@@ -53,10 +54,12 @@ import type {
   AutoStopEvent,
   AutoStopSendResult,
   AutoStopSide,
+  AutoStopSideWait,
   AutoStopStep,
   AutoStopStoreView,
 } from './core';
 import { autoStopLeaseKey, type AutoStopLeases, type LeaseStanding, type PrivateSocketHealth } from './lease';
+import { createAutoStopWaits, type AutoStopWait, type DatedWait } from './waits';
 
 /** What `cliAdmitOrder` reads: the gate's base input and the order. */
 export type CliAdmitInput = CliGateBase & { readonly order: CliGateOrder };
@@ -313,6 +316,10 @@ interface WriteTarget {
 export interface AutoStopAccountStatus {
   readonly account: string;
   readonly standing: LeaseStanding;
+  /** What Auto SL waits for here, only while this process maintains the account. */
+  readonly waits: readonly DatedWait[];
+  /** There may be more waits: the position list is not whole and current, or the waits could not be read. */
+  readonly unknown?: 'positions' | 'unreadable';
   readonly lastAction?: { readonly text: string; readonly at: number };
 }
 
@@ -386,7 +393,30 @@ export const mayHaveTakenEffect = (error: unknown): boolean => {
   return outcome !== 'notSent' && outcome !== 'rejected';
 };
 
+interface WaitsRead {
+  readonly waits: AutoStopWait[];
+  readonly unknown?: AutoStopAccountStatus['unknown'];
+  /** Why the crate could not answer, in plain words. */
+  readonly problem?: string;
+  /** The crate answered. */
+  readonly read?: true;
+}
+
+const isSideWait = (wait: AutoStopWait): wait is AutoStopWait & AutoStopSideWait => wait.symbol !== undefined;
+/** A wait nothing current answers for: its stop is no longer known to rest. */
+const doubted = (wait: AutoStopWait): AutoStopWait => (wait.stop === 'resting' ? { ...wait, stop: 'unproven' } : wait);
+
+/** A trap in the engine throws `RuntimeError`; everything else is data it could not take. */
+const waitProblemOf = (error: unknown): string =>
+  error instanceof Error && error.name === 'RuntimeError'
+    ? 'its engine stopped working'
+    : "it could not read the account's data";
+
 type StoreOf = NonNullable<ExchangeLike['store']>;
+
+/** Every open position is in the list as it is now. */
+const positionsProven = (store: StoreOf): boolean =>
+  store.loaded?.positions === true && store.loaded.positionsComplete === true && store.loaded.positionsStale !== true;
 
 /** The account's positions and orders are loaded: a round never plans from a book still loading. */
 const bookLoaded = (store: StoreOf): boolean => store.loaded?.positions === true && store.loaded?.orders === true;
@@ -410,10 +440,14 @@ const completeLists = new WeakMap<ExchangeLike, { table: number | undefined; cou
 const completeListsOf = (exchange: ExchangeLike): number => {
   const table = exchange.store?.observationIds?.positions;
   const seen = completeLists.get(exchange) ?? { table: undefined, count: 0 };
-  if (table !== undefined && table !== seen.table && exchange.store?.loaded?.positionsComplete === true) seen.count++;
-  seen.table = table;
-  completeLists.set(exchange, seen);
-  return seen.count;
+  const isNew = table !== undefined && table !== seen.table && exchange.store?.loaded?.positionsComplete === true;
+  return seen.count + (isNew ? 1 : 0);
+};
+const noteCompleteList = (exchange: ExchangeLike): void => {
+  completeLists.set(exchange, {
+    count: completeListsOf(exchange),
+    table: exchange.store?.observationIds?.positions,
+  });
 };
 
 /** The symbols `account` has an excluded side on, in an exclusions record. */
@@ -452,14 +486,13 @@ const accountRowsOf = (exchange: ExchangeLike) => {
   };
 };
 
-/** The account's store as the crate reads it: the rows, and what the store shows for each symbol it may visit. */
+/** The account's store as the crate reads it: the rows, and what each symbol it may visit shows. Only reads. */
 export const storeViewOf = (
   account: string,
   exchange: ExchangeLike,
   plannedStops: EnforcedRiskPlannedStops | undefined,
   extra: readonly string[] = [],
 ): AutoStopStoreView => {
-  noteCliStore(account, exchange);
   const store = exchange.store ?? {};
   const trades: Record<string, ReturnType<typeof cliTradeSpec>> = {};
   const sentBrackets: Record<string, { long?: number; short?: number }> = {};
@@ -483,10 +516,17 @@ export const storeViewOf = (
     ...(plannedStops ? { plannedStops } : {}),
     sentBrackets,
     ledger: cliLedgerOf(account),
-    unprovenFills: unprovenCliFills(account, exchange),
+    unprovenFills: symbolsWithUnprovenFills(account, exchange),
     chases,
     twaps,
   };
+};
+
+/** The view a run works on. What the store proves now is settled first, so a later move cannot unprove it. */
+const runViewOf: typeof storeViewOf = (account, exchange, plannedStops, extra) => {
+  noteCompleteList(exchange);
+  unprovenCliFills(account, exchange);
+  return storeViewOf(account, exchange, plannedStops, extra);
 };
 
 type AutoStopWrite = Exclude<AutoStopAction, { readonly kind: 'pause' | 'readOrders' }>;
@@ -531,6 +571,67 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   let plannedStops: EnforcedRiskPlannedStops | undefined;
   /** Every grant and loss takes the next number, across instances: a replaced account never reuses an old grant's. */
   let grantSeq = 0;
+
+  /** The causes said of waits that could not be read, by account, until a read of them works again. */
+  const waitProblems = new Map<string, Set<string>>();
+  const noteWaitProblem = (name: string, cause: string): void => {
+    const said = waitProblems.get(name) ?? new Set();
+    if (said.has(cause)) return;
+    waitProblems.set(name, said.add(cause));
+    env.warn(`Auto SL can't tell what it is waiting for on ${name}: ${cause}. Check that your positions have a stop.`);
+  };
+
+  /** What Auto SL waits for on the account in its store as it is now. Only reads: `autosl status` asks too. */
+  const readWaits = (name: string): WaitsRead => {
+    const held = waits.held(name);
+    const entry = tracked.get(name);
+    if (!entry || !core) return { waits: held.map(doubted), unknown: 'unreadable' };
+    const { exchange } = entry.account;
+    const store = exchange.store ?? {};
+    const loading = !bookLoaded(store);
+    const account: AutoStopWait[] = loading ? [{ reason: 'accountLoading', stop: 'notSeen' }] : [];
+    const sides = held.filter(isSideWait);
+    const shown = (wait: AutoStopSideWait) =>
+      store.positions?.some((p) => p.symbol === wait.symbol && p.side === wait.side) === true;
+    // a list that is not whole and current proves no position gone, so a wait it does not show stays
+    const kept = loading ? sides : positionsProven(store) ? [] : sides.filter((wait) => !shown(wait));
+    if (loading && kept.length === 0) return { waits: account };
+    try {
+      const symbols = kept.map(({ symbol }) => symbol);
+      const view = storeViewOf(name, exchange, plannedStops, symbols);
+      const run = { account: name, owner: env.owner(), lifetime: env.lifetime() };
+      const answered = core.waits?.({ ...run, view, now: now(), kept }) ?? [];
+      // no other position is judged from a book still loading
+      const waiting = answered.filter((wait) => !loading || symbols.includes(wait.symbol));
+      const named = waiting.map((wait) => {
+        const market = store.markets?.find((m) => m.symbol === wait.symbol);
+        const currency = wait.reason === 'balanceUnread' ? getMarginCurrency(market) : '';
+        return { ...wait, ...(currency ? { currency } : {}) };
+      });
+      const unknown = !loading && !positionsProven(store) ? 'positions' : undefined;
+      return { waits: [...account, ...named], read: true, ...(unknown ? { unknown } : {}) };
+    } catch (error) {
+      return { waits: [...account, ...sides.map(doubted)], unknown: 'unreadable', problem: waitProblemOf(error) };
+    }
+  };
+  const waits = createAutoStopWaits({
+    now,
+    warn: env.warn,
+    info: (text) => env.info?.(text),
+    look: (name) => readWaits(name).waits,
+  });
+  const noteWaits = (name: string): void => {
+    if (!tracked.has(name)) return;
+    const { waits: waiting, problem, read } = readWaits(name);
+    if (problem) noteWaitProblem(name, problem);
+    else if (read) waitProblems.delete(name);
+    waits.update(name, waiting);
+  };
+  const waitStatusOf = (name: string): Pick<AutoStopAccountStatus, 'waits' | 'unknown'> => {
+    if (env.leases.standing(name) !== 'holder') return { waits: [] };
+    const { waits: waiting, unknown } = readWaits(name);
+    return { waits: waits.list(name, waiting), ...(unknown ? { unknown } : {}) };
+  };
 
   /** Simulation mode is on (an unreadable flag counts as on): nothing may reach the venue. */
   const simulating = (): boolean => {
@@ -1297,7 +1398,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       if (!core) return { finished: true, truncated: true };
       step = core.resolve({
         result,
-        view: storeViewOf(name, exchange, plannedStops, extra),
+        view: runViewOf(name, exchange, plannedStops, extra),
         now: now(),
         settingsCurrent: env.settingsCurrent(),
       });
@@ -1326,6 +1427,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     }
     // a book still loading would read a working stop as missing
     if (!bookLoaded(entry.account.exchange.store ?? {})) {
+      noteWaits(name);
       scheduleRound(name, BOOK_WAIT_MS);
       return;
     }
@@ -1347,7 +1449,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         owner: env.owner(),
         lifetime: env.lifetime(),
         // an excluded symbol with nothing open is still visited: the crate forgets its exclusion once it is flat
-        view: storeViewOf(name, entry.account.exchange, plannedStops, excludedSymbolsOf(excludedBefore, name)),
+        view: runViewOf(name, entry.account.exchange, plannedStops, excludedSymbolsOf(excludedBefore, name)),
         now: now(),
         settingsCurrent: env.settingsCurrent(),
       });
@@ -1369,6 +1471,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     if (core) captureOwned();
     flushFrozen();
     flushForgets();
+    if (tracked.get(name) === entry && entry.grants === grant) noteWaits(name);
   };
 
   function scheduleRound(name: string, delay = DEBOUNCE_MS): void {
@@ -1403,6 +1506,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     clearTimeout(entry.dueTimer);
     entry.dueTimer = undefined;
     const store = exchange.store ?? {};
+    noteCompleteList(exchange);
     const asking = core;
     let noted: ReturnType<AutoStopCore['noteStore']>;
     try {
@@ -1476,6 +1580,8 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     clearTimeout(entry.debounce);
     clearTimeout(entry.dueTimer);
     endMaintenance(name, false);
+    waits.drop(name, false);
+    waitProblems.delete(name);
     entry.unsubscribe();
     env.leases.leave(name, release);
     for (const [key, { account }] of [...timers]) if (account === name) cancelTimer(key);
@@ -1548,6 +1654,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         tracking.grantReadSeq = undefined;
         dropStaleFrozen(account.name);
         endMaintenance(account.name, true);
+        waits.drop(account.name, true);
       },
     });
   };
@@ -1774,7 +1881,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         lifetime: env.lifetime(),
         order: begin.order,
         trade: begin.trade,
-        view: storeViewOf(account, exchange, plannedStops, [symbol]),
+        view: runViewOf(account, exchange, plannedStops, [symbol]),
         now: now(),
         settingsCurrent: env.settingsCurrent(),
         settingsBehindPush: env.settingsBehindPush?.() === true,
@@ -1847,6 +1954,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       accounts: [...tracked.values()].map((entry) => ({
         account: entry.account.name,
         standing: env.leases.standing(entry.account.name),
+        ...waitStatusOf(entry.account.name),
         ...(entry.lastAction ? { lastAction: entry.lastAction } : {}),
       })),
     }),

@@ -63,6 +63,15 @@ Usage is in [`README.md`](README.md).
   A new socket that cannot take over is dropped, and the old one stays in use (`giveUpNext`, `moveBack`).
   Every signature goes back on the socket that asked: the server asks again for what it had not read.
   Incoming messages drive this as well as timers, which a hidden page may run only once a minute.
+- **Every call the server owes an answer ends** (`unansweredCalls.ts`, TEAL-1324). An answer comes back only on
+  the connection that carried the call: the server drops what it still owes when a socket ends, also when the next
+  one resumes the session (`Session::close`, `sdk-rs/hosts/server/src/session.rs`). So all calls of a connection
+  fail once it is replaced, dropped, silent or slept through; one that changes something fails as `unknown`.
+  The exception is `nuke`, `nukePositions`, `nukeOrders` and `stopAccountAlgos`: the server answers those on
+  whichever connection holds the account (`Account::notify`), so a renewal hands them to the new connection with
+  the time they have left. A drop still fails them. Nothing is sent again. Only
+  `findOrderByClientOrderId` has a limit of its own here (30 s), because a bot waits for it with an open question;
+  other calls keep the engine's 2 minutes, as a long history may need them. Never turn a failed lookup into a miss.
 - **`current` is the only word on whether an account's data is fresh** (`updateCurrent`, TEAL-1245): the
   store's own `positionsComplete` and `ordersStale`, on a snapshot of this connection with no frame
   missed or refused since. Removing the account turns it false for good, and `onCurrent` hears that too.

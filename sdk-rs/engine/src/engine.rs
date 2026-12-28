@@ -1139,6 +1139,7 @@ pub enum Query {
     /// The account's own executions.
     Fills {
         symbol: Option<String>,
+        /// One venue order id. Hyperliquid also takes several joined by commas, one read for all.
         order_id: Option<String>,
         from_ms: Option<f64>,
         to_ms: Option<f64>,
