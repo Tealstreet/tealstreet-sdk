@@ -913,6 +913,78 @@ fn stop_brackets_and_hedged_reduce_side() {
     assert_eq!(p(r, "triggerType").as_deref(), Some("ByMarkPrice"));
 }
 
+/// TEAL-1178: Phemex documents StopLimit and LimitIfTouched, firing at `stopPxRp` and
+/// resting at `priceRp`; both prices go out, on the leg the stop closes.
+#[test]
+fn a_limit_stop_sends_its_trigger_and_its_limit_price() {
+    for (mode, hedged) in [("OneWay", false), ("Hedged", true)] {
+        for (kind, side, native, trigger, limit) in [
+            (
+                OrderType::StopLoss,
+                OrderSide::Sell,
+                "StopLimit",
+                68000.,
+                67900.,
+            ),
+            (
+                OrderType::StopLoss,
+                OrderSide::Buy,
+                "StopLimit",
+                71000.,
+                71100.,
+            ),
+            (
+                OrderType::TakeProfit,
+                OrderSide::Sell,
+                "LimitIfTouched",
+                71000.,
+                70900.,
+            ),
+            (
+                OrderType::TakeProfit,
+                OrderSide::Buy,
+                "LimitIfTouched",
+                68000.,
+                68100.,
+            ),
+        ] {
+            let mut e = engine_mode(mode);
+            let mut o = opts("");
+            (o.kind, o.side, o.reduce_only) = (kind, side, Some(true));
+            (o.trigger_price, o.price) = (Some(trigger), Some(limit));
+            let a = command(
+                &mut e,
+                Command::PlaceOrders {
+                    command: 1,
+                    orders: vec![o],
+                },
+            );
+            let r = &writes(&a)[0];
+            assert_eq!(p(r, "ordType").as_deref(), Some(native));
+            assert_eq!(p(r, "stopPxRp"), Some(trigger.to_string()));
+            assert_eq!(p(r, "priceRp"), Some(limit.to_string()));
+            assert_eq!(p(r, "timeInForce").as_deref(), Some("GoodTillCancel"));
+            assert_eq!(p(r, "closeOnTrigger").as_deref(), Some("true"));
+            assert_eq!(p(r, "orderQtyRq").as_deref(), Some("0.01"));
+            let leg = match (hedged, side) {
+                (false, _) => "Merged",
+                (true, OrderSide::Sell) => "Long",
+                (true, OrderSide::Buy) => "Short",
+            };
+            assert_eq!(p(r, "posSide").as_deref(), Some(leg));
+            // Live, 2026-12-24: the reply names the native limit-trigger type.
+            let mut reply = ack(r, "stop-limit");
+            reply["data"]["stopPxRp"] = json!(trigger.to_string());
+            let a = respond(&mut e, r, reply);
+            assert!(done(&a).is_ok(), "{native}: {a:?}");
+            let row = e.store().order("stop-limit").unwrap();
+            assert_eq!((row.kind, row.price), (kind, trigger));
+            let resting = row.extra.as_ref().unwrap().conditional_order_price;
+            assert_eq!(resting, Some(limit));
+        }
+    }
+}
+
 #[test]
 fn index_price_is_encoded_for_standalone_and_attached_protection() {
     for kind in [OrderType::StopLoss, OrderType::TakeProfit] {
@@ -1159,6 +1231,22 @@ fn cancel_named_by(
     )
 }
 
+/// The status read of an order a cancel found gone (TEAL-1262).
+fn gone_read(a: &[Action], id: &str) -> HttpRequest {
+    let read = requests(a)
+        .into_iter()
+        .find(|r| r.url.contains("/api-data/g-futures/orders/by-order-id?"))
+        .expect("one status read");
+    assert_eq!(read.method, Method::Get);
+    assert_eq!(p(&read, "orderID").as_deref(), Some(id));
+    assert_eq!(p(&read, "symbol").as_deref(), Some("BTCUSDT"));
+    read
+}
+
+fn gone_order(id: &str, status: &str, filled: &str) -> Value {
+    json!([{"orderId":id,"symbol":"BTCUSDT","side":"Buy","ordType":"Limit","ordStatus":status,"orderQtyRq":"0.1","cumQtyRq":filled}])
+}
+
 /// The algos cancel an order whose row and kept copy are gone with its symbol
 /// (AGT-394). In one-way mode that and its id are all Phemex needs.
 #[test]
@@ -1181,7 +1269,11 @@ fn an_id_never_seen_is_cancelled_by_its_named_symbol() {
         assert_eq!(p(r, "orderID").as_deref(), Some("stranger"));
         assert_eq!(p(r, "symbol").as_deref(), Some("BTCUSDT"));
         assert_eq!(p(r, "posSide").as_deref(), Some("Merged"));
-        let a = respond(&mut e, r, answer);
+        let mut a = respond(&mut e, r, answer);
+        if status == "gone" {
+            let read = gone_read(&a, "stranger");
+            a = respond(&mut e, &read, gone_order("stranger", "Canceled", "0"));
+        }
         assert!(done(&a).is_ok(), "{status}: {:?}", done(&a));
         assert!(e.store().order("stranger").is_none(), "{status}");
     }
@@ -1676,7 +1768,7 @@ fn live_row(id: &str) -> Value {
 }
 
 #[test]
-fn standalone_stop_loss_amend_preserves_last_price_trigger() {
+fn standalone_stop_loss_resize_preserves_last_price_trigger() {
     let mut e = engine();
     let mut o = order("old");
     o.kind = OrderType::StopLoss;
@@ -1692,7 +1784,7 @@ fn standalone_stop_loss_amend_preserves_last_price_trigger() {
             command: 1,
             id: "old".into(),
             price: Some(67900.),
-            amount: None,
+            amount: Some(0.2),
         },
     );
     let r = &writes(&a)[0];
@@ -1707,7 +1799,7 @@ fn standalone_stop_loss_amend_preserves_last_price_trigger() {
 }
 
 #[test]
-fn standalone_take_profit_amend_preserves_mark_price_trigger() {
+fn standalone_take_profit_resize_preserves_mark_price_trigger() {
     let mut e = engine();
     let mut o = order("old");
     o.kind = OrderType::TakeProfit;
@@ -1723,7 +1815,7 @@ fn standalone_take_profit_amend_preserves_mark_price_trigger() {
             command: 1,
             id: "old".into(),
             price: Some(71100.),
-            amount: None,
+            amount: Some(0.2),
         },
     );
     let r = &writes(&a)[0];
@@ -3259,10 +3351,6 @@ fn app_protective_payload_with_matching_trigger_price_places_like_price_only() {
         );
         assert_eq!(sent[0], sent[1], "{kind}");
     }
-    let mut e = engine();
-    let a = command(&mut e, app("stop_market", 68000., Some(67900.)));
-    assert!(writes(&a).is_empty());
-    assert!(done(&a).is_err());
 }
 
 fn at(e: &mut Engine<PhemexPerpetuals>, now: f64, event: Event<'_>) -> Vec<Action> {
@@ -3972,14 +4060,20 @@ fn canceled_row(id: &str) -> Value {
     json!({"orderID":id,"symbol":"BTCUSDT","side":"Buy","posSide":"Merged","ordType":"Limit","ordStatus":"Canceled","orderQty":"0.1","cumQty":"0","leavesQty":"0","priceRp":"69000"})
 }
 
+/// Moves "old" by cancel and re-place: a stop's trigger alone moves in place, so its
+/// edit resizes it as well.
 fn amend_old(e: &mut Engine<PhemexPerpetuals>) -> HttpRequest {
+    let stop = matches!(
+        e.store().order("old").unwrap().kind,
+        OrderType::StopLoss | OrderType::TakeProfit
+    );
     let a = command(
         e,
         Command::AmendOrder {
             command: 1,
             id: "old".into(),
             price: Some(67900.),
-            amount: None,
+            amount: stop.then_some(0.2),
         },
     );
     writes(&a)[0].clone()
@@ -4038,7 +4132,7 @@ fn a_socket_frame_that_beats_the_ack_does_not_make_it_unknown() {
 }
 
 #[test]
-fn a_moved_partial_stop_keeps_its_quantity_after_a_deactivated_ack() {
+fn a_resized_partial_stop_keeps_its_quantity_after_a_deactivated_ack() {
     let (mut e, socket) = authenticated("OneWay");
     // A stop row: leavesQtyRq 0 with orderQtyRq 1, as the socket sends it.
     ws_orders(
@@ -4058,7 +4152,7 @@ fn a_moved_partial_stop_keeps_its_quantity_after_a_deactivated_ack() {
     let replacement = &writes(&a)[0];
     assert_eq!(
         p(replacement, "orderQtyRq"),
-        Some("0.5".into()),
+        Some("0.2".into()),
         "a partial stop must not become a full close"
     );
     assert_eq!(p(replacement, "stopPxRp"), Some("67900".into()));
@@ -4080,6 +4174,9 @@ fn a_cancel_of_a_gone_order_settles_and_never_replaces() {
         &writes(&a)[0],
         r#"{"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}"#,
     );
+    assert!(!settled(&a, 1), "held until the order's status");
+    let read = gone_read(&a, "old");
+    let a = respond(&mut e, &read, gone_order("old", "Canceled", "0"));
     assert!(done(&a).is_ok());
     assert!(e.store().order("old").is_none());
 
@@ -4093,6 +4190,156 @@ fn a_cancel_of_a_gone_order_settles_and_never_replaces() {
     );
     assert!(writes(&a).is_empty(), "it may have filled");
     assert!(done(&a).unwrap_err().contains("replacement was not sent"));
+}
+
+/// TEAL-1262: 10002 covers a fill too, so the order's own status decides.
+#[test]
+fn a_cancel_that_found_its_order_gone_says_what_the_status_proves() {
+    use safe_cex_engine::Outcome;
+    use safe_cex_engine::error::ErrorCause;
+    const WHOLE: &str = r#"{"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}"#;
+    let row = format!(r#"{{"code":0,"msg":"","data":[{GONE_ROW}]}}"#);
+    for answer in [WHOLE, row.as_str()] {
+        for (status, filled, outcome, said) in [
+            ("Filled", "0.1", Outcome::Rejected, "already filled"),
+            ("Triggered", "0", Outcome::Unknown, "already triggered"),
+        ] {
+            let (mut e, _) = authenticated("OneWay");
+            bracketed_limit(&mut e);
+            let a = command(
+                &mut e,
+                Command::CancelOrders {
+                    command: 1,
+                    ids: vec!["old".into()],
+                },
+            );
+            let a = raw(&mut e, &writes(&a)[0], answer);
+            assert!(!settled(&a, 1), "held until the order's status");
+            let read = gone_read(&a, "old");
+            let a = respond(&mut e, &read, gone_order("old", status, filled));
+            let error = failure(&a);
+            assert_eq!(error.outcome, Some(outcome), "{status}");
+            assert!(error.message.contains(said), "{}", error.message);
+            assert_eq!(
+                error.cause_code == Some(ErrorCause::OrderGone),
+                status == "Filled"
+            );
+            assert!(writes(&a).is_empty(), "never resent");
+        }
+    }
+}
+
+/// Any fill of the entry arms its attached leg, so a named one goes with the entry only on
+/// an explicit zero fill.
+#[test]
+fn a_named_attached_leg_is_cancelled_only_when_its_entry_never_filled() {
+    let mut unfilled = gone_order("old", "Canceled", "0");
+    unfilled[0].as_object_mut().unwrap().remove("cumQtyRq");
+    for (row, gone) in [
+        (gone_order("old", "Canceled", "0"), true),
+        (gone_order("old", "Canceled", "0.04"), false),
+        (unfilled, false),
+        (gone_order("old", "Filled", "0.1"), false),
+    ] {
+        let (mut e, _) = authenticated("OneWay");
+        bracketed_limit(&mut e);
+        let a = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 1,
+                ids: vec!["old".into(), "old__stop_loss".into()],
+            },
+        );
+        let mut a = raw(
+            &mut e,
+            &writes(&a)[0],
+            r#"{"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}"#,
+        );
+        let mut timers = a.clone();
+        for _ in 0..2 {
+            let read = gone_read(&a, "old");
+            a = respond(&mut e, &read, row.clone());
+            timers.extend(a.clone());
+        }
+        if gone {
+            assert!(done(&a).is_ok(), "{row}");
+            continue;
+        }
+        assert!(!settled(&a, 1), "{row}");
+        let bound = timers
+            .iter()
+            .filter_map(|x| match x {
+                Action::SetTimer { timer, at_ms } if *at_ms <= 7_000. => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let (timer, wake) = bound.expect("the bound");
+        let a = at(&mut e, wake, Event::TimerFired { timer });
+        assert_eq!(
+            failure(&a).outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{row}"
+        );
+    }
+}
+
+/// An open or unlisted order, or a failed read, proves nothing: unknown at the bound.
+#[test]
+fn a_gone_order_whose_status_cannot_be_read_is_unknown() {
+    let (mut e, _) = authenticated("OneWay");
+    bracketed_limit(&mut e);
+    let a = command(
+        &mut e,
+        Command::CancelOrders {
+            command: 1,
+            ids: vec!["old".into()],
+        },
+    );
+    let mut a = raw(
+        &mut e,
+        &writes(&a)[0],
+        r#"{"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}"#,
+    );
+    let mut now = 1001.;
+    let mut reads = 0;
+    let bodies = [
+        gone_order("old", "New", "0").to_string(),
+        "[]".to_owned(),
+        r#"{"code":10500,"msg":"busy"}"#.to_owned(),
+    ];
+    while !settled(&a, 1) {
+        if let Some(read) = requests(&a)
+            .iter()
+            .find(|r| r.url.contains("/orders/by-order-id?"))
+        {
+            let body = &bodies[reads % bodies.len()];
+            reads += 1;
+            a.retain(|x| !matches!(x, Action::Http(r) if r.id == read.id));
+            a.extend(reply(&mut e, now, read, 200, body));
+            continue;
+        }
+        let next = a
+            .iter()
+            .filter_map(|x| match x {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let (timer, wake) = next.expect("the wait is bounded");
+        assert!(wake <= 7_000., "the wait is bounded: {wake}");
+        a.retain(|x| !matches!(x, Action::SetTimer { timer: t, .. } if *t == timer));
+        now = now.max(wake);
+        a.extend(at(&mut e, now, Event::TimerFired { timer }));
+    }
+    assert!(reads >= 3, "{reads} reads");
+    let error = failure(&a);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(error.cause_code, None);
+    assert!(
+        error.message.contains("Check your fills"),
+        "{}",
+        error.message
+    );
 }
 
 #[test]
@@ -4214,6 +4461,8 @@ fn a_batch_gone_row_with_null_identity_resolves_by_position() {
         pending_cancel_ack(ids[0])
     );
     let a = raw(&mut e, r, &body);
+    let read = gone_read(&a, ids[1]);
+    let a = respond(&mut e, &read, gone_order(ids[1], "Canceled", "0"));
     assert!(done(&a).is_ok());
     assert_eq!(
         e.store().order(ids[0]).unwrap().status,
@@ -4251,7 +4500,10 @@ fn the_venue_trimming_an_oversize_reduce_only_order_is_accepted() {
 
 #[test]
 fn listed_refusals_leave_no_uncertain_lock() {
-    for code in [11011, 11041, 11043, 11044, 11048, 11150, 20004, 39999] {
+    // 11031 and 11032: the account is at its conditional or active order limit.
+    for code in [
+        11011, 11031, 11032, 11041, 11043, 11044, 11048, 11150, 20004, 39999,
+    ] {
         let mut e = engine();
         let a = command(
             &mut e,
@@ -4276,6 +4528,51 @@ fn listed_refusals_leave_no_uncertain_lock() {
         );
         assert_eq!(writes(&a).len(), 1, "{code}: no lock after a refusal");
     }
+}
+
+/// An answer that proves nothing still names itself: the shown text replaces Phemex's.
+#[test]
+fn an_answer_mid_ladder_keeps_its_code() {
+    use safe_cex_engine::Outcome;
+    // Three legs land, then every later one gets `body`. Returns the failure and how many got it.
+    let ladder = |body: &str| {
+        let mut e = engine();
+        let mut a = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 1,
+                orders: (0..6).map(|leg| opts(&format!("leg-{leg}"))).collect(),
+            },
+        );
+        for leg in 0..3 {
+            let r = writes(&a)[0].clone();
+            a = respond(&mut e, &r, ack(&r, &format!("order-{leg}")));
+        }
+        let mut answered = 0;
+        while let Some(r) = writes(&a).first().cloned() {
+            a = raw(&mut e, &r, body);
+            answered += 1;
+        }
+        let error = failure(&a).clone();
+        assert_eq!(error.partial.as_ref().unwrap().order_ids.len(), 3);
+        (error, answered)
+    };
+
+    let (unlisted, answered) = ladder(r#"{"code":11025,"msg":"TE_ROUTE_ERROR","data":null}"#);
+    assert_eq!(unlisted.outcome, Some(Outcome::Unknown));
+    assert_eq!(unlisted.venue_code.as_deref(), Some("11025"));
+    assert_eq!(answered, 1, "nothing follows an unproven answer");
+
+    let (unreadable, answered) = ladder("malformed");
+    assert_eq!(unreadable.outcome, Some(Outcome::Unknown));
+    assert_eq!(unreadable.venue_code, None);
+    assert_eq!(answered, 1);
+
+    // A refusal proves its leg was not placed, so the later legs are still tried.
+    let (limit, answered) = ladder(r#"{"code":11032,"msg":"TE_AO_NUM_EXCEEDS","data":null}"#);
+    assert_ne!(limit.outcome, Some(Outcome::Unknown));
+    assert_eq!(limit.venue_code.as_deref(), Some("11032"));
+    assert_eq!(answered, 3);
 }
 
 // 11011 TE_REDUCE_ONLY_ABORT reads as the engine's one reduce-only refusal.
@@ -4557,7 +4854,7 @@ fn a_stale_crossed_filled_or_flat_stop_at_the_final_claim_cancels_nothing() {
                 command: 1,
                 id: "old".into(),
                 price: Some(67900.),
-                amount: None,
+                amount: Some(0.2),
             }),
         );
         // Between planning and the cancel's final claim.
@@ -4997,7 +5294,7 @@ fn protective_post_cancel_cross_symbol_fill_does_not_drop_the_replacement() {
         let a = protective_exit_frame(&mut e, socket, vec![protective_canceled_stop()]);
         assert_eq!(writes(&a).len(), 1, "before_cancel={before_cancel}: {a:?}");
         assert_eq!(p(&writes(&a)[0], "stopPxRp").as_deref(), Some("67900"));
-        assert_eq!(p(&writes(&a)[0], "orderQtyRq").as_deref(), Some("0.1"));
+        assert_eq!(p(&writes(&a)[0], "orderQtyRq").as_deref(), Some("0.2"));
     }
 }
 
@@ -5053,7 +5350,7 @@ fn protective_post_cancel_frame_fed_fill_refusal_is_explicit_even_on_another_sym
                 command: 1,
                 id: "old".into(),
                 price: Some(67900.),
-                amount: None,
+                amount: Some(0.2),
             }),
         );
         let cancel = writes(&a).remove(0);
@@ -5113,7 +5410,7 @@ fn an_unreconciled_same_symbol_fill_at_final_claim_vetoes_the_cancel() {
             command: 1,
             id: "old".into(),
             price: Some(67900.),
-            amount: None,
+            amount: Some(0.2),
         }),
     );
     // Planning succeeded; the sparse execution arrives before signing releases the cancel.
@@ -5312,7 +5609,7 @@ fn fresh_local_mark_allows_a_protective_edit_despite_old_shared_source_provenanc
             command: 10,
             id: "old".into(),
             price: Some(67900.),
-            amount: None,
+            amount: Some(0.2),
         }),
     );
     let actions: Vec<_> = e.drain_actions().collect();
@@ -5444,4 +5741,53 @@ fn review_b_d_a_lost_brackets_cancel_answered_filled_forgets_its_legs() {
     for leg in ["old__stop_loss", "old__take_profit"] {
         assert!(e.store().lost_order(leg).is_none(), "{leg} kept");
     }
+}
+
+/// TEAL-1165: a negative new total was clamped to 0, so the replacement covered the
+/// whole position.
+#[test]
+fn a_stop_resized_to_a_tiny_or_negative_size_is_refused_before_its_cancel() {
+    let resize = |amount: f64| {
+        let (mut e, _) = authenticated("OneWay");
+        let mut stop = order("old");
+        stop.kind = OrderType::StopLoss;
+        stop.side = OrderSide::Sell;
+        stop.reduce_only = true;
+        stop.trigger_type = Some(StopTriggerType::MarkPrice);
+        stop.time_in_force = Some(TimeInForce::GoodTillCancel);
+        stop.price = 68000.;
+        e.store_mut().upsert_order(stop);
+        protected_long(&mut e);
+        let actions = command(
+            &mut e,
+            Command::AmendOrder {
+                command: 1,
+                id: "old".into(),
+                price: None,
+                amount: Some(amount),
+            },
+        );
+        (e, actions)
+    };
+    for (amount, reason) in [
+        (1e-9, "smallest order step"),
+        (-1e-9, "is not a valid size."),
+        (-0.1, "Order size -0.1 for BTCUSDT is not a valid size."),
+    ] {
+        let (_, actions) = resize(amount);
+        assert!(writes(&actions).is_empty(), "{amount}");
+        let error = failure(&actions);
+        assert!(error.message.contains(reason), "{}", error.message);
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    }
+    let (mut e, actions) = resize(0.0);
+    let cancel = writes(&actions)[0].clone();
+    let actions = respond(
+        &mut e,
+        &cancel,
+        json!({"code":0,"data":{"orderID":"old","ordStatus":"Canceled"}}),
+    );
+    let whole = &writes(&actions)[0];
+    assert_eq!(p(whole, "orderQtyRq"), None);
+    assert_eq!(p(whole, "closeOnTrigger").as_deref(), Some("true"));
 }

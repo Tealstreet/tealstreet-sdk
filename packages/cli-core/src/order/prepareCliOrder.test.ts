@@ -1,9 +1,9 @@
 import type { ExchangeLike } from '../types';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { nativeCloseSize, prepareCliAmendPrice, prepareCliOrder } from './prepareCliOrder';
+import { nativeCloseSize, prepareCliAmendPrice, prepareCliOrder, prepareRuleClose } from './prepareCliOrder';
 
 /**
  * These pin what the CLI did NOT do before this file existed. Every one of
@@ -138,7 +138,7 @@ describe('prepareCliOrder', () => {
         type: OrderType.Market,
         amount: 1,
       }),
-    ).toThrow(/Market not found/);
+    ).toThrow(/Markets have not loaded yet/);
   });
 
   it('does not throw on an unrecognised venue — the clamp gate must not fail the write', () => {
@@ -202,6 +202,12 @@ describe('prepareCliOrder', () => {
           amount: 1,
         }),
       ).toThrow(/tokenized equity.*may require an agreement you have not signed/);
+    });
+
+    it('lets a rule’s close through, still rounded', () => {
+      const close = { symbol: 'SHOPUSDT', side: OrderSide.Sell, type: OrderType.Limit, amount: 1, reduceOnly: true };
+      const out = prepareRuleClose(bybitEquity(), { ...close, price: 100.004, reduceOnly: true }, vi.fn());
+      expect(out).toMatchObject({ reduceOnly: true, price: 100, amount: 1 });
     });
 
     it('refuses even a reduce-only close — the venue may still reject it on a signed-out account', () => {
@@ -350,7 +356,9 @@ describe('nativeCloseSize', () => {
     // would only make the old bug a tested behaviour and leave a future caller
     // one missed `prepareCliOrder` away from re-opening it.
     const noMarket = { name: 'okx', store: { markets: [] } } as unknown as ExchangeLike;
-    expect(() => nativeCloseSize(noMarket, { symbol: 'DOGEUSDT', contracts: 5000 })).toThrow(/Market not found/);
+    expect(() => nativeCloseSize(noMarket, { symbol: 'DOGEUSDT', contracts: 5000 })).toThrow(
+      /Markets have not loaded yet/,
+    );
   });
 });
 

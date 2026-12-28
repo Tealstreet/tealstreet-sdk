@@ -125,8 +125,8 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   resting (terminal, Triggered, PendingCancel) are never edited and need
   neither; one with no price keeps the stored order's price, or zero. Before this, one such row made the whole orders snapshot malformed and
   froze every write (TEAL-21).
-- A native `110001` cancel answer satisfies the cancellation intent without a
-  resend. Existing fresh-read, fill-retention and unknown-outcome protections
+- A native `110001`/`170213` cancel answer is never resent, and does not say whether the
+  order filled: a plain cancel ends as the order's own status says (TEAL-1262, "A cancel that finds its order already gone" in `sdk-rs/README.md`). Existing fresh-read, fill-retention and unknown-outcome protections
   remain authoritative; it does not invent a cancellation or fill event.
 - `CancelOrdersWithSymbols` cancels an id the store holds no row for only when
   the command carries `own_orders`: the chaser or a TWAP naming an order it placed,
@@ -282,6 +282,24 @@ are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconci
   `used` wait for the next wallet.
 - A wallet push drops any wallet read still in flight, so an older read never
   overwrites it.
+
+## Spot free balance per coin (TEAL-1293)
+
+`bybitspot` publishes each coin of the unified wallet at `balance.currencies` (`total`, `used`,
+`free`), from the wallet read and every wallet push. Other Bybit engines publish none, so perp
+sizing never reads a coin row as margin. `free` follows
+[Bybit's wallet docs](https://bybit-exchange.github.io/docs/v5/account/wallet-balance):
+
+- `walletBalance - locked`, where `locked` is what resting Spot orders hold.
+- Isolated margin also subtracts `totalPositionIM`, `totalOrderIM` and `bonus`.
+- Cross and portfolio margin with margin in use (`totalInitialMargin` not 0): no more than
+  `totalAvailableBalance` in that coin, at the wallet's own `usdValue / equity`. This can offer
+  less than Bybit would take. A coin that backs no margin is not limited this way.
+
+A figure Bybit did not send makes `free` and `used` NaN, which hosts read as unknown. It is never
+0. Nothing is published before a whole wallet read, because a push may name only the changed
+coins and a coin missing from the list reads as not held; a push that overtakes that first read
+asks for it again. A classic account's contract wallet holds no Spot coins, so it publishes none.
 
 ## Amend acknowledgements (TEAL-226)
 
@@ -555,6 +573,12 @@ the add moved the first entry's stop. With `Partial` the same pair left two `Par
 orders, 150 at 0.044 and 150 at 0.046 (BTCUSD inverse alike). A resting entry gets its leg
 only on fill, and a fill's leg is a Partial position stop, so later edits take the Partial
 stop path (`plan_partial_stop_amend`; TEAL-159).
+
+A trigger entry carrying a stop is listed with `stopOrderType: Stop` and the leg's own `tpslMode`
+(live 2026-12-27, TEAL-1286). `map_order` keeps it an opening `Conditional` with the stop as its
+leg; only a closing row's `tpslMode` marks a position TP/SL. Its fill creates a `PartialStopLoss`
+for the filled size, and a part-filled limit entry has one for the filled part. The position's own
+`stopLoss` stays empty. HyroTrader's rows were not measured and keep their earlier reading.
 
 Spot keeps its own attached-leg fields, and HyroTrader keeps first-and-remainder Full legs:
 the Hyro simulator ignores `tpslMode` and still replaced the first stop with a 300 one at 0.046.
