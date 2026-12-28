@@ -229,6 +229,9 @@ pub struct Store {
     clock: f64,
     dirty_tickers: Vec<u32>,
     ticker_deltas_spare: Vec<(u32, u16)>,
+    /// Symbols whose ticker deliveries a host counts, each with what arrived since the
+    /// last frame: nothing, or whether any of it reported last.
+    ticker_receipts: HashMap<Box<str>, Option<bool>>,
     /// Funded base assets awaiting valuation; live data may add their rows after the seed.
     wanted_ticker_bases: HashSet<String>,
 }
@@ -321,6 +324,8 @@ pub struct Pending {
     changes: Changes,
     /// `(ticker index, changed-field mask)`.
     ticker_deltas: Vec<(u32, u16)>,
+    /// `(ticker index, last was reported)` per watched row the venue delivered.
+    ticker_receipts: Vec<(u32, bool)>,
 }
 
 /// How far a consumer that keeps its own copy of a [`Store`] has read it.
@@ -697,8 +702,34 @@ impl Store {
     /// changed or not; delta omissions are not observations.
     pub fn observe_ticker_fields(&mut self, symbol: &str, mask: u16) {
         if let Some(index) = self.ticker_index(symbol) {
+            self.note_ticker_receipt(index, mask);
             self.mark_references_seen(index, mask);
             self.mark_observations_seen(index, mask);
+        }
+    }
+
+    /// Count ticker deliveries for exactly these symbols from now on.
+    pub(crate) fn set_ticker_receipts(&mut self, symbols: Vec<String>) {
+        let mut previous = std::mem::take(&mut self.ticker_receipts);
+        self.ticker_receipts = symbols
+            .into_iter()
+            .map(|symbol| {
+                let receipt = previous.remove(symbol.as_str()).flatten();
+                (symbol.into_boxed_str(), receipt)
+            })
+            .collect();
+    }
+
+    // A delivery counts whether or not it changed anything; a kept or refreshed row is none.
+    fn note_ticker_receipt(&mut self, index: u32, reported: u16) {
+        if self.ticker_receipts.is_empty() {
+            return;
+        }
+        let Some(ticker) = self.tickers.get(index as usize) else {
+            return;
+        };
+        if let Some(receipt) = self.ticker_receipts.get_mut(ticker.symbol.as_str()) {
+            *receipt = Some(receipt.unwrap_or(false) || reported & (1 << 2) != 0);
         }
     }
 
@@ -858,10 +889,13 @@ impl Store {
     }
 
     /// Replace a row with a price just read, which counts as seen now even when unchanged.
+    /// One order asked for it, so it is no `TICKER_RECEIPTS` delivery.
     pub fn read_ticker(&mut self, ticker: Ticker) {
         const REFERENCES: u16 = 0b11100;
         if let Some(index) = self.ticker_index(&ticker.symbol) {
-            self.update_ticker_at_observed(index, REFERENCES, |row| *row = ticker);
+            self.without_receipt(&ticker.symbol.clone(), |store| {
+                store.update_ticker_at_observed(index, REFERENCES, |row| *row = ticker);
+            });
         }
     }
 
@@ -869,10 +903,20 @@ impl Store {
     /// counts as a fresh reference (`protective_amend::fresh_reference`).
     pub fn show_ticker(&mut self, ticker: Ticker) {
         let symbol = ticker.symbol.clone();
-        self.update_ticker(&symbol, |row| *row = ticker);
+        self.without_receipt(&symbol, |store| {
+            store.update_ticker(&symbol, |row| *row = ticker);
+        });
         if let Some(index) = self.ticker_index(&symbol) {
             self.ticker_seen_at[index as usize] = [f64::NEG_INFINITY; 3];
             self.set_observation_times(index, [f64::NEG_INFINITY; 3]);
+        }
+    }
+
+    fn without_receipt(&mut self, symbol: &str, update: impl FnOnce(&mut Self)) {
+        let before = self.ticker_receipts.get(symbol).copied();
+        update(self);
+        if let (Some(before), Some(slot)) = (before, self.ticker_receipts.get_mut(symbol)) {
+            *slot = before;
         }
     }
 
@@ -909,6 +953,7 @@ impl Store {
             }
         }
         let reported = mask | observed;
+        self.note_ticker_receipt(index, reported);
         if reported == 0 {
             return;
         }
@@ -2142,6 +2187,7 @@ impl Store {
                 status: true,
             },
             ticker_deltas: Vec::new(),
+            ticker_receipts: Vec::new(),
         }
     }
 
@@ -2159,6 +2205,7 @@ impl Store {
                 ..Changes::default()
             },
             ticker_deltas: Vec::new(),
+            ticker_receipts: Vec::new(),
         }
     }
 
@@ -2194,9 +2241,19 @@ impl Store {
                 ticker_deltas.push((index, mask));
             }
         }
+        let mut ticker_receipts = Vec::new();
+        for (symbol, receipt) in &mut self.ticker_receipts {
+            if let Some(reported) = receipt.take()
+                && let Some(&index) = self.ticker_by_symbol.get(symbol)
+            {
+                ticker_receipts.push((index, reported));
+            }
+        }
+        ticker_receipts.sort_unstable();
         Pending {
             changes,
             ticker_deltas,
+            ticker_receipts,
         }
     }
 
@@ -2253,6 +2310,32 @@ impl Store {
         } else {
             (0, 0)
         }
+    }
+
+    /// Write one TICKER_RECEIPTS row per watched ticker the venue delivered. A last of
+    /// zero is no price, so it never counts as a trade.
+    pub(crate) fn write_ticker_receipts(
+        &self,
+        pending: &Pending,
+        w: &mut FrameWriter<'_>,
+        last_is_trade: impl Fn(&str) -> bool,
+    ) {
+        use crate::wire::ticker_receipt_flag;
+        if pending.ticker_receipts.is_empty() {
+            return;
+        }
+        w.begin(section::TICKER_RECEIPTS);
+        for &(index, reported) in &pending.ticker_receipts {
+            let ticker = &self.tickers[index as usize];
+            let trade =
+                ticker.last.is_finite() && ticker.last > 0. && last_is_trade(&ticker.symbol);
+            w.u32(index);
+            w.u32(
+                (u32::from(trade) * ticker_receipt_flag::LAST_IS_TRADE)
+                    | (u32::from(reported) * ticker_receipt_flag::LAST_REPORTED),
+            );
+        }
+        w.end();
     }
 
     /// Write the drained changes as frame sections.
@@ -4203,6 +4286,72 @@ mod tests {
             by_index.take_pending().ticker_deltas
         );
         assert_eq!(by_index.tickers()[1].last, 7.);
+    }
+
+    fn receipts(store: &mut Store) -> Vec<(u32, bool)> {
+        store.take_pending().ticker_receipts
+    }
+
+    #[test]
+    fn ticker_receipts_count_deliveries_and_never_kept_or_display_rows() {
+        let mut store = Store::default();
+        store.set_tickers(vec![priced("A", 1., 1.), priced("B", 1., 1.)]);
+        store.update_ticker("A", |row| row.last = 2.);
+        assert!(receipts(&mut store).is_empty(), "nobody asked");
+
+        store.set_ticker_receipts(vec!["B".into(), "GONE".into()]);
+        store.update_ticker("A", |row| row.last = 3.);
+        assert!(receipts(&mut store).is_empty(), "A is not watched");
+        store.update_ticker("B", |_| {});
+        assert_eq!(receipts(&mut store), [(1, false)], "an equal row arrived");
+        assert!(receipts(&mut store).is_empty(), "each frame starts over");
+        store.update_ticker("B", |row| row.mark = 4.);
+        store.observe_ticker_fields("B", 1 << 2);
+        store.update_ticker("B", |row| row.bid = 4.);
+        assert_eq!(receipts(&mut store), [(1, true)]);
+
+        store.show_ticker(priced("B", 9., 9.));
+        assert!(
+            receipts(&mut store).is_empty(),
+            "a display read is no delivery"
+        );
+        store.read_ticker(priced("B", 7., 9.));
+        assert!(
+            receipts(&mut store).is_empty(),
+            "nor is a price one order asked for"
+        );
+        store.set_tickers(vec![priced("B", 8., 9.), priced("A", 3., 1.)]);
+        assert!(receipts(&mut store).is_empty(), "a replaced table is none");
+        store.update_ticker("B", |row| row.last = 5.);
+        store.set_ticker_receipts(vec!["B".into(), "A".into()]);
+        store.set_tickers(vec![priced("A", 3., 1.), priced("B", 5., 9.)]);
+        assert_eq!(receipts(&mut store), [(1, true)], "kept by symbol, not row");
+        store.set_ticker_receipts(vec![]);
+        store.update_ticker("B", |row| row.last = 6.);
+        assert!(receipts(&mut store).is_empty());
+    }
+
+    #[test]
+    fn a_receipt_alone_makes_a_frame_and_a_zero_last_is_no_trade() {
+        let mut store = Store::default();
+        store.set_tickers(vec![priced("A", 1., 1.), priced("B", 0., 1.)]);
+        store.take_pending();
+        store.set_ticker_receipts(vec!["A".into(), "B".into()]);
+        store.update_ticker("B", |_| {});
+        store.observe_ticker_fields("A", 1 << 2);
+        let pending = store.take_pending();
+        let mut writer = FrameWriter::new(vec![], 0.);
+        store.write(&pending, &mut writer);
+        assert!(writer.is_empty());
+        store.write_ticker_receipts(&pending, &mut writer, |_| true);
+        assert!(!writer.is_empty());
+        let frame = writer.finish();
+        let rows: Vec<u32> = crate::wire::sections(&frame)
+            .filter(|(kind, _)| *kind == section::TICKER_RECEIPTS)
+            .flat_map(|(_, bytes)| bytes.as_chunks::<4>().0)
+            .map(|word| u32::from_le_bytes(*word))
+            .collect();
+        assert_eq!(rows, [0, 3, 1, 0]);
     }
 
     #[test]
