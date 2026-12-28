@@ -6,11 +6,17 @@
 // immediately before EVERY send; a grant lost mid-round ends it and nothing more is sent. The pre-entry tighten is
 // the exception, as on web (TEAL-648): it runs on the device sending the order, whatever its standing.
 
-import { cliTradeSpec, runningCliChases, runningCliTwaps } from '@tealstreet/cli-core/src/order/enforcedRisk/book';
+import {
+  cliTradeSpec,
+  nativeRemainingOf,
+  runningCliChases,
+  runningCliTwaps,
+} from '@tealstreet/cli-core/src/order/enforcedRisk/book';
 import { asAutoStopSend } from '@tealstreet/cli-core/src/order/enforcedRisk/gate';
 import {
   cliLedgerOf,
   hasFreshPositionsRead,
+  followCliStore,
   onCliCountsProven,
   sentBracketsOf,
   symbolsWithUnprovenFills,
@@ -476,7 +482,7 @@ const accountRowsOf = (exchange: ExchangeLike) => {
     ordersStale: store.loaded?.ordersStale === true,
     positionsStale: store.loaded?.positionsStale === true,
     ...(readAt !== undefined ? { accountOrdersReadAt: readAt } : {}),
-    nativeRemaining: Object.fromEntries(orders.map((o) => [o.id, o.extra?.remainingNative ?? o.remaining])),
+    nativeRemaining: nativeRemainingOf(orders),
   };
 };
 
@@ -1588,6 +1594,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   };
 
   const track = (account: MaintainedAccount, leaseKey: string): void => {
+    followCliStore(account.name, account.exchange);
     const existing = tracked.get(account.name);
     if (existing && existing.account.exchange === account.exchange && existing.leaseKey === leaseKey) return;
     if (existing) {
@@ -1611,7 +1618,11 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       }
       if (moved) {
         // a move that shows our fills is told apart from a later one only as it comes
-        unprovenCliFills(account.name, account.exchange);
+        try {
+          unprovenCliFills(account.name, account.exchange);
+        } catch (error) {
+          env.warn(`Auto stop loss could not follow ${account.name}: ${errorMessage(error)}`);
+        }
         entry.lastOrders = store.orders;
         entry.lastPositions = store.positions;
         scheduleRound(account.name);

@@ -19,12 +19,24 @@ import {
   type FrozenWriteOutcome,
 } from './maintainer';
 import {
-  cliLedgerOf,
   noteCliFill,
   resetCliLedgers,
   symbolsWithUnprovenFills,
 } from '@tealstreet/cli-core/src/order/enforcedRisk/ledger';
 import { setEnforcedRiskPolicy, type CliAdmitOutcome } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
+
+/** Set, the ledger's fill read fails, as when the crate refuses a step. */
+const ledgerFault = vi.hoisted(() => ({ error: undefined as Error | undefined }));
+vi.mock('@tealstreet/cli-core/src/order/enforcedRisk/ledger', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@tealstreet/cli-core/src/order/enforcedRisk/ledger')>();
+  return {
+    ...actual,
+    unprovenCliFills: (...args: Parameters<typeof actual.unprovenCliFills>) => {
+      if (ledgerFault.error) throw ledgerFault.error;
+      return actual.unprovenCliFills(...args);
+    },
+  };
+});
 
 /**
  * TEAL-751: the CLI maintains Auto SL only while it holds the account's news-gateway lease, and hands it to a
@@ -421,6 +433,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  ledgerFault.error = undefined;
   driver.stop();
   leases.dispose();
   vi.useRealTimers();
@@ -602,6 +615,18 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
     expect(leases.standing('main')).toBe('pending');
     await run(1_000);
     expect(leases.standing('main')).toBe('holder');
+  });
+
+  it('a ledger step that fails in the store listener is warned about and ends nothing', async () => {
+    driver.start();
+    await run(3_500);
+    ledgerFault.error = new Error('cliGate: no such leg');
+    expect(() => venue.change()).not.toThrow();
+    expect(warn.mock.calls.join('\n')).toContain('could not follow main: cliGate: no such leg');
+    ledgerFault.error = undefined;
+    await run(1_000);
+    // the round that change asked for still ran
+    expect(venue.exchange.placeOrder).toHaveBeenCalled();
   });
 
   it('a pre-entry tighten runs on the sending device while another holds the lease, then admits', async () => {
@@ -2761,37 +2786,76 @@ describe('Auto SL waits shown in the CLI', () => {
     expect(said()).toEqual([notice(unread), notice(crashed), notice(unread)]);
   });
 
-  it('reading the status writes nothing: a fill the store proves just then stays for the next run to settle', async () => {
-    // the ledger's own ops, as the crate answers them for a one-way account
-    setEnforcedRiskPolicy((op, raw) => {
-      if (op === 'reservationOp') return JSON.stringify({ ok: { state: { sends: [], journals: [] } } });
-      const { positions } = JSON.parse(raw) as { positions: { contracts: number }[] };
-      const net = positions.reduce((sum, { contracts }) => sum + contracts, 0);
-      return JSON.stringify({ ok: { hedged: false, legs: { net, long: net, short: 0 } } });
-    });
-    const { store } = venue.exchange;
-    const hold = (contracts: number) => (store.positions = [{ ...store.positions[0], contracts }]);
-    try {
+  describe('reading the status writes nothing', () => {
+    /** Every step the ledger took. */
+    let steps: string[];
+    const hold = (contracts: number) => {
+      const { store } = venue.exchange;
+      store.positions = [{ ...store.positions[0], contracts }];
+    };
+    const fill = () => {
+      const bought = { symbol: 'BTCUSDT', side: OrderSide.Buy, price: 60_000, amount: 1, orderId: 'v1' };
+      noteCliFill('main', venue.exchange, bought as never);
+    };
+    const unproven = () => symbolsWithUnprovenFills('main', venue.exchange);
+    /** Asks for the status, and answers the ledger's steps meanwhile. */
+    const stepsOfStatus = () => {
+      steps = [];
+      vi.mocked(crate.core.waits!).mockClear();
+      driver.status();
+      expect(crate.core.waits).toHaveBeenCalledTimes(1);
+      return steps;
+    };
+
+    beforeEach(async () => {
+      steps = [];
+      // the ledger's own ops, as the crate answers them for a one-way account
+      setEnforcedRiskPolicy((op, raw) => {
+        const input = JSON.parse(raw) as { op: { op: string }; positions: { contracts: number }[] };
+        if (op === 'reservationOp') {
+          steps.push(input.op.op);
+          return JSON.stringify({ ok: { state: { sends: [], journals: [] } } });
+        }
+        const net = input.positions.reduce((sum, { contracts }) => sum + contracts, 0);
+        return JSON.stringify({ ok: { hedged: false, legs: { net, long: net, short: 0 } } });
+      });
       crate.core.beginRound = vi.fn((): AutoStopStep => ({ finished: true }));
       crate.core.waits = vi.fn(() => []);
-      store.markets = [{ symbol: 'BTCUSDT', contractSize: 1, isInverse: false }] as never;
+      venue.exchange.store.markets = [{ symbol: 'BTCUSDT', contractSize: 1, isInverse: false }] as never;
       driver.start();
       await run(6_000);
       await driver.idle();
-      const fill = { symbol: 'BTCUSDT', side: OrderSide.Buy, price: 60_000, amount: 1, orderId: 'v1' };
-      noteCliFill('main', venue.exchange, fill as never);
-      hold(2);
-      const before = structuredClone(cliLedgerOf('main'));
-      vi.mocked(crate.core.waits).mockClear();
-      driver.status();
-      expect(crate.core.waits).toHaveBeenCalledTimes(1);
-      expect(cliLedgerOf('main')).toEqual(before);
-      hold(1);
-      expect(symbolsWithUnprovenFills('main', venue.exchange)).toEqual(['BTCUSDT']);
-    } finally {
+    });
+
+    afterEach(() => {
       resetCliLedgers();
       setEnforcedRiskPolicy(undefined);
-    }
+    });
+
+    it('a fill the store proves just then stays for the next run to settle', () => {
+      fill();
+      hold(2);
+      expect(stepsOfStatus()).toEqual([]);
+      hold(1);
+      expect(unproven()).toEqual(['BTCUSDT']);
+    });
+
+    it('a stream gap is neither opened nor settled by it, only by the next look at the store', () => {
+      const loaded = venue.exchange.store.loaded as Record<string, boolean>;
+      fill();
+      // each list state arrives with no store event, so the status is the first to see it
+      loaded.positionsStale = true;
+      expect(stepsOfStatus()).toEqual([]);
+      steps = [];
+      venue.emit();
+      expect(steps).toContain('positionsGap');
+      loaded.positionsStale = false;
+      hold(1);
+      expect(stepsOfStatus()).toEqual([]);
+      steps = [];
+      venue.emit();
+      expect(steps).toContain('currentList');
+    });
   });
 
   it('no longer says a stop is kept once nothing current shows it', async () => {

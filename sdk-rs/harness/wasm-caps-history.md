@@ -7,14 +7,28 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-27 — #4835 raises the combined ceiling
+## 2026-12-28 — #4747 combined ceiling after #4671
 
-#4835 (Auto SL waiting status in the CLI) CI measured `0d302fe9ce` at the size below. Each cap is rule 17 on that: plus the
-10240 B reserve, rounded up to a KiB.
+The expected size adds CI figures; it is not a measurement of the merge. This PR (TEAL-1266, TEAL-1163, TEAL-1099)
+adds 31380 B: `a09eebb11a` at [23050575](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52202792085/job/161436569356) B
+over its master `5b3024dc21` at 23019195 B. Master with #4671 is expected at 23026445 B. The cap is rule 17 on the sum: plus
+the 10240 B reserve, rounded up to a KiB. No family cap changes.
 
-| module | PR B | cap before | cap after |
+| module | expected B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | [23034364](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52206540835/job/161441352361) | 23023616 | 23045120 |
+| combined | 23057825 | 23036928 | 23068672 |
+
+## 2026-12-28 — #4671 raises the combined ceiling after #4728
+
+The expected size adds two CI figures; it is not a measurement of the merge. Master `5b3024dc21` has the same tree as
+#4728's `8a4919ee67`, measured at [23019195](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52190372287/job/161397472338) B.
+SDK #4671 (TEAL-1205) adds 7,250 B: `c28a214c1a` at [23007758](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52186786397/job/161387315119) B
+over its master `ca78efd16e` at [23000508](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180861878/job/161360870922) B.
+The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
+
+| module | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 23026445 | 23023616 | 23036928 |
 
 ## 2026-12-27 — #4728 raises the combined ceiling
 
