@@ -13,6 +13,8 @@ mod gathered_stops_tests;
 pub mod lease_key;
 pub mod maintainer;
 pub mod messages;
+#[cfg(test)]
+mod moving_stop_tests;
 pub mod opening;
 pub mod owned_record;
 #[cfg(test)]
