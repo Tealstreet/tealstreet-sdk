@@ -3546,6 +3546,7 @@ impl BinanceFutures {
                     })
                     .collect();
                 self.commit_spot_balance(cx);
+                cx.store.currency_balances_read();
             }
             Err(error) => cx.notice(
                 Level::Error,

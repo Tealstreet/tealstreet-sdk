@@ -949,3 +949,31 @@ fn review_b_spot_order_above_min_notional_is_not_refused_by_the_price_derived_mi
     let b: Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
     assert_eq!(b["quantity"], 0.00015);
 }
+
+/// TEAL-566: a sale over a size cap counts only coins read since the stream's gap.
+#[test]
+fn currency_balances_are_current_again_once_read_after_a_reconnect() {
+    let (mut e, sockets) = seed(true);
+    let private = sockets.iter().find(|(_, url)| url.contains('?')).unwrap().0;
+    e.handle(NOW, Event::WsOpened { socket: private });
+    collect(&mut e);
+    safe_cex_engine::test_support::balances_are_read_again_after_a_reconnect(
+        &mut e,
+        NOW,
+        private,
+        |r| r.url.contains("/account/balance"),
+        |_| None,
+        |r| {
+            let url = &r.url;
+            let path = url.split('?').next().unwrap();
+            let body = if path.ends_with("/account/balance") {
+                BALANCES
+            } else if path.ends_with("/userDataStream") {
+                r#"{"listenKey":"next-session"}"#
+            } else {
+                return None;
+            };
+            Some(body.into())
+        },
+    );
+}

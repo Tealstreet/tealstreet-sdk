@@ -267,6 +267,9 @@ pub struct FailureFields {
     pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub venue_code: Option<String>,
+    /// The venue error says the write took the position's stop away (TS hasUnprotectedFact): for a warning only.
+    #[serde(skip)]
+    pub unprotected: bool,
 }
 
 /// TS: AutoStopWriteError. The typed fields of a failed write and its scrubbed message.

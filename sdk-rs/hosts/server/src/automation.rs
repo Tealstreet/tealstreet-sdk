@@ -9,7 +9,7 @@
 use crate::symbols::UnnamedMarket;
 use base64::Engine as _;
 use safe_cex_engine::model::{
-    Balance, InstrumentClassification, Market, Position, PositionSide, Ticker,
+    Balance, CurrencyBalance, InstrumentClassification, Market, Position, PositionSide, Ticker,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -59,6 +59,10 @@ pub enum Reason {
     InvalidSize,
     InvalidPrice,
     NoPosition,
+    /// A close over the cap needs a current position list, and it could not be read again.
+    PositionsStale,
+    /// A spot sell over the cap needs current coin balances, and none were read in time.
+    BalancesStale,
     AmbiguousClose,
     RiskPolicyStale,
     EnforcedRiskOn,
@@ -90,6 +94,8 @@ impl Reason {
             Self::InvalidSize => "invalidSize",
             Self::InvalidPrice => "invalidPrice",
             Self::NoPosition => "noPosition",
+            Self::PositionsStale => "positionsStale",
+            Self::BalancesStale => "balancesStale",
             Self::AmbiguousClose => "ambiguousClose",
             Self::RiskPolicyStale => "riskPolicyStale",
             Self::EnforcedRiskOn => "enforcedRiskOn",
@@ -117,6 +123,12 @@ impl Reason {
                 "The risk record couldn't be checked, so the order wasn't sent"
             }
             Self::NoPosition => "There is no position to size this from",
+            Self::PositionsStale => {
+                "The account's positions are out of date and couldn't be read again"
+            }
+            Self::BalancesStale => {
+                "The account's balances are out of date and couldn't be read again"
+            }
             Self::AmbiguousClose => "Both sides are open: name long or short to close a size",
             Self::Draining | Self::Fenced => "The cloud server is moving this account",
             _ => "The automation's order wasn't sent",
@@ -548,6 +560,13 @@ pub struct View<'a> {
     pub balance: Option<&'a Balance>,
     pub markets_loaded: bool,
     pub positions_loaded: bool,
+    /// The private stream dropped and the positions have not been listed since.
+    pub positions_stale: bool,
+    /// What the account holds of each currency; empty until the venue reports it.
+    pub currencies: &'a [CurrencyBalance],
+    /// Whether they were read whole since the private stream last dropped
+    /// (`Store::currency_balances_current`).
+    pub currencies_current: bool,
     /// Whether the venue itself holds a reduce-only order on this symbol to reducing
     /// (`Capabilities::reduce_only_enforced`).
     pub reduce_only_enforced: &'a dyn Fn(&str) -> bool,
@@ -582,6 +601,38 @@ pub enum Work {
     Nothing,
 }
 
+/// Why an amount over the size cap was let through (TEAL-566), as the audit names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapExempt {
+    /// A reduce-only order or chase the venue itself holds to reducing.
+    ReduceOnlyEnforced,
+    /// A close sized from a current position list.
+    CloseCurrentList,
+    /// A close sized from an out-of-date list, which the venue holds to reducing.
+    CloseEnforced,
+    /// A spot sell of coins the account holds free.
+    SpotHeld,
+}
+
+impl CapExempt {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ReduceOnlyEnforced => "reduceOnlyEnforced",
+            Self::CloseCurrentList => "closeCurrentList",
+            Self::CloseEnforced => "closeEnforced",
+            Self::SpotHeld => "spotHeld",
+        }
+    }
+}
+
+/// What the size cap and the position did to an action's amounts, for the audit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CapRecord {
+    pub exempt: Option<CapExempt>,
+    /// An amount was cut to the position it reduces.
+    pub capped: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     pub symbol_input: Option<String>,
@@ -589,6 +640,7 @@ pub struct Plan {
     /// Whether enforced risk governs it: an opening, on a market the mode covers (not spot).
     pub opening: bool,
     pub work: Work,
+    pub cap: CapRecord,
 }
 
 /// What stopped a plan, with what it had resolved by then.
@@ -656,11 +708,12 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
         }
         None => None,
     };
-    let with = |work, opening| Plan {
+    let with = |work, opening, cap| Plan {
         symbol_input: input.clone(),
         market: resolved.as_ref().map(|(_, resolved)| resolved.clone()),
         opening,
         work,
+        cap,
     };
     let market_ref = resolved.as_ref().map(|(_, r)| r);
     // An opening needs its cap. Enforced risk leaves spot alone, as it does for hand-placed orders.
@@ -709,8 +762,8 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
             let amount = sizing
                 .amount(size, reduce_side, default, price)
                 .map_err(|r| refuse(r, market_ref))?;
-            sizing
-                .check_cap(amount, *side, price, limits)
+            let (amount, cap) = sizing
+                .capped(amount, *side, price, *reduce_only, limits)
                 .map_err(|r| refuse(r, market_ref))?;
             let bracket = |spec: &Option<PriceSpec>| {
                 spec.as_ref()
@@ -743,7 +796,7 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
             if let Some(tp) = take_profit {
                 order["takeProfit"] = tp.into();
             }
-            Ok(with(Work::Orders(vec![order]), opening))
+            Ok(with(Work::Orders(vec![order]), opening, cap))
         }
         Action::Chase {
             side,
@@ -769,8 +822,8 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
             let amount = sizing
                 .amount(size, reduce_side, default, Some(price))
                 .map_err(|r| refuse(r, market_ref))?;
-            sizing
-                .check_cap(amount, *side, Some(price), limits)
+            let (amount, cap) = sizing
+                .capped(amount, *side, Some(price), *reduce_only, limits)
                 .map_err(|r| refuse(r, market_ref))?;
             let chase = json!({
                 "symbol": market.symbol,
@@ -780,13 +833,14 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
                 "reduceOnly": reduce_only,
                 "origin": "automation",
             });
-            Ok(with(Work::Chase(chase), opening))
+            Ok(with(Work::Chase(chase), opening, cap))
         }
         Action::Close { target, size } => {
             if !view.positions_loaded {
                 return Err(refuse(Reason::NotLoaded, market_ref));
             }
             let mut orders = Vec::new();
+            let mut cap = CapRecord::default();
             match target {
                 CloseTarget::Symbol { side, .. } => {
                     let (market, _) = resolved.as_ref().expect("a symbol close names a market");
@@ -806,13 +860,15 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
                             Some(size) => sizing
                                 .amount(size, Some(position.side), Scope::Position, None)
                                 .map_err(|r| refuse(r, market_ref))?
-                                .abs()
-                                .min(full),
+                                .abs(),
                             None => full,
                         };
-                        sizing
-                            .check_cap(amount, close_side(position.side), None, limits)
+                        cap.capped |= amount > full;
+                        let amount = amount.min(full);
+                        let exempt = sizing
+                            .check_close(amount, position.side, limits)
                             .map_err(|r| refuse(r, market_ref))?;
+                        cap.exempt = cap.exempt.or(exempt);
                         orders.push(close_order(&market.symbol, position.side, amount));
                     }
                 }
@@ -839,13 +895,15 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
                             Some(size) => sizing
                                 .amount(size, Some(position.side), Scope::Position, None)
                                 .map_err(|r| refuse(r, None))?
-                                .abs()
-                                .min(full),
+                                .abs(),
                             None => full,
                         };
-                        sizing
-                            .check_cap(amount, close_side(position.side), None, limits)
+                        cap.capped |= amount > full;
+                        let amount = amount.min(full);
+                        let exempt = sizing
+                            .check_close(amount, position.side, limits)
                             .map_err(|r| refuse(r, None))?;
+                        cap.exempt = cap.exempt.or(exempt);
                         orders.push(close_order(&market.symbol, position.side, amount));
                     }
                 }
@@ -857,6 +915,7 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
                     Work::Orders(orders)
                 },
                 false,
+                cap,
             ))
         }
     }
@@ -1129,6 +1188,87 @@ impl<'a> Sizing<'a> {
         Ok(price.map_or(now, |price| price.max(now)))
     }
 
+    /// Whether the venue itself holds a reduce-only order here to reducing; no spot market does.
+    fn held_to_reducing(&self) -> bool {
+        self.market.is_spot != Some(true) && (self.view.reduce_only_enforced)(&self.market.symbol)
+    }
+
+    /// Whether a spot sell only sells coins the account holds free, which only a current balance
+    /// can say.
+    fn sells_held_coins(&self, amount: f64, side: Side) -> Result<bool, Reason> {
+        if self.market.is_spot != Some(true) || side != Side::Sell {
+            return Ok(false);
+        }
+        if !self.view.currencies_current {
+            return Err(Reason::BalancesStale);
+        }
+        Ok(self
+            .view
+            .currencies
+            .iter()
+            .find(|held| held.currency == self.market.base)
+            .is_some_and(|held| amount * self.contract_size() <= held.balance.free))
+    }
+
+    /// An order's amount once the cap has judged it. Over the cap only an order that can do nothing
+    /// but shrink what is held passes (TEAL-566), and never for more than a current position.
+    fn capped(
+        &self,
+        amount: f64,
+        side: Side,
+        price: Option<f64>,
+        reduce_only: bool,
+        limits: &Limits,
+    ) -> Result<(f64, CapRecord), Reason> {
+        let Err(over) = self.check_cap(amount, side, price, limits) else {
+            return Ok((amount, CapRecord::default()));
+        };
+        let passed = |exempt, sent: f64| {
+            let record = CapRecord {
+                exempt: Some(exempt),
+                capped: sent < amount,
+            };
+            (sent, record)
+        };
+        if self.sells_held_coins(amount, side)? {
+            return Ok(passed(CapExempt::SpotHeld, amount));
+        }
+        if !(reduce_only && self.held_to_reducing()) {
+            return Err(over);
+        }
+        // An out-of-date list could cut the order short; the venue holds it to the position anyway.
+        let reduced = open_positions(self.view.positions)
+            .filter(|_| self.view.positions_loaded && !self.view.positions_stale)
+            .find(|p| p.symbol == self.market.symbol && close_side(p.side) == side);
+        let sent = match reduced {
+            Some(position) => amount.min(self.native_position(position)?),
+            None => amount,
+        };
+        Ok(passed(CapExempt::ReduceOnlyEnforced, sent))
+    }
+
+    /// A close leg, already sized to its position, may exceed the cap. Where the venue does not hold
+    /// it to reducing, an out-of-date list could make it open the other side, so that is refused.
+    fn check_close(
+        &self,
+        amount: f64,
+        leg: PositionSide,
+        limits: &Limits,
+    ) -> Result<Option<CapExempt>, Reason> {
+        let within = self
+            .check_cap(amount, close_side(leg), None, limits)
+            .is_ok();
+        if within {
+            Ok(None)
+        } else if !self.view.positions_stale {
+            Ok(Some(CapExempt::CloseCurrentList))
+        } else if self.held_to_reducing() {
+            Ok(Some(CapExempt::CloseEnforced))
+        } else {
+            Err(Reason::PositionsStale)
+        }
+    }
+
     /// The cap compares the converted, rounded order's USD notional; it refuses, never shrinks.
     fn check_cap(
         &self,
@@ -1188,6 +1328,8 @@ pub struct Receipt<'a> {
     pub market: Option<&'a Resolved>,
     /// The markets a symbol refusal names (`Refusal::choices`).
     pub choices: &'a [String],
+    /// How the size cap was applied (`Plan::cap`).
+    pub cap: CapRecord,
 }
 
 impl Receipt<'_> {
@@ -1294,6 +1436,11 @@ impl Receipt<'_> {
         fields.insert("intentId".into(), self.dispatch.intent_id.clone().into());
         fields.insert("symbolInput".into(), self.symbol_input.into());
         fields.insert("market".into(), self.market.map(Resolved::to_json).into());
+        fields.insert(
+            "capExempt".into(),
+            self.cap.exempt.map(CapExempt::as_str).into(),
+        );
+        fields.insert("capped".into(), self.cap.capped.into());
         fields
     }
 }
@@ -1305,6 +1452,10 @@ pub(crate) fn deadline_ms(dispatch: &Dispatch) -> u64 {
         .min(dispatch.expires_at_ms)
 }
 
+/// Whether a leg may start now: the held resident key if so. While it is held the account
+/// cannot return to the browser's signer, as for a resident Auto SL write.
+pub type MayStart = std::sync::Arc<dyn Fn() -> Option<Box<dyn std::any::Any>> + Send + Sync>;
+
 /// The work the algo host runs on the resident's own port.
 pub struct Run {
     pub work: Work,
@@ -1312,7 +1463,7 @@ pub struct Run {
     /// No leg starts at or past it (`deadline_ms`).
     pub deadline_ms: u64,
     /// Whether a leg may start: deadline and resident key (`Account::automation_gates`).
-    pub may_start: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    pub may_start: MayStart,
     /// Each command's send authority, on a venue that fences its writes.
     pub authority: Option<safe_cex_engine::CommandAuthority>,
     /// Set just before the first order or chase is handed off, never unset.
@@ -1367,6 +1518,150 @@ pub async fn run(
     answering.answered(run_in_turn(registry, body, dispatch, action, turn).await)
 }
 
+/// One planning read of the resident's store.
+async fn plan_on(
+    account: &crate::accounts::Account,
+    action: &Action,
+    limits: &Limits,
+) -> Result<Result<Plan, Refusal>, Reason> {
+    let (action, limits, venue) = (action.clone(), limits.clone(), account.venue.clone());
+    let capabilities = *account.handle.capabilities();
+    let read = account.handle.read(move |store| {
+        let loaded = store.loaded();
+        let view = View {
+            venue: &venue,
+            markets: store.markets(),
+            labels: store.instrument_classifications().unwrap_or_default(),
+            tickers: store.tickers(),
+            positions: store.positions(),
+            balance: loaded.balance.then(|| store.balance()),
+            markets_loaded: loaded.markets,
+            positions_loaded: loaded.positions,
+            positions_stale: loaded.positions_stale,
+            currencies: store.currency_balances().unwrap_or_default(),
+            currencies_current: store.currency_balances_current(),
+            reduce_only_enforced: &|symbol| {
+                let order = serde_json::from_value(json!({"symbol": symbol, "type": "market",
+                    "side": "sell", "amount": 0, "reduceOnly": true}));
+                order.is_ok_and(|order| capabilities.reduce_only_enforced(store, &order))
+            },
+        };
+        plan(&action, &limits, &view)
+    });
+    match tokio::time::timeout(PLAN_READ, read).await {
+        Ok(planned) => planned.ok_or(Reason::NoSession),
+        Err(_) => Err(Reason::Busy),
+    }
+}
+
+/// How often a wait for the venue's own balance read looks at the store.
+const BALANCE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Why a re-read brought nothing new.
+#[derive(Debug, PartialEq)]
+struct RereadFailure {
+    cause: String,
+    /// This box lost its right to act for the account, which is what stopped the read.
+    fenced: bool,
+}
+
+/// Brings what a plan found out of date up to date, within `PLAN_READ`.
+async fn refresh(account: &crate::accounts::Account, stale: Reason) -> Result<(), RereadFailure> {
+    let read = async {
+        if stale == Reason::BalancesStale {
+            balances_read(account).await
+        } else {
+            positions_read(account).await
+        }
+    };
+    let cause = match tokio::time::timeout(PLAN_READ, read).await {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(cause)) => cause,
+        Err(_) => format!("no answer within {} s", PLAN_READ.as_secs()),
+    };
+    // A fence shows as a refused, dropped or unanswered read: the lease itself says which it was.
+    if account.running.io_allowed() {
+        Err(RereadFailure {
+            cause,
+            fenced: false,
+        })
+    } else {
+        Err(RereadFailure {
+            cause: "the box no longer holds this account's lease".into(),
+            fenced: true,
+        })
+    }
+}
+
+/// `refresh`, with a failure logged. The next plan judges the store as it is; only a fence ends
+/// the dispatch here.
+async fn reread(account: &crate::accounts::Account, stale: Reason) -> Result<(), Reason> {
+    let Err(failure) = refresh(account, stale).await else {
+        return Ok(());
+    };
+    crate::state::Log::warn(&format!(
+        "{}: automation re-read for {} failed: {}",
+        account.name,
+        stale.as_str(),
+        failure.cause,
+    ));
+    if failure.fenced {
+        Err(Reason::Fenced)
+    } else {
+        Ok(())
+    }
+}
+
+/// Asks the exchange for the positions once; the answer lands in the store.
+async fn positions_read(account: &crate::accounts::Account) -> Result<(), String> {
+    let stopped = || "the account stopped before the read was answered".to_owned();
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let algos = account.algos.as_ref().ok_or_else(stopped)?;
+    algos
+        .send(crate::algos::AlgoInput::ReadPositions { reply })
+        .map_err(|_| stopped())?;
+    answer.await.unwrap_or_else(|_| Err(stopped()))
+}
+
+/// Waits for the balance read every spot venue makes by itself once its private stream is back.
+async fn balances_read(account: &crate::accounts::Account) -> Result<(), String> {
+    while !account
+        .handle
+        .read(|store| store.currency_balances_current())
+        .await
+        .ok_or("the account stopped before the balances were read")?
+    {
+        tokio::time::sleep(BALANCE_POLL).await;
+    }
+    Ok(())
+}
+
+/// Plans, and once more after a fresh read when out-of-date positions or balances stopped it.
+async fn plan_current<P, R>(
+    planning: impl Fn() -> P,
+    reread: impl FnOnce(Reason) -> R,
+) -> Result<Result<Plan, Refusal>, Reason>
+where
+    P: Future<Output = Result<Result<Plan, Refusal>, Reason>>,
+    R: Future<Output = Result<(), Reason>>,
+{
+    let refusal = match planning().await? {
+        Err(refusal)
+            if matches!(
+                refusal.reason,
+                Reason::PositionsStale | Reason::BalancesStale
+            ) =>
+        {
+            refusal
+        }
+        planned => return Ok(planned),
+    };
+    if let Err(reason) = reread(refusal.reason).await {
+        return Ok(Err(Refusal { reason, ..refusal }));
+    }
+    planning().await
+}
+
 /// The dispatch once its account's turn came, or the refusal of one that never got it.
 async fn run_in_turn(
     registry: std::sync::Arc<crate::accounts::Registry>,
@@ -1388,6 +1683,7 @@ async fn run_in_turn(
         symbol_input: input,
         market: None,
         choices: &[],
+        cap: CapRecord::default(),
     };
     let anonymous = crate::audit::Who {
         user: dispatch.owner.clone(),
@@ -1434,32 +1730,14 @@ async fn run_in_turn(
     if !account.running.io_allowed() {
         return refuse(&who, &receipt, Reason::Fenced);
     }
-    let (limits, venue) = (dispatch.limits.clone(), account.venue.clone());
-    let capabilities = *account.handle.capabilities();
-    let planning = action.clone();
-    let read = account.handle.read(move |store| {
-        let loaded = store.loaded();
-        let view = View {
-            venue: &venue,
-            markets: store.markets(),
-            labels: store.instrument_classifications().unwrap_or_default(),
-            tickers: store.tickers(),
-            positions: store.positions(),
-            balance: loaded.balance.then(|| store.balance()),
-            markets_loaded: loaded.markets,
-            positions_loaded: loaded.positions,
-            reduce_only_enforced: &|symbol| {
-                let order = serde_json::from_value(json!({"symbol": symbol, "type": "market",
-                    "side": "sell", "amount": 0, "reduceOnly": true}));
-                order.is_ok_and(|order| capabilities.reduce_only_enforced(store, &order))
-            },
-        };
-        plan(&planning, &limits, &view)
-    });
-    let planned = match tokio::time::timeout(PLAN_READ, read).await {
-        Ok(Some(planned)) => planned,
-        Ok(None) => return refuse(&who, &receipt, Reason::NoSession),
-        Err(_) => return refuse(&who, &receipt, Reason::Busy),
+    let planned = plan_current(
+        || plan_on(&account, &action, &dispatch.limits),
+        |stale| reread(&account, stale),
+    )
+    .await;
+    let planned = match planned {
+        Ok(planned) => planned,
+        Err(reason) => return refuse(&who, &receipt, reason),
     };
     let planned = match planned {
         Ok(planned) => planned,
@@ -1474,6 +1752,7 @@ async fn run_in_turn(
     };
     let receipt = Receipt {
         market: planned.market.as_ref(),
+        cap: planned.cap,
         ..receipt
     };
     let reported = planned.opening.then(|| reported_risk_policy(&account));

@@ -1370,7 +1370,7 @@ fn blofin_duplicate_stop_backs_off_across_relists_that_show_no_blocker() {
     // the refusal and BloFin's reason stay up across every retry
     assert!(world.warnings().iter().any(|w| {
         w.text
-            .contains("TP/SL orders for the entire position are already set.")
+            .contains("TP/SL orders for the entire position are already set)")
     }));
     assert!(
         !world
@@ -4016,6 +4016,7 @@ fn refused_by_venue(action: &Action, _: &mut Vec<Rc<Order>>) -> SendResult {
                 kind: Some("rejected".into()),
                 code: None,
                 venue_code: Some("110092".into()),
+                ..FailureFields::default()
             },
         },
         _ => SendResult::Done { ids: Vec::new() },
@@ -5182,6 +5183,96 @@ fn a_filled_entrys_stop_is_consolidated_into_the_sides_own() {
     }
 }
 
+/// BloFin's own part-filled entry `e1` and its stop, whose move the venue answers with entry `e2`.
+fn replaced_blofin_entry(own: bool) -> World {
+    let mut world = World::new();
+    world.exchange = "blofin".into();
+    let part_filled = Order {
+        filled: 0.0004,
+        remaining: 0.0006,
+        ..entry("e1", None)
+    };
+    let attached = leg("e1__stop_loss", "e1", 57_000.0);
+    if own {
+        world
+            .state
+            .remember_own_auto_stop_entries(&["e1".into()], ACCOUNT, T0);
+    } else {
+        // the trader's entry, whose stop alone was handed to Auto SL
+        world
+            .state
+            .remember_own_auto_stop(&attached.id, ACCOUNT, T0);
+    }
+    world.set_orders(vec![part_filled, attached, stop("own", 58_000.0)]);
+    world.venue = Box::new(|action, orders| match action {
+        Action::Amend { .. } => SendResult::Done {
+            ids: vec!["e2".into()],
+        },
+        other => ok_venue(other, orders),
+    });
+    world.pass();
+    assert_eq!(moves_of(&world, "e1__stop_loss"), 1);
+    world.clear();
+    world
+}
+
+/// The order BloFin leaves when an entry fills, naming the entry where it gives the link.
+fn blofin_stop_of(parent: Option<&str>, price: f64) -> Order {
+    Order {
+        parent_id: parent.map(str::to_owned),
+        amount: 0.001,
+        remaining: 0.001,
+        extra: Some(OrderExtra {
+            stop_scope: Some(crate::types::OrderStopScope::Standalone),
+            conditional_order_price: None,
+            filled_in_placement_units: None,
+        }),
+        ..untagged(stop("t1", price))
+    }
+}
+
+fn settle_consolidation(world: &mut World) {
+    for _ in 0..3 {
+        world.pass();
+        world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+    }
+}
+
+// TEAL-1292: BloFin moves a part-filled entry's stop by placing the entry again under a new id
+#[test]
+fn a_replaced_entrys_stop_is_consolidated_once_it_fills() {
+    let mut world = replaced_blofin_entry(true);
+    world.set_orders(vec![
+        blofin_stop_of(Some("e2"), 58_000.0),
+        stop("own", 58_000.0),
+    ]);
+    world.orders_stale = true;
+    settle_consolidation(&mut world);
+    assert!(world.cancelled().is_empty(), "an out-of-date list");
+    world.orders_stale = false;
+    settle_consolidation(&mut world);
+    assert_eq!(world.cancelled().first().map(String::as_str), Some("t1"));
+    assert!(!world.cancelled().contains(&"own".to_owned()));
+}
+
+#[test]
+fn a_stop_not_proven_to_come_from_an_own_entry_stays() {
+    for (own, parent) in [
+        (true, None),
+        (true, Some("another-entry")),
+        // an entry that was never Auto SL's does not become its own by being replaced
+        (false, Some("e2")),
+    ] {
+        let mut world = replaced_blofin_entry(own);
+        world.set_orders(vec![
+            blofin_stop_of(parent, 58_000.0),
+            stop("own", 58_000.0),
+        ]);
+        settle_consolidation(&mut world);
+        assert!(world.sent.is_empty(), "{own} {parent:?}: {:?}", world.sent);
+    }
+}
+
 // Bybit's engine moves an entry's stop: its refusal is said only once the side's own stop is done
 #[test]
 fn a_refused_entry_stop_move_waits_for_the_sides_own_stop() {
@@ -5368,6 +5459,9 @@ fn a_resident_replaces_a_coinbase_stop_only_once_the_new_one_shows() {
     world.pass();
     assert_eq!(wrote(&world), ["place"]);
     assert_eq!(world.placed(), [(58_000.0, 1.0)]);
+    assert!(
+        matches!(&world.sent[0], Action::PlaceStop { replaces: Some(old), .. } if old == "old")
+    );
     world.advance(PART_LOOK_MS + 100.0);
     world.pass();
     assert_eq!(wrote(&world), ["place"], "not shown yet");
@@ -5421,7 +5515,64 @@ fn a_grown_coinbase_position_gets_one_more_stop_and_no_amend() {
     let mut world = coinbase(resident(), 1.5, &[("a", 1.0, 58_000.0)]);
     world.pass();
     assert_eq!(world.placed(), [(58_000.0, 0.5)]);
+    assert!(matches!(
+        &world.sent[0],
+        Action::PlaceStop { replaces: None, .. }
+    ));
     assert_eq!(wrote(&world), ["place"]);
+}
+
+// TEAL-1122: whatever the side holds then, the old stop protects nothing the new one did not close
+#[test]
+fn a_filled_coinbase_replacement_takes_the_old_stop_at_once() {
+    for held in [0.0, 0.3, 1.0] {
+        let mut world = coinbase(resident(), 1.0, &[("old", 1.0, 57_000.0)]);
+        world.pass();
+        // its row never showed before the fill was heard
+        world.advance(100.0);
+        world.pass();
+        assert!(!world.maintainer.note_replacement_filled(K, "other"));
+        assert!(world.maintainer.note_replacement_filled(K, "stop"));
+        world.positions = if held > 0.0 {
+            vec![long(held)]
+        } else {
+            Vec::new()
+        };
+        let mut refusals = 1;
+        world.venue = Box::new(move |action, orders| match action {
+            Action::Cancel { .. } if refusals > 0 => {
+                refusals -= 1;
+                fail("cancel refused")
+            }
+            Action::Cancel { .. } => {
+                orders.clear();
+                ok_venue(action, orders)
+            }
+            _ => ok_venue(action, orders),
+        });
+        world.sent.clear();
+        world.pass();
+        assert_eq!(world.cancelled(), ["old"], "{held}");
+        assert_eq!(wrote(&world), ["cancel"], "{held}: nothing beside it");
+        let key = if held > 0.0 {
+            "trade.enforced-risk-runtime-auto-stop-too-large"
+        } else {
+            "trade.enforced-risk-runtime-auto-leftover-stop"
+        };
+        assert_eq!(world.warnings().last().unwrap().key, key);
+        world.pass();
+        assert_eq!(
+            wrote(&world),
+            ["cancel"],
+            "{held}: it waits before the retry"
+        );
+        world.advance(MOVE_RETRY_MS + 100.0);
+        world.pass();
+        assert_eq!(world.cancelled(), ["old", "old"], "{held}");
+        world.pass();
+        let after = &wrote(&world)[2..];
+        assert_eq!(after.len(), usize::from(held > 0.0), "{held}: {after:?}");
+    }
 }
 
 #[test]
@@ -5567,7 +5718,15 @@ fn several_leftover_coinbase_stops_are_counted_and_the_last_is_named() {
         assert!(named[1].1.contains("at 58000"), "{}", named[1].1);
     }
     let perp = closed(true, "BTC_USDC-PERPETUAL");
-    assert!(perp.cancelled().len() > 2 && perp.warnings().is_empty());
+    assert!(perp.cancelled().len() > 2);
+    // nothing can open there, and the refusal is told all the same (TEAL-626)
+    let told = said(&perp);
+    assert_eq!(told.len(), 1, "said once, not on every retry");
+    assert!(
+        told[0]
+            .1
+            .contains("is no longer needed but is still open (cancel refused)")
+    );
 }
 
 fn lifecycle_of(world: &World) -> Vec<(String, String)> {
