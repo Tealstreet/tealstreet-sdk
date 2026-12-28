@@ -85,7 +85,6 @@ pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     .iter()
     .any(|start| error.message.starts_with(start))
         || error.message.ends_with(safe_cex_engine::error::CANCEL_HELD)
-        || error.message.ends_with(cover::NOT_REACHED)
     {
         return error.message.clone();
     }

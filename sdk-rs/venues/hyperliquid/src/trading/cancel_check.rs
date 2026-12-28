@@ -78,8 +78,11 @@ impl Hyperliquid {
             && !job.checks_gone()
             && let Some(cover) = job.cover.as_mut()
         {
-            for (_, order) in &missed {
-                cover.ended_first(closed_unconfirmed(&order.symbol, SAID, false));
+            for (row, order) in &missed {
+                let error = closed_unconfirmed(&order.symbol, SAID, false);
+                let own = Box::new(error.clone());
+                (job.journal).revise_last(*row, ElementResult::Unknown { error: own });
+                cover.ended_first(error);
             }
             return false;
         }

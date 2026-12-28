@@ -74,6 +74,8 @@ enum Why {
     Unconfirmed,
     /// Found gone: what its own status proves, in the words of `gone_order` (TEAL-1262).
     Gone(String),
+    /// Kept by its venue so its filled part keeps a stop (`CANCEL_HELD`), in the venue's words.
+    Held(String),
     /// Not in the open orders list, which is complete or still loading.
     Missing {
         loaded: bool,
@@ -100,6 +102,8 @@ struct Split {
     command: CommandId,
     /// `own_orders` of a cancel that names each symbol.
     named: Option<bool>,
+    /// The trader's "cancel anyway".
+    without_stop: bool,
     targets: Vec<Target>,
     queue: VecDeque<Vec<usize>>,
     /// The part the venue has now; empty between two parts.
@@ -166,7 +170,7 @@ impl Splits {
             return None;
         }
         let (named, asked): (_, Vec<(&str, &str)>) = match command {
-            Command::CancelOrders { ids, .. } => {
+            Command::CancelOrders { ids, .. } | Command::CancelOrdersWithoutStop { ids, .. } => {
                 (None, ids.iter().map(|id| (id.as_str(), "")).collect())
             }
             Command::CancelOrdersWithSymbols {
@@ -235,6 +239,7 @@ impl Splits {
         self.active.push(Split {
             command: id,
             named,
+            without_stop: matches!(command, Command::CancelOrdersWithoutStop { .. }),
             targets,
             queue,
             running: Vec::new(),
@@ -377,7 +382,18 @@ pub fn stops_the_rest(error: &VenueError) -> bool {
 
 /// The exchange said the order is gone, which is an answer.
 fn found_gone(error: &VenueError) -> bool {
-    error.presents && error.message.contains(crate::error::GONE_ORDER_TEXT)
+    use crate::error::{FILL_UNCONFIRMED, GONE_ORDER_TEXT};
+    let said = |text| error.message.contains(text);
+    error.presents && (said(GONE_ORDER_TEXT) || said(FILL_UNCONFIRMED))
+}
+
+/// The venue read that the order had filled before its cancel, and says so.
+fn filled_first(error: &VenueError) -> bool {
+    error.presents && error.cause_code == Some(crate::error::ErrorCause::OrderGone)
+}
+
+fn held(error: &VenueError) -> bool {
+    error.presents && error.message.ends_with(crate::error::CANCEL_HELD)
 }
 
 /// A cancelled row says it is another order's than the one `id` has at its index.
@@ -428,10 +444,14 @@ impl Split {
         }
         let part = self.running.iter().map(|at| &self.targets[*at]);
         Some(match self.named {
-            None => Command::CancelOrders {
-                command: self.command,
-                ids: part.map(|target| target.id.clone()).collect(),
-            },
+            None => {
+                let ids = part.map(|target| target.id.clone()).collect();
+                let command = self.command;
+                match self.without_stop {
+                    true => Command::CancelOrdersWithoutStop { command, ids },
+                    false => Command::CancelOrders { command, ids },
+                }
+            }
             Some(own_orders) => Command::CancelOrdersWithSymbols {
                 command: self.command,
                 orders: part
@@ -578,6 +598,12 @@ impl Split {
                 result if cancelled(&result) => Ending::Cancelled,
                 // The exchange said this order is gone, so it is not told as maybe still open.
                 ElementResult::Unknown { error: own } if found_gone(&own) => {
+                    Ending::Failed(Why::Gone(own.message.clone()), own)
+                }
+                ElementResult::NotSent { error: Some(own) } if held(&own) => {
+                    Ending::Failed(Why::Held(own.message.clone()), own)
+                }
+                ElementResult::NotSent { error: Some(own) } if filled_first(&own) => {
                     Ending::Failed(Why::Gone(own.message.clone()), own)
                 }
                 ElementResult::NotSent { error: Some(own) }
@@ -866,7 +892,7 @@ fn said(why: &Why, rows: &[&Target]) -> String {
             &format!("The cancel of {theirs} was not sent, so {they} may still be open"),
             reason,
         ),
-        Why::Gone(text) => text.clone(),
+        Why::Gone(text) | Why::Held(text) => text.clone(),
         Why::Unconfirmed => format!(
             "We couldn’t confirm the cancel of {theirs}, so {they} may still be open. Check your open orders and fills before trying again."
         ),

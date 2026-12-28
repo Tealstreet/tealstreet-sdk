@@ -1487,6 +1487,9 @@ pub fn already_filled(symbol: &str, amount: Option<(f64, f64)>) -> VenueError {
     error
 }
 
+/// Every `closed_unconfirmed` says this, whatever the venue's own words are.
+pub(crate) const FILL_UNCONFIRMED: &str = "whether it filled is not confirmed yet";
+
 /// The error for a gone order nothing proves cancelled or filled. `said` is the venue's name
 /// and words.
 pub fn closed_unconfirmed(symbol: &str, said: &str, triggered: bool) -> VenueError {
@@ -1497,7 +1500,7 @@ pub fn closed_unconfirmed(symbol: &str, said: &str, triggered: bool) -> VenueErr
     };
     let order = their_order(symbol);
     let mut error = VenueError::new(format!(
-        "{order} {closed} when the cancel arrived ({said}), and whether it filled is not confirmed yet. Check your fills before placing it again."
+        "{order} {closed} when the cancel arrived ({said}), and {FILL_UNCONFIRMED}. Check your fills before placing it again."
     ))
     .kind(ErrorKind::Rejected)
     .outcome(Outcome::Unknown);
