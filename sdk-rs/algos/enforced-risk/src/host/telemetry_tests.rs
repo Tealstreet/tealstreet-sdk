@@ -669,3 +669,69 @@ fn an_incomplete_order_list_is_no_observation() {
     telemetry.observe_stops(K, &side(), &both[..1], true, Some(true), T0, &mut out);
     assert!(records(&out).is_empty());
 }
+
+// TEAL-1036: an amend the venue answers with a new order (Bitget UTA) is the same stop: neither gone
+// nor taken over. The control is the same change without that answer.
+#[test]
+fn a_stop_its_amend_replaced_is_neither_gone_nor_adopted() {
+    let seen = |id: &str| [(id.to_owned(), false, Some(47_000.0))];
+    for replaced in [true, false] {
+        let (mut telemetry, mut out) = (AutoStopTelemetry::default(), Vec::new());
+        telemetry.observe_stops(K, &side(), &seen("old"), true, Some(true), T0, &mut out);
+        out.clear();
+        if replaced {
+            telemetry.stop_replaced(K, "old", ["new".to_owned()]);
+        }
+        // the old row may outlive the answer by a frame
+        telemetry.observe_stops(K, &side(), &seen("old"), true, Some(true), T0, &mut out);
+        telemetry.observe_stops(K, &side(), &seen("new"), true, Some(true), T0, &mut out);
+        let expected = [
+            (LifecycleEvent::StopGone, "old".to_owned()),
+            (LifecycleEvent::Adopted, "new".to_owned()),
+        ];
+        let expected = if replaced { &[][..] } else { &expected[..] };
+        assert_eq!(lifecycle_events(&out), expected);
+    }
+}
+
+// TEAL-1036: a stop that closed the whole position before the next round leaves no side for a pass to
+// observe, so it is recorded gone as the side is forgotten. One we cancelled is not, nor is any while
+// the order list is incomplete.
+#[test]
+fn a_stop_that_closed_its_position_is_recorded_gone() {
+    let both = [
+        ("hit".to_owned(), true, Some(47_000.0)),
+        ("cut".to_owned(), true, Some(47_500.0)),
+    ];
+    let (mut telemetry, mut out) = (AutoStopTelemetry::default(), Vec::new());
+    let account = side().account;
+    telemetry.lifecycle(
+        K,
+        &side(),
+        LifecycleEvent::Warning,
+        None,
+        None,
+        None,
+        Some("seen"),
+        None,
+        T0,
+        &mut out,
+    );
+    telemetry.observe_stops(K, &side(), &both, true, Some(true), T0, &mut out);
+    let cancel = WriteDetails {
+        order_ids: Some(vec!["cut".into()]),
+        ..WriteDetails::default()
+    };
+    telemetry.write_sent(K, &side(), WriteAction::Cancel, cancel, T0, &mut out);
+    out.clear();
+    telemetry.forget_sides_beyond(&account, &BTreeSet::new(), false, T0, &mut out);
+    assert!(out.is_empty(), "an incomplete list proves nothing");
+    telemetry.forget_sides_beyond(&account, &BTreeSet::new(), true, T0, &mut out);
+    assert_eq!(
+        lifecycle_events(&out),
+        [(LifecycleEvent::StopGone, "hit".to_owned())]
+    );
+    out.clear();
+    telemetry.forget_sides_beyond(&account, &BTreeSet::new(), true, T0, &mut out);
+    assert!(out.is_empty(), "once");
+}

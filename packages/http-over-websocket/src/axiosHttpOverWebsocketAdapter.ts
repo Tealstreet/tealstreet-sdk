@@ -447,8 +447,10 @@ const renewBeforeExpiry = async (howWebSocket: HOWWebSocket, getToken: () => Pro
     await sleep(0);
     // The socket may have closed, or reached the token's end, during that fetch.
     const isStillDue = howWebSocket.isRenewalDue() && howWebSocket.acceptedToken === previous;
-    if (isStillDue && token && token !== previous && !isTokenExpired(token)) {
+    const isNew = token && token !== previous && token !== howWebSocket.refusedToken;
+    if (isStillDue && isNew && !isTokenExpired(token)) {
       await sendAndWait(token);
+      if (howWebSocket.authState === HOWWebSocketAuthState.Bad) howWebSocket.refusedToken = token;
       // A refused token ends the session on the tunnel; the previous one opens it again.
       if (howWebSocket.authState === HOWWebSocketAuthState.Bad && !isTokenExpired(previous))
         await sendAndWait(previous);
@@ -470,6 +472,14 @@ const renewBeforeExpiry = async (howWebSocket: HOWWebSocket, getToken: () => Pro
 
 const renewOnce = (howWebSocket: HOWWebSocket, getToken: () => Promise<string>): Promise<string> =>
   refreshBadAuthOnce(howWebSocket, () => renewBeforeExpiry(howWebSocket, getToken)).catch(() => '');
+
+/** The tunnel asks once per token, so a renewal that found no newer one is tried again only when told to. */
+const retryRenewal = async (howWebSocket: HOWWebSocket, isNewTokenKnown: boolean): Promise<void> => {
+  if (isNewTokenKnown && howWebSocket.renewal === 'due') await howWebSocket.renew?.();
+  if (howWebSocket.renewal !== 'failed') return;
+  howWebSocket.renewal = 'due';
+  await howWebSocket.renew?.();
+};
 
 function requestPacket(config: InternalAxiosRequestConfig, exact = false) {
   if (exact && (config.params !== undefined || (config.data !== undefined && typeof config.data !== 'string')))
@@ -550,6 +560,11 @@ export type DisposableAxiosAdapter = AxiosAdapter & {
   /** Opaque TS/legacy requests only; never managed engine release proof. */
   prepareLegacy(config: InternalAxiosRequestConfig): Promise<PreparedTunnelRequest>;
   reconnect(): void;
+  /**
+   * Signs in with a newer token if a renewal the tunnel asked for has failed. With `isNewTokenKnown`, also
+   * straight after one that is still trying.
+   */
+  renew(isNewTokenKnown: boolean): void;
   dispose(): void;
 };
 
@@ -842,7 +857,7 @@ const createAxiosHttpOverWebsocketAdapter = (
             }
             if (remainingTime() <= 0) throw createTimeoutError();
             howWebSocket.sendToken(authFrame(token));
-            howWebSocket.renew = () => void renewOnce(howWebSocket, getProxyToken);
+            howWebSocket.renew = () => renewOnce(howWebSocket, getProxyToken);
           } catch (err: any) {
             if (err?.name === 'WebSocketNotReadyError' && retries < MAX_RETRIES) {
               // WebSocket closed between our check and send, wait for reconnect
@@ -1129,6 +1144,9 @@ const createAxiosHttpOverWebsocketAdapter = (
     /** Replaces this adapter's own sockets. A request one already took and nobody answers fails, and is never sent again. */
     reconnect: () => {
       for (const socket of ownedSockets.values()) socket.replaceSocket();
+    },
+    renew: (isNewTokenKnown: boolean) => {
+      for (const socket of ownedSockets.values()) void retryRenewal(socket, isNewTokenKnown);
     },
     dispose: () => {
       if (disposed) return;

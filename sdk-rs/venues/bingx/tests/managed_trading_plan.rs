@@ -58,6 +58,7 @@ fn engine() -> Engine<Bingx> {
         taker_fee: None,
         maker_fee: None,
     }]);
+    support::read_one_way(&mut engine, START);
     engine
 }
 fn orders(count: usize) -> Vec<PlaceOrderOpts> {

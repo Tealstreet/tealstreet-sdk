@@ -22,6 +22,8 @@ use tokio::task::LocalSet;
 mod lost_rows;
 #[path = "chaser/two_owner_deferral.rs"]
 mod two_owner_deferral;
+#[path = "chaser/unread_fills.rs"]
+mod unread_fills;
 
 type Responder = Box<dyn FnMut(&Command) -> Result<String, VenueError>>;
 

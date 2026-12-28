@@ -54,6 +54,8 @@ jobs:
         run: node packages/safe-cex-web/npm/build.mjs ${{ github.event_name == 'pull_request' && '--newest-wasm' || '' }}
       - name: Install, build and connect from an empty Vite project
         run: node --import tsx packages/safe-cex-web/npm/test-consumer.mts
+      - name: Check that it changes connection before its access token runs out
+        run: node --import tsx packages/safe-cex-web/npm/test-renewal.mts
       - name: Check the orders it really sends
         run: node --import tsx packages/safe-cex-web/npm/test-requests.mts
       - name: Check what it says about an account and its key

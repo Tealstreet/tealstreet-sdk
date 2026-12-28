@@ -26,9 +26,9 @@ use safe_cex_engine::model::{Candle, Interval, Limits, Market, MinMax, Precision
 use safe_cex_engine::request_context::{Context, Operation};
 use safe_cex_engine::socket::{Config, Timeout};
 use safe_cex_engine::socket_lifecycle::{
-    AuthMode, AuthRecovery, ControlPolicy, EncodedBatch, FeedId, FeedPolicy, Interest,
-    Invalidation, LifecycleEvent, MAX_FRAME_BYTES, RetireReason, SocketCapabilities, SocketError,
-    TrafficPolicy,
+    AuthMode, AuthRecovery, Control, ControlPolicy, DataSilence, EncodedBatch, FeedId, FeedPolicy,
+    Interest, Invalidation, LifecycleEvent, MAX_FRAME_BYTES, RetireReason, SocketCapabilities,
+    SocketError, TrafficPolicy,
 };
 use safe_cex_engine::{
     Command, Cx, PublicFeedPolicy, Response, SocketId, SubscriptionTopic, TimerId, Venue,
@@ -49,6 +49,12 @@ const SILENCE_LIMIT_MS: f64 = 20_000.0;
 /// Spot's native server takes five inbound messages per second, each at most
 /// `SPOT_FRAME_TOPICS` streams and below `SPOT_FRAME_BYTES`.
 const SPOT_SUBSCRIBE_PACE_MS: f64 = 400.0;
+/// Binance takes 1,024 streams per connection; one is kept for `SPOT_LIVENESS_TOPIC`.
+const SPOT_SHARD_MARKETS: usize = 1_023;
+/// Every ticker shard carries BTC's stream, which sends about once a second. A quiet market
+/// sends nothing for minutes, so only this stream tells a dead connection from a quiet one.
+const SPOT_LIVENESS_SYMBOL: &str = "BTCUSDT";
+const SPOT_LIVENESS_TOPIC: &str = "btcusdt@ticker";
 const SPOT_FRAME_TOPICS: usize = 128;
 const SPOT_FRAME_BYTES: usize = 4096;
 /// Envelope, method, request ID and punctuation of a subscribe frame.
@@ -153,6 +159,15 @@ enum Channel {
     Market,
     Private,
     SpotTicker(usize),
+}
+
+/// Whether ticker shard `index` carries BTC's stream only as its sign of life.
+fn borrows_liveness(store: &safe_cex_engine::Store, index: usize) -> bool {
+    store
+        .markets()
+        .iter()
+        .position(|market| market.symbol == SPOT_LIVENESS_SYMBOL)
+        .is_some_and(|position| position / SPOT_SHARD_MARKETS != index)
 }
 
 /// One managed feed; the engine owns its epochs, timers, retries and pacing.
@@ -458,6 +473,7 @@ impl BinanceFutures {
     /// a 10 s connect bound and a 500 ms to 30 s backoff.
     fn feed_policy(&self, channel: Channel) -> FeedPolicy {
         let paced = self.is_spot() && channel != Channel::Private;
+        let ticker_shard = matches!(channel, Channel::SpotTicker(_));
         FeedPolicy {
             role: if channel == Channel::Private {
                 safe_cex_engine::SocketChannel::Private
@@ -479,11 +495,19 @@ impl BinanceFutures {
             recovery: AuthRecovery::Reconnect,
             permanent_refusal_group: None,
             traffic: TrafficPolicy::AnyText,
-            controls: ControlPolicy::None,
+            // Probe replies must not count as prices on a watched shard.
+            controls: if ticker_shard {
+                ControlPolicy::Native
+            } else {
+                ControlPolicy::None
+            },
             invalidation: Invalidation::Required,
             subscription_interval_ms: if paced { SPOT_SUBSCRIBE_PACE_MS } else { 0.0 },
             close_floors: &[],
-            data_silence: None,
+            data_silence: ticker_shard.then_some(DataSilence {
+                after_ms: DataSilence::AFTER_MS,
+                streams: &[SPOT_LIVENESS_TOPIC],
+            }),
         }
     }
 
@@ -657,14 +681,19 @@ impl BinanceFutures {
                 topics.push("!markPrice@arr@1s".to_owned());
                 topics.extend(self.kline_topics());
             }
-            Channel::SpotTicker(index) => topics.extend(
-                cx.store
-                    .markets()
-                    .iter()
-                    .skip(index * 1_024)
-                    .take(1_024)
-                    .map(|market| format!("{}@ticker", market.symbol.to_lowercase())),
-            ),
+            Channel::SpotTicker(index) => {
+                topics.extend(
+                    cx.store
+                        .markets()
+                        .iter()
+                        .skip(index * SPOT_SHARD_MARKETS)
+                        .take(SPOT_SHARD_MARKETS)
+                        .map(|market| format!("{}@ticker", market.symbol.to_lowercase())),
+                );
+                if borrows_liveness(cx.store, index) {
+                    topics.push(SPOT_LIVENESS_TOPIC.to_owned());
+                }
+            }
             Channel::Private => {}
         }
         topics.into_iter().map(Interest::from_wire_args).collect()
@@ -781,7 +810,7 @@ impl BinanceFutures {
             self.catalogue_wallet_repair(cx);
             // New markets join their existing shards; later shards connect after the seed.
             if self.is_spot() && previous_len < cx.store.markets().len() {
-                for shard in previous_len / 1_024..self.spot_tickers.len() {
+                for shard in previous_len / SPOT_SHARD_MARKETS..self.spot_tickers.len() {
                     self.sync_interests(cx, Channel::SpotTicker(shard));
                 }
             }
@@ -934,7 +963,7 @@ impl BinanceFutures {
             self.open_feed(cx, Channel::Public);
         }
         if self.is_spot() {
-            while self.spot_tickers.len() < cx.store.markets().len().div_ceil(1_024) {
+            while self.spot_tickers.len() < cx.store.markets().len().div_ceil(SPOT_SHARD_MARKETS) {
                 let index = self.spot_tickers.len();
                 self.spot_tickers.push(Connection::new(true));
                 self.open_feed(cx, Channel::SpotTicker(index));
@@ -1774,6 +1803,12 @@ impl Venue for BinanceFutures {
                     self.on_market_frame(cx, text);
                 }
             }
+            // BTC's own shard publishes it; a borrowed copy only proves this connection alive.
+            Channel::SpotTicker(index)
+                if text.contains(r#""s":"BTCUSDT""#) && borrows_liveness(cx.store, index) =>
+            {
+                cx.record_socket_topic(&[SPOT_LIVENESS_TOPIC]);
+            }
             Channel::Market | Channel::SpotTicker(_) => self.on_market_frame(cx, text),
             Channel::Private => {
                 if event_type(text)
@@ -1783,6 +1818,22 @@ impl Venue for BinanceFutures {
                 }
                 self.on_user_event(cx, text);
             }
+        }
+    }
+
+    /// Only ticker shards decode controls: whatever is not an event there (a probe
+    /// reply, a subscription answer) never proves that prices still arrive.
+    fn socket_control(
+        &self,
+        _: &safe_cex_engine::Store,
+        _: FeedId,
+        _: bool,
+        text: &str,
+    ) -> Control {
+        if event_type(text).is_some() {
+            Control::Other
+        } else {
+            Control::Unwatched
         }
     }
 

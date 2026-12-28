@@ -82,6 +82,26 @@ fn placement_optional_triggers_preserve_zero_and_refuse_null() {
 }
 
 #[test]
+fn order_position_side_is_a_closed_optional_union() {
+    let minimal = serde_json::json!({"id":"o", "status":"open", "symbol":"BTC", "type":"limit",
+        "side":"sell", "price":1., "amount":1., "filled":0., "remaining":1., "reduceOnly":false,
+        "lastUpdate":0.});
+    let absent: Order = serde_json::from_value(minimal.clone()).unwrap();
+    assert_eq!(serde_json::to_value(absent).unwrap(), minimal);
+    for leg in ["long", "short"] {
+        let mut named = minimal.clone();
+        named["positionSide"] = serde_json::json!(leg);
+        let order: Order = serde_json::from_value(named.clone()).unwrap();
+        assert_eq!(serde_json::to_value(order).unwrap(), named);
+    }
+    for value in [serde_json::json!("both"), serde_json::Value::Null] {
+        let mut invalid = minimal.clone();
+        invalid["positionSide"] = value;
+        assert!(serde_json::from_value::<Order>(invalid).is_err());
+    }
+}
+
+#[test]
 fn order_optional_identity_and_extras_survive_native_serialization() {
     let input = serde_json::json!({"id":"terminal", "parentId":"parent", "clientOrderId":"client",
         "status":"canceled", "symbol":"BTC", "type":"stop_market", "side":"sell", "price":0.,

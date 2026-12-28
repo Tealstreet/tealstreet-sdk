@@ -300,6 +300,28 @@ fn a_held_position_missing_from_a_full_push_waits_for_a_read() {
     assert_eq!(h.open().len(), 1);
 }
 
+/// The other margin mode's flat row shares the held position's id, so it is no sign of it (TEAL-1313).
+#[test]
+fn a_flat_row_for_the_other_margin_mode_neither_spoils_nor_supports_the_list() {
+    for (mode, side) in [(HEDGE, "long"), (NET, "net")] {
+        let isolated = leg(side, "5").replace(r#""cross""#, r#""isolated""#);
+        let mut h = started(mode, std::slice::from_ref(&isolated));
+        let open = h.open();
+        assert_eq!(open.len(), 1);
+        h.ws(&change(&[leg(side, "0")]));
+        h.ws(&page(1, true, &[isolated.clone(), leg(side, "0")]));
+        assert!(h.complete(), "{mode}");
+        assert_eq!(h.open(), open);
+        h.ws(&page(1, true, &[leg(side, "0")]));
+        assert!(!h.complete(), "{mode}: the held position was left out");
+        assert_eq!(h.open(), open);
+        h.read_soon();
+        h.answer(&[]);
+        assert!(h.complete(), "{mode}");
+        assert!(h.open().is_empty());
+    }
+}
+
 #[test]
 fn a_full_push_is_judged_on_its_last_page_only() {
     let mut h = started(HEDGE, &[leg("long", "5"), leg("short", "3")]);
