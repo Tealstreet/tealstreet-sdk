@@ -10,6 +10,7 @@ import type {
 
 import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
 import { OrderSide, OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
+import { createEvidenceReads } from '@tealstreet/script-api-core/src/order/evidenceReads';
 import { cliTradeSpec, nativeRemainingOf } from './book';
 import { cliEnforcedRiskHost } from './host';
 import { EMPTY_RESERVATIONS, isHedgedTrade, isWorkingOpeningRow, legPositions, reservationOp } from './policy';
@@ -41,13 +42,6 @@ interface Flight {
 const ledgers = new Map<string, EnforcedRiskReservations>();
 const flights = new Map<string, Flight>();
 const exchanges = new Map<string, ReadableExchange>();
-interface ReadLoop {
-  timer: ReturnType<typeof setTimeout> | undefined;
-  dueAt: number;
-  attempt: number;
-  readonly arm: (delay: number) => void;
-}
-const readLoops = new Map<string, ReadLoop>();
 /** Brackets sent with opening orders, per account and symbol: part of the side's farthest-bracket record. */
 const sentBrackets = new Map<string, SentBrackets>();
 
@@ -448,7 +442,7 @@ export const noteCliStore = (account: string, exchange: ExchangeLike): void => {
   }
   watch.closes = closes;
   const orders = store.orders ?? [];
-  if (watch.orders !== orders && countedOrderLeft(account, watch.orders ?? [], orders)) readCliVenueSoon(account);
+  if (watch.orders !== orders && countedOrderLeft(account, watch.orders ?? [], orders)) venueReads.soon(account);
   const seen = JSON.stringify([current, loaded?.positionsComplete, ordered]);
   const reordered = watch.orders !== orders;
   const changed = watch.positions !== store.positions || watch.loaded !== seen || reordered;
@@ -603,8 +597,6 @@ export const noteCliPositions = (account: string, exchange: ExchangeLike, symbol
   stepCliLedger(account, { op: 'absorbFills', account, symbol, positions: legs });
 };
 
-const READ_BACKOFF_MS = [1_500, 3_000, 6_000, 15_000, 30_000, 60_000];
-
 /** A held send a read could release: answered or timed out, and not resting under a live row. */
 const readableSymbols = (account: string, orders: readonly Order[]) => {
   const symbols = new Set<string>();
@@ -678,59 +670,30 @@ const runVenueRead = async (account: string, symbol: string): Promise<void> => {
 const hasReadWork = (account: string): boolean =>
   cliLedgerOf(account).sends.length > 0 || [...unproven.values()].some((held) => held.account === account);
 
-/** Keep reading while a held send could be released by a read; stop once none is. Timers are unref'd. */
-export const scheduleCliVenueReads = (account: string): void => {
-  if (!hasReadWork(account) || readLoops.has(account)) return;
-  const arm = (delay: number) => {
-    if (loop.timer !== undefined) clearTimeout(loop.timer);
-    loop.dueAt = now() + delay;
-    loop.timer = setTimeout(tick, delay);
-    (loop.timer as { unref?: () => void }).unref?.();
-  };
-  const loop: ReadLoop = { timer: undefined, dueAt: 0, attempt: 0, arm };
-  readLoops.set(account, loop);
-  const tick = async () => {
-    loop.timer = undefined;
-    try {
-      const exchange = exchanges.get(account);
-      // without a fresh positions read no read can release anything: fills or a restart must
-      const symbols =
-        exchange && hasFreshPositionsRead(exchange)
-          ? readableSymbols(account, exchange.store?.orders ?? [])
-          : new Set<string>();
-      if (exchange && hasFreshPositionsRead(exchange))
-        for (const symbol of unprovenCliFills(account, exchange)) symbols.add(symbol);
-      if (symbols.size === 0) {
-        // nothing readable now; a later answer schedules again
-        readLoops.delete(account);
-        return;
-      }
-      for (const symbol of symbols) await runVenueRead(account, symbol);
-    } catch {
-      // a failed read (or a crate step that refused it) proves nothing; the next attempt reads again
-    }
-    if (!readLoops.has(account) || readLoops.get(account) !== loop) return;
-    const delay = READ_BACKOFF_MS[Math.min(loop.attempt, READ_BACKOFF_MS.length - 1)];
-    loop.attempt += 1;
-    if (hasReadWork(account)) arm(delay);
-    else readLoops.delete(account);
-  };
-  arm(READ_BACKOFF_MS[0]);
-};
+const venueReads = createEvidenceReads({
+  hasWork: hasReadWork,
+  plan: (account) => {
+    const exchange = exchanges.get(account);
+    // without a fresh positions read no read can release anything: fills or a restart must
+    if (!exchange || !hasFreshPositionsRead(exchange)) return {};
+    const symbols = readableSymbols(account, exchange.store?.orders ?? []);
+    for (const symbol of unprovenCliFills(account, exchange)) symbols.add(symbol);
+    // nothing readable now; a later answer schedules again
+    if (symbols.size === 0) return {};
+    return {
+      read: async () => {
+        for (const symbol of symbols) await runVenueRead(account, symbol);
+      },
+    };
+  },
+});
 
-/** The same, without waiting out the longer turn of a read already scheduled. */
-const readCliVenueSoon = (account: string): void => {
-  const loop = readLoops.get(account);
-  if (!loop) return scheduleCliVenueReads(account);
-  loop.attempt = 0;
-  // no timer: a read is running, and the next one follows it after the first wait
-  if (loop.timer !== undefined && loop.dueAt > now() + READ_BACKOFF_MS[0]) loop.arm(READ_BACKOFF_MS[0]);
-};
+/** Keep reading while a held send could be released by a read; stop once none is. */
+export const scheduleCliVenueReads = (account: string): void => venueReads.start(account);
 
 /** A new sign-in or a test: forget every ledger, record and timer. */
 export const resetCliLedgers = (): void => {
-  for (const loop of readLoops.values()) if (loop.timer !== undefined) clearTimeout(loop.timer);
-  readLoops.clear();
+  venueReads.stop();
   for (const watch of watches.values()) watch.unsubscribe();
   watches.clear();
   ledgers.clear();
