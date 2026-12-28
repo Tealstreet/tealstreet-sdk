@@ -1369,7 +1369,7 @@ fn blofin_duplicate_stop_backs_off_across_relists_that_show_no_blocker() {
     // the refusal and BloFin's reason stay up across every retry
     assert!(world.warnings().iter().any(|w| {
         w.text
-            .contains("TP/SL orders for the entire position are already set.")
+            .contains("TP/SL orders for the entire position are already set)")
     }));
     assert!(
         !world
@@ -4014,6 +4014,7 @@ fn refused_by_venue(action: &Action, _: &mut Vec<Rc<Order>>) -> SendResult {
                 kind: Some("rejected".into()),
                 code: None,
                 venue_code: Some("110092".into()),
+                ..FailureFields::default()
             },
         },
         _ => SendResult::Done { ids: Vec::new() },
@@ -5565,7 +5566,15 @@ fn several_leftover_coinbase_stops_are_counted_and_the_last_is_named() {
         assert!(named[1].1.contains("at 58000"), "{}", named[1].1);
     }
     let perp = closed(true, "BTC_USDC-PERPETUAL");
-    assert!(perp.cancelled().len() > 2 && perp.warnings().is_empty());
+    assert!(perp.cancelled().len() > 2);
+    // nothing can open there, and the refusal is told all the same (TEAL-626)
+    let told = said(&perp);
+    assert_eq!(told.len(), 1, "said once, not on every retry");
+    assert!(
+        told[0]
+            .1
+            .contains("is no longer needed but is still open (cancel refused)")
+    );
 }
 
 /// The engine's words for a stop its cancel found already gone (TEAL-1262), filled, fired or

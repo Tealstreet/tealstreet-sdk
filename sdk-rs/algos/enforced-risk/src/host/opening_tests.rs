@@ -371,7 +371,7 @@ fn maps_every_auto_stop_refusal_to_its_text() {
     ];
     for (reason, text) in cases {
         assert_eq!(
-            auto_stop_refusal(reason, "BTCUSDT", PositionSide::Short, None),
+            auto_stop_refusal(reason, "BTCUSDT", PositionSide::Short, None, true),
             text
         );
     }
@@ -999,7 +999,7 @@ fn the_venue_is_not_named_where_the_order_is_refused_with_the_stops_moved_too() 
 fn names_what_keeps_the_stop_from_sitting_nearer() {
     let at = |kind, price| AutoStopBlock { kind, price };
     let refusal = |reason, block: &AutoStopBlock| {
-        auto_stop_refusal(reason, "BTCUSDT", PositionSide::Long, Some(block))
+        auto_stop_refusal(reason, "BTCUSDT", PositionSide::Long, Some(block), true)
     };
     assert_eq!(
         refusal(
@@ -1030,6 +1030,26 @@ fn names_what_keeps_the_stop_from_sitting_nearer() {
         ),
         messages::auto_past_max_loss()
     );
+}
+
+// TS (enforcedRiskPastMaxLoss.test.ts): reduce or close is offered only with a position to reduce (TEAL-626)
+#[test]
+fn past_max_loss_offers_no_reduce_without_a_position() {
+    let refusal = |block: Option<&AutoStopBlock>| {
+        let reason = AutoStopRefusalReason::PastMaxLoss;
+        auto_stop_refusal(reason, "BTCUSDT", PositionSide::Long, block, false)
+    };
+    let entry = AutoStopBlock {
+        kind: AutoStopBlockKind::Entry,
+        price: 49_000.0,
+    };
+    let (alone, past_entry) = (refusal(None), refusal(Some(&entry)));
+    assert_eq!(alone, messages::auto_past_max_loss_no_position());
+    assert_eq!(
+        past_entry,
+        messages::auto_past_max_loss_past_entry_no_position(49_000.0)
+    );
+    assert!(!alone.text.contains("closing") && !past_entry.text.contains("closing"));
 }
 fn add_book(side: PositionSide) -> Book {
     core_book(
