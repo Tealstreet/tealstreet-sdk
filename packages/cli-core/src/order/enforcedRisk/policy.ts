@@ -80,7 +80,11 @@ export interface EnforcedRiskReservation {
 /** One account's ledger (crate `Reservations`), passed back to the crate unchanged. */
 export interface EnforcedRiskReservations {
   readonly sends: readonly EnforcedRiskReservation[];
-  readonly journals: readonly unknown[];
+  readonly journals: readonly {
+    readonly account?: string;
+    readonly symbol?: string;
+    readonly baseline?: number | null;
+  }[];
 }
 
 export const EMPTY_RESERVATIONS: EnforcedRiskReservations = { sends: [], journals: [] };
@@ -291,6 +295,26 @@ export type ReservationOp =
         readonly orders: readonly Order[];
         readonly positions: ReservationLegPositions;
       };
+    }
+  /** The positions list went out of date: no move from before it to after it proves a fill. */
+  | { readonly op: 'positionsGap'; readonly account: string }
+  /** Reserves the opening rows of `before` that `trade` no longer lists; `held` are the sends earlier calls added. */
+  | {
+      readonly op: 'holdUnlisted';
+      readonly account: string;
+      readonly trade: CliTradeSpec;
+      readonly before: CliTradeSpec;
+      readonly held: readonly string[];
+      readonly at: number;
+    }
+  /** The list is current again, asked for after `asOf`: each leg it shows is settled by itself. */
+  | {
+      readonly op: 'currentList';
+      readonly account: string;
+      readonly symbol: string;
+      readonly asOf: number;
+      readonly positions: ReservationLegPositions;
+      readonly held: readonly string[];
     };
 
 /** The ledger refused the step and is unchanged (crate `ReservationError`). */

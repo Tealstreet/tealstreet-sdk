@@ -115,7 +115,11 @@ export function resolveConstruction(venue: string, optionsJson: string): string;
  *   function's arguments as members: `{op:'reserveSend', send}`, `{op:'acknowledgeSend', id, ack}`,
  *   `{op:'releaseNotSent', id}`, `{op:'clearReservation', sendId, at}`, `{op:'reserveAmend', amend}`,
  *   `{op:'recordFill', event, positionBefore}`, `{op:'absorbFills', account, symbol, positions}`,
- *   `{op:'applyVenueRead', account, symbol, read}`. Output `{state}` | `{error: {code, message}}`.
+ *   `{op:'applyVenueRead', account, symbol, read}`. While the positions list is out of date (the CLI's own steps):
+ *   `{op:'positionsGap', account}` when it goes out of date, `{op:'holdUnlisted', account, trade, before, held, at}`
+ *   (`before` is `trade` with the rows seen last; `held` the send ids earlier calls added) for rows that left it, and
+ *   `{op:'currentList', account, symbol, asOf, positions, held}` once it is current, `asOf` the last time it was
+ *   before. Output `{state}` | `{error: {code, message}}`.
  * - `legPositions` — `{positions, symbol, market}` → `{legs: {long, short, net}}`, a leg `null` where
  *   a row's size cannot be read.
  * - `isHedgedTrade` — `{positions, symbol, ledger: Reservations | null, accountHedged}` → boolean: the

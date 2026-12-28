@@ -4,6 +4,7 @@ import type { EnforcedRiskReservations, ReservationLeg, ReservationOp, SentBrack
 
 import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
 import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
+import { cliTradeSpec, nativeRemainingOf } from './book';
 import { EMPTY_RESERVATIONS, isHedgedTrade, isWorkingOpeningRow, legPositions, reservationOp } from './policy';
 
 /**
@@ -46,8 +47,8 @@ interface UnprovenFills {
   readonly account: string;
   readonly symbol: string;
   readonly leg: ReservationLeg;
-  /** The position when the first was heard; null when it was not known. */
-  readonly from: number | null;
+  /** The position when the first was heard; null when it was not known, or a stream gap came since. */
+  from: number | null;
   moved: number;
   heardAt: number;
 }
@@ -85,14 +86,15 @@ export const storeSentBrackets = (account: string, symbol: string, record: SentB
   sentBrackets.set(tradeKey(account, symbol), record);
 };
 
-/** The exchange a read for this account goes through: the one its latest gate read. */
+/** The exchange a read for this account goes through: the one its latest gate read. Its lists are watched from here. */
 export const trackCliExchange = (account: string, exchange: ExchangeLike): void => {
   exchanges.set(account, exchange as ReadableExchange);
+  noteCliStore(account, exchange);
 };
 
 /** The crate reserved `sendId` in the ledger it returned: track its flight until evidence releases it. */
 export const noteCliSendReserved = (account: string, exchange: ExchangeLike, sendId: string, symbol: string): void => {
-  exchanges.set(account, exchange as ReadableExchange);
+  trackCliExchange(account, exchange);
   flights.set(sendId, { account, symbol, answered: false });
 };
 
@@ -146,8 +148,174 @@ const provenLegs = (exchange: ExchangeLike, symbol: string, market: Market): Ret
 
 const marketOf = (exchange: ExchangeLike, symbol: string) => exchange.store?.markets?.find((m) => m.symbol === symbol);
 
+/**
+ * What this process last saw of an account's lists (TEAL-1099; the box's `LandedFills`). A stream gap leaves the rows as
+ * they were, so from the last current list to the next nothing is settled: a move between them may be another order's.
+ */
+interface ListWatch {
+  readonly exchange: ExchangeLike;
+  readonly unsubscribe: () => void;
+  /** The private stream's closes: one that came and went between two looks is a gap too. */
+  closes?: number;
+  /** When the positions list was last seen current, and since when it has been. */
+  currentAt: number;
+  currentSince?: number;
+  /** The last gap's `currentAt`, until every leg is settled. */
+  gapFrom?: number;
+  orders?: readonly Order[];
+  positions?: unknown;
+  loaded?: string;
+  /** Sends reserved for opening rows that left during a gap. */
+  held: ReadonlySet<string>;
+}
+const watches = new Map<string, ListWatch>();
+
+const subscribeStore = (exchange: ExchangeLike, onUpdate: () => void): (() => void) => {
+  const store = exchange.store as { subscribe?: (listener: () => void) => () => void } | undefined;
+  if (typeof store?.subscribe === 'function') return store.subscribe(onUpdate);
+  exchange.emitter?.on?.('update', onUpdate);
+  return () => exchange.emitter?.off?.('update', onUpdate);
+};
+
+const watchOf = (account: string, exchange: ExchangeLike): ListWatch => {
+  const known = watches.get(account);
+  if (known?.exchange === exchange) return known;
+  known?.unsubscribe();
+  const watch: ListWatch = {
+    exchange,
+    unsubscribe: subscribeStore(exchange, () => {
+      if (watches.get(account) !== watch) return;
+      try {
+        noteCliStore(account, exchange);
+      } catch {
+        // the engine could not take the step: nothing is settled, and the next look or gate takes it again
+      }
+    }),
+    currentAt: 0,
+    held: known?.held ?? new Set(),
+    ...(known ? { orders: known.orders } : {}),
+  };
+  watches.set(account, watch);
+  // another connection: its list may be older than what the last one heard, so it proves none of it
+  if (known) openGap(account, watch);
+  return watch;
+};
+
+const openGap = (account: string, watch: ListWatch): void => {
+  if (ledgers.has(account)) stepCliLedger(account, { op: 'positionsGap', account });
+  for (const held of unproven.values()) if (held.account === account) held.from = null;
+  watch.gapFrom = watch.currentAt;
+  watch.currentSince = undefined;
+};
+
+const stillHeld = (account: string, ids: Iterable<string>): Set<string> => {
+  const sends = new Set(cliLedgerOf(account).sends.map((r) => r.sendId));
+  return new Set([...ids].filter((id) => sends.has(id)));
+};
+
+/**
+ * Keeps the opening rows that left while the list is out of date: any of them may have filled unheard. Answers those
+ * whose market is not loaded yet, for the next look.
+ */
+const holdUnlisted = (account: string, watch: ListWatch, before: readonly Order[]): Order[] => {
+  const { exchange } = watch;
+  const heldSymbols = cliLedgerOf(account)
+    .sends.filter((r) => watch.held.has(r.sendId))
+    .map((r) => r.symbol);
+  for (const symbol of new Set([...before.map((o) => o.symbol), ...heldSymbols])) {
+    const market = marketOf(exchange, symbol);
+    if (!market) continue;
+    const had = new Set(cliLedgerOf(account).sends.map((r) => r.sendId));
+    const rows = before.filter((o) => o.symbol === symbol);
+    const trade = cliTradeSpec(exchange, market);
+    stepCliLedger(account, {
+      op: 'holdUnlisted',
+      account,
+      trade,
+      before: { ...trade, orders: rows, nativeRemaining: nativeRemainingOf(rows) },
+      held: [...watch.held],
+      at: now(),
+    });
+    const added = cliLedgerOf(account).sends.flatMap((r) => (had.has(r.sendId) ? [] : [r.sendId]));
+    watch.held = stillHeld(account, [...watch.held, ...added]);
+  }
+  if (watch.held.size > 0) scheduleCliVenueReads(account);
+  const listed = new Set((exchange.store?.orders ?? []).map((o) => o.id));
+  return before.filter((o) => !listed.has(o.id) && !marketOf(exchange, o.symbol));
+};
+
+/** The list is current: settles each leg it shows. True once nothing waits on it any more. */
+const settleGap = (account: string, watch: ListWatch, gapFrom: number): boolean => {
+  const { exchange } = watch;
+  const waiting = () => {
+    const { sends, journals } = cliLedgerOf(account);
+    const symbols = new Set(sends.filter((r) => watch.held.has(r.sendId)).map((r) => r.symbol));
+    for (const journal of journals) if (journal.baseline === null && journal.symbol) symbols.add(journal.symbol);
+    for (const fills of unproven.values())
+      if (fills.account === account && fills.from === null) symbols.add(fills.symbol);
+    return symbols;
+  };
+  let proven = false;
+  for (const symbol of waiting()) {
+    const market = marketOf(exchange, symbol);
+    if (!market) continue;
+    const { legs } = provenLegs(exchange, symbol, market);
+    if (ledgers.has(account))
+      stepCliLedger(account, {
+        op: 'currentList',
+        account,
+        symbol,
+        asOf: gapFrom,
+        positions: legs,
+        held: [...watch.held],
+      });
+    for (const [key, fills] of unproven) {
+      if (fills.account !== account || fills.symbol !== symbol || fills.from !== null || legs[fills.leg] === null)
+        continue;
+      if (fills.heardAt <= gapFrom) proven = unproven.delete(key) || proven;
+      else fills.from = legs[fills.leg];
+    }
+  }
+  const released = stillHeld(account, watch.held).size < watch.held.size;
+  watch.held = stillHeld(account, watch.held);
+  if (proven || released) countsProven?.(account);
+  return waiting().size === 0;
+};
+
+/**
+ * Takes in what the store shows of the account's lists. Run on every store change, and before anything reads the
+ * ledger: a gap no look saw would be taken for a move.
+ */
+export const noteCliStore = (account: string, exchange: ExchangeLike): void => {
+  const watch = watchOf(account, exchange);
+  const store = exchange.store ?? {};
+  const { loaded } = store;
+  const current = loaded?.positions === true && loaded.positionsStale !== true;
+  const closes = store.socketHealth?.privateCloseCountTotal;
+  const missed = watch.closes !== undefined && closes !== undefined && closes !== watch.closes;
+  const outdated = loaded?.positionsStale === true && watch.gapFrom === undefined;
+  if (missed || outdated || (!current && watch.currentSince !== undefined)) openGap(account, watch);
+  watch.closes = closes;
+  const orders = store.orders ?? [];
+  const seen = JSON.stringify([current, loaded?.positionsComplete]);
+  const changed = watch.positions !== store.positions || watch.loaded !== seen || watch.orders !== orders;
+  // before the first current list there is no gap: the rows are only being loaded
+  const inGap = watch.gapFrom !== undefined && watch.currentSince === undefined;
+  const unread = inGap && watch.orders !== orders ? holdUnlisted(account, watch, watch.orders ?? []) : [];
+  if (current) {
+    watch.currentSince ??= now();
+    if (watch.gapFrom !== undefined && (changed || missed) && settleGap(account, watch, watch.gapFrom))
+      watch.gapFrom = undefined;
+    watch.currentAt = now();
+  }
+  watch.orders = unread.length > 0 ? [...orders, ...unread] : orders;
+  watch.positions = store.positions;
+  watch.loaded = seen;
+};
+
 /** The account's symbols whose count may be low, judged on the positions the store shows now. */
 export const unprovenCliFills = (account: string, exchange: ExchangeLike): string[] => {
+  noteCliStore(account, exchange);
   const symbols = new Set<string>();
   for (const [key, held] of unproven) {
     if (held.account !== account) continue;
@@ -163,13 +331,20 @@ export const unprovenCliFills = (account: string, exchange: ExchangeLike): strin
   return [...symbols];
 };
 
-const noteUnproven = (account: string, symbol: string, leg: ReservationLeg, move: number, from: number | null) => {
+const noteUnproven = (
+  account: string,
+  symbol: string,
+  leg: ReservationLeg,
+  move: number,
+  from: number | null,
+  heardAt: number,
+) => {
   const key = `${tradeKey(account, symbol)}\u0000${leg}`;
   const held = unproven.get(key);
   if (held) {
     held.moved += move;
-    held.heardAt = now();
-  } else unproven.set(key, { account, symbol, leg, from, moved: move, heardAt: now() });
+    held.heardAt = heardAt;
+  } else unproven.set(key, { account, symbol, leg, from, moved: move, heardAt });
 };
 
 /**
@@ -177,6 +352,12 @@ const noteUnproven = (account: string, symbol: string, leg: ReservationLeg, move
  * units record none (`fillEventUnits`).
  */
 export const noteCliFill = (account: string, exchange: ExchangeLike, fill: OrderFillEvent): void => {
+  noteCliStore(account, exchange);
+  const watch = watchOf(account, exchange);
+  const current = watch.currentSince !== undefined;
+  // a list asked for after a gap holds what was heard before it, never what was heard in it, the same moment included
+  const heardAt = current ? now() : Math.max(now(), watch.currentAt + 1);
+  if (current) watch.currentAt = heardAt;
   const units = fillEventUnits(exchange.name);
   const market = marketOf(exchange, fill.symbol);
   if (!units || !market || !(fill.amount > 0) || !(fill.price > 0)) return;
@@ -200,7 +381,7 @@ export const noteCliFill = (account: string, exchange: ExchangeLike, fill: Order
   }
   // a hedge short grows by sells
   const grows = (leg === 'short') === (fill.side === OrderSide.Sell);
-  noteUnproven(account, fill.symbol, leg, grows ? nativeSize : -nativeSize, legs[leg]);
+  noteUnproven(account, fill.symbol, leg, grows ? nativeSize : -nativeSize, legs[leg], heardAt);
   stepCliLedger(account, {
     op: 'recordFill',
     event: {
@@ -211,7 +392,7 @@ export const noteCliFill = (account: string, exchange: ExchangeLike, fill: Order
       nativeSize,
       price: fill.price,
       ...(fill.orderId !== undefined ? { orderId: String(fill.orderId) } : {}),
-      heardAt: now(),
+      heardAt,
     },
     positionBefore: legs[leg],
   });
@@ -220,6 +401,7 @@ export const noteCliFill = (account: string, exchange: ExchangeLike, fill: Order
 
 /** Rule 3: absorb fills the store position now holds. Run before every gate read. */
 export const noteCliPositions = (account: string, exchange: ExchangeLike, symbol: string): void => {
+  noteCliStore(account, exchange);
   if (!ledgers.has(account)) return;
   const market = marketOf(exchange, symbol);
   if (!market) return;
@@ -252,7 +434,8 @@ const readableSymbols = (account: string, orders: readonly Order[]) => {
 /**
  * Rule 4. The proof is the engine's fresh positions read (nuke's): it asks the venue and lands in the store before
  * it resolves. The orders half is only a reconcile ask, so rows may be the engine's copy; that holds for the market
- * sends the CLI gates (a stale row only delays), not for resting ones. `fetchPositions` is never evidence.
+ * sends the CLI gates (a stale row only delays), not for resting ones. `fetchPositions` is never evidence. An answer
+ * to a read sent before the list was current again proves nothing (TEAL-1099), and a leg it can't read stays held.
  */
 const runVenueRead = async (account: string, symbol: string): Promise<void> => {
   const exchange = exchanges.get(account);
@@ -262,14 +445,17 @@ const runVenueRead = async (account: string, symbol: string): Promise<void> => {
   if (!market) return;
   const issuedAt = now();
   await exchange.refreshAccountOrders([symbol]);
-  await exchange.readPositions();
-  if (exchanges.get(account) !== exchange) return;
+  const answer = (await exchange.readPositions()) as { readonly skipped?: readonly string[] } | undefined;
+  if (exchanges.get(account) !== exchange || answer?.skipped?.includes(symbol)) return;
   exchange.syncAccountState?.();
+  noteCliStore(account, exchange);
+  const since = watches.get(account)?.currentSince;
+  if (since === undefined || since > issuedAt) return;
   const orders = exchange.store?.orders ?? [];
   const { legs } = legPositions(exchange.store?.positions ?? [], symbol, market);
-  if (legs.long === null || legs.short === null) return;
   for (const flight of flights.values())
     if (
+      legs.net !== null &&
       flight.account === account &&
       flight.symbol === symbol &&
       flight.readAfter !== undefined &&
@@ -288,7 +474,7 @@ const runVenueRead = async (account: string, symbol: string): Promise<void> => {
   });
   let proven = false;
   for (const [key, held] of unproven)
-    if (held.account === account && held.symbol === symbol && held.heardAt < issuedAt)
+    if (held.account === account && held.symbol === symbol && held.heardAt < issuedAt && legs[held.leg] !== null)
       proven = unproven.delete(key) || proven;
   if (proven) countsProven?.(account);
 };
@@ -338,6 +524,8 @@ export const scheduleCliVenueReads = (account: string): void => {
 export const resetCliLedgers = (): void => {
   for (const loop of readLoops.values()) if (loop.timer !== undefined) clearTimeout(loop.timer);
   readLoops.clear();
+  for (const watch of watches.values()) watch.unsubscribe();
+  watches.clear();
   ledgers.clear();
   flights.clear();
   exchanges.clear();

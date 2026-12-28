@@ -384,6 +384,10 @@ so two devices never place a stop for the same position:
 - **Auto SL's stops trigger on mark price where the exchange offers it.** On
   KuCoin they trigger on last price. Your own stop, or a planned stop sent with
   your order, keeps the trigger price you chose.
+- **After a lost connection, an order that disappeared still counts.** It may
+  have filled while the CLI was disconnected. Enforced risk counts the part that
+  was not filled yet until the exchange lists your positions again, so a new
+  order can be made smaller or refused for that moment.
 - **`breakeven` makes the stop yours.** Auto SL no longer moves a stop you set
   with `breakeven` or with `stop` for the whole position. `move` and `bump` do
   not do this: Auto SL moves its own stop back.

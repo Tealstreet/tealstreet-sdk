@@ -326,6 +326,12 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
 - An out-of-date position list (`loaded.positionsStale`) proves no size, zero or not, in `provenLegs` and in the crate's
   `proven_legs` (the trade spec's `positionsStale`, TEAL-1180): an order first counted from one stays counted until a
   fresh read, or a restart where the venue has none.
+- **A stream gap settles nothing (TEAL-1099, the box's `LandedFills` rules).** `noteCliStore` watches each tracked
+  account's store, and runs before anything reads the ledger; a drop between two looks shows in
+  `socketHealth.privateCloseCountTotal`. From the last current list to the next, no move proves a fill (`positionsGap`),
+  an opening row that leaves stays counted for its unfilled part (`holdUnlisted`), and a read's answer proves nothing if it
+  was asked for before the list was current again. The first current list settles each leg it shows by itself
+  (`currentList`): what was heard before the gap, and the rows held for it. A new exchange object for the account is a gap too.
 - Auto SL (tighten, then admit; the web now sends the add first and moves after, the CLI stays with the safer order): where `host.autoStop.active` holds for an opening's side, the gate
   does not decide synchronously. The order is marked pending; at send time the wrapper (or a script admission's
   `beforeSend`) builds the exact `cliAdmitOrder` input, awaits `autoStop.tightenThenAdmit`, and applies the answer

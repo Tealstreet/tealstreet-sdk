@@ -18,7 +18,7 @@ import {
   resetCliEnforcedRiskLedgers,
 } from './gate';
 import { setCliEnforcedRiskHost } from './host';
-import { cliLedgerOf, noteCliPositions } from './ledger';
+import { cliLedgerOf, noteCliPositions, noteCliStore } from './ledger';
 import { cliClassifyExposure, setEnforcedRiskPolicy, withEnforcedRiskDefaults } from './policy';
 import { classifyExposure } from '@tealstreet/script-api-core/src/order/enforcedRisk';
 import { withReservations } from '@tealstreet/script-api-core/src/order/enforcedRiskReservations';
@@ -396,6 +396,44 @@ describe('reservations price the next order beside the last', () => {
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
     Object.assign(exchange.store!.loaded!, { positionsStale: false });
     noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
+  // TEAL-1099: a limit that leaves the list during a stream gap may have filled unheard
+  it.each([
+    { name: 'long', side: PositionSide.Long },
+    { name: 'short', side: PositionSide.Short },
+  ])('keeps counting a $name entry that left during a gap, until its own leg is listed', ({ side }) => {
+    const row = limitEntry(side, 60_000, 0.05, { id: 'e1' });
+    const exchange = exchangeWith({ orders: [row] });
+    const { loaded } = exchange.store!;
+    Object.assign(loaded!, { positions: true, positionsComplete: true });
+    const counted = () => cliLedgerOf(ACCOUNT).sends.map((r) => [r.venueOrderIds, r.nativeSize]);
+    noteCliStore(ACCOUNT, exchange);
+    exchange.store!.orders = [];
+    Object.assign(loaded!, { positionsStale: true });
+    noteCliStore(ACCOUNT, exchange);
+    expect(counted()).toEqual([[['e1'], 0.05]]);
+    // current, but an incomplete list says nothing about a trade it leaves out
+    Object.assign(loaded!, { positionsStale: false, positionsComplete: false });
+    noteCliStore(ACCOUNT, exchange);
+    expect(counted()).toHaveLength(1);
+    exchange.store!.positions = [openPosition(side, 0.05, 60_000)];
+    noteCliStore(ACCOUNT, exchange);
+    expect(counted()).toEqual([]);
+  });
+
+  it('lets a row that comes back speak for itself', () => {
+    const row = limitEntry(PositionSide.Long, 60_000, 0.05, { id: 'e1' });
+    const exchange = exchangeWith({ orders: [row] });
+    Object.assign(exchange.store!.loaded!, { positions: true, positionsComplete: true });
+    noteCliStore(ACCOUNT, exchange);
+    Object.assign(exchange.store!.loaded!, { positionsStale: true });
+    exchange.store!.orders = [];
+    noteCliStore(ACCOUNT, exchange);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+    exchange.store!.orders = [row];
+    noteCliStore(ACCOUNT, exchange);
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
   });
 

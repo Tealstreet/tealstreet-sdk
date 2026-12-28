@@ -1574,3 +1574,160 @@ fn an_out_of_date_list_never_releases_a_send_and_a_current_one_does() {
         assert!(!counts_first_send(&next), "held {held}: {next}");
     }
 }
+
+fn ledger_step(state: &Value, op: Value) -> Value {
+    ok("reservationOp", json!({ "state": state, "op": op }))["state"].clone()
+}
+
+fn journaled(ledger: &Value, leg: &str, side: &str, size: f64, before: f64, at: f64) -> Value {
+    ledger_step(
+        ledger,
+        json!({ "op": "recordFill", "positionBefore": before, "event": {
+            "account": "main", "symbol": "BTCUSDT", "leg": leg, "side": side, "nativeSize": size,
+            "price": 60_000.0, "orderId": "other", "heardAt": at,
+        } }),
+    )
+}
+
+fn current_list(ledger: &Value, as_of: f64, positions: Value, held: Vec<&str>) -> Value {
+    ledger_step(
+        ledger,
+        json!({
+            "op": "currentList", "account": "main", "symbol": "BTCUSDT", "asOf": as_of,
+            "positions": positions, "held": held,
+        }),
+    )
+}
+
+/// The opening rows of `before` that `now` no longer lists, reserved.
+fn hold_unlisted(ledger: &Value, before: Vec<Value>, now: Vec<Value>, hedged: bool) -> Value {
+    let held: Vec<Value> = ledger["sends"]
+        .as_array()
+        .map(|sends| sends.iter().map(|send| send["sendId"].clone()).collect())
+        .unwrap_or_default();
+    let spec = |orders: Vec<Value>| {
+        let mut spec = trade(true);
+        spec["exchangeName"] = json!("binance");
+        spec["nativeRemaining"] = orders
+            .iter()
+            .map(|o| {
+                (
+                    o["id"].as_str().unwrap().to_string(),
+                    o["remaining"].clone(),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        spec["orders"] = json!(orders);
+        spec["positions"] = json!([]);
+        spec["accountHedged"] = json!(hedged);
+        spec
+    };
+    ledger_step(
+        ledger,
+        json!({
+            "op": "holdUnlisted", "account": "main", "trade": spec(now), "before": spec(before),
+            "held": held, "at": T0,
+        }),
+    )
+}
+
+fn sizes(ledger: &Value) -> Vec<(String, f64)> {
+    let sends = ledger["sends"].as_array().unwrap().iter();
+    sends
+        .map(|r| {
+            (
+                r["leg"].as_str().unwrap().into(),
+                r["nativeSize"].as_f64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// TEAL-1099: the size grew by our fill in the gap, but another order may have grown it.
+#[test]
+fn a_move_across_a_gap_settles_no_fill_heard_in_it() {
+    let sent = first_send_filled(ledger_after_gate(&Value::Null, "send-1", 0.02, false));
+    let gap = ledger_step(&sent, json!({ "op": "positionsGap", "account": "main" }));
+    let legs = json!({ "long": 0.07, "short": 0.0, "net": 0.07 });
+    // heard at T0 + 1, after the last current list
+    let later = current_list(&gap, T0, legs.clone(), vec![]);
+    assert!(counts_first_send(&later), "{later}");
+    // heard before it: a list asked for afterwards holds it
+    let earlier = current_list(&gap, T0 + 1.0, legs, vec![]);
+    assert!(!counts_first_send(&earlier), "{earlier}");
+    // a leg the list says nothing about settles nothing
+    let unread = json!({ "long": null, "short": null, "net": null });
+    assert!(counts_first_send(&current_list(
+        &gap,
+        T0 + 1.0,
+        unread,
+        vec![]
+    )));
+}
+
+#[test]
+fn a_gap_forgets_only_its_own_accounts_baselines() {
+    let ledger = journaled(
+        &json!({ "sends": [], "journals": [] }),
+        "net",
+        "buy",
+        1.0,
+        0.0,
+        T0,
+    );
+    assert_eq!(ledger["journals"][0]["baseline"], 0.0);
+    let other = ledger_step(&ledger, json!({ "op": "positionsGap", "account": "other" }));
+    assert_eq!(other["journals"][0]["baseline"], 0.0);
+    let own = ledger_step(&ledger, json!({ "op": "positionsGap", "account": "main" }));
+    assert_eq!(own["journals"][0]["baseline"], Value::Null);
+}
+
+#[test]
+fn a_row_that_leaves_in_a_gap_counts_its_unfilled_part_until_its_own_leg_is_listed() {
+    let empty = json!({ "sends": [], "journals": [] });
+    let mut long = order("e1", "limit", "buy", 59_000.0, 0.1, false);
+    long["filled"] = json!(0.04);
+    long["remaining"] = json!(0.06);
+    let short = order("e2", "limit", "sell", 61_000.0, 0.2, false);
+    let stop = own_stop("own", 58_000.0, 0.1);
+    let before = vec![long, short, stop];
+
+    let held = hold_unlisted(&empty, before.clone(), vec![], true);
+    assert_eq!(sizes(&held), [("long".into(), 0.06), ("short".into(), 0.2)]);
+    let ids: Vec<&str> = held["sends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["sendId"].as_str().unwrap())
+        .collect();
+    // a second look at the same rows counts nothing twice
+    assert_eq!(
+        sizes(&hold_unlisted(&held, before.clone(), vec![], true)).len(),
+        2
+    );
+    let only_long = json!({ "long": 0.1, "short": null, "net": null });
+    let next = current_list(&held, T0, only_long, ids.clone());
+    assert_eq!(sizes(&next), [("short".into(), 0.2)]);
+    let both = json!({ "long": 0.1, "short": 0.0, "net": null });
+    assert!(sizes(&current_list(&held, T0, both, ids)).is_empty());
+
+    let one_way = hold_unlisted(&empty, before, vec![], false);
+    assert_eq!(sizes(&one_way), [("net".into(), 0.06), ("net".into(), 0.2)]);
+}
+
+#[test]
+fn a_row_that_is_back_or_amended_speaks_for_itself() {
+    let empty = json!({ "sends": [], "journals": [] });
+    let mut row = order("e1", "limit", "buy", 59_000.0, 0.1, false);
+    row["clientOrderId"] = json!("mine");
+    let held = hold_unlisted(&empty, vec![row.clone()], vec![], false);
+    assert_eq!(sizes(&held).len(), 1);
+    let mut amended = row.clone();
+    amended["id"] = json!("e2");
+    for back in [row.clone(), amended.clone()] {
+        assert!(sizes(&hold_unlisted(&held, vec![], vec![back], false)).is_empty());
+    }
+    // amended in the same look: never left
+    assert!(sizes(&hold_unlisted(&empty, vec![row], vec![amended], false)).is_empty());
+}

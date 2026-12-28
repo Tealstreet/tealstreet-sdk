@@ -630,7 +630,10 @@ describe('settlement releases a reservation only on evidence', () => {
       }),
     });
     const steps = calls
-      .filter((c) => c.op === 'reservationOp' && (c.input.op as { op: string }).op !== 'absorbFills')
+      // each case above has its own exchange, so moving to this one is a gap in the list
+      .filter(
+        (c) => c.op === 'reservationOp' && !['absorbFills', 'positionsGap'].includes((c.input.op as { op: string }).op),
+      )
       .map((c) => {
         const step = c.input.op as { op: string; ack?: { venueOrderIds?: string[] } };
         return step.op === 'acknowledgeSend' ? [step.op, step.ack?.venueOrderIds] : [step.op];
