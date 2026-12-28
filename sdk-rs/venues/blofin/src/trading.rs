@@ -5215,11 +5215,18 @@ fn removal_read(response: &Response<'_>, leg: &RemovedLeg) -> Result<(bool, bool
         sl_trigger_price: f64,
     }
     let misread = || "the read was not understood".to_owned();
-    // BloFin answers most errors as HTTP 200 with its code in the body.
+    // BloFin answers most errors as HTTP 200 with its code in the body. Without a code the
+    // body can be a firewall's or gateway's whole page, which is never shown.
     check(response).map_err(|why| {
-        let answered = !(200..300).contains(&response.status)
-            || serde_json::from_str::<crate::wire::Envelope<'_>>(response.body).is_ok();
-        if answered { why } else { misread() }
+        let coded = serde_json::from_str::<crate::wire::Envelope<'_>>(response.body)
+            .is_ok_and(|envelope| !matches!(&*envelope.code, "" | "0"));
+        if coded {
+            why.trim_end_matches('.').to_owned()
+        } else if (200..300).contains(&response.status) {
+            misread()
+        } else {
+            format!("the read answered HTTP {}", response.status)
+        }
     })?;
     let reply =
         serde_json::from_str::<Data<OneOrMany<Row<'_>>>>(response.body).map_err(|_| misread())?;

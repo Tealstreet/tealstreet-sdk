@@ -155,8 +155,32 @@ fn a_leg_that_stays_listed_is_reported_and_stays_open() {
 fn a_failed_read_never_cancels_the_kept_stop() {
     let misread = "(the read was not understood)";
     for (code, body, cause) in [
-        (503, String::new(), "503"),
-        (429, String::new(), "429"),
+        (503, String::new(), "(the read answered HTTP 503)"),
+        (
+            403,
+            "<html>\n<body>Request blocked</body>\n</html>\n".to_owned(),
+            "(the read answered HTTP 403)",
+        ),
+        (
+            502,
+            "<html>\r\n<h1>502 Bad Gateway</h1>\r\n</html>".to_owned(),
+            "(the read answered HTTP 502)",
+        ),
+        (
+            503,
+            r#"{"code":"50001","msg":"Service unavailable"}"#.to_owned(),
+            "(BloFin HTTP 503: Service unavailable)",
+        ),
+        (
+            429,
+            r#"{"code":"429","msg":"Too Many Requests"}"#.to_owned(),
+            "(BloFin HTTP 429: Too Many Requests)",
+        ),
+        (
+            200,
+            r#"{"code":"152405","msg":"expired","data":null}"#.to_owned(),
+            "device clock is set automatically). Check Open Orders",
+        ),
         (
             200,
             r#"{"code":"500","msg":"busy","data":null}"#.to_owned(),
@@ -183,7 +207,8 @@ fn a_failed_read_never_cancels_the_kept_stop() {
         assert!(
             error.message.contains("could not be read back")
                 && error.message.contains(cause)
-                && !error.message.contains("HTTP 200"),
+                && !error.message.contains("HTTP 200")
+                && !error.message.contains(['<', '\n', '\r']),
             "{cause}: {}",
             error.message
         );
