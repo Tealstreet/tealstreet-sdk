@@ -59,6 +59,12 @@ impl Custody {
     pub(super) fn context(&self) -> Option<&Context> {
         self.context.as_ref()
     }
+    pub(super) fn plan(&self) -> Option<&Plan> {
+        self.plan.as_ref()
+    }
+    pub(super) fn take_intent_timer(&mut self) -> Option<TimerId> {
+        self.intent_timer.take()
+    }
     pub(super) fn settled(&self) -> bool {
         self.settled
     }
@@ -146,7 +152,7 @@ impl Hyperliquid {
         };
         let ready = self.trading.active.is_none()
             && self.trading.queue.is_empty()
-            && !(self.trading.setting.is_some() && job.changes_setting());
+            && !self.setting_holds(&job, std::iter::empty());
         let intent_timer = cx.set_timer(f64::from(remaining));
         if !ready && let Err(error) = cx.park_preflight_for(&preflight, None) {
             cx.clear_timer(intent_timer);
@@ -350,6 +356,10 @@ impl Hyperliquid {
         let mut total = founder_rows;
         let mut candidates = 0;
         for queued in &self.trading.queue {
+            // Taken in queue order, so everything before this one is already in the batch.
+            if self.setting_holds(queued, std::iter::empty()) {
+                break;
+            }
             let parked = queued.custody.as_ref().is_some_and(|custody| {
                 !custody.ready
                     && custody.plan.is_none()
@@ -698,9 +708,10 @@ impl Hyperliquid {
     }
     /// The job whose write `request` is, in the active place or the setting slot.
     fn sent_job(&self, request: &Request) -> Option<&Job> {
-        [&self.trading.active, &self.trading.setting]
-            .into_iter()
-            .flatten()
+        self.trading
+            .active
+            .iter()
+            .chain(self.trading.setting.iter().map(|setting| &setting.job))
             .find(|job| job.sent(request))
     }
     pub(crate) fn check_trade_intent(
@@ -745,7 +756,8 @@ impl Hyperliquid {
                 .as_ref()
                 .is_some_and(|custody| custody.intent_timer == Some(timer))
         };
-        if let Some(job) = self.trading.setting.as_mut().filter(|job| times(job)) {
+        let setting = self.trading.setting.as_mut();
+        if let Some(job) = setting.map(|sent| &mut sent.job).filter(|job| times(job)) {
             let custody = job.custody.as_mut().unwrap();
             custody.intent_timer = None;
             custody.intent_expired = true;
@@ -784,16 +796,7 @@ impl Hyperliquid {
             }
             !retired
         });
-        if let Some(mut job) = self.trading.setting.take_if(|job| {
-            job.custody
-                .as_ref()
-                .and_then(|c| c.plan.as_ref())
-                .is_some_and(|plan| retired.matches_plan(plan))
-        }) {
-            let timer = job.custody.as_mut().and_then(|c| c.intent_timer.take());
-            self.trading.retired_intent_timers.extend(timer);
-            self.trading.retired_unstamped = true;
-        }
+        self.retire_setting(retired);
         if self
             .trading
             .active

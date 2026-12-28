@@ -49,7 +49,6 @@ pub(crate) use custody::PACING;
 pub(crate) use referrer::Referral;
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::text::JoinWith;
-use setting_slot::ask_source_settings;
 
 use crate::{
     Builder, Hyperliquid, Pending,
@@ -104,8 +103,10 @@ pub struct Trading {
     queue: VecDeque<Job>,
     active: Option<Job>,
     inflight: bool,
-    /// A sent leverage or margin change waiting for its answer: nothing queues behind it.
-    setting: Option<Job>,
+    /// A sent leverage or margin change waiting for its answer.
+    setting: Option<setting_slot::SentSetting>,
+    /// The market of a change that ended unconfirmed, until the orders held for it are refused.
+    setting_lost: Option<String>,
     /// That change's answer is being settled in `active`: no other job may start in its place.
     settling: bool,
     /// A cancel-then-replace amend's fresh approval read (`BUILDER_UNCONFIRMED`).
@@ -1391,31 +1392,40 @@ impl Hyperliquid {
         if let Some(job) = self.trading.active.as_mut() {
             job.journal.prepared(&effect);
         }
-        let changes_setting = matches!(effect, Effect::Leverage { .. });
+        let changed = match &effect {
+            Effect::Leverage { symbol, .. } => Some(symbol.clone()),
+            _ => None,
+        };
         match self.submit_trade(cx, &action, effect) {
             Err(error) => self.finish_trade(cx, Err(error)),
-            Ok(()) if changes_setting => self.step_aside(cx),
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(symbol) = changed {
+                    self.step_aside(cx, symbol);
+                }
+            }
         }
     }
     fn take_next_trade(&mut self) -> Option<Job> {
         let queue = &self.trading.queue;
-        // One settings change is out at a time; everything else passes it.
-        let changing = self.trading.setting.is_some();
-        let waiting = |job: &Job| job.waiting() || (changing && job.changes_setting());
+        let waiting: Vec<bool> = queue
+            .iter()
+            .enumerate()
+            .map(|(index, job)| job.waiting() || self.setting_holds(job, queue.iter().take(index)))
+            .collect();
         let index = queue
             .iter()
             .enumerate()
-            .filter(|(_, job)| !waiting(job))
+            .filter(|(index, _)| !waiting[*index])
             .find_map(|(index, job)| {
                 (job.urgent()
                     && queue
                         .iter()
+                        .zip(&waiting)
                         .take(index)
-                        .all(|older| waiting(older) || job.independent(older)))
+                        .all(|(older, waits)| *waits || job.independent(older)))
                 .then_some(index)
             })
-            .or_else(|| queue.iter().position(|job| !waiting(job)))?;
+            .or_else(|| waiting.iter().position(|waits| !waits))?;
         self.trading.queue.remove(index)
     }
     fn remember_trade_effect(
@@ -1425,7 +1435,7 @@ impl Hyperliquid {
         effect: &Effect,
     ) {
         if let Effect::Leverage { symbol, margin, .. } = effect {
-            self.setting_sent(cx.now, symbol, *margin);
+            self.setting_sent(symbol, *margin);
             self.acknowledge_settings(cx, symbol);
         }
         if let Effect::Cancel(orders) = effect {
@@ -1687,10 +1697,7 @@ impl Hyperliquid {
             } => {
                 let margin = isolated.is_some();
                 if self.setting_blocked(cx, &symbol, margin) {
-                    return Err(
-                        "Hyperliquid’s settings update hasn’t been confirmed. Wait for the account to refresh before changing settings again."
-                            .into(),
-                    );
+                    return Err(setting_slot::blocked_text(cx.frame_fed(), margin));
                 }
                 let market = cx.store.market(&symbol).ok_or("Market not found")?;
                 // Frame-fed defaults come from the source's settings, never a local seed.
@@ -2244,6 +2251,11 @@ impl Hyperliquid {
             Effect::Leverage { symbol, before, .. } if refused && cx.frame_fed() => {
                 self.setting_refused(symbol, *before);
             }
+            // Its re-read is only a check: the change had no effect, so no order is refused.
+            Effect::Leverage { symbol, margin, .. } if refused => {
+                self.setting_sent(symbol, *margin);
+                self.reread_setting(cx, symbol);
+            }
             _ => self.mark_settings_uncertain(cx, effect),
         }
     }
@@ -2251,12 +2263,9 @@ impl Hyperliquid {
         let Effect::Leverage { symbol, margin, .. } = effect else {
             return;
         };
-        self.setting_sent(cx.now, symbol, *margin);
-        if cx.frame_fed() {
-            ask_source_settings(cx, symbol);
-        } else {
-            self.refresh_uncertain_settings(cx, symbol);
-        }
+        self.setting_sent(symbol, *margin);
+        self.trading.setting_lost = Some(symbol.clone());
+        self.reread_setting(cx, symbol);
     }
     pub(crate) fn reconcile_settings(&mut self, cx: &mut Cx<'_, Pending>) {
         for symbol in self
