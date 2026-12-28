@@ -78,8 +78,10 @@ pub(crate) fn key_refusal(body: &str) -> Option<safe_cex_engine::VenueError> {
     };
     matches!(code, 40006 | 40009 | 40012 | 40014 | 40018).then(|| {
         safe_cex_engine::VenueError::new(format!(
-            "WEEX refused the API key ({})",
-            safe_cex_engine::diagnostic::venue_reason(&evidence.msg)
+            "WEEX refused the API key{}",
+            safe_cex_engine::diagnostic::bracketed(&safe_cex_engine::diagnostic::venue_reason(
+                &evidence.msg
+            ))
         ))
         .kind(safe_cex_engine::ErrorKind::AuthInvalid)
         .venue_code(code.to_string())
@@ -1272,6 +1274,10 @@ mod tests {
         assert_eq!(
             key_refusal(body).unwrap().message,
             "WEEX refused the API key (sign error for https://example.test/x?[redacted])"
+        );
+        assert_eq!(
+            key_refusal(r#"{"code":"40009","msg":""}"#).unwrap().message,
+            "WEEX refused the API key"
         );
     }
     #[test]

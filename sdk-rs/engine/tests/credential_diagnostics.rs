@@ -62,6 +62,11 @@ fn a_venue_reason_is_one_short_clean_line() {
             .count(),
         200
     );
+    assert_eq!(
+        safe_cex_engine::diagnostic::bracketed("bad key"),
+        " (bad key)"
+    );
+    assert_eq!(safe_cex_engine::diagnostic::bracketed(""), "");
 }
 
 #[test]

@@ -240,6 +240,14 @@ pub fn venue_reason(text: &str) -> String {
     scrub_text(&line).chars().take(MAX_CHARS).collect()
 }
 
+/// A cleaned reason in brackets after a sentence, or nothing when the venue gave none.
+pub fn bracketed(reason: &str) -> String {
+    if reason.is_empty() {
+        return String::new();
+    }
+    format!(" ({reason})")
+}
+
 /// Diagnostic serialization keeps the live error or transport value intact.
 pub fn serialize_text<S: serde::Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&scrub(text))

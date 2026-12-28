@@ -2954,8 +2954,8 @@ pub(crate) fn refusal_text(body: &str) -> String {
         serde_json::from_str::<String>(raw?.get()).ok()
     }
     const NO_REASON: &str = "no reason given";
-    let reason = match serde_json::from_str::<Reply<'_>>(body) {
-        Err(_) => body.to_owned(),
+    let (message, code) = match serde_json::from_str::<Reply<'_>>(body) {
+        Err(_) => (body.to_owned(), None),
         Ok(reply) => {
             let nested = reply
                 .error
@@ -2966,19 +2966,19 @@ pub(crate) fn refusal_text(body: &str) -> String {
             let code = text(raw_code).or_else(|| {
                 safe_cex_engine::classify::decode_int(raw_code?.get()).map(|code| code.to_string())
             });
-            match (text(raw_message).or_else(|| text(reply.error)), code) {
-                (Some(message), Some(code)) => format!("{message}, code {code}"),
-                (Some(message), None) => message,
-                (None, Some(code)) => format!("code {code}"),
-                (None, None) => String::new(),
-            }
+            let message = text(raw_message).or_else(|| text(reply.error));
+            (message.unwrap_or_default(), code)
         }
     };
-    let reason = safe_cex_engine::diagnostic::venue_reason(&reason);
-    if reason.is_empty() {
-        return NO_REASON.into();
+    // Cleaned apart, so a long message is cut and its code stays.
+    let message = safe_cex_engine::diagnostic::venue_reason(&message);
+    let code = safe_cex_engine::diagnostic::venue_reason(code.as_deref().unwrap_or_default());
+    match (message.is_empty(), code.is_empty()) {
+        (false, false) => format!("{message}, code {code}"),
+        (false, true) => message,
+        (true, false) => format!("code {code}"),
+        (true, true) => NO_REASON.into(),
     }
-    reason
 }
 
 /// A rejected HTTP write: 408 and 5xx do not prove the venue refused it.
@@ -3358,6 +3358,11 @@ mod managed_repair_gate_tests {
         ] {
             assert_eq!(super::refusal_text(body), said, "{body}");
         }
-        assert_eq!(super::refusal_text(&"a page ".repeat(100)).len(), 200);
+        let long = "a page ".repeat(100);
+        assert_eq!(super::refusal_text(&long).len(), 200);
+        assert_eq!(
+            super::refusal_text(&format!(r#"{{"code":4001,"message":"{long}"}}"#)),
+            format!("{}, code 4001", &long[..200])
+        );
     }
 }
