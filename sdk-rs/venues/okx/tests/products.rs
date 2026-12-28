@@ -368,6 +368,92 @@ fn inverse_and_xperp_writes_keep_native_lots_and_exact_instrument_identity() {
     assert!(body.contains(r#""sz":"2""#));
     assert!(body.contains(r#""clOrdId":"CallerX""#));
 }
+/// OKX's real position rows, where only `markPx` differs: `contracts` moves with it, but the position
+/// is the same one. A new contract count or a flip to short is a different position.
+#[test]
+fn only_a_real_position_change_starts_an_inverse_stop_refusal_count_over() {
+    fn position(e: &mut Engine<Okx>, private: SocketId, pos: &str, mark: &str) {
+        ws(
+            e,
+            private,
+            &format!(
+                r#"{{"arg":{{"channel":"positions"}},"data":[{{"instId":"BTC-USD-SWAP","pos":"{pos}","posSide":"net","avgPx":"39000","markPx":"{mark}","ccy":"BTC","lever":"10","upl":"0.001","liqPx":"30000","mgnMode":"isolated","imr":"0.01","mmr":"0.001"}}]}}"#
+            ),
+        );
+        prepared(e, 7.0);
+    }
+    fn contracts(e: &Engine<Okx>) -> f64 {
+        let held: Vec<_> = e
+            .store()
+            .positions()
+            .iter()
+            .filter(|p| p.symbol == "BTCUSD")
+            .collect();
+        assert_eq!(held.len(), 1);
+        held[0].contracts
+    }
+    fn refused_stop_mode(e: &mut Engine<Okx>, side: &str) -> String {
+        let order = format!(
+            r#"{{"symbol":"BTCUSD","type":"stop_market","side":"{side}","amount":0,"price":38000}}"#
+        );
+        e.handle(
+            8.0,
+            Event::Command(Command::PlaceOrders {
+                command: 5,
+                orders: vec![serde_json::from_str(&order).unwrap()],
+            }),
+        );
+        let sent = prepared(e, 8.0)
+            .into_iter()
+            .find(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+            .unwrap();
+        reply(
+            e,
+            &sent,
+            r#"{"code":"1","msg":"","data":[{"algoId":"","algoClOrdId":"","sCode":"51023","sMsg":"Position doesn't exist"}]}"#,
+            8.0,
+        );
+        prepared(e, 8.0);
+        let Action::Http(request) = &sent else {
+            panic!()
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["instId"], "BTC-USD-SWAP");
+        body["tdMode"].as_str().unwrap().to_owned()
+    }
+
+    let start = || {
+        let (mut e, private, out) = private_catalog();
+        complete(out, &mut e);
+        e.handle(7.0, Event::WsOpened { socket: private });
+        prepared(&mut e, 7.0);
+        ws(&mut e, private, r#"{"event":"login","code":"0"}"#);
+        prepared(&mut e, 7.0);
+        (e, private)
+    };
+
+    let (mut e, private) = start();
+    let mut modes = Vec::new();
+    let mut sizes = Vec::new();
+    for mark in ["40000", "41234.5", "38765.4"] {
+        position(&mut e, private, "5", mark);
+        sizes.push(contracts(&e));
+        modes.push(refused_stop_mode(&mut e, "sell"));
+    }
+    assert!(sizes[0] != sizes[1] && sizes[1] != sizes[2], "{sizes:?}");
+    assert_eq!(modes, ["isolated", "isolated", "cross"]);
+
+    for (pos, side) in [("6", "sell"), ("-5", "buy")] {
+        let (mut e, private) = start();
+        position(&mut e, private, "5", "40000");
+        refused_stop_mode(&mut e, "sell");
+        refused_stop_mode(&mut e, "sell");
+        position(&mut e, private, pos, "40000");
+        let modes: Vec<_> = (0..3).map(|_| refused_stop_mode(&mut e, side)).collect();
+        assert_eq!(modes, ["isolated", "isolated", "cross"], "pos={pos}");
+    }
+}
 #[test]
 fn malformed_xperp_row_is_skipped_without_withholding_the_catalog() {
     let mut e = crate::support::engine(Options {

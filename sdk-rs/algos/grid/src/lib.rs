@@ -1,9 +1,13 @@
-//! Planning for the dynamic grid strategy (Strategy Bots Phase 1).
+//! The dynamic grid strategy (Strategy Bots Phase 1).
 //!
-//! Everything here is a pure function of its inputs. The crate owns no clock, timer,
-//! socket or engine handle, and it sends no orders: the runtime that acts on these
-//! answers is a later build step. See the README for the rules it follows.
+//! Planning and the order outcome rules are pure functions. `factory` runs them on the
+//! shared algo runtime and is the only part that reaches an account. See the README for
+//! the rules they follow.
 
+mod answer;
+mod book;
+pub mod factory;
+mod ledger;
 mod outcome;
 mod plan;
 mod reanchor;

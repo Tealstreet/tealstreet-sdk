@@ -30,7 +30,8 @@ use safe_cex_engine::{
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const LISTEN_KEY: &str = "/openApi/user/auth/userDataStream";
-const POSITION_MODE: &str = "/openApi/swap/v1/positionSide/dual";
+use crate::paths::POSITION_MODE;
+use crate::wire::ModeEnvelope;
 const POSITIONS: &str = "/openApi/swap/v2/user/positions";
 const BALANCE: &str = "/openApi/swap/v3/user/balance";
 const OPEN_ORDERS: &str = "/openApi/swap/v2/trade/openOrders";
@@ -123,6 +124,13 @@ pub struct Account {
     pub(crate) slots: Slots<Identity>,
     started: bool,
     mode_known: bool,
+    /// BingX refused the stored mode, or answered its first read with blank: positions
+    /// keep loading, but no write may choose a side until it is read again.
+    mode_doubted: bool,
+    /// The last answer was blank; a second one settles on the stored mode.
+    mode_blank: bool,
+    /// Blank twice, so the stored mode stands; the engine still has to say so.
+    mode_blank_settled: bool,
     mode_in_flight: bool,
     epoch: u64,
     key_in_flight: bool,
@@ -928,8 +936,36 @@ impl Account {
         }
     }
 
+    /// Whether a second blank answer settled on the stored mode since last asked.
+    pub(crate) fn take_blank_mode(&mut self) -> bool {
+        std::mem::take(&mut self.mode_blank_settled)
+    }
+
+    /// Whether a write may trust the stored mode.
     pub(crate) fn mode_known(&self) -> bool {
-        self.mode_known
+        self.mode_known && !self.mode_doubted
+    }
+
+    /// A command read or set the mode, or BingX refused the stored one, which is read
+    /// again at once. Positions keep loading meanwhile, so a close can still prove its size.
+    pub(crate) fn mode_changed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        credentials: &Credentials,
+        known: bool,
+    ) {
+        let trusted = self.mode_known();
+        self.mode_blank = false;
+        self.mode_doubted = !known;
+        if !known {
+            self.fetch_mode(cx, credentials);
+            return;
+        }
+        self.mode_known = true;
+        if !trusted {
+            self.bump_positions();
+            self.fetch_positions(cx, credentials);
+        }
     }
 
     pub fn reconcile(&mut self, cx: &mut Cx<'_, Pending>, credentials: &Credentials) {
@@ -1069,7 +1105,7 @@ impl Account {
             self.fetch_positions(cx, credentials);
         } else if self.poll == Some(timer) {
             self.poll = Some(cx.set_poll_timer(POLL_MS));
-            if !self.mode_known {
+            if !self.mode_known() {
                 self.fetch_mode(cx, credentials);
             }
             self.fetch_positions(cx, credentials);
@@ -1152,7 +1188,8 @@ impl Account {
                 let known = mode(cx);
                 let reported = row_mode(&row.position_side, row.position_amt);
                 // The mode changed outside the app: believe the row and read the mode again.
-                if reported.is_some_and(|reported| reported != known) {
+                // A doubted one is being read already, and positions must keep loading.
+                if self.mode_known() && reported.is_some_and(|reported| reported != known) {
                     self.mode_known = false;
                 }
                 let mode = reported.unwrap_or(known);
@@ -1395,7 +1432,7 @@ impl Account {
                 let current = revision == self.positions_revision;
                 // Only discovery may commit a stale read; a known mode, possibly
                 // just set by a command, waits for a current one.
-                let admit = if self.mode_known {
+                let admit = if self.mode_known() {
                     current
                 } else {
                     self.mode_guard.admit(current, STALE_SNAPSHOT_LIMIT)
@@ -1404,13 +1441,21 @@ impl Account {
                     self.fetch_mode(cx, credentials);
                     return;
                 }
+                let mut again = !current;
                 match serde_json::from_str::<ModeEnvelope>(response.body) {
                     Ok(row) => {
-                        if !self.mode_known || cx.store.hedged() != row.data.dual {
+                        // Blank changes no stored mode; at startup that is one-way.
+                        let blank = row.data.dual.is_none() && !self.mode_known();
+                        self.mode_doubted = blank && !self.mode_blank;
+                        self.mode_blank_settled |= blank && self.mode_blank;
+                        self.mode_blank = self.mode_doubted;
+                        again |= self.mode_blank;
+                        let hedged = row.data.dual.unwrap_or(cx.store.hedged());
+                        if !self.mode_known || cx.store.hedged() != hedged {
                             self.bump_positions();
                         }
                         self.mode_known = true;
-                        cx.store.set_hedged(row.data.dual);
+                        cx.store.set_hedged(hedged);
                         self.fetch_positions(cx, credentials);
                     }
                     Err(_) => cx.notice(
@@ -1419,7 +1464,7 @@ impl Account {
                         "BingX malformed position mode response",
                     ),
                 }
-                if !current {
+                if again {
                     self.fetch_mode(cx, credentials);
                 }
             }
@@ -2191,7 +2236,7 @@ impl Account {
             return;
         }
         let reported = row_mode(&p.ps, quantity);
-        let current_mode = if self.mode_known {
+        let current_mode = if self.mode_known() {
             if reported.is_some_and(|reported| reported != mode(cx)) {
                 self.mode_known = false;
             }

@@ -72,6 +72,30 @@ Global close all/longs/shorts deliberately attempts each independent position
 after another position's failure, including Unknown, matching TS; no physical
 write is retried. Scoped close and protective operations stop on failure.
 
+`close` is one host call, `closePositions` (TEAL-1180; `native/close.rs`, the twin of cli-core's
+`CloseCommand` and `confirmClosed`). Acceptance is not a close: a full close succeeds only once a
+current position list shows the side flat. The proof is nuke's: `readPositions` where the venue
+has it, else the store with `loaded.positionsComplete` and not `loaded.positionsStale` (the engine
+keeps the first through a private-stream gap), so a store emptied by a resync proves nothing. It waits 5 s, up to 10 s for a read still out, and ends early at a hosted action's
+deadline. Otherwise it fails naming what is still open or not confirmed, always Unknown once a
+close was accepted. Derive never completes its list, so its full closes end unconfirmed. A size
+cut by resting close orders is always printed.
+
+What a close covers is proven the same way: a fresh read where the venue has one, never the
+engine's flag there; elsewhere the flag as it was before the send. It asks only when the listed
+rows may not be everything: always for a sweep, for a named symbol with none listed, or with one
+leg outside one-way mode. Listed positions are sent first (a partial close with such a symbol
+reads first, as a second leg makes it ambiguous), and a position the read adds is closed too.
+An out-of-date list makes every named symbol uncertain, and any partial close read first. A partial close the
+read gives no size for (it failed, timed out, left the symbol out, or the venue has none) is `notSent` with
+the reason; `close 100%` still goes. While it
+confirms, a later answer from the exchange replaces a first one that failed. `close 100%` is a full close.
+A failed or unconfirmed `close` stops the steps after it, as the CLI runner does: the result keeps
+the close's error and adds "Chain stopped after a failed step. Not run: …".
+With nothing open it says "No open position on X" and succeeds; unproven, it closes what is
+listed and ends Unknown, naming what may still be open. Failures also reach `error`,
+because a macro button reads no reply.
+
 Break-even never leaves the position without a stop it had (TEAL-1179; `protection::move_stop`,
 the rules of cli-core's `moveStop`). It replaces only this position's own stop losses, never
 take-profits, another side's or market's stops, or one attached to an entry still open. That
@@ -100,8 +124,14 @@ notice channel, not only the diagnostic exec-log. Duplicate completion cannot re
 Order tools add cancel top/bottom/first/last, limit price ranges and side stops;
 selector keywords cannot be captured by a listed market with the same base.
 Bump issues price-only amendments, catches each independent order failure and
-continues without replay, matching TS; its summary counts successful/failed
-orders. Counts and price amounts are strict whole tokens, unlike TS parseInt /
+continues without replay, matching TS. Bump, `close` and multi-symbol `buy`/`sell`
+answer for every request under swarm's `errorDetails` rule (TEAL-1108): any failure
+fails the command, and its error names what was accepted, refused and unconfirmed.
+A command left `unknown` is also an `error` event, as for swarm below.
+`buy`/`sell` stop at the first failure and return accepted IDs in `data.orderIds`.
+A command refused before any request carries `errorDetails.outcome: "notSent"`.
+A `;` chain with an earlier step that went out never reads `notSent`; an `@` step
+makes the chain's failure `unknown`. Counts and price amounts are strict whole tokens, unlike TS parseInt /
 parseFloat prefixes. Scale prepares every rung before one batch release,
 preserves structured partial IDs/count/index, and never resends a failed batch
 or tail. Native bound: 2–128 scale rungs (8x approved); 0/1/noninteger/oversized
