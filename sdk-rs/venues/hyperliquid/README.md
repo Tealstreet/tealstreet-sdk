@@ -490,6 +490,45 @@ never guessed onto an asset:
 "Open orders are still loading" while the store's orders are unloaded, otherwise
 "isn’t among your open orders".
 
+## Cancelling a partly filled entry (TEAL-1267)
+
+An entry's attached stop (`normalTpsl` child) works only once the entry has filled whole, and
+Hyperliquid cancels it with a partly filled entry (mainnet 2026-12-27; evidence in
+`docs/plans/callers/teal-478-attached-stop-scope.md`). So `CancelOrders` and
+`CancelOrdersWithSymbols` protect the filled part first (`src/trading/cover.rs`):
+
+1. Orders that need nothing go at once. An opening perp limit in a market with a sized stop resting on
+   the other side, or any such limit while the order list is unloaded or stale, is read first:
+   `frontendOpenOrders`, then `clearinghouseState`. An order this engine sent without legs is not.
+2. The filled part gets a sized reduce-only stop at the attached stop's own price, sized for
+   what is held and not already covered by a stop at least as near. Several partly filled entries are
+   sized one by one, so their stops together can exceed the position; being reduce-only, they cannot open one. Auto stop loss's client ID tag
+   carries over.
+3. The entry is cancelled only once a list shows that stop: an accepted answer proves nothing rests.
+4. After the cancel, the entry's final `orderStatus` (which can say `open` for seconds) or its stream
+   row says what filled meanwhile, and that part gets a stop too. An entry that filled whole keeps its
+   own stop and the separate one is cancelled, if both are listed.
+
+**An entry Hyperliquid calls already gone is never reported cancelled unless its final status says so**
+(TEAL-1262): once its stops are settled the command fails, saying it had filled or that this is not
+confirmed. The engine takes no later write once a gone order's status check settles, so that check runs
+only on the command's last cancel. An order found gone while entries still need protecting is not read
+and is told as not confirmed.
+
+A stop that is refused, unconfirmed or never listed, or a read with no answer, **holds that cancel**:
+the command fails with a message that names what was cancelled and contains `CANCEL_HELD`, the other orders still go, nothing waits for
+a person, and an unknown stop is never sent again. `Command::CancelOrdersWithoutStop` (wire
+`cancelOrders` with `withoutStop: true`) is the trader's "cancel anyway". A filled part worth
+under $10 at the stop's price is cancelled with a notice and gets no stop: Hyperliquid would accept one
+and refuse it only when it fires (TEAL-1298). What fills during the cancel is valued the same way.
+
+A stop named in the same cancel is one the trader gave up, so it is not replaced; a symbol or account
+cancel names them all and is unchanged. An entry cut elsewhere (another client, Hyperliquid itself)
+raises a warning that its filled part has no stop, except `marginCanceled`, where Hyperliquid places
+the stop itself. A take profit cancelled with the entry is named in the notice, not replaced (TEAL-1269).
+
+A resting, partly filled entry that nobody cancels still has no working stop for the filled part.
+
 ## Protective-edit mark freshness
 
 A protective cancel-then-place is vetoed at the cancel's release unless the mark

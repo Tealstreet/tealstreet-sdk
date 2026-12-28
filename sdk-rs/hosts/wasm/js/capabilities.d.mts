@@ -85,6 +85,11 @@ export interface EngineCapabilities {
    */
   refusesRestingEntryLegs: boolean;
   /**
+   * An entry's attached stop works only once the entry has filled whole, and goes with a part-filled
+   * entry that is cancelled (TEAL-1267). A cancel therefore first gives the filled part its own stop.
+   */
+  attachedStopStartsWhenWhole: boolean;
+  /**
    * The `ensureReferrer` op (Hyperliquid perps): sets Tealstreet's referral code on an account
    * with none. Only the engine that reads and signs for the account asks, again while it answers `pending`.
    */

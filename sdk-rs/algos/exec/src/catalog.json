@@ -278,7 +278,8 @@
       "cancel first 2",
       "cancel last 1",
       "cancel from 49000 to 50000",
-      "cancel 1234abcd"
+      "cancel 1234abcd",
+      "cancel 1234abcd anyway"
     ]
   },
   {

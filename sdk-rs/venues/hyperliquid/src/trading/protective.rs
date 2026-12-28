@@ -309,6 +309,7 @@ impl Hyperliquid {
             Effect::Place(vec![Placement {
                 at: cx.now,
                 order: after,
+                with_legs: false,
             }]),
         ))
     }
@@ -500,7 +501,11 @@ impl Hyperliquid {
                 orders: vec![wire],
                 grouping,
             },
-            Effect::Place(vec![Placement { at: cx.now, order }]),
+            Effect::Place(vec![Placement {
+                at: cx.now,
+                order,
+                with_legs: false,
+            }]),
         ))
     }
 }
@@ -540,13 +545,14 @@ impl Amend {
 }
 impl Hyperliquid {
     pub(super) fn protective_replacement_active(&self) -> bool {
-        self.trading.active.as_ref().is_some_and(|j| {
-            j.protection.is_some()
-                && match &j.stop_move {
-                    Some(moving) => moving.placing(),
-                    None => j.effective,
-                }
-        })
+        self.placing_cover()
+            || self.trading.active.as_ref().is_some_and(|j| {
+                j.protection.is_some()
+                    && match &j.stop_move {
+                        Some(moving) => moving.placing(),
+                        None => j.effective,
+                    }
+            })
     }
     pub(super) fn placing_stop_first(&self) -> bool {
         self.trading
