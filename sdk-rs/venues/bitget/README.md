@@ -337,7 +337,7 @@ Measured live 2026-12-28, XRPUSDT, hedge and one-way:
 - Cancelling the rest of the entry leaves that stop in place. It can be moved and cancelled by its ID.
 - When it triggers it closes only its own size; the rest of the position stays.
 - Its client ID is its own order ID and nothing on it names the entry, so after a fresh start it is an
-  ordinary sized stop. Auto SL claims a stop by its tag or its own record, so it never takes this one.
+  ordinary sized stop. Bitget moves and cancels it by either ID. Auto SL claims a stop by its tag or its own record, so it never takes this one.
 - In one-way mode an entry that flips a position gets a stop for the whole order, more than what is left
   open. A flip therefore keeps the separate stop.
 

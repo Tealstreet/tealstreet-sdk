@@ -245,5 +245,6 @@ fn an_entrys_own_stop_is_an_ordinary_stop_from_a_fresh_start() {
     }));
     let request = h.take("/cancel-strategy-order");
     let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-    assert_eq!(body["orderId"], id);
+    // Both IDs are the same number, so it goes out as the client ID; Bitget takes that (live).
+    assert_eq!(body["clientOid"], id);
 }
