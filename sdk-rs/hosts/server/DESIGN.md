@@ -732,7 +732,7 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
     is a reconnect that rejoins the existing account (same fingerprint), so a changed
     claim applies only after the account is rebuilt (`apply-settings`, or disposal
     after the resume window and a fresh init).
-  - At `exp + 30s` the socket closes with 1008. That 30s is the same reconnect grace as `PROXY_TOKEN_RECONNECT_GRACE_MS`.
+  - At `exp + 30s` the socket closes with 1008. That 30s is the same reconnect grace as `PROXY_TOKEN_RECONNECT_GRACE_MS`. A resumable socket whose token ended while it was opening closes with 1008 at once, with no `session` frame, so the page keeps the resume id it dialed with.
 - **Use of the token:** it is also the per-socket proxy token behind the account's `ProxyTokenProvider` (see Routing). It is never logged.
 - **Private COSIGNED join proof:** fresh connections use the same isolated native
   probe and admission path as DELEGATED, using shared hosted eligibility.

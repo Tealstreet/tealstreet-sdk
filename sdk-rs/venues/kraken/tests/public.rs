@@ -448,3 +448,77 @@ fn unsupported_chart_intervals_are_rejected_not_served_as_one_hour() {
             if e.legacy_text() == "Kraken does not support 3m candles"
     )));
 }
+
+/// `[row, flags]` of every ticker receipt in the next frame.
+fn receipts(e: &mut Engine<Kraken>) -> Vec<(u32, u32)> {
+    let Some(frame) = e.take_frame(NOW) else {
+        return Vec::new();
+    };
+    safe_cex_engine::wire::sections(frame)
+        .filter(|(kind, _)| *kind == safe_cex_engine::wire::section::TICKER_RECEIPTS)
+        .flat_map(|(_, bytes)| bytes.as_chunks::<8>().0)
+        .map(|row| {
+            let word = |at: usize| u32::from_le_bytes(row[at..at + 4].try_into().unwrap());
+            (word(0), word(4))
+        })
+        .collect()
+}
+
+// The REST read fills a missing last with the mark, so an equal pair proves nothing.
+#[test]
+fn a_print_is_receipted_as_a_trade_and_a_last_equal_to_the_seeded_mark_is_not() {
+    let (mut e, s) = public();
+    e.handle(
+        NOW,
+        Event::Command(Command::SetTickerReceipts {
+            symbols: vec!["PF_XBTUSD".into(), "PF_ETHUSD".into()],
+        }),
+    );
+    receipts(&mut e);
+    let btc = e.store().market_index("PF_XBTUSD").unwrap();
+    let eth = e.store().market_index("PF_ETHUSD").unwrap();
+    let ticker =
+        |id: &str, fields: &str| format!(r#"{{"feed":"ticker","product_id":"{id}",{fields}}}"#);
+    message(&mut e, s, NOW, &ticker("PF_XBTUSD", r#""markPrice":103"#));
+    assert_eq!(receipts(&mut e), [(btc, 1)], "the seeded last is a print");
+    message(&mut e, s, NOW, &ticker("PF_ETHUSD", r#""markPrice":51"#));
+    assert_eq!(receipts(&mut e), [(eth, 0)]);
+    for _ in 0..2 {
+        message(&mut e, s, NOW, &ticker("PF_ETHUSD", r#""last":52"#));
+        let rows = receipts(&mut e);
+        assert_eq!(rows.len(), 1, "an equal price is still a delivery");
+        assert_eq!((rows[0].0, rows[0].1 & 1), (eth, 1));
+    }
+    e.drain_actions().for_each(drop);
+    e.handle(
+        NOW,
+        Event::WsClosed {
+            socket: s,
+            code: 1006,
+        },
+    );
+    let timers: Vec<_> = e
+        .drain_actions()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((timer, at_ms)),
+            _ => None,
+        })
+        .collect();
+    let mut socket = None;
+    for (timer, at) in timers {
+        e.handle(at, Event::TimerFired { timer });
+        socket = socket.or(e.drain_actions().find_map(|a| match a {
+            Action::WsConnect { socket, .. } => Some(socket),
+            _ => None,
+        }));
+    }
+    let s = socket.expect("reconnects");
+    e.handle(NOW, Event::WsOpened { socket: s });
+    receipts(&mut e);
+    message(&mut e, s, NOW, &ticker("PF_ETHUSD", r#""markPrice":53"#));
+    assert_eq!(
+        receipts(&mut e),
+        [(eth, 0)],
+        "the print is from before the reconnect"
+    );
+}
