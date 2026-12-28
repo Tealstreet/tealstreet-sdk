@@ -445,6 +445,7 @@ describe('Rust worker engine ownership', () => {
     const oldFrameCallback = original.onFrame!;
     worker.handlePayload({ op: 'ui:state', data: { activeSymbols: ['BTCUSDT'] } });
     worker.handlePayload({ op: 'ui:state', data: { tickerInterest: ['BTCUSDT'] } });
+    worker.handlePayload({ op: 'ui:state', data: { tickerReceipts: ['BTCUSDT'] } });
     worker.handlePayload({
       op: 'ui:state',
       data: { optionInterest: { viewId: 'chain-a', symbols: ['BTC-25DEC26-100000-C-USDT'] } },
@@ -499,6 +500,7 @@ describe('Rust worker engine ownership', () => {
     expect(worker.store.balance.total).toBe(10);
     expect(worker.exchange?.getActiveTickerSymbols()).toContain('BTCUSDT');
     expect((worker.exchange as RustEngineExchange).getTickerInterest()).toEqual(['BTCUSDT', 'ETHUSDT']);
+    expect((worker.exchange as RustEngineExchange).getTickerReceipts()).toEqual(['BTCUSDT']);
     expect(
       (worker.exchange as RustEngineExchange).getOptionInterest(),
       'every open chain view survives, not only the latest, and a closed one stays closed',

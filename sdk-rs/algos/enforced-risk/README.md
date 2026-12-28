@@ -69,6 +69,13 @@ whether the position holds a lot, it counts beside it: twice puts the stop too n
   filled when the host first saw it, and anything after a gap in the private feed. A venue `fill_event_units` does not
   list is followed by its rows alone. A move or fill still unmatched 15 s after the last change is dropped from the
   match, never credited; a fill of an order that has left the list stops counting then.
+  **An out-of-date positions list settles nothing (TEAL-1099)**, though it still reads complete and however long it
+  lasts: no 15 s, no credit, no known start. What an order filled keeps counting when it leaves the list, and
+  `count_may_be_low` holds every side. Its unfilled part counts too, on its last terms: it may have filled unheard,
+  and a row that reads cancelled does not say what filled. The first current list proves what showed before it was asked for.
+  Each leg ends its own wait: a row proves it, complete list or not; a missing row only on a complete list, or once the
+  exchange's own answer says flat (`ask_due`, `note_read`).
+  A list goes out of date with no row changed, and `observe` has to see that too (`out_of_date`).
   **While a lot stopped counting that the position has not moved by since it showed, the count may be low**
   (`count_may_be_low`): the side's stop may move nearer, never farther, until the position moves by it, the other
   order's fill comes, a read asked for after it lands, or the side closes. Time never ends that. The resident asks the
@@ -78,6 +85,17 @@ whether the position holds a lot, it counts beside it: twice puts the stop too n
   the store proves (`reserve_from_proven`), and its Auto SL reads the same ledger. It holds a loosening more simply than
   the web and the box: any fill it hears holds it until the position moves by it, a read asked for after it lands, or the
   leg is flat (`unprovenFills` in the maintainer's view). That can hold a stop a second or two longer, never less.
+  A list a stream gap may have outdated (`TradeRead::positions_stale`) proves no size, zero or not (`proven_legs`,
+  TEAL-1180): it opens no journal and releases nothing. `cli_ledger` holds the rest of the box's out-of-date rules over
+  reservations (TEAL-1099): a gap forgets every journal's starting position, an opening row that leaves in it is reserved
+  for its unfilled part, and the first current list settles each leg it shows by itself, proving only what was heard before.
+  The host names the held sends (`CliLedger::held`), and a refusal or a cut they cause says so (`messages::counts_held`).
+
+An order and its fill must also be on the same ledger leg, or each counts beside the position (TEAL-1266). `is_hedged_trade`
+is the one rule for both (web `isHedgedTrade`): a listed hedge row, else the leg the ledger holds on the symbol, else a listed
+one-way row, else the mode the account reports (`TradeRead::account_hedged`). The gate and the CLI's live book call it, and
+the CLI asks it for a fill's leg through the `isHedgedTrade` op. The resident reserves on a fresh ledger and books no fill on
+a leg, so it reports no account mode.
 
 ## Parity: the TypeScript is the oracle
 
@@ -240,6 +258,19 @@ of one: all must show, their sum is compared, and they count as one when the sid
 cancels only on a current order list (`replacement_covers`). `web.lateReplacement` draws all of this: rows that land late, in parts,
 too small or never, and cancels often refused.
 
+**On Hyperliquid one whole-position stop takes the place of all Auto SL's own sized ones** (`gathers_own_stops`, TEAL-1205, the
+web's `gathersOwnStops`): each buy brings its own stop, and moving them one by one took many writes. A stop that has to move is
+replaced by one of size 0; while that one is on its way, or was never shown, no other old stop sends its own (`gathering_for`).
+Once a current list shows it, the stop it was placed for and every other own sized stop it covers at least as tightly go in one
+cancel (`gathered_with`). Never cancelled: the trader's stops; any sized one while an opening of the side is sent and not known
+to have filled (`Adds`), as its own stop may be listed first; and a nearer one inside the 15 s hold, or while
+the side may not be loosened (`loosens_none`, `count_may_be_low`, `may_gather`). While the positions list is out of date only
+the replaced stop goes; the others wait for a current one (TEAL-1099). An algo's
+rest does not count as an add, or a TWAP would hold them all. A stop already at the right price is not replaced to change its
+kind. A refused or unknown placement changes nothing. `web.gatheredStops` draws several own stops beside buys on their way;
+`web.repeatedAdds` plays the nine rounds the web pins, then drawn ones, against a simulated venue with late lists and answers. Its
+oracle throws if the web itself leaves the side bare, cancels early, or does not end on one whole stop at the max loss.
+
 A move the venue accepted and that never shows is told as well (TEAL-1080): 15 s after the side's stop is first seen past the auto
 price with nothing left to send (`Event::CheckPastLossAfter`), it warns `auto_stop_past` and retries like a failed move.
 
@@ -275,7 +306,7 @@ TS hosts run the crate through the combined wasm engine (`sdk-rs/hosts/wasm`,
 feature `enforced-risk`): `enforcedRiskCall(op, input)` is `js::call`, and the
 `AutoStopMaintainer` class wraps `js::maintainer::Maintainer`. Every parity family is
 an op by its own name; the host ops (`cliAdmitOrder`, `cliAlgoStart`,
-`cliGovernedAccount`, `reservationOp`, `legPositions`, `isWorkingOpeningRow`,
+`cliGovernedAccount`, `reservationOp`, `legPositions`, `isHedgedTrade`, `isWorkingOpeningRow`,
 `withEnforcedRiskDefaults`, `tagAutoStopClientOrderId`) and the maintainer's methods
 are documented in `sdk-rs/hosts/wasm/js/engine.d.mts`. Non-finite numbers travel as
 `{"$f": …}` both ways. The adapters live here so they are tested natively
@@ -432,7 +463,20 @@ private connection is up and down, and started over once by an outage that long 
 steady minute. The host tells the connection with `note_connection`; without it the wait runs on the
 clock alone. A host that runs no round on every frame runs one when the wait ends
 (`stale_orders_wait_ends`). It never holds BloFin's `102114` over to the next trade: that refusal ends with
-its position, once a complete positions list shows the side closed, however old the order list is (TEAL-1011).
+its position, once the positions prove the side closed, however old the order list is (TEAL-1011): a complete list
+without it, or a row for it at zero, complete or not. The next trade's own refusal then starts with no delay built up.
+Nor does a stop that was sent and never listed: its 10 s wait (`WHOLE_PENDING_MS`) ends with the position it was sent
+for, on the same proof (`end_closed_waits`; web: `endClosedWaits`). A stop sent for an entry is still waited for,
+because its side is flat all along. A side merely missing from an incomplete positions list ends neither hold; a web
+without tealstreet-next #12532 drops BloFin's there.
+
+**Two things have the orders read at once, whatever else reads them (TEAL-1011):** a trade that begins on an out-of-date
+order list, where the stop shown may be the last trade's, and BloFin's `102114`, which says a stop rests. A host that
+reads orders (`reading_before_first_stop`) gets an `Event::ReadOrders`: 3 at most, 3 s apart, under one `read`, until a
+list read since shows (`ask_wanted_orders`; web: `askWantedOrders`). The stop shown still counts until then.
+An entry price that keeps moving never starts the 3 asks over: only a current list or a proven close does.
+Each refusal may ask 3 times of its own; the refusal's backoff spaces them. A read that is covered, or that the venue
+cannot prove, ends the asking early.
 
 ### A closed trade's max loss
 

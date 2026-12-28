@@ -162,6 +162,7 @@ import { parseLighterApiKeyIndex } from '../lighter/lighter.utils';
 import { BROKER_ID as OKX_BROKER_ID } from '../okx/okx.types';
 import { BROKER_ID as PHEMEX_BROKER_ID } from '../phemex/phemex.types';
 import { txflowClientOrderIdRule } from '../txflow/txflow.client-id';
+import { createAwakeClock } from './awakeClock';
 import { captureAccountData } from './accountDataGate';
 import { AlgoControlWatch, tabSeenEnds } from './algoControlWatch';
 import { mapAsterDEXSignerSetup } from './asterdexSignerSetup';
@@ -403,13 +404,15 @@ const synchronizedEngineTransport = (noteClockJump: (now: number, utc: number) =
   // suspend. Clock reads record a correction and defer resync; EngineHost
   // applies protocol time outside the physical HTTP handoff.
   const origin = virtualClock.getCurrentTimeMs();
-  const started = performance.now();
+  const clock = createAwakeClock();
+  const started = clock.now();
   let sampledMonotonic = started;
   let sampledWall = Date.now();
   return {
     ...nativeTransport(),
+    awaitAnswer: clock.awaitAnswer,
     now: () => {
-      const monotonic = performance.now();
+      const monotonic = clock.now();
       const wall = Date.now();
       const now = origin + (monotonic - started);
       if (Number.isFinite(monotonic) && Number.isFinite(wall)) {
@@ -845,6 +848,7 @@ export class RustEngineExchange extends BaseExchange {
   /** Under `'all'`, the symbols that need a live price. */
   private visibleTickers: readonly string[] = [];
   private accountTickers: readonly string[] = [];
+  private receiptTickers: readonly string[] = [];
   private stopAccountTickers?: () => void;
   /** The held and working options last named to the shared public feed. */
   private sharedHeldOptions: readonly string[] = [];
@@ -1577,6 +1581,25 @@ export class RustEngineExchange extends BaseExchange {
     return true;
   };
 
+  /**
+   * Reports every delivery of these tickers, equal prices included, to
+   * `store.subscribeTickerReceipts`, and keeps them streaming whatever else is named.
+   * An account on a shared public feed, or a hosted one, has no receipts yet: the engine says so
+   * with an `engine-event` of code `ticker_receipts.unsupported`. No receipt means no price.
+   */
+  setTickerReceipts = (symbols: readonly string[]) => {
+    const next = [...new Set(symbols.filter((symbol) => typeof symbol === 'string' && symbol.trim()))].sort();
+    if (this.isWorkerMirror) this.emitter.emit('ui:state', { tickerReceipts: next });
+    if (sameSymbols(this.receiptTickers, next)) return;
+    this.receiptTickers = next;
+    this.subscriptionCommand({ op: 'setTickerReceipts', symbols: next });
+    if (this.getActiveTickerSymbols().length) this.updateTickerSymbols();
+    this.sendTickerInterest();
+  };
+
+  /** What `setTickerReceipts` last named. */
+  getTickerReceipts = (): readonly string[] => this.receiptTickers;
+
   /** What `setTickerInterest` last named; undefined while every ticker streams by default. */
   getTickerInterest = (): readonly string[] | 'all' | undefined => this.declaredTickers;
 
@@ -1584,7 +1607,7 @@ export class RustEngineExchange extends BaseExchange {
     if (this.declaredTickers === undefined || this.helperCapabilities.tickerInterest !== true) return;
     const all = this.declaredTickers === 'all';
     const named = this.declaredTickers === 'all' ? this.visibleTickers : this.declaredTickers;
-    const symbols = [...new Set([...named, ...this.accountTickers])];
+    const symbols = [...new Set([...named, ...this.accountTickers, ...this.receiptTickers])];
     this.subscriptionCommand({ op: 'setTickerInterest', symbols, ...(all && { all }) });
   }
 
@@ -1613,6 +1636,10 @@ export class RustEngineExchange extends BaseExchange {
   private activeTickers(): string[] {
     const symbols = new Set(this.getActiveTickerSymbols());
     for (const window of this.optionViews.values()) for (const symbol of window) symbols.add(symbol);
+    // A set naming only options still means every other ticker, so a receipt must not narrow it.
+    const markets = this.store.marketsBySymbol;
+    if ([...symbols].some((symbol) => !markets[symbol]?.option))
+      for (const symbol of this.receiptTickers) symbols.add(symbol);
     return [...symbols];
   }
 
@@ -3164,6 +3191,7 @@ export class RustEngineExchange extends BaseExchange {
     if (this.isDisposed || !this.host) throw new Error('Exchange disposed during startup');
     this.updateTickerSymbols();
     this.sendTickerInterest();
+    if (this.receiptTickers.length) this.subscriptionCommand({ op: 'setTickerReceipts', symbols: this.receiptTickers });
     if (this.engineFailure) throw this.engineFailure;
     // Books, candles and fills go out at the venue's book cadence, the rest
     // at the store's, matching what the TS worker posts today.

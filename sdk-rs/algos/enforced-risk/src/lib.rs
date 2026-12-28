@@ -4,6 +4,7 @@
 
 pub mod attached_legs;
 pub mod cli_gate;
+pub mod cli_ledger;
 pub mod core;
 pub mod currency;
 pub mod host;
