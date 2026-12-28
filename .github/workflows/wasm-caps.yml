@@ -1,6 +1,6 @@
 # Generated WASM caps (rule 17). After each master Rust SDK run, measure every
 # sealed family artifact and the combined package of that run and raise any cap
-# whose reserve fell under 128 KiB: cap = max(cap, ceil((measured + 128 KiB) / KiB)).
+# with under 32 KiB left to ceil((measured + 128 KiB) / KiB); above that it proposes nothing.
 # Caps are never lowered. Since 2026-11-19 a master family over its cap stays red
 # and uploads no artifact, so this bot only restores reserve and never absorbs an
 # overrun; only a PR that CI fails for exceeding a cap raises it, in a separate commit with a
@@ -90,7 +90,7 @@ jobs:
       - name: Push raised caps to the bot branch
         run: |
           if git diff --quiet -- sdk-rs/harness/wasm-caps.json; then
-            echo "Every measured module keeps its rule-17 reserve; \`$BOT_BRANCH\` unchanged." >> "$GITHUB_STEP_SUMMARY"
+            echo "Every measured module has at least its rule-17 floor left; \`$BOT_BRANCH\` unchanged." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           git config user.name 'github-actions[bot]'

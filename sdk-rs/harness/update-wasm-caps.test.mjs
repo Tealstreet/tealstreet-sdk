@@ -14,7 +14,7 @@ const RUN = '123';
 const current = () => readWasmCaps(readFileSync(WASM_CAPS_PATH, 'utf8'));
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-test('a measured module short of the reserve is raised to measured + 128 KiB, rounded up', () => {
+test('a measured module below the floor is raised to measured + 128 KiB, rounded up', () => {
   const caps = current();
   const measured = caps.families.okx - 5;
   const plan = planWasmCaps(caps, [{ name: 'okx', bytes: measured }]);
@@ -32,6 +32,16 @@ test('a smaller module never lowers its cap and leaves the file unchanged', () =
   assert.equal(plan.changed, false);
   assert.deepEqual(plan.caps, caps);
   assert.ok(plan.rows.every((row) => row.after === row.before && row.target < row.before));
+});
+
+test('a module with 32 KiB or more left keeps its cap, and one byte less restores the full reserve', () => {
+  const caps = current();
+  const at = (left) => planWasmCaps(caps, [{ name: 'okx', bytes: caps.families.okx - left }, { name: 'combined', bytes: caps.combined - left }]);
+  for (const left of [128 * KiB - 1, 60 * KiB, 32 * KiB]) assert.equal(at(left).changed, false, `${left} B left`);
+  const raised = at(32 * KiB - 1);
+  assert.equal(raised.caps.families.okx, caps.families.okx + 97 * KiB);
+  assert.equal(raised.caps.combined, caps.combined + 97 * KiB);
+  assert.ok(raised.rows.every((row) => row.reserve >= 128 * KiB));
 });
 
 test('the combined package follows the same rule', () => {

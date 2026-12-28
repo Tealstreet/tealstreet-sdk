@@ -124,7 +124,7 @@ recurring merge conflict.
   `artifact-census.json` `budgetVenues`), non-KiB values and any reserve other
   than 128 KiB. `wasm-budget.mjs` holds only the mechanism.
 - **PRs fail only on the byte ceiling** (`wasmBudgetError`: measured > current
-  cap). A reserve under 128 KiB is a `::warning::` and step-summary line
+  cap). Under 32 KiB left is a `::warning::` and step-summary line
   (`wasmReserveWarning`), never a failure, and the bot restores it.
 - **Over-cap uploads are PR-only (rule-17 owner, 2026-11-19).** On a PR a
   successfully sealed family stays downloadable after a failed byte ceiling or
@@ -147,7 +147,8 @@ recurring merge conflict.
   `update-wasm-caps.mjs`: every family seal is validated with the MEASURED tree's
   own `validateCiWasm` (its input list defines that run's fingerprint), the Node
   module must match its seal, size = max(web, Node), and
-  cap = max(cap, ceil((measured + 128 KiB) / KiB) KiB). Caps are never lowered;
+  a cap with under 32 KiB left becomes ceil((measured + 128 KiB) / KiB) KiB; with
+  more left it stays, so ordinary growth proposes nothing. Caps are never lowered;
   unmeasured families keep theirs; an unknown family refuses. Raised caps are
   pushed (lease-guarded, recreated from master, keeping raises it already
   carried) to the bot-owned branch `bot/wasm-caps` and written to the job
