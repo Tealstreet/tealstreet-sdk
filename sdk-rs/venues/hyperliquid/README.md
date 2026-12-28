@@ -25,6 +25,13 @@ its journal holds the applied cancel and the `notSent` replacement, and nothing
 is fenced. A native modify's lost order reads the same way when HL's words after
 its cancel are one of those documented place refusals (TEALSTREET-NEXT-F23).
 
+**Only a listed text proves a refusal** (`PLACE_REFUSALS` and `NATIVE_ERROR` in
+`trading/custody.rs`, tests `refusal_texts.rs`). A whole-position stop reads the same
+place list, under its Setting intent (`FULL_POSITION`), because HL refuses it in the
+same words as any order. "Order price cannot be more than N% away from the reference
+price" matches with any whole N. Every other text stays Unknown and is never resent;
+in an answer for several orders each row is judged on its own (TEAL-1325).
+
 A cancel answered "Order was never placed, already canceled, or filled" still
 continues to the replacement unfenced (TEAL-58), but HL cannot say whether the
 order filled. The amend's cancel row is `notSent` (rejected, HL's text), never an
