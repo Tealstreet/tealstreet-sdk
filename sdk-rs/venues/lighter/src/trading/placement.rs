@@ -352,7 +352,7 @@ fn refused(native: &str) -> VenueError {
 }
 /// The text fields a failed transaction's `event_info` has been seen to carry.
 #[derive(Deserialize)]
-struct EventInfo {
+struct EventInfo<'a> {
     #[serde(default)]
     ae: Option<String>,
     #[serde(default)]
@@ -364,17 +364,30 @@ struct EventInfo {
     #[serde(default)]
     reason: Option<String>,
     /// The order this transaction created, `i` its index: zero when it created none.
-    #[serde(default)]
-    to: serde_json::Value,
+    #[serde(default, borrow)]
+    to: Option<&'a serde_json::value::RawValue>,
     /// Its trade, `s` the size: zero when nothing filled.
-    #[serde(default)]
-    t: serde_json::Value,
+    #[serde(default, borrow)]
+    t: Option<&'a serde_json::value::RawValue>,
 }
-impl EventInfo {
+impl EventInfo<'_> {
+    /// Anything but a readable zero counts as made.
     fn made_an_order_or_fill(&self) -> bool {
-        let named =
-            |value: Option<&serde_json::Value>| value.is_some_and(|v| v.as_f64() != Some(0.0));
-        named(self.to.get("i")) || named(self.t.get("s"))
+        #[derive(Deserialize)]
+        struct Made {
+            #[serde(default)]
+            i: Option<Number>,
+            #[serde(default)]
+            s: Option<Number>,
+        }
+        [self.to, self.t].into_iter().flatten().any(|raw| {
+            serde_json::from_str::<Made>(raw.get()).map_or(true, |made| {
+                [made.i, made.s]
+                    .iter()
+                    .flatten()
+                    .any(|n| n.integer() != Some(0))
+            })
+        })
     }
 }
 /// What an executed transaction could not do, from `ae`, which is empty when the action worked.
@@ -430,7 +443,7 @@ fn action_error(ae: &str) -> Option<ActionError> {
         acted: false,
     })
 }
-fn event_info(reply: &TxReply) -> Option<EventInfo> {
+fn event_info(reply: &TxReply) -> Option<EventInfo<'_>> {
     serde_json::from_str(&reply.event_info).ok()
 }
 fn execution_error(reply: &TxReply) -> Option<ActionError> {
