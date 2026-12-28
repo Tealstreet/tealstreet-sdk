@@ -18,7 +18,10 @@ import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { tradfiPreflightMessage } from '@tealstreet/safe-cex/src/instrument-class/describe';
 import { classifyMarket } from '@tealstreet/safe-cex/src/instrument-class/resolve';
 import { attachesStopOnResting } from '@tealstreet/script-api-core/src/order/enforcedRiskPlannedStopVenues';
-import { provesFills, publishesLastTrade } from '@tealstreet/script-api-core/src/order/spikeTriggers/accountView';
+import {
+  exchangeProvesFills,
+  publishesLastTrade,
+} from '@tealstreet/script-api-core/src/order/spikeTriggers/accountView';
 import { stopStartsOnlyWhenWhole } from '@tealstreet/script-api-core/src/order/spikeTriggers/filledPartStop';
 import {
   armSpikeRule,
@@ -99,7 +102,7 @@ const factsOf = (name: string, symbol: string, exchange: ExchangeLike | null | u
     stopsRestingEntries: attachesStopOnResting(venue, false),
     stopStartsWhenWhole: stopStartsOnlyWhenWhole(venue),
     publishesLastTrade: publishesLastTrade(venue),
-    provesFills: provesFills(exchange),
+    provesFills: exchangeProvesFills(exchange),
     autoStopOn: Boolean(
       exchange &&
       market &&

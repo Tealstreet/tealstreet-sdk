@@ -2,7 +2,7 @@ import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import type { SpikeEngine } from './engine';
 import type { SpikeHost, SpikeHostDeps, SpikePriceReceipt } from './host';
 
-import { needsTradeStream, provesFills } from './accountView';
+import { exchangeProvesFills, needsTradeStream } from './accountView';
 import { createSpikeHost } from './host';
 
 export const SPIKE_RESTART_MS = 5_000;
@@ -118,7 +118,7 @@ export const runSpikeAccount = ({
       host = createSpikeHost({
         ...deps,
         engine,
-        provesFills: () => provesFills(exchange),
+        provesFills: () => exchangeProvesFills(exchange),
         watch,
         now: () => performance.now(),
         wallNow: () => Date.now(),

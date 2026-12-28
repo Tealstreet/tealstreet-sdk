@@ -39,6 +39,7 @@ import { runSpikeCommand, spikeCommandWrites } from './commands';
 
 const exchange = {
   name: 'bybit',
+  engineCapabilities: { fillHistory: true },
   store: {
     markets: [
       { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.1 } },
@@ -91,13 +92,28 @@ describe('spike add', () => {
   });
 
   it('allows one action where the exchange cannot confirm fills', async () => {
-    Object.assign(exchange, { capabilities: { fillHistory: false } });
+    Object.assign(exchange, { engineCapabilities: { fillHistory: false } });
     try {
       expect((await run(`${ADD} then close 100%`)).text).toContain('only one action');
       expect(server.saves).toBe(0);
       expect((await run(ADD)).ok).toBe(true);
     } finally {
-      Object.assign(exchange, { capabilities: undefined });
+      Object.assign(exchange, { engineCapabilities: { fillHistory: true } });
+    }
+  });
+
+  it('saves and arms several actions only once the exchange has loaded, and says so', async () => {
+    await run(`${ADD} then close 100%`);
+    const { id, updatedAt } = stored()[0];
+    const saves = server.saves;
+    Object.assign(exchange, { engineCapabilities: undefined });
+    try {
+      for (const typed of [`${ADD} then close 100%`, `arm ${(id as string).slice(0, 8)}`])
+        expect(await run(typed)).toMatchObject({ ok: false, text: expect.stringContaining('Connecting to exchange') });
+      expect([server.saves, stored()[0].updatedAt]).toEqual([saves, updatedAt]);
+      expect((await run(ADD)).ok).toBe(true);
+    } finally {
+      Object.assign(exchange, { engineCapabilities: { fillHistory: true } });
     }
   });
 
@@ -105,13 +121,13 @@ describe('spike add', () => {
     await run(`${ADD} then close 100%`);
     await run(`arm ${(stored()[0].id as string).slice(0, 8)}`);
     expect((await run('')).text).not.toContain('not running');
-    Object.assign(exchange, { capabilities: { fillHistory: false } });
+    Object.assign(exchange, { engineCapabilities: { fillHistory: false } });
     try {
       expect((await run('')).text).toContain(
         'not running. This exchange can’t confirm order fills, so a rule here can have only one action. Keep one, or make a separate rule for each.',
       );
     } finally {
-      Object.assign(exchange, { capabilities: undefined });
+      Object.assign(exchange, { engineCapabilities: { fillHistory: true } });
     }
     server.rules = stored().map((rule) => ({ ...rule, account: 'away' }));
     expect((await run('')).text).toContain('away is not connected here to check');
