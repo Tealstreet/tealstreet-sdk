@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "reserveBytes": 10240,
-  "combined": 23047168,
+  "combined": 23083008,
   "families": {
     "apexomni": 2472960,
     "asterdex": 2677760,

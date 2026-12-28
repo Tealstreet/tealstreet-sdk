@@ -670,6 +670,24 @@ fn read_book(scene: &CliScene, governed: &Governed, ledger: &CliLedger, at: f64)
     )
 }
 
+/// The book with rows the store no longer lists, their sizes native: reserved from it, each counts on its own terms.
+fn with_unlisted(book: &Book, rows: Vec<Rc<Order>>) -> Book {
+    let mut listed = book.clone();
+    if rows.is_empty() {
+        return listed;
+    }
+    listed.orders.extend(rows.iter().cloned());
+    let native_remaining = Rc::clone(&book.native_remaining);
+    listed.native_remaining = Rc::new(move |order: &Rc<Order>| {
+        if rows.iter().any(|row| Rc::ptr_eq(row, order)) {
+            order.remaining
+        } else {
+            native_remaining(order)
+        }
+    });
+    listed
+}
+
 /// The book of a host that knows only the account's store and its running algos: the
 /// resident's Auto SL maintainer's (TEAL-835). Every resting opening order is reserved on a fresh
 /// ledger stamped `at`. What a row shows filled counts beside the position but for the part
@@ -732,7 +750,8 @@ fn reserved_book(
     );
     let hedged = is_hedged(&base);
     let options = RestingOptions { at, hedged };
-    let mut state = reserve_resting_entries(state, &base, account, symbol, &options);
+    let listed = with_unlisted(&base, landed.map_or_else(Vec::new, |l| l.unlisted(symbol)));
+    let mut state = reserve_resting_entries(state, &listed, account, symbol, &options);
     if let Some(landed) = landed {
         for send in &mut state.sends {
             let held: f64 = send
