@@ -112,9 +112,12 @@ nothing to reduce (no position, or one on the other side; only the first gets `R
 empty when the action worked, and such a transaction used its nonce.
 **Any other `ae` refuses nothing by itself**: part of a market or IOC order may have filled first, and
 a resend would double it. It takes an `accountOrders` read that starts after the executed transaction
-was seen, asks for that order, and lists no row. A transaction that names an order (`to.i`) or a fill
-(`t.s`) is never refused for a missing row: Lighter's servers can lag each other. Without that read the
-outcome stays Unknown.
+was seen, asks for that order, and lists no row; and because Lighter's servers can lag each other, the
+transaction itself must say it made nothing: `to.i` (its order) and `t.s` (its trade) both there and
+both 0. The same two zeros are needed for `21738`. Otherwise the outcome stays Unknown.
+**A missing or unreadable field never proves anything here.** A read without its `orders` list, or with
+a row that does not say whose it is, shows no order missing. An ended row refuses only with a readable
+`filled_base_amount` of 0.
 While a read fails or shows nothing, a stop or take-profit the account's own orders already list
 under its client index counts as placed. A listed limit order does not: Lighter can still refuse it.
 Reads back off 250 ms to 2 s. One still unanswered after 4 seconds is joined by a second, so a read
@@ -134,7 +137,8 @@ refuses for margin is queued, then fails at execution and leaves the order
 unchanged. The ACK records an engine pending receipt (the engine allows one for
 an Amend intent as well as a Place) and parks the Plan under the same 10-second
 bound while `tx?by=hash` proves it. An executed transaction (status 2-5) completes
-the amend unless its `ae` carries an error. An `ae` of `21700` or a failed transaction (status 0)
+the amend only when its `ae` is there and blank, as Lighter sends it for every edit that worked, one
+that fills at once included (recorded live 2026-12-28). An `ae` of `21700` or a failed transaction (status 0)
 refuses it `Rejected`, "Lighter order not
 changed: <venue text>"; anything else is Unknown by the bound. Guarded
 protective modifies keep their own proofs.

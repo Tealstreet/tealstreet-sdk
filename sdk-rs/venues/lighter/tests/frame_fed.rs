@@ -802,7 +802,7 @@ fn a_frame_fed_proven_modify_leaves_the_row_to_its_source() {
         &mut e,
         &tx,
         200,
-        r#"{"code":200,"hash":"0xmodify","status":2,"transaction_time":1796213362254877}"#,
+        r#"{"code":200,"hash":"0xmodify","status":2,"event_info":"{\"ae\":\"\"}","transaction_time":1796213362254877}"#,
     );
     let out = run(&mut e, &mut timers, NOW);
     assert!(terminal(&out, 79).is_some(), "{out:?}");

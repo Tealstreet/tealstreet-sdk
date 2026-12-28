@@ -40,7 +40,7 @@ pub(super) struct Proof {
     executed_at: Option<f64>,
     /// Placements whose executed transaction reports an error, with its words and the
     /// number of reads sent by then: only a later `accountOrders` read can say nothing filled.
-    errored: HashMap<String, (u64, String)>,
+    errored: HashMap<String, (u64, Refusal)>,
 }
 /// The stored row a proven plain limit modify leaves (TEAL-219).
 pub(super) struct ModifyTarget {
@@ -74,8 +74,21 @@ impl Shape {
 #[derive(Clone)]
 enum Verdict {
     Live,
-    /// The native reason: an order status or a failed transaction's text.
-    Refused(String),
+    Refused(Refusal),
+}
+/// Lighter's reason: an order status, or a transaction's words and its code when it gives one.
+#[derive(Clone)]
+struct Refusal {
+    native: String,
+    code: Option<u64>,
+}
+impl Refusal {
+    fn status(native: &str) -> Self {
+        Self {
+            native: native.into(),
+            code: None,
+        }
+    }
 }
 pub enum ProofRead {
     /// The client order indexes it asks for.
@@ -181,8 +194,9 @@ impl Proof {
 struct OrdersReply {
     #[serde(default)]
     code: Option<Number>,
+    /// A reply without the list says nothing about the orders missing from it.
     #[serde(default)]
-    orders: Vec<OrderRow>,
+    orders: Option<Vec<OrderRow>>,
 }
 #[derive(Deserialize)]
 struct OrderRow {
@@ -223,6 +237,12 @@ impl Amount {
             Self::Number(n) => *n > 0.0,
         }
     }
+    fn zero(&self) -> bool {
+        match self {
+            Self::Text(text) => text.parse() == Ok(0.0),
+            Self::Number(n) => *n == 0.0,
+        }
+    }
 }
 #[derive(Deserialize)]
 struct TxReply {
@@ -242,12 +262,10 @@ struct TxReply {
 
 /// Refused through the engine's one reduce-only reason, not the words below.
 const REDUCE_ONLY_STATUS: &str = "canceled-reduce-only";
-/// Lighter's words for a reduce-only order with nothing on that side to reduce.
-const NOTHING_TO_REDUCE: &str = "invalid reduce only direction";
-const NOTHING_TO_REDUCE_CODE: u64 = 21738;
-/// Its words for an edit of an order that has already filled or been cancelled.
-const ORDER_ENDED: &str = "invalid order index";
-const ORDER_ENDED_CODE: u64 = 21700;
+/// "invalid reduce only direction": a reduce-only order with nothing on that side to reduce.
+const NOTHING_TO_REDUCE: u64 = 21738;
+/// "invalid order index": an edit of an order that has already filled or been cancelled.
+const ORDER_ENDED: u64 = 21700;
 /// Keeps its words below, which then end with the engine's post-only reason.
 const POST_ONLY_STATUS: &str = "canceled-post-only";
 /// Native order statuses that refuse an order before it ever rests or fills.
@@ -291,8 +309,13 @@ fn verdict(row: &OrderRow, shape: Shape) -> Option<Verdict> {
         return Some(Verdict::Live);
     }
     let status = row.status.as_str();
+    // A row that does not say how much filled cannot say that nothing did.
+    let refused = || {
+        let unfilled = row.filled_base_amount.as_ref().is_some_and(Amount::zero);
+        unfilled.then(|| Verdict::Refused(Refusal::status(status)))
+    };
     if refusal_text(status).is_some() {
-        return Some(Verdict::Refused(status.into()));
+        return refused();
     }
     let later_cancel = matches!(
         status,
@@ -307,7 +330,7 @@ fn verdict(row: &OrderRow, shape: Shape) -> Option<Verdict> {
         "open" | "filled" => Some(Verdict::Live),
         "pending" if shape.trigger => Some(Verdict::Live),
         // An unfilled market/IOC order that ended had no effect at all.
-        _ if later_cancel && shape.immediate => Some(Verdict::Refused(status.into())),
+        _ if later_cancel && shape.immediate => refused(),
         // A resting order the venue accepted and something later cancelled.
         _ if later_cancel => Some(Verdict::Live),
         _ => None,
@@ -328,14 +351,17 @@ pub(crate) fn leg_decision(
     let nested = serde_json::from_str::<Nested<'_>>(raw.get()).ok()?;
     let row = serde_json::from_str::<OrderRow>(nested.order.unwrap_or(raw).get()).ok()?;
     match verdict(&row, shape)? {
-        Verdict::Live if row.status == "canceled-child" => Some(Err(refused("canceled-child"))),
+        Verdict::Live if row.status == "canceled-child" => {
+            Some(Err(refused(&Refusal::status("canceled-child"))))
+        }
         Verdict::Live => Some(Ok(())),
-        Verdict::Refused(native) => Some(Err(refused(&native))),
+        Verdict::Refused(refusal) => Some(Err(refused(&refusal))),
     }
 }
 /// A refused placement in the user's words.
-fn refused(native: &str) -> VenueError {
-    if matches!(native, REDUCE_ONLY_STATUS | NOTHING_TO_REDUCE) {
+fn refused(refusal: &Refusal) -> VenueError {
+    let native = refusal.native.as_str();
+    if native == REDUCE_ONLY_STATUS || refusal.code == Some(NOTHING_TO_REDUCE) {
         return VenueError::reduce_only_refused(native);
     }
     let message = format!(
@@ -371,48 +397,42 @@ struct EventInfo<'a> {
     t: Option<&'a serde_json::value::RawValue>,
 }
 impl EventInfo<'_> {
-    /// Anything but a readable zero counts as made.
-    fn made_an_order_or_fill(&self) -> bool {
+    /// Only two readable zeros say that the transaction made no order and no fill.
+    fn made_nothing(&self) -> bool {
         #[derive(Deserialize)]
-        struct Made {
-            #[serde(default)]
-            i: Option<Number>,
-            #[serde(default)]
-            s: Option<Number>,
+        struct Order {
+            i: Number,
         }
-        [self.to, self.t].into_iter().flatten().any(|raw| {
-            serde_json::from_str::<Made>(raw.get()).map_or(true, |made| {
-                [made.i, made.s]
-                    .iter()
-                    .flatten()
-                    .any(|n| n.integer() != Some(0))
-            })
-        })
+        #[derive(Deserialize)]
+        struct Trade {
+            s: Number,
+        }
+        let order = self.to.map(|raw| serde_json::from_str::<Order>(raw.get()));
+        let trade = self.t.map(|raw| serde_json::from_str::<Trade>(raw.get()));
+        matches!((order, trade), (Some(Ok(order)), Some(Ok(trade)))
+            if order.i.integer() == Some(0) && trade.s.integer() == Some(0))
     }
 }
-/// What an executed transaction could not do, from `ae`, which is empty when the action worked.
-struct ActionError {
-    code: Option<u64>,
-    text: String,
-    /// The transaction names an order or a fill, so a read that misses the row is only behind.
-    acted: bool,
+/// What an executed transaction says about its action. A missing or unreadable `ae` says nothing.
+enum Effect {
+    Worked,
+    Failed {
+        refusal: Refusal,
+        made_nothing: bool,
+    },
 }
-impl ActionError {
-    /// The two answers recorded live for an action that did nothing at all: a stop with nothing to
-    /// reduce, and an edit of an order that has ended. Any other error may follow a partial fill.
-    fn changed_nothing(&self, modify: bool, stop: bool) -> bool {
-        if self.acted && !modify {
-            return false;
-        }
-        match self.code {
-            Some(NOTHING_TO_REDUCE_CODE) => stop && !modify,
-            Some(ORDER_ENDED_CODE) => modify,
-            _ => false,
-        }
+/// The two answers recorded live for an action that did nothing at all: a stop with nothing to
+/// reduce, and an edit of an order that has ended. Any other error may follow a partial fill.
+fn changed_nothing(code: Option<u64>, made_nothing: bool, modify: bool, stop: bool) -> bool {
+    match code {
+        Some(NOTHING_TO_REDUCE) => stop && !modify && made_nothing,
+        // An edit's event has no `to` or `t`, and an order that has ended cannot fill.
+        Some(ORDER_ENDED) => modify,
+        _ => false,
     }
 }
 /// `ae` is plain text, or a JSON text with a code.
-fn action_error(ae: &str) -> Option<ActionError> {
+fn action_error(ae: &str) -> Option<Refusal> {
     #[derive(Deserialize)]
     struct Coded {
         #[serde(default)]
@@ -437,41 +457,44 @@ fn action_error(ae: &str) -> Option<ActionError> {
         Err(_) if matches!(ae.trim(), "null" | "0") => return None,
         Err(_) => (None, ae.trim().to_owned()),
     };
-    (!text.is_empty()).then(|| ActionError {
+    (!text.is_empty()).then(|| Refusal {
+        native: bounded(&text),
         code,
-        text: bounded(&text),
-        acted: false,
     })
 }
 fn event_info(reply: &TxReply) -> Option<EventInfo<'_>> {
     serde_json::from_str(&reply.event_info).ok()
 }
-fn execution_error(reply: &TxReply) -> Option<ActionError> {
+fn effect(reply: &TxReply) -> Option<Effect> {
     let info = event_info(reply)?;
-    let error = action_error(info.ae.as_deref()?)?;
-    Some(ActionError {
-        acted: info.made_an_order_or_fill(),
-        ..error
+    let ae = info.ae.as_deref()?;
+    if ae.trim().is_empty() {
+        return Some(Effect::Worked);
+    }
+    Some(Effect::Failed {
+        refusal: action_error(ae)?,
+        made_nothing: info.made_nothing(),
     })
 }
 /// A failed transaction's bounded native text; `event_info` has no schema.
-fn tx_reason(reply: &TxReply) -> String {
-    let text = event_info(reply)
+fn tx_reason(reply: &TxReply) -> Refusal {
+    let info = event_info(reply);
+    if let Some(refusal) = info
+        .as_ref()
+        .and_then(|info| action_error(info.ae.as_deref()?))
+    {
+        return refusal;
+    }
+    let text = info
         .and_then(|info| {
-            [
-                info.ae.as_deref().and_then(action_error).map(|e| e.text),
-                info.error,
-                info.err,
-                info.message,
-                info.reason,
-            ]
-            .into_iter()
-            .flatten()
-            .find(|text| !text.is_empty())
+            [info.error, info.err, info.message, info.reason]
+                .into_iter()
+                .flatten()
+                .find(|text| !text.is_empty())
         })
         .or_else(|| (!reply.message.is_empty()).then(|| reply.message.clone()))
         .unwrap_or_else(|| "transaction failed".into());
-    bounded(&text)
+    Refusal::status(&bounded(&text))
 }
 fn bounded(text: &str) -> String {
     let mut end = text.len().min(REASON_BYTES);
@@ -677,8 +700,12 @@ impl Lighter {
                     .ok()
                     .filter(|r| ok && r.code.as_ref().and_then(Number::integer) == Some(200));
                 let mut seen = HashSet::new();
-                for row in reply.iter().flat_map(|r| &r.orders) {
+                let rows = reply.as_ref().and_then(|r| r.orders.as_ref());
+                // Without the list, or with a row that does not say whose it is, no order is missing.
+                let mut complete = rows.is_some();
+                for row in rows.into_iter().flatten() {
                     let Some(id) = row.client_order_index.as_ref().and_then(Number::integer) else {
+                        complete = false;
                         continue;
                     };
                     let id = id.to_string();
@@ -698,7 +725,7 @@ impl Lighter {
                 }
                 // A missing row means no order and no fill only in a read that began after the
                 // transaction was seen to have run. An earlier one could have been too soon.
-                if reply.is_some() {
+                if complete {
                     for id in asked.into_iter().filter(|id| !seen.contains(id)) {
                         if !proof.verdicts.contains_key(&id)
                             && let Some((sent, reason)) = proof.errored.get(&id)
@@ -738,7 +765,7 @@ impl Lighter {
                 let reply = serde_json::from_str::<TxReply>(response.body)
                     .ok()
                     .filter(|r| ok && r.code.as_ref().and_then(Number::integer) == Some(200));
-                let error = reply.as_ref().and_then(execution_error);
+                let effect = reply.as_ref().and_then(effect);
                 let stop = proof
                     .ids
                     .iter()
@@ -746,14 +773,20 @@ impl Lighter {
                     .and_then(|index| proof.shapes.get(index))
                     .is_some_and(|shape| shape.trigger);
                 let status = reply.as_ref().and_then(|r| r.status.as_ref()?.integer());
-                match (status, error) {
+                match (status, effect) {
                     // It took its nonce, so the next write keeps the one after it.
-                    (Some(status), Some(error)) if executed(status) => {
-                        if error.changed_nothing(proof.modify, stop) {
-                            proof.verdicts.insert(id, Verdict::Refused(error.text));
-                        } else if !proof.modify && !error.acted {
+                    (
+                        Some(status),
+                        Some(Effect::Failed {
+                            refusal,
+                            made_nothing,
+                        }),
+                    ) if executed(status) => {
+                        if changed_nothing(refusal.code, made_nothing, proof.modify, stop) {
+                            proof.verdicts.insert(id, Verdict::Refused(refusal));
+                        } else if !proof.modify && made_nothing {
                             let sent = proof.reads;
-                            proof.errored.entry(id).or_insert((sent, error.text));
+                            proof.errored.entry(id).or_insert((sent, refusal));
                         }
                     }
                     (Some(0), _) => {
@@ -764,7 +797,7 @@ impl Lighter {
                         self.trading.next_nonce.invalidate();
                     }
                     // A placement's executed tx can still cancel its order; a modify's has moved it.
-                    (Some(status), _) if proof.modify && executed(status) => {
+                    (Some(status), Some(Effect::Worked)) if proof.modify && executed(status) => {
                         proof.executed_at = reply
                             .as_ref()
                             .and_then(|r| r.transaction_time.as_ref()?.value())
@@ -917,7 +950,7 @@ impl Lighter {
         if !proof.unresolved().is_empty() {
             return false;
         }
-        let refused: Vec<(String, String)> = proof
+        let refused: Vec<(String, Refusal)> = proof
             .ids
             .iter()
             .filter_map(|id| match proof.verdicts.get(id) {
@@ -931,8 +964,9 @@ impl Lighter {
         let deferred_census = proof.defers_census();
         let target = proof.target.take();
         let executed_at = proof.executed_at;
-        let outcome = if let (true, Some((_, native))) = (modify, refused.first()) {
-            let ended = native == ORDER_ENDED;
+        let outcome = if let (true, Some((_, refusal))) = (modify, refused.first()) {
+            let ended = refusal.code == Some(ORDER_ENDED);
+            let native = &refusal.native;
             let reason = if ended {
                 "the order is no longer open"
             } else {
@@ -955,10 +989,10 @@ impl Lighter {
                 _ => Err(uncertain("Invalid Lighter placement evidence")),
             }
         } else if refused.len() == ids.len() {
-            let (_, native) = &refused[0];
-            let mut error = self::refused(native);
+            let (_, refusal) = &refused[0];
+            let mut error = self::refused(refusal);
             // Lighter says the same for a position on the wrong side, which is not this cause.
-            if native == NOTHING_TO_REDUCE
+            if refusal.code == Some(NOTHING_TO_REDUCE)
                 && let Some(symbol) = cx.store.order(&ids[0]).map(|order| order.symbol.clone())
                 && !cx
                     .store
@@ -975,7 +1009,7 @@ impl Lighter {
         } else {
             let listed: Vec<String> = refused
                 .iter()
-                .map(|(id, native)| format!("{id} ({native})"))
+                .map(|(id, refusal)| format!("{id} ({})", refusal.native))
                 .collect();
             Err(uncertain(format!(
                 "Lighter refused some orders of this placement: {}",

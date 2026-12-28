@@ -445,14 +445,31 @@ fn a_partly_filled_order_is_never_refused_for_its_transaction_error() {
     }
 }
 
-#[test]
-fn a_transaction_error_stays_unknown_while_the_order_read_fails() {
-    let (mut e, mut timers, id, mut read) = errored(market(), 29999);
-    let mut at = NOW + 300.0;
+/// Answer every order read with `orders` and every transaction read with `tx` until it ends.
+fn ends_with(order: Value, orders: (u16, &str), tx: &str) -> Result<String, VenueError> {
+    let (mut e, mut timers) = ready_testnet();
+    let (mut out, _) = acknowledged(&mut e, &mut timers, order);
+    let mut at = NOW;
     loop {
-        reply_at(&mut e, at, &read, 429, "<html>Too many requests</html>");
-        let mut out = drain_at(&mut e, &mut timers, at);
-        while terminal(&out).is_none() && find(&out, "/api/v1/accountOrders?").is_none() {
+        if let Some(result) = terminal(&out) {
+            return result;
+        }
+        let reads: Vec<HttpRequest> = out
+            .iter()
+            .filter_map(|a| match a {
+                Action::Http(r) if r.url.contains("/api/v1/tx?") => Some(r.clone()),
+                Action::Http(r) if r.url.contains("/api/v1/accountOrders?") => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        for read in &reads {
+            if read.url.contains("/api/v1/tx?") {
+                reply_at(&mut e, at, read, 200, tx);
+            } else {
+                reply_at(&mut e, at, read, orders.0, orders.1);
+            }
+        }
+        if reads.is_empty() {
             let (timer, when) = timers
                 .iter()
                 .copied()
@@ -462,43 +479,96 @@ fn a_transaction_error_stays_unknown_while_the_order_read_fails() {
             timers.retain(|(t, _)| *t != timer);
             at = when;
             e.handle(at, Event::TimerFired { timer });
-            out = drain_at(&mut e, &mut timers, at);
         }
-        if let Some(result) = terminal(&out) {
-            let error = result.expect_err("nothing proved the order");
-            assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
-            assert!(error.message.contains(&id), "{error:?}");
-            return;
+        out = drain_at(&mut e, &mut timers, at);
+    }
+}
+const NO_ORDERS: &str = r#"{"code":200,"orders":[]}"#;
+
+/// Only `to.i` and `t.s`, both there and both zero, say that a transaction made nothing.
+#[test]
+fn a_transaction_that_does_not_say_it_made_nothing_is_never_refused() {
+    let ae = |code: u64| json!({"code":code,"message":"a rule of the venue"}).to_string();
+    let zero = [json!({"i":0}), json!({"s":0})];
+    let unproven = [
+        json!({}),
+        json!({"to":null,"t":null}),
+        json!({"to":{},"t":{}}),
+        json!({"to":zero[0]}),
+        json!({"t":zero[1]}),
+        json!({"to":zero[0],"t":{"p":0}}),
+        json!({"to":{"st":0},"t":zero[1]}),
+        json!({"to":zero[0],"t":[]}),
+        json!({"to":zero[0],"t":[{"s":0}]}),
+        json!({"to":zero[0],"t":{"s":"0.1"}}),
+        json!({"to":zero[0],"t":{"s":null}}),
+        json!({"to":{"i":-1},"t":zero[1]}),
+        json!({"to":{"i":77},"t":zero[1]}),
+        json!({"to":zero[0],"t":{"s":20}}),
+    ];
+    for (order, code) in [(market(), 29999), (ioc(), 29999), (stop(), 21738)] {
+        for info in &unproven {
+            let mut info = info.clone();
+            info["ae"] = json!(ae(code));
+            let tx = json!({"code":200,"status":2,"event_info":info.to_string()}).to_string();
+            let error = ends_with(order.clone(), (200, NO_ORDERS), &tx)
+                .expect_err("nothing proved the order");
+            assert_eq!(error.outcome, Some(Outcome::Unknown), "{info}: {error:?}");
         }
-        read = find(&out, "/api/v1/accountOrders?").unwrap();
+        for zeros in [json!([0, 0]), json!(["0", "0"])] {
+            let info = json!({"to":{"i":zeros[0]},"t":{"s":zeros[1]},"ae":ae(code)});
+            let tx = json!({"code":200,"status":2,"event_info":info.to_string()}).to_string();
+            let error = ends_with(order.clone(), (200, NO_ORDERS), &tx).expect_err("refused");
+            assert_eq!(error.outcome, Some(Outcome::Rejected), "{info}: {error:?}");
+        }
     }
 }
 
-/// Lighter's servers can lag each other, so a read can miss an order its transaction names.
+/// An order read shows that an order is missing only with a list whose every row says whose it is.
 #[test]
-fn a_missing_row_refuses_nothing_when_the_transaction_names_an_order_or_a_fill() {
-    for (order, trade) in [(77, 0), (0, 20)] {
-        let (mut e, mut timers) = ready_testnet();
-        let (out, id) = acknowledged(&mut e, &mut timers, market());
-        let tx = no_row(&mut e, &mut timers, &out);
-        let ae = json!({"code":29999,"message":"a rule of the venue"}).to_string();
-        let info = json!({"t":{"s":trade},"to":{"i":order},"ae":ae}).to_string();
-        let body = json!({"code":200,"status":2,"event_info":info}).to_string();
-        reply(&mut e, &tx, 200, &body);
-        let mut at = NOW + 300.0;
-        let out = advance(&mut e, &mut timers, at);
-        let read = find(&out, "/api/v1/accountOrders?").expect("a read after the transaction");
-        reply_at(&mut e, at, &read, 200, r#"{"code":200,"orders":[]}"#);
-        let out = drain_at(&mut e, &mut timers, at);
-        assert_eq!(terminal(&out), None, "{order} {trade}: {out:?}");
-        let tx = find(&out, "/api/v1/tx?by=hash").expect("the transaction is read again");
-        reply_at(&mut e, at, &tx, 200, &body);
-        at = NOW + 900.0;
-        let out = advance(&mut e, &mut timers, at);
-        let read = find(&out, "/api/v1/accountOrders?").expect("a later read");
-        reply_at(&mut e, at, &read, 200, &rows(&id, "canceled", "0.1"));
-        let out = drain_at(&mut e, &mut timers, at);
-        assert_eq!(terminal(&out), Some(Ok(format!("[\"{id}\"]"))), "{out:?}");
+fn an_unreadable_order_read_never_shows_an_order_missing() {
+    for orders in [
+        (429, "<html>Too many requests</html>"),
+        (200, r#"{"code":200}"#),
+        (200, r#"{"code":200,"orders":null}"#),
+        (
+            200,
+            r#"{"code":200,"orders":[{"status":"filled","filled_base_amount":"0.2"}]}"#,
+        ),
+        (200, r#"{"code":21500,"orders":[]}"#),
+    ] {
+        let tx = undone(29999, "a rule of the venue");
+        let error = ends_with(market(), orders, &tx).expect_err("nothing proved the order");
+        assert_eq!(
+            error.outcome,
+            Some(Outcome::Unknown),
+            "{orders:?}: {error:?}"
+        );
+    }
+}
+
+/// A row that ended without saying how much filled may have filled in part.
+#[test]
+fn an_ended_order_without_a_readable_fill_is_not_refused() {
+    for status in ["canceled", "canceled-too-much-slippage"] {
+        for fill in [
+            None,
+            Some(json!(null)),
+            Some(json!("")),
+            Some(json!("none")),
+        ] {
+            let (mut e, mut timers) = ready_testnet();
+            let (out, id) = acknowledged(&mut e, &mut timers, market());
+            let mut row = json!({"client_order_index":id.parse::<u64>().unwrap(),"status":status});
+            if let Some(fill) = &fill {
+                row["filled_base_amount"] = fill.clone();
+            }
+            let proof = find(&out, "/api/v1/accountOrders?").unwrap();
+            let body = json!({"code":200,"orders":[row]}).to_string();
+            reply(&mut e, &proof, 200, &body);
+            let out = advance(&mut e, &mut timers, NOW + 300.0);
+            assert_eq!(terminal(&out), None, "{status} {fill:?}: {out:?}");
+        }
     }
 }
 

@@ -197,6 +197,36 @@ fn a_modify_with_another_transaction_error_is_neither_done_nor_refused() {
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
 }
 
+/// Lighter sends a blank `ae` for every edit that worked. Without one, nothing says it did.
+#[test]
+fn an_executed_modify_that_does_not_say_it_worked_is_not_success() {
+    for event_info in [
+        "",
+        "{}",
+        "[]",
+        r#"{"ae":null}"#,
+        r#"{"ae":7}"#,
+        r#"{"ae":"null"}"#,
+    ] {
+        let (mut e, mut timers) = ready_testnet();
+        let before = e.store().order("42").unwrap().amount;
+        let out = acknowledged_size_up(&mut e, &mut timers);
+        let tx = find(&out, "/api/v1/tx?by=hash&value=0xmodify").expect("tx status read");
+        let body = json!({"code":200,"hash":"0xmodify","status":2,"event_info":event_info});
+        reply(&mut e, &tx, 200, &body.to_string());
+        let out = advance(&mut e, &mut timers, NOW + 10_500.0);
+        let Some(Err(error)) = terminal(&out, 8) else {
+            panic!("{event_info}: an unproven edit ends: {out:?}");
+        };
+        assert_eq!(
+            error.outcome,
+            Some(Outcome::Unknown),
+            "{event_info}: {error:?}"
+        );
+        assert_eq!(e.store().order("42").map(|o| o.amount), Some(before));
+    }
+}
+
 #[test]
 fn an_executed_modify_succeeds_and_keeps_the_nonce_sequence() {
     let (mut e, mut timers) = ready_testnet();
@@ -206,7 +236,7 @@ fn an_executed_modify_succeeds_and_keeps_the_nonce_sequence() {
         &mut e,
         &tx,
         200,
-        r#"{"code":200,"hash":"0xmodify","status":2}"#,
+        r#"{"code":200,"hash":"0xmodify","status":2,"event_info":"{\"ae\":\"\"}"}"#,
     );
     let out = drain(&mut e, &mut timers);
     assert_eq!(terminal(&out, 8), Some(Ok(r#"["42"]"#.into())), "{out:?}");
@@ -313,7 +343,9 @@ fn prove(e: &mut Engine<Lighter>, timers: &mut Timers, out: &[Action], hash: &st
         e,
         &tx,
         200,
-        &format!(r#"{{"code":200,"hash":"{hash}","status":{status}}}"#),
+        &format!(
+            r#"{{"code":200,"hash":"{hash}","status":{status},"event_info":"{{\"ae\":\"\"}}"}}"#
+        ),
     );
     drain(e, timers);
 }
@@ -344,7 +376,7 @@ fn a_proven_modify_moves_the_stored_row_with_the_private_socket_down() {
         &mut e,
         &tx,
         200,
-        r#"{"code":200,"hash":"0xprice","status":2}"#,
+        r#"{"code":200,"hash":"0xprice","status":2,"event_info":"{\"ae\":\"\"}"}"#,
     );
     let out = drain(&mut e, &mut timers);
     assert_eq!(row(&e), (95.0, 2.0, 0.0, 2.0), "the proof moves the price");
@@ -390,7 +422,9 @@ fn prove_at(e: &mut Engine<Lighter>, timers: &mut Timers, out: &[Action], hash: 
         e,
         &tx,
         200,
-        &format!(r#"{{"code":200,"hash":"{hash}","status":2,"transaction_time":{time}}}"#),
+        &format!(
+            r#"{{"code":200,"hash":"{hash}","status":2,"event_info":"{{\"ae\":\"\"}}","transaction_time":{time}}}"#
+        ),
     );
     drain(e, timers);
 }
@@ -592,7 +626,7 @@ fn a_fractional_tx_time_still_proves_the_modify() {
         &mut e,
         &tx,
         200,
-        r#"{"code":200,"hash":"0xmodify","status":2,"transaction_time":1796213362254877.5}"#,
+        r#"{"code":200,"hash":"0xmodify","status":2,"event_info":"{\"ae\":\"\"}","transaction_time":1796213362254877.5}"#,
     );
     let out = drain(&mut e, &mut timers);
     assert!(matches!(terminal(&out, 8), Some(Ok(_))), "{out:?}");
@@ -731,7 +765,9 @@ fn a_proven_modify_asks_its_census_after_the_proof() {
         &mut e,
         &tx,
         200,
-        &format!(r#"{{"code":200,"hash":"0xmodify","status":2,"transaction_time":{T1}}}"#),
+        &format!(
+            r#"{{"code":200,"hash":"0xmodify","status":2,"event_info":"{{\"ae\":\"\"}}","transaction_time":{T1}}}"#
+        ),
     );
     let out = drain(&mut e, &mut timers);
     assert_eq!(row(&e).0, 95.0, "the proof moves the row");
@@ -810,7 +846,9 @@ fn an_unseen_fill_before_the_tx_heals_from_the_proofs_census_and_own_frame() {
             &mut e,
             &tx,
             200,
-            &format!(r#"{{"code":200,"hash":"0xsize","status":2,"transaction_time":{T1}}}"#),
+            &format!(
+                r#"{{"code":200,"hash":"0xsize","status":2,"event_info":"{{\"ae\":\"\"}}","transaction_time":{T1}}}"#
+            ),
         );
         let out = drain(&mut e, &mut timers);
         assert_eq!(row(&e), (90.0, 3.0, 0.0, 3.0), "remaining is the size left");
@@ -896,7 +934,9 @@ fn a_census_in_flight_at_the_proof_is_followed_by_the_proofs_own() {
             at,
             &tx,
             200,
-            &format!(r#"{{"code":200,"hash":"0xmodify","status":2,"transaction_time":{T1}}}"#),
+            &format!(
+                r#"{{"code":200,"hash":"0xmodify","status":2,"event_info":"{{\"ae\":\"\"}}","transaction_time":{T1}}}"#
+            ),
         );
         let out = drain_at(&mut e, &mut timers, at);
         assert_eq!(row(&e).0, 95.0, "the proof moves the row");
@@ -983,7 +1023,7 @@ fn queued_amend_completes(
         &tx,
         200,
         &format!(
-            r#"{{"code":200,"hash":"0xsecond","status":2,"transaction_time":{}}}"#,
+            r#"{{"code":200,"hash":"0xsecond","status":2,"event_info":"{{\"ae\":\"\"}}","transaction_time":{}}}"#,
             t1 + 4_000
         ),
     );
