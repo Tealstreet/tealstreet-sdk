@@ -21,10 +21,15 @@ numeric `status` is emitted only in 100–599. No other fields, native diagnosti
 text, URL, endpoint, query, body or signed payload enter this projection.
 
 Both feeds use the engine-managed lifecycle with independent epochs and retries.
-Public keeps connect 20 s, idle 20 s, ping 5 s and backoff cap 16 s. Private keeps a 10 s
+Public keeps connect 10 s, idle 20 s, ping 5 s and backoff cap 16 s. Private keeps a 10 s
 connection deadline, separate 10 s authentication deadline, ping 5 s and idle 20 s.
 Pongs refresh liveness but never extend authentication. Only definitive code 0
 login proof enables subscriptions and private financial payload publication.
+
+The public connect deadline must stay well under the engine's 20 s `ws.public_unavailable` wait. At
+20 s one hung dial showed that notice before its first retry (TEAL-1226); at 10 s the retry goes out
+about 11 s in. BloFin documents one new connection per second per IP, but on 2026-12-26 it accepted six
+at once and eight back to back, and one socket carried all 1,030 ticker and funding topics.
 
 The unchanged Primary SessionAuth provider signs a fresh login per current
 Opened. The signed login is never an interest or replayed on reconnect. Public
