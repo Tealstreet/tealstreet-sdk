@@ -1692,6 +1692,12 @@ fn unknown_instrument_position_row_is_skipped_without_hiding_other_positions() {
     assert_eq!(positions.len(), 1);
     assert_eq!(positions[0].symbol, "BTC_USDT_PERP");
     assert_eq!(skip_warnings(&h, "position"), 1);
+    let store = h.engine.store();
+    assert_eq!(
+        store.positions_complete_except().join(","),
+        "DOGE_USDT_Perp"
+    );
+    assert!(store.positions_complete_for("BTC_USDT_PERP") && !store.positions_complete());
 }
 #[test]
 fn unknown_instrument_order_row_is_skipped_and_known_identity_keeps_stored_copy() {
@@ -2132,6 +2138,7 @@ fn completeness_review_zero_size_census_requires_native_notional() {
             "",
         );
         assert_eq!(h.engine.store().positions_complete(), !value.is_empty());
+        assert_eq!(h.engine.store().positions_complete_except().join(","), "");
     }
 }
 

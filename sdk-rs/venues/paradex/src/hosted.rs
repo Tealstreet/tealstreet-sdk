@@ -55,7 +55,7 @@ pub enum Side {
 }
 
 /// Types native placement emits. A stop loss is STOP_LOSS_MARKET; STOP_MARKET is
-/// only ever a put-back of an older stop.
+/// admitted only for engines from before TEAL-1158.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OrderType {

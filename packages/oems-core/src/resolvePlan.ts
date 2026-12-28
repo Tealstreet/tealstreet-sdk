@@ -8,6 +8,7 @@ import {
   venueUsesBaseAmountRails,
 } from '@tealstreet/script-api-core/src/order/orderPricing';
 import { sameNativeAmount } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
+import { isSpotBuy } from '@tealstreet/script-api-core/src/order/spotBuy';
 
 const nativeAmountProblem = (
   context: OemsContext,
@@ -693,15 +694,10 @@ const resolvePlace = (
     out.reasons.push(`${trim(step.amount)} ${step.symbol} rounds to zero at this market's lot step`);
     return out;
   }
-  if (limitsComparable(market)) {
-    if (market.minAmount > 0 && amount < market.minAmount) {
-      out.reasons.push(`${trim(amount)} ${step.symbol} is below the ${trim(market.minAmount)} minimum`);
-      return out;
-    }
-    if (market.maxAmount > 0 && amount > market.maxAmount) {
-      out.reasons.push(`${trim(amount)} ${step.symbol} is above the ${trim(market.maxAmount)} maximum`);
-      return out;
-    }
+  const limitProblem = amountLimitProblem(market, amount);
+  if (limitProblem) {
+    out.reasons.push(limitProblem);
+    return out;
   }
 
   const price = step.price === undefined ? undefined : roundToStep(step.price, market.priceStep);
@@ -709,23 +705,10 @@ const resolvePlace = (
   // The host exempts reduce-only and stop/TP orders from fat-finger, so this
   // must too — refusing a close because the position is large would be the
   // protection working backwards.
-  if (context.fatFingerNotional > 0 && !step.reduceOnly) {
-    const reference = price ?? market.lastPrice;
-    // A linear notional needs a price. Without one this used to read as 0 and
-    // pass, so a market order on a symbol with no ticker skipped the limit.
-    if (!market.isInverse && !(reference > 0)) {
-      out.reasons.push(
-        `there is no price for ${step.symbol} to check your fat-finger limit against; give a limit price`,
-      );
-      return out;
-    }
-    const notional = quoteNotional(amount, reference, market);
-    if (notional > context.fatFingerNotional) {
-      out.reasons.push(
-        `that is about ${trim(notional)} notional, over your ${trim(context.fatFingerNotional)} fat-finger limit`,
-      );
-      return out;
-    }
+  const fatFinger = step.reduceOnly ? undefined : fatFingerProblem(context, market, amount, price);
+  if (fatFinger) {
+    out.reasons.push(fatFinger);
+    return out;
   }
 
   const options: Record<string, unknown> = { amount };
@@ -750,6 +733,37 @@ const resolvePlace = (
     },
   });
   return out;
+};
+
+const amountLimitProblem = (market: OemsMarketRef, amount: number): string | undefined => {
+  if (!limitsComparable(market)) return undefined;
+  if (market.minAmount > 0 && amount < market.minAmount) {
+    return `${trim(amount)} ${market.symbol} is below the ${trim(market.minAmount)} minimum`;
+  }
+  if (market.maxAmount > 0 && amount > market.maxAmount) {
+    return `${trim(amount)} ${market.symbol} is above the ${trim(market.maxAmount)} maximum`;
+  }
+  return undefined;
+};
+
+const fatFingerProblem = (
+  context: OemsContext,
+  market: OemsMarketRef,
+  amount: number,
+  price: number | undefined,
+): string | undefined => {
+  if (!(context.fatFingerNotional > 0)) return undefined;
+  const reference = price ?? market.lastPrice;
+  // A linear notional needs a price. Without one this used to read as 0 and
+  // pass, so a market order on a symbol with no ticker skipped the limit.
+  if (!market.isInverse && !(reference > 0)) {
+    return `there is no price for ${market.symbol} to check your fat-finger limit against; give a limit price`;
+  }
+  const notional = quoteNotional(amount, reference, market);
+  if (notional > context.fatFingerNotional) {
+    return `that is about ${trim(notional)} notional, over your ${trim(context.fatFingerNotional)} fat-finger limit`;
+  }
+  return undefined;
 };
 
 const resolveStop = (
@@ -795,8 +809,11 @@ const resolveStop = (
     return out;
   }
 
+  // An ordinary buy, so it needs no position, is not reduce-only, and is limited like any other buy.
+  const spotBuy = isSpotBuy(market, step.side);
+
   /**
-   * `createStopLossOrder` hardcodes `reduceOnly` and derives the order TYPE by
+   * `createStopLossOrder` derives the order TYPE by
    * comparing the trigger to the mark. Two consequences worth refusing here
    * rather than discovering after the fact: a stop with no position to protect
    * is a call that cannot do anything, and a trigger on the wrong side of the
@@ -808,7 +825,7 @@ const resolveStop = (
       upper(position.symbol) === upper(step.symbol) &&
       (position.side === 'long') === (step.side === 'sell'),
   );
-  if (!protects) {
+  if (!protects && !spotBuy) {
     out.reasons.push(
       `no ${step.side === 'sell' ? 'long' : 'short'} position on ${step.symbol} at ${step.account} to protect`,
     );
@@ -829,7 +846,7 @@ const resolveStop = (
    * flip the order into a take-profit — the remaining risk is an immediate
    * fill, and refusing it is the better error.
    */
-  const reference = market.lastPrice > 0 ? market.lastPrice : protects.markPrice;
+  const reference = market.lastPrice > 0 ? market.lastPrice : (protects?.markPrice ?? 0);
   if (reference > 0) {
     const wrongSide = step.side === 'sell' ? step.price >= reference : step.price < reference;
     if (wrongSide) {
@@ -841,7 +858,10 @@ const resolveStop = (
     }
   }
 
-  const amountProblem = nativeAmountProblem(context, market, step.amount, { type: 'stop_market', reduceOnly: true });
+  const amountProblem = nativeAmountProblem(context, market, step.amount, {
+    type: 'stop_market',
+    reduceOnly: !spotBuy,
+  });
   if (amountProblem) {
     out.reasons.push(amountProblem);
     return out;
@@ -853,19 +873,25 @@ const resolveStop = (
   }
 
   const price = roundToStep(step.price, market.priceStep);
+  const openingProblem = spotBuy
+    ? (amountLimitProblem(market, amount) ?? fatFingerProblem(context, market, amount, price))
+    : undefined;
+  if (openingProblem) {
+    out.reasons.push(openingProblem);
+    return out;
+  }
   out.commands.push({
     method: 'placeOrder',
     // The type is stated rather than left to be derived from the trigger
     // against a mark that may have moved since this snapshot — that derivation
     // is how a stop silently becomes a take-profit.
-    // `reduceOnly` is hardcoded, exactly as `createStopLossOrder` does: a
-    // protective stop that is allowed to OPEN a position is not a protective
-    // stop, and nothing in the intent says otherwise.
+    // A protective stop must never open a position, so it is always reduce-only;
+    // a Spot buy protects nothing and says so instead of claiming the flag.
     args: [
-      { symbol: step.symbol, side: step.side, type: 'stop_market', amount, price, reduceOnly: true },
+      { symbol: step.symbol, side: step.side, type: 'stop_market', amount, price, reduceOnly: !spotBuy },
       step.account,
     ],
-    preview: `Stop ${step.side} ${trim(amount)} ${step.symbol} on ${step.account} triggered at ${trim(price)}`,
+    preview: `Stop ${step.side} ${trim(amount)} ${step.symbol} on ${step.account} triggered at ${trim(price)}${spotBuy ? ' (an ordinary spot buy)' : ''}`,
     // A stop's editable price IS its trigger — the field it is carried in.
     editable: { symbol: step.symbol, account: step.account, side: step.side, amount, price },
   });

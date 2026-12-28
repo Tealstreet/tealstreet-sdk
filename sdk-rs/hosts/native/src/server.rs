@@ -497,7 +497,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
             host.legacy_interest_observer = Some(observer.clone());
         }
     }
-    let capabilities = host.engine.capabilities();
+    let capabilities = crate::app_record::app_capabilities(host.engine.capabilities());
     let reports_unreadable_orders = host.engine.reports_unreadable_orders();
     let events = host.event_sender();
     let sockets = host.socket_health.cell();
@@ -656,7 +656,7 @@ impl AccountHandle {
         self.store_inputs.lock().unwrap().balance_info(info);
     }
 
-    /// The venue's engine capabilities, fixed at construction.
+    /// The venue's engine capabilities as apps are told them, fixed at construction.
     pub fn capabilities(&self) -> &safe_cex_engine::Capabilities {
         &self.capabilities
     }
@@ -1232,7 +1232,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         // Absolute values only: a one-off read leaves every stream baseline alone.
                         let frame = self
                             .host
-                            .turn(|host| host.engine.snapshot_frame((host.clock)()).to_vec());
+                            .turn(|host| crate::app_snapshot_frame(&mut host.engine, (host.clock)()));
                         if let Some(frame) = frame {
                             let frame = self.decorate_store_frame(frame, true);
                             let _ = reply.send(self.fit_snapshot(frame));
@@ -1285,7 +1285,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         self.flush();
         let snapshot = self
             .host
-            .turn(|host| host.engine.snapshot_frame((host.clock)()).to_vec());
+            .turn(|host| crate::app_snapshot_frame(&mut host.engine, (host.clock)()));
         let snapshot = snapshot.map(|frame| {
             let frame = self.decorate_store_frame(frame, true);
             Arc::<[u8]>::from(self.fit_snapshot(frame))
@@ -2720,7 +2720,9 @@ fn segment_frame(frame: &[u8], max: usize) -> Option<Vec<Arc<[u8]>>> {
         at += bytes.len();
         match (kind, section_parent(kind)) {
             (section::STRINGS, _) => strings = bytes,
-            (section::STATUS | section::SETTINGS, _) => tail.push(bytes),
+            (section::STATUS | section::POSITIONS_COMPLETE_EXCEPT | section::SETTINGS, _) => {
+                tail.push(bytes)
+            }
             (_, Some(parent)) => {
                 let unit = units.last_mut().filter(|unit| unit.0 == parent)?;
                 unit.1 += bytes.len();
@@ -4329,6 +4331,26 @@ mod tests {
         assert!(segment_frame(&frame, 1_000).is_none());
         let orphan = kinded_frame(&[(TICKERS, 400), (POSITION_GREEKS, 400), (BOOK, 400)]);
         assert!(segment_frame(&orphan, 900).is_none());
+    }
+
+    /// TEAL-1258: the symbols a position list misses follow the STATUS they narrow.
+    #[test]
+    fn segments_keep_the_missing_position_symbols_with_their_status() {
+        use safe_cex_engine::wire::section::*;
+        let frame = kinded_frame(&[
+            (STATUS, 64),
+            (POSITIONS_COMPLETE_EXCEPT, 16),
+            (ORDERS, 400),
+            (POSITIONS, 400),
+            (BOOK, 400),
+        ]);
+        let segments = segment_frame(&frame, 900).expect("units fit");
+        assert!(segments.len() >= 2);
+        let kinds: Vec<u16> = safe_cex_engine::wire::sections(segments.last().unwrap())
+            .map(|(kind, _)| kind)
+            .collect();
+        let status = kinds.iter().position(|kind| *kind == STATUS).unwrap();
+        assert_eq!(kinds.get(status + 1), Some(&POSITIONS_COMPLETE_EXCEPT));
     }
 
     /// Codex on #4068 at 435edbcd: a segment carrying a replacement POSITIONS table
