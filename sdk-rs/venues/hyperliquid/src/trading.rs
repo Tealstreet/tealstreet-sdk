@@ -1419,6 +1419,11 @@ impl Hyperliquid {
             self.account.records.insert(c.clone(), (**record).clone());
         }
         if let Effect::Place(records) = effect {
+            for record in records {
+                if let Some(c) = &record.order.client_order_id {
+                    self.account.forget_minted_stop(c);
+                }
+            }
             // The stop's client ID was minted here, and the open orders may never list it.
             if let [entry, legs @ ..] = records.as_slice()
                 && matches!(entry.order.kind, OrderType::Limit | OrderType::Market)

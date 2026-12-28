@@ -365,6 +365,7 @@ impl Sim {
             store.orders = rows
                 .iter()
                 .filter(|(_, row)| row.open)
+                .filter(|(_, row)| row.parent.is_none() || !self.stops_unlisted.get())
                 .map(|(id, row)| order(*id, row))
                 .collect();
             store.positions = position(self.position.get()).into_iter().collect();

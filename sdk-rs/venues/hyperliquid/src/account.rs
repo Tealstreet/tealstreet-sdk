@@ -313,6 +313,10 @@ pub(crate) struct AttachedOrder {
 }
 
 impl Account {
+    /// A refused or ended entry frees its client ID, and the next one may have no stop.
+    pub(crate) fn forget_minted_stop(&mut self, entry: &str) {
+        self.minted_stops.retain(|(kept, _)| kept != entry);
+    }
     pub(crate) fn minted_stop(&mut self, entry: &str, stop: &str) {
         self.minted_stops.push_back((entry.into(), stop.into()));
         if self.minted_stops.len() > KEPT_ATTACHED_ENTRIES {
