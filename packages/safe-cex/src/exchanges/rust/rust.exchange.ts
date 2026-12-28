@@ -226,8 +226,7 @@ const okxClientOrderIdRuleFor = (brokerCode: string, spot = false) =>
         '$1xK',
       ),
     // TEAL-550: a sized standalone stop's ID goes out as its `algoClOrdId`.
-    isHonorableShape: (opts) =>
-      (spot && opts.type === OrderType.Conditional) || isUnmergedStopClientOrderShape(opts),
+    isHonorableShape: (opts) => (spot && opts.type === OrderType.Conditional) || isUnmergedStopClientOrderShape(opts),
   });
 const okxClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID);
 const okxSpotClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID, true);
@@ -555,6 +554,13 @@ const PRIVATE_HISTORY_READS: ReadonlySet<string> = new Set([
 
 /** The engine commands behind those reads, refused the same way after the caller's input is checked. */
 const PRIVATE_HISTORY_OPS: ReadonlySet<string> = new Set(['fetchFills', 'fetchOrderHistory', 'fetchIncome']);
+
+/** The fills time rules this build can apply. Any other, by frame or JSON record, is a newer engine's. */
+const FILL_HISTORY_TIMES: ReadonlySet<string> = new Set([
+  'asProvided',
+  'secondsOrMilliseconds',
+  'nonnegativeSecondsOrMilliseconds',
+]);
 
 const notReadOnPublicData = (what: string): ExchangeError => {
   const message = `${what} was not read: this account is on public data`;
@@ -1471,6 +1477,8 @@ export class RustEngineExchange extends BaseExchange {
       case 'bitunix':
         return this.bitunixJournal(opts);
       case 'unsupported':
+      // A newer server's JSON record can carry a reader this build does not know.
+      default:
         return this.defaultHistoricalPositions(opts);
     }
   };
@@ -4761,6 +4769,10 @@ export class RustEngineExchange extends BaseExchange {
 
   fetchAccountGreeks = (): Promise<AccountGreeks[]> => {
     this.assertOptionQueries();
+    // Absent on an engine without the option record, which is still asked.
+    const source = this.capabilityRecord?.optionCapabilities?.accountGreeks;
+    if (source !== undefined && source !== 'venue' && source !== 'derived')
+      this.rejectPreflight('Account greeks are not available on this account');
     return this.command({ op: 'fetchAccountGreeks' });
   };
 
@@ -4946,6 +4958,10 @@ export class RustEngineExchange extends BaseExchange {
   fetchHistoricalFills = async (opts: ExecutionsOptions) => {
     const ready = this.capabilitiesFor('fetchHistoricalFills');
     const capabilities = ready instanceof Promise ? await ready : ready;
+    if (capabilities.fillHistoryTime !== undefined && !FILL_HISTORY_TIMES.has(capabilities.fillHistoryTime)) {
+      const message = 'Fills history was not read: this app is older than the server. Update the app to read it.';
+      throw new ExchangeError(message, { message, kind: 'unsupported', outcome: 'notSent' });
+    }
     const nonnegative = capabilities.fillHistoryTime === 'nonnegativeSecondsOrMilliseconds';
     if (
       capabilities.finiteHistoryBounds &&

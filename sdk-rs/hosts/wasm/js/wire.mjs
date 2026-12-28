@@ -99,9 +99,9 @@ const CAPABILITY_ENUMS = [
   ['closedPositionFormat', ['unsupported', 'bybit', 'okx', 'blofin', 'bitunix']],
   ['fillHistoryTime', ['asProvided', 'secondsOrMilliseconds', 'nonnegativeSecondsOrMilliseconds']],
 ];
-// These only choose a history reader, so a newer engine's value reads as `unsupported`:
-// refusing it kept the whole account from loading. Any other unknown value is refused.
-const HISTORY_READERS = new Set(['positionHistory', 'closedPositionFormat']);
+// A newer engine's value for these only turns off one history read, so the account still loads.
+// `unknown` is no engine value: the fills read refuses it. Any other unknown value is refused.
+const UNKNOWN_ENUMS = { positionHistory: 'unsupported', closedPositionFormat: 'unsupported', fillHistoryTime: 'unknown' };
 // CAPABILITIES' optional third word: the option record, absent from older engines.
 const OPTION_FLAGS = ['chain', 'ivOrders', 'marketOrders', 'triggerOrders', 'restingReduceOnly', 'nativeAmend'];
 const OPTION_TIME_IN_FORCE = ['GoodTillCancel', 'ImmediateOrCancel', 'FillOrKill', 'PostOnly'];
@@ -113,10 +113,9 @@ const optionCapabilities = (word) => {
     record[name] = ((word >>> bit) & 1) === 1;
   });
   record.timeInForce = OPTION_TIME_IN_FORCE.filter((_, bit) => ((word >>> (8 + bit)) & 1) === 1);
-  record.accountGreeks = OPTION_GREEKS[(word >>> 12) & 0xf];
-  record.rfq = OPTION_RFQ[(word >>> 16) & 0xf];
-  if (record.accountGreeks === undefined) throw new Error('unknown capability optionCapabilities.accountGreeks');
-  if (record.rfq === undefined) throw new Error('unknown capability optionCapabilities.rfq');
+  // A newer engine's value is one this reader cannot use, so that feature is not available.
+  record.accountGreeks = OPTION_GREEKS[(word >>> 12) & 0xf] ?? 'none';
+  record.rfq = OPTION_RFQ[(word >>> 16) & 0xf] ?? 'none';
   return record;
 };
 export const LOADED_FLAG = { BALANCE: 1, ORDERS: 2, MARKETS: 4, TICKERS: 8, POSITIONS: 16, POSITIONS_COMPLETE: 32, ORDERS_STALE: 64, POSITIONS_STALE: 128 };
@@ -1212,7 +1211,7 @@ export class Frame {
       if (name !== null) record[name] = ((flags >>> bit) & 1) === 1;
     });
     CAPABILITY_ENUMS.forEach(([name, values], field) => {
-      const value = values[(enums >>> (field * 4)) & 0xf] ?? (HISTORY_READERS.has(name) ? 'unsupported' : undefined);
+      const value = values[(enums >>> (field * 4)) & 0xf] ?? UNKNOWN_ENUMS[name];
       if (value === undefined) throw new Error(`unknown capability ${name}`);
       record[name] = value;
     });
