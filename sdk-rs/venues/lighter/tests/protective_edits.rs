@@ -178,8 +178,11 @@ fn wrong_side_and_stale_mark_never_cancel() {
             mark(&mut e, &feeds, NOW, fields);
         }
         amend(&mut e, now);
+        let mut now = now;
         let mut out = safe_cex_engine::test_support::prepared_actions(&mut e, now);
-        if now > NOW + 5000.0 {
+        // A stale price is read three times, a second apart.
+        let reads = if now > NOW + 5000.0 { 3 } else { 0 };
+        for left in (0..reads).rev() {
             let reference = out
                 .iter()
                 .find_map(|a| match a {
@@ -188,7 +191,7 @@ fn wrong_side_and_stale_mark_never_cancel() {
                     }
                     _ => None,
                 })
-                .expect("a stale native receipt gets one public read");
+                .expect("a stale native receipt gets a public read");
             assert!(
                 !out.iter()
                     .any(|a| matches!(a, Action::Http(r) if r.url.contains("sendTx")))
@@ -200,6 +203,7 @@ fn wrong_side_and_stale_mark_never_cancel() {
                 200,
                 r#"{"code":200,"order_book_details":[]}"#,
             );
+            now += if left > 0 { 1_000.0 } else { 0.0 };
             out = safe_cex_engine::test_support::prepared_actions(&mut e, now);
         }
         assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{out:?}");

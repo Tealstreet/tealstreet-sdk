@@ -39,6 +39,7 @@
     "@tealstreet/data-structures": "*",
     "@tealstreet/math": "*",
     "@tealstreet/reconnecting-websocket": "*",
+    "@tealstreet/service-telemetry": "*",
     "@tealstreet/proxy-ips-lists": "*",
     "@tealstreet/utils": "*",
     "@tealstreet/safe-cex-wasm": "*",

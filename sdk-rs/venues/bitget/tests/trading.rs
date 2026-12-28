@@ -517,7 +517,7 @@ fn sized_stop_clamps_and_floors_while_explicit_zero_stays_full_position() {
 }
 
 #[test]
-fn plan_size_uses_correct_hedge_side_and_dust_downgrades() {
+fn plan_size_uses_correct_hedge_side_and_dust_keeps_the_typed_size() {
     let mut h = Harness::classic();
     h.engine.store_mut().set_hedged(true);
     h.engine
@@ -530,8 +530,8 @@ fn plan_size_uses_correct_hedge_side_and_dust_downgrades() {
     );
     let (_, p) = body(&mut h, "/place-tpsl-order");
     assert_eq!(p["holdSide"], "long");
-    assert_eq!(p["planType"], "pos_loss");
-    assert!(p.get("size").is_none());
+    assert_eq!(p["planType"], "loss_plan");
+    assert_eq!(p["size"], "1");
 }
 
 #[test]
@@ -1578,7 +1578,7 @@ fn a_limit_stop_sends_its_trigger_and_its_limit_price() {
                 }
             }
         }
-        // Without a seen position the plan would cover the whole position, at market only.
+        // Without a seen position the typed size is kept, so the limit price still goes out (TEAL-1165).
         let mut h = if uta_mode { uta() } else { Harness::classic() };
         h.engine.store_mut().set_positions(vec![]);
         place(&mut h, vec![order("stop_market", "sell", 80.0, 79.0)]);
@@ -1609,8 +1609,21 @@ fn a_limit_stop_sends_its_trigger_and_its_limit_price() {
                 _ => break,
             }
         }
-        let refusal = h.done[0].1.as_ref().unwrap_err();
-        assert!(refusal.contains("hasn’t loaded"), "{refusal}");
+        assert!(h.done.is_empty(), "{:?}", h.done);
+        if uta_mode {
+            let (_, p) = body(&mut h, "/place-strategy-order");
+            assert_eq!(p["stopLoss"], "80");
+            assert_eq!(p["slOrderType"], "limit");
+            assert_eq!(p["slLimitPrice"], "79");
+            assert_eq!(p["tpslMode"], "partial");
+            assert_eq!(p["qty"], "0.5");
+        } else {
+            let (_, p) = body(&mut h, "/place-tpsl-order");
+            assert_eq!(p["triggerPrice"], "80");
+            assert_eq!(p["executePrice"], "79");
+            assert_eq!(p["planType"], "loss_plan");
+            assert_eq!(p["size"], "0.5");
+        }
         assert!(h.requests.iter().all(|r| r.method == Method::Get));
     }
 }
