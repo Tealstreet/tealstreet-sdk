@@ -10,13 +10,14 @@ measurement tables, so new rows here are only needed for a hand-approved ceiling
 ## 2026-12-28 — rule-17 reserve raised from 10 KiB to 128 KiB, every cap
 
 Under a 10 KiB reserve almost every engine change needed its own cap raise. Every cap is now the size
-[master CI](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52190003519) measured at `4a25df80e5`, plus the
-131072 B reserve, rounded up to a KiB by `update-wasm-caps.mjs`. From here a PR touches the caps only when CI fails it
-for exceeding one.
+[master CI](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52198732113) measured at `5b3024dc21`, plus the
+131072 B reserve, rounded up to a KiB by `update-wasm-caps.mjs`. The combined size also counts the 7250 B that #4671 adds
+(its row is below): 23019195 B measured, 23026445 B expected. From here a PR touches the caps only when CI fails it for
+exceeding one.
 
-| module | master B | cap before | cap after |
+| module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | 23001415 | 23023616 | 23133184 |
+| combined (expected) | 23026445 | 23036928 | 23157760 |
 | apexomni | 2432974 | 2438144 | 2564096 |
 | asterdex | 2636401 | 2642944 | 2767872 |
 | backpack | 2467997 | 2468864 | 2599936 |
@@ -45,6 +46,18 @@ for exceeding one.
 | txflow | 2456352 | 2462720 | 2587648 |
 | weex | 2333850 | 2337792 | 2465792 |
 | woo | 3189384 | 3197952 | 3320832 |
+
+## 2026-12-28 — #4671 raises the combined ceiling after #4728
+
+The expected size adds two CI figures; it is not a measurement of the merge. Master `5b3024dc21` has the same tree as
+#4728's `8a4919ee67`, measured at [23019195](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52190372287/job/161397472338) B.
+SDK #4671 (TEAL-1205) adds 7,250 B: `c28a214c1a` at [23007758](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52186786397/job/161387315119) B
+over its master `ca78efd16e` at [23000508](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180861878/job/161360870922) B.
+The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
+
+| module | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 23026445 | 23023616 | 23036928 |
 
 ## 2026-12-27 — #4728 raises the combined ceiling
 
