@@ -2318,24 +2318,29 @@ impl Account {
             let error = if row.cancel_reason == "POST_ONLY_WOULD_CROSS" {
                 VenueError::post_only_refused(message, row.cancel_reason.as_str())
             } else {
-                VenueError::new(message)
+                VenueError::new(message).venue_message(row.cancel_reason.as_str())
             };
-            // The error notice is what a trader sees; a moved stop's refusal is told by its move.
+            // A trigger already past the market was never an open order, so its own sentence is told
+            // instead of an exchange cancel. A moved stop's refusal is told by its move.
+            let never_placed = |cx: &mut Cx<'_, Pending>, level| {
+                let mut fields = vec![
+                    ("orderId", order.id.as_str().into()),
+                    ("orderType", order.kind.as_str().into()),
+                ];
+                if order.filled > 0. {
+                    fields.push(("filled", order.filled.into()));
+                }
+                cx.event(level, code::ORDER_REJECTED, error.message.clone(), fields);
+            };
             if let Some(cause) = crate::trading::closed_unplaced(&row)
                 && let Some(refusal) = self.moved_stops.get_mut(&row.client_id)
             {
                 *refusal = Some(cause);
-                cx.event(
-                    Level::Warn,
-                    code::ORDER_REJECTED,
-                    error.message,
-                    vec![
-                        ("orderId", order.id.as_str().into()),
-                        ("orderType", order.kind.as_str().into()),
-                    ],
-                );
+                never_placed(cx, Level::Warn);
+            } else if row.cancel_reason == "INVALID_TPSL_TRIGGER_PRICE" {
+                never_placed(cx, Level::Error);
             } else {
-                cx.order_rejected(&order, &error);
+                cx.exchange_cancelled_row(Some(&order), &error);
             }
         }
         cx.store.upsert_order(order);

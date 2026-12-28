@@ -124,6 +124,12 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   remain authoritative; it does not invent a cancellation or fill event.
   That answer for a whole batch, without naming its orders, has each of them read
   (TEAL-1306).
+- An attached leg cancelled together with its entry, when Bybit answers that the entry is
+  gone, ends with the entry only if the entry was cancelled without any fill. A partly
+  filled entry reads `Cancelled` with a non-zero `cumExecQty` while a separate
+  `PartialStopLoss` for the filled part stays `Untriggered` (inverse, live 2026-12-28), so
+  the leg is reported unknown and "may still be open" (TEAL-1354). HyroTrader shares the
+  rule; its rows were not measured.
 - A cancel of several orders goes out in parts of up to ten orders of one category, or one
   order each without a batch endpoint, and a refused part or row stops no other; see
   [Cancelling several orders at once](../../README.md#cancelling-several-orders-at-once-teal-1306).

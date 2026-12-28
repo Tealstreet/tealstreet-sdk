@@ -3666,7 +3666,7 @@ impl Venue for BybitLinear {
         let query = sign::Query::new()
             .str("category", self.paths.category)
             .str("symbol", &read.symbol)
-            .str("orderId", &read.id);
+            .str("orderId", trading::native_id(&read.id));
         self.send_read(
             cx,
             Rest::get("/v5/order/realtime", query).signed(),

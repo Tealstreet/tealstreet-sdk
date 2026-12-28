@@ -1168,6 +1168,35 @@ fn sibling_compensation_stops_after_an_unknown_cancel() {
     ));
 }
 
+/// TEAL-1252: 102067 ("filled, triggered, canceled or does not exist") on the amend-tpsl that
+/// drops one leg may follow a stop that already fired: nothing more is sent, and it is Unknown.
+#[test]
+fn a_leg_drop_answered_102067_sends_nothing_more() {
+    for reply in [
+        r#"{"code":"102067","msg":"Order modification failed as the order has been filled, triggered, canceled or does not exist.","data":null}"#,
+        r#"{"code":"1","msg":"","data":[{"tpslId":"91","code":"102067","msg":"Order modification failed as the order has been filled, triggered, canceled or does not exist."}]}"#,
+    ] {
+        let mut h = setup(5);
+        seed_siblings(&mut h);
+        h.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: vec!["91__take_profit".into()],
+            }),
+        );
+        h.collect();
+        h.reply("amend-tpsl", reply);
+        assert_unknown_halt(&mut h, &["amend-tpsl"], 0, &[]);
+        // Only the census may follow: no cancel, no put-back.
+        assert!(
+            h.pending.iter().all(|r| r.method == Method::Get),
+            "{reply}: {:?}",
+            h.requests
+        );
+    }
+}
+
 #[test]
 fn opening_trigger_children_stop_after_a_code_less_unproven_ack() {
     // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/blofin/blofin.exchange.ts:1558-1559,2038-2050.

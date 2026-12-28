@@ -105,13 +105,13 @@ fn a_crossing_post_only_is_told_once_with_its_order() {
         ("orderType", "limit".into()),
         ("price", 90.0.into()),
         ("amount", 2.0.into()),
-        ("filled", 0.0.into()),
         ("remaining", 2.0.into()),
         ("venueCode", "post_only_fill_cancel".into()),
         ("causeCode", "POST_ONLY_WOULD_TAKE".into()),
     ] {
         assert_eq!(field(event, name), Some(&value), "{name}");
     }
+    assert_eq!(field(event, "filled"), None);
     // A chase reads the refusal from the row, on the unified account too.
     let order = h
         .engine
