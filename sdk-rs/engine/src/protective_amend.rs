@@ -1,7 +1,7 @@
 //! A stop or take-profit edit that cannot stand is refused before anything is
 //! canceled. Most venues amend these by cancel-then-place, so a replacement the
 //! venue refuses would leave the position without its protection.
-use crate::model::{OrderSide, OrderStatus, OrderType, PlaceOrderOpts, StopScope, StopTriggerType};
+use crate::model::{OrderSide, OrderStatus, OrderType, PlaceOrderOpts, StopTriggerType};
 use crate::store::Store;
 
 /// A ticker older than this does not count as the price the venue will check.
@@ -11,8 +11,7 @@ pub const FRESH_TICKER_MS: f64 = 5_000.0;
 const IMPLAUSIBLE_RATIO: f64 = 10.0;
 
 /// A leg named after the order it belongs to (`{id}__tp`, `{id}_sl`, as in
-/// `order_locks`), or one naming its parent. A standalone stop names its entry or
-/// group too, but is an order of its own, with its own edit (TEAL-1252).
+/// `order_locks`), or one naming the order it is part of.
 fn attached(store: &Store, order: &crate::model::Order) -> bool {
     const LEG_SUFFIXES: [&str; 8] = [
         "__stop_loss",
@@ -24,9 +23,7 @@ fn attached(store: &Store, order: &crate::model::Order) -> bool {
         "_sl",
         "_tp",
     ];
-    let standalone =
-        order.extra.as_ref().and_then(|extra| extra.stop_scope) == Some(StopScope::Standalone);
-    (order.parent_id.is_some() && !standalone)
+    order.attached_to().is_some()
         || LEG_SUFFIXES.iter().any(|suffix| {
             order
                 .id

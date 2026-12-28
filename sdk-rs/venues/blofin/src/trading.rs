@@ -914,7 +914,7 @@ fn lost_cancel_route<'s>(
     let order = store
         .lost_order(id)
         .filter(|o| o.status != OrderStatus::Creating && !o.id.starts_with("creating:"))
-        .filter(|o| !attached_inline(o))?;
+        .filter(|o| o.attached_to().is_none())?;
     let family = match (order.kind, id.split_once("__")) {
         (OrderType::Limit | OrderType::Market, None) => 0,
         (OrderType::Conditional, None) => 2,
@@ -981,17 +981,11 @@ fn cancel_store_ids(
     }
     out
 }
-/// Whether `order` still rides its entry. A filled entry's TP/SL names that entry too, but is
-/// its own order with its own cancel.
-fn attached_inline(order: &Order) -> bool {
-    order.parent_id.is_some()
-        && order.extra.as_ref().and_then(|extra| extra.stop_scope) != Some(StopScope::Standalone)
-}
 /// The tpsl whose kept standalone leg `id` is: its one cancel-tpsl ends every leg.
 fn tpsl_leg_of<'i>(store: &safe_cex_engine::Store, id: &'i str) -> Option<&'i str> {
     let order = store
         .lost_order(id)
-        .filter(|o| !attached_inline(o) && o.status != OrderStatus::Creating)?;
+        .filter(|o| o.attached_to().is_none() && o.status != OrderStatus::Creating)?;
     let suffix = match order.kind {
         OrderType::TakeProfit => "__take_profit",
         OrderType::StopLoss => "__stop_loss",
@@ -3282,7 +3276,7 @@ impl Blofin {
             !cx.store
                 .orders()
                 .iter()
-                .any(|o| o.id == *id || (attached_inline(o) && o.parent_id.as_ref() == Some(id)))
+                .any(|o| o.id == *id || o.attached_to() == Some(id.as_str()))
         });
         let policy = PreflightPolicy {
             purpose: PreflightPurpose::WriteAfterReads,

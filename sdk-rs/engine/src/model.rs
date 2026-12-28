@@ -645,6 +645,17 @@ pub mod order_trigger_word {
     }
 }
 
+impl Order {
+    /// The order this one is part of. A standalone stop may name its filled entry too, but is an
+    /// order of its own, with its own edit and cancel (TEAL-1252).
+    pub fn attached_to(&self) -> Option<&str> {
+        let scope = self.extra.as_ref().and_then(|extra| extra.stop_scope);
+        self.parent_id
+            .as_deref()
+            .filter(|_| scope != Some(StopScope::Standalone))
+    }
+}
+
 /// Order identity supplied by the caller when cancellation precedes reconciliation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelOrderRef {
