@@ -522,6 +522,11 @@ genuine signature answers still receive only one retry before permanent refusal.
 Public/frame-fed, non-EEA and already-configured refresh paths retain their
 existing behavior. No startup step places or replays a trading write.
 
+OKX answers a price read with every market of that kind, listed for the account or not. An account
+with no market of a kind (an EU account that lists only X-Perps, asked for perpetual swaps) matches no
+row, and that part still counts as read (TEAL-1349). It is read again when a row cannot be read, or when the
+account does list such markets and none of them got a row.
+
 ## Ordinary-order history coverage
 
 An explicit range older than seven days reads ordinary recent history first,
