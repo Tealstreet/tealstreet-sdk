@@ -753,6 +753,10 @@ fn a_reply_revealing_a_link_the_store_never_knew_names_the_legs() {
     let message = h.failure(2);
     assert!(message.contains("Entry 100 was cancelled"), "{message}");
     assert!(message.contains("may still be open"), "{message}");
+    assert_eq!(
+        safe_cex_engine::test_support::cancelled_ids(&h.failures[0].1),
+        ["100"]
+    );
 }
 
 #[test]
@@ -1129,6 +1133,10 @@ fn an_entry_with_no_known_client_id_needs_its_reply_to_rule_a_link_out() {
             "{body}: {message}"
         );
         assert!(message.contains("may still be open"), "{body}: {message}");
+        assert_eq!(
+            safe_cex_engine::test_support::cancelled_ids(&h.failures[0].1),
+            ["100"]
+        );
     }
 
     // A plain client ID, a fill, or an already-gone reply (ruling 5) succeeds as before.
@@ -1178,6 +1186,10 @@ fn an_entry_absent_from_the_store_needs_its_reply_to_rule_a_link_out() {
             "{body}: {message}"
         );
         assert!(message.contains("may still be open"), "{body}: {message}");
+        assert_eq!(
+            safe_cex_engine::test_support::cancelled_ids(&h.failures[0].1),
+            ["100"]
+        );
     }
     // A plain order this client placed is known plain before the store sees it.
     let mut h = Harness::new();

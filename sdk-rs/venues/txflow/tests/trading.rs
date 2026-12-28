@@ -1460,3 +1460,20 @@ fn a_refused_write_signature_is_not_sent_and_reports_no_unknown() {
     );
     assert!(unknown_support::unknown_events(&out).is_empty());
 }
+
+#[test]
+fn an_unconfirmed_reply_is_sent_with_txflows_text_cleaned() {
+    for field in ["message", "response"] {
+        let mut e = engine();
+        place(&mut e, 8, vec![limit("lost")]);
+        let r = write(&mut e);
+        let body =
+            format!(r#"{{"status":"ok","code":7,"{field}":"queued signature=madeupvalue"}}"#);
+        ack(&mut e, &r, 200, &body);
+        let [error] = failures(&mut e).try_into().unwrap();
+        let sent = safe_cex_engine::test_support::sent_without(&error, "madeupvalue");
+        assert_eq!(sent["outcome"], "unknown");
+        assert_eq!(sent["venueCode"], "7");
+        assert!(sent["venueMessage"].as_str().unwrap().contains("queued"));
+    }
+}

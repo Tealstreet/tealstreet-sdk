@@ -735,7 +735,7 @@ fn encode(actions: &[Action]) -> String {
             Action::Notice(Notice::CommandFailed { command, error }) => ActionOut::Done {
                 command: *command,
                 result: None,
-                error: Some(error.legacy_text().into()),
+                error: Some(error.host_text().into()),
                 detail: Some(error),
             },
             Action::Notice(Notice::CommandProgress { command, receipts }) => {
@@ -884,7 +884,7 @@ fn host_resource_id(value: f64) -> Result<u64, js_sys::Error> {
 }
 
 fn construction_error(detail: safe_cex_engine::VenueError) -> js_sys::Error {
-    let error = js_sys::Error::new(&detail.message);
+    let error = js_sys::Error::new(&detail.host_text());
     if let Ok(json) = serde_json::to_string(&detail) {
         let _ = js_sys::Reflect::set(error.as_ref(), &"venueError".into(), &json.into());
     }
@@ -3498,6 +3498,30 @@ mod tests {
             assert_eq!(
                 rows[0]["detail"]["causeCode"],
                 cause.order_refusal_str().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn a_failure_is_encoded_with_the_exchanges_text_cleaned() {
+        let error =
+            safe_cex_engine::VenueError::new("lost signature=madeupvalue. Check your open orders")
+                .venue_code("50004")
+                .venue_message("timeout\nsignature=madeupvalue");
+        let structured = error.clone().partial(&["a".to_owned()], 2, 1);
+        for error in [error, structured] {
+            let encoded = encode(&[Action::Notice(Notice::CommandFailed { command: 1, error })]);
+            assert!(!encoded.contains("madeupvalue"), "{encoded}");
+            let rows: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            for text in [&rows[0]["error"], &rows[0]["detail"]["message"]] {
+                let text = text.as_str().unwrap();
+                assert!(text.contains("lost") && text.contains("Check your open orders"));
+            }
+            assert_eq!(rows[0]["detail"]["venueCode"], "50004");
+            let kept = rows[0]["detail"]["venueMessage"].as_str().unwrap();
+            assert!(
+                kept.starts_with("timeout ") && !kept.contains('\n'),
+                "{kept}"
             );
         }
     }

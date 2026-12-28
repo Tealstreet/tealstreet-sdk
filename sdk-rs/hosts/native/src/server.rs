@@ -1419,7 +1419,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         let text = encode_notice(ServerNotice::Done {
                             command: pending.original,
                             result: None,
-                            error: Some(error.legacy_text().into()),
+                            error: Some(error.host_text().into()),
                             detail: Some(&error),
                         });
                         let text = self.bounded_done(pending.original, text);
@@ -1657,7 +1657,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     let text = encode_notice(ServerNotice::Done {
                         command: pending.original,
                         result: None,
-                        error: Some(error.legacy_text().into()),
+                        error: Some(error.host_text().into()),
                         detail: Some(&error),
                     });
                     self.send(
@@ -1933,7 +1933,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         encode_notice(ServerNotice::Done {
             command,
             result: None,
-            error: Some(error.legacy_text().into()),
+            error: Some(error.host_text().into()),
             detail: Some(&error),
         })
     }
@@ -2116,7 +2116,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 let text = encode_notice(ServerNotice::Done {
                     command,
                     result: None,
-                    error: Some(error.legacy_text().into()),
+                    error: Some(error.host_text().into()),
                     detail: Some(&error),
                 });
                 self.send(client, Outgoing::Text(self.bounded_done(command, text)));
@@ -2144,7 +2144,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 let text = encode_notice(ServerNotice::Done {
                     command: *command,
                     result: None,
-                    error: Some(error.legacy_text().into()),
+                    error: Some(error.host_text().into()),
                     detail: Some(&error),
                 });
                 self.send(client, Outgoing::Text(self.bounded_done(*command, text)));
@@ -2156,7 +2156,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 let text = encode_notice(ServerNotice::Done {
                     command: *command,
                     result: None,
-                    error: Some(error.legacy_text().into()),
+                    error: Some(error.host_text().into()),
                     detail: Some(&error),
                 });
                 self.send(client, Outgoing::Text(self.bounded_done(*command, text)));
@@ -2282,7 +2282,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             let text = encode_notice(ServerNotice::Done {
                 command: original,
                 result: None,
-                error: Some(error.legacy_text().into()),
+                error: Some(error.host_text().into()),
                 detail: Some(&error),
             });
             self.send(client, Outgoing::Text(self.bounded_done(original, text)));
@@ -2303,7 +2303,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 let text = encode_notice(ServerNotice::Done {
                     command: original,
                     result: None,
-                    error: Some(error.legacy_text().into()),
+                    error: Some(error.host_text().into()),
                     detail: Some(&error),
                 });
                 self.send(client, Outgoing::Text(self.bounded_done(original, text)));
@@ -2588,7 +2588,7 @@ enum ServerNotice<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_optional_text")]
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_optional_message")]
         error: Option<std::borrow::Cow<'a, str>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<&'a VenueError>,

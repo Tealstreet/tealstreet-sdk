@@ -149,3 +149,48 @@ fn an_unlisted_row_code_reaches_the_user_with_its_text() {
         );
     }
 }
+
+#[test]
+fn an_unconfirmed_write_is_sent_with_blofins_text_cleaned() {
+    use safe_cex_engine::test_support::sent_without;
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    let stop =
+        json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":1,"price":54000});
+    h.handle(
+        1.0,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: serde_json::from_value(json!([stop])).unwrap(),
+        }),
+    );
+    h.collect();
+    let request = h.take("order-tpsl");
+    h.respond(
+        request,
+        r#"{"code":"102114","msg":"already set signature=madeupvalue","data":null}"#,
+    );
+    let sent = sent_without(unknown(&h), "madeupvalue");
+    assert_eq!(sent["venueCode"], "102114");
+    assert!(sent.to_string().contains("already set"));
+
+    let mut h = resting();
+    let request = place(&mut h);
+    h.handle(
+        2.0,
+        Event::HttpFailed {
+            request: request.id,
+            error: "connection reset signature=madeupvalue",
+        },
+    );
+    h.collect();
+    let sent = sent_without(unknown(&h), "madeupvalue");
+    assert_eq!(sent["outcome"], "unknown");
+    assert!(
+        sent["message"]
+            .as_str()
+            .unwrap()
+            .contains("connection reset")
+    );
+}

@@ -532,6 +532,10 @@ fn a_reply_that_never_reports_a_client_id_fails_closed_for_an_unidentified_entry
             "{}",
             error.message
         );
+        assert_eq!(
+            safe_cex_engine::test_support::cancelled_ids(&error),
+            ["100"]
+        );
     }
     // A plain client ID the store knows rules a link out with no reply evidence.
     let (mut e, _) = ready_orders(&format!("[{}]", entry_row(Some(42), "0")));

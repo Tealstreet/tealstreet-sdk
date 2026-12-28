@@ -1257,6 +1257,17 @@ fn not_sent(message: impl Into<String>) -> VenueError {
 mod typed_refusal_tests {
     use super::*;
     #[test]
+    fn an_unconfirmed_write_is_sent_with_crypto_coms_text_cleaned() {
+        let error = VenueError::new(unconfirmed_text("lost signature=madeupvalue"))
+            .venue_code("40101")
+            .outcome(Outcome::Unknown);
+        let sent = safe_cex_engine::test_support::sent_without(&error, "madeupvalue");
+        assert_eq!(sent["outcome"], "unknown");
+        assert_eq!(sent["venueCode"], "40101");
+        let message = sent["message"].as_str().unwrap();
+        assert!(message.contains("lost") && message.contains("Check your open orders"));
+    }
+    #[test]
     fn typed_refusals_keep_unknown_statuses_and_codes_untyped() {
         use safe_cex_engine::classify::{self, Intent, Native, NativeCode, Released};
         for (code, cause) in [(43005, "POST_ONLY_WOULD_TAKE")] {

@@ -624,3 +624,26 @@ fn a_sealed_http_failure_names_okxs_answer_on_the_command_and_its_waiting_leg() 
         );
     }
 }
+
+#[test]
+fn an_unconfirmed_reply_is_sent_with_okxs_text_cleaned() {
+    let mut e = trading_engine();
+    let out = place(&mut e, serde_json::from_value(json!([normal(1.)])).unwrap());
+    let request = mutation(&out);
+    let body = r#"{"code":"50004","msg":"Operation timeout signature=madeupvalue","data":[]}"#;
+    reply(&mut e, &Action::Http(request), body, 6.);
+    let out = prepared(&mut e, 6.);
+    let terminals = terminals(&out, 1);
+    let [Err(error)] = terminals.as_slice() else {
+        panic!("one terminal: {out:?}")
+    };
+    let sent = safe_cex_engine::test_support::sent_without(error, "madeupvalue");
+    assert_eq!(sent["outcome"], "unknown");
+    assert_eq!(sent["venueCode"], "50004");
+    assert!(
+        sent["venueMessage"]
+            .as_str()
+            .unwrap()
+            .contains("Operation timeout")
+    );
+}

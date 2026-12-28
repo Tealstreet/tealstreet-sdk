@@ -676,10 +676,7 @@ pub struct VenueError {
     #[cfg(feature = "bingx-write-diagnostics")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bingx_write_shape: Option<bingx_write_shape::BingxWriteShape>,
-    #[cfg_attr(
-        not(target_arch = "wasm32"),
-        serde(serialize_with = "crate::diagnostic::serialize_text")
-    )]
+    #[serde(serialize_with = "crate::diagnostic::serialize_message")]
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<ErrorKind>,
@@ -693,10 +690,9 @@ pub struct VenueError {
     #[cfg(feature = "history-row-diagnostics")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_decode: Option<HistoryDecode>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(
-        not(target_arch = "wasm32"),
-        serde(serialize_with = "crate::diagnostic::serialize_optional_text")
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::diagnostic::serialize_kept"
     )]
     pub venue_message: Option<VenueMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1017,8 +1013,17 @@ impl VenueError {
     /// The `error` string hosts send today: the message, or for a partial
     /// batch the JSON object `host.mjs` unpacks into `partialOrderIds`.
     pub fn legacy_text(&self) -> String {
+        self.legacy(&self.message)
+    }
+
+    /// [`Self::legacy_text`] as a host sends it, with the message its `detail` gives.
+    pub fn host_text(&self) -> String {
+        self.legacy(&crate::diagnostic::clean_message(&self.message))
+    }
+
+    fn legacy(&self, message: &str) -> String {
         let Some(partial) = &self.partial else {
-            return self.message.clone();
+            return message.to_owned();
         };
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -1032,13 +1037,13 @@ impl VenueError {
             failed_order_index: Option<usize>,
         }
         serde_json::to_string(&Legacy {
-            message: &self.message,
+            message,
             partial_order_ids: &partial.order_ids,
             partial_order_count: partial.order_ids.len(),
             total_order_count: partial.total,
             failed_order_index: partial.failed_index,
         })
-        .unwrap_or_else(|_| self.message.clone())
+        .unwrap_or_else(|_| message.to_owned())
     }
 }
 

@@ -750,6 +750,10 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
             && message.contains("didn’t report its client ID"),
         "{message}"
     );
+    assert_eq!(
+        safe_cex_engine::test_support::cancelled_ids(h.failures.last().unwrap()),
+        [ENTRY]
+    );
 
     // Codex FINDINGS on 2cb98526: a null client ID is no more proof than an absent one.
     let mut h = harness(vec![id_less()]);
@@ -1152,6 +1156,10 @@ fn an_id_less_entry_with_a_conditional_order_open_names_the_candidates() {
             && message.contains("702")
             && !message.contains("555"),
         "{message}"
+    );
+    assert_eq!(
+        safe_cex_engine::test_support::cancelled_ids(h.failures.last().unwrap()),
+        [ENTRY]
     );
 }
 

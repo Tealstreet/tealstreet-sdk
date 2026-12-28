@@ -135,3 +135,186 @@ fn admission_correlation_keeps_only_validated_attempt_ids_in_its_event() {
         assert!(!clean.contains("fixture-secret"));
     }
 }
+
+/// The message and the exchange's text as a host gets them.
+fn sent(message: &str, venue: &str) -> (String, String) {
+    let error = VenueError::new(message)
+        .outcome(safe_cex_engine::Outcome::Unknown)
+        .venue_code("50004")
+        .venue_message(venue);
+    let wire = serde_json::to_value(&error).unwrap();
+    assert_eq!(wire["venueCode"], "50004");
+    assert_eq!(wire["outcome"], "unknown");
+    assert_eq!(wire["message"], error.host_text());
+    let text = |key: &str| wire[key].as_str().unwrap().to_owned();
+    (text("message"), text("venueMessage"))
+}
+
+#[test]
+fn an_error_is_sent_with_its_text_cleaned() {
+    let echoed = "Bad request GET https://venue.example/order?symbol=ABC&signature=madeupsig \
+                  Authorization: Bearer madeuptoken";
+    let clean =
+        "Bad request GET https://venue.example/order?[redacted] Authorization: Bearer [redacted]";
+    let (message, venue) = sent(
+        &format!("{echoed} (50004). Check your open orders before trying again."),
+        echoed,
+    );
+    assert_eq!(
+        message,
+        format!("{clean} (50004). Check your open orders before trying again.")
+    );
+    assert_eq!(venue, clean);
+    let refusal = "Order price is too far from the mark price (limit 5%).";
+    assert_eq!(sent(refusal, refusal), (refusal.into(), refusal.into()));
+
+    // Both texts of a partial batch, and the IDs its fields carry.
+    let id = "01234567-89ab-cdef-0123-456789abcdef".to_owned();
+    let error = VenueError::new(format!("{echoed} for {id}")).partial(std::slice::from_ref(&id), 2, 1);
+    let legacy: serde_json::Value = serde_json::from_str(&error.host_text()).unwrap();
+    assert_eq!(legacy["message"], format!("{clean} for [redacted]"));
+    assert_eq!(
+        legacy["message"],
+        serde_json::to_value(&error).unwrap()["message"]
+    );
+    assert_eq!(legacy["partialOrderIds"], serde_json::json!([id]));
+}
+
+#[test]
+fn an_encoded_word_leaves_the_message_whole() {
+    let tail = "Your order may still be open. Check your open orders before trying again.";
+    for word in [
+        "a\\u0062madeup",
+        "%7Bmadeup%7D",
+        "x&quot;madeup&quot;y",
+        "\\madeup",
+    ] {
+        for (text, clean) in [
+            (
+                format!("{word} was refused. {tail}"),
+                format!("was refused. {tail}"),
+            ),
+            (
+                format!("The order {word} was refused. {tail}"),
+                format!("The order was refused. {tail}"),
+            ),
+            (format!("{tail} Refused {word}"), format!("{tail} Refused")),
+        ] {
+            assert_eq!(sent(&text, "").0, clean, "{text}");
+        }
+    }
+    // The value an encoded word opens goes with it.
+    for opened in [
+        r#"{"\u0073ecret":"madeup afterspace"}"#,
+        "s\\u0065cret= afterspace",
+        "secret%3D afterspace",
+    ] {
+        assert_eq!(
+            sent(&format!("Refused: {opened} {tail}"), "").0,
+            format!("Refused: {tail}"),
+            "{opened}"
+        );
+    }
+}
+
+#[test]
+fn text_is_one_line_and_only_the_exchanges_own_is_bounded() {
+    let (message, venue) = sent(
+        "Refused\r\n by\u{7} the\u{202e} ex\u{200b}change\u{1b}[31m",
+        "Refused\n\tby \u{2066}it\u{0}",
+    );
+    assert_eq!(message, "Refused by the exchange[31m");
+    assert_eq!(venue, "Refused by it");
+    // A hidden character inside a name does not hide the name.
+    assert_eq!(
+        sent("sig\u{200b}nature=madeup", "").0,
+        "signature=[redacted]"
+    );
+
+    let entries = "12345, ".repeat(100);
+    let long = format!(
+        "Entries {entries}and more may still be open. Check your open orders before trying again."
+    );
+    let (message, venue) = sent(&long, &"né ".repeat(400));
+    assert_eq!(message, long);
+    assert!(venue.chars().count() <= 200, "{venue}");
+    assert!(venue.ends_with("né"), "{venue}");
+}
+
+#[test]
+fn cleaning_twice_is_cleaning_once() {
+    use safe_cex_engine::diagnostic::{clean_kept, clean_message, scrub, scrub_text};
+    let run = "madeup0Run".repeat(5);
+    let mut samples: Vec<String> = [
+        "signature=madeup",
+        "signature: madeup and more",
+        "Authorization: Bearer madeup",
+        "Authorization: Bearer madeup madeup",
+        "token: {\"a\":1} left",
+        "\"token\":\"made up\", next",
+        "\"token\":\"made up",
+        "GET https://user:madeup@venue.example/a?b=c#d end",
+        "[10001] Order refused",
+        "[\"a\"]",
+        "{\"msg\":\"signature=madeup\",\"secret\":1}",
+        "{\"msg\":\"a\\\\b\",\"data\":\"{\\\"a\\\":1}\"}",
+        "bad \\ word",
+        "50%25 word",
+        "a &amp; b",
+        "-----BEGIN PRIVATE KEY-----",
+        " spaced \n text ",
+        "",
+    ]
+    .map(String::from)
+    .into();
+    samples.push(format!("order {run} and /{run}/x="));
+    samples.push(format!("token={run}"));
+    // The bound falls on every part of a mark.
+    samples.extend((170..=200).map(|n| {
+        format!(
+            "{} token={run} tail",
+            "a ".repeat(n / 2) + &"b".repeat(n % 2)
+        )
+    }));
+    samples.extend((180..=200).map(|n| format!("{}\"token\":\"{run}\"", ".".repeat(n))));
+    let warnings = [
+        "",
+        " Check your open orders before trying again.",
+        " It may still be open. Check your open orders before trying again.",
+    ];
+    for sample in &samples {
+        for warning in warnings {
+            let text = if warning.is_empty() {
+                sample.clone()
+            } else {
+                format!("{sample}.{warning}")
+            };
+            let message = clean_message(&text);
+            assert_eq!(clean_message(&message), message, "{text}");
+            if !message.starts_with('{') {
+                assert_eq!(scrub(&message), message, "{text}");
+            }
+            // An unclosed quote takes the words up to the closing action.
+            let kept = if sample.ends_with("made up") {
+                warning.rsplit(". ").next().unwrap()
+            } else {
+                warning
+            };
+            assert!(
+                message.ends_with(kept.trim()) || text.contains("PRIVATE KEY"),
+                "{text}: {message}"
+            );
+            for clean in [clean_kept, scrub_text, scrub] {
+                let once = clean(&text);
+                assert_eq!(clean(&once), once, "{text}");
+            }
+        }
+    }
+    for warning in &warnings[1..] {
+        let text = format!("Authorization: Bearer madeup (50004).{warning}");
+        assert_eq!(
+            clean_message(&text),
+            format!("Authorization: Bearer [redacted] (50004).{warning}")
+        );
+    }
+}

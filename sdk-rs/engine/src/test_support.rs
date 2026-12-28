@@ -988,3 +988,29 @@ impl Revocable {
         self.0.lock().unwrap().1
     }
 }
+
+/// What a host sends for `error`, checked to hold none of `word`.
+pub fn sent_without(error: &crate::VenueError, word: &str) -> serde_json::Value {
+    let sent = serde_json::to_value(error).unwrap();
+    assert!(!sent.to_string().contains(word), "{sent}");
+    assert!(!error.host_text().contains(word), "{}", error.host_text());
+    sent
+}
+
+/// The native IDs `error` records as cancelled, in its structured rows.
+pub fn cancelled_ids(error: &crate::VenueError) -> Vec<String> {
+    use crate::write_plan::{AppliedEffect, ElementResult};
+    error
+        .elements
+        .iter()
+        .flat_map(|rows| rows.iter())
+        .filter_map(|row| match &row.result {
+            ElementResult::Applied {
+                effect: AppliedEffect::Cancel,
+                target_order_id,
+                ..
+            } => target_order_id.as_ref().map(ToString::to_string),
+            _ => None,
+        })
+        .collect()
+}

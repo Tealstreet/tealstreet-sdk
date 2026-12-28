@@ -1,5 +1,8 @@
 //! Diagnostic text shared by journal, formatting and telemetry sinks.
 use serde::Deserialize;
+const REDACTED: &str = "[redacted]";
+/// Characters a host gets of the exchange's own text beside the message.
+const KEPT_CHARS: usize = 200;
 /// Key names whose value is a credential, whatever follows them.
 const SENSITIVE_KEYS: &[&str] = &[
     "authorization",
@@ -116,6 +119,24 @@ fn value_len(text: &str) -> usize {
         .unwrap_or(text.len())
 }
 
+/// A `{…}` or `[…]` value runs to its own closing bracket, or to the end without one, and to
+/// the end of the word around that.
+fn nested_len(text: &str) -> usize {
+    let (mut depth, mut quoted) = (0, false);
+    for (index, c) in text.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '{' | '[' if !quoted => depth += 1,
+            '}' | ']' if !quoted => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && !quoted {
+            return index + value_len(&text[index..]);
+        }
+    }
+    text.len()
+}
+
 fn blank_len(text: &str) -> usize {
     text.find(|c: char| !matches!(c, ' ' | '\t'))
         .unwrap_or(text.len())
@@ -168,7 +189,14 @@ fn redact_named(text: &str) -> String {
             out.push_str(&rest[..spaced]);
             rest = &rest[spaced..];
         }
-        let value = if let Some(quote) = quoted {
+        let value = if quoted.is_none() && rest.starts_with(REDACTED) {
+            // Already cleaned: the sentence's own punctuation after it stays.
+            let word = &rest[REDACTED.len()..value_len(rest)];
+            REDACTED.len()
+                + word
+                    .trim_end_matches(['.', ',', ';', ':', '!', '?', ')'])
+                    .len()
+        } else if let Some(quote) = quoted {
             let mut preceding_slashes = 0;
             rest.char_indices()
                 .find_map(|(index, c)| {
@@ -176,9 +204,13 @@ fn redact_named(text: &str) -> String {
                     preceding_slashes = if c == '\\' { preceding_slashes + 1 } else { 0 };
                     closes.then_some(index.saturating_sub(slashes))
                 })
-                .unwrap_or(rest.len())
+                .unwrap_or(if rest.starts_with(REDACTED) {
+                    REDACTED.len()
+                } else {
+                    rest.len()
+                })
         } else if rest.starts_with(['{', '[']) {
-            rest.len()
+            nested_len(rest)
         } else {
             value_len(rest)
         };
@@ -198,19 +230,24 @@ pub fn scrub_text(text: &str) -> String {
         return "[redacted private key]".into();
     }
     let text = strip_query(text);
+    if encoded(&text) {
+        return "[diagnostic omitted]".into();
+    }
+    redact_runs(&redact_named(&text))
+}
+
+fn encoded(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    let percent_encoded = text.as_bytes().windows(3).any(|bytes| {
-        bytes[0] == b'%' && bytes[1].is_ascii_hexdigit() && bytes[2].is_ascii_hexdigit()
-    });
-    if text.contains('\\')
-        || percent_encoded
+    text.contains('\\')
+        || text.as_bytes().windows(3).any(|bytes| {
+            bytes[0] == b'%' && bytes[1].is_ascii_hexdigit() && bytes[2].is_ascii_hexdigit()
+        })
         || ["&quot;", "&apos;", "&amp;", "&#"]
             .iter()
             .any(|encoding| lower.contains(encoding))
-    {
-        return "[diagnostic omitted]".into();
-    }
-    let text = redact_named(&text);
+}
+
+fn redact_runs(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut run = String::new();
     for c in text.chars() {
@@ -226,19 +263,108 @@ pub fn scrub_text(text: &str) -> String {
     out
 }
 
-/// Diagnostic serialization keeps the live error or transport value intact.
-pub fn serialize_text<S: serde::Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&scrub(text))
+/// One line, without control, direction or zero-width characters.
+fn plain_line(text: &str) -> String {
+    let invisible = |c: &char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        let from = out.len();
+        if from > 0 {
+            out.push(' ');
+        }
+        let start = out.len();
+        out.extend(word.chars().filter(|c| !invisible(c)));
+        if out.len() == start {
+            out.truncate(from);
+        }
+    }
+    out
 }
 
-pub fn serialize_optional_text<S: serde::Serializer, T: AsRef<str>>(
+/// Leaves out each encoded word up to the next whitespace, with the value it opens: the words
+/// to its closing quote, or the one after its separator.
+fn drop_encoded(text: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut words = text.split(' ');
+    while let Some(word) = words.next() {
+        if !encoded(word) {
+            out.push(word);
+            continue;
+        }
+        let lower = word.to_ascii_lowercase();
+        if word.matches('"').count() % 2 == 1 {
+            let closes = words.clone().position(|word| word.contains('"'));
+            words.nth(closes.unwrap_or(0));
+        } else if [":", "=", "%3a", "%3d"]
+            .iter()
+            .any(|end| lower.ends_with(end))
+        {
+            words.next();
+        }
+    }
+    out.join(" ")
+}
+
+/// An engine error's message as a host gets it. The sentence and its closing action stay, at
+/// any length; cleaning it again changes nothing.
+pub fn clean_message(text: &str) -> String {
+    if text.contains("PRIVATE KEY-----") {
+        return "[redacted private key]".into();
+    }
+    let text = plain_line(text);
+    if text.starts_with(['{', '[']) && serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok()
+    {
+        return scrub(&text);
+    }
+    let action = crate::error::split_action(&text).1.unwrap_or_default();
+    let closing = match text.len() - action.len() {
+        at if action.is_empty() => at,
+        at => text[..at].rfind(". ").unwrap_or(at),
+    };
+    let (said, action) = text.split_at(closing);
+    let said = redact_runs(&drop_encoded(&redact_named(&strip_query(said))));
+    format!("{said}{action}")
+}
+
+/// The exchange's own text as a host gets it beside the message: one line, bounded.
+pub fn clean_kept(text: &str) -> String {
+    let mut text = scrub_text(&plain_line(text));
+    if let Some((end, _)) = text.char_indices().nth(KEPT_CHARS) {
+        // Between words, so cleaning it again reads the same words.
+        let end = text[..end].rfind(' ').unwrap_or(end);
+        text.truncate(end);
+    }
+    text
+}
+
+pub fn serialize_message<S: serde::Serializer>(
+    text: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&clean_message(text))
+}
+
+pub fn serialize_optional_message<S: serde::Serializer, T: AsRef<str>>(
     text: &Option<T>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    match text {
-        Some(text) => serializer.serialize_some(&scrub(text.as_ref())),
-        None => serializer.serialize_none(),
-    }
+    serializer.serialize_some(&text.as_ref().map(|text| clean_message(text.as_ref())))
+}
+
+pub fn serialize_kept<S: serde::Serializer, T: AsRef<str>>(
+    text: &Option<T>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_some(&text.as_ref().map(|text| clean_kept(text.as_ref())))
+}
+
+/// Diagnostic serialization keeps the live error or transport value intact.
+pub fn serialize_text<S: serde::Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&scrub(text))
 }
 
 const MAX_DIAGNOSTIC_BYTES: usize = 65_536;
@@ -268,7 +394,10 @@ fn scrub_at(text: &str, depth: usize) -> String {
         {
             return clean;
         }
-        return "[diagnostic omitted]".into();
+        // Our own marks, or a venue's "[code] reason", are no JSON.
+        if text.trim_start().starts_with('{') {
+            return "[diagnostic omitted]".into();
+        }
     }
     scrub_text(text)
 }

@@ -605,8 +605,12 @@ leaves the engine (`finish_sealed_command`), so no venue composes it.
   `the exchange said "refused" (-1103)`.
 - The command's queued `order.outcome_unknown` and `child_leg.failed` events name the same cause in
   their message; their fields are unchanged.
-- Exchange text is scrubbed, capped at 160 characters, and dropped when it is markup or JSON. A
-  success code is never shown as a cause. "We couldn’t confirm this order" is never altered.
+- The exchange's words quoted in the sentence are cleaned, capped at 160 characters, and dropped
+  when they are markup or JSON. A success code is never shown as a cause. "We couldn’t confirm this order" is never altered.
+- Every target cleans an error's text as it is sent, after classification: `message` has no overall
+  length limit and keeps its closing action; `venueMessage` is one line of at most 200 characters.
+  `VenueError::host_text` is the same for the plain `error` string. Order ids are read from
+  `elements`, never from the text, where a long one may be redacted.
 - Tests compare the sentence with `error::carries_guidance`, which allows the cause inside it.
 
 ### An order the exchange ended by itself (TEAL-1190)

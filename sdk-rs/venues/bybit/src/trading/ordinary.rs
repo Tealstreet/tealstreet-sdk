@@ -3554,6 +3554,18 @@ mod notification_display_tests {
         assert_eq!(shown.message.matches("Check your open orders").count(), 1);
     }
     #[test]
+    fn an_unknown_is_sent_with_bybits_text_cleaned() {
+        let error = VenueError::new("lost signature=madeupvalue")
+            .venue_code("10016")
+            .outcome(Outcome::Unknown);
+        let sent =
+            safe_cex_engine::test_support::sent_without(&unknown_outcome(error), "madeupvalue");
+        assert_eq!(sent["outcome"], "unknown");
+        assert_eq!(sent["venueCode"], "10016");
+        let message = sent["message"].as_str().unwrap();
+        assert!(message.contains("lost") && message.contains("Check your open orders"));
+    }
+    #[test]
     fn unguided_unknown_and_ordinary_refusals_keep_their_distinction() {
         let shown = unknown_outcome(VenueError::new("lost").outcome(Outcome::Unknown));
         assert_eq!(shown.message.matches("Check your open orders").count(), 1);

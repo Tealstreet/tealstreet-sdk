@@ -682,4 +682,5 @@ fn a_cascade_ended_by_an_unsigned_call_reports_every_unattempted_cancel() {
         "{}",
         error.message
     );
+    assert!(safe_cex_engine::test_support::cancelled_ids(&error).contains(&"one".to_owned()));
 }
