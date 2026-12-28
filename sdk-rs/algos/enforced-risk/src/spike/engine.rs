@@ -1208,7 +1208,12 @@ impl SpikeEngine {
             Standing::Off => return Err(NotFiredReason::NoElection),
         }
         if now < self.settle_until {
-            return Err(NotFiredReason::Settling);
+            // only a rule free to fire keeps its crossing: a firing still out refuses it, as at any time
+            return Err(if state.firing.is_some() {
+                NotFiredReason::Busy
+            } else {
+                NotFiredReason::Settling
+            });
         }
         if !self.settings_current {
             return Err(NotFiredReason::StaleSettings);
@@ -1267,7 +1272,8 @@ impl SpikeEngine {
         };
         if eligible == Err(NotFiredReason::Settling) {
             let state = &mut self.rules[index];
-            // a newer crossing replaces a kept one, which is recorded
+            // a newer crossing replaces a kept one, which is recorded; with none kept,
+            // `held_after_move` stays for the crossing it was set for
             if state.settling.is_some() || state.held.is_some() {
                 drop_held(state, NotFiredReason::Settling, steps);
             }

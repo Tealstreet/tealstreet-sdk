@@ -341,6 +341,48 @@ fn a_crossing_kept_while_settling_ends_with_the_lease() {
 }
 
 #[test]
+fn a_crossing_kept_while_settling_ends_with_a_disarm_an_edit_or_a_removal() {
+    let mut disarmed = up_rule();
+    disarmed["armed"] = json!(false);
+    let mut edited = up_rule();
+    edited["trigger"]["threshold"]["value"] = json!(350.0);
+    for rules in [vec![disarmed], vec![edited], vec![]] {
+        let mut host = crossed_while_settling();
+        let steps = host
+            .engine
+            .configure(&rules, &Firings::new(), &host.view, 11_500.0);
+        assert_eq!(not_fired(&steps), vec![NotFiredReason::RuleChanged]);
+        assert!(records(&steps).is_empty());
+        assert!(host.engine.tick(&host.view, 12_000.0).is_empty());
+        assert!(records(&host.price(12_500.0, 42_410.0)).is_empty());
+    }
+}
+
+#[test]
+fn a_crossing_kept_while_settling_ends_with_lost_prices_and_is_told() {
+    let mut host = crossed_while_settling();
+    let steps = host.engine.reset_symbol("BTCUSDT", 11_500.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::PricesLost]);
+    assert!(events(&steps)[0].feed);
+    assert!(host.engine.tick(&host.view, 12_000.0).is_empty());
+    assert!(records(&host.price(12_500.0, 42_410.0)).is_empty());
+}
+
+#[test]
+fn a_crossing_while_settling_is_refused_while_a_firing_is_still_out() {
+    let mut host = Host::new(&[up_rule()], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0))[0].clone();
+    host.engine.set_standing(Standing::Holder, true, 1_100.0);
+    host.price(1_200.0, 42_000.0);
+    let steps = host.price(1_300.0, 42_400.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::Busy]);
+    host.engine
+        .record_result(&claim.id, RecordResult::Failed, &host.view, 1_400.0);
+    assert!(records(&host.engine.tick(&host.view, 3_100.0)).is_empty());
+}
+
+#[test]
 fn a_crossing_kept_while_settling_never_fires_on_a_silent_feed() {
     let mut host = crossed_while_settling();
     // a throttled page wakes long after: its last price is no proof the move still stands
