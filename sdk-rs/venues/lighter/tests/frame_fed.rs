@@ -88,7 +88,12 @@ fn source_frame_with(leverage: Option<f64>) -> Vec<u8> {
             s.margin_type = Some(MarginType::Cross);
         });
     }
-    source.set_orders(vec![Order {
+    source.set_orders(vec![resting()]);
+    snapshot_frame(&source)
+}
+
+fn resting() -> Order {
+    Order {
         id: "42".into(),
         parent_id: None,
         status: OrderStatus::Open,
@@ -108,7 +113,10 @@ fn source_frame_with(leverage: Option<f64>) -> Vec<u8> {
         take_profit: None,
         stop_loss: None,
         extra: None,
-    }]);
+    }
+}
+
+fn snapshot_frame(source: &safe_cex_engine::Store) -> Vec<u8> {
     let mut state = vec![1u8, 1];
     state.extend_from_slice(&ACCOUNT_INDEX.to_le_bytes());
     state.push(3);
@@ -169,6 +177,49 @@ fn ack(e: &mut Engine<Lighter>, timers: &mut Timers, r: &HttpRequest) -> Vec<Act
     let mut out = answer_proofs(e, NOW, actions, "open");
     out.extend(run(e, timers, NOW));
     out
+}
+
+/// The page's reads can fail while its data source still streams the account (FGM).
+#[test]
+fn a_stop_the_source_lists_is_placed_even_when_the_page_reads_fail() {
+    let (mut e, mut timers) = fed();
+    let stop = serde_json::from_value(serde_json::json!(
+        {"symbol":"ETH","type":"stop_market","side":"sell","amount":0.2,"price":80}
+    ))
+    .unwrap();
+    place(&mut e, 7, vec![stop]);
+    let sent = http(&seed_nonce(&mut e, &mut timers));
+    let send = sent.iter().find(|r| creates(r)).expect("stop write");
+    reply(&mut e, send, 200, r#"{"code":200,"tx_hash":"0xstop"}"#);
+    let reads = http(&run(&mut e, &mut timers, NOW));
+    let read = reads
+        .iter()
+        .find(|r| r.url.contains("/api/v1/accountOrders?"))
+        .expect("proof read");
+    let id = proof_ids(read).remove(0);
+
+    let mut source = safe_cex_engine::Store::default();
+    source.set_orders(vec![
+        resting(),
+        Order {
+            id: "77".into(),
+            kind: OrderType::StopLoss,
+            side: OrderSide::Sell,
+            price: 80.0,
+            amount: 0.2,
+            remaining: 0.2,
+            reduce_only: true,
+            client_order_id: Some(id.clone()),
+            ..resting()
+        },
+    ]);
+    e.apply_frame(NOW, &snapshot_frame(&source), true).unwrap();
+    reply(&mut e, read, 429, "<html>Too many requests</html>");
+    let done = terminal(&run(&mut e, &mut timers, NOW), 7);
+    let Some(Notice::CommandDone { result, .. }) = done else {
+        panic!("a listed stop is placed: {done:?}");
+    };
+    assert_eq!(result, format!("[\"{id}\"]"));
 }
 
 #[test]

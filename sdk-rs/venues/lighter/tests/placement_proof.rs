@@ -352,3 +352,128 @@ fn a_failed_placement_transaction_resyncs_the_nonce_for_the_next_write() {
     assert!(find(&out, "sendTx").is_none(), "{out:?}");
     assert!(find(&out, "nextNonce").is_some(), "{out:?}");
 }
+
+fn stop() -> Value {
+    json!({"symbol":"ETH","type":"stop_market","side":"sell","amount":0.2,"price":80})
+}
+/// Lighter's answer for a transaction that ran but could not carry out its order.
+fn undone(code: u64, message: &str) -> String {
+    let ae = json!({"code":code,"message":message}).to_string();
+    let event_info = json!({"ms":1,"m":1,"ae":ae}).to_string();
+    json!({"code":200,"hash":"0xplaced","status":2,"event_info":event_info}).to_string()
+}
+/// The transaction read that follows an empty first `accountOrders` read.
+fn no_row(e: &mut Engine<Lighter>, timers: &mut Timers, out: &[Action]) -> HttpRequest {
+    let proof = find(out, "/api/v1/accountOrders?").unwrap();
+    reply(e, &proof, 200, r#"{"code":200,"orders":[]}"#);
+    let out = drain(e, timers);
+    find(&out, "/api/v1/tx?by=hash&value=0xplaced").expect("tx status read")
+}
+
+/// TEALSTREET-NEXT-FGM: recorded live for a stop with no position to close.
+#[test]
+fn a_stop_with_nothing_to_close_is_refused_at_once_with_the_reason() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    let (mut e, mut timers) = ready_testnet();
+    let (out, id) = acknowledged(&mut e, &mut timers, stop());
+    let tx = no_row(&mut e, &mut timers, &out);
+    let native = "invalid reduce only direction";
+    reply(&mut e, &tx, 200, &undone(21738, native));
+    let out = drain(&mut e, &mut timers);
+    let Some(Err(error)) = terminal(&out) else {
+        panic!("a dropped stop fails: {out:?}");
+    };
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+    assert_eq!(error.venue_message.as_deref(), Some(native));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition)
+    );
+    assert!(e.store().order(&id).is_none(), "its row is withdrawn");
+    assert!(find(&out, "sendTx").is_none(), "nothing is resent");
+
+    // The transaction ran, so it used its nonce: the next write needs no fresh one.
+    let order: PlaceOrderOpts = serde_json::from_value(limit()).unwrap();
+    e.handle(
+        NOW,
+        Event::Command(Command::PlaceOrders {
+            command: 9,
+            orders: vec![order],
+        }),
+    );
+    let out = drain(&mut e, &mut timers);
+    assert!(find(&out, "nextNonce").is_none(), "{out:?}");
+    assert!(find(&out, "sendTx").is_some(), "{out:?}");
+}
+
+#[test]
+fn an_order_its_transaction_could_not_place_is_refused_in_the_venue_words() {
+    let (mut e, mut timers) = ready_testnet();
+    let (out, _) = acknowledged(&mut e, &mut timers, limit());
+    let tx = no_row(&mut e, &mut timers, &out);
+    reply(&mut e, &tx, 200, &undone(29999, "a rule of the venue"));
+    let out = drain(&mut e, &mut timers);
+    let Some(Err(error)) = terminal(&out) else {
+        panic!("a dropped order fails: {out:?}");
+    };
+    assert_eq!(
+        error.message,
+        "Lighter did not place the order: a rule of the venue"
+    );
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+}
+
+#[test]
+fn an_executed_transaction_without_a_reason_decides_nothing() {
+    for event_info in [r#"{\"ae\":\"\"}"#, r#"{\"ae\":\"{}\"}"#, "", "{}"] {
+        let (mut e, mut timers) = ready_testnet();
+        let (out, _) = acknowledged(&mut e, &mut timers, stop());
+        let tx = no_row(&mut e, &mut timers, &out);
+        let body = format!(r#"{{"code":200,"status":2,"event_info":"{event_info}"}}"#);
+        reply(&mut e, &tx, 200, &body);
+        let out = advance(&mut e, &mut timers, NOW + 300.0);
+        assert_eq!(terminal(&out), None, "{event_info}: {out:?}");
+        assert!(
+            find(&out, "/api/v1/accountOrders?").is_some(),
+            "{event_info}: a later read follows: {out:?}"
+        );
+    }
+}
+
+/// The account's own stream names the order while the reads that would prove it are refused.
+#[test]
+fn a_stop_the_account_lists_is_placed_even_when_its_reads_fail() {
+    for (order, placed) in [(stop(), true), (limit(), false)] {
+        let mut opts = options();
+        opts.testnet = true;
+        let (mut e, socket, mut timers) = ready_tracked(opts);
+        let (out, id) = acknowledged(&mut e, &mut timers, order);
+        let (kind, status, trigger) = if placed {
+            ("stop-loss", "pending", "80")
+        } else {
+            ("limit", "open", "0")
+        };
+        message(
+            &mut e,
+            socket,
+            NOW,
+            &json!({"type":"update/account_all_orders","channel":"account_all_orders:718895",
+                "orders":{"1":[{"order_index":77,"client_order_index":id.parse::<u64>().unwrap(),
+                    "market_index":1,"type":kind,"status":status,"is_ask":placed,
+                    "reduce_only":placed,"trigger_price":trigger,"price":"80",
+                    "time_in_force":"good-till-time","initial_base_amount":"0.2",
+                    "remaining_base_amount":"0.2","filled_base_amount":"0"}]}})
+            .to_string(),
+        );
+        drain(&mut e, &mut timers);
+        assert!(e.store().order("77").is_some(), "the stream lists it");
+        let proof = find(&out, "/api/v1/accountOrders?").unwrap();
+        reply(&mut e, &proof, 429, "<html>Too many requests</html>");
+        let out = drain(&mut e, &mut timers);
+        // A listed limit order can still be refused, so it waits for a read.
+        let expected = placed.then(|| Ok(format!("[\"{id}\"]")));
+        assert_eq!(terminal(&out), expected, "{out:?}");
+        assert!(find(&out, "sendTx").is_none(), "nothing is resent");
+    }
+}
