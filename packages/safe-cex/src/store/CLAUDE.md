@@ -209,7 +209,7 @@ an existing value, a numeric value replaces it and explicit packed absence
 clears it. TICKER_OBSERVATIONS retains independent last/mark/index receipt times;
 processing or snapshot receipt does not make a cached quote fresh.
 
-TICKER_REFERENCES (section 39) is for a frame-fed engine only, so FrameStore skips it.
+TICKER_REFERENCES (section 40) is for a frame-fed engine only, so FrameStore skips it.
 That engine dates a price by the change it receives, and refuses to edit a stop against a
 price older than five seconds. The section tells it, at most once a second and only for
 symbols with an order or a position, that the venue sent the same price again and how long

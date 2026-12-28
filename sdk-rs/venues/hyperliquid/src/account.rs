@@ -6,6 +6,7 @@ use safe_cex_engine::fresh_positions;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
+use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::store::MarketSetting;
 use safe_cex_engine::{
     Cx, ErrorKind, Fill, FillFinancials, Method, Response, TimerId, VenueError, json,
@@ -320,6 +321,15 @@ pub(crate) struct AttachedOrder {
     amount: f64,
 }
 
+impl Account {
+    pub(crate) fn minted_stop(&mut self, entry: &str, stop: &str) {
+        self.minted_stops.push_back((entry.into(), stop.into()));
+        if self.minted_stops.len() > KEPT_ATTACHED_ENTRIES {
+            self.minted_stops.pop_front();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Account {
     pub started: bool,
@@ -397,12 +407,15 @@ pub struct Account {
     /// The attached orders last listed under each entry, by the entry's oid. A waiting stop
     /// has no row of its own, so this is what names it to a client-ID lookup.
     attached: BTreeMap<u64, Vec<AttachedOrder>>,
+    /// The client IDs of recent entries and of the stop sent with each, oldest first.
+    minted_stops: VecDeque<(String, String)>,
     inflight: HashSet<String>,
     orders_refresh_due: HashSet<String>,
     pub suppressed: HashMap<String, f64>,
     /// The read epoch of each dex's last clean order census, "" the main one.
     pub clean_dexes: HashMap<String, u64>,
-    position_clean_dexes: HashSet<String>,
+    /// Each dex whose last position list was whole, with the coins it could not show.
+    position_clean_dexes: HashMap<String, Vec<String>>,
     position_rejection: u64,
     seen_fills: HashSet<u64>,
     fill_queue: VecDeque<u64>,
@@ -548,7 +561,8 @@ impl Hyperliquid {
         streamed: bool,
     ) {
         // Frame-fed: account state arrives as frames; only the builder approval
-        // a cancel-then-replace amend needs, and that amend's own reads, are read.
+        // a cancel-then-replace amend needs, that amend's own reads, and the settings of a
+        // coin whose change got no answer are read.
         if cx.frame_fed() {
             match &account_request {
                 Request::Builder { .. }
@@ -559,7 +573,8 @@ impl Hyperliquid {
                 | Request::AmendOpen { .. }
                 | Request::AmendFinal { .. }
                 | Request::CancelCheck { .. }
-                | Request::AmendMark { .. } => {}
+                | Request::AmendMark { .. }
+                | Request::Asset { .. } => {}
                 _ => return,
             }
         }
@@ -2298,6 +2313,9 @@ impl Hyperliquid {
                     && self.symbol(&row.coin) == Some(symbol.as_str())
                 {
                     self.apply_asset_setting(cx, &symbol, &row);
+                    // Frame-fed: the source's older rails must not come back over these.
+                    cx.hold_setting(SettingKey::Leverage(symbol.clone()));
+                    cx.hold_setting(SettingKey::MarginType(symbol));
                 } else {
                     self.account_failed(
                         cx,
@@ -2783,6 +2801,12 @@ impl Hyperliquid {
         );
     }
     pub(crate) fn refresh_uncertain_settings(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
+        if cx.frame_fed() {
+            if self.user().is_some() {
+                self.refresh_asset_setting(cx, symbol);
+            }
+            return;
+        }
         let dex = self.dex_of(cx, symbol).to_owned();
         self.account.state_dirty.insert(dex);
         if self.account.state_refresh_timer.is_none() {
@@ -3108,16 +3132,23 @@ impl Hyperliquid {
             .collect();
         // Any other frame may leave positions out: it stays unproven, and lists nothing.
         if authoritative || complete || !dex.is_empty() {
-            if unlisted.is_empty() {
-                self.account.position_clean_dexes.insert(dex.to_owned());
-            }
+            self.account
+                .position_clean_dexes
+                .insert(dex.to_owned(), unlisted.clone());
             let dexes = self.every_dex();
             let clean = self.discovery_settled()
                 && dexes
                     .iter()
-                    .all(|dex| self.account.position_clean_dexes.contains(dex));
+                    .all(|dex| self.account.position_clean_dexes.contains_key(dex));
+            let missing: Vec<String> = dexes
+                .iter()
+                .filter_map(|dex| self.account.position_clean_dexes.get(dex))
+                .flatten()
+                .cloned()
+                .collect();
             let dexes: Vec<&str> = dexes.iter().map(String::as_str).collect();
-            cx.store.reconcile_positions_part(clean, dex, &dexes);
+            cx.store
+                .reconcile_positions_part(clean, &missing, dex, &dexes);
         }
         StateApplied::Committed(unlisted)
     }
@@ -3649,6 +3680,15 @@ impl Hyperliquid {
                 self.account.attached.pop_first();
             }
         }
+    }
+    /// The client ID of the stop sent with the entry `client_id`. It does not say the venue
+    /// took it.
+    pub(crate) fn attached_stop_client_id(&self, client_id: &str) -> Option<&str> {
+        let minted = self.account.minted_stops.iter();
+        minted
+            .rev()
+            .find(|(entry, _)| entry == client_id)
+            .map(|(_, stop)| stop.as_str())
     }
     /// The TP/SL orders last listed under the entry `id`; empty when none was seen.
     pub(crate) fn attached_orders(&self, id: &str) -> &[AttachedOrder] {

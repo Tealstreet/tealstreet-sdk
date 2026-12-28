@@ -3,4 +3,4 @@
 /**
  * Today's host-notification spelling (`chase`, not `chaser`).
  */
-export type AlgoType = "chase" | "twap" | "exec";
+export type AlgoType = "chase" | "twap" | "exec" | "grid";

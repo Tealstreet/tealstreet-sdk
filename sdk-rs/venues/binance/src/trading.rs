@@ -107,6 +107,10 @@ const POSITION_MODE_ALREADY_SET: i64 = -4059;
 const POST_ONLY_REJECTED: i64 = -5022;
 /// REDUCE_ONLY_REJECT: nothing on the order's side to reduce.
 const REDUCE_ONLY_REJECT: i64 = -2022;
+/// A closePosition stop or take profit already rests in this direction.
+const WHOLE_STOP_EXISTS: i64 = -4130;
+/// A closePosition stop or take profit with no open position to close.
+const NO_OPEN_POSITION: i64 = -4509;
 
 pub struct Request {
     command: CommandId,
@@ -265,7 +269,15 @@ struct Job {
     /// A stop replacement's definite refusal can restore its captured original once.
     restore: Option<(PlaceOrderOpts, Option<&'static str>, Option<NativeTrailing>)>,
     /// Putting it back is under way; the replacement's refusal.
-    restoring: Option<String>,
+    restoring: Option<(i64, String)>,
+    /// A placement's whole-position stops to cancel, by order id: each is owed a put-back
+    /// from the moment its cancel lands until its replacement is confirmed (TEAL-1346).
+    replaces: HashMap<String, PutBack>,
+    /// The old stop a placement's landed cancel removed; None again once it is replaced.
+    replaced: Option<Replaced>,
+    /// PM keeps its one whole-position stop and refuses the second: the order id that
+    /// stays in force, by the refused placement's client id.
+    beside: HashMap<String, String>,
     report: Option<PlacementReport>,
     /// Linked unfilled entries whose legs follow their cancellation (TEAL-19).
     cascade: Vec<Cascade>,
@@ -942,14 +954,56 @@ impl Job {
     /// What a failed replacement cost, once its cancel has landed.
     fn gone_text(&self, unknown: bool) -> Option<String> {
         if let Some((symbol, side, kind)) = &self.replacing_stop {
-            return Some(safe_cex_engine::error::stop_gone_text(
-                symbol, *side, *kind, unknown,
-            ));
+            let text = if self.replaced.as_ref().is_some_and(|old| old.closed) {
+                safe_cex_engine::error::stop_closed_text
+            } else {
+                safe_cex_engine::error::stop_gone_text
+            };
+            return Some(text(symbol, *side, *kind, unknown));
         }
         self.replacing_order
             .as_deref()
             .filter(|_| self.ids.is_empty())
             .map(|symbol| safe_cex_engine::error::order_gone_text(symbol, unknown))
+    }
+
+    /// What a failed cancel of a stop being replaced leaves: its replacement was not sent.
+    fn cancel_failed_text(&self, call: &Call, refused: bool) -> Option<String> {
+        let Call::Cancel { ids, .. } = call else {
+            return None;
+        };
+        let [id] = ids.as_slice() else {
+            return None;
+        };
+        let old = &self.replaces.get(id)?.original;
+        let (symbol, what, price) = (&old.symbol, stop_name(old.kind), old.price.unwrap_or(0.0));
+        Some(if refused {
+            format!(
+                "Your old {symbol} {what} at {price} is still there, and the new one was not sent"
+            )
+        } else {
+            format!(
+                "Your old {symbol} {what} at {price} may have been cancelled, and the new one was not sent. Check your open orders before adding protection."
+            )
+        })
+    }
+
+    /// A cancel for a replacement landed: from here the position is owed its old stop.
+    fn owe_put_back(&mut self, id: &str, closed: bool) {
+        let Some(PutBack {
+            original,
+            position_side,
+        }) = self.replaces.remove(id)
+        else {
+            return;
+        };
+        self.replacing_stop = Some((original.symbol.clone(), original.side, original.kind));
+        self.replaced = Some(Replaced {
+            price: original.price.unwrap_or(0.0),
+            closed,
+            rows: 0..0,
+        });
+        self.restore = (!closed).then_some((original, position_side, None));
     }
 
     /// Raise the root to Unknown. Neither the PM cancel ack nor its readback
@@ -980,6 +1034,20 @@ impl Job {
 pub(crate) struct NativeTrailing {
     pub(crate) rate: f64,
     pub(crate) activate_price: Option<String>,
+}
+
+/// A stop as it rests, so that a refused replacement can put it back.
+struct PutBack {
+    original: PlaceOrderOpts,
+    position_side: Option<&'static str>,
+}
+
+struct Replaced {
+    price: f64,
+    /// Its cancel found it already closed: there is nothing to put back.
+    closed: bool,
+    /// The refused replacement's reported rows, reworded once the put-back is settled.
+    rows: Range<usize>,
 }
 
 struct Amendment {
@@ -1037,6 +1105,9 @@ pub struct TradingState {
     reported_fills: ReportedFills,
     /// While an amendment plans its replacement: the original row's hedge side.
     amended_position_side: Option<&'static str>,
+    /// While an amend's replacement or a put-back is planned: it cancels no other
+    /// whole-position stop, so Binance decides whether there is room for it.
+    keeps_whole_stops: bool,
     /// A trailing put-back's native parameters, restored rather than recomputed.
     restoring_trailing: Option<NativeTrailing>,
     #[cfg(test)]
@@ -1771,7 +1842,9 @@ impl BinanceFutures {
                     }
                 }
             }
+            self.trading.keeps_whole_stops = true;
             let plan = self.plan_place(cx, std::slice::from_ref(&amendment.replacement));
+            self.trading.keeps_whole_stops = false;
             self.trading.amended_position_side = None;
             if let Some(job) = self.trading.jobs.get_mut(&command) {
                 match plan {
@@ -1945,10 +2018,12 @@ impl BinanceFutures {
                 job.pending_cascade = job.unsent_note(&planned.call);
             }
             cx.command_progress(command, planned.receipts);
+            // A put-back is no order the caller asked for: it has no reported row.
             let elements = self
                 .trading
                 .jobs
                 .get_mut(&command)
+                .filter(|job| job.restoring.is_none())
                 .and_then(|job| job.report.as_mut())
                 .map_or(0..0, |report| report.begin(&planned.call));
             let resend = Resend {
@@ -2012,6 +2087,21 @@ impl BinanceFutures {
     ) -> VenueError {
         self.finish_cascade(cx.store, command);
         let job = self.trading.jobs.remove(&command);
+        // The old order is already cancelled: "not sent" alone would hide that.
+        if let Some(gone) = job
+            .as_ref()
+            .and_then(|job| job.gone_text(error.outcome == Some(Outcome::Unknown)))
+        {
+            error.message = safe_cex_engine::error::with_detail(&gone, &error.message);
+            error.presents = true;
+            if error.outcome != Some(Outcome::Unknown) {
+                error.outcome = None;
+                error.protection = job
+                    .as_ref()
+                    .is_some_and(|job| job.replacing_stop.is_some())
+                    .then_some(safe_cex_engine::error::Protection::Unprotected);
+            }
+        }
         if let Some(detail) = job.as_ref().and_then(|job| job.cascade_detail(Vec::new())) {
             error.message = with_cascade_detail(&error.message, &detail);
             error.presents = true;
@@ -2091,6 +2181,13 @@ impl BinanceFutures {
                 }
             } else if let Some(detail) = job.cascade_detail(first) {
                 evidence.note(&detail);
+            }
+            // It also names a stop this command cancelled, or may have, for a new one.
+            if let Some(text) = job
+                .gone_text(true)
+                .or_else(|| job.cancel_failed_text(&request.call, false))
+            {
+                evidence.note(&text);
             }
         }
         if let Some(report) = self
@@ -2656,47 +2753,37 @@ impl BinanceFutures {
                         Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_)
                     );
                 continue_after_item_refusal &= refused;
-                // The cancel landed, so the leg's words lead with what the user lost.
-                let gone = self
-                    .trading
-                    .jobs
-                    .get(&command)
-                    .filter(|_| ids.is_empty())
-                    .and_then(|job| job.gone_text(!refused));
-                known_cancel_effects |= gone.is_some();
-                let restoring = self
-                    .trading
-                    .jobs
-                    .get(&command)
-                    .and_then(|job| job.restoring.clone());
                 let detail = refusal_text(code, &message);
-                let told = match (&gone, &restoring) {
-                    (Some(gone), Some(refusal)) if refused => safe_cex_engine::error::with_detail(
-                        gone,
-                        &format!("{refusal}; putting it back failed too: {detail}"),
-                    ),
-                    // The replacement was declined; only the put-back may have landed.
-                    (Some(gone), Some(refusal)) => {
-                        let declined = self
-                            .trading
-                            .jobs
-                            .get(&command)
-                            .and_then(|job| job.gone_text(false))
-                            .unwrap_or_default();
-                        safe_cex_engine::error::restore_unconfirmed_text(
-                            &safe_cex_engine::error::with_detail(&declined, refusal),
-                            gone,
-                            &detail,
-                        )
-                    }
-                    (Some(gone), None) => safe_cex_engine::error::with_detail(gone, &detail),
-                    _ => match &modify_symbol {
+                // The cancel landed, so the leg's words lead with what the user lost.
+                let lost = if ids.is_empty() {
+                    let rows = resend.elements.clone();
+                    self.replacement_failed(cx, command, (code, &message), refused, rows)
+                } else {
+                    None
+                };
+                known_cancel_effects |= lost.is_some();
+                restore_planned = lost.as_ref().is_some_and(|(_, planned)| *planned);
+                let gone = lost.is_some();
+                let told = if let Some((told, _)) = lost {
+                    told
+                } else if let Some(kept) = self
+                    .trading
+                    .jobs
+                    .get(&command)
+                    .and_then(|job| job.cancel_failed_text(&reporting_call, refused))
+                {
+                    safe_cex_engine::error::with_detail(&kept, &detail)
+                } else if refused && code == WHOLE_STOP_EXISTS {
+                    self.schedule_orders_refresh(cx);
+                    self.whole_stop_exists_text(cx.store, command, &reporting_call)
+                } else {
+                    match &modify_symbol {
                         Some(symbol) if refused => self.modify_refusal_text(symbol, code, &detail),
                         None if refused && code == POST_ONLY_REJECTED => {
                             safe_cex_engine::error::post_only_refused_text(&detail)
                         }
                         _ => detail,
-                    },
+                    }
                 };
                 // Binance says the order can no longer change: read what it became.
                 if modify_symbol.is_some()
@@ -2704,23 +2791,6 @@ impl BinanceFutures {
                     && matches!(code, UNKNOWN_ORDER | NO_SUCH_ORDER | INVALID_ORDER_STATUS)
                 {
                     self.schedule_orders_refresh(cx);
-                }
-                // Only a proven refusal of a stop's replacement puts the old stop back, once;
-                // an unknown one may have landed, and a second protective order is never added.
-                if gone.is_some() && refused {
-                    match restoring {
-                        Some(_) => self.fail_unprotected(command, &told),
-                        None => restore_planned = self.plan_restore(cx, command, &gone, &message),
-                    }
-                } else if gone.is_some()
-                    && restoring.is_some()
-                    && let Some(job) = self.trading.jobs.get_mut(&command)
-                {
-                    // The put-back may have landed: these words, and no protection claim.
-                    job.planning_error = Some(VenueError {
-                        presents: true,
-                        ..VenueError::new(told.clone())
-                    });
                 }
                 // A cascaded leg's refusal names the leg it left open (TEAL-19).
                 let told = match &leg {
@@ -2742,10 +2812,25 @@ impl BinanceFutures {
                 else {
                     return;
                 };
-                if matches!(code, UNKNOWN_ORDER | NO_SUCH_ORDER) && gone.is_none() {
+                if matches!(code, UNKNOWN_ORDER | NO_SUCH_ORDER) && !gone {
                     fact = fact.order_gone();
                 }
                 native_fact = Some(if unproven { fact.unproven() } else { fact });
+            } else if let Some((told, planned)) = {
+                // Refused here, before it was sent: nothing reached Binance.
+                let unsent = local_error.as_ref().is_some_and(|error| {
+                    matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected))
+                });
+                let rows = resend.elements.clone();
+                self.replacement_failed(cx, command, (code, &message), unsent, rows)
+            } {
+                restore_planned = planned;
+                if !planned && let Some(job) = self.trading.jobs.get_mut(&command) {
+                    job.planning_error.get_or_insert(VenueError {
+                        presents: true,
+                        ..VenueError::new(told).outcome(Outcome::Unknown)
+                    });
+                }
             } else if let Some(name) = &leg {
                 leg_note = Some(Note::Open(unconfirmed_leg(
                     name,
@@ -2864,8 +2949,15 @@ impl BinanceFutures {
         {
             job.engine_unknown = true;
         }
+        if native_response
+            && native_fact.is_none()
+            && let Call::Cancel { ids: canceled, .. } = &reporting_call
+            && let [id] = canceled.as_slice()
+        {
+            job.owe_put_back(id, found_gone);
+        }
         if !ids.is_empty()
-            && let Some(refusal) = job.restoring.take()
+            && let Some((code, refusal)) = job.restoring.take()
         {
             let what = job
                 .replacing_stop
@@ -2875,14 +2967,33 @@ impl BinanceFutures {
                 .replacing_stop
                 .as_ref()
                 .map_or("", |(symbol, _, _)| symbol.as_str());
-            job.planning_error = Some(VenueError {
+            let restored = |text: String| VenueError {
                 kind: Some(safe_cex_engine::error::ErrorKind::Rejected),
                 outcome: Some(safe_cex_engine::error::Outcome::Rejected),
                 protection: Some(safe_cex_engine::error::Protection::Restored),
-                ..VenueError::new(format!(
+                ..VenueError::new(text)
+            };
+            job.planning_error = Some(match &job.replaced {
+                Some(old) => {
+                    let error = restored(format!(
+                        "Your new {symbol} {what} was refused, so your old {what} at {} was put back: {refusal}",
+                        old.price
+                    ));
+                    if code == 0 {
+                        error
+                    } else {
+                        error.venue_code(code.to_string())
+                    }
+                }
+                None => restored(format!(
                     "Your {symbol} {what} is unchanged: its replacement was refused, so the old {what} was put back as a new order: {refusal}"
-                ))
+                )),
             });
+        } else if !ids.is_empty() && job.replaced.as_ref().is_some_and(|old| old.rows.is_empty()) {
+            // The new stop is confirmed: nothing is owed any more.
+            job.replaced = None;
+            job.replacing_stop = None;
+            job.restore = None;
         }
         if let Some(report) = &mut job.report {
             let error = native_fact
@@ -2926,6 +3037,19 @@ impl BinanceFutures {
                 reported_rows = vec![row; resend.elements.len()];
             }
             report.record(resend.elements, reported_rows, error);
+            // The refused stop's row says what is in force now, not what was before the put-back.
+            if let (Some(old), Some(error)) = (&job.replaced, &job.planning_error) {
+                let row = if error.outcome == Some(Outcome::Unknown) {
+                    ElementResult::Unknown {
+                        error: Box::new(error.clone()),
+                    }
+                } else {
+                    ElementResult::NotSent {
+                        error: Some(Box::new(error.clone())),
+                    }
+                };
+                report.record(old.rows.clone(), vec![row; old.rows.len()], None);
+            }
         }
         if let Some(error) = ended {
             job.planning_error = Some(error);
@@ -4494,12 +4618,131 @@ impl BinanceFutures {
         }
     }
 
+    /// Why Binance refused a second whole-position stop, naming the one it kept where known.
+    fn whole_stop_exists_text(&self, store: &Store, command: CommandId, call: &Call) -> String {
+        let kept = match call {
+            Call::PlaceAlgo {
+                client_id: Some(id),
+            } => self
+                .trading
+                .jobs
+                .get(&command)
+                .and_then(|job| job.beside.get(id))
+                .and_then(|id| store.order(id))
+                .filter(|order| order.status == OrderStatus::Open),
+            _ => None,
+        };
+        match kept {
+            Some(order) => {
+                let what = stop_name(order.kind);
+                format!(
+                    "Your old {} {what} at {} is still there: Binance allows one {what} for the whole position. Move the old one, or cancel it first.",
+                    order.symbol, order.price
+                )
+            }
+            None => "The new order was not placed: Binance allows one stop and one take profit for the whole position, and that one is already open. Check your open orders.".into(),
+        }
+    }
+
+    /// A cancelled order's replacement failed: what the trader has now, and whether the old
+    /// stop's put-back is planned. None when this command cancelled nothing for it.
+    ///
+    /// Only a proven refusal of a stop's replacement puts the old stop back, once; an
+    /// unknown one may have landed, and a second protective order is never added.
+    fn replacement_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        (code, message): (i64, &str),
+        refused: bool,
+        rows: Range<usize>,
+    ) -> Option<(String, bool)> {
+        let job = self.trading.jobs.get_mut(&command)?;
+        let gone = job.gone_text(!refused)?;
+        let restoring = job.restoring.clone();
+        if restoring.is_none()
+            && let Some(old) = &mut job.replaced
+        {
+            old.rows = rows;
+        }
+        let detail = refusal_text(code, message);
+        // Either code settles it only once the old stop had its chance: believed too early,
+        // it could leave an open position without one.
+        let last = refused && (restoring.is_some() || job.restore.is_none());
+        let settled = match (&job.replacing_stop, code) {
+            // Nothing is left to protect, so nothing is missing.
+            (Some((symbol, side, kind)), NO_OPEN_POSITION) if last => {
+                let position = match side {
+                    OrderSide::Sell => "long",
+                    OrderSide::Buy => "short",
+                };
+                let what = stop_name(*kind);
+                Some(format!(
+                    "Your {symbol} {position} position is already closed, so its {what} was not replaced"
+                ))
+            }
+            // Another one was placed meanwhile: it is in force, and no second is allowed.
+            (Some((symbol, _, kind)), WHOLE_STOP_EXISTS) if last => {
+                let what = stop_name(*kind);
+                Some(format!(
+                    "Your new {symbol} {what} was not placed: another {what} for the whole position is already open. Check your open orders."
+                ))
+            }
+            _ => None,
+        };
+        if let Some(told) = settled {
+            job.planning_error = Some(VenueError {
+                presents: true,
+                ..VenueError::new(told.clone())
+                    .kind(ErrorKind::Rejected)
+                    .outcome(Outcome::Rejected)
+                    .venue_code(code.to_string())
+            });
+            self.schedule_orders_refresh(cx);
+            return Some((told, false));
+        }
+        if !refused {
+            let told = match &restoring {
+                // The replacement was declined; only the put-back may have landed.
+                Some((_, refusal)) => {
+                    let declined = job.gone_text(false).unwrap_or_default();
+                    safe_cex_engine::error::restore_unconfirmed_text(
+                        &safe_cex_engine::error::with_detail(&declined, refusal),
+                        &gone,
+                        &detail,
+                    )
+                }
+                None => safe_cex_engine::error::with_detail(&gone, &detail),
+            };
+            if restoring.is_some() || job.replaced.is_some() {
+                // These words, and no protection claim.
+                job.planning_error = Some(VenueError {
+                    presents: true,
+                    ..VenueError::new(told.clone()).outcome(Outcome::Unknown)
+                });
+            }
+            return Some((told, false));
+        }
+        if let Some((_, refusal)) = restoring {
+            let told = safe_cex_engine::error::with_detail(
+                &gone,
+                &format!("{refusal}; putting it back failed too: {detail}"),
+            );
+            self.fail_unprotected(command, &told);
+            return Some((told, false));
+        }
+        let told = safe_cex_engine::error::with_detail(&gone, &detail);
+        let planned = self.plan_restore(cx, command, &gone, code, message);
+        Some((told, planned))
+    }
+
     /// Plan putting a refused replacement's original back; true when it will be sent.
     fn plan_restore(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         command: CommandId,
-        gone: &Option<String>,
+        gone: &str,
+        code: i64,
         refusal: &str,
     ) -> bool {
         let Some((original, position_side, trailing)) = self
@@ -4512,7 +4755,9 @@ impl BinanceFutures {
         };
         self.trading.amended_position_side = position_side;
         self.trading.restoring_trailing = trailing;
+        self.trading.keeps_whole_stops = true;
         let plan = self.plan_place(cx, std::slice::from_ref(&original));
+        self.trading.keeps_whole_stops = false;
         self.trading.amended_position_side = None;
         self.trading.restoring_trailing = None;
         let Some(job) = self.trading.jobs.get_mut(&command) else {
@@ -4521,14 +4766,11 @@ impl BinanceFutures {
         match plan {
             Ok(plan) => {
                 job.steps = plan.steps;
-                job.restoring = Some(refusal.to_owned());
+                job.restoring = Some((code, refusal.to_owned()));
                 true
             }
             Err(error) => {
-                let told = format!(
-                    "{}: {refusal}; putting it back failed too: {error}",
-                    gone.as_deref().unwrap_or_default()
-                );
+                let told = format!("{gone}: {refusal}; putting it back failed too: {error}");
                 self.fail_unprotected(command, &told);
                 false
             }
@@ -4632,17 +4874,30 @@ impl BinanceFutures {
         let mut regular = Vec::new();
         let mut algo = Vec::new();
         // Binance allows one closePosition order per direction per symbol.
-        let mut replaced: Vec<Order> = Vec::new();
+        let mut replaced: Vec<(usize, Order)> = Vec::new();
         let pm = self.options.portfolio_margin;
-        let replaces_close_orders = !pm && !self.is_spot() && !self.is_options();
+        let replaces_close_orders =
+            !pm && !self.is_spot() && !self.is_options() && !self.trading.keeps_whole_stops;
         // A single-lot USD-M/COIN-M entry shares its client ID stem with its
         // legs, so its cancel can find them from any client (TEAL-19).
         let link = self.link();
         for opts in orders {
+            let conflicts = if pm || replaces_close_orders {
+                self.conflicting_close_orders(cx, opts)
+            } else {
+                Vec::new()
+            };
             if replaces_close_orders {
-                for existing in self.conflicting_close_orders(cx, opts) {
-                    if !replaced.iter().any(|o| o.id == existing.id) {
-                        replaced.push(existing);
+                for existing in &conflicts {
+                    // Refused before its cancel, the old stop never leaves the exchange.
+                    if let Some(refused) = self.replacement_refused(cx, existing, opts) {
+                        return Ok(Job {
+                            planning_error: Some(refused),
+                            ..Job::default()
+                        });
+                    }
+                    if !replaced.iter().any(|(_, o)| o.id == existing.id) {
+                        replaced.push((algo.len(), existing.clone()));
                     }
                 }
             }
@@ -4664,6 +4919,12 @@ impl BinanceFutures {
                     self.link_bracket(cx, link, entry, &mut a)?;
                 }
             }
+            if pm
+                && let (Some(existing), Some(placed)) = (conflicts.first(), a.first())
+                && let Some(client_id) = placed.get("clientAlgoId")
+            {
+                job.beside.insert(client_id, existing.id.clone());
+            }
             regular.extend(r);
             algo.extend(a);
         }
@@ -4676,7 +4937,6 @@ impl BinanceFutures {
                     replaced.len()
                 ),
             );
-            job.steps.extend(self.plan_cancel(&replaced).steps);
         }
         let lot_size = if self.paths.batch_orders.is_some() {
             5
@@ -4684,7 +4944,8 @@ impl BinanceFutures {
             1
         };
         if let Some(link) = link {
-            seal_bracket_links(link, &mut regular, &mut algo, lot_size)?;
+            let cancels: Vec<usize> = replaced.iter().map(|(at, _)| *at).collect();
+            seal_bracket_links(link, &mut regular, &mut algo, &cancels, lot_size)?;
         }
         for lot in regular.chunks(lot_size) {
             let step = match (lot, self.paths.batch_orders) {
@@ -4718,7 +4979,20 @@ impl BinanceFutures {
             };
             job.steps.push_back(vec![step]);
         }
-        for params in algo {
+        for (index, params) in algo.into_iter().enumerate() {
+            // Each old stop is cancelled right before its own replacement, so an earlier
+            // refusal in this command leaves it in place.
+            for (_, old) in replaced.iter().filter(|(at, _)| *at == index) {
+                job.steps
+                    .extend(self.plan_cancel(std::slice::from_ref(old)).steps);
+                job.replaces.insert(
+                    old.id.clone(),
+                    PutBack {
+                        original: standing(old, old.reduce_only),
+                        position_side: self.order_position_side(&old.id),
+                    },
+                );
+            }
             job.steps.push_back(vec![Planned {
                 receipts: identities(&params),
                 method: Method::Post,
@@ -4777,6 +5051,31 @@ impl BinanceFutures {
             );
         }
         Ok(())
+    }
+
+    /// Why a stop must not replace `existing`, when this can be known before its cancel.
+    fn replacement_refused(
+        &self,
+        cx: &Cx<'_, Pending>,
+        existing: &Order,
+        opts: &PlaceOrderOpts,
+    ) -> Option<VenueError> {
+        let placed = Order {
+            trigger_type: Some(if working_type(opts) == "MARK_PRICE" {
+                StopTriggerType::MarkPrice
+            } else {
+                StopTriggerType::LastPrice
+            }),
+            ..existing.clone()
+        };
+        safe_cex_engine::protective_amend::replacement_refusal(
+            cx.store,
+            &placed,
+            opts.price,
+            cx.now,
+            |_, _| false,
+        )
+        .map(|reason| safe_cex_engine::protective_amend::refused(Some(reason)))
     }
 
     fn conflicting_close_orders(&self, cx: &Cx<'_, Pending>, opts: &PlaceOrderOpts) -> Vec<Order> {
@@ -5377,33 +5676,11 @@ impl BinanceFutures {
         // A one-way trailing stop trails a whole position: its replacement and put-back
         // only reduce, even where an older order was placed without reduceOnly.
         let reduce_only = order.reduce_only || (trailing.is_some() && !cx.store.hedged());
+        let original = standing(&order, reduce_only);
         let replacement = PlaceOrderOpts {
-            symbol: order.symbol.clone(),
-            kind: order.kind,
-            side: order.side,
             amount: amount.unwrap_or(order.amount),
             price: Some(price.unwrap_or(order.price)),
-            trigger_price: None,
-            stop_loss: None,
-            take_profit: None,
-            reduce_only: Some(reduce_only),
-            time_in_force: order.time_in_force,
-            trigger_type: None,
-            tp_trigger_type: (order.kind == OrderType::TakeProfit)
-                .then_some(order.trigger_type)
-                .flatten(),
-            sl_trigger_type: (order.kind == OrderType::StopLoss)
-                .then_some(order.trigger_type)
-                .flatten(),
-            client_order_id: None,
-            max_slippage_pct: None,
-            bybit_bbo: None,
-            bybit_slippage_tolerance_ticks: None,
-            implied_volatility: None,
-            close: Some(order.close.unwrap_or(false)),
-            stp_mode: None,
-            attached_stop_scope: None,
-            replaces_order_id: None,
+            ..original.clone()
         };
         // A replacement below the value minimum would be refused after the old order is gone.
         let left = (replacement.amount - order.filled).max(0.0);
@@ -5462,11 +5739,6 @@ impl BinanceFutures {
             .market(&order.symbol)
             .map_or(1.0, |market| market.precision.amount);
         let target_total = num::adjust(replacement.amount, step);
-        let original = PlaceOrderOpts {
-            amount: order.amount,
-            price: Some(order.price),
-            ..replacement.clone()
-        };
         job.amendment = Some(Amendment {
             id: id.to_owned(),
             target_total,
@@ -6199,6 +6471,38 @@ fn with_quantity(params: &Params, at: usize, quantity: f64) -> Params {
     out
 }
 
+/// The placement that would put `order` back as it rests.
+fn standing(order: &Order, reduce_only: bool) -> PlaceOrderOpts {
+    PlaceOrderOpts {
+        symbol: order.symbol.clone(),
+        kind: order.kind,
+        side: order.side,
+        amount: order.amount,
+        price: Some(order.price),
+        trigger_price: None,
+        stop_loss: None,
+        take_profit: None,
+        reduce_only: Some(reduce_only),
+        time_in_force: order.time_in_force,
+        trigger_type: None,
+        tp_trigger_type: (order.kind == OrderType::TakeProfit)
+            .then_some(order.trigger_type)
+            .flatten(),
+        sl_trigger_type: (order.kind == OrderType::StopLoss)
+            .then_some(order.trigger_type)
+            .flatten(),
+        client_order_id: None,
+        max_slippage_pct: None,
+        bybit_bbo: None,
+        bybit_slippage_tolerance_ticks: None,
+        implied_volatility: None,
+        close: Some(order.close.unwrap_or(false)),
+        stp_mode: None,
+        attached_stop_scope: None,
+        replaces_order_id: None,
+    }
+}
+
 /// TPs trigger on last price unless asked for mark; SLs on mark unless asked for last.
 fn working_type(opts: &PlaceOrderOpts) -> &'static str {
     match opts.kind {
@@ -6260,6 +6564,7 @@ fn seal_bracket_links(
     link: Layout,
     regular: &mut [Params],
     algo: &mut [Params],
+    cancels: &[usize],
     lot_size: usize,
 ) -> Result<(), String> {
     let batches = regular.len().div_ceil(lot_size);
@@ -6279,7 +6584,11 @@ fn seal_bracket_links(
         let writes = algo
             .iter()
             .rposition(leg_of)
-            .map(|last| batches - row / lot_size + last)
+            .map(|last| {
+                // A replaced stop's cancel is a write too, sent just before its replacement.
+                let cancelled = cancels.iter().filter(|at| **at <= last).count();
+                batches - row / lot_size + last + cancelled
+            })
             .ok_or(TOO_MANY_BRACKETS)?;
         link.seal(&mut id, writes).ok_or(TOO_MANY_BRACKETS)?;
         for leg in algo.iter_mut().filter(|leg| leg_of(leg)) {

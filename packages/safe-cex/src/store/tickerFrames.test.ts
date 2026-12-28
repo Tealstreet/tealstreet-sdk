@@ -48,9 +48,9 @@ it('a price seen again unchanged is for the engine alone: the store keeps its st
   const { data, versions } = store;
   const listener = vi.fn();
   store.subscribe(listener);
-  // TICKER_REFERENCES (39): [symbol ref, pad, last/mark/index ages].
+  // TICKER_REFERENCES (40): [symbol ref, pad, last/mark/index ages].
   const { buffer } = observationFrame([0, 0, 0]);
-  new DataView(buffer).setUint16(16, 39, true);
+  new DataView(buffer).setUint16(16, 40, true);
   store.apply(new Frame(buffer));
   expect(store.data).toBe(data);
   expect(store.versions).toEqual(versions);

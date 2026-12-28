@@ -71,9 +71,12 @@ pub mod section {
     /// Opt-in [ticker row, `ticker_receipt_flag`s] u32 pairs, one per watched row the
     /// venue delivered since the previous frame, changed or not. Never in a snapshot.
     pub const TICKER_RECEIPTS: u16 = 38;
+    /// Directly after a STATUS without POSITIONS_COMPLETE: u32 count, then count u32 string refs,
+    /// the venue's names for the only symbols the position list is not whole for (TEAL-1258).
+    pub const POSITIONS_COMPLETE_EXCEPT: u16 = 39;
     /// For a frame-fed engine: prices seen again without changing, on symbols with an order
     /// or a position. [symbol ref, pad, f64 last/mark/index ages in ms (NaN: not seen again)].
-    pub const TICKER_REFERENCES: u16 = 39;
+    pub const TICKER_REFERENCES: u16 = 40;
 }
 
 pub mod ticker_receipt_flag {
