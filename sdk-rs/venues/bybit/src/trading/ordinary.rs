@@ -2939,7 +2939,7 @@ impl BybitLinear {
     }
 
     /// The requested state already holds. An absent order is not a Cancelled
-    /// transition: the engine fences it and reconciles with one order read (D2).
+    /// transition: the engine reconciles it with one order read (D2, TEAL-1279).
     fn satisfied_effects(&mut self, cx: &mut Cx<'_, Pending>, call: &Call) {
         match call {
             Call::Leverage { symbol, leverage } => self.apply_leverage(cx, symbol, *leverage),

@@ -2650,6 +2650,9 @@ pub(crate) async fn run_with_identity(
         let (tx, rx) = mpsc::unbounded_channel();
         let (held, reach, last_word) = (port.clone(), port.clone(), port.clone());
         let sockets = handle.clone();
+        let cover = risk_events
+            .as_ref()
+            .map(|notify| notify.cover_teller(&who.user));
         let resident = crate::resident_auto_stop::Resident::new(
             port.clone(),
             &name,
@@ -2693,7 +2696,8 @@ pub(crate) async fn run_with_identity(
                     }
                 })
             },
-        );
+        )
+        .telling(cover);
         let _ = port.resident.set(tx.clone());
         let account = name.clone();
         cx.spawn(async move {
