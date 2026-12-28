@@ -1,0 +1,142 @@
+import type { ExchangeAccountConfig, ExchangeLike } from '@tealstreet/cli-core';
+import type { GatewaySocket } from '../auto-stop/gateway';
+
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+
+import { MemoryPreprocessStore } from '@tealstreet/cli-core';
+import { recordSpikeEvent } from '../audit-log';
+import { setSpikeEngineHostClass } from './core';
+import { startSpikeTriggers } from './index';
+
+const rule = vi.hoisted(() => ({ id: 'r1', account: 'main', symbol: 'BTCUSDT', armed: true }));
+const stop = { id: 'sl-1', symbol: 'BTCUSDT', side: 'sell', type: 'stop_market', status: 'open', reduceOnly: true };
+const orders = vi.hoisted(() => ({
+  market: vi.fn(async () => ({ ids: ['o1'], sent: 1 })),
+  cancel: vi.fn(async () => undefined),
+  refusal: () => undefined,
+  closeRefusal: () => undefined,
+}));
+
+vi.mock('../audit-log', async (original) => ({
+  ...(await original<typeof import('../audit-log')>()),
+  recordSpikeEvent: vi.fn(),
+}));
+vi.mock('../enforced-risk-settings', async (original) => ({
+  ...(await original<typeof import('../enforced-risk-settings')>()),
+  enforcedRiskSettingsCurrent: () => true,
+  readSpikeSettings: () => ({ spikeTriggers: { rules: [rule] }, revision: 1 }),
+  refreshEnforcedRiskSettings: vi.fn(),
+}));
+vi.mock('./claims', () => ({ claimSpikeFiring: async () => 'landed', readSpikeFirings: async () => ({}) }));
+vi.mock('./election', () => ({
+  createSpikeElection: () => ({
+    read: () => ({ standing: 'holder', takeover: false }),
+    noteFrame: () => undefined,
+    release: () => undefined,
+    leadsBrowser: () => true,
+  }),
+}));
+vi.mock('./orders', () => ({ createCliSpikeOrders: () => orders }));
+
+/** Sends one full close on its first tick, and says nothing itself. */
+class OneClose {
+  sent = false;
+  call(input: string) {
+    const { op } = (JSON.parse(input) as { call: { op: string } }).call;
+    const action = { kind: 'close', positionSide: 'long', symbol: 'BTCUSDT', side: 'sell', size: 1 };
+    const steps =
+      op === 'tick' && !this.sent
+        ? [
+            {
+              step: 'send',
+              id: 1,
+              ruleId: 'r1',
+              firingId: 'f1',
+              account: 'main',
+              action: { ...action, execution: { style: 'market' } },
+            },
+          ]
+        : [];
+    if (steps.length > 0) this.sent = true;
+    return JSON.stringify({ steps, nextWake: null, watchedSymbols: ['BTCUSDT'], unfinished: [] });
+  }
+  free() {}
+}
+
+const market = { symbol: 'BTCUSDT', precision: { amount: 0.001, price: 0.1 }, limits: { amount: { min: 0.001 } } };
+const run = (loaded: object) => {
+  const long = { symbol: 'BTCUSDT', side: 'long', contracts: 1, extra: { contractsNative: 1 } };
+  const store = {
+    orders: [stop],
+    positions: [long] as object[],
+    markets: [market],
+    marketsBySymbol: { BTCUSDT: market },
+    tickers: [],
+    options: { isHedged: false },
+    loaded: { orders: true, positions: true, positionsComplete: true },
+    socketHealth: { publicCloseCountTotal: 0 },
+    subscribe: () => () => undefined,
+    subscribeTickerReceipts: () => () => undefined,
+  };
+  const exchange = {
+    name: 'bybit',
+    capabilities: { fillHistory: true },
+    engineCapabilities: { fillHistory: true },
+    store,
+    emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
+    setTickerReceipts: vi.fn(),
+    fetchHistoricalFills: vi.fn(async () => [{ orderId: 'o1', qty: 1, price: 100 }]),
+  };
+  orders.market.mockImplementation(async () => {
+    Object.assign(store, { positions: [], loaded: { ...store.loaded, ...loaded } });
+    return { ids: ['o1'], sent: 1 };
+  });
+  const warned: string[] = [];
+  const ignore = () => undefined;
+  const accountConfig = { exchange: 'bybit', name: 'main', apiKey: 'k', apiSecret: 's' } as ExchangeAccountConfig;
+  const end = startSpikeTriggers(
+    {
+      accounts: () => [{ name: 'main', exchange: exchange as unknown as ExchangeLike, accountConfig }],
+      out: { printInfo: ignore, printSuccess: ignore, printWarning: (text) => void warned.push(text) },
+      limits: new MemoryPreprocessStore(),
+    },
+    {
+      send: () => true,
+      subscribeFrames: () => ignore,
+      subscribeStatus: () => ignore,
+      status: () => 'authed',
+    } as unknown as GatewaySocket,
+    'cli-device',
+  );
+  return { warned, end };
+};
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.clearAllMocks();
+  setSpikeEngineHostClass(OneClose);
+});
+afterEach(() => {
+  setSpikeEngineHostClass(undefined);
+  vi.useRealTimers();
+});
+
+const text = 'Position closed. Its stops are still open; please check them.';
+
+it('prints and logs that a rule’s close left the stops open when no list proves the side flat', async () => {
+  const { warned, end } = run({ positionsComplete: false });
+  await vi.advanceTimersByTimeAsync(30_000);
+  end();
+  expect(orders.market).toHaveBeenCalledTimes(1);
+  expect(orders.cancel).not.toHaveBeenCalled();
+  expect(warned).toEqual([`[main] ${text}`]);
+  expect(recordSpikeEvent).toHaveBeenCalledExactlyOnceWith('main', text, { ok: false });
+});
+
+it('cancels them and prints nothing once a current list proves it', async () => {
+  const { warned, end } = run({});
+  await vi.advanceTimersByTimeAsync(30_000);
+  end();
+  expect(orders.cancel).toHaveBeenCalledExactlyOnceWith([stop]);
+  expect(warned).toEqual([]);
+});

@@ -6,6 +6,7 @@ import type {
   SpikeMessage,
   SpikeMessageParam,
   SpikeRecordStep,
+  SpikeSendStep,
   SpikeStep,
   SpikeUnfinished,
 } from './engine';
@@ -133,6 +134,12 @@ const namingSteps = (stopped: SpikeEventStep, before: SpikeMessage | null | unde
   };
 };
 
+const STOPS_LEFT: SpikeMessage = {
+  key: 'trade.spike-trigger-stops-left-open',
+  params: {},
+  text: 'Position closed. Its stops are still open; please check them.',
+};
+
 const ONE_ACTION = { kind: 'oneActionOnly' } as const;
 const notRunning = (ruleId: string, symbol: string): SpikeEventStep => {
   const reason = { key: 'trade.spike-problem-one-action-only', params: {}, text: spikeProblemText(ONE_ACTION) };
@@ -206,6 +213,15 @@ export const createSpikeHost = (deps: SpikeHostDeps) => {
     deps.onEvent(event);
   };
 
+  const send = async (step: SpikeSendStep) => {
+    const end = await executor.send(step);
+    if (end !== 'stopsLeft' || disposed) return;
+    const { ruleId, firingId } = step;
+    // the engine is long done with this close, so the host says it and the panel keeps it
+    deps.noteOutcome({ id: firingId, ruleId }, { stopped: STOPS_LEFT });
+    deps.onEvent({ step: 'event', kind: 'stopsLeft', feed: true, ruleId, firingId, message: STOPS_LEFT });
+  };
+
   const run = (steps: readonly SpikeStep[]) => {
     const before = unfinished;
     // before anything is sent: the page may close at any point after
@@ -221,7 +237,7 @@ export const createSpikeHost = (deps: SpikeHostDeps) => {
       }
       if (step.step === 'send') deps.noteOutcome({ id: step.firingId, ruleId: step.ruleId }, { sent: true });
       if (step.step === 'event') report(step, before);
-      else if (step.step === 'send') void executor.send(step);
+      else if (step.step === 'send') void send(step);
       else if (step.step === 'cancel') void executor.cancel(step);
       else void recordFiring(step);
     }

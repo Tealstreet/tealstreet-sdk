@@ -3515,6 +3515,7 @@
     "spike-trigger-market-partial": "Spike rule: {{order}} filled {{filled}} of {{sent}}; the rest did not fill",
     "spike-trigger-expired": "Spike rule: {{order}} did not fill within {{rest}} s and was cancelled",
     "spike-trigger-kept": "Spike rule: {{order}} filled {{filled}} and stays open, because a stop for the filled part could not be confirmed{{reason}}. Its own stop starts only once it fills completely. Set a stop now.",
+    "spike-trigger-stops-left-open": "Position closed. Its stops are still open; please check them.",
     "spike-trigger-unprotected": "Spike rule: {{size}} of {{order}} filled while it was being cancelled and has no stop. Set a stop now.",
     "spike-trigger-chasing": "Spike rule: chasing {{order}}",
     "spike-trigger-chase-ended": "Spike rule: chase {{order}} ended, filled {{filled}}{{reason}}",

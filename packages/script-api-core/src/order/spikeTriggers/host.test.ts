@@ -5,6 +5,7 @@ import type { SpikeHostDeps, SpikeSettings } from './host';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createSpikeHost, SPIKE_LEFT_BEHIND_WAIT_MS, SPIKE_TICK_MAX_MS } from './host';
+import { SPIKE_EVENT_WEIGHT } from './messages';
 import { armSpikeRule, disarmSpikeRule } from './rules';
 import { spikeRule } from './testRule';
 
@@ -57,7 +58,11 @@ const setup = async (over: Partial<SpikeHostDeps> = {}) => {
   } as { [K in keyof SpikeEngine]: ReturnType<typeof vi.fn> };
   const settings: SpikeSettings = { rules: [armed], current: true, revision: 7 };
   const election = { standing: 'holder' as const, takeover: false };
-  const executor = { send: vi.fn(async () => undefined), cancel: vi.fn(async () => undefined), dispose: vi.fn() };
+  const executor = {
+    send: vi.fn(async (): Promise<'stopsLeft' | void> => undefined),
+    cancel: vi.fn(async () => undefined),
+    dispose: vi.fn(),
+  };
   let answer!: SpikeAnswer;
   const state = { settings, election, wallOffset: 1_000_000, leads: true };
   const deps: SpikeHostDeps = {
@@ -251,6 +256,33 @@ describe('a firing', () => {
     host.onPrices([price(100)]);
     expect(deps.onEvent).toHaveBeenLastCalledWith(stopped);
     expect(deps.noteOutcome).not.toHaveBeenCalled();
+  });
+
+  it('tells the trader, for good and on the firing, when its close left the stops open', async () => {
+    const { host, engine, executor, deps } = await setup();
+    let left!: (value: 'stopsLeft') => void;
+    executor.send.mockReturnValueOnce(new Promise((done) => (left = done)));
+    engine.observe.mockReturnValueOnce([send]);
+    host.onPrices([price(100)]);
+    await flush();
+    expect(deps.onEvent).not.toHaveBeenCalled();
+    left('stopsLeft');
+    await flush();
+    const message = {
+      key: 'trade.spike-trigger-stops-left-open',
+      params: {},
+      text: 'Position closed. Its stops are still open; please check them.',
+    };
+    expect(deps.onEvent).toHaveBeenCalledExactlyOnceWith({
+      step: 'event',
+      kind: 'stopsLeft',
+      feed: true,
+      ruleId: 'r1',
+      firingId: 'f1',
+      message,
+    });
+    expect(deps.noteOutcome).toHaveBeenLastCalledWith({ id: 'f1', ruleId: 'r1' }, { stopped: message });
+    expect(SPIKE_EVENT_WEIGHT.stopsLeft).toEqual({ severity: 'warning', persistent: true });
   });
 
   it('reports what the engine says and returns each order outcome to it', async () => {

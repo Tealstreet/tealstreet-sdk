@@ -55,4 +55,5 @@ export const SPIKE_EVENT_WEIGHT: Readonly<Record<SpikeEventKind, SpikeEventWeigh
   partlySent: { severity: 'warning', persistent: true },
   kept: { severity: 'warning', persistent: true },
   unprotected: { severity: 'warning', persistent: true },
+  stopsLeft: { severity: 'warning', persistent: true },
 };

@@ -65,6 +65,8 @@ export type SpikeEventKind =
   | 'expired'
   | 'kept'
   | 'unprotected'
+  /** Made by the host, never by the engine: a full close whose stops may still be open. */
+  | 'stopsLeft'
   | 'chasing'
   | 'chaseEnded'
   | 'refused'

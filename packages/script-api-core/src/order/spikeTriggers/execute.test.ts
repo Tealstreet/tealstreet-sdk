@@ -294,12 +294,41 @@ describe('a close', () => {
     expect(deps.cancel).toHaveBeenCalledWith([stop]);
   });
 
-  it('keeps the stop for good when no list proves the side flat in time', async () => {
+  it('keeps the stop and says so when no list proves the side flat in time', async () => {
     const { send, deps, exchange } = setup({}, { orders: [stop] });
-    void send(close());
+    const told = vi.fn();
+    void send(close()).then(told);
     Object.assign(exchange.store, gone, { loaded: partial });
-    await pass(60_000);
+    await pass(9_000);
+    expect(told).not.toHaveBeenCalled();
+    await pass(51_000);
+    expect(told).toHaveBeenCalledExactlyOnceWith('stopsLeft');
     expect(deps.cancel).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a current list proved the side flat', { positions: [] }],
+    ['the venue ended the stop itself', { ...gone, loaded: partial, orders: [{ ...stop, status: 'canceled' }] }],
+    ['the stop is no longer listed', { ...gone, loaded: partial, orders: [] }],
+  ])('says nothing of stops when %s', async (_, after) => {
+    const { send, exchange } = setup({}, { orders: [stop] });
+    const told = vi.fn();
+    void send(close()).then(told);
+    await pass(0);
+    Object.assign(exchange.store, after);
+    await pass(60_000);
+    expect(told).toHaveBeenCalledExactlyOnceWith(undefined);
+  });
+
+  it('says nothing of stops once its host is gone', async () => {
+    const { send, exchange, executor } = setup({}, { orders: [stop] });
+    const told = vi.fn();
+    void send(close()).then(told);
+    Object.assign(exchange.store, gone, { loaded: partial });
+    await pass(5_000);
+    executor.dispose();
+    await pass(60_000);
+    expect(told).toHaveBeenCalledExactlyOnceWith(undefined);
   });
 
   it.each([
