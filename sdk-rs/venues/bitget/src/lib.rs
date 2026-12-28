@@ -3,6 +3,7 @@ use safe_cex_engine::ControlFrame;
 mod account;
 mod book;
 mod exchange_cancel;
+mod gone_order;
 mod history;
 mod identity;
 mod leverage;
@@ -53,6 +54,7 @@ pub enum Pending {
     AuthClock(Context),
     Identity(Context),
     Leverage(leverage::Read),
+    GoneOrder(gone_order::Read),
     History(Box<history::Request>),
     Trade(Box<trading::Request>),
     Account {
@@ -1129,6 +1131,13 @@ impl Venue for BitgetFutures {
     ) {
         self.trading_condition_expired(cx, owner);
     }
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.gone_order_get(cx, read);
+    }
     fn on_http_owner_retired_preflight(
         &mut self,
         owner: &safe_cex_engine::request_context::HttpOwnerRetirement,
@@ -1259,6 +1268,7 @@ impl Venue for BitgetFutures {
             Pending::AuthClock(_)
             | Pending::Identity(_)
             | Pending::Leverage(_)
+            | Pending::GoneOrder(_)
             | Pending::TickerRead(_) => {}
             Pending::History(request) => self.query_item(cx, request, item),
             Pending::Trade(_) => {}
@@ -1435,6 +1445,7 @@ impl Venue for BitgetFutures {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
             Pending::AuthClock(context) => self.settle_auth_clock(cx, context, None),
             Pending::TickerRead(read) => self.on_ticker_read(cx, read, None),
+            Pending::GoneOrder(read) => self.gone_order_settled(cx, read, None),
             Pending::Identity(root) | Pending::Candles { root, .. } => {
                 let _ = cx.fail_context(&root, error);
             }
@@ -1490,6 +1501,7 @@ impl Venue for BitgetFutures {
         match pending {
             Pending::AuthClock(context) => self.settle_auth_clock(cx, context, None),
             Pending::TickerRead(read) => self.on_ticker_read(cx, read, None),
+            Pending::GoneOrder(read) => self.gone_order_settled(cx, read, None),
             Pending::History(mut request) => {
                 if request.delivered(cx) {
                     self.query_failed(cx, *request, error);
@@ -1621,6 +1633,9 @@ impl BitgetFutures {
         // for minutes and the next login expired too (TEALSTREET-NEXT-F6P).
         if account::expired_request_clock(&response) {
             self.read_auth_clock(cx);
+        }
+        if let Pending::GoneOrder(read) = pending {
+            return self.gone_order_settled(cx, read, Some(&response));
         }
         if let Pending::Identity(root) = pending {
             self.identity_response(cx, &root, response);

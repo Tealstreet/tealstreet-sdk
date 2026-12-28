@@ -101,6 +101,13 @@ It does not split or cap that size. A native `invalidSize` reply remains a
 definite venue refusal, as in TS `:514-529`.
 KNOWN-ISSUE: TS sends above-max; venue refuses.
 
+## Futures cancel of an order already gone (TEAL-1262)
+
+`cancelStatus.status` `filled` proves the fill, so the cancel is refused `ORDER_GONE` with no read.
+`notFound` proves nothing: the engine asks `POST /derivatives/api/v3/orders/status` (primary key,
+since Kraken asks for full access) and the row decides. Kraken drops an order from that answer 5 s
+after it ended, so a cancel of an older one stays Unknown and asks to check fills. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
+
 ## Futures account history
 
 Kraken's [account-log schema](https://docs.kraken.com/api-reference/account-history/get-account-log)

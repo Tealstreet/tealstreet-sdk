@@ -819,9 +819,12 @@ fn review_b_d_a_lost_rows_cancel_answered_unknown_order_forgets_its_copy() {
             "",
             r#"{"code":-2011,"msg":"Unknown order sent."}"#,
         );
+        assert!(h.result(94).is_none(), "{variant:?}: held for the status");
+        gone(&mut h, variant, "CANCELED");
         assert!(
             h.result(94).is_some_and(|result| result.is_ok()),
-            "{variant:?}: -2011 is reported as a cancel success"
+            "{variant:?}: {:?}",
+            h.result(94)
         );
         // The venue no longer has the order: its stale copy must not stay cancellable.
         h.event(Event::Command(Command::CancelOrders {
@@ -845,6 +848,95 @@ fn an_id_never_listed_is_refused_unsent() {
     assert!(!h.has_request("/dapi/v1/order"));
     let refusal = h.result(94).unwrap().as_ref().unwrap_err();
     assert!(refusal.contains("Order 999 not found"), "{refusal}");
+}
+
+/// Answers the status read of order 12, which a cancel found gone (TEAL-1262).
+fn gone(h: &mut Harness, variant: Variant, status: &str) {
+    let (symbol, named) = if variant == Variant::Spot {
+        ("BTCUSDT", "orderId=12")
+    } else {
+        ("BTCUSD_PERP", "orderId=12")
+    };
+    h.answer_gone(path(variant), named, symbol, ("12", "maker"), status);
+}
+
+/// TEAL-1262: -2011 covers a fill too, so the order's own row decides; an accepted cancel
+/// whose row already says FILLED cancelled nothing either.
+#[test]
+fn a_cancel_that_found_its_order_filled_is_refused_as_already_filled() {
+    for variant in [Variant::Spot, Variant::CoinM] {
+        for answered_filled in [false, true] {
+            let mut h = ready(variant);
+            h.event(Event::Command(Command::CancelOrders {
+                command: 94,
+                ids: vec![id(variant).into()],
+            }));
+            let cancel = h.take(path(variant));
+            if answered_filled {
+                h.reply(cancel.id, 200, "", &ack(variant, 12, "7", "FILLED"));
+            } else {
+                h.reply(
+                    cancel.id,
+                    400,
+                    "",
+                    r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+                );
+                assert!(h.result(94).is_none(), "{variant:?}: held for the status");
+                gone(&mut h, variant, "FILLED");
+            }
+            let (_, error) = h
+                .failures
+                .iter()
+                .find(|(command, _)| *command == 94)
+                .unwrap_or_else(|| panic!("{variant:?} {answered_filled}: {:?}", h.result(94)));
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+            assert_eq!(
+                error.cause_code,
+                Some(safe_cex_engine::error::ErrorCause::OrderGone)
+            );
+            assert!(
+                error.message.contains("already filled"),
+                "{}",
+                error.message
+            );
+        }
+    }
+}
+
+/// A live or missing row, or a failed read, proves nothing: unknown at the bound.
+#[test]
+fn a_gone_order_whose_status_cannot_be_read_is_unknown() {
+    let mut h = ready(Variant::Spot);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 94,
+        ids: vec!["maker".into()],
+    }));
+    let cancel = h.take(path(Variant::Spot));
+    h.reply(
+        cancel.id,
+        400,
+        "",
+        r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+    );
+    gone(&mut h, Variant::Spot, "NEW");
+    h.advance(450.0);
+    let read = h.take(path(Variant::Spot));
+    h.reply(
+        read.id,
+        400,
+        "",
+        r#"{"code":-2013,"msg":"Order does not exist."}"#,
+    );
+    assert!(h.result(94).is_none());
+    h.advance(5_000.0);
+    let (_, error) = h.failures.iter().find(|(id, _)| *id == 94).unwrap();
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(error.cause_code, None);
+    assert!(
+        error.message.contains("Check your fills"),
+        "{}",
+        error.message
+    );
 }
 
 fn cancel_named(h: &mut Harness, command: u32, id: &str, symbol: &str, own_orders: bool) {

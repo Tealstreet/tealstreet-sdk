@@ -26,11 +26,11 @@ const PLACE: &str = "/api/v1/futures/trade/place_order";
 const BATCH: &str = "/api/v1/futures/trade/batch_order";
 const TPSL: &str = "/api/v1/futures/tpsl/place_order";
 const FULL_TPSL: &str = "/api/v1/futures/tpsl/position/place_order";
-const ORDER_DETAIL: &str = "/api/v1/futures/trade/get_order_detail";
+pub(crate) const ORDER_DETAIL: &str = "/api/v1/futures/trade/get_order_detail";
 const CANCEL: &str = "/api/v1/futures/trade/cancel_orders";
 const CANCEL_ALL: &str = "/api/v1/futures/trade/cancel_all_orders";
 const CANCEL_TPSL: &str = "/api/v1/futures/tpsl/cancel_order";
-const TPSL_HISTORY: &str = "/api/v1/futures/tpsl/get_history_orders";
+pub(crate) const TPSL_HISTORY: &str = "/api/v1/futures/tpsl/get_history_orders";
 const AMEND: &str = "/api/v1/futures/trade/modify_order";
 const AMEND_TPSL: &str = "/api/v1/futures/tpsl/modify_order";
 const AMEND_FULL: &str = "/api/v1/futures/tpsl/position/modify_order";
@@ -348,6 +348,7 @@ struct Live {
 }
 #[derive(Default)]
 pub struct TradingState {
+    pub(crate) gone: crate::gone_order::GoneTargets,
     live: HashMap<u32, Live>,
     settings: HashSet<String>,
     /// Settings scopes whose change may still execute: held until a read
@@ -387,6 +388,16 @@ impl TradingState {
 }
 fn text<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).expect("finite request fields")
+}
+/// Unproven until the engine settles it; stands only when the command fails on its own.
+fn gone_element() -> ElementResult {
+    ElementResult::Unknown {
+        error: Box::new(safe_cex_engine::error::closed_unconfirmed(
+            "",
+            safe_cex_engine::error::GONE_ORDER_TEXT,
+            false,
+        )),
+    }
 }
 fn empty_list() -> &'static serde_json::value::RawValue {
     serde_json::from_str("[]").expect("literal empty array")
@@ -2501,6 +2512,12 @@ impl BitunixFutures {
                 );
             }
         }
+        if skipped_cancel.is_some()
+            && let Call::Cancel { ids, .. } = &request.step.call
+        {
+            let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+            self.note_gone(cx, &request, &ids);
+        }
         let accepted = match &request.step.call {
             Call::Place {
                 clients,
@@ -3180,8 +3197,8 @@ impl BitunixFutures {
             return;
         }
         let targets: Vec<_> = ids.iter().chain(covered).map(String::as_str).collect();
+        self.note_gone(cx, &request, &targets);
         cx.store.forget_lost_orders(&targets);
-        self.report_canceled(request.command, &targets);
         self.account.generations[2] += 1;
         self.debounce(cx, Axis::Orders);
         let command = request.command;
@@ -3190,24 +3207,30 @@ impl BitunixFutures {
         }
         self.advance(cx, command);
     }
-    fn report_canceled(&mut self, command: u32, ids: &[&str]) {
-        let Some(report) = self
-            .trading
-            .live
-            .get_mut(&command)
-            .and_then(|live| live.job.cancel_report.as_mut())
-        else {
-            return;
+    /// Bitunix no longer has these, which does not say how they ended: the engine settles
+    /// each one the caller named. Call before their rows go.
+    fn note_gone(&mut self, cx: &mut Cx<'_, Pending>, request: &Request, ids: &[&str]) {
+        let tpsl = match &request.step.call {
+            Call::Cancel {
+                protection_order_id,
+                ..
+            } => protection_order_id.as_deref(),
+            _ => None,
         };
+        let live = self.trading.live.get_mut(&request.command);
+        let mut report = live.and_then(|live| live.job.cancel_report.as_mut());
+        let mut named = Vec::new();
         for id in ids {
-            report.record(
-                id,
-                ElementResult::Applied {
-                    effect: AppliedEffect::Cancel,
-                    target_order_id: Some((*id).to_owned()),
-                    position_key: None,
-                },
-            );
+            if let Some(report) = &mut report {
+                if !report.targets.iter().any(|target| target == id) {
+                    continue;
+                }
+                report.record(id, gone_element());
+            }
+            named.push(*id);
+        }
+        for id in named {
+            self.cancel_found_gone(cx, request.command, id, tpsl);
         }
     }
     fn unproven_cancel(
@@ -3644,6 +3667,12 @@ impl BitunixFutures {
             })
             .map(|(id, _)| id.as_str())
             .collect();
+        let gone: Vec<&str> = reported
+            .iter()
+            .filter(|(_, raw)| not_found(raw))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        self.note_gone(cx, request, &gone);
         cx.store.forget_lost_orders(&ended);
         if let Some(report) = self
             .trading
@@ -3726,14 +3755,7 @@ impl BitunixFutures {
                     let native = native(failure);
                     let verdict = table.verdict(&native, Intent::Cancel);
                     if matches!(verdict, Verdict::Satisfied(_)) {
-                        report.record(
-                            id,
-                            ElementResult::Applied {
-                                effect: AppliedEffect::Cancel,
-                                target_order_id: Some((*id).clone()),
-                                position_key: None,
-                            },
-                        );
+                        report.record(id, gone_element());
                         continue;
                     }
                     classify::error(
