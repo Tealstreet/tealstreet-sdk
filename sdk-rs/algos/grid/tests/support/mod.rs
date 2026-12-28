@@ -283,15 +283,16 @@ impl Sim {
         Some(Ok("null".into()))
     }
 
-    /// The order goes, and an unfilled level takes its waiting stop with it.
+    /// The order goes. As on Hyperliquid, a level that has not filled completely takes its
+    /// own stop with it.
     pub fn remove(&self, id: u64) {
         let mut rows = self.rows.borrow_mut();
         let row = rows.get_mut(&id).unwrap();
         row.open = false;
-        let unfilled = row.filled == 0.0;
+        let full = row.amount - row.filled < HALF;
         for stop in rows.values_mut().filter(|row| row.parent == Some(id)) {
-            stop.open &= !unfilled;
-            stop.waiting = false;
+            stop.open &= full;
+            stop.waiting &= !full;
         }
     }
 
@@ -323,7 +324,8 @@ impl Sim {
             let own = rows.get_mut(&id).unwrap();
             own.filled += amount;
             own.open = own.amount - own.filled >= HALF && own.kind != Kind::Market;
-            if row.kind == Kind::Level {
+            // As on Hyperliquid, a part fill leaves the level's own stop inactive.
+            if row.kind == Kind::Level && own.amount - own.filled < HALF {
                 for stop in rows.values_mut().filter(|row| row.parent == Some(id)) {
                     stop.waiting = false;
                 }
@@ -358,10 +360,13 @@ impl Sim {
         {
             let rows = self.rows.borrow();
             let mut store = self.store.borrow_mut();
-            // A waiting stop is not among the account's listed orders.
+            // A level's own stop is listed from the level's first fill, though it cannot fire yet.
             store.orders = rows
                 .iter()
-                .filter(|(_, row)| row.open && !row.waiting)
+                .filter(|(_, row)| {
+                    let begun = |id| rows[&id].filled > 0.0;
+                    row.open && (!row.waiting || row.parent.is_some_and(begun))
+                })
                 .map(|(id, row)| order(*id, row))
                 .collect();
             store.positions = position(self.position.get()).into_iter().collect();
