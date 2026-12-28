@@ -122,7 +122,9 @@ impl Live {
             std::str::from_utf8(&strings[at(i)..at(i + 1)]).unwrap()
         };
         part(section::MESSAGE_HANDLER_STATS)[8..]
-            .chunks_exact(24)
+            .as_chunks::<24>()
+            .0
+            .iter()
             .any(|row| text(u32_at(row, 4) as usize).ends_with(topic) && u32_at(row, 8) == 3)
     }
 }
