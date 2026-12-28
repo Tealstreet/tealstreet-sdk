@@ -288,6 +288,11 @@ fn verdict(row: &OrderRow, shape: Shape) -> Option<Verdict> {
         _ => None,
     }
 }
+const CHILD_STATUS: &str = "canceled-child";
+/// Whether a [`leg_decision`] refusal only followed the entry's own end.
+pub(crate) fn ended_with_its_entry(refusal: &VenueError) -> bool {
+    refusal.venue_message.as_deref() == Some(CHILD_STATUS)
+}
 /// The venue's decision on one order of a group, its entry included, from the order's row: the
 /// status rules of an ordinary placement of that `shape`. `canceled-child` ends a leg whose entry
 /// was refused.
@@ -303,7 +308,7 @@ pub(crate) fn leg_decision(
     let nested = serde_json::from_str::<Nested<'_>>(raw.get()).ok()?;
     let row = serde_json::from_str::<OrderRow>(nested.order.unwrap_or(raw).get()).ok()?;
     match verdict(&row, shape)? {
-        Verdict::Live if row.status == "canceled-child" => Some(Err(refused("canceled-child"))),
+        Verdict::Live if row.status == CHILD_STATUS => Some(Err(refused(CHILD_STATUS))),
         Verdict::Live => Some(Ok(())),
         Verdict::Refused(native) => Some(Err(refused(&native))),
     }

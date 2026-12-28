@@ -3676,7 +3676,7 @@ impl<P> Cx<'_, P> {
     }
 
     /// The venue took this acknowledged order. A venue that decides after its placement
-    /// answer reports each order's decision here or through [`Self::order_rejected`], so a
+    /// answer reports each order's decision here or through [`Self::exchange_cancelled`], so a
     /// host can wait for it; an undecided row is reported through neither. Call it for every
     /// decided row: only an order's first one is reported.
     pub fn order_accepted(&mut self, id: &str) {
@@ -3707,18 +3707,15 @@ impl<P> Cx<'_, P> {
         );
     }
 
-    /// The venue refused this acknowledged order after its placement answer. `filled` tells a
-    /// host that part of it had already executed.
-    pub fn order_rejected(&mut self, order: &crate::model::Order, error: &VenueError) {
-        let mut fields = vec![
-            ("orderId", order.id.as_str().into()),
-            ("orderType", order.kind.as_str().into()),
+    /// The venue dropped this acknowledged leg because its entry ended. Only a host waiting on
+    /// the placement needs it; the user is told about the entry, so it is `Info`.
+    pub fn leg_dropped(&mut self, leg: &crate::model::Order, error: &VenueError) {
+        let fields = vec![
+            ("orderId", leg.id.as_str().into()),
+            ("orderType", leg.kind.as_str().into()),
         ];
-        if order.filled > 0.0 {
-            fields.push(("filled", order.filled.into()));
-        }
         self.core()
-            .notice_error_with(Level::Error, log_code::ORDER_REJECTED, error, fields)
+            .notice_error_with(Level::Info, log_code::ORDER_REJECTED, error, fields)
     }
 
     #[inline]

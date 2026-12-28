@@ -2,6 +2,7 @@ use crate::wire::{Envelope, Number};
 use crate::{Kucoin, Pending};
 use safe_cex_engine::Level;
 use safe_cex_engine::error::{ErrorKind, Outcome};
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
@@ -700,8 +701,14 @@ impl Kucoin {
                 order.symbol
             ))
         };
-        cx.order_rejected(
+        let reason = if sent.reduce_only {
+            CancelReason::LargerThanPosition
+        } else {
+            CancelReason::of(&error)
+        };
+        cx.exchange_cancelled(
             order,
+            reason,
             &error.kind(ErrorKind::Rejected).outcome(Outcome::Rejected),
         );
     }
