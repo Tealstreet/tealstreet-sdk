@@ -38,7 +38,6 @@ enum Why {
     NotSent(String),
     Unconfirmed,
     /// Found gone: what its own status proves, in the words of `gone_order` (TEAL-1262).
-    #[cfg_attr(not(feature = "gone-orders"), allow(dead_code))]
     Gone(String),
     /// Not in the open orders list, which is complete or still loading.
     Missing {
@@ -406,7 +405,11 @@ impl Split {
                     let unsent = |row: &ElementOutcome| {
                         matches!(row.result, ElementResult::NotSent { error: None })
                     };
-                    rows.len() == self.targets.len() && !rows.iter().any(unsent)
+                    let unproven =
+                        |row: &ElementOutcome| matches!(row.result, ElementResult::Unknown { .. });
+                    rows.len() == self.targets.len()
+                        && !rows.iter().any(unsent)
+                        && (error.outcome == Some(Outcome::Unknown) || !rows.iter().any(unproven))
                 }),
             }
     }
@@ -483,7 +486,13 @@ impl Split {
         let own = self.own_orders(&part);
         let (rows, beside): (Vec<_>, Vec<_>) =
             (rows.into_iter()).partition(|row| row.element.index < own);
+        let same = |own: &VenueError, row: &ElementOutcome| match &row.result {
+            ElementResult::Unknown { error } => error.message == own.message,
+            _ => false,
+        };
         let mut left = beside.iter().filter_map(|row| match &row.result {
+            // How the order itself ended already says it.
+            ElementResult::Unknown { error: own } if rows.iter().any(|row| same(own, row)) => None,
             ElementResult::Unknown { error: own } if own.presents => Some((**own).clone()),
             result if !cancelled(result) => Some(error.clone()),
             _ => None,
@@ -500,6 +509,12 @@ impl Split {
             };
             let ending = match row.result {
                 result if cancelled(&result) => Ending::Cancelled,
+                // The exchange said this order is gone, so it is not told as maybe still open.
+                ElementResult::Unknown { error: own }
+                    if own.presents && own.message.contains(crate::error::GONE_ORDER_TEXT) =>
+                {
+                    Ending::Failed(Why::Gone(own.message.clone()), own)
+                }
                 ElementResult::NotSent { error: Some(own) }
                 | ElementResult::Unknown { error: own } => self.failed(*at, *own),
                 ElementResult::NotSent { error: None } => {
@@ -529,6 +544,8 @@ impl Split {
                 .and_then(|own| own.ending.as_ref())
             {
                 Some(Ending::Cancelled) => Ending::Cancelled,
+                // A fill may have armed the leg of an order found gone.
+                Some(Ending::Failed(Why::Gone(_), own)) => self.failed(*at, (**own).clone()),
                 Some(Ending::Failed(why, own)) => Ending::Failed(why.clone(), own.clone()),
                 None => self.failed(*at, error.clone()),
             };
@@ -723,6 +740,9 @@ impl Split {
             None
         };
         let mut whole = self.stopped.as_ref().unwrap_or(first).clone();
+        if whole.venue_message.is_none() {
+            whole.venue_message = first.venue_message.clone();
+        }
         // An expected refusal is one only when it is the whole answer.
         if outcome != Some(Outcome::Rejected) {
             whole.cause_code = whole.cause_code.filter(|cause| !cause.expected_refusal());

@@ -270,6 +270,8 @@ struct Job {
 }
 #[derive(Default)]
 struct Owed {
+    /// The first row is a leg removal and the second its fallback cancel.
+    leg_fallback: bool,
     /// Put-backs by client order id, with the held legs whose cancel they follow.
     put_backs: HashMap<String, Vec<String>>,
     /// Held legs whose cancel BloFin acknowledged.
@@ -968,19 +970,15 @@ impl Job {
     }
     fn prepare_writes(&mut self) {
         let mut elements = Vec::new();
-        let removes_leg =
-            (self.steps.front()).is_some_and(|step| matches!(step.effect, Effect::AmendTpsl));
+        // A leg removed by an amend, whose refusal falls back to cancelling the order.
+        let removes_leg = self.intent == Intent::Cancel
+            && (self.steps.front()).is_some_and(|step| matches!(step.effect, Effect::AmendTpsl));
         let steps = self.steps.iter_mut().chain(&mut self.amend_fallback);
         let mut steps: Vec<_> = steps.chain(&mut self.restore).collect();
         // The named orders' rows come first: the engine counts them in that order.
         steps.sort_by_key(|step| !removes_leg && !matches!(step.effect, Effect::Cancel(_)));
         for step in steps {
             if step.read() {
-                continue;
-            }
-            if removes_leg && !elements.is_empty() && matches!(step.effect, Effect::Cancel(_)) {
-                // The fallback cancels the order whose leg could not be removed: its row.
-                step.write_index = Some(0);
                 continue;
             }
             step.write_index = Some(elements.len());
@@ -1007,11 +1005,18 @@ impl Job {
                 });
             }
         }
+        self.owed.leg_fallback = removes_leg;
         self.writes = Some(WritePlan::new(elements));
     }
 
     fn settle_write(&mut self, index: Option<usize>, results: Vec<ElementResult>) {
         if let (Some(writes), Some(index)) = (&mut self.writes, index) {
+            // The first row is the named order's: how its fallback cancel ended is its result.
+            if let (true, 1, [own]) = (self.owed.leg_fallback, index, results.as_slice())
+                && !matches!(own, ElementResult::NotSent { .. })
+            {
+                let _ = writes.record(0, own.clone());
+            }
             for (offset, result) in results.into_iter().enumerate() {
                 let recorded = writes.record(index + offset, result);
                 debug_assert!(recorded.is_ok(), "BloFin reporting index missing");

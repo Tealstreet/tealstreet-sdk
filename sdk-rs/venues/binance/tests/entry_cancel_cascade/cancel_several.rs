@@ -211,3 +211,59 @@ fn a_refusal_beside_a_cancelled_linked_entry_still_names_its_stop() {
         error.message
     );
 }
+
+/// Portfolio margin proves a stop's cancel by its own read: refused or never proven, the stop
+/// has its own result beside the cancelled entry's.
+#[test]
+fn a_portfolio_margin_stop_answers_beside_its_cancelled_entry() {
+    for refused in [true, false] {
+        let algo = algo_row(301, 's', "STOP_MARKET", true, "BOTH").replace(LINK, PM_LINK);
+        let mut h = pm_ready_with_algos(&format!("[{algo}]"));
+        let (entry, stop) = (format!("{PM_LINK}S"), format!("{PM_LINK}s"));
+        cancel_all(&mut h, &[&stop, &entry]);
+        let cancel = h.take("/papi/v1/um/order");
+        assert_eq!(param(&cancel.url, "origClientOrderId"), Some(entry.clone()));
+        h.reply(
+            cancel.id,
+            200,
+            "",
+            &format!(r#"{{"symbol":"BTCUSDT","orderId":77,"clientOrderId":"{entry}","origQty":"0.010","executedQty":"0","status":"CANCELED"}}"#),
+        );
+        let delete = h.take("/papi/v1/um/algo/order");
+        assert_eq!(delete.method, Method::Delete);
+        if refused {
+            h.reply(delete.id, 400, "", r#"{"code":-4001,"msg":"refused"}"#);
+        } else {
+            h.reply(delete.id, 200, "", r#"{"complete":true}"#);
+        }
+        for _ in 0..200 {
+            if h.result(9).is_some() {
+                break;
+            }
+            if let Some(at) = (h.requests.iter()).position(|r| r.url.contains("/papi/v1/um/")) {
+                let read = h.requests.remove(at);
+                assert_eq!(read.method, Method::Get, "nothing goes twice: {}", read.url);
+                let body = if read.url.contains("algoOrder") {
+                    r#"{"code":-2013,"msg":"Order does not exist."}"#.to_owned()
+                } else {
+                    read_back("CANCELED", "0", "BOTH").replace(&format!("{LINK}B"), &entry)
+                };
+                let status = if read.url.contains("algoOrder") {
+                    400
+                } else {
+                    200
+                };
+                h.reply(read.id, status, "", &body);
+            }
+            h.advance(100.0);
+        }
+        let error = failure(&h);
+        let own = if refused { "notSent" } else { "unknown" };
+        assert_eq!(statuses(error), [own, "applied"], "{}", error.message);
+        assert!(
+            error.message.contains("may still be open"),
+            "{}",
+            error.message
+        );
+    }
+}

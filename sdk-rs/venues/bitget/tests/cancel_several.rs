@@ -6,7 +6,7 @@ use safe_cex_engine::{Command, ErrorKind, Outcome, VenueError};
 use serde_json::{Value, json};
 use support::*;
 
-const PLAN: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"orderId":"plan","symbol":"BTCUSDT","size":"1","price":"100","triggerPrice":"105","side":"buy","orderType":"limit","planType":"normal_plan","status":"live"}]}"#;
+const PLAN: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"orderId":"plan","symbol":"BTCUSDT","size":"1","triggerPrice":"79","side":"sell","holdSide":"long","planType":"loss_plan","status":"live"}]}"#;
 
 /// Orders `1..=count` rest on one symbol.
 fn resting(count: usize) -> Harness {
@@ -117,7 +117,7 @@ fn a_refused_row_leaves_the_next_batch_and_the_plans_their_cancels() {
     h.private_message(PLAN);
     assert_eq!(
         h.engine.store().order("plan").unwrap().kind,
-        OrderType::Conditional
+        OrderType::StopLoss
     );
     let mut named = ids(1..=52);
     named.push("plan".into());

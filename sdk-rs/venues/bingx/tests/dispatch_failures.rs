@@ -453,13 +453,13 @@ fn unclassified_native_response_after_or_before_unsent_cancel_is_unknown() {
                     "upstream unavailable"
                 },
             );
-            // An unclear answer about one order doesn't hold back the other's cancel.
+            // An unclear answer about one order doesn't hold back the other's cancel, a rate limit does.
             let next = h
                 .preparing
                 .values()
                 .filter(|request| request.method != safe_cex_engine::Method::Get)
                 .count();
-            assert_eq!(next, usize::from(!provider_first && status == 200));
+            assert_eq!(next, usize::from(!provider_first && status != 429));
             if next == 1 {
                 h.refuse_all();
             }
@@ -468,9 +468,7 @@ fn unclassified_native_response_after_or_before_unsent_cancel_is_unknown() {
                 Some(Outcome::Unknown),
                 "status {status}, provider first {provider_first}"
             );
-            assert!(h.error().message.contains(
-                "We couldn’t confirm the cancel of your BTCUSDT order, so it may still be open."
-            ));
+            assert!(h.error().message.contains("We couldn’t confirm"));
         }
     }
 }

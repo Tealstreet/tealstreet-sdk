@@ -293,3 +293,45 @@ fn what_stayed_open_beside_a_refused_order_is_told_once() {
     assert_eq!(message.matches("The stop of order 1").count(), 1);
     assert_eq!(message.matches("refused").count(), 2, "{message}");
 }
+
+/// One unproven order makes the request unknown, whatever its venue says of the whole.
+#[test]
+fn a_whole_request_with_an_unproven_order_is_unknown() {
+    let mut rig = Rig::new(limits(&["1", "2"]), usize::MAX, false);
+    let mut error = rows("yn");
+    error.outcome = None;
+    error.elements.as_mut().unwrap().0[1].result = ElementResult::Unknown {
+        error: Box::new(refusal().outcome(Outcome::Unknown)),
+    };
+    let end = rig.end(Err(error)).expect("the only part");
+    assert_eq!(ends(&end), "y?");
+    assert_eq!(end.unwrap_err().outcome, Some(Outcome::Unknown));
+}
+
+/// An order its exchange found gone keeps that answer, while its leg may have been armed.
+#[test]
+fn an_order_found_gone_beside_a_refused_one_is_not_told_as_open() {
+    let mut orders = limits(&["1", "2"]);
+    orders.push(row("2__stop_loss", "BTCUSDT", OrderType::StopLoss));
+    let mut rig = Rig::new(orders, usize::MAX, false);
+    let mut error = rows("yy");
+    let gone = crate::error::closed_unconfirmed("BTCUSDT", crate::error::GONE_ORDER_TEXT, false);
+    error.elements.as_mut().unwrap().0[0].result = ElementResult::NotSent {
+        error: Some(Box::new(refusal())),
+    };
+    error.elements.as_mut().unwrap().0[1].result = ElementResult::Unknown {
+        error: Box::new(gone),
+    };
+    let end = rig.end(Err(error)).expect("the only part");
+    let error = end.unwrap_err();
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    let ElementResult::Unknown { error: own } = &error.elements.as_ref().unwrap()[1].result else {
+        panic!("the gone order is unproven");
+    };
+    assert!(own.message.contains("Check your fills"));
+    assert!(!own.message.contains("may still be open"));
+    let ElementResult::Unknown { error: leg } = &error.elements.as_ref().unwrap()[2].result else {
+        panic!("its leg is unproven");
+    };
+    assert!(leg.message.contains("may still be open"));
+}

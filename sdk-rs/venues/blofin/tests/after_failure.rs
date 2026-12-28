@@ -1160,8 +1160,12 @@ fn sibling_compensation_stops_after_an_unknown_cancel() {
         "cancel-tpsl",
         r#"{"code":"0","data":[{"tpslId":"91","code":"103013"}]}"#,
     );
-    // The fallback cancel answers for the order whose leg could not be removed.
-    assert_unknown_halt(&mut h, &["amend-tpsl", "cancel-tpsl"], 0, &[]);
+    assert_unknown_halt(&mut h, &["amend-tpsl", "cancel-tpsl"], 1, &[]);
+    // The first row is the named order's own, whose fallback cancel is unproven too.
+    assert!(matches!(
+        h.failures[0].elements.as_ref().unwrap()[0].result,
+        safe_cex_engine::write_plan::ElementResult::Unknown { .. }
+    ));
 }
 
 #[test]
