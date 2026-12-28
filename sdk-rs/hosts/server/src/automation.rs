@@ -1305,6 +1305,10 @@ pub(crate) fn deadline_ms(dispatch: &Dispatch) -> u64 {
         .min(dispatch.expires_at_ms)
 }
 
+/// Whether a leg may start now: the held resident key if so. While it is held the account
+/// cannot return to the browser's signer, as for a resident Auto SL write.
+pub type MayStart = std::sync::Arc<dyn Fn() -> Option<Box<dyn std::any::Any>> + Send + Sync>;
+
 /// The work the algo host runs on the resident's own port.
 pub struct Run {
     pub work: Work,
@@ -1312,7 +1316,7 @@ pub struct Run {
     /// No leg starts at or past it (`deadline_ms`).
     pub deadline_ms: u64,
     /// Whether a leg may start: deadline and resident key (`Account::automation_gates`).
-    pub may_start: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    pub may_start: MayStart,
     /// Each command's send authority, on a venue that fences its writes.
     pub authority: Option<safe_cex_engine::CommandAuthority>,
     /// Set just before the first order or chase is handed off, never unset.

@@ -688,15 +688,14 @@ impl Account {
         &self,
         deadline_ms: u64,
     ) -> (
-        Arc<dyn Fn() -> bool + Send + Sync>,
+        crate::automation::MayStart,
         Option<safe_cex_engine::CommandAuthority>,
     ) {
         let signing = Arc::downgrade(&self.signing);
-        let may_start: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-            now_ms() < deadline_ms
-                && signing
-                    .upgrade()
-                    .is_some_and(|signing| signing.resident_available())
+        let may_start: crate::automation::MayStart = Arc::new(move || {
+            (now_ms() < deadline_ms)
+                .then(|| signing.upgrade()?.hold_resident())
+                .flatten()
         });
         let authority = self.handle.fences_command_writes().then(|| {
             let lease = self.signing.resident_authority();
@@ -5897,6 +5896,37 @@ pub mod testing {
         notify: Option<crate::algo_notify::AlgoNotify>,
     ) -> Arc<Account> {
         run_algos_with(account, link, inbox, notify, None)
+    }
+
+    /// `setup`'s Cosigned signer with `resident` installed in place, and its engine options.
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn upgraded_signing(
+        setup: &InitPayload,
+        link: Arc<SignerLink>,
+        resident: Arc<ResidentCopy>,
+    ) -> (
+        String,
+        Arc<AccountSigner>,
+        safe_cex_engine::signing::Provider,
+    ) {
+        let remote = prepare(setup, false, Some(link.clone()))
+            .unwrap()
+            .remote
+            .unwrap();
+        let options: serde_json::Value = serde_json::from_str(&remote.options_json).unwrap();
+        let identities = serde_json::from_value(options["signing"].clone()).unwrap();
+        let signing = AccountSigner::new(Some(remote.provider), identities, Some(link), None);
+        assert_eq!(signing.upgrade(resident), Ok(true));
+        let provider = signing.provider();
+        (remote.options_json, signing, provider)
+    }
+
+    /// Whether the account returned to `out`'s browser signer.
+    #[cfg(all(test, feature = "delegated-order-frames"))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn return_to_browser(account: &Account, out: Outbox) -> bool {
+        account.signing.return_to_browser(9, out).is_ok()
     }
 
     /// Whether a signature or resident write in flight holds the account's signer, which refuses

@@ -78,6 +78,8 @@ struct Audit {
     origin: String,
     fields: serde_json::Map<String, Value>,
     stages: crate::audit::Stages,
+    /// Held from the hand-off until the reply, on a server-run account only.
+    sent: Option<crate::algos::OrderSent>,
 }
 
 struct Group {
@@ -380,17 +382,17 @@ impl Session {
     }
 
     /// Whether a drain moves this socket now: break-glass moves every socket,
-    /// a waiting drain only one whose accounts run no chase or TWAP.
+    /// a waiting drain only one whose accounts run no chase or TWAP and have no server-run
+    /// order out.
     pub fn drain_close(&mut self) -> Option<Close> {
         let user_moves = self.router_fenced() || self.draining_closed();
         let moves = user_moves
             || match self.registry.drain_state() {
                 crate::accounts::Drain::Off => false,
                 crate::accounts::Drain::Now => true,
-                crate::accounts::Drain::Waiting => !self
-                    .joined
-                    .values()
-                    .any(|joined| joined.account.running.any()),
+                crate::accounts::Drain::Waiting => !self.joined.values().any(|joined| {
+                    joined.account.running.any() || joined.account.running.has_sent_orders()
+                }),
             };
         self.moved |= moves;
         moves.then_some(Close::Moved)
@@ -3451,11 +3453,14 @@ impl Session {
                 admitted: Some(std::time::Instant::now()),
                 ..Default::default()
             },
+            sent: None,
         });
         completion.audit = audit;
         completion.whole_orders = joined.account.watch_whole_orders(&command);
         joined.client.pending.lock().unwrap().insert(id, completion);
         let (client, handle) = (joined.client.id, joined.account.handle.clone());
+        let server_run =
+            (joined.account.delegated().is_some()).then(|| joined.account.running.clone());
         let (pending, out, name) = (joined.client.pending.clone(), out, name.to_owned());
         let waiter =
             after_load.then(|| (handle.clone(), pending.clone(), out.clone(), name.clone()));
@@ -3515,6 +3520,7 @@ impl Session {
                 .and_then(|entry| entry.audit.as_mut())
             {
                 audit.stages.queued = Some(std::time::Instant::now());
+                audit.sent = server_run.as_ref().map(crate::algos::OrderSent::new);
             }
             let failure = match handle.input(client, &command.to_string()) {
                 Ok(true) => None,

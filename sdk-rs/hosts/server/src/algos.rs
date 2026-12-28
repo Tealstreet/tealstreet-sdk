@@ -184,8 +184,8 @@ pub struct Running {
     ended: Arc<tokio::sync::watch::Sender<u64>>,
     user: OnceLock<Arc<crate::user_drain::User>>,
     work: Mutex<(Vec<crate::user_drain::Job>, usize)>,
-    /// Automations with an order handed off and no answer to their route yet (`AutomationSent`).
-    automations: AtomicUsize,
+    /// Server-run orders, edits and cancels handed off and not yet answered (`OrderSent`).
+    orders_sent: AtomicUsize,
     lease: OnceLock<crate::router_lease::Permit>,
     lease_parked: AtomicBool,
     restores: OnceLock<crate::interruption::RestoreGuard>,
@@ -227,7 +227,7 @@ impl Running {
             ended,
             user: OnceLock::new(),
             work: Mutex::default(),
-            automations: AtomicUsize::new(0),
+            orders_sent: AtomicUsize::new(0),
             lease: OnceLock::new(),
             lease_parked: AtomicBool::new(false),
             restores: OnceLock::new(),
@@ -410,7 +410,7 @@ impl Running {
 
     pub(crate) fn jobs(&self) -> (Vec<crate::user_drain::Job>, usize) {
         let (jobs, pending) = self.work.lock().unwrap().clone();
-        (jobs, pending + self.automations.load(Ordering::Acquire))
+        (jobs, pending + self.orders_sent.load(Ordering::Acquire))
     }
 
     /// Whether this user or the box is draining, so no new order or job may start.
@@ -418,10 +418,22 @@ impl Running {
         self.user.get().is_some_and(|user| user.admit().is_err())
     }
 
-    /// Waits until every automation order already handed off is answered.
-    async fn automations_settled(&self) {
+    /// Whether a server-run order, edit or cancel is out and not yet answered.
+    pub(crate) fn has_sent_orders(&self) -> bool {
+        self.orders_sent.load(Ordering::Acquire) > 0
+    }
+
+    #[cfg(all(test, feature = "delegated-order-frames"))]
+    pub(crate) fn hold_jobs_for_test(
+        &self,
+    ) -> std::sync::MutexGuard<'_, (Vec<crate::user_drain::Job>, usize)> {
+        self.work.lock().unwrap()
+    }
+
+    /// Waits until every server-run order already handed off is answered.
+    async fn sent_orders_settled(&self) {
         let mut ended = self.ended.subscribe();
-        while self.automations.load(Ordering::Acquire) > 0 {
+        while self.has_sent_orders() {
             if ended.changed().await.is_err() {
                 return;
             }
@@ -1187,20 +1199,20 @@ impl AccountPort for Port {
     }
 }
 
-/// Counts an automation as pending work from its first order's hand-off until its route is
-/// answered, so a drain waits for it.
-struct AutomationSent(Arc<Running>);
+/// Counts a server-run order, edit or cancel as pending work from its hand-off until its caller
+/// is answered, so a drain waits for it.
+pub(crate) struct OrderSent(Arc<Running>);
 
-impl AutomationSent {
-    fn new(running: &Arc<Running>) -> Self {
-        running.automations.fetch_add(1, Ordering::AcqRel);
+impl OrderSent {
+    pub(crate) fn new(running: &Arc<Running>) -> Self {
+        running.orders_sent.fetch_add(1, Ordering::AcqRel);
         Self(running.clone())
     }
 }
 
-impl Drop for AutomationSent {
+impl Drop for OrderSent {
     fn drop(&mut self) {
-        self.0.automations.fetch_sub(1, Ordering::AcqRel);
+        self.0.orders_sent.fetch_sub(1, Ordering::AcqRel);
         self.0
             .ended
             .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -1219,7 +1231,7 @@ fn not_started(deadline_ms: u64) -> crate::automation::Reason {
 /// `automation::Run`'s send gates, carried to its order legs.
 struct AutomationGates {
     deadline_ms: u64,
-    may_start: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    may_start: crate::automation::MayStart,
     authority: Option<safe_cex_engine::CommandAuthority>,
     started: Arc<AtomicBool>,
     running: Arc<Running>,
@@ -1323,27 +1335,28 @@ async fn run_automation_orders(
         };
         // Every check and the hand-off run under one admission.
         // A leg starting past the envelope's life, or once the resident key stopped signing,
-        // is not sent; earlier legs keep their outcome.
+        // is not sent; earlier legs keep their outcome. The key is held until the answer.
         let sent = {
             let admission = running.user.get().map(|user| user.admit());
             if matches!(admission, Some(Err(_))) {
                 Err(crate::automation::Reason::Draining)
-            } else if !may_start() {
-                Err(not_started(deadline_ms))
-            } else {
+            } else if let Some(key) = may_start() {
                 started.store(true, Ordering::Release);
-                pending.get_or_insert_with(|| AutomationSent::new(&running));
-                Ok(port.dispatch(
+                pending.get_or_insert_with(|| OrderSent::new(&running));
+                let sent = port.dispatch(
                     typed,
                     false,
                     authority.clone(),
                     None,
                     AUTOMATION_ORIGIN,
                     audit.clone(),
-                ))
+                );
+                Ok((sent, key))
+            } else {
+                Err(not_started(deadline_ms))
             }
         };
-        let sent = match sent {
+        let (sent, key) = match sent {
             Ok(sent) => sent,
             Err(reason) => {
                 if receipts.is_empty() {
@@ -1372,6 +1385,7 @@ async fn run_automation_orders(
             Err(error) => Err(serde_json::to_value(&error)
                 .unwrap_or_else(|_| serde_json::json!({"message": "Order outcome unknown", "outcome": "unknown"}))),
         };
+        drop(key);
         receipts.push(crate::session::delegated_intent_receipt(
             &intent,
             client_id.as_deref(),
@@ -2904,7 +2918,8 @@ pub(crate) async fn run_with_identity(
                             };
                             // Admission can wait: re-check the resident and its owner after it.
                             let changed = owner != twap_owner.snapshot();
-                            if changed || !may_start() {
+                            let key = may_start();
+                            if changed || key.is_none() {
                                 let reason = if changed { Reason::NoSession } else { not_started(deadline_ms) };
                                 let _ = reply.send(RunResult::Refused(reason));
                                 continue;
@@ -2913,8 +2928,9 @@ pub(crate) async fn run_with_identity(
                             let started = serde_json::from_value::<safe_cex_chaser::ChaserOptions>(options)
                                 .map_err(|_| "The chase wasn't started".to_owned())
                                 .and_then(|options| book.start(options));
-                            drop(admission);
+                            // Listed as running under the same admission.
                             running.refresh(&book.active_chasers(), &twap.active_twaps(&name), exec.pending_operations() + twap.pending_placements());
+                            drop((key, admission));
                             let mut fields = audit;
                             fields.insert("op".into(), "chaser:start".into());
                             let result = match &started {
@@ -3168,7 +3184,7 @@ pub(crate) async fn run_with_identity(
         twap.placements_settled().await;
         book.shutdown(reason).await;
         if running.draining() {
-            running.automations_settled().await;
+            running.sent_orders_settled().await;
         }
         if leaving.is_some() {
             port.own_orders.cancels_answered().await;
