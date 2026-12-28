@@ -367,7 +367,7 @@ fn a_new_trade_never_waits_out_the_last_ones_failed_moves() {
                 &[],
                 &[],
                 true,
-                true,
+                &|_| true,
                 true,
                 false,
                 false,
@@ -1128,7 +1128,7 @@ fn read_round(world: &mut World) {
         &world.orders,
         &world.positions,
         true,
-        world.positions_complete,
+        &|_| world.positions_complete,
         true,
         world.orders_stale,
         world.positions_stale,
@@ -1908,7 +1908,7 @@ fn begin_round(world: &mut World) -> Vec<String> {
         &world.orders,
         &world.positions,
         true,
-        world.positions_complete,
+        &|_| world.positions_complete,
         true,
         world.orders_stale,
         world.positions_stale,
@@ -2613,7 +2613,7 @@ fn view_of<'a>(
         positions: &[],
         positions_loaded: true,
         balance_loaded: true,
-        positions_complete: true,
+        positions_cover: &|_| true,
         positions_requested_at: None,
         positions_undated: 0,
         private_live: true,
@@ -2847,7 +2847,7 @@ fn a_tighten_moves_only_looser_own_stops() {
         positions: &world.positions,
         positions_loaded: true,
         balance_loaded: true,
-        positions_complete: true,
+        positions_cover: &|_| true,
         positions_requested_at: None,
         positions_undated: 0,
         private_live: true,
@@ -4116,7 +4116,7 @@ fn tighten_before_an_entry(world: &mut World) -> SidePass {
             positions: &world.positions,
             positions_loaded: true,
             balance_loaded: true,
-            positions_complete: true,
+            positions_cover: &|_| true,
             positions_requested_at: None,
             positions_undated: 0,
             private_live: true,
@@ -4208,7 +4208,7 @@ fn a_symbol_left_with_nothing_ends_its_window_and_is_forgotten() {
     world.pass();
     world.clear();
     // an incomplete list proves nothing, nor does an out-of-date one (TEAL-1099): the window stays open
-    let round = |world: &mut World, complete: bool, stale: bool| {
+    let round = |world: &mut World, cover: &dyn Fn(&str) -> bool, stale: bool| {
         world.maintainer.begin_account_round(
             &mut world.state,
             ACCOUNT,
@@ -4216,7 +4216,7 @@ fn a_symbol_left_with_nothing_ends_its_window_and_is_forgotten() {
             &[],
             &[],
             true,
-            complete,
+            cover,
             true,
             false,
             stale,
@@ -4227,11 +4227,14 @@ fn a_symbol_left_with_nothing_ends_its_window_and_is_forgotten() {
     };
     assert!(!world.maintainer.sides_seen_open.is_empty());
     for (complete, stale) in [(false, false), (true, true)] {
-        round(&mut world, complete, stale);
+        round(&mut world, &|_| complete, stale);
         assert!(world.records().is_empty(), "{complete} {stale}");
         assert!(!world.maintainer.sides_seen_open.is_empty());
     }
-    round(&mut world, true, false);
+    // nor does one that covers every market but this one (TEAL-1258); one that covers this one ends it
+    round(&mut world, &|symbol| symbol != SYMBOL, false);
+    assert!(world.records().is_empty() && !world.maintainer.sides_seen_open.is_empty());
+    round(&mut world, &|symbol| symbol == SYMBOL, false);
     assert!(world.maintainer.sides_seen_open.is_empty());
     let records = world.records();
     assert_eq!(records.len(), 1);
@@ -5573,7 +5576,7 @@ fn begin_account_round(world: &mut World) {
         &world.orders,
         &world.positions,
         true,
-        true,
+        &|_| true,
         true,
         false,
         world.positions_stale,

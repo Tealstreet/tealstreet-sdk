@@ -319,7 +319,7 @@ fn an_account_ends_only_windows_off_its_kept_symbols() {
         telemetry.unprotected(k, &at, UnprotectedReason::Placing, T0, &mut out);
     }
     out.clear();
-    let keep = ["BTCUSDT".to_owned()].into_iter().collect();
+    let keep = |symbol: &str| symbol == "BTCUSDT";
     telemetry.end_windows("main", WindowEnd::Flat, Some(&keep), T0, &mut out);
     let ended: Vec<_> = records(&out).into_iter().map(|r| r.side.symbol).collect();
     assert_eq!(ended, ["ETHUSDT"]);

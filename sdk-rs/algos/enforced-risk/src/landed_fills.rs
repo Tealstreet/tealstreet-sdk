@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 use safe_cex_algos::AlgoStore;
 use safe_cex_engine::Fill;
+use safe_cex_engine::store::positions_cover;
 
 use crate::attached_legs::fold_attached_legs;
 use crate::cli_gate::{FillEventUnits, fill_event_units};
@@ -141,7 +142,8 @@ struct Leg {
     /// The leg showed a position while the count was low, so a flat one is a close.
     open: bool,
     /// The positions list went out of date since `start`, so the way from there to the next list proves nothing.
-    /// It ends once a current list says what this leg holds: a row does, a missing one only on a complete list.
+    /// It ends once a current list says what this leg holds: a row does, a missing one only on a list that
+    /// covers its market (`AlgoStore::positions_complete_for`).
     gap: bool,
     /// The last list said what this leg holds.
     listed: bool,
@@ -329,8 +331,9 @@ pub struct LandedFills {
     /// The opening rows resting now, and those that left since the positions list went out of date, by symbol and id.
     resting: BTreeMap<(String, String), Rested>,
     unlisted: BTreeMap<(String, String), Rested>,
-    /// The last positions seen were complete: a leg absent from them was flat.
+    /// The last positions seen were current, and complete but for `except`: a leg they cover was flat if absent.
     complete: bool,
+    except: Vec<Box<str>>,
     out_of_date: bool,
     /// Since when the lists have been current; None while they are not.
     current_since: Option<f64>,
@@ -404,7 +407,8 @@ impl LandedFills {
         let before = self.proven();
         let loaded = store.loaded.unwrap_or_default();
         let stale = loaded.positions_stale;
-        let complete = loaded.positions && loaded.positions_complete && !stale;
+        let covered =
+            |symbol: &str| loaded.positions && !stale && store.positions_complete_for(symbol);
         #[cfg(not(target_arch = "wasm32"))]
         let requested_at = store.positions_requested_at;
         // the wasm hosts' store carries no read time: a leg is proven there by its position alone
@@ -469,7 +473,7 @@ impl LandedFills {
             self.unlisted.retain(|(symbol, _), gone| {
                 match own_leg(legs, symbol, gone.order.side) {
                     Some(leg) => leg.gap || leg.position.is_none(),
-                    None => !complete,
+                    None => !covered(symbol),
                 }
             });
             self.current_since.get_or_insert(now);
@@ -487,15 +491,19 @@ impl LandedFills {
             self.ask = Some((now + ASK_AFTER_MS[0], 0));
         }
         self.out_of_date = stale;
-        self.legs.retain(|_, leg| {
-            !(complete
+        self.legs.retain(|(symbol, _), leg| {
+            !(covered(symbol)
                 && leg.position == Some(0.0)
                 && leg.start == Some(0.0)
                 && leg.orders.is_empty()
                 && leg.lots.is_empty())
         });
         if loaded.positions {
-            self.complete = complete;
+            self.complete = loaded.positions_complete && !stale;
+            self.except.clear();
+            if !stale {
+                self.except.extend_from_slice(store.positions_except());
+            }
         }
         if asked.is_some() && !stale {
             self.asked = asked;
@@ -621,10 +629,21 @@ impl LandedFills {
         });
     }
 
-    /// Whether the positions list last seen was out of date. That can change with no row changed, and a gap no
-    /// `observe` saw is taken for a move: call it then too.
+    /// Whether the positions list last seen was out of date. A gap no `observe` saw is taken for a move
+    /// ([`Self::list_moved`]).
     pub fn out_of_date(&self) -> bool {
         self.out_of_date
+    }
+
+    /// Whether what the positions list proves differs from the last look: it went out of date or came back, or covers
+    /// other markets. That can happen with no row changed: call `observe` then too.
+    pub fn list_moved(&self, store: &AlgoStore) -> bool {
+        let loaded = store.loaded.unwrap_or_default();
+        let current = loaded.positions && !loaded.positions_stale;
+        loaded.positions_stale != self.out_of_date
+            || current
+                && (loaded.positions_complete != self.complete
+                    || store.positions_except() != self.except)
     }
 
     /// The private feed was down: fills may have been missed, so moves prove nothing about what shows now.
@@ -633,6 +652,7 @@ impl LandedFills {
             leg.start = None;
         }
         self.complete = false;
+        self.except.clear();
     }
 
     fn observe_symbol(
@@ -663,9 +683,9 @@ impl LandedFills {
                 return None;
             }
             let mut rows = positions.iter().filter(|p| p.side == side).peekable();
-            // a missing row is flat only on a complete list that is current
+            // a missing row is flat only on a current list that covers the market
             if rows.peek().is_none()
-                && (!loaded.positions_complete || loaded.positions_stale)
+                && (loaded.positions_stale || !store.positions_complete_for(symbol))
                 && (hedged || positions.is_empty())
             {
                 return None;
@@ -687,7 +707,8 @@ impl LandedFills {
             )]
         };
         for (key, position) in sizes {
-            let was_flat = self.complete;
+            let listed = store.markets.get(symbol);
+            let was_flat = positions_cover(self.complete, &self.except, listed);
             let leg = self
                 .legs
                 .entry((symbol.to_owned(), *key))

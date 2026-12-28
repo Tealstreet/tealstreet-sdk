@@ -959,7 +959,7 @@ impl AutoStopTelemetry {
         &mut self,
         account: &str,
         end: WindowEnd,
-        keep: Option<&BTreeSet<String>>,
+        keep: Option<&dyn Fn(&str) -> bool>,
         now: f64,
         out: &mut Vec<Event>,
     ) {
@@ -968,7 +968,7 @@ impl AutoStopTelemetry {
             .iter()
             .filter(|(_, episode)| {
                 episode.side.account == account
-                    && !keep.is_some_and(|keep| keep.contains(&episode.side.symbol))
+                    && !keep.is_some_and(|keep| keep(&episode.side.symbol))
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -1042,11 +1042,10 @@ impl AutoStopTelemetry {
 
     /// Forgets `account`'s sides on symbols outside `held` once nothing is left there, so a
     /// long-lived host keeps no memory of every side it ever saw. Open windows are ended first.
-    pub fn forget_sides_beyond(&mut self, account: &str, held: &BTreeSet<String>) {
+    pub fn forget_sides_beyond(&mut self, account: &str, held: &dyn Fn(&str) -> bool) {
         let gone = |k: &str| {
             let parts: Vec<&str> = k.split('\u{0}').collect();
-            parts.get(1) == Some(&account)
-                && parts.get(2).is_some_and(|symbol| !held.contains(*symbol))
+            parts.get(1) == Some(&account) && parts.get(2).is_some_and(|symbol| !held(symbol))
         };
         let side_of_entry = |key: &str| key.rsplit_once('\u{0}').map_or("", |(k, _)| k).to_owned();
         self.last_decision.retain(|k, _| !gone(k));

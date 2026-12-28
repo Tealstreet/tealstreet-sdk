@@ -45,7 +45,7 @@ pub struct TradeRead {
     pub adjusted_balance: f64,
     pub positions: Vec<Position>,
     pub positions_loaded: bool,
-    /// The list is known to hold every open position (TS `loaded.positionsComplete`).
+    /// The list is known to hold every open position on this market (TS `listCovers`).
     pub positions_complete: bool,
     /// The symbol's rows in store order, attached legs not folded.
     pub orders: Vec<Rc<Order>>,
@@ -326,7 +326,7 @@ pub fn read_trade(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Opti
         adjusted_balance,
         positions,
         positions_loaded: store.loaded.is_some_and(|loaded| loaded.positions),
-        positions_complete: store.loaded.is_some_and(|loaded| loaded.positions_complete),
+        positions_complete: store.positions_complete_for(symbol),
         orders: rows.iter().map(|row| Rc::new(order_of(row))).collect(),
         native_remaining: native_remaining_of(&rows),
         reference_price: ticker_last(store, symbol),

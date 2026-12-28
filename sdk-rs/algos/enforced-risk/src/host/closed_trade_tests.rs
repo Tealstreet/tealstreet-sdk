@@ -92,7 +92,7 @@ impl Trade {
             let trades = TradesView {
                 positions: view.positions,
                 positions_loaded: view.positions_loaded,
-                positions_complete: view.positions_complete,
+                positions_cover: view.positions_cover,
                 positions_stale: view.positions_stale,
                 balance_loaded: view.balance_loaded,
                 live: lists_live(view.private_live, view.orders_stale, view.positions_stale),

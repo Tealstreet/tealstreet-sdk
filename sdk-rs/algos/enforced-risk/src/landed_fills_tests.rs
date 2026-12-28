@@ -1082,3 +1082,59 @@ fn a_vanished_order_whose_side_is_not_listed_waits_for_a_read() {
         }
     }
 }
+
+impl Host {
+    /// The next lists are current and miss only a position on each market of `names` (TEAL-1258).
+    fn list_missing(&mut self, names: &[&str]) {
+        self.store.positions_except = names.iter().map(|name| (*name).into()).collect();
+        self.list_incomplete();
+    }
+}
+
+/// TEAL-1258: with a position on an unlisted market the list is never complete. It still says this market was flat
+/// before its first entry, so that entry's filled part counts once. A list that misses this market says nothing.
+#[test]
+fn an_unlisted_position_leaves_the_other_markets_flat_after_a_load() {
+    for direction in DIRECTIONS {
+        for (names, counts) in [
+            (&["NEW-PERP"][..], 1.0),
+            (&["NEW-PERP", SYMBOL], 1.4),
+            (&[], 1.4),
+        ] {
+            let mut host = Host::new(direction, 0.0);
+            host.landed = LandedFills::default();
+            host.list_missing(names);
+            host.observe(&[]);
+            host.row("a", 59_900.0, 1.0, 0.4);
+            host.hold(0.4);
+            let fill = host.fill("a", 59_900.0, 0.4);
+            host.observe(&[fill]);
+            host.assert_counts(counts, &format!("missing {names:?}"));
+        }
+    }
+}
+
+/// TEAL-1258: after a reconnect that list proves the vanished order's side flat, with no read of the exchange.
+#[test]
+fn an_unlisted_position_leaves_the_other_markets_proven_after_a_reconnect() {
+    for direction in DIRECTIONS {
+        for (held, filled) in [(HELD, 0.0), (HELD, 0.5), (0.0, 0.0), (0.0, 0.5)] {
+            for (names, proven) in [(&["NEW-PERP"][..], true), (&["NEW-PERP", SYMBOL], false)] {
+                let case = format!("missing {names:?}, held {held}, filled {filled}");
+                let mut host = Host::vanished(direction, held, filled);
+                host.hold(0.0);
+                host.list_missing(names);
+                host.clock += 40_000.0;
+                host.observe(&[]);
+                host.assert_counts(if proven { 0.0 } else { 2.0 - filled }, &case);
+                assert_eq!(host.landed.ask_due().is_none(), proven, "{case}");
+                // the next list covers it, with no row changed
+                assert!(!host.landed.list_moved(&host.store), "{case}");
+                host.list_missing(&["NEW-PERP"]);
+                assert_eq!(host.landed.list_moved(&host.store), !proven, "{case}");
+                host.observe(&[]);
+                host.assert_counts(0.0, &case);
+            }
+        }
+    }
+}

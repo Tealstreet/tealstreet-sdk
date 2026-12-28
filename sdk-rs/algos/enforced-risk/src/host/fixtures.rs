@@ -393,7 +393,7 @@ impl World {
             positions: &self.positions,
             positions_loaded: true,
             balance_loaded: self.balance_loaded,
-            positions_complete: self.positions_complete,
+            positions_cover: &|_| self.positions_complete,
             positions_requested_at: None,
             positions_undated: 0,
             private_live: true,

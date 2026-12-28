@@ -487,7 +487,6 @@ struct Snapshot {
     native: BTreeMap<String, f64>,
     positions_loaded: bool,
     balance_loaded: bool,
-    positions_complete: bool,
     positions_requested_at: Option<f64>,
     positions_undated: u64,
     orders_loaded: bool,
@@ -662,7 +661,7 @@ fn follow_closed_trades(
     let view = TradesView {
         positions: &positions_of(store),
         positions_loaded: loaded.positions,
-        positions_complete: loaded.positions_complete,
+        positions_cover: &|symbol| store.positions_complete_for(symbol),
         positions_stale: loaded.positions_stale,
         balance_loaded: loaded.balance,
         live: lists_live(private_live, loaded.orders_stale, loaded.positions_stale),
@@ -740,7 +739,6 @@ impl Snapshot {
             positions_loaded: loaded.positions,
             // raw, as in `follow_closed_trades`: a total that is no number still proves the list read
             balance_loaded: loaded.balance,
-            positions_complete: loaded.positions_complete,
             positions_requested_at: store.positions_requested_at,
             positions_undated: store.positions_undated,
             orders_loaded: coverage.covers(store),
@@ -1394,8 +1392,8 @@ fn store_positions_current(store: &AlgoStore) -> bool {
 }
 
 /// A positions read proves `side` of `symbol` flat, by the risk crate's `side_open`: an unloaded
-/// read, an out-of-date one, an incomplete one with no row of it, or a row of zero contracts with
-/// notional left, proves nothing.
+/// read, an out-of-date one, one with no row of it that does not cover the market, or a row of zero
+/// contracts with notional left, proves nothing.
 fn proven_flat(
     store: &AlgoStore,
     symbol: &str,
@@ -1418,7 +1416,7 @@ fn proven_flat(
         positions: &positions,
         positions_loaded: loaded.positions,
         balance_loaded: loaded.balance,
-        positions_complete: loaded.positions_complete,
+        positions_cover: &|symbol| store.positions_complete_for(symbol),
         positions_requested_at: store.positions_requested_at,
         positions_undated: store.positions_undated,
         private_live: false,
@@ -2504,9 +2502,8 @@ impl Resident {
             self.landed.missed_fills();
         }
         let moved = change.orders || change.positions || change.orders_read || change.resync;
-        let loaded = self.port.store().loaded.unwrap_or_default();
-        let dated = loaded.positions_stale != self.landed.out_of_date();
-        (moved || dated || !change.fills.is_empty())
+        let proven = self.landed.list_moved(&self.port.store());
+        (moved || proven || !change.fills.is_empty())
             && self
                 .landed
                 .observe(&self.port.store(), &change.fills, executor::now_ms())
@@ -2557,7 +2554,7 @@ impl Resident {
             positions: &positions,
             positions_loaded: loaded.positions,
             balance_loaded: loaded.balance,
-            positions_complete: loaded.positions_complete,
+            positions_cover: &|symbol| store.positions_complete_for(symbol),
             positions_requested_at: store.positions_requested_at,
             positions_undated: store.positions_undated,
             private_live: false,
@@ -2615,7 +2612,7 @@ impl Resident {
             &all.orders,
             &all.positions,
             all.positions_loaded,
-            all.positions_complete,
+            &|symbol| self.port.store().positions_complete_for(symbol),
             all.orders_loaded,
             all.orders_stale,
             all.positions_stale,
@@ -2796,7 +2793,7 @@ impl Resident {
             positions: &snapshot.positions,
             positions_loaded: snapshot.positions_loaded,
             balance_loaded: snapshot.balance_loaded,
-            positions_complete: snapshot.positions_complete,
+            positions_cover: &|symbol| self.port.store().positions_complete_for(symbol),
             positions_requested_at: snapshot.positions_requested_at,
             positions_undated: snapshot.positions_undated,
             private_live,
