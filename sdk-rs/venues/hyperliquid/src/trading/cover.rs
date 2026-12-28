@@ -75,6 +75,10 @@ struct Filled {
     /// The separate stop's client ID, once it is sent. `None` after that when the part was too
     /// small for one.
     placed: Option<String>,
+    /// What had filled when it ended, as its own stream row told it.
+    ended: Option<f64>,
+    /// Hyperliquid called it already gone when its cancel arrived (TEAL-1262).
+    gone: bool,
 }
 impl Filled {
     fn side(&self) -> OrderSide {
@@ -82,6 +86,13 @@ impl Filled {
     }
     fn named(&self) -> String {
         entry_text(&self.entry)
+    }
+    fn how_it_ended(&self) -> &'static str {
+        if self.gone {
+            "was already closed"
+        } else {
+            "was cancelled"
+        }
     }
     /// Another stop already covers the rest of what filled.
     fn is_partly_covered(&self) -> bool {
@@ -101,10 +112,6 @@ pub(super) struct Cover {
     plain: Vec<Order>,
     filled: VecDeque<Filled>,
     now: Option<Filled>,
-    /// The entry's end as its stream told it: what filled.
-    ended: Option<f64>,
-    /// Hyperliquid called the entry already gone when its cancel arrived (TEAL-1262).
-    gone: bool,
     /// Orders that had ended by themselves: filled, or not proven cancelled.
     ended_first: Vec<VenueError>,
     /// The final error names every order already.
@@ -196,7 +203,11 @@ impl Cover {
         self.stage == Stage::Next && self.entries.is_empty() && self.filled.is_empty()
     }
     pub(super) fn note_gone(&mut self) {
-        self.gone |= self.stage == Stage::Clearing;
+        if self.stage == Stage::Clearing
+            && let Some(now) = &mut self.now
+        {
+            now.gone = true;
+        }
     }
     pub(super) fn ended_first(&mut self, error: VenueError) {
         self.ended_first.push(error);
@@ -296,8 +307,6 @@ impl Hyperliquid {
                 plain: Vec::new(),
                 filled: VecDeque::new(),
                 now: None,
-                ended: None,
-                gone: false,
                 ended_first: Vec::new(),
                 told_all: false,
                 kept: Vec::new(),
@@ -362,7 +371,6 @@ impl Hyperliquid {
                     let text = cancelled_text(&filled, &covered(&filled));
                     cx.notice(Level::Info, code::ORDER_PARTIALLY_FILLED, text);
                 }
-                cover.gone = false;
                 cover.stage = Stage::Next;
                 let Some(mut filled) = cover.filled.pop_front() else {
                     let gone = job.gone.as_mut();
@@ -528,7 +536,6 @@ impl Hyperliquid {
             return;
         }
         let whole = cover.reading_whole();
-        let gone = cover.gone;
         if let Some(filled) = cover.now.take() {
             let text = if whole {
                 both_stops(&filled)
@@ -536,29 +543,25 @@ impl Hyperliquid {
                 format!(
                     "Your {} {}. {}, but Hyperliquid did not confirm whether more filled. Check your position and its stop.",
                     filled.named(),
-                    if gone {
-                        "was already closed when the cancel arrived"
-                    } else {
-                        "was cancelled"
-                    },
+                    filled.how_it_ended(),
                     so_far(&filled)
                 )
             };
             cover.stage = Stage::Next;
             warn(cx, text);
-            if !whole {
+            if !whole && filled.gone {
                 let symbol = &filled.entry.symbol;
                 self.entry_ended_first(closed_unconfirmed(symbol, cancel_check::SAID, false));
             }
         }
         self.release_trade_builder(cx);
     }
-    /// The entry had ended before its cancel arrived, so the command never reports it cancelled.
+    /// For an entry that was `gone` when its cancel arrived: never reported cancelled.
     fn entry_ended_first(&mut self, error: VenueError) {
         let Some(job) = self.trading.active.as_mut() else {
             return;
         };
-        let Some(cover) = job.cover.as_mut().filter(|cover| cover.gone) else {
+        let Some(cover) = job.cover.as_mut() else {
             return;
         };
         let told = Box::new(error.clone());
@@ -677,6 +680,8 @@ impl Hyperliquid {
                 standing,
                 size: 0.,
                 placed: None,
+                ended: None,
+                gone: false,
             });
         }
         if let Some(cover) = self.cover() {
@@ -832,10 +837,10 @@ impl Hyperliquid {
             .iter_mut()
             .chain(self.trading.queue.iter_mut())
         {
-            if let Some(cover) = job.cover.as_mut()
-                && cover.now.as_ref().is_some_and(|now| now.entry.id == id)
+            if let Some(now) = job.cover.as_mut().and_then(|cover| cover.now.as_mut())
+                && now.entry.id == id
             {
-                cover.ended = Some(filled);
+                now.ended = Some(filled);
             }
         }
     }
@@ -849,7 +854,8 @@ impl Hyperliquid {
             .any(|cover| cover.now.as_ref().is_some_and(|now| now.entry.id == id))
     }
     fn settle_streamed_end(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
-        let Some(filled) = self.cover().and_then(|cover| cover.ended.take()) else {
+        let now = self.cover().and_then(|cover| cover.now.as_mut());
+        let Some(filled) = now.and_then(|now| now.ended.take()) else {
             return false;
         };
         self.cover_closed(cx, filled);
@@ -876,14 +882,16 @@ impl Hyperliquid {
     }
     fn cover_closed(&mut self, cx: &mut Cx<'_, Pending>, total: f64) {
         let entry = self.cover().and_then(|cover| cover.now.as_ref());
-        let Some(entry) = entry.map(|filled| filled.entry.clone()) else {
+        let Some((entry, gone)) = entry.map(|filled| (filled.entry.clone(), filled.gone)) else {
             return;
         };
         // Filled whole: its own stop works now, so the separate one goes once that shows.
         if total >= entry.amount * (1. - 1e-9) {
             let dex = self.dex_of(cx, &entry.symbol).to_owned();
             let sizes = Some((total, entry.amount));
-            self.entry_ended_first(already_filled(&entry.symbol, sizes));
+            if gone {
+                self.entry_ended_first(already_filled(&entry.symbol, sizes));
+            }
             if self.cover().is_some_and(|cover| cover.is_bare()) {
                 self.end_cover_read(cx);
                 self.release_trade_builder(cx);
@@ -938,7 +946,7 @@ impl Hyperliquid {
                     filled.size = missed;
                     cover.stage = Stage::Topping;
                 }
-                Err(_) => warn(cx, late_fill_bare(filled, missed)),
+                Err(_) => warn(cx, late_fill_bare(filled, missed, NOT_SENT)),
             }
         }
         // Told already, or once its stop is answered.
@@ -947,8 +955,9 @@ impl Hyperliquid {
             return;
         }
         let mut text = format!(
-            "Your {} was cancelled after {total} filled. A separate stop at {} covers {covers}.",
+            "Your {} {} after {total} filled. A separate stop at {} covers {covers}.",
             filled.named(),
+            filled.how_it_ended(),
             filled.stop
         );
         if filled.take_profit {
@@ -1053,6 +1062,18 @@ impl Hyperliquid {
                 self.pump_trades(cx);
                 None
             }
+            // Its time ran out before it was sent, so no stop rests.
+            Stage::Placing if error.outcome == Some(Outcome::NotSent) => {
+                if let Some(filled) = cover.now.take() {
+                    let reason =
+                        format!("a separate stop for that part could not be sent ({words})");
+                    cover.keep(&filled, &reason);
+                }
+                cover.keep_rest();
+                let mut told = cover.kept_error();
+                told.kind = error.kind;
+                Some(told)
+            }
             Stage::Placing => {
                 let mut told = unconfirmed(cover);
                 told.kind = error.kind;
@@ -1060,7 +1081,12 @@ impl Hyperliquid {
             }
             Stage::Topping => {
                 if let Some(filled) = cover.now.take() {
-                    let late = late_fill_bare(&filled, filled.size);
+                    let why = match error.outcome {
+                        Some(Outcome::NotSent) => NOT_SENT,
+                        _ if definite => "was refused by Hyperliquid",
+                        _ => "was not confirmed",
+                    };
+                    let late = late_fill_bare(&filled, filled.size, why);
                     if definite {
                         warn(cx, late);
                         cover.stage = Stage::Next;
@@ -1156,8 +1182,9 @@ const TAKE_PROFIT_GONE: &str =
     " Its take profit was cancelled with the order, so add one if you still want it.";
 fn cancelled_text(filled: &Filled, stop: &str) -> String {
     format!(
-        "Your {} was cancelled after {} filled. {stop}{}",
+        "Your {} {} after {} filled. {stop}{}",
         filled.named(),
+        filled.how_it_ended(),
         filled.filled,
         if filled.take_profit {
             TAKE_PROFIT_GONE
@@ -1192,14 +1219,14 @@ fn so_far(filled: &Filled) -> String {
     };
     format!("{part} is too small for a stop on Hyperliquid, so it has no stop")
 }
-fn late_fill_bare(filled: &Filled, size: f64) -> String {
+const NOT_SENT: &str = "could not be sent";
+fn late_fill_bare(filled: &Filled, size: f64, why: &str) -> String {
     if filled.placed.is_none() {
-        let none =
-            format!("A stop for {size} of it was not confirmed. Check your position and its stop.");
+        let none = format!("A stop for {size} of it {why}. Check your position and its stop.");
         return cancelled_text(filled, &none);
     }
     format!(
-        "Your {} filled {size} more while it was being cancelled, and a stop for that part was not confirmed. Check your position and its stop.",
+        "Your {} filled {size} more while it was being cancelled, and a stop for that part {why}. Check your position and its stop.",
         filled.named()
     )
 }
