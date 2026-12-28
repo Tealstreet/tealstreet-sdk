@@ -1540,8 +1540,11 @@ async fn a_refused_first_stop_never_holds_back_a_failed_move() {
             world.resident.rechecks.retain(|_, at| *at > now);
             assert!(now < 2_000_000.0, "{venue}: {}", world.placed().len());
         }
-        world.round(true).await;
+        // past the look 3.1 s after BloFin's refusal, for the orders read it asks for (TEAL-1011)
+        clock.0.set(clock.0.get() + 1_000.0);
         let now = clock.0.get();
+        world.resident.rechecks.retain(|_, at| *at > now);
+        world.round(true).await;
         with_two_own_stops(&world);
         let sent = world.venue.sent.borrow().len();
         world.round(true).await;
@@ -1704,6 +1707,18 @@ async fn a_part_filled_entry_counts_once_whatever_arrives_first() {
     // nothing says the position holds what a row already showed filled: it counts, and the stop sits nearer
     let unproven = stop_after(entry(0.1, 0.04), 0.14, &[]).await;
     assert!(unproven > right, "{unproven} against {right}");
+}
+
+// TEAL-1099: a dropped private stream changes no row, and a gap the tracker never saw would be taken for a move
+#[tokio::test]
+async fn a_positions_list_going_out_of_date_reaches_the_landed_fills_with_no_row_changed() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    for stale in [false, true, false] {
+        set_loaded(&world, |loaded| loaded.positions_stale = stale);
+        world.resident.note_landed(&Change::default());
+        assert_eq!(world.resident.landed.out_of_date(), stale);
+    }
 }
 
 // TEAL-1150: an order from elsewhere shows in the position before its own fill, and ours is taken for it. The stop
