@@ -588,6 +588,8 @@ export interface Exchange {
    * before, whatever is named.
    */
   setTickerInterest?: (interest: readonly string[] | 'all', visible?: readonly string[]) => boolean;
+  /** Rust engines only: report every delivery of these tickers to `store.subscribeTickerReceipts` (TEAL-750). */
+  setTickerReceipts?: (symbols: readonly string[]) => void;
   listenOHLCV: (
     o: OHLCVOptions,
     c: (c: Candle) => void,

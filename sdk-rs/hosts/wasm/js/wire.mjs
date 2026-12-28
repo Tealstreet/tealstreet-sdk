@@ -41,6 +41,7 @@ export const SECTION = {
   REQUEST_STATS: 35,
   ORDERS_READ_TOKEN: 36,
   OPTION_TICKERS: 37,
+  TICKER_RECEIPTS: 38,
 };
 
 export const NONE = 0xffffffff;
@@ -49,6 +50,9 @@ export const TICKER_FIELDS = [
   'bid', 'ask', 'last', 'mark', 'index', 'percentage',
   'openInterest', 'fundingRate', 'fundingTime', 'volume', 'quoteVolume', 'midPrice',
 ];
+
+/** `wire::ticker_receipt_flag`: last is a trade print, and last itself was reported. */
+export const TICKER_RECEIPT = Object.freeze({ LAST_IS_TRADE: 1, LAST_REPORTED: 2 });
 
 const LEGACY_TICKER_FIELDS = TICKER_FIELDS.slice(0, 11);
 const REVISED_SECTIONS = new Set([SECTION.MARKETS, SECTION.TICKERS, SECTION.TICKER_DELTAS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.FILLS, SECTION.SETTINGS, SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
@@ -986,6 +990,14 @@ export class Frame {
     }
     return { count, replace: Boolean(mode), group, topic: (i) => requiredString(this, this.view.getUint32(at(i) + 4, true)),
       subscribed: (i) => Boolean(flags(i) & 1), active: (i) => Boolean(flags(i) & 2), ageMs };
+  }
+
+  /** Watched rows the venue delivered since the last frame, changed or not: [row, TICKER_RECEIPT flags]. */
+  tickerReceipts() {
+    const section = this.first(SECTION.TICKER_RECEIPTS);
+    if (!section) return undefined;
+    if (section.length % 8) throw new Error('invalid ticker receipt length');
+    return new Uint32Array(this.buffer, section.offset, section.length / 4);
   }
 
   /** Source receipt times, independent of price changes: [row, last, mark, index]. */
