@@ -63,21 +63,34 @@ function sources(commit) {
   return directory;
 }
 
-/** The raw value of a field a reader named in `unknown capability <field>`. */
-export function rawCapability(record, field) {
-  const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
+/** Where a field a reader named in `unknown capability <field>` is: its word and its first bit there. */
+function locate(view, field) {
   let offset = 16;
   for (let left = view.getUint16(6, true); left > 0; left--) {
-    const length = view.getUint32(offset + 4, true);
     if (view.getUint16(offset, true) === CAPABILITIES) {
       const index = ENUM_FIELDS.indexOf(field);
-      if (index >= 0) return (view.getUint32(offset + 12, true) >>> (index * 4)) & 0xf;
+      if (index >= 0) return { at: offset + 12, shift: index * 4 };
       const shift = OPTION_FIELDS[field.replace('optionCapabilities.', '')];
-      return shift === undefined ? undefined : (view.getUint32(offset + 16, true) >>> shift) & 0xf;
+      return shift === undefined ? undefined : { at: offset + 16, shift };
     }
-    offset += 8 + length;
+    offset += 8 + view.getUint32(offset + 4, true);
   }
   return undefined;
+}
+const viewOf = (record) => new DataView(record.buffer, record.byteOffset, record.byteLength);
+
+/** The raw value of that field. */
+export function rawCapability(record, field) {
+  const view = viewOf(record);
+  const found = locate(view, field);
+  return found && (view.getUint32(found.at, true) >>> found.shift) & 0xf;
+}
+
+/** Puts `value` in that field, to show what a reader does with it. */
+export function setRawCapability(record, field, value) {
+  const view = viewOf(record);
+  const { at, shift } = locate(view, field);
+  view.setUint32(at, (view.getUint32(at, true) & ~(0xf << shift)) | (value << shift), true);
 }
 
 function refusal(record, error) {
