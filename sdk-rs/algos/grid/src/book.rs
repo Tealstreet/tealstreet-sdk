@@ -19,7 +19,7 @@ use crate::ledger::Ledger;
 use crate::outcome::*;
 use crate::plan::{
     Fees, GridParams, GridPlan, GridSide, MAX_GRID_LEVELS, MIN_GRID_LEVELS, MarketRules,
-    PlanContext, Quote, Terms,
+    PlanContext, Quote, Terms, stop_fill_price,
 };
 use crate::reanchor::{Reanchor, ReanchorInput, reanchor};
 use crate::rounding::{Round, steps, to_step};
@@ -1394,7 +1394,8 @@ impl GridBook {
 
     /// A stop of this size could be accepted and then refused when it fires.
     fn too_small(&self, amount: f64) -> bool {
-        amount < self.least(self.plan.stop_price) - self.market.amount_step / 2.0
+        let price = stop_fill_price(self.params.side, self.plan.stop_price);
+        amount < self.least(price) - self.market.amount_step / 2.0
     }
 
     fn exceeded(&self, view: &View<'_>) -> bool {
@@ -1608,9 +1609,24 @@ impl GridBook {
         }
     }
 
-    fn tell_bare(&mut self, index: usize, bare: Option<f64>) {
+    /// What the grid holds that no stop or close covers, over all its levels. `told` counts
+    /// a reported level too while its own stop is still there: its cancel takes that away.
+    fn unprotected(&self, told: bool) -> f64 {
+        let bare = (0..self.levels.len())
+            .filter(|index| {
+                !self.attached_covers(*index) || (told && self.levels[*index].told_bare)
+            })
+            .map(|index| {
+                let level = &self.levels[index];
+                self.bare(index).unwrap_or(level.filled - level.closed)
+            })
+            .sum();
+        to_step(bare, self.market.amount_step, Round::Nearest)
+    }
+
+    fn tell_bare(&mut self, index: usize) {
         if !std::mem::replace(&mut self.levels[index].told_bare, true) {
-            let bare = to_step(bare.unwrap_or(0.0), self.market.amount_step, Round::Nearest);
+            let bare = self.unprotected(true);
             self.tell(format!(
                 "{bare} of the grid’s position has no stop. It is too small for a stop of its own, and one for the whole position would also close what you added"
             ));
@@ -1627,7 +1643,7 @@ impl GridBook {
         }
         match protect_after_cancel(bare, self.protection(index, State::Unknown)) {
             AfterCancel::Covered => {}
-            AfterCancel::PlaceStop { .. } if self.cannot_stop(bare) => self.tell_bare(index, bare),
+            AfterCancel::PlaceStop { .. } if self.cannot_stop(bare) => self.tell_bare(index),
             // It would cover the whole position, which may hold more than the grid's part.
             // `check_position` settles that first.
             AfterCancel::PlaceStop { size } if self.too_small(size) && self.exceeded(view) => {}
@@ -1710,7 +1726,7 @@ impl GridBook {
             if self.cannot_stop(bare) {
                 // Its cancel takes the filled part's stop away, but a level that is to go
                 // must not fill further.
-                self.tell_bare(index, bare);
+                self.tell_bare(index);
             } else if bare != Some(0.0) {
                 if self.levels[index].stop_failed.is_none() {
                     self.stop_separately(index, bare, view);
@@ -2218,6 +2234,7 @@ impl GridBook {
             "shift": self.plan.shift,
             "levels": levels,
             "inventory": to_step(self.ledger.size, self.market.amount_step, Round::Nearest),
+            "unprotectedSize": self.unprotected(false),
             "averageEntry": (!self.flat()).then_some(self.ledger.average),
             "realizedPnl": self.ledger.realised - self.ledger.fees,
             "unrealizedPnl": mark.map(|mark| self.ledger.unrealised(mark)),

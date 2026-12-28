@@ -52,10 +52,24 @@ pub struct MarketRules {
     pub amount_step: f64,
     /// In order units; 0 when the venue has none.
     pub min_amount: f64,
-    /// In quote currency; 0 when the venue has none.
+    /// In quote currency. 0 means unknown and refuses the start: without it a stop too small
+    /// to work could not be told from a good one.
     pub min_notional: f64,
     /// Base per order unit.
     pub contract_size: f64,
+}
+
+/// How far past its trigger Hyperliquid lets a market stop fill (its own 10%, whatever price
+/// the order was sent with).
+const STOP_SLIPPAGE: f64 = 0.1;
+
+/// The price a stop's value is measured at: the venue checks its minimum when the stop fires,
+/// and a sell can fill below its trigger. A buy fills above, so its trigger is the worst.
+pub(crate) fn stop_fill_price(side: GridSide, stop_price: f64) -> f64 {
+    match side {
+        GridSide::Long => stop_price * (1.0 - STOP_SLIPPAGE),
+        GridSide::Short => stop_price,
+    }
 }
 
 impl MarketRules {
@@ -74,7 +88,7 @@ impl MarketRules {
             // An f64 holds 17 significant digits.
             && self.price_digits.is_none_or(|digits| (1..=17).contains(&digits))
             && not_negative(self.min_amount)
-            && not_negative(self.min_notional)
+            && positive(self.min_notional)
     }
 }
 
@@ -465,7 +479,7 @@ pub(crate) fn build(
         });
     }
 
-    meets_minimum(stop_price)?;
+    meets_minimum(stop_fill_price(params.side, stop_price))?;
 
     Ok(GridPlan {
         side: params.side,

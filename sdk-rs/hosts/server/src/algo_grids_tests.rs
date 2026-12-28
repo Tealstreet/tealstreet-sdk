@@ -114,6 +114,16 @@ fn ticker(mark: f64) -> Ticker {
 
 impl Venue for GridVenue {
     type Pending = ();
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _: OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: 10.0,
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
     fn answers_cancel_with_symbols(&self) -> bool {
         true
     }
