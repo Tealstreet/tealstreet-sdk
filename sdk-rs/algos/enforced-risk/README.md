@@ -18,6 +18,7 @@ TypeScript happen in later TEAL-657 rows.
 | `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`admitGated`, `gateCliAlgoStart`, their book and ledger reads) |
 | `js/`                                                                                   | the JSON boundary TS hosts call through the wasm engine (below)                                             |
 | `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`       |
+| `host/planned_stops.rs`                                                                 | the web host's `enforcedRiskPlannedStops.ts` and `holdStopAsPlanned` (TEAL-465)                             |
 
 `spike/` is not a port: spike triggers (TEAL-750, `docs/plans/SPIKE_TRIGGERS_v1.md` in the monorepo)
 have no TypeScript, so its functional tests are the spec and the parity oracle does not cover it.
@@ -25,6 +26,8 @@ have no TypeScript, so its functional tests are the spec and the parity oracle d
 DELEGATED resident natively): it watches last prices, claims a firing (`Step::Record`) and sends
 nothing until the host reports the claim landed, then plans one order at a time for the host's own
 gated write path. A `close` after a market order waits until the position the host shows has moved.
+Its orders and the host's answers count the venue's native size, contracts on some; every line it says counts coins,
+an inverse order's valued at the price it was sized at.
 The web page hosts it through the wasm export `SpikeEngineHost`; the resident's `SpikeFactory` is a later phase.
 A host that takes the account over waits 2 s before it may fire (`TAKEOVER_SETTLE_MS`). A crossing in that time is
 kept (TEAL-1331): at its end the rule fires if the move still stands on prices that still arrive, else the trader is told.
@@ -165,8 +168,11 @@ CI runs it on every SDK PR in `.github/workflows/nx-integration.yml`, against NX
 overlaid, through `harness/run-all-checks.mjs` like every CI cargo test. Elsewhere its checks are `#[ignore]`d,
 and run without `ENFORCED_RISK_NX_ROOT` they fail rather than pass. There is one test per family, and the
 maintainer family runs as four shards (`ENFORCED_RISK_PARITY_SHARD=k/n` in the oracle) so each stays under the
-120 s per-test cap. `web.restingEntryStop` is the same maintainer drawn around resting entries, and `web.restingMaxLoss` around one on a flat side whose balance moves. `web.coinbase` is the maintainer on Coinbase alone, whose venue refuses half the cancels; each of its shards must still move, shrink, clear and take back a stop. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. The
-oracle's stderr and the full divergent cases go to files under `target/tmp/enforced-risk-web-parity/`, never to
+120 s per-test cap. `web.restingEntryStop` is the same maintainer drawn around resting entries, and `web.restingMaxLoss` around one on a flat side whose balance moves. `web.coinbase` is the maintainer on Coinbase alone, whose venue refuses half the cancels; each of its shards must still move, shrink, clear and take back a stop. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. `web.plannedStops`
+runs 20,000 random commands (400 cases of 50) through the web's planned-stop rules and `host/planned_stops.rs`,
+comparing the planned stops, closed sides and warnings on screen after each. Its frames go through the web gate's own
+reconcile, on lists that may be unread, incomplete or out of date. The test holds the count at 400 and fails when the
+draws stop reaching an answer to a placement or an effect of a frame (`PLANNED_REACHED`). The oracle's stderr and the full divergent cases go to files under `target/tmp/enforced-risk-web-parity/`, never to
 the log, because CI runs in a public mirror's job and the oracle is private NX code. The log
 lists every divergent case with where and how it first differs, never the values, so two runs can be compared. The shared core resolves
 from the checkout that holds this crate, so that checkout needs its own `yarn install` as well as the NX one:

@@ -73,6 +73,16 @@ impl Venue for TestVenue {
     fn restart_links_dropped(&self) -> Option<u32> {
         Some(self.trading.restart_links_dropped())
     }
+    // As `Bingx`: a cancel of several orders is split.
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(&self, _: &Order) -> safe_cex_engine::cancel_split::CancelGroup {
+        trading::shared_cancel()
+    }
+    fn cancel_family(&self, order: &Order) -> Option<String> {
+        self.trading.bracket_stem(order)
+    }
     // As `Bingx`: its native trigger kind decides and it checks the trigger itself.
     fn judges_protective_amend(
         &self,
@@ -343,6 +353,8 @@ impl Venue for TestVenue {
 mod after_failure;
 #[path = "trading/allocation.rs"]
 mod allocation;
+#[path = "trading/cancel_several.rs"]
+mod cancel_several;
 #[path = "trading/entry_cancel_cascade.rs"]
 mod entry_cancel_cascade;
 #[path = "trading/price_band.rs"]
@@ -2649,18 +2661,19 @@ fn attached_trigger_market_brackets_move_by_cancel_and_replacement() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
-    for ids in [vec!["404".to_string()], vec![order().id, "404".into()]] {
-        let mut h = Harness::new(None);
-        h.engine.store_mut().set_orders(vec![order()]);
-        h.command(Command::CancelOrders { command: 1, ids });
-        assert!(h.requests.is_empty());
-        assert!(h.done[0].as_ref().unwrap_err().contains("404"));
-        assert_eq!(
-            h.engine.store().order(&order().id).unwrap().status,
-            OrderStatus::Open
-        );
-    }
+fn cancellation_missing_from_store_errors_before_any_write() {
+    let mut h = Harness::new(None);
+    h.engine.store_mut().set_orders(vec![order()]);
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["404".into()],
+    });
+    assert!(h.requests.is_empty());
+    assert!(h.done[0].as_ref().unwrap_err().contains("404"));
+    assert_eq!(
+        h.engine.store().order(&order().id).unwrap().status,
+        OrderStatus::Open
+    );
 }
 
 #[test]

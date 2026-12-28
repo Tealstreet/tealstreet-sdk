@@ -1800,6 +1800,7 @@ impl BybitLinear {
         CancelGroup {
             key: self.category_for(&order.symbol) as u8 + 1,
             max: CANCEL_BATCH_LIMIT,
+            one_symbol: false,
         }
     }
 

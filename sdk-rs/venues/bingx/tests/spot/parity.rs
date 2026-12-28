@@ -746,6 +746,7 @@ fn read_failures_do_not_emit_order_unknown_diagnostics() {
 // packages/safe-cex/src/__tests__/reference/bingx/bingx.exchange.ts:940-962.
 #[test]
 fn venue_decoded_unknown_cancel_emits_a_diagnostic_and_journal() {
+    // An unclear answer about one order is never sent again and stops no other (TEAL-1306).
     cancellation_unknown(&[2, 3]);
 }
 
@@ -774,9 +775,30 @@ fn cancellation_unknown(modes: &[u8]) {
                 },
             );
         }
-        let actions = collect(&mut e);
-        assert!(writes(&actions).is_empty());
-        unknown_outcome_and_journal(&actions, &[]);
+        let mut actions = collect(&mut e);
+        let next = writes(&actions);
+        assert_eq!(next.len(), usize::from(mode >= 2));
+        if let [second] = next.as_slice() {
+            let body: Value = serde_json::from_str(second.body.as_deref().unwrap()).unwrap();
+            assert_eq!(body["orderId"], "1002");
+            reply(
+                &mut e,
+                second,
+                200,
+                r#"{"code":0,"data":{"orderId":"1002","symbol":"BTC-USDT","status":"CANCELED"}}"#,
+            );
+            actions.extend(collect(&mut e));
+            assert_eq!(writes(&actions).len(), 1);
+        }
+        let error = failure(&actions);
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+        assert!(
+            error.message.starts_with(
+                "We couldn’t confirm the cancel of your BTCUSDT order, so it may still be open."
+            ),
+            "{}",
+            error.message
+        );
         if mode >= 2 {
             unknown_telemetry(&actions, "cancel");
         } else {

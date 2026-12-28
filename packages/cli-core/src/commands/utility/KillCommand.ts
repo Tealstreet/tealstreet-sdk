@@ -4,6 +4,7 @@ import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/c
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { TwapStatus } from '@tealstreet/safe-cex/src/webworker/twap/TwapStatus';
 import { cancelTrigger } from '../../triggers/triggerRegistry';
+import { matchTaskId } from '../matchTaskId';
 import { listTasks } from './TasksCommand';
 
 /**
@@ -66,7 +67,8 @@ export class KillCommand extends BaseCommand {
     }
 
     // kill <id-prefix>
-    const match = active.find((r) => r.id === target || r.id.startsWith(target));
+    const { match, ambiguous } = matchTaskId(active, target);
+    if (ambiguous) return this.error(ambiguous);
     if (!match) {
       return this.error(`No active task matches "${target}"`);
     }

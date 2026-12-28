@@ -2046,7 +2046,8 @@ fn empty_partial_cancel_retains_applied_and_refused_order_diagnostics() {
         .as_ref()
         .expect("one passive outcome per requested order");
     assert_eq!(elements.len(), 3);
-    assert_eq!(errors[0].outcome, None);
+    // The third order may have filled, so the request is not proven as a whole.
+    assert_eq!(errors[0].outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert_eq!(errors[0].partial.as_ref().unwrap().total, Some(3));
     assert_eq!(errors[0].partial.as_ref().unwrap().failed_index, Some(1));
     assert!(matches!(&elements[0].result, ElementResult::Applied {

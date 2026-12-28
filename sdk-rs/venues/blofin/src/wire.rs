@@ -265,6 +265,9 @@ pub struct OrderRow<'a> {
     pub tpsl_id: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub algo_id: Str<'a>,
+    /// On a TP/SL row, the entry whose attached leg became it when the entry filled.
+    #[serde(borrow, default, deserialize_with = "nullable_text")]
+    pub source_order_id: Str<'a>,
     #[serde(borrow, default)]
     pub order_category: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
@@ -369,7 +372,15 @@ pub struct ModeRow<'a> {
     #[serde(borrow, default)]
     pub position_mode: Str<'a>,
     #[serde(borrow, default)]
+    multi_position: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, default)]
     pub margin_mode: Str<'a>,
+}
+impl ModeRow<'_> {
+    pub fn multi_position(&self) -> bool {
+        self.multi_position
+            .is_some_and(|flag| flag.get().trim_matches('"') == "true")
+    }
 }
 
 #[derive(Deserialize)]
