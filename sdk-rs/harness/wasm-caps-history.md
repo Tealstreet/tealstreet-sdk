@@ -7,8 +7,6 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-<<<<<<< HEAD
-<<<<<<< HEAD
 ## 2026-12-28 — #4752 links the spike rule engine into every build (TEAL-750)
 
 CI measured `f69413bf` (with #4717, on master `6a1c6fb6`) at the sizes below. Each cap is rule 17 on that: plus the 10240 B
@@ -115,8 +113,6 @@ feat(engine): report every delivery of a watched ticker and whether its last is 
 | kucoinspot | [2930639](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690794) | 2924544 | 2940928 |
 | bitget | [3314458](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690710) | 3306496 | 3324928 |
 | combined | [20254832](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690082) | 20234240 | 20265984 |
-=======
-=======
 ## 2026-12-28 — rule-17 reserve raised from 10 KiB to 128 KiB, every cap
 
 Under a 10 KiB reserve almost every engine change needed its own cap raise. Every cap is now the size
@@ -157,7 +153,6 @@ exceeding one.
 | weex | 2333850 | 2337792 | 2465792 |
 | woo | 3189384 | 3197952 | 3320832 |
 
->>>>>>> pr/4847
 ## 2026-12-28 — #4747 combined ceiling after #4671
 
 The expected size adds CI figures; it is not a measurement of the merge. This PR (TEAL-1266, TEAL-1163, TEAL-1099)
@@ -168,7 +163,6 @@ the 10240 B reserve, rounded up to a KiB. No family cap changes.
 | module | expected B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 23057825 | 23036928 | 23068672 |
->>>>>>> origin/master
 
 ## 2026-12-28 — #4671 raises the combined ceiling after #4728
 
