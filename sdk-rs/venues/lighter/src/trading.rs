@@ -5,7 +5,7 @@ pub(crate) mod protection;
 mod reference;
 use crate::{Lighter, Pending, sign};
 pub use placement::ProofRead;
-pub(crate) use placement::{leg_decision, taken};
+pub(crate) use placement::{ended_with_its_entry, leg_decision, taken};
 pub(crate) use reference::PRICE_READ_PACING;
 pub use reference::ReferenceRead;
 use safe_cex_engine::builder_fee::BuilderFee;

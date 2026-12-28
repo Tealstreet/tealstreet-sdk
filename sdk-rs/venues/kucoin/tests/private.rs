@@ -2053,6 +2053,15 @@ fn order_rejections(actions: &[Action]) -> Vec<String> {
             Action::Notice(safe_cex_engine::Notice::Event(event))
                 if event.code == safe_cex_engine::log::code::ORDER_REJECTED =>
             {
+                let reason = if event.message.contains("reduce-only") {
+                    "largerThanPosition"
+                } else if event.message.contains("post-only") {
+                    "postOnly"
+                } else {
+                    "other"
+                };
+                let reason = ("exchangeCancel", reason.into());
+                assert!(event.fields.contains(&reason), "{event:?}");
                 Some(event.message.to_string())
             }
             _ => None,

@@ -45,7 +45,7 @@ pub(super) fn message(cx: &mut Cx<'_, ()>, text: &str) -> bool {
     } else {
         VenueError::new(message)
     };
-    cx.order_rejected(&order, &error);
+    cx.exchange_cancelled_row(Some(&order), &error);
     cx.store.upsert_order(order);
     true
 }

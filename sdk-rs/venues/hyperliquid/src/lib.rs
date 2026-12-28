@@ -1553,6 +1553,9 @@ impl Venue for Hyperliquid {
                 // reduceOnlyCanceled (gitbook api/info-endpoint, TEAL-486). Spot has no positions.
                 enforces_reduce_only: true,
                 reduce_only_market: true,
+                // Live 2026-12-27 (TEAL-1267): the mark crossed the trigger of a part-filled
+                // entry's stop and it did not fire; cancelling that entry cancelled it.
+                attached_stop_starts_when_whole: true,
                 referrer: true,
                 ..safe_cex_engine::Capabilities::BASE
             }

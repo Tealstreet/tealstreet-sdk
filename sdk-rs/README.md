@@ -583,9 +583,10 @@ untagged; generic HTTP or business success is not credential evidence.
 
 Some venues answer a placement before they accept or refuse the order. Such a venue
 reports each decision from its account stream: `Cx::order_accepted` emits an Info
-`order.accepted` event and `Cx::order_rejected` the Error `order.rejected`, both with
-`fields.orderId` (the id the placement returned), the latter also with `orderType`, and with
-`filled` when part of the order had executed. A row that is still undecided emits neither, and
+`order.accepted` event and `Cx::exchange_cancelled` the Error `order.rejected`, both with
+`fields.orderId` (the id the placement returned), the latter also with `orderType`, `filled` and
+the other facts listed under TEAL-1190 below. A leg that ended only because its entry did is the
+same `order.rejected` at `info` (`Cx::leg_dropped`): the user is told once, about the entry. A row that is still undecided emits neither, and
 an order's acceptance is reported once. `Cx::order_stream_live` emits `orders.stream_live` when
 the account's order stream has subscribed. Emission does not depend on any host option.
 
@@ -657,7 +658,8 @@ The UI chooses warning colour; SDK error levels and write authority stay unchang
 per order. The event stays `order.rejected` at `error` with its usual message, and adds
 `fields.exchangeCancel` (a `CancelReason` word), `orderId`, `clientOrderId`, `symbol`, `side`,
 `orderType`, `price`, `amount`, `filled` and `remaining`; `amount`, `filled` and `remaining` share
-one unit, and a market order has no `price`. Apps build their own text from the fields and show the venue's (`venueCode`,
+one unit, a market order has no `price`, and `filled` is there only when some of it filled, because
+hosts waiting on a placement take its presence for a fill. Apps build their own text from the fields and show the venue's (`venueCode`,
 `venueMessage`) when the word is `other` or unknown to them.
 
 - The venue crate decides what counts, in its own `exchange_cancel.rs` where it has one: never a

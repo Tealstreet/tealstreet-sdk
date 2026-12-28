@@ -7,6 +7,7 @@ use safe_cex_engine::coverage::{RowReports, SnapshotBuilder};
 use safe_cex_engine::credential_selection::{
     CredentialRole, CredentialUnavailable, PrimaryReason, SlotPolicy, Slots,
 };
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::execution::{
     Arithmetic, CumulativePrice, Cursor, ExecutionRounding, Rejection, Report,
 };
@@ -2505,11 +2506,17 @@ impl Blofin {
                                             cancelled("")
                                         ))
                                     };
-                                    cx.order_rejected(
+                                    let reason = if refused.reduce_only {
+                                        CancelReason::ReduceOnly
+                                    } else {
+                                        CancelReason::of(&error)
+                                    };
+                                    cx.exchange_cancelled(
                                         &Order {
                                             id: placed_id.clone(),
                                             ..refused
                                         },
+                                        reason,
                                         &error.venue_message(row.state.as_ref()),
                                     );
                                 }
