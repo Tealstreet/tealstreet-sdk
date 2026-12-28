@@ -798,6 +798,7 @@ fn orders(
             reject_reason: optional(&REJECT, flags >> 4)?,
             native_algo: tp_sl & word::NATIVE_ALGO != 0,
             stop_loss_absent: tp_sl & word::STOP_LOSS_ABSENT != 0,
+            position_side: word::position_side(tp_sl),
         };
         orders.push(Order {
             id: strings.required(id)?.to_owned(),
@@ -2280,6 +2281,42 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn frame_positions_keep_their_place_and_their_own_native_values() {
+        let row = |id: &str, contracts: f64| crate::model::Position {
+            id: id.into(),
+            contracts,
+            ..native_position()
+        };
+        let mut target = Store::default();
+        let mut state = IngestState::default();
+        for (rows, snapshot, expected) in [
+            (vec![row("A", 1.), row("B", 2.)], true, vec!["A", "B"]),
+            (vec![row("B", 3.), row("A", 4.)], false, vec!["A", "B"]),
+            // Another server, or a restarted one, may list the same rows in another order.
+            (
+                vec![row("C", 5.), row("B", 6.), row("A", 7.)],
+                true,
+                vec!["A", "B", "C"],
+            ),
+        ] {
+            let mut source = Store::default();
+            source.set_markets(vec![market("BTCUSDT")]);
+            source.set_positions(rows);
+            let mut writer = FrameWriter::new(Vec::new(), 0.0);
+            source.write(&source.account_snapshot(), &mut writer);
+            let bytes = writer.finish();
+            apply(&mut target, &mut state, &parse(&bytes).unwrap(), snapshot).unwrap();
+            let placed: Vec<_> = target.positions().iter().map(|p| p.id.as_str()).collect();
+            assert_eq!(placed, expected);
+            let sent = position_native_columns(&source);
+            for (at, native) in position_native_columns(&target).iter().enumerate() {
+                let from = source.positions().iter().position(|p| p.id == placed[at]);
+                assert_eq!(*native, sent[from.unwrap()]);
+            }
+        }
+    }
+
     /// AGT-391: public `unrealizedPnl` is quote-valued on every market. A coin
     /// PnL is valued at mark and kept as the native column.
     fn inverse_pnl_store(units: crate::QuantityUnits, inverse: bool, notional: f64) -> Store {
@@ -2883,6 +2920,68 @@ pub(crate) mod tests {
         let encoded = word::encode(source.orders()[0].extra.as_ref().unwrap());
         assert_eq!(encoded, word::STOP_LOSS_ABSENT);
         assert_eq!(word::stop_scope(encoded), None);
+    }
+
+    /// TEAL-487: bits 20-21 carry the hedge leg. A build that predates them masks every field it
+    /// reads, so it decodes the same row; a word from such a build has them clear and reads as unknown.
+    #[test]
+    fn position_side_round_trips_and_either_build_reads_the_others_word() {
+        use crate::model::{
+            OrderExtra, PositionSide, StopScope, StopTriggerType, order_trigger_word as word,
+        };
+        let extra = |position_side| OrderExtra {
+            stop_scope: Some(StopScope::Standalone),
+            tp_trigger_type: Some(StopTriggerType::LastPrice),
+            sl_trigger_type: Some(StopTriggerType::IndexPrice),
+            native_algo: true,
+            stop_loss_absent: true,
+            position_side,
+            ..OrderExtra::default()
+        };
+        // The word a build without the field writes: bits 0-19 only.
+        let older = word::encode(&extra(None));
+        assert_eq!(older >> 20, 0);
+        assert_eq!(word::position_side(older), None);
+        for (side, bits) in [(PositionSide::Long, 1), (PositionSide::Short, 2)] {
+            let newer = word::encode(&extra(Some(side)));
+            assert_eq!(newer, older | (bits << 20));
+            // Every mask such a build applies.
+            let older_reader = |w: u32| {
+                (
+                    w & 0xff,
+                    (w >> 8) & 0xff,
+                    w & (1 << 16) != 0,
+                    (w >> 17) & 3,
+                    w & (1 << 19) != 0,
+                )
+            };
+            assert_eq!(older_reader(newer), older_reader(older));
+            assert_eq!(word::position_side(newer), Some(side));
+        }
+        assert_eq!(word::position_side(3 << word::POSITION_SIDE_SHIFT), None);
+        let row = |id: &str, extra| {
+            let mut order = crate::model::CancelOrderRef {
+                id: id.into(),
+                symbol: "BTCUSDT".into(),
+            }
+            .limit_stand_in();
+            order.extra = extra;
+            order
+        };
+        let leg = |side| {
+            Some(OrderExtra {
+                position_side: Some(side),
+                ..OrderExtra::default()
+            })
+        };
+        let mut source = Store::default();
+        source.set_orders(vec![
+            row("long", leg(PositionSide::Long)),
+            row("short", leg(PositionSide::Short)),
+            row("oneway", None),
+        ]);
+        let (store, _) = round_trip(&source);
+        assert_eq!(store.orders(), source.orders());
     }
 
     #[test]

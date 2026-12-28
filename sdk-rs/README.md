@@ -224,6 +224,14 @@ port in `e3c58fb1eb`. Its representation and deliberate-divergence decisions
 do not require a second currency field here: AGT-391 already established this
 USD/native pair. The retained TS references mirror the mark-first policy.
 
+## Position and order places (TEAL-1263)
+
+A position or open order keeps its place in the store's list while it is listed, whatever
+order a venue, a fill handler or a frame lists it in; new rows go last. `Store::set_positions`,
+`set_orders`, `commit_orders_read` and frame ingest (across `reset_account` too) enforce it, so
+venues may rebuild a list in any order. A row that left the list and returns is new, and so is
+an order whose id changed. A restarted host has no earlier places and starts from the venue's order.
+
 ## Commands
 
 From `sdk-rs/`, with the toolchain pinned by `rust-toolchain.toml`:
@@ -680,6 +688,36 @@ The published WEEX and Orderly error tables contain no dedicated codes for eithe
 case; their command errors stay untyped. Backpack's REST error schema likewise
 has no documented dedicated code, so its new mapping uses documented stream
 expiry reasons only. No speculative code or message-substring mapping is added.
+
+### A cancel that finds its order already gone (TEAL-1262)
+
+"Order not found" proves only that an order is not open: it may have filled. A venue with the
+engine feature `gone-orders` names such an order with `Cx::cancel_found_gone` before it completes
+a plain cancel, and the engine (`engine/src/gone_order.rs`) holds that success until the venue's
+own status of the order says how it ended:
+
+- cancelled, expired or refused by the venue: the cancel succeeds;
+- filled: it is `Rejected` with `ORDER_GONE`, "already filled". Beside another order the same
+  command did cancel, the whole is Unknown and `elements` says which was which;
+- triggered, unreadable or not shown in time: Unknown, "check your fills". Nothing is guessed.
+
+The engine keeps each named order's row, or a symbol cancel-all's symbol, from when the cancel was
+sent, because a fill often takes the row before the cancel is answered; `GoneRead` carries them.
+Without the symbol its read needs, a venue answers `None` at once and sends nothing.
+
+An answer that already proves the end is passed as `end` and costs no read. Otherwise the venue
+answers `Venue::read_gone_order` with `Cx::gone_order_read`: one read at a time per engine, asked
+again after 400 ms, all inside 5 s per command or the caller's own deadline if sooner. A cancel-all
+of many gone orders therefore never sends one read per order at once.
+
+A leg attached to an entry goes with an entry cancelled unfilled; any fill may have armed it on the
+position. So where only the entry's row can speak for a leg, `OrderEnd::of_attached` takes it as
+cancelled only on an explicit zero fill; anything else leaves the leg Unknown.
+
+Edits and stop moves that cancel first are never held: they settle their own cancel. A command that
+fails for another reason ends at once without reads, so the venue must record its gone rows as
+Unknown (`closed_unconfirmed`), never as applied. Wired: AsterDEX, Binance, BingX, Bitget, Bitunix,
+BloFin, Bybit, Kraken futures, OKX, Paradex and Phemex. Hyperliquid has its own read (`trading/cancel_check.rs`) with the same words.
 
 ## Stop sizes that round to zero (TEAL-1165)
 

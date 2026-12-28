@@ -718,6 +718,12 @@ impl Kraken {
                 reason: PrimaryReason::History,
                 scope: None,
             }
+        } else if path == crate::trading::ORDER_STATUS {
+            // Kraken asks for a full-access key.
+            CredentialRole::PrimaryRead {
+                reason: PrimaryReason::PostUnknownOrderRead,
+                scope: None,
+            }
         } else if method == Method::Get {
             CredentialRole::Read { scope: None }
         } else {
@@ -743,7 +749,8 @@ impl Kraken {
             _ => Scope::Background,
         };
         let policy = Policy {
-            operation: if method == Method::Get {
+            // An order status read is a POST.
+            operation: if method == Method::Get || matches!(pending, Pending::GoneOrder { .. }) {
                 Operation::Read
             } else {
                 Operation::Mutation

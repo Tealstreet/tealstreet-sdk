@@ -36,7 +36,8 @@ pub struct StoreExtras {
 #[derive(Clone)]
 pub struct TradeRead {
     pub market: Market,
-    /// `market.limits.amount.min`, in the venue's published units.
+    /// The smallest order the venue takes, in the units orders are sized in, or 0 (`Venue::order_minimum`).
+    /// `market.limits.amount.min` alone is not that: OKX, BloFin and MEXC publish it in coins.
     pub minimum_amount: f64,
     /// TS `reduceOnlyMarket(market)`.
     pub reduce_only_market: bool,
@@ -301,6 +302,16 @@ pub fn ticker_last(store: &AlgoStore, symbol: &str) -> Option<f64> {
     positive(last).then_some(last)
 }
 
+/// The venue's smallest order of either kind: the engine still holds each order to its own kind's.
+fn smallest_order(store: &AlgoStore, listed: &engine::Market) -> f64 {
+    store
+        .order_minimums
+        .get(&listed.symbol)
+        .map_or(listed.limits.amount.min, |minimums| {
+            minimums.limit.amount.min(minimums.market.amount)
+        })
+}
+
 /// One trade read from the store, or `None` while its market is not listed.
 pub fn read_trade(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Option<TradeRead> {
     let listed = store.markets.get(symbol)?;
@@ -328,7 +339,7 @@ pub fn read_trade(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Opti
         .collect();
     let ticker = store.tickers.get(symbol);
     Some(TradeRead {
-        minimum_amount: listed.limits.amount.min,
+        minimum_amount: smallest_order(store, listed),
         reduce_only_market: listed.reduce_only_market,
         balance_in_quote: balance_in_quote(&store.venue, &market, balance, extras),
         adjusted_balance,
@@ -352,6 +363,7 @@ pub fn read_trade(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Opti
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use safe_cex_engine::order_minimum::{OrderMinimum, OrderMinimums};
 
     pub(crate) fn engine_market(symbol: &str) -> engine::Market {
         engine::Market {
@@ -601,6 +613,52 @@ pub(crate) mod tests {
         );
         market.precision.amount = -1.0;
         assert_eq!(native_lot_step(&market, "binance"), None);
+    }
+
+    /// Each venue publishes its minimum in its own unit; an order is held to it in the unit it is sized in.
+    #[test]
+    fn the_smallest_order_is_in_each_venues_order_units() {
+        type Of = fn(&engine::Market) -> OrderMinimum;
+        let cases: [(&str, f64, f64, Of, f64); 6] = [
+            // 10 DOGE published, 1000 DOGE a contract: 0.01 contract
+            ("okx", 1_000.0, 10.0, OrderMinimum::in_contracts, 0.01),
+            ("blofin", 1_000.0, 100.0, OrderMinimum::in_contracts, 0.1),
+            ("mexc", 100.0, 100.0, OrderMinimum::scaled_to_contracts, 1.0),
+            // published in contracts already
+            ("kucoin", 100.0, 1.0, OrderMinimum::of_contract_market, 1.0),
+            // orders are sized in coins, whatever a contract holds
+            ("bitrue", 10.0, 10.0, OrderMinimum::of_market, 10.0),
+            ("binance", 1.0, 5.0, OrderMinimum::of_market, 5.0),
+        ];
+        for (venue, contract_size, published, of, expected) in cases {
+            let mut listed = engine_market("DOGEUSDT");
+            listed.contract_size = Some(contract_size);
+            listed.limits.amount.min = published;
+            let minimum = of(&listed);
+            let mut store = AlgoStore {
+                venue: venue.into(),
+                ..Default::default()
+            };
+            store.order_minimums.insert(
+                "DOGEUSDT".into(),
+                OrderMinimums {
+                    symbol: "DOGEUSDT".into(),
+                    limit: minimum,
+                    // a venue may hold market orders to more: the engine checks that itself
+                    market: OrderMinimum {
+                        amount: minimum.amount * 2.0,
+                        ..minimum
+                    },
+                },
+            );
+            store.markets.insert("DOGEUSDT".into(), listed);
+            let trade = read_trade(&store, &StoreExtras::default(), "DOGEUSDT").expect("listed");
+            assert!(
+                (trade.minimum_amount - expected).abs() < 1e-12,
+                "{venue}: {}",
+                trade.minimum_amount
+            );
+        }
     }
 
     #[test]

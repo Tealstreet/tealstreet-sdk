@@ -21,7 +21,7 @@ import { OrderSide, OrderStopTriggerType, OrderType } from '@tealstreet/safe-cex
 import { getExchangeMetadata, resolveEnforcedRiskStopTrigger } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
-import { cliTradeSpec, runningCliChases, runningCliTwaps } from './book';
+import { cliSmallestOrder, cliTradeSpec, runningCliChases, runningCliTwaps } from './book';
 import { cliEnforcedRiskHost } from './host';
 import {
   answerCliSend,
@@ -182,6 +182,12 @@ const baseOf = (exchange: ExchangeLike, market: Market, gate: Gate): CliGateBase
   };
 };
 
+/** As `baseOf`, for deciding a size: asks the engine for its smallest order, which no fill listener may do. */
+const decisionBaseOf = (exchange: ExchangeLike, market: Market, gate: Gate): CliGateBase => {
+  const base = baseOf(exchange, market, gate);
+  return { ...base, trade: { ...base.trade, minimumAmount: cliSmallestOrder(exchange, market.symbol) } };
+};
+
 const admitInputOf = (
   exchange: ExchangeLike,
   market: Market,
@@ -192,7 +198,7 @@ const admitInputOf = (
 ): CliAdmitInput => {
   feedEvidence(exchange, market, gate.account);
   return {
-    ...baseOf(exchange, market, gate),
+    ...decisionBaseOf(exchange, market, gate),
     sendId,
     order: {
       symbol: order.symbol,
@@ -478,6 +484,11 @@ const traderFullStopOf = (exchange: ExchangeLike, order: PlaceOrderOpts): Trader
     : undefined;
 };
 
+const admittedAtSend = new WeakMap<PlaceOrderOpts, PlaceOrderOpts>();
+
+/** What went to the venue for an order `prepareCliOrder` returned: Auto SL may size it and attach a stop at the send. */
+export const cliOrderAsSent = (prepared: PlaceOrderOpts): PlaceOrderOpts => admittedAtSend.get(prepared) ?? prepared;
+
 /** A deferred send admitted now: the order to send and the reservation to settle (none when ungoverned). */
 const resolvePending = async (
   exchange: ExchangeLike,
@@ -486,6 +497,7 @@ const resolvePending = async (
 ): Promise<{ order: PlaceOrderOpts; pending: PendingSend | undefined }> => {
   if (!pending?.deferred) return { order, pending };
   const held = await admitAtSend(exchange, pending.deferred);
+  if (held) admittedAtSend.set(order, held.sent);
   return held ? { order: held.sent, pending: pendingOf(exchange, held) } : { order, pending: undefined };
 };
 
@@ -696,7 +708,7 @@ const settleBatchFailure = (pending: PendingSend, error: unknown, outcome: Batch
 };
 
 /** web `mayHaveTakenEffect`: anything but a definitive refusal that placed nothing may be on the venue. */
-const mayHaveTakenEffect = (error: unknown): boolean => {
+export const mayHaveTakenEffect = (error: unknown): boolean => {
   const partial = (error as { partialOrderIds?: unknown; partialOrderCount?: unknown } | null) ?? {};
   if (
     (Array.isArray(partial.partialOrderIds) && partial.partialOrderIds.length > 0) ||
@@ -976,7 +988,7 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
   const outcome = decide(
     (): CliAlgoStartOutcome => {
       feedEvidence(exchange, market, gate.account);
-      const gated = { ...baseOf(exchange, market, gate), input, sendId };
+      const gated = { ...decisionBaseOf(exchange, market, gate), input, sendId };
       return viaAutoStop ? autoStop!.algoStart!(exchange, gate.account!, gated) : cliAlgoStart(gated);
     },
     !input.reduceOnly,

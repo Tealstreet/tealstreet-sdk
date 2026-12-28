@@ -45,8 +45,13 @@ pub enum Pending {
     Identity(safe_cex_engine::selected_read::AdmittedRead),
     Account(account::Request),
     Trade(trading::Request),
+    GoneOrder {
+        token: u64,
+        id: String,
+    },
     ProtectiveReference(Box<trading::ReferenceRead>),
     PriceBand(Box<trading::BandRead>),
+    PositionMode(Box<trading::ModeRead>),
     History(history::Request),
     Markets {
         rows: Vec<Market>,
@@ -239,6 +244,17 @@ impl Bingx {
             tickers_committed: false,
             live_priced: Vec::new(),
             staged_tickers: Vec::new(),
+        }
+    }
+
+    /// The account's own mode follows what a command proved. A frame-fed engine has
+    /// no account reads: `Trading` keeps the proof itself.
+    fn share_mode_change(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !cx.frame_fed()
+            && let Some(known) = self.trading.take_mode_change()
+            && let Some(credentials) = &self.credentials
+        {
+            self.account.mode_changed(cx, credentials, known);
         }
     }
 
@@ -721,6 +737,10 @@ impl Bingx {
                 self.identity_failed(cx, read, error.into());
                 return;
             }
+            Pending::GoneOrder { token, .. } => {
+                cx.gone_order_read(token, None);
+                return;
+            }
             Pending::History(request) => {
                 self.history.on_failed(cx, request, error);
                 return;
@@ -731,6 +751,10 @@ impl Bingx {
             }
             Pending::PriceBand(read) => {
                 read.reject(cx, error);
+                return;
+            }
+            Pending::PositionMode(read) => {
+                self.trading.mode_failed(cx, &read, error);
                 return;
             }
             Pending::Trade(request) => {
@@ -1175,9 +1199,9 @@ impl Venue for Bingx {
                 self.account.on_item(cx, request, item);
                 self.observe_orders(cx);
             }
-            Pending::Trade(_) => {}
+            Pending::Trade(_) | Pending::GoneOrder { .. } => {}
             Pending::ProtectiveReference(read) => read.item(cx, item),
-            Pending::PriceBand(_) => {}
+            Pending::PriceBand(_) | Pending::PositionMode(_) => {}
             Pending::History(request) => self.history.on_item(cx, request, item),
             Pending::Markets { rows, skipped } => {
                 if rows.len() == rows.capacity() {
@@ -1336,6 +1360,12 @@ impl Venue for Bingx {
                 .band_response(cx, self.credentials.as_ref(), *read, response);
             return;
         }
+        if let Pending::PositionMode(read) = pending {
+            self.trading
+                .mode_response(cx, self.credentials.as_ref(), *read, response);
+            self.share_mode_change(cx);
+            return;
+        }
         if let Pending::Metadata(leg) = pending {
             match &self.credentials {
                 Some(credentials) => {
@@ -1350,6 +1380,13 @@ impl Venue for Bingx {
         }
         if let Pending::Identity(read) = pending {
             self.identity_response(cx, read, response);
+            return;
+        }
+        if let Pending::GoneOrder { token, id } = pending {
+            let end = success(response)
+                .ok()
+                .and_then(|_| trading::order_end(response.body, &id));
+            cx.gone_order_read(token, end);
             return;
         }
         let pending = match pending {
@@ -1411,12 +1448,16 @@ impl Venue for Bingx {
                         }
                     },
                 );
+                self.share_mode_change(cx);
                 self.observe_orders(cx);
                 return;
             }
             Pending::Account(request) => {
                 if let Some(c) = &self.credentials {
                     self.account.on_response(cx, request, response, c);
+                }
+                if self.account.take_blank_mode() {
+                    self.trading.report_blank_mode(cx);
                 }
                 self.observe_orders(cx);
                 return;
@@ -1708,11 +1749,51 @@ impl Venue for Bingx {
             pending => self.request_failed(cx, pending, &error.message, Some(&error)),
         }
     }
-    fn on_http_owner_retired(
+    fn on_http_owner_retired_preflight(
         &mut self,
         owner: &safe_cex_engine::request_context::HttpOwnerRetirement,
+    ) -> Option<safe_cex_engine::request_context::Preflight> {
+        self.trading.retired(owner)
+    }
+    fn on_http_preflight_ready(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        preflight: &safe_cex_engine::request_context::Preflight,
     ) {
-        self.trading.retired(owner);
+        self.trading
+            .mode_waiter_ready(cx, self.credentials.as_ref(), preflight);
+    }
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        let token = read.token;
+        let market = cx
+            .store
+            .market(&read.symbol)
+            .map(|market| market.id.clone());
+        let queued = market.is_some_and(|market| {
+            managed::read(
+                cx,
+                &self.account.slots,
+                managed::Read {
+                    method: Method::Get,
+                    path: trading::ORDER,
+                    params: Params::new()
+                        .str("symbol", &market)
+                        .str("orderId", &read.id),
+                    at: None,
+                },
+                Pending::GoneOrder { token, id: read.id },
+                safe_cex_engine::request_context::Scope::Background,
+                safe_cex_engine::selected_read::ReadRole::Read { scope: None },
+            )
+            .is_ok()
+        });
+        if !queued {
+            cx.gone_order_read(token, None);
+        }
     }
     // Every open-orders read commits its cover (`Account::on_response`).
     fn refreshes_orders(&self) -> bool {
@@ -1984,6 +2065,9 @@ impl Venue for Bingx {
                         | Command::SetPositionMode { .. }
                 );
                 let account = &mut self.account;
+                if !cx.frame_fed() {
+                    self.trading.set_mode_known(account.mode_known());
+                }
                 if !self
                     .trading
                     .command(cx, self.credentials.as_ref(), other, |cx| {

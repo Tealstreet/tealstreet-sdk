@@ -11,8 +11,17 @@ const KEY: &str = "0x01010101010101010101010101010101010101010101010101010101010
 const CATALOG: &str = r#"{"r":[{"i":"BTC_USDT_Perp","ih":"0x030501","b":"BTC","q":"USDT","k":"PERPETUAL","ts":"0.1","ms":"0.001","mp":"1000","bd":9,"qd":6}]}"#;
 const REFRESH: &str = r#"{"r":[{"i":"ETH_USDT_Perp","ih":"0x030502","b":"ETH","q":"USDT","k":"PERPETUAL","ts":"0.1","ms":"0.001","mp":"1000","bd":9,"qd":6},{"i":"BTC_USDT_Perp","ih":"0x030599","b":"BTC","q":"USDT","k":"PERPETUAL","ts":"0.2","ms":"0.001","mp":"1000","bd":3,"qd":7}]}"#;
 fn respond(e: &mut Engine<Grvt>, request: &HttpRequest, body: &str, headers: &str) -> Vec<Action> {
+    respond_at(e, NOW + 2., request, body, headers)
+}
+fn respond_at(
+    e: &mut Engine<Grvt>,
+    at: f64,
+    request: &HttpRequest,
+    body: &str,
+    headers: &str,
+) -> Vec<Action> {
     e.handle(
-        NOW + 2.,
+        at,
         Event::HttpResponse {
             request: request.id,
             response: Response {
@@ -22,7 +31,7 @@ fn respond(e: &mut Engine<Grvt>, request: &HttpRequest, body: &str, headers: &st
             },
         },
     );
-    safe_cex_engine::test_support::prepared_actions(e, NOW + 2.)
+    safe_cex_engine::test_support::prepared_actions(e, at)
         .into_iter()
         .collect()
 }
@@ -411,39 +420,56 @@ fn listing_the_market_of_a_missing_position_reads_the_list_again() {
     assert!(e.store().positions_complete());
     assert_eq!(e.store().positions()[0].symbol, "ETH_USDT_PERP");
 }
-/// TEAL-1258: a read sent before a market was listed cannot name what it misses, so it is sent again.
+/// TEAL-1258: a read sent before a market was listed cannot name what it misses, so it is sent again:
+/// as soon as it lands when the re-read is already due (TEAL-1296), else when that falls due.
 #[test]
 fn a_market_listed_while_the_positions_read_is_out_reads_the_list_again() {
     let sol = r#"{"r":[{"i":"SOL_USDT_Perp","s":"1","ep":"100","ep1":"100","n":"100","l":"10","el":"10","up":"0","mt":"CROSS","et":"1700000000000000900"}]}"#;
-    let (mut e, timer, private) = boot_with(sol);
-    let socket = private.expect("private socket");
-    let read = |e: &mut Engine<Grvt>, at: f64| {
-        safe_cex_engine::test_support::prepared_actions(e, at)
+    let reads = |actions: Vec<Action>| -> Vec<HttpRequest> {
+        actions
             .into_iter()
-            .find_map(|a| match a {
+            .filter_map(|a| match a {
                 Action::Http(r) if r.url.ends_with("/positions") => Some(r),
                 _ => None,
             })
-            .expect("a positions read")
+            .collect()
     };
-    let retry = |actions: Vec<Action>| {
-        let retry = actions.into_iter().find_map(|a| match a {
-            Action::SetTimer { timer, at_ms } if at_ms == NOW + 502. => Some(timer),
-            _ => None,
-        });
-        retry.expect("the list is asked for again")
+    let handle = |e: &mut Engine<Grvt>, at: f64, event: Event| {
+        e.handle(at, event);
+        let actions = safe_cex_engine::test_support::prepared_actions(e, at);
+        reads(actions.into_iter().collect())
     };
     let proven = |e: &Engine<Grvt>| e.store().positions_complete_for("BTC_USDT_PERP");
-    e.handle(NOW + 1., Event::WsOpened { socket });
-    let sent = read(&mut e, NOW + 1.);
-    let again = retry(refresh(&mut e, timer, REFRESH));
-    e.handle(NOW + 502., Event::TimerFired { timer: again }); // one read at a time
-    let again = retry(respond(&mut e, &sent, sol, ""));
-    assert!(!proven(&e), "asked for before the listing");
-    e.handle(NOW + 502., Event::TimerFired { timer: again });
-    let sent = read(&mut e, NOW + 502.);
-    respond(&mut e, &sent, sol, "");
-    assert!(proven(&e));
+    for due_while_out in [true, false] {
+        let (mut e, timer, private) = boot_with(sol);
+        let socket = private.expect("private socket");
+        let sent = handle(&mut e, NOW + 1., Event::WsOpened { socket });
+        assert_eq!(sent.len(), 1);
+        let due = refresh(&mut e, timer, REFRESH)
+            .into_iter()
+            .find_map(|a| match a {
+                Action::SetTimer { timer, at_ms } if at_ms == NOW + 502. => Some(timer),
+                _ => None,
+            })
+            .expect("the list is asked for again");
+        let due = Event::TimerFired { timer: due };
+        let again = if due_while_out {
+            assert!(
+                handle(&mut e, NOW + 502., due).is_empty(),
+                "one read at a time"
+            );
+            let again = reads(respond_at(&mut e, NOW + 600., &sent[0], sol, ""));
+            assert!(!proven(&e), "asked for before the listing");
+            again
+        } else {
+            let landed = reads(respond_at(&mut e, NOW + 400., &sent[0], sol, ""));
+            assert!(landed.is_empty() && !proven(&e));
+            handle(&mut e, NOW + 502., due)
+        };
+        assert_eq!(again.len(), 1, "due while out: {due_while_out}");
+        respond_at(&mut e, NOW + 700., &again[0], sol, "");
+        assert!(proven(&e), "due while out: {due_while_out}");
+    }
 }
 /// TEAL-1258: a refresh that lists nothing new cannot settle a list left incomplete by its own row.
 #[test]

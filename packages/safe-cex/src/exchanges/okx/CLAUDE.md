@@ -825,7 +825,7 @@ Fetched from `/api/v5/account/config` (`posMode` field):
 
 ### Margin Type
 
-OKX in this implementation **only supports cross margin** (`marginTypes: [MarginType.Cross]`). Calling `changeMarginType()` emits the error: `"Only cross mode is supported"`. All order and leverage payloads hardcode `mgnMode: 'cross'` or `tdMode: 'cross'`.
+OKX in this implementation **only supports cross margin** (`marginTypes: [MarginType.Cross]`). Calling `changeMarginType()` emits the error: `"Only cross mode is supported"`. Leverage payloads and opening orders hardcode `mgnMode: 'cross'` or `tdMode: 'cross'`. A closing order (stop loss, take profit, trailing stop, or a reduce-only order other than a trigger order) takes `tdMode` from the position it closes, because one opened in OKX's own app can be isolated (TEAL-1313, `sdk-rs/venues/okx/README.md`).
 
 ### Leverage
 
@@ -854,6 +854,7 @@ OKX in this implementation **only supports cross margin** (`marginTypes: [Margin
 - **Leverage**: From position `lever` field, falls back to existing stored position's leverage
 - **Liquidation price**: `liqPx` field (defaults to 0 if missing)
 - **Margin type**: From `mgnMode` field (`cross` or `isolated`)
+- **Size-0 pushes**: OKX also sends one for the flat cross position when a cross entry is placed or cancelled beside an isolated one. The Rust crate closes the held position only when `mgnMode` matches (TEAL-1313)
 - **Position mode**: Derived from `posSide` (`net` = OneWay, otherwise Hedged)
 - **Position ID**: Created via `createPositionId(symbol, side, positionMode)`
 
