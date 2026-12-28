@@ -35,6 +35,10 @@ cancelling one leg of a two-leg algo deletes only that leg. Like an edit's, thos
 acks move no row and ask for the census (TEAL-231). See
 `sdk-rs/venues/okx/README.md` "Entire-position TP/SL" (AGT-68, AGT-98).
 
+A closing order takes `tdMode` from the open position it closes, never a fixed `cross`: OKX refuses
+the wrong mode with 51023, which left isolated positions with no stop (TEAL-1313). Entries and their own
+legs stay cross. See README "Margin mode of a closing order".
+
 OKX ordinary historical orders retain native gross close PnL and signed aggregate
 fee/credit totals with their currencies. Unknown money remains absent; this does
 not promote the orders axis grade. The projection and limits are documented in

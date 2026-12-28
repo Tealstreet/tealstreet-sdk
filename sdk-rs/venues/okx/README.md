@@ -194,6 +194,24 @@ and an update that moves one across the price removes its old-suffix row. Sized 
 take the same leg deletion, also verified live. Partial-size placements and
 other positions are unaffected.
 
+## Margin mode of a closing order (TEAL-1313)
+
+OKX keys a position by margin mode, and an order that closes one must name that mode in `tdMode`.
+This crate opens every position as cross, but a position opened in OKX's own app can be isolated.
+A stop sent as cross for it is refused with `51023` ("Position doesn't exist"), so the position had
+no stop (TEALSTREET-NEXT-FHT). Stop loss, take profit, trailing stop and reduce-only orders therefore
+take `tdMode` from the open position on the side they close (`closing_mode`). With no such position,
+and for every opening order, it stays `cross`. A new entry's own TP/SL legs stay cross with it.
+
+A standalone TP/SL refused with `51023` is counted while the position stays as it was (margin mode,
+entry price, size). The second one repeats the request, since OKX may not have had the position yet;
+after that every other one names the other margin mode, so a caller that keeps retrying never sends
+the same refused request for good. Each refusal still reaches the caller. Ordinary closes always use
+the mode the position shows.
+
+Known limit: the store keeps one row per symbol and side, so where OKX holds a cross and an isolated
+position on the same side, only the last one reported is shown and closed.
+
 ## Native write refusal diagnostics
 
 One ACK decoder borrows plain messages and owns escaped messages. Owned text

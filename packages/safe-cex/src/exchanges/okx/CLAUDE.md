@@ -825,7 +825,7 @@ Fetched from `/api/v5/account/config` (`posMode` field):
 
 ### Margin Type
 
-OKX in this implementation **only supports cross margin** (`marginTypes: [MarginType.Cross]`). Calling `changeMarginType()` emits the error: `"Only cross mode is supported"`. All order and leverage payloads hardcode `mgnMode: 'cross'` or `tdMode: 'cross'`.
+OKX in this implementation **only supports cross margin** (`marginTypes: [MarginType.Cross]`). Calling `changeMarginType()` emits the error: `"Only cross mode is supported"`. Leverage payloads and opening orders hardcode `mgnMode: 'cross'` or `tdMode: 'cross'`. A closing order (stop loss, take profit, trailing stop, reduce-only) takes `tdMode` from the position it closes, because one opened in OKX's own app can be isolated (TEAL-1313, `sdk-rs/venues/okx/README.md`).
 
 ### Leverage
 
