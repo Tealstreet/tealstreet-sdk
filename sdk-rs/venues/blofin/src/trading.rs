@@ -8,6 +8,8 @@ use safe_cex_engine::classify::{
     WriteFact, decode_int,
 };
 use safe_cex_engine::credential_selection::CredentialRole;
+use safe_cex_engine::error::{GONE_ORDER_TEXT, closed_unconfirmed};
+use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::plan::{SerialCall, SerialPolicy, Slot};
 use safe_cex_engine::request_context::{
@@ -213,6 +215,7 @@ pub(crate) struct Trading {
     /// native id, new native ids, symbol). A later cancel of the original or its
     /// market reaches them.
     restored: VecDeque<(String, Vec<String>, String)>,
+    pub(crate) gone: crate::gone_order::GoneTargets,
 }
 /// How many put-back orders are remembered for a later cancel to follow.
 const RESTORED_KEPT: usize = 64;
@@ -618,11 +621,13 @@ enum Commit {
     Mode(bool),
 }
 #[derive(Clone)]
-struct Target {
-    id: String,
-    inst_id: String,
-    family: u8,
+pub(crate) struct Target {
+    pub(crate) id: String,
+    pub(crate) inst_id: String,
+    pub(crate) family: u8,
     store_ids: Vec<String>,
+    /// The ids its caller named, of those above or its own.
+    pub(crate) named: Vec<String>,
     filled: f64,
     filled_native: f64,
 }
@@ -1054,12 +1059,13 @@ fn positive(value: f64, label: &str) -> Result<(), String> {
     }
 }
 impl Job {
+    /// An order found gone is not one of these: the engine reads how it ended (TEAL-1262).
     fn has_unknown(&self) -> bool {
         self.writes.as_ref().is_some_and(|writes| {
-            writes
-                .outcomes()
-                .iter()
-                .any(|row| matches!(row.result, ElementResult::Unknown { .. }))
+            writes.outcomes().iter().any(|row| {
+                matches!(&row.result, ElementResult::Unknown { error }
+                    if !error.message.contains(GONE_ORDER_TEXT))
+            })
         })
     }
     fn settle_applied(&mut self, request: &Request) -> Result<(), VenueError> {
@@ -2289,6 +2295,7 @@ impl Blofin {
                         inst_id: m.id.clone(),
                         family,
                         store_ids,
+                        named: vec![],
                         filled: order.filled,
                         filled_native: order
                             .extra
@@ -2339,10 +2346,15 @@ impl Blofin {
                     inst_id: m.id.clone(),
                     family,
                     store_ids,
+                    named: vec![],
                     filled: native_order.filled,
                     filled_native,
                 });
             }
+        }
+        for target in &mut out {
+            let named = |id: &&String| **id == target.id || target.store_ids.contains(id);
+            target.named = ids.iter().filter(named).cloned().collect();
         }
         Ok(out)
     }
@@ -5042,6 +5054,7 @@ impl Blofin {
                                 inst_id: inst_id.clone(),
                                 family: *family,
                                 store_ids: vec![],
+                                named: vec![],
                                 filled: 0.0,
                                 filled_native: 0.0,
                             },
@@ -5137,6 +5150,7 @@ impl Blofin {
                     .ok_or_else(|| unknown("BloFin cancellation lacks its effect description"))?;
                 let mut maybe_live = false;
                 let mut refused = Vec::new();
+                let mut found_gone = Vec::new();
                 for (index, (target, row)) in targets.iter().zip(&matched).enumerate() {
                     let Some(row) = row else {
                         results.push(ElementResult::Unknown {
@@ -5147,16 +5161,20 @@ impl Blofin {
                     // BloFin's tpsl and algo cancels answer code 500 with this text for an order
                     // already filled, triggered, canceled or missing; legacy counts it done too.
                     // Only under the documented code: the same text under an unlisted one stays unproven.
-                    let gone_text = row.code == "500"
-                        && row
-                            .message()
-                            .to_ascii_lowercase()
-                            .contains("filled, triggered, canceled or does not exist");
+                    let gone_text = row.code == "500" && says_gone(row.message());
                     let gone = matches!(&*row.code, "1000" | "102068") || gone_text;
                     // Each row speaks for itself: code 2 is "partially succeeded".
                     let accepted = row.code == "0"
                         || (reply.code == "0" && row.code.is_empty() && !row.has_unproven_error());
                     let replacing = !job.replacement_targets.is_empty();
+                    if gone {
+                        // 1000 is documented as canceled, but also answers with the text that
+                        // doesn't say how the order ended.
+                        let canceled = row.code == "1000" && !says_gone(row.message());
+                        found_gone.push((index, canceled));
+                        let end = canceled.then_some(OrderEnd::Cancelled);
+                        self.cancel_found_gone(cx, request.command, target, end);
+                    }
                     if gone && replacing {
                         replacement_already_gone = true;
                         job.found_gone = true;
@@ -5252,6 +5270,14 @@ impl Blofin {
                         }
                     }
                 }
+                // Seen only when the command failed over another order.
+                for (index, canceled) in found_gone {
+                    if !canceled {
+                        results[index] = ElementResult::Unknown {
+                            error: Box::new(closed_unconfirmed("", GONE_ORDER_TEXT, false)),
+                        };
+                    }
+                }
                 job.settle_write(request.write_index, results);
                 for (target, message) in refused {
                     job.cancel_stays(target, &message);
@@ -5280,13 +5306,9 @@ impl Blofin {
                 }
                 if reply.code != "0"
                     && error.is_none()
-                    && !rows.iter().all(|row| {
-                        row.code == "1000"
-                            || row
-                                .message()
-                                .to_ascii_lowercase()
-                                .contains("filled, triggered, canceled or does not exist")
-                    })
+                    && !rows
+                        .iter()
+                        .all(|row| row.code == "1000" || says_gone(row.message()))
                 {
                     error = Some(format!(
                         "BloFin cancellation rejected: {}",
@@ -5376,10 +5398,7 @@ impl Blofin {
                     failed_detail(&reply.code, &reply.msg, &rows, request.step.intent())
                         .expect("failed native amendment answer");
                 let gone = matches!(code, "1000" | "102067" | "102068")
-                    || (code == "500"
-                        && msg
-                            .to_ascii_lowercase()
-                            .contains("filled, triggered, canceled or does not exist"));
+                    || (code == "500" && says_gone(msg));
                 let reason = venue_reason(msg, code);
                 let message = if gone {
                     format!(
@@ -5478,6 +5497,12 @@ enum ReadBackFault {
     /// The order filled before the edit applied: BloFin acks the amend, then fails it on
     /// the orders channel (`amendResult` -1, live 2026-12-16, Sentry ETG).
     Filled(String),
+}
+/// BloFin's one text for every way an order can be no longer open.
+fn says_gone(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("filled, triggered, canceled or does not exist")
 }
 const TPSL_PENDING: &str = "/api/v1/trade/orders-tpsl-pending";
 /// Lists a tpsl order in every state, triggered (`effective`) and cancelled included.

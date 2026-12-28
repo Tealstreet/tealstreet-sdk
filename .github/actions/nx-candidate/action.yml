@@ -55,6 +55,10 @@ runs:
       with:
         node-version: 22
     - uses: actions/checkout@v7
+      env:
+        # The full history can take GitHub a minute to prepare; the callers' step limits leave room for it.
+        GIT_HTTP_LOW_SPEED_TIME: 90
+        GIT_LIMIT_SECONDS: 120
       with:
         ref: ${{ github.event.pull_request.head.sha }}
         path: sdk
@@ -71,13 +75,16 @@ runs:
         SDK_PR_BASE: ${{ github.event.pull_request.base.sha }}
         NX_MASTER: ${{ inputs.master }}
         NX_READY: ${{ inputs.ready }}
+        GIT_SSH_VARIANT: ssh
+      # The HTTP stall limits do not reach SSH, and a stuck server still answers its keep-alives. So each
+      # connection may last 150 seconds (all of them together take about 40), and nx-base.mjs tries again.
       run: |
         ssh_dir=$(mktemp -d "$RUNNER_TEMP/nx-ssh.XXXXXX")
         trap 'rm -rf "$ssh_dir"' EXIT
         (umask 077 && printf '%s\n' "$NX_KEY" > "$ssh_dir/key")
         unset NX_KEY
         printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
-        GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts" \
+        GIT_SSH_COMMAND="timeout -k 10 150 ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts" \
           node gate/.github/scripts/nx-base.mjs "$GITHUB_WORKSPACE/sdk" "$GITHUB_WORKSPACE/nx" "$SDK_PR_BASE" \
             git@github.com:Tealstreet/tealstreet-next.git "$NX_MASTER" "$NX_READY"
     - name: Apply the exact SDK PR delta with conflict refusal

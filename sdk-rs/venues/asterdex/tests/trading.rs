@@ -228,6 +228,12 @@ impl Harness {
             .1
     }
 }
+/// Aster's Query Order answer for a plain limit.
+fn gone_row(id: &str, status: &str, executed: &str) -> String {
+    format!(
+        r#"{{"orderId":{id},"symbol":"BTCUSDT","status":"{status}","clientOrderId":"plain{id}","price":"9300","origQty":"1","executedQty":"{executed}","type":"LIMIT","side":"SELL"}}"#
+    )
+}
 fn limit() -> serde_json::Value {
     json!({"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1.2344,"price":9300.04})
 }
@@ -400,8 +406,31 @@ fn a_refused_order_returns_the_accepted_ids_like_legacy_ts() {
     h.reply(second, r#"{"orderId":22542179}"#);
     assert_eq!(h.result(1).as_ref().unwrap(), "[\"22542179\"]");
 }
+/// The fill's own frame took the row before Aster's "unknown order": its symbol, kept from
+/// when the cancel was sent, still lets the status prove the fill.
 #[test]
-fn cancel_unknown_is_idempotent_and_does_not_replace_filled_status() {
+fn a_gone_order_whose_row_already_left_is_still_read() {
+    let mut h = Harness::new();
+    h.engine
+        .store_mut()
+        .set_orders(vec![order("283194212", OrderType::Limit)]);
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["283194212".into()],
+    });
+    let cancel = h.take(Method::Delete);
+    h.engine.store_mut().remove_orders(&["283194212"]);
+    h.reply(cancel, r#"{"code":-2011,"msg":"Unknown order sent."}"#);
+    let read = h.take(Method::Get);
+    assert!(read.url.contains("symbol=BTCUSDT&orderId=283194212"));
+    h.reply(read, &gone_row("283194212", "FILLED", "1"));
+    assert_eq!(
+        h.failures[0].1.cause_code,
+        Some(safe_cex_engine::ErrorCause::OrderGone)
+    );
+}
+#[test]
+fn cancel_unknown_does_not_replace_filled_status() {
     let mut h = Harness::new();
     h.engine
         .store_mut()
@@ -416,11 +445,93 @@ fn cancel_unknown_is_idempotent_and_does_not_replace_filled_status() {
         .store_mut()
         .set_order_status("283194212", OrderStatus::Closed);
     h.reply(cancel, r#"{"code":-2011,"msg":"Unknown order sent."}"#);
-    assert!(h.result(1).is_ok());
+    assert!(h.done.is_empty(), "held until the order's status");
+    let read = h.take(Method::Get);
+    assert!(read.url.contains("symbol=BTCUSDT&orderId=283194212"));
+    h.reply(read, &gone_row("283194212", "FILLED", "1"));
+    let (_, error) = &h.failures[0];
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::OrderGone)
+    );
     assert_eq!(
         h.engine.store().order("283194212").unwrap().status,
         OrderStatus::Closed
     );
+}
+/// Several gone orders are read one after another; the command says cancelled only for all
+/// proven cancelled, and one it can't read leaves it unknown.
+#[test]
+fn gone_orders_are_read_one_at_a_time_and_never_assumed_cancelled() {
+    for (second, ok) in [("CANCELED", true), ("FILLED", false), ("NEW", false)] {
+        let mut h = Harness::new();
+        h.engine.store_mut().set_orders(vec![
+            order("1", OrderType::Limit),
+            order("2", OrderType::Limit),
+        ]);
+        h.command(Command::CancelOrders {
+            command: 1,
+            ids: vec!["1".into(), "2".into()],
+        });
+        for _ in 0..2 {
+            let cancel = h.take(Method::Delete);
+            h.reply(cancel, r#"{"code":-2011,"msg":"Unknown order sent."}"#);
+        }
+        for (id, status) in [("1", "CANCELED"), ("2", second)] {
+            let read = h.take(Method::Get);
+            assert!(read.url.contains(&format!("orderId={id}&")), "{}", read.url);
+            assert!(!h.requests.iter().any(|r| r.url.contains("/order?")));
+            h.reply(read, &gone_row(id, status, "0"));
+        }
+        if ok {
+            assert!(h.result(1).is_ok());
+        } else if second == "FILLED" {
+            let (_, error) = &h.failures[0];
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+            assert!(
+                error.message.contains("already filled"),
+                "{}",
+                error.message
+            );
+        } else {
+            assert!(h.done.is_empty(), "asked again inside the bound");
+        }
+    }
+}
+#[test]
+fn an_accepted_cancel_whose_row_says_filled_is_not_a_cancel() {
+    let mut h = Harness::new();
+    h.engine
+        .store_mut()
+        .set_orders(vec![order("1", OrderType::Limit)]);
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["1".into()],
+    });
+    let cancel = h.take(Method::Delete);
+    h.reply(cancel, &gone_row("1", "FILLED", "1"));
+    let (_, error) = &h.failures[0];
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::OrderGone)
+    );
+    assert!(!h.requests.iter().any(|r| r.url.contains("/order?")));
+}
+#[test]
+fn a_stop_edit_that_finds_its_stop_gone_places_nothing_and_reads_nothing() {
+    let mut h = Harness::new();
+    h.native_stop();
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: "283194212".into(),
+        price: Some(9200.04),
+        amount: Some(0.3),
+    });
+    let cancel = h.take(Method::Delete);
+    h.reply(cancel, r#"{"code":-2011,"msg":"Unknown order sent."}"#);
+    assert!(h.result(1).is_err());
+    assert!(!h.requests.iter().any(|r| r.url.contains("/order?")));
 }
 #[test]
 fn amend_uses_cancel_then_post_preserving_trigger_basis_and_tif() {

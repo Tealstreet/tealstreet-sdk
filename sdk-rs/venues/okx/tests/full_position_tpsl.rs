@@ -328,6 +328,8 @@ fn a_gone_algo_satisfies_a_leg_cancellation() {
         6.,
     );
     let out = prepared(&mut e, 6.);
+    assert_eq!(done(&out), None, "held until the algo's own status");
+    let out = gone_reads(&mut e, out, 6., "canceled");
     assert_eq!(done(&out), Some("[]"), "{out:?}");
 }
 

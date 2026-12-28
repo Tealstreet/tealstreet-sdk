@@ -243,8 +243,12 @@ the native code and message. Mixed settings rows retain Unknown and include the
 failed-row reasons; they never prove the whole call was refused. Nonempty
 settings-envelope messages and successful ACK handling are unchanged.
 
-Cancellation keeps `51400` as a satisfied intent in every envelope, quiet behind
-any genuine sibling failure. On the protective cancel/replace path, which still
+A plain cancel answered `51400` ("filled, already canceled or does not exist") ends as the order's
+own row says (TEAL-1262, `src/gone_order.rs`): `GET /trade/order`, or `/trade/order-algo` for an
+algo. `canceled` succeeds, `filled` is `ORDER_GONE`, and an `effective` algo stays Unknown, since it
+does not say what its order filled. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
+
+`51400` stays quiet behind any genuine sibling failure, its row Unknown. On the protective cancel/replace path, which still
 stops on a nonzero envelope, an already-absent row supplies the native code/reason
 instead of an empty `OKX 1:`. Complete identity-validated cancellation batches
 also retain passive per-order outcomes on failure. Dispatch, retry, store and
@@ -278,7 +282,7 @@ code `2` ("Bulk operation partially successful") and code `1` when every row
 failed, each row carrying its own `sCode`. Stopping on that envelope left every
 later batch unsent, so cancel-all kept the algo SL and conditional orders open
 whenever one limit row answered `51400`. A cancel job now settles such rows
-individually: `0` is cancelled, `51400` is already gone, and other definitive
+individually: `0` is cancelled, `51400` waits for its own status (above), and other definitive
 codes are refused. Then the next batch goes. Once every batch has run, a job with
 refused rows fails with `OKX left N of M orders open: <id>: <reason> (code X); ...`
 and per-order `elements` across all batches. Optimistic `Canceling` rows revert

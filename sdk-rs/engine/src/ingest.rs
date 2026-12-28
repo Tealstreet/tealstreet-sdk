@@ -2079,6 +2079,42 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn frame_positions_keep_their_place_and_their_own_native_values() {
+        let row = |id: &str, contracts: f64| crate::model::Position {
+            id: id.into(),
+            contracts,
+            ..native_position()
+        };
+        let mut target = Store::default();
+        let mut state = IngestState::default();
+        for (rows, snapshot, expected) in [
+            (vec![row("A", 1.), row("B", 2.)], true, vec!["A", "B"]),
+            (vec![row("B", 3.), row("A", 4.)], false, vec!["A", "B"]),
+            // Another server, or a restarted one, may list the same rows in another order.
+            (
+                vec![row("C", 5.), row("B", 6.), row("A", 7.)],
+                true,
+                vec!["A", "B", "C"],
+            ),
+        ] {
+            let mut source = Store::default();
+            source.set_markets(vec![market("BTCUSDT")]);
+            source.set_positions(rows);
+            let mut writer = FrameWriter::new(Vec::new(), 0.0);
+            source.write(&source.account_snapshot(), &mut writer);
+            let bytes = writer.finish();
+            apply(&mut target, &mut state, &parse(&bytes).unwrap(), snapshot).unwrap();
+            let placed: Vec<_> = target.positions().iter().map(|p| p.id.as_str()).collect();
+            assert_eq!(placed, expected);
+            let sent = position_native_columns(&source);
+            for (at, native) in position_native_columns(&target).iter().enumerate() {
+                let from = source.positions().iter().position(|p| p.id == placed[at]);
+                assert_eq!(*native, sent[from.unwrap()]);
+            }
+        }
+    }
+
     /// AGT-391: public `unrealizedPnl` is quote-valued on every market. A coin
     /// PnL is valued at mark and kept as the native column.
     fn inverse_pnl_store(units: crate::QuantityUnits, inverse: bool, notional: f64) -> Store {
