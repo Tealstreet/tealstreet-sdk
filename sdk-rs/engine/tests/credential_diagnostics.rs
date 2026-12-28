@@ -170,7 +170,8 @@ fn an_error_is_sent_with_its_text_cleaned() {
 
     // Both texts of a partial batch, and the IDs its fields carry.
     let id = "01234567-89ab-cdef-0123-456789abcdef".to_owned();
-    let error = VenueError::new(format!("{echoed} for {id}")).partial(std::slice::from_ref(&id), 2, 1);
+    let error =
+        VenueError::new(format!("{echoed} for {id}")).partial(std::slice::from_ref(&id), 2, 1);
     let legacy: serde_json::Value = serde_json::from_str(&error.host_text()).unwrap();
     assert_eq!(legacy["message"], format!("{clean} for [redacted]"));
     assert_eq!(
