@@ -64,6 +64,7 @@ twap stop all
 ```
 
 Management. `<id-prefix>` is any unique leading substring of the run id.
+If it matches more than one task, nothing is stopped and the matches are listed.
 
 ## Gotchas
 
