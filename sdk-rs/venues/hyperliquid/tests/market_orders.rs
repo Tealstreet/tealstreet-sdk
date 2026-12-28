@@ -172,3 +172,112 @@ fn a_fill_row_without_a_size_claims_nothing() {
     assert_eq!(trace.done.as_deref(), Some(r#"["1"]"#));
     assert!(partial_notices(&trace).is_empty());
 }
+
+fn eth(kind: &str, side: &str, extra: Value) -> PlaceOrderOpts {
+    let mut row = json!({"symbol": "ETH-PERP", "type": kind, "side": side});
+    row.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    order(row)
+}
+
+#[test]
+fn an_entry_worth_under_the_minimum_is_refused_before_it_is_sent() {
+    // ETH-PERP trades at 200. A market order counts at the market price, not at its 5% cap, and a
+    // limit at its own price (both live).
+    for (opts, worth, smallest) in [
+        (
+            eth("market", "buy", json!({"amount": 0.049})),
+            "9.80",
+            "0.05",
+        ),
+        (
+            eth("market", "sell", json!({"amount": 0.049})),
+            "9.80",
+            "0.05",
+        ),
+        (
+            eth("limit", "buy", json!({"amount": 0.05, "price": 150})),
+            "7.50",
+            "0.0667",
+        ),
+        (
+            eth("limit", "sell", json!({"amount": 0.0333, "price": 300})),
+            "9.99",
+            "0.0334",
+        ),
+        (
+            eth("market", "buy", json!({"amount": 0.049, "stopLoss": 150})),
+            "9.80",
+            "0.05",
+        ),
+    ] {
+        let trace = place(vec![opts], json!([]));
+        assert!(trace.wires.is_empty(), "{worth}: nothing is sent");
+        let failed = trace.failed.expect("refused");
+        assert_eq!(
+            failed["message"],
+            format!(
+                "This order is worth ${worth}, and Hyperliquid's minimum is $10. The smallest size at this price is {smallest} ETH."
+            )
+        );
+        assert_eq!(failed["outcome"], "notSent");
+        assert_eq!(failed["kind"], "invalidInput");
+    }
+}
+
+#[test]
+fn an_order_hyperliquid_may_take_is_sent() {
+    let resting = json!([{"resting":{"oid":1}}]);
+    for opts in [
+        eth("market", "buy", json!({"amount": 0.05})),
+        // Worth $9.69 at its cap; filled live.
+        eth("market", "sell", json!({"amount": 0.051})),
+        eth("limit", "sell", json!({"amount": 0.04, "price": 300})),
+        // Hyperliquid lets an order under the minimum close a whole position.
+        eth(
+            "market",
+            "sell",
+            json!({"amount": 0.01, "reduceOnly": true}),
+        ),
+    ] {
+        let trace = place(vec![opts], resting.clone());
+        assert_eq!(trace.wires.len(), 1, "{:?}", trace.failed);
+    }
+    let batch = vec![
+        eth("limit", "buy", json!({"amount": 0.01, "price": 150})),
+        eth("limit", "buy", json!({"amount": 1, "price": 150})),
+    ];
+    let refused = json!({"error":"Order must have minimum value of $10. asset=1"});
+    let trace = place(batch, json!([refused, {"resting":{"oid":2}}]));
+    assert_eq!(
+        trace.wires.len(),
+        2,
+        "one order Hyperliquid may take sends both"
+    );
+}
+
+#[test]
+fn an_order_that_may_close_a_position_is_sent() {
+    for side in ["buy", "sell"] {
+        let (mut engine, _) = ready("disabled");
+        let mut position = engine.store().positions()[0].clone();
+        position.symbol = "ETH-PERP".into();
+        position.side = safe_cex_engine::model::PositionSide::Long;
+        position.contracts = 0.04;
+        engine.store_mut().set_positions(vec![position]);
+        engine.store_mut().reconcile_positions(true);
+        let orders = vec![eth("market", side, json!({"amount": 0.04}))];
+        engine.handle(
+            2000.,
+            Event::Command(Command::PlaceOrders {
+                command: 77,
+                orders,
+            }),
+        );
+        let sent = prepared_now(&mut engine)
+            .iter()
+            .any(|action| matches!(action, Action::Http(r) if r.url.ends_with("/exchange")));
+        assert_eq!(sent, side == "sell", "{side}");
+    }
+}

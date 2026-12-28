@@ -7,6 +7,7 @@ mod protective;
 mod referrer;
 mod schedule;
 mod setting_slot;
+mod small_order;
 mod stop_move;
 mod unknown_telemetry;
 mod write_plan;
@@ -638,6 +639,13 @@ impl Hyperliquid {
                 }
                 if let Err(error) = self.preflight(cx, &orders) {
                     cx.refuse_command(Operation::Mutation, not_sent(error));
+                    return;
+                }
+                if !self.spot
+                    && let Some(reason) = small_order::refusal(cx, &orders)
+                {
+                    let error = safe_cex_engine::order_minimum::refused(reason);
+                    cx.refuse_command(Operation::Mutation, error);
                     return;
                 }
                 (command, self.place_steps(orders))

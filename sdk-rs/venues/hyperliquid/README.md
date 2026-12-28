@@ -660,3 +660,15 @@ or adds to a position, so it is edited with or without one (TEALSTREET-NEXT-DZG)
 replacement is refused after the cancel, it reads as a replaced order's loss with no
 protection claim, unless it also closes an open position.
 The frame-fed entry-linkage proof remains the earlier guard in both cases.
+
+## New orders under $10
+
+`trading/small_order.rs` refuses a perp limit or market entry
+worth under $10 before it is sent, naming the smallest size. Rounding to the size step alone can
+put a $10 order there. A limit is valued at its wire price. A market order is valued at the
+market price, not at the 5% cap it is sent with (live 2026-12-28 on BTC: a sell worth $10.18 at
+the mark and $9.67 at its cap filled; a buy worth $9.70 at the mark and $10.18 at its cap was
+refused). HL does not say which market price it reads, so the highest of mark, last and mid
+decides. Left to HL: reduce-only orders, an order on the other side of an open position or while
+the position list is not current (closing a whole position may be under $10), spot, and a batch
+with at least one order HL may take.
