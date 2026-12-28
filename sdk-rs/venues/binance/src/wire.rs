@@ -369,6 +369,9 @@ pub struct OpenOrder<'a> {
     pub time_in_force: Option<Str<'a>>,
     #[serde(borrow, default)]
     pub client_order_id: Option<Str<'a>>,
+    /// Spot only: the order list (OCO, OTO, OTOCO) this order belongs to, or -1.
+    #[serde(default)]
+    pub order_list_id: Option<i64>,
     #[serde(borrow, default)]
     pub position_side: Option<Str<'a>>,
     /// TRAILING_STOP_MARKET only (COIN-M): the callback rate in percent and its

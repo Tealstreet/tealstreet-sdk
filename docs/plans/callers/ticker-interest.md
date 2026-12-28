@@ -66,3 +66,43 @@ anything read them. `setTickerInterest` lets a host say what it reads.
   is told it is unsupported, because one engine serves several clients. That covers only the
   server's engine. A COSIGNED account also runs an engine in the page, which does narrow, so
   a host must not name an interest there.
+
+## Counting deliveries: `setTickerReceipts` (TEAL-750)
+
+A quiet market and a dead feed leave the same row in the store. A price trigger must tell
+them apart, and must not act on a mid or mark shown where a trade price is missing.
+`exchange.setTickerReceipts(symbols)` asks for every delivery of those tickers, equal prices
+included; `store.subscribeTickerReceipts(listener)` hears them after their frame is
+published, without waking `store.subscribe`. `setTickerReceipts([])` stops it. Never called,
+nothing changes on the wire.
+
+| Field          | Meaning                                                                                      |
+| -------------- | -------------------------------------------------------------------------------------------- |
+| `last`         | The row's last price in that frame                                                           |
+| `lastIsTrade`  | `last` is a trade print                                                                      |
+| `lastReported` | `last` was in the delivery and is current; false when only other fields came and it was kept |
+
+- **A receipt says the venue sent something for that symbol.** After a reconnect wait for one
+  with `lastReported` before trusting the price. Some venues report an unchanged last
+  without saying so; there `lastReported` waits for the next price change.
+- **No receipt is not proof the feed is dead.** Some venues send nothing while nothing
+  changes, so a host also reads the public socket's health.
+- **`lastIsTrade` is false** where the venue fills `last` with something else, said through
+  `Venue::last_is_trade`. After a reconnect the last four start over, so an older print never counts:
+  - Derive: always, its last is the mark.
+  - Hyperliquid: the mid until an open book or candle stream prints. The first message of each
+    subscription replays old prints, so it never counts; the next one does.
+  - GRVT: the mark until the first trade.
+  - Kraken futures: while the only last known came from the REST read and equals the mark.
+  - Polymarket: the midpoint until a trade event, and again if a later midpoint read replaces it.
+- **Not counted:** a snapshot, a replaced ticker table, the 30 s display read above, and the
+  one-symbol price read an algo or trigger asks for (Bybit, Bitget).
+- **A frame whose ticker sections were refused delivers no receipts**: its rows kept older prices.
+- The symbols keep streaming whatever `setTickerInterest` and `setActiveTickerSymbols` name.
+- **Hosted accounts and shared public feeds have none yet.** The shared server refuses the
+  command. An engine on a shared, disabled or frame-fed public feed (the COSIGNED page engine
+  too) answers with an `engine-event` of code `ticker_receipts.unsupported` each time symbols are
+  named: treat every rule as not running. A symbol that never gets a receipt has no usable price.
+- The wire section is `TICKER_RECEIPTS` (38), `[ticker row, flags]` u32 pairs. A page mirror
+  sends the list on as `ui:state` `{ tickerReceipts }` and the worker keeps it for a recovered
+  engine.

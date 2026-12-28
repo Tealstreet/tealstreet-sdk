@@ -36,12 +36,12 @@ const CUTOVER_FLOORS = Object.freeze({
 });
 const COMBINED_CUTOVER_FLOOR = 18_087_936;
 
-test('the generated cap file is canonical, schema 1, and keeps the 10 KiB reserve target', () => {
+test('the generated cap file is canonical, schema 1, and keeps the 128 KiB reserve target', () => {
   const source = readFileSync(WASM_CAPS_PATH, 'utf8');
   const caps = readWasmCaps(source);
   assert.equal(serializeWasmCaps(caps), source, 'wasm-caps.json is only ever written by serializeWasmCaps');
   assert.equal(caps.schema, 1);
-  assert.equal(WASM_RESERVE_BYTES, 10 * KiB);
+  assert.equal(WASM_RESERVE_BYTES, 128 * KiB);
   assert.deepEqual(WASM_FAMILY_CAPS, caps.families);
   assert.equal(WASM_BUDGETS.combined, caps.combined);
 });
@@ -65,27 +65,27 @@ test('generated caps never fall below the cutover (historical) floors', () => {
   assert.ok(WASM_BUDGETS.combined >= COMBINED_CUTOVER_FLOOR);
 });
 
-test('rule 17 math: measured + 10 KiB, rounded up to the KiB', () => {
-  assert.equal(reserveTargetCap(1), 11 * KiB);
-  assert.equal(reserveTargetCap(KiB), 11 * KiB);
-  assert.equal(reserveTargetCap(KiB + 1), 12 * KiB);
-  // #3640 M48 measurements reproduce the caps that were hand-committed for them.
-  assert.equal(reserveTargetCap(2_181_378), 2_192_384);
-  assert.equal(reserveTargetCap(2_060_309), 2_071_552);
-  assert.equal(reserveTargetCap(2_669_596), 2_680_832);
+test('rule 17 math: measured + 128 KiB, rounded up to the KiB', () => {
+  assert.equal(reserveTargetCap(1), 129 * KiB);
+  assert.equal(reserveTargetCap(KiB), 129 * KiB);
+  assert.equal(reserveTargetCap(KiB + 1), 130 * KiB);
+  // #3640 M48 measurements reproduce the caps hand-committed under the 10 KiB reserve.
+  assert.equal(reserveTargetCap(2_181_378, 10 * KiB), 2_192_384);
+  assert.equal(reserveTargetCap(2_060_309, 10 * KiB), 2_071_552);
+  assert.equal(reserveTargetCap(2_669_596, 10 * KiB), 2_680_832);
   for (const measured of [1, 1023, 1024, 1025, 2_345_678]) {
     const cap = reserveTargetCap(measured);
     assert.equal(cap % KiB, 0);
-    assert.ok(cap - measured >= 10 * KiB && cap - measured < 11 * KiB);
+    assert.ok(cap - measured >= 128 * KiB && cap - measured < 129 * KiB);
   }
   for (const invalid of [0, -1, 1.5, NaN, Infinity]) assert.throws(() => reserveTargetCap(invalid), /invalid measured/);
 });
 
 test('a generated cap is never lowered', () => {
   assert.equal(nextWasmCap(2_929_664, 1_000_000), 2_929_664);
-  assert.equal(nextWasmCap(2_048 * KiB, 2_048 * KiB - 10 * KiB), 2_048 * KiB);
-  assert.equal(nextWasmCap(2_048 * KiB, 2_048 * KiB - 10 * KiB + 1), 2_049 * KiB);
-  for (const [family, cap] of Object.entries(WASM_FAMILY_CAPS)) assert.equal(nextWasmCap(cap, cap - 10 * KiB), cap, family);
+  assert.equal(nextWasmCap(2_048 * KiB, 2_048 * KiB - 128 * KiB), 2_048 * KiB);
+  assert.equal(nextWasmCap(2_048 * KiB, 2_048 * KiB - 128 * KiB + 1), 2_049 * KiB);
+  for (const [family, cap] of Object.entries(WASM_FAMILY_CAPS)) assert.equal(nextWasmCap(cap, cap - 128 * KiB), cap, family);
 });
 
 test('the PR gate enforces only the byte ceiling; a reserve shortfall is advisory', () => {
@@ -93,11 +93,23 @@ test('the PR gate enforces only the byte ceiling; a reserve shortfall is advisor
     assert.equal(wasmBudgetError(cap, 'venue', family), undefined, 'inclusive cap');
     assert.equal(wasmBudgetError(cap - 1, 'venue', family), undefined, 'shortfall does not fail');
     assert.match(wasmBudgetError(cap + 1, 'venue', family), /exceeds/);
-    assert.match(wasmReserveWarning(cap - 1, 'venue', family), new RegExp(`${family} family wasm .* short of the 10240 B rule-17 reserve`));
-    assert.equal(wasmReserveWarning(cap - 10 * KiB, 'venue', family), undefined, 'exact reserve');
+    assert.match(wasmReserveWarning(cap - 1, 'venue', family), new RegExp(`${family} family wasm .* short of the 131072 B rule-17 reserve`));
+    assert.equal(wasmReserveWarning(cap - 128 * KiB, 'venue', family), undefined, 'exact reserve');
     assert.equal(wasmReserveWarning(cap + 1, 'venue', family), undefined, 'over cap is an error, not a warning');
   }
   assert.match(wasmReserveWarning(WASM_BUDGETS.combined, 'combined'), /^combined wasm/);
+});
+
+test('a PR that grows a module by 60 KiB passes without touching the caps', () => {
+  for (const [profile, venue, cap] of [['combined', undefined, WASM_BUDGETS.combined],
+    ...Object.entries(WASM_FAMILY_CAPS).map(([family, cap]) => ['venue', family, cap])]) {
+    // The largest module whose rule-17 cap is this one.
+    const measured = cap - WASM_RESERVE_BYTES;
+    assert.equal(reserveTargetCap(measured), cap, venue ?? profile);
+    assert.equal(wasmBudgetError(measured + 60 * KiB, profile, venue), undefined, venue ?? profile);
+    assert.equal(wasmBudgetError(measured + 128 * KiB, profile, venue), undefined, venue ?? profile);
+    assert.match(wasmBudgetError(measured + 128 * KiB + 1, profile, venue), /exceeds/, venue ?? profile);
+  }
 });
 
 test('combined shipping build and standalone builds retain distinct ceilings', () => {

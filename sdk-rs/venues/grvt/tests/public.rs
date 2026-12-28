@@ -869,3 +869,93 @@ fn the_minimum_order_value_reaches_the_order_minimum() {
     let minimum = e.order_minimum(market, safe_cex_engine::model::OrderType::Market);
     assert_eq!(minimum.value, 100.0);
 }
+
+/// `[row, flags]` of every ticker receipt in the next frame.
+fn receipts(e: &mut Engine<Grvt>) -> Vec<(u32, u32)> {
+    let Some(frame) = e.take_frame(1700000000010.) else {
+        return Vec::new();
+    };
+    safe_cex_engine::wire::sections(frame)
+        .filter(|(kind, _)| *kind == safe_cex_engine::wire::section::TICKER_RECEIPTS)
+        .flat_map(|(_, bytes)| bytes.as_chunks::<8>().0)
+        .map(|row| {
+            let word = |at: usize| u32::from_le_bytes(row[at..at + 4].try_into().unwrap());
+            (word(0), word(4))
+        })
+        .collect()
+}
+
+// GRVT shows the mark as last until the first trade; a price trigger must not act on it.
+#[test]
+fn a_mark_standing_in_for_last_is_never_receipted_as_a_trade() {
+    let (mut e, s) = boot();
+    e.handle(
+        1700000000003.,
+        Event::Command(Command::SetTickerReceipts {
+            symbols: vec!["BTC_USDT_PERP".into()],
+        }),
+    );
+    receipts(&mut e);
+    let ticker = |sequence: u32, fields: &str| {
+        format!(
+            r#"{{"s":"v1.ticker.d","s1":"BTC_USDT_Perp","sn":"{sequence}","f":{{"i":"BTC_USDT_Perp",{fields}}}}}"#
+        )
+    };
+    ws(&mut e, s, &ticker(0, r#""mp":"100""#));
+    assert_eq!(e.store().ticker("BTC_USDT_PERP").unwrap().last, 100.);
+    assert_eq!(receipts(&mut e), [(0, 2)]);
+    ws(&mut e, s, &ticker(1, r#""lp":"101""#));
+    assert_eq!(receipts(&mut e), [(0, 3)]);
+    ws(&mut e, s, &ticker(2, r#""mp":"102""#));
+    assert_eq!(
+        receipts(&mut e),
+        [(0, 1)],
+        "last was kept, and is still a trade"
+    );
+}
+
+#[test]
+fn a_print_from_before_a_reconnect_is_receipted_as_no_trade() {
+    let (mut e, s) = boot();
+    e.handle(
+        1700000000003.,
+        Event::Command(Command::SetTickerReceipts {
+            symbols: vec!["BTC_USDT_PERP".into()],
+        }),
+    );
+    let ticker = |sequence: u32, fields: &str| {
+        format!(
+            r#"{{"s":"v1.ticker.d","s1":"BTC_USDT_Perp","sn":"{sequence}","f":{{"i":"BTC_USDT_Perp",{fields}}}}}"#
+        )
+    };
+    ws(&mut e, s, &ticker(0, r#""lp":"101""#));
+    assert_eq!(receipts(&mut e), [(0, 3)]);
+    e.drain_actions().for_each(drop);
+    e.handle(
+        1700000000003.,
+        Event::WsClosed {
+            socket: s,
+            code: 1006,
+        },
+    );
+    let (timer, at) = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((timer, at_ms)),
+            _ => None,
+        })
+        .unwrap();
+    e.handle(at, Event::TimerFired { timer });
+    let s = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::WsConnect { socket, .. } => Some(socket),
+            _ => None,
+        })
+        .unwrap();
+    e.handle(at, Event::WsOpened { socket: s });
+    ws(&mut e, s, &ticker(0, r#""mp":"102""#));
+    assert_eq!(receipts(&mut e), [(0, 0)]);
+    ws(&mut e, s, &ticker(1, r#""lp":"101""#));
+    assert_eq!(receipts(&mut e).last().map(|row| row.1 & 1), Some(1));
+}
