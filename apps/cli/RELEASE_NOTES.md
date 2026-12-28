@@ -27,8 +27,10 @@ above the new bullet points before running `yarn release`.
   turn them on. A rule that opens a position needs Auto SL on. On an exchange
   that cannot confirm order fills, a rule can have only one action.
 - **A spike rule checks the Fat Finger Protection limit again just before its
-  opening order goes out.** If the price has stopped updating by then, a market
-  order is not sent and the CLI says so.
+  opening order goes out.**
+- **A spike rule never opens a position with a market order while the price has
+  stopped updating,** with Fat Finger Protection on or off. The CLI says so. A
+  rule with several actions waits until the exchange has finished loading.
 - **A stop loss on the wrong side of the entry price is refused with Auto SL on
   too,** because it would not protect the trade. A stop between the market and
   a trigger order's own trigger price is now accepted, where the exchange can
