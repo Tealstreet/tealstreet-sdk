@@ -22,6 +22,8 @@ const ALLOWED: &[&str] = &[
     "capabilities",
     "order_minimum::OrderMinimum",
     "order_minimum::OrderMinimums",
+    // The one rule for what a position list proves; it takes model rows, never the Store.
+    "store::positions_cover",
 ];
 
 /// Host-side adapters that read the engine Store for the port.
