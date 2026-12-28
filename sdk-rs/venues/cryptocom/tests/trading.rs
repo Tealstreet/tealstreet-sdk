@@ -331,6 +331,7 @@ fn reduce_only_market_sell_uses_quantity_and_advanced_stop_uses_reference_price(
     let mut opts = order();
     opts.client_order_id = None;
     opts.kind = OrderType::StopLoss;
+    opts.price = Some(80.0);
     opts.trigger_price = Some(80.0);
     opts.sl_trigger_type = Some(StopTriggerType::IndexPrice);
     command(

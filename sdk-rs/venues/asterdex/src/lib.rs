@@ -86,6 +86,8 @@ pub struct Options {
     /// Builder-fee exempt: V3 orders carry no `builder`/`feeRate`.
     /// Set only by the registry from `EngineOptions::builder_fee_exempt`.
     pub skip_builder_fee: bool,
+    /// A known rate replaces both `builder_fee_rate_*`.
+    pub builder_fee: safe_cex_engine::builder_fee::BuilderFee,
 }
 safe_cex_crypto::redacted_debug!(Options);
 
@@ -1603,6 +1605,9 @@ impl Venue for AsterDex {
         }
     }
 
+    fn on_builder_fee(&mut self, fee: safe_cex_engine::builder_fee::BuilderFee) {
+        self.options.builder_fee.update(fee);
+    }
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
         if let Some(markets) = self.startup.on_timer(timer) {
             if markets {

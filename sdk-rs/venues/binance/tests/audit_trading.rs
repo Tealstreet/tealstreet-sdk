@@ -1235,3 +1235,43 @@ fn another_callers_named_cancel_needs_the_row() {
         );
     }
 }
+
+/// TEAL-1165: both sizes round to 0, which Binance's plan reads as `closePosition=true`.
+#[test]
+fn a_tiny_or_negative_stop_is_refused_and_never_covers_the_position() {
+    for variant in [Variant::UsdM, Variant::PortfolioMargin] {
+        let stop = |amount: f64| {
+            format!(
+                r#"{{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":{amount},"price":80,"reduceOnly":true}}"#
+            )
+        };
+        let limit = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.2,"price":90}"#;
+        let place = |orders: &str| {
+            let mut h = ready(variant);
+            h.requests.clear();
+            h.event(Event::Command(Command::PlaceOrders {
+                command: 77,
+                orders: serde_json::from_str(orders).unwrap(),
+            }));
+            h
+        };
+        for (orders, reason) in [
+            (
+                format!("[{limit},{}]", stop(0.0001)),
+                "Order size 0.0001 BTC is below Binance's smallest order step of 0.001 BTC.",
+            ),
+            (
+                format!("[{}]", stop(-0.0001)),
+                "Order size -0.0001 for BTCUSDT is not a valid size.",
+            ),
+        ] {
+            let h = place(&orders);
+            assert!(h.requests.is_empty(), "{variant:?}: {:?}", h.requests);
+            let error = h.result(77).expect("refused").clone().unwrap_err();
+            assert!(error.contains(reason), "{variant:?}: {error}");
+        }
+        let mut h = place(&format!("[{}]", stop(0.0)));
+        let whole = h.take(conditional_path(variant));
+        assert!(whole.url.contains("closePosition=true"), "{}", whole.url);
+    }
+}

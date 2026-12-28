@@ -111,6 +111,8 @@ export function overlaySdk({ sdk, nx, base, head }) {
   const scaffolding = pathSet(config, 'ROOT_SCAFFOLDING');
   const groups = new Map([['', []], ['mirrors/tealstreet-sdk', []]]);
   const files = text(sdk, 'diff', '--no-renames', '--name-only', '-z', ancestor, head, '--').split('\0').filter(Boolean);
+  // The SDK checkout has no file contents yet. A diff that needs them fetches all in one request, not one by one.
+  git(sdk, ['diff', '--no-renames', '--numstat', ancestor, head, '--']);
   for (const file of files) {
     if (!origin(file)) throw new Error(`SDK change is excluded from its mirror: ${file}`);
     const prefix = scaffolding(file) ? 'mirrors/tealstreet-sdk' : '';

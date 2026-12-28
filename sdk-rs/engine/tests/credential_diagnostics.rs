@@ -29,6 +29,44 @@ fn credential_fields_never_reach_error_formatting() {
 }
 
 #[test]
+fn a_signature_header_loses_its_value() {
+    let said = "refused ACCESS-SIGN=made/up+value= for this order";
+    assert_eq!(
+        safe_cex_engine::diagnostic::scrub_text(said),
+        "refused ACCESS-SIGN=[redacted] for this order"
+    );
+}
+
+#[test]
+fn a_venue_reason_is_one_short_clean_line() {
+    let page =
+        "<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>made-up</body>\r\n</html>";
+    for (said, shown) in [
+        ("Request IP mismatch", "Request IP mismatch"),
+        ("  bad key,\r\n\ttry\nagain \n", "bad key, try again"),
+        (page, "an HTML page"),
+        ("<!DOCTYPE html>\n<title>403</title>", "an HTML page"),
+        ("502 <HTML><body>made-up</body>", "an HTML page"),
+        (
+            "refused ACCESS-SIGN=made-up",
+            "refused ACCESS-SIGN=[redacted]",
+        ),
+        ("", ""),
+    ] {
+        assert_eq!(safe_cex_engine::diagnostic::venue_reason(said), shown);
+    }
+    let long = "a word ".repeat(100);
+    let cut = safe_cex_engine::diagnostic::venue_reason(&long);
+    assert!(cut.ends_with(" word") || cut.ends_with(" a"), "{cut}");
+    assert!((190..=200).contains(&cut.chars().count()), "{cut}");
+    assert_eq!(
+        safe_cex_engine::diagnostic::bracketed("bad key"),
+        " (bad key)"
+    );
+    assert_eq!(safe_cex_engine::diagnostic::bracketed(""), "");
+}
+
+#[test]
 fn credential_fields_with_quotes_or_nested_values_are_redacted() {
     let secret = concat!("fixture-", "quoted afterspace");
     for message in [
@@ -244,7 +282,7 @@ fn text_is_one_line_and_only_the_exchanges_own_is_bounded() {
 
 #[test]
 fn cleaning_twice_is_cleaning_once() {
-    use safe_cex_engine::diagnostic::{clean_kept, clean_message, scrub, scrub_text};
+    use safe_cex_engine::diagnostic::{clean_message, scrub, scrub_text, venue_reason};
     let run = "madeup0Run".repeat(5);
     let mut samples: Vec<String> = [
         "signature=madeup",
@@ -305,7 +343,7 @@ fn cleaning_twice_is_cleaning_once() {
                 message.ends_with(kept.trim()) || text.contains("PRIVATE KEY"),
                 "{text}: {message}"
             );
-            for clean in [clean_kept, scrub_text, scrub] {
+            for clean in [venue_reason, scrub_text, scrub] {
                 let once = clean(&text);
                 assert_eq!(clean(&once), once, "{text}");
             }
@@ -322,7 +360,7 @@ fn cleaning_twice_is_cleaning_once() {
 
 #[test]
 fn a_reason_stays_readable_after_cleaning() {
-    use safe_cex_engine::diagnostic::{clean_kept, clean_message, scrub, scrub_text};
+    use safe_cex_engine::diagnostic::{clean_message, scrub, scrub_text, venue_reason};
     for reason in [
         "expired",
         "Invalid signature (10003). Check your key",
@@ -330,7 +368,7 @@ fn a_reason_stays_readable_after_cleaning() {
         "expired. Check your key",
     ] {
         let text = format!("BingX refused the API key: {reason}");
-        for clean in [clean_message, clean_kept, scrub_text, scrub] {
+        for clean in [clean_message, venue_reason, scrub_text, scrub] {
             assert_eq!(clean(&text), text);
         }
     }
@@ -345,7 +383,7 @@ fn a_reason_stays_readable_after_cleaning() {
         "\"madeup\"",
     ] {
         let text = format!("BingX refused the API key: {value} is not valid");
-        for clean in [clean_message, clean_kept, scrub_text, scrub] {
+        for clean in [clean_message, venue_reason, scrub_text, scrub] {
             let cleaned = clean(&text);
             assert!(!cleaned.contains(value.trim_matches('"')), "{cleaned}");
             assert!(cleaned.ends_with("is not valid"), "{cleaned}");
@@ -365,8 +403,8 @@ fn a_reason_stays_readable_after_cleaning() {
 
 #[test]
 fn an_endpoint_stays_readable_and_a_key_shaped_run_does_not() {
-    use safe_cex_engine::diagnostic::{clean_kept, clean_message, scrub, scrub_text};
-    for clean in [clean_message, clean_kept, scrub_text, scrub] {
+    use safe_cex_engine::diagnostic::{clean_message, scrub, scrub_text, venue_reason};
+    for clean in [clean_message, venue_reason, scrub_text, scrub] {
         let text = "Read failed: /api/v2/position/getPositionMode; HTTP=401";
         assert_eq!(clean(text), text);
         for run in [

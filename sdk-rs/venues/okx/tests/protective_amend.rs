@@ -371,6 +371,76 @@ fn trailing_replacement_refusal_restores_exact_native_parameters_once() {
     );
 }
 
+/// The old stop is cancelled first, so an unconfirmed answer after that may leave none. A 5xx is
+/// ended by the engine itself, which used to say only that the change wasn't confirmed.
+#[test]
+fn an_unconfirmed_trailing_replacement_or_put_back_says_the_stop_may_be_gone() {
+    for put_back in [false, true] {
+        for lost in [false, true] {
+            let mut e = native_engine(TRAILING, "move_order_stop");
+            amend(&mut e, "91_tsl", Some(39940.), Some(5.));
+            let cancel = post(&prepared(&mut e, 5.), "/cancel-algos");
+            reply(
+                &mut e,
+                &cancel,
+                &envelope(r#"{"algoId":"91","sCode":"0"}"#),
+                6.,
+            );
+            let mut sent = post(&prepared(&mut e, 6.), "/order-algo");
+            if put_back {
+                reply(
+                    &mut e,
+                    &sent,
+                    r#"{"code":"1","data":[{"sCode":"51280","sMsg":"replacement refused"}]}"#,
+                    7.,
+                );
+                sent = post(&prepared(&mut e, 7.), "/order-algo");
+            }
+            let Action::Http(request) = &sent else {
+                panic!("not HTTP")
+            };
+            e.handle(
+                8.,
+                if lost {
+                    Event::HttpFailed {
+                        request: request.id,
+                        error: "connection closed",
+                    }
+                } else {
+                    Event::HttpResponse {
+                        request: request.id,
+                        response: safe_cex_engine::Response {
+                            status: 502,
+                            headers: "",
+                            body: "bad gateway",
+                        },
+                    }
+                },
+            );
+            let out = prepared(&mut e, 8.);
+            assert!(
+                !out.iter().any(
+                    |a| matches!(a, Action::Http(r) if r.method != safe_cex_engine::Method::Get)
+                ),
+                "nothing more is sent: {out:?}"
+            );
+            let error = out
+                .iter()
+                .find_map(|a| match a {
+                    Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+                    _ => None,
+                })
+                .expect("the edit reports a failure");
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+            assert_eq!(
+                error.message,
+                "Your old trailing stop was cancelled, but its replacement wasn’t confirmed, so this position may have no stop. Check your open orders before adding another stop.",
+                "put back {put_back}, lost {lost}"
+            );
+        }
+    }
+}
+
 fn held_cancel(e: &mut Engine<Okx>) -> safe_cex_engine::request_context::Permit {
     held_cancel_at(e, 5.)
 }

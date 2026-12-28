@@ -57,7 +57,7 @@ impl Venue for TestVenue {
     }
     // As `Bingx`: the bracket links outlive an engine restart (TEAL-501).
     fn export_restart_state(&mut self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
-        Some(self.trading.export_restart_links(store))
+        self.trading.export_restart_links(store)
     }
     fn restore_restart_state(
         &mut self,
@@ -68,6 +68,9 @@ impl Venue for TestVenue {
     }
     fn restart_link_count(&self) -> Option<u32> {
         Some(self.trading.restart_link_count())
+    }
+    fn restart_links_dropped(&self) -> Option<u32> {
+        Some(self.trading.restart_links_dropped())
     }
     // As `Bingx`: its native trigger kind decides and it checks the trigger itself.
     fn judges_protective_amend(
@@ -125,6 +128,12 @@ impl Venue for TestVenue {
         if let Some(state) = text.strip_prefix("venue-state:") {
             let state: Vec<u8> = serde_json::from_str(state).unwrap();
             assert!(self.trading.apply_venue_state(&state, cx.store));
+            return;
+        }
+        // As `Bingx::on_frame_ingested`, with a complete order read sent then.
+        if let Some(sent) = text.strip_prefix("orders-read:") {
+            let sent = sent.parse().unwrap();
+            self.trading.observe_restart_links(cx.store, Some(sent));
             return;
         }
         let quotes: Vec<Option<f64>> = serde_json::from_str(text).unwrap();
@@ -4475,4 +4484,53 @@ fn a_stop_changed_locally_before_the_cancel_reply_is_never_replaced() {
         h.failures[0].outcome,
         Some(safe_cex_engine::Outcome::Unknown)
     );
+}
+
+/// TEAL-1165: beside a sendable order, a size that rounds to 0 became `closePosition: true`.
+#[test]
+fn a_tiny_stop_in_a_batch_is_refused_whole_and_never_covers_the_position() {
+    for (kind, name) in [
+        (OrderType::StopLoss, "stop loss"),
+        (OrderType::TakeProfit, "take profit"),
+    ] {
+        let batch = |amount| {
+            let mut h = Harness::new(None);
+            h.engine.store_mut().set_positions(vec![position()]);
+            let stop = PlaceOrderOpts {
+                kind,
+                side: OrderSide::Sell,
+                amount,
+                price: Some(90.0),
+                reduce_only: Some(true),
+                ..opts()
+            };
+            h.place(vec![stop, opts()]);
+            h
+        };
+        let h = batch(0.0001);
+        assert!(h.requests.is_empty(), "{kind:?}: {}", h.body());
+        assert_eq!(
+            h.failures[0].message,
+            format!(
+                "Order size 0.0001 BTC is below the market's smallest order step of 0.001 BTC. \
+                 That is the {} {name}, so none of the 2 orders were sent.",
+                opts().symbol
+            )
+        );
+        assert_eq!(
+            h.failures[0].outcome,
+            Some(safe_cex_engine::Outcome::NotSent)
+        );
+        assert!(
+            batch(0.0).body().contains("\"closePosition\":\"true\""),
+            "{kind:?}: an explicit 0 is still the whole position"
+        );
+        // One step, and the half step that rounds up to one, stay sized.
+        for amount in [0.001, 0.0005] {
+            let h = batch(amount);
+            let body = h.body();
+            assert!(!body.contains("closePosition\":\"true"), "{kind:?}: {body}");
+            assert!(body.contains("\"quantity\":0.001"), "{kind:?}: {body}");
+        }
+    }
 }

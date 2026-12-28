@@ -1,4 +1,5 @@
 //! Passive outcomes: native planning and dispatch remain entirely in the driver.
+use super::custody::{PRICE_TOO_FAR, table_message, without_asset};
 use super::*;
 use safe_cex_engine::write_plan::{Element, ElementOutcomes, ElementResult, LegRole, WritePlan};
 
@@ -171,7 +172,15 @@ impl Journal {
             .map(|(index, mut row)| {
                 row.element.index = index;
                 if let ElementResult::Unknown { error } = &mut row.result {
-                    **error = std::mem::take(&mut **error).unconfirmed(ENGINE_UNKNOWN_TEXT);
+                    let mut said = std::mem::take(&mut **error);
+                    // The table text names no number; HL's own sentence does (TEAL-1325).
+                    if said.venue_message.as_deref() == Some(PRICE_TOO_FAR)
+                        && table_message(&said.message) == PRICE_TOO_FAR
+                    {
+                        let own = without_asset(&said.message).to_owned();
+                        said = said.venue_message(own);
+                    }
+                    **error = said.unconfirmed(ENGINE_UNKNOWN_TEXT);
                 }
                 row
             })

@@ -3,6 +3,7 @@ use serde::Deserialize;
 const REDACTED: &str = "[redacted]";
 /// Characters a host gets of the exchange's own text beside the message.
 const KEPT_CHARS: usize = 200;
+const SENTENCE_CHARS: usize = 160;
 /// Key names whose value is a credential, whatever follows them.
 const SENSITIVE_KEYS: &[&str] = &[
     "authorization",
@@ -18,6 +19,8 @@ const SENSITIVE_KEYS: &[&str] = &[
     "signing-key",
     "access-key",
     "access_key",
+    "access-sign",
+    "access_sign",
     "secondary_key",
     "apikey",
     "api_key",
@@ -348,6 +351,52 @@ fn plain_line(text: &str) -> String {
     out
 }
 
+/// Where a page of HTML starts in a reply.
+pub(crate) fn page_start(line: &str) -> Option<usize> {
+    if line.starts_with('<') {
+        return Some(0);
+    }
+    let lower = line.to_ascii_lowercase();
+    ["<html", "<!doctype"]
+        .iter()
+        .filter_map(|tag| lower.find(tag))
+        .min()
+}
+
+/// A cleaned reason short enough to stand inside a sentence.
+pub fn short_reason(text: &str) -> String {
+    match text.char_indices().nth(SENTENCE_CHARS) {
+        Some((end, _)) => {
+            let end = text[..end].rfind(' ').unwrap_or(end);
+            format!("{}…", text[..end].trim_end())
+        }
+        None => text.to_owned(),
+    }
+}
+
+/// A venue's own words as a host gets them: one short line, cut between words. A gateway can
+/// answer with a page of HTML, which is never quoted. Cleaning it again changes nothing.
+pub fn venue_reason(text: &str) -> String {
+    let line = plain_line(text);
+    if page_start(&line).is_some() {
+        return "an HTML page".into();
+    }
+    let mut reason = scrub_text(&line);
+    if let Some((end, _)) = reason.char_indices().nth(KEPT_CHARS) {
+        let end = reason[..end].rfind(' ').unwrap_or(end);
+        reason.truncate(end);
+    }
+    reason
+}
+
+/// A cleaned reason in brackets after a sentence, or nothing when the venue gave none.
+pub fn bracketed(reason: &str) -> String {
+    if reason.is_empty() {
+        return String::new();
+    }
+    format!(" ({reason})")
+}
+
 /// Leaves out each encoded word up to the next whitespace, with the value it opens: the words
 /// to its closing quote, or the one after its separator.
 fn drop_encoded(text: &str) -> String {
@@ -393,17 +442,6 @@ pub fn clean_message(text: &str) -> String {
     format!("{said}{action}")
 }
 
-/// The exchange's own text as a host gets it beside the message: one line, bounded.
-pub fn clean_kept(text: &str) -> String {
-    let mut text = scrub_text(&plain_line(text));
-    if let Some((end, _)) = text.char_indices().nth(KEPT_CHARS) {
-        // Between words, so cleaning it again reads the same words.
-        let end = text[..end].rfind(' ').unwrap_or(end);
-        text.truncate(end);
-    }
-    text
-}
-
 pub fn serialize_message<S: serde::Serializer>(
     text: &str,
     serializer: S,
@@ -422,7 +460,7 @@ pub fn serialize_kept<S: serde::Serializer, T: AsRef<str>>(
     text: &Option<T>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.serialize_some(&text.as_ref().map(|text| clean_kept(text.as_ref())))
+    serializer.serialize_some(&text.as_ref().map(|text| venue_reason(text.as_ref())))
 }
 
 /// Diagnostic serialization keeps the live error or transport value intact.

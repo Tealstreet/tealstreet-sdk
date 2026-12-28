@@ -162,6 +162,11 @@ fn exchange_text_is_scrubbed_bounded_and_never_a_page() {
             "{page}"
         );
     }
+    let prefixed = presented(unknown().venue_message("OKX HTTP 502: <html>bad gateway</html>"));
+    assert_eq!(
+        prefixed.message,
+        "We couldn’t confirm this change: OKX HTTP 502. Check your open orders before trying again."
+    );
     // A kept reply body gives its own code and text, never the request it echoes.
     let echoed = presented(unknown().venue_message(
         r#"OKX HTTP 400: {"code":"50004","msg":"Endpoint request timeout","data":[{"clOrdId":"mine"}]}"#,
@@ -613,7 +618,7 @@ fn a_cause_only_the_message_names_is_cleaned_for_the_log() {
         "We couldn’t confirm this change: {}. Check your open orders before trying again.",
         "long words ".repeat(200)
     );
-    assert!(present(&mut error).unwrap().chars().count() <= TEXT_CHARS + 1);
+    assert!(present(&mut error).unwrap().chars().count() <= 161);
 }
 
 /// A whole reply body kept as the text shows its own code and text, and its quoted credential

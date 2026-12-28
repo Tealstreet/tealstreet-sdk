@@ -1,6 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Native request contract from the official Aster V3 New Order, Cancel Order,
 //! Change Initial Leverage and STP examples. Synthetic credentials only.
+use safe_cex_engine::builder_fee::BuilderFee;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{Action, Command, Engine, Event, HttpRequest, Method, Notice, Response};
 mod support;
@@ -645,6 +646,65 @@ fn builder_fee_exempt_omits_builder_and_fee_rate_on_entry_and_bracket() {
     assert!(bracket.url.contains("type=STOP_MARKET"), "{}", bracket.url);
     assert!(!bracket.url.contains("builder="), "{}", bracket.url);
     assert!(!bracket.url.contains("feeRate="), "{}", bracket.url);
+}
+
+/// The entry and its stop, for one maker order with a stop loss.
+fn entry_and_bracket(h: &mut Harness) -> [String; 2] {
+    let mut opts = limit();
+    opts["timeInForce"] = json!("PostOnly");
+    opts["stopLoss"] = json!(9000);
+    h.place(opts);
+    let entry = h.take(Method::Post);
+    let url = entry.url.clone();
+    h.reply(entry, r#"{"orderId":1}"#);
+    [url, h.take(Method::Post).url]
+}
+
+#[test]
+fn a_traders_own_rate_replaces_the_configured_rates_on_entry_and_bracket() {
+    for (rate, sent) in [
+        (1, "0.000001"),
+        (25, "0.000025"),
+        (100, "0.0001"),
+        (250, "0.00025"),
+        (1_000, "0.001"),
+    ] {
+        let mut options = v3_options();
+        options.builder_fee = BuilderFee::Rate(rate);
+        for url in entry_and_bracket(&mut Harness::options(options)) {
+            assert!(
+                url.contains(&format!(
+                    "&builder=0x79a52a6658c23cF7e7Fe4fE43Ff91c5195Eb86Ca&feeRate={sent}&"
+                )),
+                "{url}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_zero_or_unknown_rate_omits_the_builder_until_a_rate_arrives() {
+    for fee in [BuilderFee::Unknown, BuilderFee::Rate(0)] {
+        let mut options = v3_options();
+        options.builder_fee = fee;
+        let mut h = Harness::options(options);
+        for url in entry_and_bracket(&mut h) {
+            assert!(!url.contains("builder="), "{url}");
+            assert!(!url.contains("feeRate="), "{url}");
+        }
+        let mut options = v3_options();
+        options.builder_fee = fee;
+        let mut h = Harness::options(options);
+        h.command(Command::SetBuilderFee {
+            fee: BuilderFee::Rate(200),
+        });
+        h.command(Command::SetBuilderFee {
+            fee: BuilderFee::Unknown,
+        });
+        for url in entry_and_bracket(&mut h) {
+            assert!(url.contains("&feeRate=0.0002&"), "{url}");
+        }
+    }
 }
 
 #[test]

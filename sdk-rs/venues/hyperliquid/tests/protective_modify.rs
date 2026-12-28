@@ -285,6 +285,7 @@ fn definitive_fallback_refusal_restores_exact_original_once() {
         "Order has invalid price.",
         "Invalid TP/SL price.",
         "Price must be divisible by tick size.",
+        "Order price cannot be more than 80% away from the reference price",
     ] {
         let row = order("Take Profit Market", "120", "0");
         let (mut e, socket) = setup(&row);

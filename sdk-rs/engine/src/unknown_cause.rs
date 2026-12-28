@@ -9,7 +9,6 @@ use crate::{Action, CommandId, Notice, Outcome, VenueError};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-const TEXT_CHARS: usize = 160;
 const CODE_CHARS: usize = 64;
 const BODY_CODE_CHARS: usize = 31;
 const ENDINGS: [&str; 3] = [
@@ -39,17 +38,19 @@ pub(crate) fn generic(message: &str) -> bool {
 fn readable(text: &str) -> Option<String> {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = reason(&text);
-    if text.is_empty() || text.starts_with(['<', '[']) || text.contains('{') {
+    // Our own "OKX HTTP 502: " before a page still says something.
+    let text = match crate::diagnostic::page_start(text) {
+        Some(page) => text[..page].trim_end_matches([':', ' ']),
+        None => text,
+    };
+    if text.is_empty() || text.starts_with('[') || text.contains('{') {
         return None;
     }
-    let text = crate::diagnostic::scrub_text(text);
+    let text = crate::diagnostic::venue_reason(text);
     if text.is_empty() || text.starts_with('[') {
         return None;
     }
-    Some(match text.char_indices().nth(TEXT_CHARS) {
-        Some((end, _)) => format!("{}…", text[..end].trim_end()),
-        None => text.to_string(),
-    })
+    Some(crate::diagnostic::short_reason(&text))
 }
 
 /// The reason inside a text some venue already worded: without our unconfirmed sentence

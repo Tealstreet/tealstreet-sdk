@@ -220,6 +220,7 @@ fn documented_replacement_refusal_is_declined_not_unknown() {
     for refusal in [
         "Post only order would have immediately matched, bbo was 109.5. asset=0",
         "Insufficient margin to place order. asset=0",
+        "Order price cannot be more than 80% away from the reference price asset=0",
     ] {
         let (failure, events, mut engine) = amend_trace_failure(
             false,
