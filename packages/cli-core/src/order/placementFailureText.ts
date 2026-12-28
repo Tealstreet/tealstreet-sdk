@@ -14,6 +14,9 @@ const LEG_NAMES: Partial<Record<NonNullable<Elements[number]['role']>, string>> 
 const legNames = (elements: Elements, status: Elements[number]['status']): string[] => [
   ...new Set(elements.flatMap((row) => (row.status === status && LEG_NAMES[row.role ?? 'entry']) || [])),
 ];
+/** Every order's rows, also those of one request inside a command that sent several. */
+const allRows = (elements: Elements): Elements[number][] =>
+  elements.flatMap((row) => [row, ...allRows(('error' in row && row.error?.elements) || [])]);
 const sentence = (text: string) => (/[.!?]$/.test(text) ? text : `${text}.`);
 
 /** IDs of the orders that filled from now until `stop`: a position alone never says which order opened it. */
@@ -50,8 +53,8 @@ const entryState = async (
 
 /**
  * A failed command's message, plus what it left on the exchange: an entry without its stop or
- * target (from the legs' `role`), and every order ID that was placed. A message which already
- * names those IDs is kept as it is.
+ * target (from the legs' `role`), and every order ID that was placed, unless the message already
+ * names them all.
  */
 export const placementFailureText = async (
   error: SerializedCommandError,
@@ -60,8 +63,8 @@ export const placementFailureText = async (
 ): Promise<string> => {
   const ids = error.partialOrderIds ?? [];
   const words = new Set(error.message.split(/[\s,.;:()]+/));
-  if (!ids.length || ids.every((id) => words.has(id))) return error.message;
-  const elements = error.elements ?? [];
+  const named = ids.every((id) => words.has(id));
+  const elements = allRows(error.elements ?? []);
   const entries = elements.flatMap((row) => (row.role === 'entry' && row.status === 'placed' ? row.orderIds : []));
   const missing = legNames(elements, 'notSent');
   const unconfirmed = legNames(elements, 'unknown');
@@ -69,11 +72,13 @@ export const placementFailureText = async (
     ...(missing.length ? [`has no ${missing.join(' or ')} from this order`] : []),
     ...(unconfirmed.length ? [`its ${unconfirmed.join(' and ')} isn’t confirmed`] : []),
   ];
+  const unprotected = entries.length > 0 && legs.length > 0;
+  if (named && !unprotected) return error.message;
   return [
     sentence(error.message),
-    ...(entries.length && legs.length
+    ...(unprotected
       ? [`${await entryState(entries, exchange, filledIds)} and ${legs.join(', and ')}.`]
       : []),
-    `Placed: ${ids.length > 1 ? 'IDs' : 'ID'} ${ids.join(', ')}.`,
+    ...(named ? [] : [`Placed: ${ids.length > 1 ? 'IDs' : 'ID'} ${ids.join(', ')}.`]),
   ].join(' ');
 };

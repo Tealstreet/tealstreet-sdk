@@ -2,13 +2,17 @@ import type { SerializedCommandError } from '@tealstreet/safe-cex/src/commandOut
 import type { ExchangeLike } from '../types';
 import { describe, expect, it } from 'vitest';
 
+import { runOrderLegs } from './orderOutcome';
 import { placementFailureText, watchFilledOrders } from './placementFailureText';
 
 const store = (rows: { orders?: object[]; positions?: object[] }) => ({ name: 'okx', store: rows }) as ExchangeLike;
 const position = store({ positions: [{ symbol: 'BTCUSDT', contracts: 1 }] });
 const none = new Set<string>();
 const filled = new Set(['1']);
-const refusal = { message: 'SL trigger price cannot be higher than the mark price (code 51304)' };
+const refusal = {
+  message: 'SL trigger price cannot be higher than the mark price (code 51304)',
+  outcome: 'rejected' as const,
+};
 const bracket: SerializedCommandError = {
   ...refusal,
   partialOrderIds: ['1'],
@@ -58,6 +62,21 @@ describe('placementFailureText', () => {
     expect(await placementFailureText(plain, position, filled)).toBe(`${refusal.message}. Placed: IDs 1, 2.`);
     const named = { message: 'Refused. Placed: IDs 1, 2.', partialOrderIds: ['1', '2'] };
     expect(await placementFailureText(named, position, filled)).toBe(named.message);
+  });
+
+  it('still says so when one of several orders lost its stop and the message already names the IDs', async () => {
+    const lost = Object.assign(new Error(refusal.message), bracket);
+    const { error } = await runOrderLegs(
+      'place',
+      [
+        { name: 'ETHUSDT', run: async () => ['7'] },
+        { name: 'BTCUSDT', run: (sending) => (sending(), Promise.reject(lost)) },
+      ],
+      { attemptAll: false },
+    );
+    const text = await placementFailureText(error!, position, filled);
+    expect(text).toBe(`${error!.message} Your position is open and has no stop loss or take profit from this order.`);
+    expect(text).toContain('order IDs 1');
   });
 
   it('waits for a fill that arrives after the refusal, also while the entry still shows as open', async () => {
