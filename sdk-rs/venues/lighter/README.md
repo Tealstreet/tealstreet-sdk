@@ -26,7 +26,11 @@ those staged unknown indexes from its placed ids.
 
 Protective edits use a genuine MARK receipt no older than five seconds. Missing
 or stale proof triggers one unsigned target-market orderBookDetails read under
-the initiating owner, bounded to 20 seconds with no retry. Only an accepted target
+the initiating owner, each bounded to 20 seconds. Nothing has been sent yet, so a failed
+read is made up to three times, at least a second apart, and none starts more than
+four seconds after the first, that second of spacing included; a rate-limited one is not repeated. Each failure
+logs its reason and HTTP status, and so does a failed account or order snapshot.
+Neither logs the answer's text. Only an accepted target
 market MARK row grants proof; Last, Index, frame arrival and delayed envelope
 completion cannot renew it. Every final send, including replacement, nonce
 retry and put-back, retains the same pure veto with no I/O inside it.
@@ -36,7 +40,8 @@ The reference read consumes `order_book_details` with a native `market_id` and
 See the official [OrderBookStats](https://github.com/elliottech/lighter-python/blob/5cf8b4812a270152f430791440482b21f433f2b5/lighter/models/order_book_stats.py)
 and [PerpsOrderBookDetail](https://github.com/elliottech/lighter-python/blob/5cf8b4812a270152f430791440482b21f433f2b5/lighter/models/perps_order_book_detail.py) models.
 An unavailable/failed/invalid/delayed public reference refuses before any write
-with `PROTECTIVE_AMEND_REFUSED`, `InvalidInput`, `NotSent` and refresh guidance.
+with `PROTECTIVE_AMEND_REFUSED`, `InvalidInput`, `NotSent`, the last read's reason
+and refresh guidance.
 The shared warning contract applies only with no write effects; post-cancel
 loss or uncertainty remains unchanged.
 
@@ -201,10 +206,52 @@ acknowledged write) keeps the existing outcome and wording rules: see `Request::
 A cancel id is a native order index or the client index a placement returned. A
 current row under the id wins, then a frame-fed UI cancel's pinned row. A client
 index's mapping resolves only to its native order's current row (or an unnamed
-placement); when that row is gone, the cancel is refused NotSent and open orders are
-re-read, as before TEAL-303. A lost copy kept after a snapshot is never consulted for a
-mapped id, so another order's copy under the same number cannot be signed. Only an id
-with no current row and no client mapping cancels through its lost copy.
+placement), or to that native order's own kept copy when a list dropped its row: a list
+without an order does not prove it gone (TEAL-1303). Another order's copy under the same
+number is never signed. A mapped id with neither is refused NotSent and open orders are
+re-read. An id with no current row and no client mapping cancels through its lost copy.
+
+## Cancelling several orders (TEAL-1303)
+
+Cancel by id, by symbol and everything built on them (cancel all, nuke, Auto SL, leftover
+TP/SL) go through `src/trading/cancel.rs`. Each order that may still exist gets its own
+cancel transaction. An id nothing here knows, a refused cancel or one left without an
+answer stops none of the others, and no cancel is ever sent twice after an unclear answer.
+
+A rate limit (HTTP 405/429 or code 23000) and a refusal of the account, API key, signature
+or permission do stop the rest: the next cancel would get the same answer. Orders not sent
+yet are NotSent. With up to 100 cancels in the command, the accepted ones keep waiting for their
+proof, also when the limit hits a `nextNonce` read between two cancels. Over 100, an unproven
+answer (HTTP 429) ends the command at once and the accepted ones are Unknown. After a rate limit,
+the proof reads run at most every two seconds. The refused cancel itself is Unknown on an HTTP
+429, which the engine never takes as proof that a write was refused.
+
+After an unanswered cancel the next one reads `nextNonce`, which may not count that cancel
+yet: Lighter's own Python SDK advises waiting 350 ms before it reads one for the same key. While
+the nonce read is not above the unanswered one's, it is read again, twice at most, 750 ms
+apart. If it still has not moved, the next cancel takes the same nonce, so at most one of
+the two runs and neither order is reported cancelled without proof.
+
+Only Lighter's codes 21600, 21709 and 21715 say that the order is not active. Any other
+refusal, "account not found" included, is a plain refusal that names the order.
+
+The `sendTx` ACK only queues the transaction, so each order's outcome comes from Lighter's
+own rows (`accountOrders` by client index, else `accountInactiveOrders`) or the private
+stream, for up to 10 seconds after the last send:
+
+- cancelled or expired: a success, even when part of it filled first. The stream's
+  `expired` is told apart from `filled`, which share `OrderStatus::Closed`.
+- filled: `ORDER_GONE`, "had already filled before the cancel".
+- not shown either way: Unknown, check your open orders and fills.
+- refused as not active but still listed open: Rejected, and it says so.
+- nothing known about any named order: nothing is sent, NotSent.
+
+The command succeeds only when every order is proven cancelled. Otherwise it fails with one
+element per order. It is Unknown only while one of them is; a mix of proven endings is a
+partial result without an outcome of its own. The one exception: after an unanswered cancel the
+engine keeps the whole command Unknown, even once its order is proven cancelled. Over 100 cancels in one command run as
+one plain sequence, because the engine lends at most 120 independent writes: there a lost
+answer still leaves the rest unsent, each reported as such.
 
 ## Stop-entry brackets (AGT-115)
 

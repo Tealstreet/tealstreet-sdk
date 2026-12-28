@@ -139,6 +139,14 @@ fn cancellation_keeps_routing_symbols_and_partial_errors_keep_real_ids() {
     )
     .unwrap();
     assert!(matches!(command, Command::CancelOrders { ids, .. } if ids == ["7"]));
+    let command = translate(
+        "cancelOrders",
+        &json!([[{"id":"7","symbol":"BTC-PERP"}], null, {"withoutStop": true}]),
+        1,
+        &safe_cex_engine::Capabilities::BASE,
+    )
+    .unwrap();
+    assert!(matches!(command, Command::CancelOrdersWithoutStop { ids, .. } if ids == ["7"]));
     let mut error = VenueError::new("lost").outcome(Outcome::Unknown);
     error.partial = Some(Box::new(Partial {
         order_ids: vec!["7".into()],

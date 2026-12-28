@@ -370,6 +370,10 @@ fn exchange(name: &str) -> Result<&'static Exchange, RoutingError> {
         .ok_or_else(|| RoutingError::UnknownExchange(name.into()))
 }
 
+/// HyroTrader's shared demo simulator, only for an account marked as the demo. It is
+/// not a testnet: `rest_base_url` never returns it, so nothing falls back to it.
+pub const HYROTRADER_DEMO_BASE_URL: &str = "https://sim-tealstreet.hyro.site";
+
 /// The venue's own REST base URL, which `resolve_routing_plan` takes as
 /// `base_url`. Copied from each venue crate's REST constant, with the registry's
 /// demo-as-testnet choices (OKX demo, Bybit demo) applied. A testnet account on a
@@ -403,7 +407,7 @@ pub fn rest_base_url(name: &str, testnet: bool) -> Result<&'static str, RoutingE
             "https://api-testnet.bybit.com",
         ),
         // Match the TS challenge default, never a Bybit or production-as-testnet fallback.
-        "hyrotrader" if !testnet => "https://sim-tealstreet.hyro.site",
+        "hyrotrader" if !testnet => "https://sim-bybit.hyro.trade",
         // The paper venue has no testnet; its address is compiled in like the venue's.
         // A hosted testnet flag refuses rather than naming the same account twice.
         "paper" if !testnet => "https://paper-tyo.tealstreet.io",

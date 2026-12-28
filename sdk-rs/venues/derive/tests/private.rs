@@ -747,13 +747,18 @@ fn a_complete_position_list_proves_a_missing_row_flat() {
 /// Exposure the table cannot show must not read as flat.
 #[test]
 fn a_list_with_a_row_the_table_cannot_show_is_not_complete() {
-    for odd in [
-        LONG.replace("ETH-PERP", "DOGE-PERP"),
-        LONG.replace("ETH-PERP", "ETH-20261225-2000-C")
-            .replace(r#""perp""#, r#""option""#),
-        LONG.replace(r#""amount":"0.5""#, r#""amount":"0""#),
+    for (odd, missing) in [
+        (LONG.replace("ETH-PERP", "DOGE-PERP"), "DOGE-PERP"),
+        (
+            LONG.replace("ETH-PERP", "ETH-20261225-2000-C")
+                .replace(r#""perp""#, r#""option""#),
+            "ETH-20261225-2000-C",
+        ),
+        (LONG.replace(r#""amount":"0.5""#, r#""amount":"0""#), ""),
     ] {
-        assert_eq!(held(&mut loaded(&odd)), (0, false), "{odd}");
+        let mut h = loaded(&odd);
+        assert_eq!(held(&mut h), (0, false), "{odd}");
+        assert_eq!(h.e.store().positions_complete_except().join(","), missing);
         assert_eq!(
             held(&mut loaded(&format!("{POSITION},{odd}"))),
             (1, false),

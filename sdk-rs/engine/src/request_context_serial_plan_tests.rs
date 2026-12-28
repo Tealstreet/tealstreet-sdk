@@ -116,6 +116,9 @@ mod serial_plans {
         /// A stopping venue fails the Plan with this note on the message.
         note: Option<&'static str>,
         partial_terminal: bool,
+        /// Calls the venue leases before its first write, so the rest go on after an unknown one.
+        independent: Option<usize>,
+        leased: Vec<Result<(), Error>>,
         on_refused: OnRefusedContinue,
         delay_ms: Option<u32>,
         retry_failed_reads: bool,
@@ -274,6 +277,10 @@ mod serial_plans {
         fn issue(&mut self, cx: &mut Cx<'_, Context>, call: SerialCall) {
             let plan = self.plan.clone().unwrap();
             let slot = self.slot.clone().unwrap();
+            if let Some(calls) = self.independent {
+                self.leased
+                    .push(cx.plan_independent_placements(&plan, calls, 120_000));
+            }
             let context = if self.narrowed_identity && call.operation == Operation::Mutation {
                 cx.plan_leg_context_with_intent(&plan, &slot, crate::classify::Intent::Place)
             } else {
@@ -353,7 +360,7 @@ mod serial_plans {
             let plan = self.plan.clone().unwrap();
             let slot = self.slot.clone().unwrap();
             if self.data >= self.total {
-                self.finish(cx, context, true);
+                self.finish(cx, context, self.independent.is_none());
                 return;
             }
             let next = self.next.pop_front().unwrap_or_else(mutation);
@@ -391,6 +398,9 @@ mod serial_plans {
     impl Venue for Serial {
         fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Context>, _: Option<&[String]>) {
             self.reconcile_times.push(cx.now);
+        }
+        fn independent_write_plans() -> bool {
+            true
         }
         type Pending = Context;
         fn start(&mut self, cx: &mut Cx<'_, Context>) {
@@ -551,7 +561,7 @@ mod serial_plans {
                     return;
                 }
             };
-            if stop {
+            if stop && self.independent.is_none() {
                 let slot = self.slot.clone().unwrap();
                 let before = Self::snapshot(cx);
                 let result = cx
@@ -562,6 +572,8 @@ mod serial_plans {
                     result,
                     Self::snapshot(cx) == before,
                 ));
+                self.leased
+                    .push(cx.plan_independent_placements(&plan, 2, 120_000));
                 self.terminal = Some(cx.fail_plan(&plan, "uncertain write"));
                 return;
             }
@@ -1006,6 +1018,54 @@ mod serial_plans {
             e.io.core.order_locks.uncertain("BTCUSD"),
             "the lock converts to the fence"
         );
+    }
+
+    #[test]
+    fn serial_22_a_placement_lease_lets_the_calls_behind_an_unknown_write_go_on() {
+        let mut e = engine(Serial {
+            total: 3,
+            independent: Some(3),
+            ..Default::default()
+        });
+        command(&mut e, 0., None);
+        admitted(&e);
+        let (actions, _) = drive(&mut e, 0., ["ok:a", "unknown", "ok:c"]);
+        assert_eq!(e.venue.leased, [Ok(()); 3]);
+        let error = failed(&actions).expect("one terminal after the last call");
+        assert_eq!(error.outcome, Some(crate::Outcome::Unknown));
+        assert_eq!(error.partial.unwrap().order_ids, ["a", "c"]);
+        assert!(prepared(&actions).is_none(), "the unknown write is never resent");
+    }
+
+    /// The lease is a placement's, bounded, and taken while nothing is uncertain.
+    #[test]
+    fn serial_22_the_placement_lease_is_refused_late_unbounded_or_to_another_command() {
+        let leased = |serial: Serial, body: &str| {
+            let mut e = engine(serial);
+            command(&mut e, 0., None);
+            drive(&mut e, 0., [body]);
+            e.venue.leased
+        };
+        let late = Serial {
+            total: 2,
+            ..Default::default()
+        };
+        assert_eq!(leased(late, "unknown"), [Err(Error::State)]);
+        for calls in [0, 121] {
+            let unbounded = Serial {
+                total: 1,
+                independent: Some(calls),
+                ..Default::default()
+            };
+            assert_eq!(leased(unbounded, "ok:a"), [Err(Error::Invalid)]);
+        }
+        let amend = Serial {
+            total: 1,
+            independent: Some(2),
+            narrowed_identity: true,
+            ..Default::default()
+        };
+        assert_eq!(leased(amend, "ok:a"), [Err(Error::Invalid)]);
     }
 
     #[test]

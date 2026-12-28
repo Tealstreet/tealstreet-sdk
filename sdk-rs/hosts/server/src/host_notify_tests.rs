@@ -105,7 +105,11 @@ fn ids_follow_the_contract_hash_and_are_deterministic() {
 
 #[test]
 fn a_draft_builds_a_v1_transition_and_labels_never_leave_the_box() {
-    let built = shutdown_warning(false, 1_795_103_600_000).build(&scope(), true, 1_795_100_000_000);
+    let [built, last] = WARNING_LEADS.map(|lead| {
+        shutdown_warning(false, 1_795_103_600_000, lead).build(&scope(), true, 1_795_100_000_000)
+    });
+    assert_ne!(built.meta.id, last.meta.id, "the second is no repeat");
+    assert_eq!(built.body, last.body, "a reader of one reads both");
     tealstreet_events::v1::BoxFrame::Events {
         events: vec![built.clone()],
     }

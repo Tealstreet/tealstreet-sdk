@@ -43,8 +43,13 @@ export const SECTION: {
   REQUEST_STATS: 35;
   ORDERS_READ_TOKEN: 36;
   OPTION_TICKERS: 37;
+  TICKER_RECEIPTS: 38;
+  POSITIONS_COMPLETE_EXCEPT: 39;
+  TICKER_REFERENCES: 40;
 };
 export const NONE: number;
+/** `wire::ticker_receipt_flag`: last is a trade print, and last itself was reported. */
+export const TICKER_RECEIPT: Readonly<{ LAST_IS_TRADE: 1; LAST_REPORTED: 2 }>;
 export const TICKER_FIELDS: readonly [
   'bid', 'ask', 'last', 'mark', 'index', 'percentage',
   'openInterest', 'fundingRate', 'fundingTime', 'volume', 'quoteVolume', 'midPrice',
@@ -63,6 +68,8 @@ export const ORDER_TRIGGER_WORD: {
   STOP_SCOPE_SHIFT: 17;
   STOP_SCOPE_MASK: 3;
   STOP_LOSS_ABSENT: 524288;
+  POSITION_SIDE_SHIFT: 20;
+  POSITION_SIDE_MASK: 3;
 };
 export const MARKET_FLAG: { ACTIVE: 1; INVERSE: 2; SPOT: 4; PERPETUAL: 8; EXPIRING: 16; READ_ONLY: 32; ISOLATED_ONLY: 64; REDUCE_ONLY_MARKET: 128 };
 export const QUANTITY_UNITS: readonly QuantityUnits[];
@@ -221,6 +228,8 @@ export type OrderTable = { count: number; market: Uint32Array; enums: Uint32Arra
   stopScope?(i: number): 'position' | 'standalone' | undefined;
   /** The venue's own row says the order has no stop-loss, as opposed to not saying (TEAL-963). */
   stopLossAbsent?(i: number): boolean;
+  /** The hedge leg the venue's own row names; undefined on a one-way or unknown row (TEAL-487). */
+  positionSide?(i: number): 'long' | 'short' | undefined;
   tpTriggerType?(i: number): OrderEnums['triggerType'];
   slTriggerType?(i: number): OrderEnums['triggerType'];
   symbol?(i: number): string | undefined;
@@ -331,6 +340,8 @@ export class Frame {
   }]> | undefined;
   messageHandlerStats(): MessageHandlerStatsTable | undefined;
   publicMessageHandlerStats(): MessageHandlerStatsTable | undefined;
+  /** Watched rows the venue delivered since the last frame, changed or not: [row, TICKER_RECEIPT flags]. */
+  tickerReceipts(): Uint32Array | undefined;
   tickerObservations(): Float64Array | undefined;
   books(): Generator<BookRows>;
   bookDeltas(): Generator<BookDeltaRows>;
@@ -354,7 +365,11 @@ export class Frame {
   managedOrders(state?: NativeSectionState): Readonly<Record<string, ManagedOrderOwnership>> | undefined;
   requestStats(): StoreData['requestStats'] | undefined;
   status(): Status | undefined;
+  /** The venue's names for the only symbols a STATUS without POSITIONS_COMPLETE misses; undefined proves nothing. */
+  positionsCompleteExcept(): string[] | undefined;
   capabilities(): EngineCapabilities | undefined;
+  /** The fields `capabilities()` read as not available because their number is newer than this reader. */
+  unknownCapabilities(): Array<{ field: string; value: number }>;
   settings(): SettingTable | undefined;
   fills(): FillRows | undefined;
 }
@@ -402,3 +417,6 @@ export class OrderRows<Row> {
     context?: unknown,
   ): Row[] | undefined;
 }
+
+/** The fields of a record received as JSON whose value this reader does not know and need not refuse. */
+export function unknownCapabilityFields(record: Partial<EngineCapabilities>): string[];
