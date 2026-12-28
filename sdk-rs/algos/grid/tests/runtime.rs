@@ -4,7 +4,7 @@
 
 mod support;
 
-use safe_cex_algo_grid::GridParams;
+use safe_cex_algo_grid::{GridParams, GridSide};
 use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome};
 use safe_cex_engine::model::{OrderSide, OrderType, TimeInForce};
 use serde_json::json;
@@ -713,6 +713,63 @@ async fn a_stop_under_the_minimum_covers_the_whole_position_only_while_that_is_t
         grid.sim.trader_adds(-5.0);
         wait(20_000).await;
         assert_eq!(grid.sim.live_stops(), [(0.3, true)]);
+    })
+    .await;
+}
+
+/// The venue checks its minimum when the stop fires. A long's stop sells and may fill 10%
+/// below its trigger; a short's buys, so its trigger is the least it can be worth.
+#[tokio::test(start_paused = true)]
+async fn a_stop_keeps_its_own_size_only_from_the_minimum_at_its_worst_fill() {
+    run(async {
+        for (side, slippage) in [(GridSide::Long, 0.9), (GridSide::Short, 1.0)] {
+            for (short_by, whole) in [(0.0, false), (0.001, true)] {
+                let long = side == GridSide::Long;
+                let grid = Grid::at(if long { 1_010.0 } else { 890.0 });
+                grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+                let start = grid.start_json(GridParams { side, ..params() });
+                grid.op("grid:start", start).unwrap();
+                wait(5).await;
+                let stop = grid.state()["stopPrice"].as_f64().unwrap();
+                let least = (10.0 / (stop * slippage) / 0.001).ceil() * 0.001;
+                let filled = least - short_by;
+                let level = grid.sim.level_at(if long { 1_000.0 } else { 900.0 });
+                grid.sim.execute(level, filled);
+                wait(1_000).await;
+                let stops = grid.sim.live_stops();
+                assert_eq!(stops.len(), 1, "{side:?} {filled}");
+                assert!((stops[0].0 - filled).abs() < 1e-9, "{stops:?}");
+                assert_eq!(stops[0].1, whole, "{side:?} {filled} at {stop}");
+            }
+        }
+    })
+    .await;
+}
+
+/// Each is under the minimum, so the trader must see what they add up to.
+#[tokio::test(start_paused = true)]
+async fn the_size_without_a_stop_is_the_total_over_all_levels() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.host.min_notional.set(500.0);
+        grid.start();
+        wait(3_000).await;
+        for (price, filled) in [(1_000.0, 0.3), (975.0, 0.2)] {
+            grid.sim.execute(grid.sim.level_at(price), filled);
+        }
+        wait(500).await;
+        assert_eq!(grid.state()["unprotectedSize"], 0.0);
+        grid.sim.trader_adds(5.0);
+        for (id, row) in grid.sim.open(Kind::Stop) {
+            if !row.waiting {
+                grid.sim.remove(id);
+            }
+        }
+        wait(60_000).await;
+        assert_eq!(grid.state()["inventory"], 0.5);
+        assert_eq!(grid.sim.live_stops(), []);
+        assert_eq!(grid.state()["unprotectedSize"], 0.5);
+        assert!(grid.sim.told("0.5 of the grid’s position has no stop"));
     })
     .await;
 }

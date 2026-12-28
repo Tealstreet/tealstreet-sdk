@@ -21,7 +21,9 @@ What the code settles where the contract leaves room:
 - **The stop price rounds towards the market**, so rounding never takes the loss at the
   stop past `max_loss`. Fees assume maker entries and a taker stop.
 - **The venue minimum is checked at the cheapest planned order**, closes and stops
-  included. No reduce-only exemption is assumed.
+  included. No reduce-only exemption is assumed. A long's stop is measured 10% below its
+  trigger, the slippage Hyperliquid allows when it fires. A short's can only be worth more.
+  An unknown minimum (0) refuses the start.
 - **On isolated margin the stop is checked against the outermost level filled alone**: a
   long's highest open, a short's lowest. That is the worst of any set of fills. No other
   level can be counted on to fill: a pause or a lost host cancels or strands it.
@@ -93,10 +95,11 @@ Known limits, for the build steps that follow:
   trader shares the position, though one stop for both could be large enough.
 
 A separate stop is sent with its own size (contract, section 12), so it never closes what the
-trader adds. One worth less than the venue minimum at the stop price could be accepted and then
-refused when it fires, so that one is sent for the whole position (`amount: 0`), and only while
+trader adds. One worth less than the venue minimum at the worst price it can fill at could be
+accepted and then refused when it fires, so that one is sent for the whole position (`amount: 0`), and only while
 the position is no larger than what the grid holds. Once it is larger, the grid cancels that
-stop and says how much has none. A stop for the whole position does not replace another one
+stop and says how much has none, over all levels. `unprotectedSize` in the state carries the
+same total. A stop for the whole position does not replace another one
 (live, 2026-12-28).
 
 A level's stop is normally named by the open orders. When they never show it, the level's
