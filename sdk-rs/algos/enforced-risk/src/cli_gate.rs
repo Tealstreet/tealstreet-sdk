@@ -2108,6 +2108,38 @@ mod tests {
     }
 
     #[test]
+    fn an_out_of_date_list_proves_no_size_zero_or_not() {
+        use crate::port::tests::{engine_market, engine_position};
+        let long = |held: Option<f64>, complete: bool, stale: bool| {
+            let mut store = AlgoStore {
+                venue: "bybit".into(),
+                ..AlgoStore::default()
+            };
+            store.markets.insert("S".into(), engine_market("S"));
+            store.positions.extend(held.map(|size| {
+                let mut position = engine_position("S", 60_000.0 * size);
+                position.contracts = size;
+                position
+            }));
+            store.loaded = Some(safe_cex_engine::model::Loaded {
+                positions: true,
+                positions_complete: complete,
+                positions_stale: stale,
+                ..Default::default()
+            });
+            let trade = crate::port::read_trade(&store, &StoreExtras::default(), "S");
+            proven_legs(&trade.expect("a listed market")).long
+        };
+        assert_eq!(long(Some(2.0), true, false), Some(2.0));
+        assert_eq!(long(Some(2.0), false, false), Some(2.0));
+        assert_eq!(long(None, true, false), Some(0.0));
+        assert_eq!(long(None, false, false), None);
+        // the engine keeps `positions_complete` through a stream gap
+        assert_eq!(long(Some(2.0), true, true), None);
+        assert_eq!(long(None, true, true), None);
+    }
+
+    #[test]
     fn running_algos_count_at_their_unsent_size() {
         let chase = |id: &str, twap_id: Option<&str>, stopped: bool| RunningChase {
             id: id.into(),
