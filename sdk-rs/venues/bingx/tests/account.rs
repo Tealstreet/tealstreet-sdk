@@ -4799,6 +4799,11 @@ fn completeness_review_zero_size_residual_value_is_not_flat() {
             .replace(r#""unrealizedProfit":"10""#, r#""unrealizedProfit":"20""#);
         h.respond(POSITIONS, 200, &row);
         assert!(!h.engine.store().positions_complete(), "{symbol}");
+        let missing = if symbol == "BTC-USDT" { "" } else { symbol };
+        assert_eq!(
+            h.engine.store().positions_complete_except().join(","),
+            missing
+        );
         if symbol == "BTC-USDT" {
             let position = &h.engine.store().positions()[0];
             assert_eq!((position.contracts, position.notional), (0.0, 20.0));

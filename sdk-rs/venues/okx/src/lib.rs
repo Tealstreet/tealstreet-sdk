@@ -1910,6 +1910,10 @@ impl Venue for Okx {
                     }
                 }
                 cx.store.set_markets(merged);
+                // A position on a market listed only now has no row yet.
+                if cx.store.positions_outlisted() {
+                    self.reread_positions(cx);
+                }
                 // A dropped market's last quote leaves with it.
                 if cx
                     .store

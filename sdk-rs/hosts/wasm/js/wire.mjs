@@ -42,6 +42,7 @@ export const SECTION = {
   ORDERS_READ_TOKEN: 36,
   OPTION_TICKERS: 37,
   TICKER_RECEIPTS: 38,
+  POSITIONS_COMPLETE_EXCEPT: 39,
 };
 
 export const NONE = 0xffffffff;
@@ -56,8 +57,8 @@ export const TICKER_RECEIPT = Object.freeze({ LAST_IS_TRADE: 1, LAST_REPORTED: 2
 
 const LEGACY_TICKER_FIELDS = TICKER_FIELDS.slice(0, 11);
 const REVISED_SECTIONS = new Set([SECTION.MARKETS, SECTION.TICKERS, SECTION.TICKER_DELTAS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.FILLS, SECTION.SETTINGS, SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
-// ORDERS_READ and VENUE_STATE are read leniently: another revision is absent, not a frame error.
-const KNOWN_SECTIONS = new Set(Object.values(SECTION).filter((kind) => kind !== SECTION.ORDERS_READ && kind !== SECTION.ORDERS_READ_TOKEN && kind !== SECTION.VENUE_STATE));
+// ORDERS_READ, POSITIONS_COMPLETE_EXCEPT and VENUE_STATE are read leniently: another revision is absent, not a frame error.
+const KNOWN_SECTIONS = new Set(Object.values(SECTION).filter((kind) => kind !== SECTION.ORDERS_READ && kind !== SECTION.ORDERS_READ_TOKEN && kind !== SECTION.POSITIONS_COMPLETE_EXCEPT && kind !== SECTION.VENUE_STATE));
 /** Native-store sections a negotiated client may receive as revision-2 patches (TEAL-406). */
 const DELTA_SECTIONS = new Set([SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
 export const NATIVE_DELTA_REVISION = 2;
@@ -178,6 +179,8 @@ export const positionEnums = (word) => ({
 let utf8 = typeof TextDecoder === 'function' ? new TextDecoder() : undefined;
 let nativeText;
 // Hermes uses a JS TextDecoder polyfill; short ASCII identities need no byte stream.
+// `MAX_POSITIONS_EXCEPT` in engine/src/store.rs.
+const MAX_POSITIONS_EXCEPT = 64;
 const SHORT_TEXT_LIMIT = 128;
 // Ids and keys repeat frame after frame (TEAL-391), so short text decodes once and is
 // reused only when its exact encoded bytes match. Each cache is bounded and, when
@@ -1277,6 +1280,25 @@ export class Frame {
       loaded, hedged: (flags & STATUS_FLAG.HEDGED) !== 0,
       latency: (flags & STATUS_FLAG.LATENCY_MEASURED) !== 0 || latency > 0 ? latency : null,
     };
+  }
+
+  /** The venue's names for the only symbols a STATUS without POSITIONS_COMPLETE misses; undefined proves nothing. */
+  positionsCompleteExcept() {
+    const section = this.first(SECTION.POSITIONS_COMPLETE_EXCEPT);
+    if (!section || section.revision !== 0 || section.length < 8) return undefined;
+    const count = this.view.getUint32(section.offset, true);
+    if (count === 0 || count > MAX_POSITIONS_EXCEPT || count > (section.length - 4) / 4) return undefined;
+    const names = [];
+    try {
+      for (let i = 0; i < count; i++) {
+        const name = this.string(this.view.getUint32(section.offset + 4 + i * 4, true));
+        if (!name) return undefined;
+        names.push(name);
+      }
+    } catch {
+      return undefined;
+    }
+    return names;
   }
 
   /** Per-market account settings, replacing any earlier table. */
