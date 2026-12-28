@@ -15,6 +15,7 @@ vi.mock('../auth', () => ({
 
 import { MemoryPreprocessStore } from '@tealstreet/cli-core';
 import { setEnforcedRiskPolicy } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
+import { priceGapMs } from '@tealstreet/script-api-core/src/order/spikeTriggers/priceAge';
 import { armSpikeRule, saveSpikeDraft } from '@tealstreet/script-api-core/src/order/spikeTriggers/rules';
 import { autoStopLeaseKey } from '../auto-stop/lease';
 import { __resetEnforcedRiskSettingsForTest, refreshEnforcedRiskSettings } from '../enforced-risk-settings';
@@ -64,7 +65,7 @@ const market = {
   contractSize: 1,
 };
 
-const fakeVenue = () => {
+const fakeVenue = (capabilities?: { fillHistory: boolean }) => {
   type Receipt = { symbol: string; last: number; lastIsTrade: boolean; lastReported: boolean };
   const listeners = new Set<() => void>();
   const receipts = new Set<(rows: Receipt[]) => void>();
@@ -98,6 +99,7 @@ const fakeVenue = () => {
   const placeOrder = vi.fn(async (_order: Record<string, unknown>) => ['o1']);
   const exchange = {
     name: 'bybit',
+    capabilities,
     store,
     emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
     placeOrder,
@@ -115,7 +117,7 @@ const fakeVenue = () => {
   };
 };
 
-const armedRule = () =>
+const armedRule = (count = 1) =>
   armSpikeRule(
     saveSpikeDraft(
       {
@@ -123,7 +125,12 @@ const armedRule = () =>
         symbol: 'BTCUSDT',
         trigger: { windowMs: 30_000, threshold: { kind: 'percent', value: 1 }, direction: 'either' },
         repeat: { mode: 'once' },
-        actions: [{ kind: 'close', percent: 50, side: 'any', execution: { style: 'market' } }],
+        actions: Array.from({ length: count }, () => ({
+          kind: 'close' as const,
+          percent: 50,
+          side: 'any' as const,
+          execution: { style: 'market' as const },
+        })),
       },
       accountKey,
       Date.now(),
@@ -151,8 +158,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-const run = async ({ holder = CLI, claim = 'landed', simulating = false } = {}) => {
-  const rule = armedRule();
+const run = async ({ holder = CLI, claim = 'landed', simulating = false, actions = 1, fillHistory = true } = {}) => {
+  const rule = armedRule(actions);
   const claims: { ruleId: string; host: string }[] = [];
   global.fetch = vi.fn(async (url: string, init?: RequestInit) => {
     if (url.endsWith('/claim')) {
@@ -178,7 +185,7 @@ const run = async ({ holder = CLI, claim = 'landed', simulating = false } = {}) 
     });
   }) as unknown as typeof fetch;
   await refreshEnforcedRiskSettings();
-  const venue = fakeVenue();
+  const venue = fakeVenue({ fillHistory });
   const printed: string[] = [];
   const print = (text: string) => void printed.push(text);
   const limits = new MemoryPreprocessStore();
@@ -228,10 +235,21 @@ describe('a spike rule in the CLI on the real engine', () => {
     ['another device has already claimed it', { claim: 'claimedElsewhere' }, 1],
     ['the browser runs the account', { holder: 'browser' }, 0],
     ['simulation is on', { simulating: true }, 0],
+    ['a rule with several actions is on an exchange that cannot confirm fills', { actions: 2, fillHistory: false }, 0],
   ])('sends nothing when %s', async (_name, over, expectedClaims) => {
     const { venue, claims, hold } = await run(over);
     await hold(98, 10);
     expect(claims).toHaveLength(expectedClaims);
     expect(venue.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('calls its price stalled when the order checks do', async () => {
+    const { printed } = await run();
+    const stalled = () => printed.filter((text) => text.includes('price')).length;
+    const last = priceGapMs(30_000) - 1_000;
+    await vi.advanceTimersByTimeAsync(last - 500);
+    expect(stalled()).toBe(0);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(stalled()).toBe(1);
   });
 });

@@ -489,6 +489,16 @@ const admittedAtSend = new WeakMap<PlaceOrderOpts, PlaceOrderOpts>();
 /** What went to the venue for an order `prepareCliOrder` returned: Auto SL may size it and attach a stop at the send. */
 export const cliOrderAsSent = (prepared: PlaceOrderOpts): PlaceOrderOpts => admittedAtSend.get(prepared) ?? prepared;
 
+const sendChecks = new WeakMap<PlaceOrderOpts, (sent: PlaceOrderOpts) => void>();
+
+/**
+ * Asks `check` of an order `prepareCliOrder` returned as it goes out: Auto SL's admission may take seconds, in which the
+ * price moves. A throw refuses the order and gives its reservation back.
+ */
+export const checkCliOrderAtSend = (prepared: PlaceOrderOpts, check: (sent: PlaceOrderOpts) => void): void => {
+  sendChecks.set(prepared, check);
+};
+
 /** A deferred send admitted now: the order to send and the reservation to settle (none when ungoverned). */
 const resolvePending = async (
   exchange: ExchangeLike,
@@ -497,6 +507,12 @@ const resolvePending = async (
 ): Promise<{ order: PlaceOrderOpts; pending: PendingSend | undefined }> => {
   if (!pending?.deferred) return { order, pending };
   const held = await admitAtSend(exchange, pending.deferred);
+  try {
+    sendChecks.get(order)?.(held?.sent ?? order);
+  } catch (error) {
+    if (held) settle(pendingOf(exchange, held), { error: { outcome: 'notSent' } }, false);
+    throw error;
+  }
   if (held) admittedAtSend.set(order, held.sent);
   return held ? { order: held.sent, pending: pendingOf(exchange, held) } : { order, pending: undefined };
 };

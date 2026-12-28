@@ -131,6 +131,7 @@ import {
   BaseExchange,
   CAPABILITY_METHODS,
   markBaseCapabilityFallback,
+  reduceOnlyMarket,
   summarizeSocketHealth,
   WORKER_FORWARDED_METHODS,
   WORKER_WRITE_METHODS,
@@ -452,6 +453,8 @@ const NUKE_FLAT_ROUNDS = 3;
 const NUKE_FLAT_SETTLE_MS = 2_000;
 /** The least wait after a close round before the read that can prove flat. */
 const NUKE_READ_SETTLE_MS = 500;
+/** How long a nuke waits for the read a held close is sized from. */
+const NUKE_HELD_READ_MS = 10_000;
 const NUKE_NOT_CONFIRMED = 'Nuke couldn’t confirm all positions were closed';
 const describeOpen = (positions: Pick<Position, 'symbol' | 'side' | 'contracts'>[]) =>
   positions.map((p) => `${p.symbol} ${p.side} ${p.contracts}`).join(', ');
@@ -4463,6 +4466,10 @@ export class RustEngineExchange extends BaseExchange {
     }
   };
 
+  /** A missing row means closed: the engine keeps `positionsComplete` through a stream gap, whose rows are old. */
+  private positionsProveAbsence = (): boolean =>
+    this.store.loaded.positionsComplete === true && this.store.loaded.positionsStale !== true;
+
   /** What still needs closing; a position that cannot be sized counts as open. */
   private positionsStillOpen = async (): Promise<Position[]> =>
     (await this.fetchPositions()).filter((position) => {
@@ -4490,16 +4497,18 @@ export class RustEngineExchange extends BaseExchange {
    */
   private closeUntilFlat = async (assertCurrent: () => void): Promise<void> => {
     const capabilities = await this.capabilitiesFor('nuke');
+    const held = capabilities.freshPositions ? (await this.fetchPositions()).filter(this.closeNeedsRead) : [];
     for (let round = 0; round < NUKE_FLAT_ROUNDS; round += 1) {
       assertCurrent();
-      const closed = await this.closeAllPositions(assertCurrent);
+      const first = round === 0 ? held : [];
+      const closed = await this.closeAllPositions(assertCurrent, new Set(first.map(({ symbol }) => symbol)));
       assertCurrent();
       if (closed || !capabilities.freshPositions)
         await this.settleAfterClose(capabilities.freshPositions, assertCurrent);
       assertCurrent();
       if (this.isDisposed) return;
       if (capabilities.freshPositions) {
-        const { skipped, open } = await this.freshNukeRead();
+        const { skipped, open } = await this.freshNukeRead(first);
         if (!open.length) {
           if (skipped.length) throw new Error(`${NUKE_NOT_CONFIRMED}: ${skipped.join(', ')} on no listed market`);
           return;
@@ -4510,7 +4519,7 @@ export class RustEngineExchange extends BaseExchange {
       }
       const left = await this.positionsStillOpen();
       if (!left.length) {
-        if (!this.store.loaded.positionsComplete) throw new Error(NUKE_NOT_CONFIRMED);
+        if (!this.positionsProveAbsence()) throw new Error(NUKE_NOT_CONFIRMED);
         return;
       }
       if (round === NUKE_FLAT_ROUNDS - 1)
@@ -4534,15 +4543,40 @@ export class RustEngineExchange extends BaseExchange {
     }
   };
 
-  private freshNukeRead = async (): Promise<FreshPositionsRead> => {
+  /**
+   * The rows are out of date and the market takes no reduce-only order: the close is a plain one, and past the
+   * position's size it opens the other side.
+   */
+  private closeNeedsRead = ({ symbol, contracts }: Position): boolean =>
+    contracts !== 0 &&
+    this.store.loaded.positionsStale === true &&
+    !reduceOnlyMarket(this.store.marketsBySymbol[symbol]);
+
+  /** `held` positions had no close sent: they wait for this read, no longer than its limit. */
+  private freshNukeRead = async (held: readonly Position[]): Promise<FreshPositionsRead> => {
+    let limit: ReturnType<typeof setTimeout> | undefined;
     try {
-      const read: unknown = await this.readPositions();
+      const reads: Promise<unknown>[] = [this.readPositions()];
+      if (held.length > 0)
+        reads.push(
+          new Promise((_, reject) => {
+            limit = setTimeout(() => reject(new Error('the exchange didn’t answer in time')), NUKE_HELD_READ_MS);
+          }),
+        );
+      const read: unknown = await Promise.race(reads);
       if (!isFreshPositionsRead(read)) throw new Error('unexpected positions read result');
       return read;
     } catch (error) {
+      if (held.length > 0) {
+        const symbols = held.map(({ symbol }) => symbol).join(', ');
+        const message = `${NUKE_NOT_CONFIRMED}: ${symbols} close: not sent, ${errorMessage(error)}`;
+        throw Object.assign(new Error(message), { cause: error });
+      }
       const left = await this.positionsStillOpen().catch(() => []);
       const named = left.length ? `These positions may still be open: ${describeOpen(left)}. ` : '';
       throw Object.assign(new Error(`${NUKE_NOT_CONFIRMED}: ${named}${errorMessage(error)}`), { cause: error });
+    } finally {
+      clearTimeout(limit);
     }
   };
 
@@ -4550,9 +4584,9 @@ export class RustEngineExchange extends BaseExchange {
    * Closes one position at a time so a failure names its symbol, as legacy, and
    * retries only a failed close whose position still shows open: a close that
    * succeeded behind a lagging store is never sent again. Every close is reduce-only.
-   * Resolves whether any close was attempted.
+   * Resolves whether any close was attempted. `held` symbols are left for a later round.
    */
-  private closeAllPositions = async (assertCurrent: () => void): Promise<boolean> => {
+  private closeAllPositions = async (assertCurrent: () => void, held: ReadonlySet<string>): Promise<boolean> => {
     let attempted = false;
     const unusable: { symbol: string; error: unknown }[] = [];
     let failures = new Map<string, { symbol: string; error: unknown }>();
@@ -4566,7 +4600,7 @@ export class RustEngineExchange extends BaseExchange {
       for (const position of positions) {
         assertCurrent();
         const key = `${position.symbol}:${position.side}`;
-        if (this.isDisposed || (attempt > 0 && !failedLast.has(key))) continue;
+        if (this.isDisposed || held.has(position.symbol) || (attempt > 0 && !failedLast.has(key))) continue;
         let order: PlaceOrderOpts | undefined;
         try {
           order = this.nukeCloseOrder(position);
@@ -4647,10 +4681,11 @@ export class RustEngineExchange extends BaseExchange {
       .filter((position) => position.contracts !== 0)
       .map((position) => position.symbol)
       .join(', ');
-    // Unloaded rows are not "none": the failure may be that they never loaded.
-    const list = (rows: string, loaded: boolean) => rows || (loaded ? 'none' : 'unknown, not loaded');
+    // Unloaded or out-of-date rows are not "none": the failure may be that they never loaded.
+    const { loaded } = this.store;
+    const list = (rows: string, proven: boolean) => rows || (proven ? 'none' : 'unknown, not loaded');
     this.log(
-      `Nuke incomplete. Open orders: ${list(orders, this.store.loaded.orders)}. Open positions: ${list(positions, this.store.loaded.positionsComplete === true)}.`,
+      `Nuke incomplete. Open orders: ${list(orders, loaded.orders && loaded.ordersStale !== true)}. Open positions: ${list(positions, this.positionsProveAbsence())}.`,
       LogSeverity.Error,
     );
   };

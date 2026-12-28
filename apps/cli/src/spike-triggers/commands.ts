@@ -99,6 +99,7 @@ const factsOf = (name: string, symbol: string, exchange: ExchangeLike | null | u
     stopsRestingEntries: attachesStopOnResting(venue, false),
     stopStartsWhenWhole: stopStartsOnlyWhenWhole(venue),
     publishesLastTrade: publishesLastTrade(venue),
+    provesFills: exchange?.capabilities?.fillHistory !== false,
     autoStopOn: Boolean(
       exchange &&
       market &&
@@ -140,10 +141,14 @@ const stateText = (rule: SpikeRule, firings: SpikeFirings, exchange: ExchangeLik
   const state = spikeRuleState(rule, firings, Date.now());
   if (state.kind === 'disarmed') return 'off';
   if (state.kind === 'fired') return `fired at ${timeOf(state.at)}`;
-  // an account not connected here is judged where it runs
   const problem = exchange && spikeArmProblem(rule, factsOf(rule.account, rule.symbol, exchange));
   if (problem && problem.kind !== 'symbol') return `not running. ${spikeProblemText(problem)}`;
-  return state.kind === 'coolingDown' ? `waiting until ${timeOf(state.until)} to fire again` : 'on';
+  // an account not connected here is judged where it runs
+  const unchecked =
+    !exchange && rule.actions.length > 1
+      ? `, unless its exchange can't confirm order fills: then it needs one rule per action (${rule.account} is not connected here to check)`
+      : '';
+  return `${state.kind === 'coolingDown' ? `waiting until ${timeOf(state.until)} to fire again` : 'on'}${unchecked}`;
 };
 
 const list = async (out: AutoStopPrinter, host: SpikeCommandHost): Promise<boolean> => {

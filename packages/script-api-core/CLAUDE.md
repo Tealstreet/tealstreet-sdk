@@ -68,7 +68,11 @@ there is still cut without saying so (`clamp` in `sdk-rs/algos/exec/src/placemen
 (`SpikeEngineHost`); this folder feeds it one account's prices, orders and settings and carries out its steps.
 A host supplies `SpikeOrders` (its own gated order path), a `SpikeElection`, the claim and firing calls and a
 translator. Never decide here whether a rule fires: `execute.ts` only reports what the venue proved, and an order
-with an unknown answer is reported `unknown`, never sent again.
+with an unknown answer is reported `unknown`, never sent again. A host that watches a chase's start or must not reload
+between a stop and its confirmation supplies `releaseChase` / `trackWrites`; `noteOutcome` tells it how far a firing got.
+`refusingUnproven` in `host.ts` is the one gate on what `engine.configure` gets: where `capabilities.fillHistory` is
+false, a rule with several actions never reaches the engine, however it was stored. `priceAge.ts` repeats the engine's
+stall limit for prices read outside it; `apps/cli`'s `session.wasm.test.ts` holds the two together.
 
 **Enforced risk mode's policy is here** (TEAL-452,
 `docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):
@@ -1050,7 +1054,11 @@ entries } }` names every entry the trader can cancel (working rows and
   it says where auto stop loss cannot move such a stop afterwards, and why
   (TEAL-1004): a host whose stop follows the order refuses an add that needs one
   moved there. A venue admitted to the first list goes on the second until its
-  rows are proven to move; the test beside them enforces it. Its
+  rows are proven to move; the test beside them enforces it.
+  `entryStopRefusedOn` (TEAL-1038) says which entries the engine refuses when
+  they carry a stop: hosts pass it as the book's `entryStopRefused`, and a
+  resting one refuses `restingNeedsStop` even with its own `attachedStop`.
+  `marketEntryStopLimit` bounds a market entry's; the host refuses past it. Its
   `placesRealStopWhileFlat` (design Q8) is false everywhere: no venue was
   shown to keep a real full-position stop while flat, so a stop placed while
   flat stays a planned stop. Each entry cites its mainnet evidence; an unknown

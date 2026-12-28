@@ -277,7 +277,8 @@ Three consequences worth knowing before debugging one:
   clamp all go untested. The trading fixtures use `binance`.
 - **The trader's own limits are functions, not command methods** (`openingGuards.ts`: health, fatfinger, budget), and
   so is starting a chase (`startCliChase.ts`), because the CLI's spike rules (TEAL-1316) send without a command. With
-  Auto SL on, an opening is sized and stopped only as it is sent: `cliOrderAsSent(prepared)` is what went out.
+  Auto SL on, an opening is sized and stopped only as it is sent: `cliOrderAsSent(prepared)` is what went out,
+  and `checkCliOrderAtSend(prepared, check)` asks a last check of it after that wait; a throw sends nothing.
 - **`swarm` maps with an `async` callback on purpose.** `prepareCliOrder`
   throws synchronously, and a synchronous throw inside `.map` would reject the
   whole batch — the opposite of the "a single bad slice doesn't stop the rest"
@@ -315,6 +316,9 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
   `book.ts` reads a coin the venue lists no row for as NaN (`lacksMarginRow`), never as the account total; the crate
   refuses all but an order that purely closes. With no currency listed, or a dollar one missing, the total still
   stands. A fixed max loss, or Auto SL's frozen one, never waits.
+- An opening whose stop the venue's engine would refuse (TEAL-1038) is refused by the crate, unreserved: a market one
+  past `venues::market_entry_stop_limit`, any resting one where `entry_stop_refused_on` says so. The host only passes
+  `maximumAmount`, which ApeX's limit needs.
 - **Callers must read `exchange.placeOrder` after preparing**: the first reservation (or deferred admission) installs
   `installCliEnforcedRiskSettlement` (`exchange.placeOrder(prepareCliOrder(...))` reads the callee first, so the
   first send would bypass the wrapper). A prepared order that will not be sent must be released with
