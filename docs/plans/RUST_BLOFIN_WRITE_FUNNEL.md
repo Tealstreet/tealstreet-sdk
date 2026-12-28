@@ -157,7 +157,8 @@ successful terminal.
     BloFin links order-locks, so `Satisfied(Cancel)` runs `fence_absent_orders`,
     which fences the symbol and queues a reconcile read (deferred while a
     placing scope is held). Today's plain-cancel "gone" does neither. The D-c
-    RED and the CALLERS entry pin both effects.
+    RED and the CALLERS entry pin both effects. Since TEAL-1279 a plain cancel only
+    queues the read; the fence stays for commands that also place or amend.
 - **D-d, progress abort.** A target that filled or closed between steps (Store
   observation) ends the job with `finish_plan_call` + `fail_plan` before the
   next delayed continuation. Pinned by a RED.
