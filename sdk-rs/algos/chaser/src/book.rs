@@ -130,6 +130,8 @@ fn amounts_in_lots(venue: &str) -> bool {
 /// How long a row may trail its cancel's answer (Phemex acks `Init`) before fills are read.
 const ROW_CLOSE_WAIT_MS: u64 = 1_000;
 const ROW_CLOSE_POLL_MS: u64 = 100;
+/// The most orders one message names; a long chase can hold hundreds.
+const UNREAD_ORDERS_NAMED: usize = 10;
 /// Fills are read from this long before the chase started, for clock skew.
 const FILLS_FROM_MARGIN_MS: f64 = 60_000.0;
 
@@ -140,7 +142,8 @@ pub struct Progress {
     pub stopped: bool,
     /// Finished: nothing of this chase is still working.
     pub ended: bool,
-    /// A placement or cancellation has not proved whether an order remains open.
+    /// A placement or cancellation has not proved whether an order remains open, or a finished
+    /// chase could not read how much of one filled: its remaining size must not be placed.
     pub order_may_be_open: bool,
 }
 
@@ -1138,10 +1141,16 @@ impl ChaserBook {
                 }
                 if fill_tracked {
                     let ever = chase.ever();
-                    for fill in change.fills.iter().filter(|fill| {
-                        ever.contains(&fill.order_id) && fill.symbol == chase.options.symbol
-                    }) {
-                        chase.add_fill_amount(&fill.order_id, fill.id.as_deref(), fill.amount);
+                    for fill in change
+                        .fills
+                        .iter()
+                        .filter(|fill| fill.symbol == chase.options.symbol)
+                    {
+                        if ever.contains(&fill.order_id) {
+                            chase.add_fill_amount(&fill.order_id, fill.id.as_deref(), fill.amount);
+                        } else {
+                            chase.hold_early_fill(&fill.order_id, fill.id.as_deref(), fill.amount);
+                        }
                     }
                 }
                 if change.positions || change.resync {
@@ -1150,7 +1159,8 @@ impl ChaserBook {
                         chase.verify_fills.set(true);
                     }
                 }
-                if change.orders {
+                // Fills that already completed the chase keep their reason: a filled order's row goes too.
+                if change.orders && !chase.is_stopped() {
                     book.adopt_venue_ids(&chase, chase.current());
                     book.apply_replaced_fills(&chase);
                     if chase.placements() != placements {
@@ -1508,19 +1518,23 @@ impl ChaserBook {
                     for (id, amount) in filled {
                         chase.set_filled_amount(&id, amount);
                     }
+                    chase.note_fills_read(&ids);
                     if chase.is_stopped() {
                         return Ok(());
                     }
                 }
                 Err(error) => {
-                    let message = format!(
-                        "Chaser reconciliation failed after cancellation; stopped before replacement: {error}"
-                    );
-                    chase.mark_complete("Failed to reconcile fills after cancellation");
-                    // Its cancel succeeded: a second one could only read as a failure.
-                    chase.take_current();
-                    self.error(&message);
-                    return Ok(());
+                    // Fill updates that arrived meanwhile can prove what the read could not.
+                    let unread = self.unproven(chase, &ids);
+                    if chase.is_stopped() || !unread.is_empty() {
+                        // Its cancel succeeded: a second one could only read as a failure.
+                        chase.take_current();
+                        if !chase.is_stopped() {
+                            chase.mark_complete("Failed to reconcile fills after cancellation");
+                            self.tell_fills_unread(chase, &unread, &error);
+                        }
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -1542,8 +1556,58 @@ impl ChaserBook {
         chase: &Chase,
         ids: &[String],
     ) -> Result<Vec<(String, f64)>, String> {
-        self.bounded_fills_read(|| self.read_filled_quantities(chase, ids))
-            .await
+        if !self.fill_tracked() {
+            return self
+                .bounded_fills_read(|| self.read_filled_quantities(chase, ids))
+                .await;
+        }
+        // An order its fill updates already cover has nothing left to look up.
+        let unproven = self.unproven(chase, ids);
+        let mut filled = if unproven.is_empty() {
+            Vec::new()
+        } else {
+            self.bounded_fills_read(|| self.read_filled_quantities(chase, &unproven))
+                .await?
+        };
+        filled.extend(
+            ids.iter()
+                .filter(|id| !unproven.contains(id))
+                .map(|id| (id.clone(), chase.filled_by(id))),
+        );
+        Ok(filled)
+    }
+
+    /// The orders whose own fills do not add up to their full size.
+    fn unproven(&self, chase: &Chase, ids: &[String]) -> Vec<String> {
+        let step = self.amount_step(chase);
+        ids.iter()
+            .filter(|id| !chase.fully_filled(id, step))
+            .cloned()
+            .collect()
+    }
+
+    /// Names the orders whose fill stays unknown. Nothing is placed after this; told once.
+    fn tell_fills_unread(&self, chase: &Chase, ids: &[String], error: &str) {
+        if !chase.claim_fills_unread() {
+            return;
+        }
+        let mut named: Vec<String> = ids
+            .iter()
+            .rev()
+            .take(UNREAD_ORDERS_NAMED)
+            .map(|id| match chase.filled_by(id) {
+                filled if filled > 0.0 => format!("{id} (at least {filled} filled)"),
+                _ => id.clone(),
+            })
+            .collect();
+        if ids.len() > named.len() {
+            named.push(format!("{} more", ids.len() - named.len()));
+        }
+        self.error(&format!(
+            "Chaser for {} stopped, and nothing more was placed: its fills could not be read for order {}: {error}. Check Positions and Open Orders",
+            chase.options.symbol,
+            named.join(", ")
+        ));
     }
 
     /// One answer inside `ANSWER_BOUND_MS`. The order is already cancelled, so a
@@ -1618,27 +1682,35 @@ impl ChaserBook {
         ids: &[String],
     ) -> Result<Vec<(String, f64)>, VenueError> {
         let mut filled = Vec::new();
-        for id in ids {
+        // Hyperliquid answers for every order at once; elsewhere it is one read an order.
+        let together = self.store().venue == "hyperliquid";
+        let asks: Vec<&[String]> = ids
+            .chunks(if together { ids.len().max(1) } else { 1 })
+            .collect();
+        for asked in asks {
             let query = Query::Fills {
                 symbol: Some(chase.options.symbol.clone()),
-                order_id: Some(id.clone()),
+                order_id: Some(asked.join(",")),
                 from_ms: (!cancel_answer_hides_fills(&self.store().venue))
                     .then_some(chase.started_ms - FILLS_FROM_MARGIN_MS),
                 to_ms: None,
-                limit: Some(1000),
+                // Hyperliquid would silently keep only the newest 500 rows under a limit.
+                limit: (!together).then_some(1000),
             };
             let result = self
                 .command(|command| Command::Query { command, query })
                 .await?;
             let rows: Vec<Execution> = serde_json::from_str(&result)
                 .map_err(|error| VenueError::new(error.to_string()))?;
-            let total = rows
-                .iter()
-                .filter(|row| &row.order_id == id)
-                .map(|row| row.qty)
-                .sum::<f64>()
-                / self.base_per_placement_unit(chase);
-            filled.push((id.clone(), total));
+            let unit = self.base_per_placement_unit(chase);
+            for id in asked {
+                let total: f64 = rows
+                    .iter()
+                    .filter(|row| &row.order_id == id)
+                    .map(|row| row.qty)
+                    .sum();
+                filled.push((id.clone(), total / unit));
+            }
         }
         Ok(filled)
     }
@@ -2165,6 +2237,10 @@ impl ChaserBook {
                 format!("order {id} is no longer open, its fills unread"),
             ),
         };
+        if matches!(end, Settled::FillsUnread) {
+            // The completion's own failed read has nothing to add about it.
+            chase.claim_fills_unread();
+        }
         self.warn(&message);
         chase.note_outcome_told();
         outcome
@@ -2222,6 +2298,7 @@ impl ChaserBook {
         }
         // A fill during the final cancel, or a row gone from the store, shows only at the venue.
         let mut reconciled = false;
+        let mut fills_unread = false;
         if !ids.is_empty() && chase.remaining() > 0.0 {
             let read = if self.fill_tracked() {
                 self.filled_quantities(chase, &ids).await
@@ -2235,10 +2312,21 @@ impl ChaserBook {
                     }
                     reconciled = true;
                 }
-                Err(error) => self.log(chase, &format!("final fills read failed: {error}")),
+                Err(error) => {
+                    self.log(chase, &format!("final fills read failed: {error}"));
+                    if self.fill_tracked() && chase.remaining() > 0.0 {
+                        let mut unread = self.unproven(chase, &ids);
+                        unread.retain(|id| !chase.fills_read(id));
+                        if !unread.is_empty() {
+                            fills_unread = true;
+                            self.tell_fills_unread(chase, &unread, &error);
+                        }
+                    }
+                }
             }
         }
-        let filled = if reconciled && self.fill_tracked() {
+        // A position that grew is no proof that this chase's own orders filled.
+        let filled = if (reconciled || fills_unread) && self.fill_tracked() {
             chase.filled_size()
         } else {
             chase.filled_size().max(self.position_fill(chase))
@@ -2287,7 +2375,7 @@ impl ChaserBook {
                 remaining_size: chase.remaining(),
                 stopped: true,
                 ended: true,
-                order_may_be_open: chase.order_may_be_open(),
+                order_may_be_open: chase.order_may_be_open() || fills_unread,
             },
         ));
     }

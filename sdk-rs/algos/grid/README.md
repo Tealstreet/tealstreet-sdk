@@ -1,11 +1,17 @@
-# Dynamic grid planning
+# Dynamic grid
 
-`safe-cex-algo-grid` holds the pure half of the Strategy Bots grid: level prices, the
-equal level size, the one stop price, re-anchoring and what each order answer means. It
-sends no orders and reads no clock, socket or store. The runtime over `AccountPort` is a
-later build step and must act on these answers rather than decide again.
+`safe-cex-algo-grid` is the Strategy Bots grid. The contract is
+`docs/plans/STRATEGY_BOTS_PHASE0_CONTRACT_v1.md` in tealstreet-next. **No host registers it
+yet**, so no user can start one, and it has only run against a simulated exchange.
 
-The contract is `docs/plans/STRATEGY_BOTS_PHASE0_CONTRACT_v1.md` in tealstreet-next.
+- `plan`, `reanchor` and `outcome` are pure: level prices, the equal level size, the one
+  stop price, re-anchoring and what each order answer means.
+- `book` holds one grid. Every event goes in, `step` says what to send, and it acts on
+  `outcome`'s answers rather than deciding again. It has no clock, socket or store.
+- `factory` runs the books over one account's `AccountPort` and is the only part that sends.
+
+## Planning
+
 What the code settles where the contract leaves room:
 
 - **Both ends of the range hold an opening level**, so the outermost close sits one
@@ -43,8 +49,56 @@ What the code settles where the contract leaves room:
 - **A removed stop is a normal cancel only when its level has ended** (`stop_gone`; lead,
   2026-12-22). Flat is not enough, and an unknown level counts as resting.
 
-Refusals that need the account's live state (an open position, another algo on the
-symbol, an unproven venue) belong to the runtime.
+## Running
+
+- **Levels open one at a time**, nearest the market first. The next waits until the last
+  one's stop is confirmed, so at most one level is ever without a proven stop.
+- **A level's stop is confirmed by the `attached` list of the level's own client-ID look-up**
+  (Hyperliquid README, "Client IDs"): same price, same size and an ID of its own. A stop row
+  that only looks right is never adopted. The list proves the stop was placed, so once the
+  level has ended the stop itself is read too.
+- **A level whose placement answer was lost expects a stop as soon as a look-up finds it**,
+  before its fill is booked.
+- **A stop for the whole position comes back with its client ID, not an order ID**
+  (Hyperliquid README, "Cancel by client ID"), so it is read for the real one. No fill would
+  match it otherwise. There Hyperliquid closes whatever the position is, not the size sent,
+  so its fill is booked up to everything the grid holds. If it is never found it still
+  counts as cover, and does not keep a stopping grid alive.
+- **A placement or a look-up has `ANSWER_MS` to answer**, then it counts as unknown and is
+  looked up. The engine's own wait only refuses a command that starts late.
+- **A stop's fill is shared across levels**, because it can close more than its own.
+- **Every answered cancel is followed by a read of the order.** The engine answers "already
+  ended" as a success, so the answer alone hides a fill.
+- **A close is the smallest of what is wanted, what the grid holds and the live position**,
+  rounded down to whole lots, so it can never take a lot that is not there.
+- **While fills may be missing** (a reconnect), only protection is placed, and the loss
+  check waits: the venue's stops are the protection until every order is read.
+- **A position that does not match pauses the grid** after 5 s and a fresh read. The grid
+  does not guess whose it is.
+- **In a loss close the market order goes out first**, in the same step as the cancels. The
+  stops go only once every level has ended and a fresh positions read shows the account flat.
+- **A stop whose look-ups ran out does not keep a stopping grid alive.** The grid ends and
+  tells the user to check. An unsettled level does keep it: `grid:stop` again reads it again.
+- **An automatic pause can be resumed by the user.** A resume reads every order again first.
+
+Known limits, for the build steps that follow:
+
+- A grid lives only in memory. Saving and restoring one, and `grid:plan`, are step 4.
+- `max_loss` can change only while the grid is paused and holds nothing (lead, 2026-12-28).
+- The factory has no shutdown. Step 4 needs one before a host registers it, or a dispose
+  leaves the levels resting.
+- A leftover fill below the venue minimum has no closing order. Its stop stays.
+- One-way positions only, which is all Hyperliquid has.
+- Whether a separate stop sent as a position-wide one replaces a position stop the user
+  placed is UNPROVEN (contract, section 12). Hyperliquid's `wires` decides on that form, not
+  the grid. If it can, step 4 sends the stop with a size.
+- On Hyperliquid a level that fills before the open orders were ever listed never shows its
+  stop. The grid then warns and pauses, though the stop is probably there.
+
+`tests/runtime.rs` has a case for each row of the contract's section 7. `tests/soak.rs`
+runs random markets and faults; `GRID_SOAK_SEED=<n>` replays one.
+
+## Origin
 
 This is written from the contract, not ported from Hummingbot, whose planner changes the
 number of levels to make them fit. A later port keeps its copyright notice and adds a

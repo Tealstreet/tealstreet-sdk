@@ -299,7 +299,10 @@ so a later frame for the unchanged order never adopts the refused price or ALO.
 **Client IDs.** `orderStatus` by cloid answered with the *cancelled* original after an
 accepted modify, while the new oid held the cloid. So nothing after a modify is read
 by cloid. Every check is keyed by oid, and a client-ID lookup is answered from the
-held successor. HL also accepts a cloid already on a live order, which would leave
+held successor. The answer also carries `attached`: the TP/SL orders last listed under
+that entry's `children`, each with its ID, client ID, trigger price and size. A waiting stop
+has no row of its own and its client ID is minted here, so this is how an algo finds it. It
+says the stop was placed, not that it is still there. HL also accepts a cloid already on a live order, which would leave
 two live orders sharing it. So a caller client ID is held, account-wide, by a stored
 order or by the record of a sent placement, and a placement carrying a held or
 queued cloid is refused `notSent` (TEAL-48). The check runs when the placement is
@@ -568,6 +571,23 @@ normal. Left normal, it waited out the amend's bound and refused it unsent, and 
 queued behind it waited that long. A place or cancel never reads `/info` and never waits on
 the budget. The SDK leaves a failed lookup to its caller, because that caller owns the
 unknown outcome.
+
+**A chase's fills read goes ahead of routine re-reads (TEAL-1311).** Before a chase places again,
+and when it ends, it reads the fills of the orders it cancelled, for at most 16 s. That read used
+to be bulk, behind every order re-read. A fills query with an `order_id` and a `from_ms` above 0
+is now `ReadPriority::Settlement`: ahead of routine account reads, behind the critical ones, and
+it always leaves 20 weight free so a stop's own check fits beside it. In the shared budget it is
+`Reconciliation`, so with many accounts on one egress it still takes its turn with their re-reads.
+`order_id` may name several orders joined by commas, answered by one read. This read is all or
+nothing: a list cut off at the venue's limit, or a failed later page, fails the query, where
+caller history keeps its partial rows and the `history.incomplete` notice.
+
+**A fill re-reads only its own exchange's orders (TEAL-1311).** Re-reading the main exchange and
+ten builder exchanges costs 220 weight, 13 s of the allowance, and an account that kept filling
+asked for it about once a second. `schedule_dex_orders` reads one exchange and owes one read of
+every exchange within 60 s (`CENSUS_AFTER_MS`), which corrects an update missed elsewhere.
+A reconnect and an unconfirmed write still re-read every exchange at once.
+
 The SDK has no active-account signal. Active-account-first scheduling would need
 a caller-supplied hint; no such hint is introduced here.
 

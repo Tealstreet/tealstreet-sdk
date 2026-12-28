@@ -8,6 +8,8 @@ use safe_cex_venue_bingx::{Options, spot::BingxSpot};
 use serde_json::{Value, json};
 #[path = "spot/parity.rs"]
 mod parity;
+#[path = "spot/silence.rs"]
+mod silence;
 
 const NOW: f64 = 1_702_720_824_000.;
 const MARKETS: &str = include_str!("fixtures/spot/markets.json");
