@@ -86,7 +86,7 @@ print a `--tealstreet-*` flag.
 **Release:** `BRAND=disrupt yarn release:patch` pushes `disrupt-cli-vX.Y.Z`.
 `cli-release.yml` derives brand, binary name and repo from the tag prefix and
 skips the npm and Homebrew steps for anything but tealstreet; the Windows smoke
-job skips disrupt tags because its install path is npm. Both brands share
+workflow only tests npm's version, so it never covers disrupt. Both brands share
 `package.json`'s version. The release step publishes with
 `DISRUPT_CLI_RELEASE_TOKEN` for disrupt and `TEALSTREET_CLI_RELEASE_TOKEN`
 for tealstreet: the latter is scoped to the Tealstreet org and 403s on
@@ -110,7 +110,7 @@ compiled binary. They do not prove live routing or authenticated connectivity.
 - **`tealstreet update` replaces the Windows binary by RENAME, in `src/windows-update.ts`.** Windows locks a running `.exe` — it cannot be overwritten or deleted, but it can be renamed and the open handle follows. Hence stage beside, rename current to `.old`, rename the download into place, delete `.old` on the next launch (`cleanupStaleUpdate()`, called from `index.ts` right after `interceptConsole()`). **The rollback in `swapInPlace` is the load-bearing part**: if the second rename fails and the first is not undone, the user is left with no `tealstreet.exe` at all. `windows-update.test.ts` pins that, and it fails without the rollback. A stale `.old` is also cleared before the swap, because Windows `rename` does not overwrite and one leftover would otherwise break every future update.
 - **`detectInstallMethod()`'s probes must not use shell-specific syntax.** They carried `2>/dev/null`, a POSIX redirect that `cmd.exe` reads as a path under a non-existent `/dev`, so both probes threw on Windows and detection fell through to `binary`. Use `stdio: 'pipe'`.
 
-**Windows install paths are smoke-tested; the REPL is not.** `.github/workflows/cli-windows-smoke.yml` runs on a GitHub-hosted `windows-latest` runner after each release — npm install, `--version`, `--help`, `account list`, plus a direct `.exe` download — so the install path is no longer unverified. It is a separate workflow from `cli-release.yml` on purpose: every other job here is `[self-hosted, tealstreet]`, and a hosted-runner outage must not fail a release that already published.
+**Windows install paths are smoke-tested; the REPL is not.** `.github/workflows/cli-windows-smoke.yml` in the public `Tealstreet/tealstreet-sdk` repo runs on a GitHub-hosted `windows-latest` runner: npm install, `--version`, `--help`, `account list`, a direct `.exe` download and the self-update. It checks npm's latest version once a day and skips one that already passed, so a new release is tested within a day; dispatch the workflow with a version to test it at once. It is separate from `cli-release.yml` on purpose: a hosted-runner outage must not fail a release that already published. Its npm install retries only `ETARGET`, for six minutes, because npm's version endpoint can show a release before its install metadata does; `cli-windows-smoke-tests.yml` tests that retry offline.
 
 **The REPL's rendering is still unverified.** It drives DECSTBM scroll regions, a top alert bar and a bottom footer over Node `readline`. That should be fine under Windows Terminal / PowerShell 7 (ConPTY) and is expected to render badly in legacy `cmd.exe`. Nobody has run it — there is no Windows machine on the team and CI has no Windows job, so a `--version` smoke test is the most that can be automated. Treat a Windows REPL bug report as plausible rather than surprising.
 
@@ -479,8 +479,9 @@ The CLI HOSTS the crate's `SpikeEngineHost` through the host shared with the web
 - **Orders take the typed command's path** (`orders.ts`): `prepareCliOrder`, `openingGuards`, `startCliChase`, the
   audit log. A deferred Auto SL opening is sized as it is sent, so the size told to the engine is `cliOrderAsSent`.
   `fatFingerCeiling` (USD, synced) is asked before the send and again after Auto SL's wait (`checkCliOrderAtSend`), at
-  the size and price of that moment; a market order whose price stalled (`priceAge.ts`) is refused. A rule's close
-  skips the TradFi preflight (`prepareRuleClose`); a typed close does not. No order id back is audited `sent, not confirmed`.
+  the size and price of that moment. A market opening whose price stalled (`priceAge.ts`) is refused at both, limit on
+  or off. A rule's close skips the TradFi preflight (`prepareRuleClose`); a typed close does not. No order id back is
+  audited `sent, not confirmed`.
 - **Simulation is standing `off`**: every send is refused `notSent`, and so is every cancel except of a rule's own limit.
   Stopping a chase still works.
 - **On exit** `stopAutoStop()` stops the hosts, then `spikeOrdersEnded()` waits up to 5 s for their cancels and chases

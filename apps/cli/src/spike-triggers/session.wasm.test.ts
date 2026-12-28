@@ -65,7 +65,7 @@ const market = {
   contractSize: 1,
 };
 
-const fakeVenue = (capabilities?: { fillHistory: boolean }) => {
+const fakeVenue = (engineCapabilities: { fillHistory: boolean }) => {
   type Receipt = { symbol: string; last: number; lastIsTrade: boolean; lastReported: boolean };
   const listeners = new Set<() => void>();
   const receipts = new Set<(rows: Receipt[]) => void>();
@@ -99,7 +99,7 @@ const fakeVenue = (capabilities?: { fillHistory: boolean }) => {
   const placeOrder = vi.fn(async (_order: Record<string, unknown>) => ['o1']);
   const exchange = {
     name: 'bybit',
-    capabilities,
+    engineCapabilities,
     store,
     emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
     placeOrder,
