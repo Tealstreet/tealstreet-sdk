@@ -4,9 +4,8 @@ import type { SpikeAction, SpikeActionResult, SpikeCancelStep, SpikeSendStep } f
 import type { SpikeText } from './text';
 
 import { OrderSide, OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
-import { isRestingEntryLeg } from '../attachedLegs';
+import { closeOrdersLeftBy } from '../attachedLegs';
 import { nativeAmountRules } from '../nativeAmountRules';
-import { isStopLikeOrderType } from '../orderPricing';
 import { nativePositionSize } from '../positionSizing';
 import { createFilledPartStop, stopStartsOnlyWhenWhole } from './filledPartStop';
 import { awaitCancelSettled, readOrderFills } from './settle';
@@ -76,18 +75,6 @@ const nativeFilled = (fills: readonly Execution[], market: Market): number => {
   const contractSize = market.contractSize || 1;
   return fills.reduce((sum, { qty, price }) => sum + (market.isInverse ? qty * price : qty) / contractSize, 0);
 };
-
-/** The side's own reduce-only orders a full close leaves behind; an entry's attached legs are not among them. */
-const closeOrdersLeftBy = (orders: readonly Order[], symbol: string, closeSide: `${OrderSide}`): Order[] =>
-  orders.filter(
-    (order) =>
-      order.symbol === symbol &&
-      order.side === closeSide &&
-      order.status === OrderStatus.Open &&
-      order.type !== OrderType.Market &&
-      (isStopLikeOrderType(order.type) || order.reduceOnly || order.close) &&
-      !isRestingEntryLeg(order, orders),
-  );
 
 type RestingLimit = SpikeSent & { readonly action: SpikeAction };
 

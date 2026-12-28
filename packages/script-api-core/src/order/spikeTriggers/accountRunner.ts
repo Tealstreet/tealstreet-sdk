@@ -110,7 +110,10 @@ export const runSpikeAccount = ({
   const run = async () => {
     try {
       const { engine, deps } = await start();
-      if (stopped) return engine.free();
+      if (stopped) {
+        deps.election.release();
+        return engine.free();
+      }
       const startedAt = performance.now();
       host = createSpikeHost({
         ...deps,

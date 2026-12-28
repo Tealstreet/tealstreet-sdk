@@ -38,9 +38,10 @@ const setup = (load?: () => Promise<never>, venue = 'bybit') => {
   const reportFailure = vi.fn();
   const unlisten = vi.fn();
   const streamTrades = vi.fn(() => unlisten);
+  const election = { read: () => 'holder', leadsBrowser: () => true, noteFrame: vi.fn(), release: vi.fn() };
   const deps = {
     createExecutor: () => ({ send: vi.fn(), cancel: vi.fn(), dispose: vi.fn() }),
-    election: { read: () => 'holder', leadsBrowser: () => true, noteFrame: vi.fn(), release: vi.fn() },
+    election,
     readSettings: () => ({ rules: [armSpikeRule(spikeRule(), 1_000)], current: true, revision: 1 }),
     positionsCurrent: () => true,
     requestSettingsRead: vi.fn(),
@@ -65,6 +66,7 @@ const setup = (load?: () => Promise<never>, venue = 'bybit') => {
     calls,
     state,
     free,
+    election,
     store,
     exchange,
     unlisten,
@@ -172,4 +174,5 @@ it('stops for good, also while its engine is still loading', async () => {
   await flush();
   expect(loading.calls).toEqual([]);
   expect(loading.free).toHaveBeenCalledTimes(1);
+  expect(loading.election.release).toHaveBeenCalledTimes(1);
 });

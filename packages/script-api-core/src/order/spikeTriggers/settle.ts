@@ -4,13 +4,13 @@ import type { Execution, Order } from '@tealstreet/safe-cex/src/types';
 import { OrderStatus } from '@tealstreet/safe-cex/src/types';
 
 /** The venue gets this long to show the cancel before we stop waiting. */
-const CANCEL_CONFIRM_WINDOW_MS = 10_000;
+export const CANCEL_CONFIRM_WINDOW_MS = 10_000;
 /** Watched at least this long past the ack, so a venue's own terminal update can replace the ack's row. */
-const CANCEL_SETTLE_MS = 3_000;
+export const CANCEL_SETTLE_MS = 3_000;
 /** When the source is asked to re-read the symbol's orders, measured from the ack. */
 const REFRESH_ASKS_MS = [0, 3_000] as const;
 /** One fill read; past it the fill is unproven. */
-const FILL_READ_DEADLINE_MS = 10_000;
+export const FILL_READ_DEADLINE_MS = 10_000;
 const LOOK_EVERY_MS = 250;
 /** One snapshot without the order can race a fill; two distinct ones are the chaser's own rule. */
 const ABSENT_SNAPSHOTS_TO_CONFIRM = 2;
