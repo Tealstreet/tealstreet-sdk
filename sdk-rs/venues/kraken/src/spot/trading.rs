@@ -165,31 +165,12 @@ impl KrakenSpot {
         let mut steps = VecDeque::new();
         for o in orders {
             steps.push_back(self.prepare(cx, o)?);
-            // A zero leg means "none", matching the TS truthiness check.
-            let stop_loss = o.stop_loss.filter(|p| *p != 0.);
-            let take_profit = o.take_profit.filter(|p| *p != 0.);
-            if stop_loss.is_some() || take_profit.is_some() {
-                if o.kind != OrderType::Limit {
-                    return Err(
-                        "Kraken Spot does not support take-profit/stop-loss legs on a market entry; use a limit entry or place TP/SL separately"
-                            .into(),
-                    );
-                }
-                for (kind, price) in [
-                    (OrderType::StopLoss, stop_loss),
-                    (OrderType::TakeProfit, take_profit),
-                ] {
-                    if let Some(price) = price {
-                        let mut child = o.clone();
-                        child.kind = kind;
-                        child.side = o.side.opposite();
-                        child.price = Some(price);
-                        child.time_in_force = None;
-                        child.stop_loss = None;
-                        child.take_profit = None;
-                        steps.push_back(self.prepare(cx, &child)?);
-                    }
-                }
+            // The engine has already refused a limit with legs (`refuses_resting_entry_legs`).
+            if o.has_attached_legs() {
+                return Err(
+                    "Kraken Spot does not support take-profit/stop-loss legs on a market entry; place TP/SL separately"
+                        .into(),
+                );
             }
         }
         Ok(steps)

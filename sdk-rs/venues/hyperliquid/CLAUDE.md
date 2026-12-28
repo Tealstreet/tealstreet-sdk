@@ -73,6 +73,9 @@ In tests `support::reply` answers both reads; opt out with `answer_listing_by_ha
 lost placement, and an opening amend's approval read, are critical and slot-free. Under many
 accounts' reconciliation debt a normal or bulk read is never admitted. Do not move them back to
 normal or bulk. See the README beside background issuance.
+A whole-stop move's cancel carries no amend sizing deadline and its listing read is a fence read;
+an unsent cancel says the old stop was not cancelled (keeping "may still be open" for NX). README "A whole-position stop moves by placing
+the new one first".
 
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.md`.

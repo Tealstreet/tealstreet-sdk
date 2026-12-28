@@ -25,11 +25,11 @@ use crate::landed_fills::LandedFills;
 use crate::port::{StoreExtras, TradeRead, read_trade};
 use crate::reservations::{
     NewReservation, ReservationBaseline, ReservationLeg, ReservationLegPositions, Reservations,
-    RestingOptions, absorb_fills, confirm_landed, no_reservations, open_fill_journal,
-    reserve_resting_entries, reserve_send, with_reservations,
+    RestingOptions, absorb_fills, confirm_landed, no_reservations, on_trade, open_fill_journal,
+    reserve_resting_entries, reserve_send, with_reservations, without_sends,
 };
 use crate::settings::{
-    AccountPolicy, EnforcedPolicy, ModeSettings, PlannedStops, planned_stop_for,
+    AccountPolicy, EnforcedPolicy, MaxLoss, ModeSettings, PlannedStops, planned_stop_for,
     resolve_enforced_risk_account,
 };
 use crate::types::{
@@ -250,8 +250,19 @@ pub mod messages {
         )
     }
 
+    /// Follows a refusal or a sizing that a held order (`cli_ledger::hold_unlisted`) caused.
+    pub fn counts_held(symbol: &str) -> String {
+        format!(
+            " This counts a {symbol} order that disappeared while the connection was down and may have filled, until the exchange shows your {symbol} position or confirms there is none."
+        )
+    }
+
     pub fn not_sent(message: &str) -> String {
         format!("Not sent. {message}")
+    }
+
+    pub fn account_not_loaded() -> String {
+        "Not sent. The account’s data is not loaded yet.".into()
     }
 
     pub fn account_unknown() -> String {
@@ -349,6 +360,22 @@ impl<'a> CliScene<'a> {
 pub struct CliLedger<'a> {
     pub state: Option<&'a Reservations>,
     pub sent_brackets: PerSide,
+    /// The send ids `cli_ledger::hold_unlisted` keeps counted: an answer they caused says so.
+    pub held: &'a [String],
+}
+
+impl CliLedger<'_> {
+    /// The ledger without what is held on the trade; `None` when nothing is.
+    fn unheld(&self, account: &str, symbol: &str) -> Option<Reservations> {
+        let state = self.state?;
+        let held: Vec<String> = state
+            .sends
+            .iter()
+            .filter(|r| on_trade(account, symbol, *r) && self.held.contains(&r.send_id))
+            .map(|r| r.send_id.clone())
+            .collect();
+        (!held.is_empty()).then(|| without_sends(state, &held, false))
+    }
 }
 
 /// A governed order's account, policy and the planned stops its settings read carries.
@@ -426,10 +453,26 @@ fn native_minimum_of(trade: &TradeRead, exchange_name: &str) -> f64 {
     }
 }
 
-fn is_hedged(book: &Book) -> bool {
-    book.positions
-        .iter()
-        .any(|p| p.position_mode == Some(PositionMode::Hedged))
+/// TS (web): isHedgedTrade. Whether the symbol trades in hedge mode: the one rule for the leg an order is held on and
+/// the leg its fill is booked on, which must agree or the order counts again beside itself (TEAL-1266). A flat account
+/// may list no row, so what the ledger holds answers next, then the account-wide report, which a one-way row outranks.
+pub fn is_hedged_trade(
+    positions: &[Position],
+    symbol: &str,
+    state: &Reservations,
+    account_hedged: bool,
+) -> bool {
+    let mut rows = positions.iter().filter(|p| p.symbol == symbol).peekable();
+    let listed = rows.peek().is_some();
+    if rows.any(|p| p.position_mode == Some(PositionMode::Hedged)) {
+        return true;
+    }
+    let sends = state.sends.iter().map(|r| (&r.symbol, r.leg));
+    let journals = state.journals.iter().map(|j| (&j.symbol, j.leg));
+    match sends.chain(journals).find(|(held, _)| *held == symbol) {
+        Some((_, leg)) => leg != ReservationLeg::Net,
+        None => !listed && account_hedged,
+    }
 }
 
 fn algo_entry(side: OrderSide, id: &str, price: f64, native_size: f64) -> WorkingEntry {
@@ -576,7 +619,11 @@ pub fn build_cli_enforced_risk_book(
 }
 
 /// TS: legPositions. The trade's native size per leg; `None` where a row's size cannot be read.
-pub fn leg_positions(positions: &[Position], symbol: &str, market: &Market) -> LegPositions {
+pub fn leg_positions(
+    positions: &[Position],
+    symbol: &str,
+    market: &Market,
+) -> ReservationLegPositions {
     let rows: Vec<&Position> = positions.iter().filter(|p| p.symbol == symbol).collect();
     let size_of = |side: PositionSide| {
         let mut total = 0.0;
@@ -587,31 +634,20 @@ pub fn leg_positions(positions: &[Position], symbol: &str, market: &Market) -> L
     };
     let long = size_of(PositionSide::Long);
     let short = size_of(PositionSide::Short);
-    LegPositions {
-        hedged: rows
-            .iter()
-            .any(|p| p.position_mode == Some(PositionMode::Hedged)),
-        legs: ReservationLegPositions {
-            long,
-            short,
-            net: long.zip(short).map(|(long, short)| long - short),
-        },
+    ReservationLegPositions {
+        long,
+        short,
+        net: long.zip(short).map(|(long, short)| long - short),
     }
 }
 
-/// What `legPositions` answers.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LegPositions {
-    pub hedged: bool,
-    pub legs: ReservationLegPositions,
-}
-
-/// TS: provenLegs. The legs the store proves: `None` before a table, and for a leg missing from a
-/// list that may be incomplete.
+/// TS: provenLegs. The legs the store proves: `None` before a table, on one a stream gap may have
+/// outdated (TEAL-1180), and for a leg missing from a list that may be incomplete.
 pub(crate) fn proven_legs(trade: &TradeRead) -> ReservationLegPositions {
-    let legs = leg_positions(&trade.positions, &trade.market.symbol, &trade.market).legs;
+    let legs = leg_positions(&trade.positions, &trade.market.symbol, &trade.market);
+    let listed = trade.positions_loaded && !trade.positions_stale;
     let proven = |size: Option<f64>| {
-        size.filter(|size| trade.positions_loaded && (*size != 0.0 || trade.positions_complete))
+        size.filter(|size| listed && (*size != 0.0 || trade.positions_complete))
     };
     ReservationLegPositions {
         long: proven(legs.long),
@@ -748,7 +784,7 @@ fn reserved_book(
         sent_brackets,
         extra_entries,
     );
-    let hedged = is_hedged(&base);
+    let hedged = is_hedged_trade(&trade.positions, symbol, state, trade.account_hedged);
     let options = RestingOptions { at, hedged };
     let listed = with_unlisted(&base, landed.map_or_else(Vec::new, |l| l.unlisted(symbol)));
     let mut state = reserve_resting_entries(state, &listed, account, symbol, &options);
@@ -863,6 +899,33 @@ fn position_side(side: OrderSide) -> PositionSide {
     }
 }
 
+/// Whether the side's max loss is a share of a balance still to be read (web's `openingWaitsForData`).
+/// A fixed max loss, or one frozen for the open trade, never waits.
+fn needs_unread_balance(book: &Book, side: PositionSide) -> bool {
+    let frozen = book.frozen_max_loss.and_then(|frozen| match side {
+        PositionSide::Long => frozen.long,
+        PositionSide::Short => frozen.short,
+    });
+    !book.adjusted_balance.is_finite()
+        && !frozen.is_some_and(positive)
+        && matches!(
+            &book.policy,
+            AccountPolicy::Enforced(EnforcedPolicy {
+                max_loss: MaxLoss::PercentOfAdjustedBalance { .. },
+                ..
+            })
+        )
+}
+
+/// TS: waitsForBalance. Whether an outcome rests on that unread balance: all but an order that only closes.
+fn waits_for_balance(book: &Book, side: PositionSide, outcome: &Outcome) -> bool {
+    needs_unread_balance(book, side)
+        && match outcome {
+            Outcome::NotSent(_) => true,
+            Outcome::Sent(sent) => sent.capped || sent.sends.iter().any(|part| !part.reduce_only),
+        }
+}
+
 /// What a gate decided, with the ledger as its read left it (`None` where it never read the book).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gated<T> {
@@ -922,7 +985,46 @@ pub struct AlgoStarted {
 /// `scene` is `None` while the market is not listed. With `twap_send_id`, an admitted TWAP holds a
 /// reservation under it until its manager shows it; `at` is the host clock. With `auto_stop` (the
 /// maintainer's state, and the symbol's rows) a side Auto SL runs is priced at its frozen max loss, as a direct order is.
+///
+/// Where orders held through a lost connection are why it is refused or smaller, the answer says so.
 pub fn cli_algo_start(
+    scene: Option<&CliScene>,
+    host: Option<&CliHost>,
+    ledger: &CliLedger,
+    input: &CliAlgoStartInput,
+    twap_send_id: Option<&str>,
+    auto_stop: Option<(&AutoStopState, &[HostPosition])>,
+    at: f64,
+) -> Gated<AlgoStarted> {
+    let decide = |ledger: &CliLedger| {
+        decide_algo_start(scene, host, ledger, input, twap_send_id, auto_stop, at)
+    };
+    let mut gated = decide(ledger);
+    let (sent, text) = match &mut gated.outcome.start {
+        AlgoStart::Refused(message) => (0.0, message),
+        AlgoStart::Start {
+            native_size,
+            report: Some(report),
+        } => (*native_size, report),
+        AlgoStart::Start { report: None, .. } => return gated,
+    };
+    let unheld = host
+        .and_then(|host| host.account.as_deref())
+        .and_then(|account| ledger.unheld(account, &input.symbol));
+    if let Some(state) = unheld {
+        let without = decide(&CliLedger {
+            state: Some(&state),
+            ..*ledger
+        });
+        if matches!(without.outcome.start, AlgoStart::Start { native_size, .. } if native_size > sent)
+        {
+            text.push_str(&messages::counts_held(&input.symbol));
+        }
+    }
+    gated
+}
+
+fn decide_algo_start(
     scene: Option<&CliScene>,
     host: Option<&CliHost>,
     ledger: &CliLedger,
@@ -1100,7 +1202,11 @@ fn algo_decision(
         }
     };
     let mut decision_book = algo_book.clone();
-    let mut outcome = match enforce_opening_risk(&decision_book, &candidate, GateMode::Cap) {
+    let first = enforce_opening_risk(&decision_book, &candidate, GateMode::Cap);
+    if waits_for_balance(book, side, &first) {
+        return Err(messages::account_not_loaded());
+    }
+    let mut outcome = match first {
         Outcome::Sent(sent) => sent,
         Outcome::NotSent(refused) => return Err(refuse_algo(&refused)),
     };
@@ -1406,7 +1512,63 @@ pub struct AutoStopHost<'a> {
 /// `send_id`, in one step. Under Auto SL (`auto_stop` active for the side) the decision is the web
 /// gate's (`decideEnforcedRiskOpening`): the order is sized against the auto stop, and carries no
 /// stop of its own unless the trader set one.
+///
+/// Where orders held through a lost connection are why it is refused or smaller, the answer says so.
 pub fn admit_cli_order(
+    scene: &CliScene,
+    host: Option<&CliHost>,
+    ledger: &CliLedger,
+    order: &CliOrder,
+    send_id: &str,
+    mut auto_stop: Option<&mut AutoStopHost>,
+    at: f64,
+) -> Gated<Admission> {
+    let mut gated = decide_cli_order(
+        scene,
+        host,
+        ledger,
+        order,
+        send_id,
+        auto_stop.as_deref_mut(),
+        at,
+    );
+    let (sent, text) = match &mut gated.outcome {
+        Admission::Refused(message) => (0.0, message),
+        Admission::Admitted(Admitted {
+            amount,
+            sizing: Some(sizing),
+            ..
+        }) => (*amount, &mut sizing.reason),
+        _ => return gated,
+    };
+    let symbol = scene.trade.market.symbol.as_str();
+    let unheld = host
+        .and_then(|host| host.account.as_deref())
+        .and_then(|account| ledger.unheld(account, symbol));
+    if let Some(state) = unheld {
+        let ledger = CliLedger {
+            state: Some(&state),
+            ..*ledger
+        };
+        // only a question: it must leave Auto SL's record as the real decision left it
+        let mut kept = auto_stop.as_ref().map(|auto| auto.state.clone());
+        let mut asked = auto_stop
+            .zip(kept.as_mut())
+            .map(|(auto, state)| AutoStopHost {
+                state,
+                positions: auto.positions,
+                now: auto.now,
+                stops_stay: auto.stops_stay,
+            });
+        let without = decide_cli_order(scene, host, &ledger, order, send_id, asked.as_mut(), at);
+        if matches!(&without.outcome, Admission::Admitted(admitted) if admitted.amount > sent) {
+            text.push_str(&messages::counts_held(symbol));
+        }
+    }
+    gated
+}
+
+fn decide_cli_order(
     scene: &CliScene,
     host: Option<&CliHost>,
     ledger: &CliLedger,
@@ -1514,7 +1676,11 @@ fn order_decision(
             position_side: None,
             attached_stop: None,
         };
-        let outcome = match enforce_opening_risk(&decision_book, &candidate, GateMode::Cap) {
+        let outcome = enforce_opening_risk(&decision_book, &candidate, GateMode::Cap);
+        if waits_for_balance(book, side, &outcome) {
+            return Err(messages::account_not_loaded());
+        }
+        let outcome = match outcome {
             Outcome::Sent(sent) => sent,
             Outcome::NotSent(refused) => return Err(refusal_text(&refused.message)),
         };
@@ -1603,7 +1769,11 @@ fn auto_order_decision(
         auto.positions,
         auto.now,
     );
+    let side = position_side(order.side);
     let (outcome, admitted, auto_stop, auto_sized) = match decided {
+        OpeningDecision::Refuse { .. } if needs_unread_balance(&frozen, side) => {
+            return Err(messages::account_not_loaded());
+        }
         OpeningDecision::Refuse { message, .. } => return Err(message.text),
         OpeningDecision::Decision {
             outcome,
@@ -1613,6 +1783,11 @@ fn auto_order_decision(
             ..
         } => (outcome, candidate, auto_stop, auto_sized),
     };
+    if waits_for_balance(&frozen, side, &outcome)
+        || (auto_sized && needs_unread_balance(&frozen, side))
+    {
+        return Err(messages::account_not_loaded());
+    }
     let outcome = if own_stop_under_auto {
         auto_stop_worded(outcome)
     } else {
