@@ -64,7 +64,8 @@ What the code settles where the contract leaves room:
   (live, 2026-12-28). So each part fill gets a separate stop at once, before any cancel of
   the remainder, and the next level waits for it. Once the level is full and its own stop is
   read as live, the separate ones are cancelled. Until then they can add up to more than the
-  position: such a stop closes the position and opens nothing (live for longs, 2026-12-28).
+  position: such a stop closes the position and opens nothing (live, 2026-12-28, for
+  longs only; shorts are not measured).
 - **A level whose placement answer was lost expects a stop as soon as a look-up finds it**,
   before its fill is booked.
 - **A stop for the whole position comes back with its client ID, not an order ID**

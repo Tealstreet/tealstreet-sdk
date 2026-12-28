@@ -1005,6 +1005,9 @@ async fn a_partly_filled_level_gets_its_own_stop_before_it_is_cancelled() {
         grid.sim.writes.borrow_mut().clear();
         grid.sim.execute(grid.sim.level_at(1_000.0), 0.4);
         wait(5).await;
+        let sent = |what: &str| grid.sim.writes.borrow().iter().any(|(_, w)| w == what);
+        assert!(sent("Stop"), "at the fill, not at the pause");
+        assert!(!sent("cancel Level"));
         grid.op("grid:pause", json!({"id": "g"})).unwrap();
         wait(3_000).await;
         let writes = grid.sim.writes.borrow().clone();
@@ -1119,6 +1122,30 @@ async fn a_part_filled_level_waits_for_its_separate_stop_but_not_for_ever() {
             };
             assert_eq!(grid.state()["unprotectedSize"], bare);
             assert_eq!(grid.sim.live_stops(), stops);
+            assert!(grid.sim.told("Your position may have no stop"));
+            status(&grid, "paused", "stopUnconfirmed");
+        }
+    })
+    .await;
+}
+
+/// Its own stop is still listed, but does nothing for a part fill.
+#[tokio::test(start_paused = true)]
+async fn a_part_filled_level_that_may_still_be_open_after_a_failed_stop_is_shown() {
+    run(async {
+        for refused in [true, false] {
+            let grid = resting().await;
+            if refused {
+                grid.sim.fail(Kind::Stop, [rejected()]);
+            }
+            grid.sim.execute(grid.sim.level_at(1_000.0), 0.4);
+            wait(5).await;
+            grid.sim
+                .fail_cancel(Kind::Level, vec![CancelFault::Lose; 5]);
+            grid.op("grid:pause", json!({"id": "g"})).unwrap();
+            wait(3_000).await;
+            let told = "The level at 1000 may still be open with no stop";
+            assert_eq!(grid.sim.told(told), refused);
         }
     })
     .await;

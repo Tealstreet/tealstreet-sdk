@@ -1,6 +1,7 @@
 //! A simulated exchange behind the account port. It behaves as Hyperliquid was seen to in
-//! the step 1 runs: a level's stop waits with it, goes with an unfilled level, and every
-//! reduce-only order goes when the position does. Nothing here reaches a network.
+//! the live runs: a level's own stop is listed with it, does nothing until it has filled
+//! completely and goes with a cancelled remainder, and every reduce-only order goes when the
+//! position does. Nothing here reaches a network.
 
 #![allow(dead_code)] // each test file uses its own part of it
 
@@ -360,13 +361,10 @@ impl Sim {
         {
             let rows = self.rows.borrow();
             let mut store = self.store.borrow_mut();
-            // A level's own stop is listed from the level's first fill, though it cannot fire yet.
+            // A level's own stop is listed from placement, though it cannot fire yet.
             store.orders = rows
                 .iter()
-                .filter(|(_, row)| {
-                    let begun = |id| rows[&id].filled > 0.0;
-                    row.open && (!row.waiting || row.parent.is_some_and(begun))
-                })
+                .filter(|(_, row)| row.open)
                 .map(|(id, row)| order(*id, row))
                 .collect();
             store.positions = position(self.position.get()).into_iter().collect();

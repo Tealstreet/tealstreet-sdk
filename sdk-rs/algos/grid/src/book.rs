@@ -911,7 +911,9 @@ impl GridBook {
         let closing = self.closing();
         match role {
             Role::Open(index) => {
-                let has_stop = self.attached_live(index);
+                // After a part fill whose separate stop failed, its own stop still does nothing.
+                let has_stop =
+                    self.attached_live(index) && (self.full(index) || !self.stop_given_up(index));
                 match level_cancel(CancelOutcome::Unconfirmed, closing, has_stop) {
                     CancelAction::Pause(why) => {
                         self.halt(why, "We couldn’t confirm that a level was cancelled".into())
@@ -1332,6 +1334,12 @@ impl GridBook {
         }
     }
 
+    /// A separate stop was refused, or could not be confirmed.
+    fn stop_given_up(&self, index: usize) -> bool {
+        let level = &self.levels[index];
+        level.stop_failed.is_some() || level.stops.iter().any(|key| self.orders[key].is_lost())
+    }
+
     /// The level's opening order has traded its whole amount.
     fn full(&self, index: usize) -> bool {
         let level = &self.levels[index];
@@ -1741,13 +1749,13 @@ impl GridBook {
         }
         // The filled part gets its separate stop first. A loss close does not wait for it, nor
         // does a level whose own stop is gone, since filling on would only add to the risk.
-        if !self.closing() && !self.attached_gone(index) && self.held(index) != Some(0.0) {
+        if !self.closing()
+            && !self.attached_gone(index)
+            && !self.full(index)
+            && self.held(index) != Some(0.0)
+        {
             let bare = self.bare(index);
-            let given_up = self.levels[index].stop_failed.is_some()
-                || self.levels[index]
-                    .stops
-                    .iter()
-                    .any(|key| self.orders[key].is_lost());
+            let given_up = self.stop_given_up(index);
             if self.cannot_stop(bare) {
                 self.tell_bare(index);
             } else if bare != Some(0.0) && !given_up {
