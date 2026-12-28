@@ -7,6 +7,15 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4828 Paradex ceiling from CI's measurement
+
+CI measured Paradex at 446d4c6e, 89 B over its cap. The new cap is rule 17: plus the 10240 B reserve, rounded up to a KiB.
+The same run measured combined at 23023113 B, and every other family passed under its cap.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| paradex | [2672729](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52201860652/job/161433541307) | 2672640 | 2683904 | 11175 |
+
 ## 2026-12-28 — #4828 combined, BingX and WEEX ceilings
 
 CI measured the combined module at da8588ab, 523 B over its cap and 11400 B over #4789's measurement. #4728 has since
