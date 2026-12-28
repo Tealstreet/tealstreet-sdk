@@ -3,10 +3,13 @@
 //! authoritative venue state (`accountOrders`, or a failed `tx`) proves it.
 //! A plain limit modify is proven by its transaction alone (AGT-77).
 use super::*;
+use safe_cex_engine::ErrorCause;
 use safe_cex_engine::request_context::{PendingPlacement, Scope};
 
 /// Ten seconds bounds the proof; past it the outcome is reported Unknown.
 pub(super) const PROOF_BOUND_MS: u32 = 10_000;
+/// A read that hangs must not use up the bound: the next one may answer.
+const PROOF_READ_MS: u32 = 4_000;
 const POLL_MS: [f64; 5] = [250.0, 500.0, 1_000.0, 1_500.0, 2_000.0];
 /// `accountOrders` accepts at most 20 client order indexes per read.
 const ROWS_PER_READ: usize = 20;
@@ -214,6 +217,10 @@ struct TxReply {
 
 /// Refused through the engine's one reduce-only reason, not the words below.
 const REDUCE_ONLY_STATUS: &str = "canceled-reduce-only";
+/// Lighter's words for a reduce-only order with nothing on that side to reduce.
+const NOTHING_TO_REDUCE: &str = "invalid reduce only direction";
+/// Its words for an edit of an order that has already filled or been cancelled.
+const ORDER_ENDED: &str = "invalid order index";
 /// Keeps its words below, which then end with the engine's post-only reason.
 const POST_ONLY_STATUS: &str = "canceled-post-only";
 /// Native order statuses that refuse an order before it ever rests or fills.
@@ -298,8 +305,9 @@ pub(crate) fn leg_decision(
 }
 /// A refused placement in the user's words.
 fn refused(native: &str) -> VenueError {
-    if native == REDUCE_ONLY_STATUS {
-        return VenueError::reduce_only_refused(native);
+    if matches!(native, REDUCE_ONLY_STATUS | NOTHING_TO_REDUCE) {
+        return VenueError::reduce_only_refused(native)
+            .cause_code(ErrorCause::ReduceOnlyNoPosition);
     }
     let message = format!(
         "Lighter did not place the order: {}",
@@ -327,18 +335,54 @@ struct EventInfo {
     #[serde(default)]
     reason: Option<String>,
 }
+/// Lighter's words for an action its transaction could not carry out, from `ae`: plain text, or a
+/// JSON text with a code. `ae` is empty when the action worked.
+fn action_error(ae: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Coded {
+        #[serde(default)]
+        code: Option<Number>,
+        #[serde(default)]
+        message: String,
+    }
+    let text = match serde_json::from_str::<Coded>(ae) {
+        Ok(coded) if !coded.message.is_empty() => coded.message,
+        Ok(coded) => format!(
+            "Lighter code {}",
+            coded.code?.integer().filter(|c| *c != 0)?
+        ),
+        Err(_) => ae.trim().to_owned(),
+    };
+    (!text.is_empty()).then(|| bounded(&text))
+}
+fn event_info(reply: &TxReply) -> Option<EventInfo> {
+    serde_json::from_str(&reply.event_info).ok()
+}
+/// Why an executed transaction did nothing. Lighter lists no order for it, so this is the only
+/// answer there is: a stop with no position to close, or an edit of an order that has ended.
+fn undone_reason(reply: &TxReply) -> Option<String> {
+    action_error(&event_info(reply)?.ae?)
+}
 /// A failed transaction's bounded native text; `event_info` has no schema.
 fn tx_reason(reply: &TxReply) -> String {
-    let text = serde_json::from_str::<EventInfo>(&reply.event_info)
-        .ok()
+    let text = event_info(reply)
         .and_then(|info| {
-            [info.ae, info.error, info.err, info.message, info.reason]
-                .into_iter()
-                .flatten()
-                .find(|text| !text.is_empty())
+            [
+                info.ae.as_deref().and_then(action_error),
+                info.error,
+                info.err,
+                info.message,
+                info.reason,
+            ]
+            .into_iter()
+            .flatten()
+            .find(|text| !text.is_empty())
         })
         .or_else(|| (!reply.message.is_empty()).then(|| reply.message.clone()))
         .unwrap_or_else(|| "transaction failed".into());
+    bounded(&text)
+}
+fn bounded(text: &str) -> String {
     let mut end = text.len().min(REASON_BYTES);
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -426,7 +470,7 @@ impl Lighter {
             Policy {
                 operation: Operation::Read,
                 credential,
-                timeout_ms: 20_000,
+                timeout_ms: PROOF_READ_MS,
                 pacing: None,
                 retry: RetryPolicy::Never,
             },
@@ -558,16 +602,22 @@ impl Lighter {
                 let reply = serde_json::from_str::<TxReply>(response.body)
                     .ok()
                     .filter(|r| ok && r.code.as_ref().and_then(Number::integer) == Some(200));
-                match reply.as_ref().and_then(|r| r.status.as_ref()?.integer()) {
-                    Some(0) => {
+                let undone = reply.as_ref().and_then(undone_reason);
+                let status = reply.as_ref().and_then(|r| r.status.as_ref()?.integer());
+                match (status, undone) {
+                    // It took its nonce, so the next write keeps the one after it.
+                    (Some(status), Some(reason)) if executed(status) => {
+                        proof.verdicts.insert(id, Verdict::Refused(reason));
+                    }
+                    (Some(0), _) => {
                         let reason = tx_reason(reply.as_ref().unwrap());
                         proof.verdicts.insert(id, Verdict::Refused(reason));
                         // A failed tx may not consume its nonce; the next write
                         // reads the venue's own (AGT-77).
                         self.trading.next_nonce.invalidate();
                     }
-                    // A placement's executed tx can still cancel its order; a modify's cannot.
-                    Some(status) if proof.modify && executed(status) => {
+                    // A placement's executed tx can still cancel its order; a modify's has moved it.
+                    (Some(status), _) if proof.modify && executed(status) => {
                         proof.executed_at = reply
                             .as_ref()
                             .and_then(|r| r.transaction_time.as_ref()?.value())
@@ -582,7 +632,36 @@ impl Lighter {
                 }
             }
         }
-        self.proof_schedule(cx);
+        self.proof_retry(cx, token);
+    }
+
+    /// Nothing decided yet: a stop the account's own orders already list needs no further read,
+    /// which may be failing (FGM). A listed limit order can still be refused, so it waits.
+    fn proof_retry(&mut self, cx: &mut Cx<'_, Pending>, token: u64) {
+        let Some(proof) = self.proof_mut(token) else {
+            return;
+        };
+        let listed: Vec<String> = proof
+            .ids
+            .iter()
+            .zip(&proof.shapes)
+            .filter(|(id, shape)| shape.trigger && !proof.verdicts.contains_key(*id))
+            .filter(|(id, _)| {
+                cx.store.orders().iter().any(|order| {
+                    order.status == OrderStatus::Open
+                        && order.id != **id
+                        && order.client_order_id.as_ref() == Some(*id)
+                })
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in listed {
+            cx.order_accepted(&id);
+            proof.verdicts.insert(id, Verdict::Live);
+        }
+        if !self.proof_conclude(cx, token) {
+            self.proof_schedule(cx);
+        }
     }
 
     /// A reduce-only leg next may need a fresh account read. Only the parked
@@ -620,11 +699,12 @@ impl Lighter {
     }
 
     pub(crate) fn proof_failed(&mut self, cx: &mut Cx<'_, Pending>, read: ProofRead) {
-        let Some(proof) = self.proof_mut(read.token()) else {
+        let token = read.token();
+        let Some(proof) = self.proof_mut(token) else {
             return;
         };
         proof.inflight = false;
-        self.proof_schedule(cx);
+        self.proof_retry(cx, token);
     }
 
     /// A proven modify moves its stored row when the proof concludes: with the
@@ -708,10 +788,19 @@ impl Lighter {
         let target = proof.target.take();
         let executed_at = proof.executed_at;
         let outcome = if let (true, Some((_, native))) = (modify, refused.first()) {
-            let error = VenueError::new(format!("Lighter order not changed: {native}"))
+            let ended = native == ORDER_ENDED;
+            let reason = if ended {
+                "the order is no longer open"
+            } else {
+                native.as_str()
+            };
+            let mut error = VenueError::new(format!("Lighter order not changed: {reason}"))
                 .kind(ErrorKind::Rejected)
                 .outcome(Outcome::Rejected)
                 .venue_message(native.clone());
+            if ended {
+                error = error.cause_code(ErrorCause::OrderGone);
+            }
             match receipt.map(|r| cx.reject_pending_placement(r, error.clone())) {
                 Some(Ok(())) => Err(error),
                 _ => Err(uncertain("Invalid Lighter amend evidence")),

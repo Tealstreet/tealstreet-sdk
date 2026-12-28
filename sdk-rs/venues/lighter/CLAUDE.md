@@ -1,7 +1,8 @@
 # Lighter agent notes
 
 Lighter placements complete only on venue proof (an `accountOrders` row or a
-failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native
+failed `tx`, or an executed `tx` whose `event_info.ae` names an error: `status` 2 alone is not
+success), never on the `sendTx` ACK alone; plain limit amends are one native
 modify, completed only by its executed `tx`. A failed or unproven transaction
 resyncs the nonce. See `sdk-rs/venues/lighter/README.md` (AGT-45, AGT-77).
 The one `21104` fresh-nonce retry belongs to each transaction, not each command; only a
