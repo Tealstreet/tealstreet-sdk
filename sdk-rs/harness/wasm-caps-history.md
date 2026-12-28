@@ -7,6 +7,15 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4709 merged with master `5b3024dc21`
+
+#4728 raised master's combined cap, so it is again master's plus this PR's own raise (35840). No other cap changed.
+No local build: CI's measurement on the merged head supersedes this if it differs.
+
+| module | cap base | cap PR | cap master | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 23003136 | 23038976 | 23023616 | 23059456 |
+
 ## 2026-12-28 — #4709 merged with master `ca78efd16e`
 
 Base `1df925b677`. #4709 and master both raised the combined cap, so it is master's plus this PR's own raise (35840).
@@ -20,6 +29,15 @@ build: CI's measurement on the merged head supersedes these if it differs.
 | grvt | 2440192 | 2464768 | 2440192 | 2464768 |
 | kucoin | 2196480 | 2211840 | 2196480 | 2211840 |
 | weex | 2337792 | 2344960 | 2337792 | 2344960 |
+
+## 2026-12-27 — #4728 raises the combined ceiling
+
+SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [23012403](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52175441413/job/161342068858) | 23003136 | 23023616 |
 
 ## 2026-12-27 — combined ceiling for #4789 from CI's measurement on master
 
