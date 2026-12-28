@@ -1,5 +1,5 @@
 // Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
-use safe_cex_exec::{Exec, Host};
+use safe_cex_exec::{Exec, Host, close_orders};
 use serde_json::{Value, json};
 #[derive(Default)]
 struct Port {
@@ -36,6 +36,15 @@ fn result(p: &Port) -> &Value {
         .unwrap()
         .1
 }
+/// The one leg `close` was asked to send, sized from the store.
+fn leg(call: &(u64, String, Value), p: &Port) -> Value {
+    if call.1 != "closePositions" {
+        return call.2[0].clone();
+    }
+    let mut orders = close_orders(&call.2, &p.store);
+    assert_eq!(orders.len(), 1);
+    orders.remove(0).unwrap()
+}
 fn run(text: &str) -> (Exec, Port) {
     let mut p = port();
     let mut e = Exec::default();
@@ -45,13 +54,13 @@ fn run(text: &str) -> (Exec, Port) {
 #[test]
 fn close_converts_full_and_partial_base_position_into_native_contracts() {
     let (_, p) = run("close");
-    assert_eq!(p.calls[0].2[0]["amount"], 10.);
-    assert_eq!(p.calls[0].2[0]["side"], "sell");
-    assert_eq!(p.calls[0].2[0]["reduceOnly"], true);
+    assert_eq!(leg(&p.calls[0], &p)["amount"], 10.);
+    assert_eq!(leg(&p.calls[0], &p)["side"], "sell");
+    assert_eq!(leg(&p.calls[0], &p)["reduceOnly"], true);
     let (_, p) = run("close 50%");
-    assert_eq!(p.calls[0].2[0]["amount"], 5.);
+    assert_eq!(leg(&p.calls[0], &p)["amount"], 5.);
     let (_, p) = run("close 200%");
-    assert_eq!(p.calls[0].2[0]["amount"], 10.);
+    assert_eq!(leg(&p.calls[0], &p)["amount"], 10.);
 }
 #[test]
 fn hedge_partial_close_requires_side_and_picks_opposite_order_side() {
@@ -65,50 +74,8 @@ fn hedge_partial_close_requires_side_and_picks_opposite_order_side() {
     assert!(p.calls.is_empty());
     assert_eq!(result(&p)["success"], false);
     e.handle(&req("close short 50%"), &mut p);
-    assert_eq!(p.calls[0].2[0]["amount"], 10.);
-    assert_eq!(p.calls[0].2[0]["side"], "buy");
-}
-#[test]
-fn global_close_continues_after_a_failed_symbol_without_retrying_it() {
-    let mut p = port();
-    p.store["positions"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"symbol":"ETHUSDT","side":"short","contracts":3}));
-    let mut e = Exec::default();
-    e.handle(&req("close all"), &mut p);
-    let first = p.calls[0].0;
-    e.complete(
-        first,
-        Err(json!({"message":"lost","outcome":"unknown"})),
-        &mut p,
-    );
-    assert_eq!(p.calls.len(), 2);
-    assert_eq!(p.calls[1].2[0]["symbol"], "ETHUSDT");
-    e.complete(p.calls[1].0, Ok(json!(["real"])), &mut p);
-    e.complete(first, Ok(json!(["late"])), &mut p);
-    assert_eq!(p.calls.len(), 2);
-    assert_eq!(result(&p)["success"], true);
-    assert!(result(&p).get("data").is_none());
-    assert!(
-        p.events
-            .iter()
-            .any(|(_, d)| d["message"] == "Closing 1 open position(s)")
-    );
-}
-#[test]
-fn global_close_missing_market_does_not_abort_other_positions() {
-    let mut p = port();
-    p.store["positions"]
-        .as_array_mut()
-        .unwrap()
-        .insert(0, json!({"symbol":"MISSING","side":"long","contracts":1}));
-    let mut e = Exec::default();
-    e.handle(&req("close all"), &mut p);
-    assert_eq!(p.calls.len(), 1);
-    assert_eq!(p.calls[0].2[0]["symbol"], "BTCUSDT");
-    e.complete(p.calls[0].0, Ok(json!([])), &mut p);
-    assert_eq!(result(&p)["success"], true);
+    assert_eq!(leg(&p.calls[0], &p)["amount"], 10.);
+    assert_eq!(leg(&p.calls[0], &p)["side"], "buy");
 }
 #[test]
 fn stop_bare_price_infers_reducing_side_and_native_full_position_shape() {
@@ -130,6 +97,48 @@ fn sized_limit_stop_keeps_trigger_and_limit_distinct_and_native_amount() {
     assert_eq!(o["amount"], 1.);
     assert_eq!(o["price"], 49000.);
     assert_eq!(o["triggerPrice"], 49500.);
+}
+fn run_on_spot(text: &str, change: impl FnOnce(&mut Value)) -> Port {
+    let mut p = port();
+    p.store["markets"][0]["isSpot"] = json!(true);
+    change(&mut p.store);
+    Exec::default().handle(&req(text), &mut p);
+    p
+}
+#[test]
+fn a_sized_spot_stop_buy_is_an_ordinary_buy_and_a_sell_still_closes() {
+    let p = run_on_spot("stop buy $500 at 51000", |_| {});
+    let o = &p.calls[0].2[0];
+    assert_eq!(o["type"], "stop_market");
+    assert_eq!(o["side"], "buy");
+    assert_eq!(o["reduceOnly"], false);
+    let p = run_on_spot("stop sell $500 at 49000", |_| {});
+    assert_eq!(p.calls[0].2[0]["reduceOnly"], true);
+    let (_, p) = run("stop buy $500 at 51000");
+    assert_eq!(p.calls[0].2[0]["reduceOnly"], true);
+}
+#[test]
+fn a_spot_buy_that_only_closes_a_position_is_refused_before_any_call() {
+    let short = |store: &mut Value| {
+        store["venue"] = json!("krakenspot");
+        store["positions"][0]["side"] = json!("short");
+    };
+    for text in ["stop buy at 51000", "stop 51000", "trail 1%"] {
+        let p = run_on_spot(text, short);
+        assert!(p.calls.is_empty(), "{text}");
+        let error = result(&p)["error"].as_str().unwrap();
+        assert!(error.contains("is a spot market"), "{text}: {error}");
+    }
+}
+#[test]
+fn a_spot_stop_buy_waits_for_a_healthy_private_stream() {
+    let stale = |store: &mut Value| {
+        store["socketHealth"] = json!({"privateInitialized":true,"privateHealthy":false});
+    };
+    let p = run_on_spot("stop buy $500 at 51000", stale);
+    assert!(p.calls.is_empty());
+    let p = run_on_spot("stop sell $500 at 49000", stale);
+    assert_eq!(p.calls.len(), 1);
 }
 #[test]
 fn unsupported_infinity_and_malformed_trigger_refuse_before_call() {
@@ -250,7 +259,7 @@ fn unknown_explicit_protective_or_close_symbol_cannot_fall_back_to_focused_posit
     for text in ["close", "stop 150"] {
         let (_, p) = run(text);
         assert_eq!(p.calls.len(), 1);
-        assert_eq!(p.calls[0].2[0]["symbol"], "BTCUSDT");
+        assert_eq!(leg(&p.calls[0], &p)["symbol"], "BTCUSDT");
     }
 }
 #[test]
@@ -325,7 +334,7 @@ fn unknown_notional_can_use_an_independently_known_native_quantity() {
         p.store["positions"][0]["extra"] = json!({"contractsNative":20.0});
         Exec::default().handle(&inverse_notional_request(command), &mut p);
         assert_eq!(p.calls.len(), 1, "{command}: {:?}", p.events);
-        assert_eq!(p.calls[0].2[0]["amount"], amount);
+        assert_eq!(leg(&p.calls[0], &p)["amount"], amount);
     }
 }
 

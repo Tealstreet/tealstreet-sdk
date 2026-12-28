@@ -11,9 +11,9 @@ use safe_cex_engine::coverage::{RowAdmission, RowRepeat, RowReports, row_skipped
 use safe_cex_engine::execution::{Arithmetic, CumulativePrice, Cursor, Rejection, Report};
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
-    Balance, CoinBalance, MarginType, OptionGreeks, Order, OrderExtra, OrderSide, OrderStatus,
-    OrderType, Position, PositionGreeks, PositionMode, PositionSide, RejectReason, StopScope,
-    StopTriggerType, TimeInForce,
+    Balance, CoinBalance, CurrencyBalance, MarginType, OptionGreeks, Order, OrderExtra, OrderSide,
+    OrderStatus, OrderType, Position, PositionGreeks, PositionMode, PositionSide, RejectReason,
+    StopScope, StopTriggerType, TimeInForce,
 };
 use safe_cex_engine::store::MarketSetting;
 use safe_cex_engine::text::JoinWith;
@@ -197,6 +197,11 @@ pub enum Request {
         symbol: String,
         stop_loss: bool,
     },
+    /// How an order a cancel found gone ended (`Venue::read_gone_order`).
+    GoneOrder {
+        token: u64,
+        id: String,
+    },
 }
 
 /// One order row as the store holds it: the order and its attached
@@ -279,6 +284,74 @@ pub struct Wallet {
     available_from_coins: Option<f64>,
 }
 
+/// What the wallet says of one coin a Spot order can spend. `None` is what Bybit did not send.
+struct SpotCoin {
+    currency: String,
+    total: Option<f64>,
+    /// The wallet less what resting Spot orders lock.
+    unlocked: Option<f64>,
+    /// `unlocked` less the margin in use and the bonus: Bybit's rule for isolated margin.
+    isolated: Option<f64>,
+    usd_price: Option<f64>,
+    backs_margin: bool,
+}
+
+impl SpotCoin {
+    fn all(account: &WalletAccount<'_>) -> Vec<Self> {
+        account
+            .coin
+            .iter()
+            .filter_map(|coin| {
+                let total = finite(float_of(&coin.wallet_balance));
+                let unlocked = finite(float_of(&coin.wallet_balance) - float_of(&coin.locked));
+                let margin = float_of(&coin.total_position_im) + float_of(&coin.total_order_im);
+                Some(Self {
+                    currency: present(&coin.coin)?.to_owned(),
+                    total,
+                    unlocked,
+                    isolated: unlocked
+                        .and_then(|free| finite(free - margin - float_of(&coin.bonus))),
+                    usd_price: finite(float_of(&coin.usd_value) / float_of(&coin.equity)),
+                    backs_margin: coin.margin_collateral != Some(false)
+                        && coin.collateral_switch != Some(false),
+                })
+            })
+            .collect()
+    }
+
+    /// Cross margin in use can also hold a coin back: the lower of what is unlocked and the
+    /// account's available balance in this coin, as Bybit's wallet docs say.
+    fn free(&self, wallet: &Wallet, margin: MarginType) -> Option<f64> {
+        let unlocked = self.unlocked?;
+        let free = if unlocked <= 0.0 {
+            0.0
+        } else if margin == MarginType::Isolated {
+            self.isolated?
+        } else if wallet.initial_margin == Some(0.0) || !self.backs_margin {
+            unlocked
+        } else {
+            let price = self.usd_price.filter(|price| *price > 0.0)?;
+            unlocked.min(wallet.available? / price)
+        };
+        Some(free.max(0.0))
+    }
+
+    /// NaN is a figure Bybit did not send; hosts read it as unknown, never as nothing held.
+    fn balance(&self, wallet: &Wallet, margin: MarginType) -> CurrencyBalance {
+        let total = self.total.unwrap_or(f64::NAN);
+        let free = self.free(wallet, margin).unwrap_or(f64::NAN);
+        CurrencyBalance {
+            currency: self.currency.clone(),
+            balance: Balance {
+                total,
+                free,
+                used: total - free,
+                upnl: 0.0,
+            },
+        }
+    }
+}
+
 struct HyroSnapshot {
     revision: u32,
     /// The positions read of this snapshot.
@@ -338,6 +411,8 @@ pub struct AccountState {
     wallet_epoch: u32,
     /// Per-coin holdings; `None` until a wallet read or push is accepted.
     coins: Option<Vec<CoinBalance>>,
+    /// Spot only: `None` until a whole wallet read lands, since a push may omit coins.
+    spot_coins: Option<Vec<SpotCoin>>,
     pub authed: bool,
     /// Code-less private auth refusals since the last accepted auth.
     auth_refusals: u8,
@@ -855,7 +930,11 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         Some("PartialStopLoss" | "PartialTakeProfit") if hyro => Some("Partial"),
         _ => None,
     });
-    let position_bound = matches!(tpsl_mode, Some("Full" | "Partial"));
+    // A trigger entry carrying its own stop has a `tpslMode` too: there it is the leg's mode, and
+    // the row still opens a position (live 2026-12-27, TEAL-1286).
+    let trigger_entry =
+        !hyro && stop_order_type == Some("Stop") && !o.reduce_only && !o.close_on_trigger;
+    let position_bound = !trigger_entry && matches!(tpsl_mode, Some("Full" | "Partial"));
     let create_type = present(&o.create_type);
     let from_create_type = position_bound
         .then(|| match create_type? {
@@ -2788,7 +2867,8 @@ impl BybitLinear {
                         return;
                     }
                     // A read sent before this push may land after it: drop it, the next tick reads again.
-                    if !self.variant.is_hyro() && self.account.wallet_in_flight {
+                    let dropped_read = !self.variant.is_hyro() && self.account.wallet_in_flight;
+                    if dropped_read {
                         self.account.wallet_in_flight = false;
                         self.account.wallet_epoch = self.account.wallet_epoch.wrapping_add(1);
                     }
@@ -2803,6 +2883,19 @@ impl BybitLinear {
                         }
                     }
                     self.account.coins = Some(coins);
+                    if self.variant.is_spot() {
+                        if let Some(held) = &mut self.account.spot_coins {
+                            for coin in SpotCoin::all(account) {
+                                match held.iter_mut().find(|c| c.currency == coin.currency) {
+                                    Some(known) => *known = coin,
+                                    None => held.push(coin),
+                                }
+                            }
+                        } else if dropped_read {
+                            // Only a whole read says which coins are not held.
+                            self.fetch_wallet(cx);
+                        }
+                    }
                     self.commit_balance(cx);
                 } else if self.variant.is_hyro() {
                     self.fail_hyro(cx, "malformed private wallet event");
@@ -3310,6 +3403,11 @@ impl BybitLinear {
             if let Some(coins) = &self.account.coins {
                 cx.store.set_coin_balances(coins.clone());
             }
+            if let (Some(coins), Some(wallet)) = (&self.account.spot_coins, &self.wallet) {
+                let margin = self.margin_type();
+                let rows = coins.iter().map(|coin| coin.balance(wallet, margin));
+                cx.store.set_currency_balances(rows.collect());
+            }
         }
         if let Some(wallet) = self.wallet {
             self.publish_balance(cx, wallet);
@@ -3549,6 +3647,12 @@ impl BybitLinear {
             }
         }
         match request {
+            Request::GoneOrder { token, id } => {
+                let end = outcome
+                    .ok()
+                    .and_then(|body| crate::trading::order_end(body, &id));
+                cx.gone_order_read(token, end);
+            }
             Request::AttachedLeg {
                 command,
                 parent,
@@ -3836,11 +3940,16 @@ impl BybitLinear {
                         .and_then(|w| w.result)
                         .and_then(|r| r.list.into_iter().next())
                         .filter(|account| !self.variant.is_hyro() || valid_hyro_wallet(account))
-                        .map(|account| (Wallet::from_wire(&account), coin_balances(&account)))
+                        .map(|account| {
+                            // A classic account's contract wallet holds no Spot coins.
+                            let spot = (self.variant.is_spot() && !self.account.classic)
+                                .then(|| SpotCoin::all(&account));
+                            (Wallet::from_wire(&account), coin_balances(&account), spot)
+                        })
                         .ok_or_else(|| "Invalid or empty balance data received".to_owned())
                 });
                 match account {
-                    Ok((wallet, coins)) => {
+                    Ok((wallet, coins, spot)) => {
                         // TS keeps the venue's first account verbatim as `balance.info`.
                         self.balance_info = outcome_body
                             .and_then(raw_first_row)
@@ -3855,7 +3964,13 @@ impl BybitLinear {
                             self.account.wallet = Some(wallet);
                             self.mark_wallet(cx, Some(sent_at));
                             self.account.coins = Some(coins);
+                            self.account.spot_coins = spot;
                             self.commit_balance(cx);
+                            if self.account.spot_coins.is_some()
+                                && self.category == self.primary_category
+                            {
+                                cx.store.currency_balances_read();
+                            }
                         }
                     }
                     Err(message) => {
@@ -4513,6 +4628,25 @@ mod tests {
         assert_eq!((read.free, moved.upnl), (905.0, 30.0));
     }
 
+    /// TEAL-1293, read live 2026-12-27 with the figures replaced: Bybit sends no `free` and leaves
+    /// `availableToWithdraw` empty, so what a Spot sell can spend is the wallet less what is locked.
+    #[test]
+    fn a_bought_spot_coin_is_free_less_what_is_locked() {
+        for (locked, free) in [("0", 0.999), ("0.5", 0.499), ("0.999", 0.0)] {
+            let json = serde_json::json!({"accountType":"UNIFIED", "totalInitialMargin":"0", "totalAvailableBalance":"500",
+                "coin":[{"coin":"LTC", "equity":"0.999", "walletBalance":"0.999", "usdValue":"99.9", "locked":locked,
+                    "bonus":"0", "availableToWithdraw":"", "availableToBorrow":"", "totalOrderIM":"0",
+                    "totalPositionIM":"0", "borrowAmount":"0.000000000000000000", "spotBorrow":"0",
+                    "marginCollateral":true, "collateralSwitch":true}]})
+            .to_string();
+            let account: WalletAccount<'_> = serde_json::from_str(&json).unwrap();
+            let wallet = Wallet::from_wire(&account);
+            let coins = SpotCoin::all(&account);
+            let read = coins[0].free(&wallet, MarginType::Cross).unwrap();
+            assert!((read - free).abs() < 1e-12, "locked {locked}: {read}");
+        }
+    }
+
     #[test]
     fn hyro_failure_retries_transients_until_the_streak_and_never_counts_local_refusals() {
         use HyroFailure::{Reconnect, Retry};
@@ -4761,6 +4895,49 @@ mod row_class_tests {
                     Some(scope)
                 );
             }
+        }
+    }
+
+    /// TEAL-1286: a trigger entry with its own stop carries the stop's `tpslMode`. It stays an opening order, never a
+    /// position's stop, and its stop is read as its leg.
+    #[test]
+    fn a_trigger_entry_with_its_own_stop_opens_and_its_stop_is_its_leg() {
+        let rows = include_str!("wire_rows/live-entry-stops.jsonl");
+        let live = rows.lines().next().unwrap();
+        let mapped = |json: &str, hyro| {
+            let row: OrderRow<'_> = serde_json::from_str(json).unwrap();
+            map_order(&row, &Store::default(), 1., hyro).unwrap()
+        };
+        for (symbol, mode) in [
+            ("BTCUSDT", "Partial"),
+            ("BTCUSDT", "Full"),
+            ("BTCUSD", "Partial"),
+        ] {
+            let json = live.replace("BTCUSDT", symbol).replace("Partial", mode);
+            let row = mapped(&json, false);
+            assert!(!row.position_bound, "{symbol} {mode}");
+            let [entry, stop] = &row.orders[..] else {
+                panic!("the entry and its stop: {:?}", row.orders);
+            };
+            assert_eq!(
+                (entry.kind, entry.side, entry.price, entry.amount),
+                (OrderType::Conditional, OrderSide::Buy, 110., 1.)
+            );
+            assert!(!entry.reduce_only);
+            assert_eq!(entry.close, Some(false));
+            let scope = |order: &Order| order.extra.as_ref().and_then(|extra| extra.stop_scope);
+            assert_eq!(scope(entry), None);
+            assert_eq!(
+                (stop.kind, stop.side, stop.price),
+                (OrderType::StopLoss, OrderSide::Sell, 104.)
+            );
+            assert_eq!(stop.parent_id.as_deref(), Some("trigger-entry"));
+            assert_eq!(scope(stop), Some(StopScope::Position));
+        }
+        // A closing `Stop` row keeps its reading, and HyroTrader's rows were not measured.
+        let closing = live.replace("\"reduceOnly\":false", "\"reduceOnly\":true");
+        for (json, hyro) in [(closing.as_str(), false), (live, true)] {
+            assert_eq!(mapped(json, hyro).orders[0].kind, OrderType::StopLoss);
         }
     }
 

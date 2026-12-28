@@ -10,6 +10,7 @@ import { formatValue } from '@tealstreet/utils/src/formatting/formatValue';
 import type { TwapTaskParams } from '../../types';
 import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
 import { gateCliAlgoStart } from '../../order/enforcedRisk/gate';
+import { missingMarketMessage } from '../../order/requireCliMarket';
 
 type TwapChasePolicy = Pick<TwapTaskParams, 'useChaserOrders' | 'timeoutPct' | 'timeoutAction' | 'failAction'>;
 
@@ -337,7 +338,8 @@ export class TwapCommand extends TradingBaseCommand {
 
     const args = this.getRawArgs(ctx);
 
-    if (args[2]?.includes(',') && !this.tokenLooksLikeNonSymbol(args[2])) return this.error('twap supports only one symbol per command');
+    if (args[2]?.includes(',') && !this.tokenLooksLikeNonSymbol(args[2]))
+      return this.error('twap supports only one symbol per command');
     const leadingSymbols = this.validateSymbols(exchange, args[2] ? [args[2]] : []);
     const leadingSymbol = leadingSymbols.length > 0;
     const consumed = leadingSymbol ? [1, 2, 3] : [1, 2];
@@ -418,7 +420,7 @@ export class TwapCommand extends TradingBaseCommand {
     // Get market for the symbol
     const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
     if (!market) {
-      return this.error(`Market not found for symbol ${symbol}`);
+      return this.error(missingMarketMessage(exchange, symbol));
     }
     if (isOptionMarket(market)) {
       return this.error(optionRefusal('TWAP', symbol));
@@ -439,7 +441,14 @@ export class TwapCommand extends TradingBaseCommand {
       totalSize = gateCliAlgoStart(exchange, {
         symbol,
         side,
-        nativeSize: this.parseSizeAndConvertIfUsd(exchange, symbol, sizeArg),
+        nativeSize: this.parseSizeAndConvertIfUsd(
+          exchange,
+          symbol,
+          sizeArg,
+          false,
+          undefined,
+          reduceOnly ? 'position' : 'balance',
+        ),
         reduceOnly,
         kind: 'TWAP',
       });

@@ -98,6 +98,14 @@ impl StopMove {
             Stage::Clearing if unsent && self.listed(store).is_none() => {
                 return Some(format!("The old {symbol} stop at {from} was kept."));
             }
+            // The cancel never left: say so plainly. "may still be open" keeps NX's order-risk toast
+            // up, and stays true if the old stop fired meanwhile.
+            Stage::Clearing if unsent => {
+                let to = self.to;
+                return Some(format!(
+                    "The new {symbol} stop at {to} is open, and the old one at {from} was not cancelled, so it may still be open too. Cancel it from your open orders."
+                ));
+            }
             _ => {}
         }
         error.message = self.unconfirmed();
@@ -186,7 +194,7 @@ impl Hyperliquid {
             flat_read: None,
         });
         self.trading.queue.push_front(job);
-        self.schedule_orders(cx);
+        self.read_orders_for_write(cx);
         true
     }
     pub(super) fn look_for_new_stop(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
@@ -242,7 +250,7 @@ impl Hyperliquid {
         if cx.now < wait.until {
             wait.timer = cx.set_timer(LOOK_MS);
             if wait.looks.is_multiple_of(READ_EVERY) {
-                self.schedule_orders(cx);
+                self.read_orders_for_write(cx);
             }
             moving.wait = Some(wait);
             self.trading.queue.insert(index, job);

@@ -639,7 +639,7 @@ impl Account {
         }
     }
     /// A Background read Context for the account cycle.
-    fn background_context(&mut self, cx: &mut Cx<'_, Pending>) -> Option<Context> {
+    pub(crate) fn background_context(&mut self, cx: &mut Cx<'_, Pending>) -> Option<Context> {
         let context = cx.http_context(
             Scope::Background,
             Policy {

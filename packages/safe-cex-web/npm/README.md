@@ -28,7 +28,7 @@ import { hyperliquid } from '@tealstreet/cosigned-client/hyperliquid';
 
 export async function connect(server: {
   url: string; // wss://host/account
-  getToken: () => Promise<string>; // asked for on every connection attempt
+  getToken: () => Promise<string>; // asked for on every connection attempt and before a token runs out
   wallet: string; // the 0x address that holds the funds
   apiWallet: string; // the address of an API wallet approved for it
   apiWalletKey: string; // that API wallet's private key; it stays in the page
@@ -82,6 +82,18 @@ export async function buyLimit(exchange: BaseExchange, symbol: string, amount: n
   never sent again: check the open orders first.
 - `getToken` is asked for each connection and renewal, of the server and of the tunnel. Always return
   a current token.
+- From 2 minutes before a token runs out, the client asks for the next one and changes to a new
+  connection without a gap: `onConnection` and `current` stay true, and chasers and TWAPs keep running.
+  It asks again every 5 to 20 seconds until `getToken` returns a token that ends later, so return a new
+  one while the old one still has a minute left. A token that isn't a JWT with an `exp` is used until
+  the server closes the connection; the client then reconnects.
+- A call that asks the exchange server, such as `findOrderByClientOrderId` or a history read, fails with
+  `code: 'CONNECTION_LOST'` as soon as its connection is replaced: ask again once connected. A lookup also
+  fails after about 30 seconds without an answer, with `code: 'COMMAND_TIMEOUT'`. Neither means that the
+  order was not found: only a lookup that returns says anything about the order. `nuke`, `nukePositions`
+  and `nukeOrders` are the exception: they keep waiting when the client renews its connection, and nearly
+  always return their real result. If that result is lost, they fail with `outcome: 'unknown'` after about
+  10 minutes: check positions and orders before you try again.
 - One client per page. Add every account to it; `close()` ends their sessions on the server.
 - A dropped connection resumes the same session if it returns within 60 seconds of the server
   noticing the drop, which can itself take about 30 seconds. After that the server disposes of the
@@ -131,6 +143,34 @@ cases, at most 10 seconds apart:
 - An account that was ready keeps its data while disconnected, and its `ready` stays resolved. Its
   `current` says that the data may be old.
 
+## After a phone sleeps
+
+A phone that wakes can hold a connection that looks open and is dead, with prices from before. When the
+page hasn't run for more than 10 seconds, the client drops its server connection and opens a new one at
+once. A Flowstack session's order connection is replaced too. Other sessions send orders straight to the
+exchange, with no connection to replace.
+`current` turns `false`, and `onConnection` reports a drop and then the new connection.
+
+Until the server has sent the account's prices, positions and orders again:
+
+| Call                                                                                 | Result                               |
+| ------------------------------------------------------------------------------------ | ------------------------------------ |
+| a market, stop or take-profit order, and a limit with a stop or take-profit attached | refused with `outcome: 'notSent'`    |
+| an edit, `nuke`, `nukePositions`, and changes of leverage or margin                  | refused with `outcome: 'notSent'`    |
+| starting a chaser or TWAP                                                            | refused with `outcome: 'notSent'`    |
+| a limit order with its own `price` and `amount`                                      | sent: it can't fill at a worse price |
+| `cancelOrders` and `cancelSymbolOrders`                                              | sent: a cancel only removes risk     |
+
+- **The client can't see how you worked out an `amount`.** If a limit order's size comes from the balance or
+  the position, check `current` first.
+- An order that was about to go out when the page slept is refused too, even if the data is fresh again.
+- What has begun finishes. If the page slept after an entry was sent, its stop still goes out; if it slept
+  during `nuke` or `nukePositions`, the remaining positions are still closed.
+- An order already sent is never sent again. An answer that comes back after the sleep still counts, and
+  the order ends as the exchange said. With no answer within the order's time limit it fails with
+  `outcome: 'unknown'`: check the open orders. Some devices count the sleep toward that limit.
+- A clock set forward by more than 10 seconds looks the same and costs one reconnect.
+
 ## When the data is current
 
 `addAccount` returns `current`, and calls the account's `onCurrent(current)` each time it changes.
@@ -138,6 +178,9 @@ While it is `true`, `exchange.store` holds the positions and orders as read on t
 
 - It turns `false` as soon as the connection drops, before `onConnection(false)`. The old rows stay in
   the store.
+- It also shows whether the prices are up to date. While the connection is down they stay as they were. A
+  market order still goes out then, so that a position can be closed during an outage, with a limit 5% from
+  the last known price. It fills within that limit or not at all. Only after a sleep is it refused.
 - It turns `true` only when the server has sent both the positions and the orders again, complete.
   `onConnection(true)` alone doesn't mean that, and neither does a change in the store.
 - It can also be `false` while connected: when the server is still reading the account, has itself

@@ -33,8 +33,9 @@ await exchange.placeOrder(order);
   `vault` is its address and `applicationId` its master's or leader's wallet. The client works out
   `hyperliquidSignerAddress`, which the server requires, from `secret`.
 - `ready` rejects if the server refuses the account. The same message arrives as an `error` event.
-- `getToken` is asked on every connection. For a Flowstack session it is also asked when the order
-  route signs in or renews, so always return a current token.
+- `getToken` is asked on every connection, and from 2 minutes before a token runs out, so that the client
+  can change to a new connection without a gap. For a Flowstack session it is also asked when the order
+  route signs in or renews. Always return a current token.
 - `onConnection(false, problem)` says why the client can't connect: `unavailable` (it retries) or
   `tokenRefused` (only another token helps, and a pending `ready` rejects with `TokenRefusedError`).
 - `current` on the added account, and the `onCurrent` option of `addAccount`, say whether the store holds

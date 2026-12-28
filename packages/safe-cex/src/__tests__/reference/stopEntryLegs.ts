@@ -32,6 +32,13 @@ export const restingEntryWithAttachedLegs = (order: PlaceOrderOpts) =>
 export const restingEntryLegsRefusal = (venue: string) =>
   `${venue} can't attach a stop-loss or take-profit to a limit order that may rest. Place it after the order fills, or use a market order.`;
 
+/** TEAL-1285: as the Rust engine on a Spot venue, whose legs are orders of their own. */
+export const spotLimitWithAttachedLegs = (order: PlaceOrderOpts) =>
+  order.type === OrderType.Limit && [order.stopLoss, order.takeProfit].some((leg) => leg != null && leg !== 0);
+
+export const spotLimitLegsRefusal = (venue: string) =>
+  `${venue} can't attach a stop-loss or take-profit to this limit order. Place it after the order fills.`;
+
 const replacingExchanges = new WeakSet<object>();
 
 /**

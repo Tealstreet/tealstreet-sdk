@@ -199,6 +199,12 @@ struct Ladder {
     bbo: Option<(f64, [Option<Level>; 2])>,
     book: Book,
 }
+/// The newest print behind a watched symbol's `last`.
+struct TradeLast {
+    at: f64,
+    /// It came after the subscription's replay of old prints.
+    live: bool,
+}
 pub struct Hyperliquid {
     repair_boot_sequence: u64,
     options: Options,
@@ -230,7 +236,7 @@ pub struct Hyperliquid {
     candle_excluded: HashSet<String>,
     /// Newest trade time per watched symbol whose `last` is now its trade price;
     /// until its first trade, and for every other symbol, `last` is the mid.
-    trade_last: HashMap<String, f64>,
+    trade_last: HashMap<String, TradeLast>,
     /// Marks this socket's `fastAssetCtxs` diffs sent, per symbol. A later row for
     /// the symbol omitting `markPx` confirms a stored mark still equal to it.
     mark_lineage: Option<(SocketId, HashMap<String, f64>)>,
@@ -881,6 +887,11 @@ impl Hyperliquid {
             }
             "trades" => {
                 if let Ok(rows) = serde_json::from_str::<Vec<TradeRow>>(raw) {
+                    // A subscription's first message replays old prints: shown, never a new trade.
+                    let live = rows
+                        .first()
+                        .and_then(|row| self.symbol(&row.coin))
+                        .is_some_and(|symbol| self.trade_last.contains_key(symbol));
                     for row in rows {
                         cx.record_socket_topic(&["@trades|", &row.coin, "||||||"]);
                         let Some(symbol) = self.symbol(&row.coin).map(str::to_owned) else {
@@ -893,11 +904,12 @@ impl Hyperliquid {
                             || self
                                 .trade_last
                                 .get(&symbol)
-                                .is_some_and(|at| row.time < *at)
+                                .is_some_and(|known| row.time < known.at)
                         {
                             continue;
                         }
-                        self.trade_last.insert(symbol.clone(), row.time);
+                        let print = TradeLast { at: row.time, live };
+                        self.trade_last.insert(symbol.clone(), print);
                         cx.store.update_ticker(&symbol, |t| t.last = row.px);
                         cx.store.observe_ticker_fields(&symbol, 1 << 2);
                     }
@@ -1479,6 +1491,11 @@ impl Venue for Hyperliquid {
         true
     }
 
+    /// A full-position trigger is answered with no oid, so its caller holds only its cloid.
+    fn orders_named_by_client_id(&self) -> bool {
+        true
+    }
+
     fn guard_order_mutations(&self) -> bool {
         true
     }
@@ -1508,6 +1525,10 @@ impl Venue for Hyperliquid {
         }
     }
 
+    /// `last` is the mid until a watched book or chart prints a trade; a replayed one is old.
+    fn last_is_trade(&self, _: &safe_cex_engine::Store, symbol: &str) -> bool {
+        self.trade_last.get(symbol).is_some_and(|print| print.live)
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         // Every cancel names an order id; there is no immediate cancel-all.
         if self.spot {
@@ -1601,7 +1622,10 @@ impl Venue for Hyperliquid {
             Pending::ManagedInfo(read) => return self.http_budget_write_owned(&read.pending),
             Pending::Account(request) => {
                 request.amend_read().is_some()
-                    || matches!(request, account::Request::Builder { .. })
+                    || matches!(
+                        request,
+                        account::Request::Builder { .. } | account::Request::CancelCheck { .. }
+                    )
             }
             Pending::Trade(_) => true,
             _ => false,
@@ -1612,6 +1636,10 @@ impl Venue for Hyperliquid {
             Pending::ManagedInfo(read) => read.read_class,
             // The client-ID lookup settles a lost placement: order work (TEAL-797).
             Pending::History(read) if !read.streamed() => safe_cex_engine::HttpReadClass::Critical,
+            // Ahead of routine history, behind the lookups and checks above (TEAL-1311).
+            Pending::History(read) if read.settles_orders() => {
+                safe_cex_engine::HttpReadClass::Reconciliation
+            }
             Pending::ManagedCandles(_) | Pending::History(_) => {
                 safe_cex_engine::HttpReadClass::Bulk
             }
