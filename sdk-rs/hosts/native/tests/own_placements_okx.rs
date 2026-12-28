@@ -373,13 +373,13 @@ fn a_late_first_look_at_a_joined_algo_is_claimed_by_neither_login() {
     assert!(!a_ledger.placed(SYMBOL, CHILD), "A never claims B's leg");
 }
 
-/// The failures `how_pool` reports for an order it had sent: a tunnel closed at its token's
-/// expiry, and one refused there. Neither may read as rejected by the exchange.
+/// The failures `how_pool` reports for an order it had sent and got no answer to. Neither
+/// may read as rejected by the exchange.
 #[test]
 fn an_order_lost_with_its_tunnel_is_unknown_and_never_resent() {
     for error in [
         "HTTP tunnel closed: tunnel closed",
-        "tunnel request failed: Unauthorized: Please authenticate first",
+        "tunnel request failed: HTTP request error: timed out after 60s",
     ] {
         let (mut e, _, _) = ready();
         let out = place(&mut e, FULL_SL);

@@ -60,6 +60,36 @@ CI runs it only against the scripted `grid-proof-venue.mjs`, which is not venue 
 - Notional caps are constants. Cleanup asks for every order by its own ID, because the
   open-order lists can omit a waiting stop.
 
+## Older apps read the server's account record (TEAL-1307)
+
+`Rust / native released-reader` loads every exchange's account record from this checkout with
+the reader of the phone app people have today, and fails naming the exchange, field and value.
+
+- **Pin owner: after each phone update is live, the mobile release lane sets `app` and `sdkCommit` in `sdk-rs/harness/released-app.json` to that update's version and the SDK commit it contains.**
+- A phone learns a new value only from a reader already on master. So: a PR where the readers
+  accept the value and nothing sends it, then a phone update, then the pin, then the PR that sends it.
+- A value the released reader does not know passes when the account still loads with every
+  other row right, so a tolerant field needs no pin move.
+- Not covered: values that only live exchange data produces, and the server's JSON messages.
+- Run it from `sdk-rs/` with the two commands of that row in `.github/workflows/rust.yml`.
+
+`released-server.mjs` checks ONE running server the same way, from the repository root:
+`node --import tsx sdk-rs/harness/released-server.mjs <server url> <account file>`. It joins with a
+test account as the released app does and prints a line each for balance, positions, orders and
+candles, or stops at the first one missing within 60 s and exits 1.
+
+- Use only one of the team's own test accounts from `yarn keys list` in tealstreet-next, never a
+  customer's, and one nobody has open in the app.
+- The account file holds `exchange`, `apiKey`, `secret`, optional `passphrase`, and `proxyToken`.
+  Keep it 0600 and delete it afterwards.
+- `proxyToken` is the test user's own token: run `yarn keys login` in tealstreet-next, sign in as the
+  test user, and copy `accessToken` from `~/.tealstreet-audit/auth.json`. It lasts 7 days.
+- A server that enforces router ownership also needs the router's lease for that token's user on
+  that server; without it the socket closes with 4100, as it does while draining.
+- It sends no order, cancel or setting. At the end it removes the account from the server, unless a
+  chase or TWAP runs or may run there, which that would stop. An account not confirmed as removed
+  is named with how to remove it, and the command exits 1.
+
 ## Binance replay isolation (Lever 9)
 
 The former eleven-case Binance suite is partitioned across `binance`,
