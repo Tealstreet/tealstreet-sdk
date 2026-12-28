@@ -15,13 +15,19 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # A fetch that goes silent ends after a minute, and actions/checkout then tries again.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1
+  GIT_HTTP_LOW_SPEED_TIME: 60
+
 jobs:
   build:
     name: Build and test the release
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - timeout-minutes: 5
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
       # Before any repo script runs: only reviewed, landed source is released.
@@ -49,10 +55,14 @@ jobs:
         run: node packages/safe-cex-web/npm/build.mjs --release "${GITHUB_REF_NAME#cosigned-client-v}"
       - name: Install, build and connect from an empty Vite project
         run: node --import tsx packages/safe-cex-web/npm/test-consumer.mts
+      - name: Check that it changes connection before its access token runs out
+        run: node --import tsx packages/safe-cex-web/npm/test-renewal.mts
       - name: Check the orders it really sends
         run: node --import tsx packages/safe-cex-web/npm/test-requests.mts
       - name: Check what it says about an account and its key
         run: node --import tsx packages/safe-cex-web/npm/test-accounts.mts
+      - name: Check what an order reports when the device sleeps before its answer is read
+        run: node --import tsx packages/safe-cex-web/npm/test-sleep.mts
       - uses: actions/upload-artifact@v4
         with:
           name: cosigned-client-release

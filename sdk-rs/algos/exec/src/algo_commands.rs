@@ -68,7 +68,7 @@ pub(crate) fn evaluate(
         },
     }
 }
-fn health(store: &Value, reduce: bool) -> Result<(), String> {
+pub(crate) fn health(store: &Value, reduce: bool) -> Result<(), String> {
     if !reduce
         && store["socketHealth"]["privateInitialized"] == true
         && store["socketHealth"]["privateHealthy"] == false

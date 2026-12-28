@@ -74,6 +74,9 @@ struct Job {
     live: Option<Request>,
     /// Set while a replacement waits for its accepted cancel to end.
     cancel_wait: Option<safe_cex_engine::request_context::ConditionWait>,
+    /// A moved stop whose accepted trigger is not proven yet: its id and the wait that holds
+    /// this command's answer, so no caller sees the old trigger and sends the move again.
+    stop_move: Option<(String, safe_cex_engine::request_context::ConditionWait)>,
     /// The amended order, once its cancel is proven and its replacement is issued.
     replacing: Option<(String, OrderSide, OrderType)>,
     /// The amended stop's put-back, taken from its replacement when issued.
@@ -207,6 +210,12 @@ const REFUSALS: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
+        // The account is at its conditional or active order limit.
+        Row {
+            key: Key::Range(11031, 11032),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
         Row {
             key: Key::Range(11034, 11036),
             verdict: Verdict::Refused(ErrorKind::Rejected),
@@ -311,6 +320,8 @@ pub(crate) enum Outcome {
 const CLOCK_SKEW_MS: f64 = 5_000.;
 /// How long an amend waits for the socket to end the order its cancel moved to PendingCancel.
 const CANCEL_CONFIRM_MS: u32 = 10_000;
+/// Past the amend's own deadline, which always releases a stop move's wait first.
+const STOP_MOVE_WAIT_MS: u32 = crate::account::AMEND_DEADLINE_MS as u32 + 5_000;
 struct Step {
     method: Method,
     path: &'static str,
@@ -482,12 +493,47 @@ struct ReplaceAck {
     biz_error: i64,
     ord_status: String,
     exec_status: String,
-    #[serde(deserialize_with = "crate::wire::optional_number")]
+    #[serde(deserialize_with = "safe_cex_engine::de::optional_number_or_blank")]
     price_rp: Option<f64>,
     #[serde(default)]
     code: i64,
     #[serde(default)]
     symbol: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "safe_cex_engine::de::optional_number_or_blank"
+    )]
+    stop_px_rp: Option<f64>,
+}
+impl ReplaceAck {
+    fn accepts(&self, before: &Order, price: f64) -> bool {
+        if self.biz_error != 0 || self.code != 0 {
+            return false;
+        }
+        // An untriggered stop's accepted answer is a blank template (live, 2026-12-24):
+        // no id, `Created`/`Init`. The census proves its trigger, as it does a limit's price.
+        if is_stop(before.kind) {
+            return self.order_id.is_empty()
+                && self.ord_status == "Created"
+                && self.exec_status == "Init"
+                && self.symbol.as_deref() == Some("UNSPECIFIED")
+                && self.stop_px_rp.is_none();
+        }
+        self.order_id == before.id
+            && matches!(self.ord_status.as_str(), "New" | "PartiallyFilled")
+            && matches!(
+                self.exec_status.as_str(),
+                "PendingReplace" | "Replaced" | "ReAdded"
+            )
+            && self.price_rp == Some(price)
+            && self
+                .symbol
+                .as_deref()
+                .is_none_or(|symbol| symbol.eq_ignore_ascii_case(&before.symbol))
+    }
+}
+fn is_stop(kind: OrderType) -> bool {
+    matches!(kind, OrderType::StopLoss | OrderType::TakeProfit)
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -681,6 +727,17 @@ fn trigger(t: StopTriggerType) -> Result<&'static str, String> {
         StopTriggerType::IndexPrice => Ok("ByIndexPrice"),
     }
 }
+/// `limited`: a stop that rests at its own limit price once it fires (TEAL-1178).
+fn native_kind(kind: OrderType, limited: bool) -> &'static str {
+    match (kind, limited) {
+        (OrderType::Market, _) => "Market",
+        (OrderType::Limit, _) => "Limit",
+        (OrderType::TakeProfit, false) => "MarketIfTouched",
+        (OrderType::TakeProfit, true) => "LimitIfTouched",
+        (_, false) => "Stop",
+        (_, true) => "StopLimit",
+    }
+}
 fn plain(o: &PlaceOrderOpts) -> bool {
     matches!(o.kind, OrderType::Limit | OrderType::Market)
         && o.stop_loss.is_none()
@@ -784,7 +841,11 @@ impl PhemexPerpetuals {
             if o.kind == OrderType::Conditional {
                 return Err("Phemex opening trigger orders are disabled until stopPxRp and triggerType are verified".into());
             }
-            if o.trigger_price.is_some() && !o.redundant_protective_trigger() {
+            let stop_limit = o.stop_limit_price();
+            if o.trigger_price.is_some()
+                && !o.redundant_protective_trigger()
+                && stop_limit.is_none()
+            {
                 return Err("Phemex triggerPrice is unsupported for this order type".into());
             }
             if o.client_order_id.is_some() && o.amount > m.limits.amount.max {
@@ -803,8 +864,15 @@ impl PhemexPerpetuals {
                 .account
                 .pos_side(&o.symbol, o.side, reduce)
                 .ok_or("Phemex position side is unknown")?;
-            let p = o
-                .price
+            // A stop's level is its trigger; its limit price, when it has one, stands apart.
+            let p = if stop_limit.is_some() {
+                o.trigger_price
+            } else {
+                o.price
+            }
+            .map(|p| positive(p, m.precision.price))
+            .transpose()?;
+            let stop_limit = stop_limit
                 .map(|p| positive(p, m.precision.price))
                 .transpose()?;
             if o.kind != OrderType::Market && p.is_none() {
@@ -828,12 +896,7 @@ impl PhemexPerpetuals {
             if let Some(t) = brackets.sl {
                 trigger(t)?;
             }
-            let kind = match o.kind {
-                OrderType::Market => "Market",
-                OrderType::Limit => "Limit",
-                OrderType::TakeProfit => "MarketIfTouched",
-                _ => "Stop",
-            };
+            let kind = native_kind(o.kind, stop_limit.is_some());
             let full_close =
                 o.amount == 0.0 && matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit);
             let mut amount = if full_close || o.kind == OrderType::TrailingStopLoss {
@@ -959,9 +1022,9 @@ impl PhemexPerpetuals {
                         params.push(("stopPxRp", num::format(p.unwrap())));
                     }
                     if o.kind != OrderType::Market {
-                        params.push(("priceRp", num::format(p.unwrap())));
+                        params.push(("priceRp", num::format(stop_limit.or(p).unwrap())));
                     }
-                    if o.kind == OrderType::Limit {
+                    if o.kind == OrderType::Limit || stop_limit.is_some() {
                         params.push((
                             "timeInForce",
                             match o.time_in_force.unwrap_or(TimeInForce::GoodTillCancel) {
@@ -1028,7 +1091,10 @@ impl PhemexPerpetuals {
                     },
                     take_profit: tp,
                     stop_loss: sl,
-                    extra: None,
+                    extra: stop_limit.map(|price| safe_cex_engine::model::OrderExtra {
+                        conditional_order_price: Some(price),
+                        ..Default::default()
+                    }),
                 };
                 steps.push_back(Step {
                     method: Method::Put,
@@ -1315,7 +1381,12 @@ impl PhemexPerpetuals {
             None => parent.reduce_only,
         };
         if !child_amend
-            && parent.kind == OrderType::Limit
+            && matches!(
+                parent.kind,
+                OrderType::Limit | OrderType::StopLoss | OrderType::TakeProfit
+            )
+            // A part-filled stop has fired; its edit is refused below.
+            && (parent.kind == OrderType::Limit || parent.filled == 0.)
             && tp.is_none()
             && sl.is_none()
             && let Some(price) = price
@@ -1404,8 +1475,8 @@ impl PhemexPerpetuals {
         Ok(cancel)
     }
 
-    /// A plain limit's price move in place: Phemex answers a refusal with data null
-    /// and keeps the order resting (live, 2026-12-01). Whether `orderQtyRq` counts
+    /// A plain limit's price or a stop's trigger moved in place: a refusal keeps the order
+    /// resting (live), and an omitted trigger source is kept. Whether `orderQtyRq` counts
     /// fills is undocumented, so a resize keeps the cancel and re-place.
     fn native_replace(
         &self,
@@ -1433,7 +1504,14 @@ impl PhemexPerpetuals {
             ("symbol", self.native_symbol(&m.symbol).to_owned()),
             ("orderID", parent.id.clone()),
             ("posSide", pos_side),
-            ("priceRp", num::format(price)),
+            (
+                if is_stop(parent.kind) {
+                    "stopPxRp"
+                } else {
+                    "priceRp"
+                },
+                num::format(price),
+            ),
         ];
         Ok(VecDeque::from([Step {
             method: Method::Put,
@@ -2197,6 +2275,7 @@ impl PhemexPerpetuals {
                         signed_until: None,
                         live: None,
                         cancel_wait: None,
+                        stop_move: None,
                         replacing: None,
                         protect: None,
                         restoring: false,
@@ -2575,7 +2654,6 @@ impl PhemexPerpetuals {
     }
 
     /// The write never left the host, so it has no signature that could still land.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trade_release_withdrawn(
         &mut self,
         id: safe_cex_engine::RequestId,
@@ -2617,6 +2695,7 @@ impl PhemexPerpetuals {
         self.trading.answered = false;
         let mut resolved = false;
         let mut refusal_code = None;
+        let mut unproven_code = None;
         let mut reduce_only_code = None;
         let mut known_effects = false;
         let http_failure = (!(200..300).contains(&response.status))
@@ -2661,6 +2740,8 @@ impl PhemexPerpetuals {
                     11001
                         | 11011
                         | 11027
+                        | 11031
+                        | 11032
                         | 11034
                         | 11035
                         | 11036
@@ -2687,8 +2768,15 @@ impl PhemexPerpetuals {
                     resolved = true;
                     refusal_code = Some(NativeCode::Int(code));
                     return Err(format!(
-                        "Your {} limit order was not changed: Phemex {} {}",
-                        before.symbol, code, env.msg
+                        "Your {} {} was not changed: Phemex {} {}",
+                        before.symbol,
+                        match before.kind {
+                            OrderType::StopLoss => "stop loss",
+                            OrderType::TakeProfit => "take profit",
+                            _ => "limit order",
+                        },
+                        code,
+                        env.msg
                     ));
                 }
                 if matches!(call, Call::Place { .. })
@@ -2705,6 +2793,8 @@ impl PhemexPerpetuals {
                         return Err(safe_cex_engine::error::REDUCE_ONLY_REFUSED.to_owned());
                     }
                 }
+                // The shown text replaces this one, so the code has to travel by itself.
+                unproven_code = (!resolved).then_some(code);
                 return Err(format!("Phemex {} {}", code, env.msg));
             }
             match &request.call {
@@ -2745,19 +2835,15 @@ impl PhemexPerpetuals {
                         })
                         || !row.pos_side.is_empty() && row.pos_side != pos_side.as_str()
                         || !matches!(
-                            row.kind.as_ref(),
-                            "Market" | "Limit" | "Stop" | "MarketIfTouched"
+                            (row.kind.as_ref(), order.extra.is_some()),
+                            ("Market" | "Limit" | "Stop" | "MarketIfTouched", false)
+                                | ("StopLimit" | "LimitIfTouched", true)
                         )
                     {
                         return Err("Phemex create response does not match submitted order".into());
                     }
                     if row.status.eq_ignore_ascii_case("Rejected") {
-                        let kind = match order.kind {
-                            OrderType::Market => "Market",
-                            OrderType::Limit => "Limit",
-                            OrderType::TakeProfit => "MarketIfTouched",
-                            _ => "Stop",
-                        };
+                        let kind = native_kind(order.kind, order.extra.is_some());
                         // Missing correlation is not evidence that our write failed.
                         if identity.client_id.as_ref() == order.client_order_id.as_ref()
                             && identity.client_id.is_some()
@@ -2837,20 +2923,7 @@ impl PhemexPerpetuals {
                         .ok_or("Phemex missing replace acknowledgement")?;
                     let ack: ReplaceAck = serde_json::from_str(raw.get())
                         .map_err(|_| "Phemex’s replace reply couldn’t be read")?;
-                    if ack.order_id != before.id
-                        || ack.biz_error != 0
-                        || ack.code != 0
-                        || !matches!(ack.ord_status.as_str(), "New" | "PartiallyFilled")
-                        || !matches!(
-                            ack.exec_status.as_str(),
-                            "PendingReplace" | "Replaced" | "ReAdded"
-                        )
-                        || ack.price_rp != Some(*price)
-                        || ack
-                            .symbol
-                            .as_deref()
-                            .is_some_and(|symbol| !symbol.eq_ignore_ascii_case(&before.symbol))
-                    {
+                    if !ack.accepts(before, *price) {
                         return Err("Phemex replace acknowledgement does not prove the edit".into());
                     }
                     known_effects = true;
@@ -2952,6 +3025,12 @@ impl PhemexPerpetuals {
                                     }
                                 }),
                             })
+                        })
+                        .or_else(|| {
+                            unproven_code.map(|code| Native {
+                                code: NativeCode::Int(code),
+                                message: "",
+                            })
                         });
                     let fact = match cx.classify_write(
                         context,
@@ -2989,6 +3068,35 @@ impl PhemexPerpetuals {
                     .command
                     .and_then(|id| self.trading.jobs.get(&id))
                     .is_some_and(|job| !job.steps.is_empty());
+                let moved_stop = match &request.call {
+                    Call::Amend { before, .. }
+                        if !has_next
+                            && is_stop(before.kind)
+                            && self.stop_move_unproven(cx, &before.id, None) =>
+                    {
+                        Some(before.id.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(id) = moved_stop {
+                    match cx.serial_plan_settle_wait(plan, slot, context, STOP_MOVE_WAIT_MS) {
+                        Ok(wait) => {
+                            if let Some(job) = request
+                                .command
+                                .and_then(|id| self.trading.jobs.get_mut(&id))
+                            {
+                                job.stop_move = Some((id, wait));
+                                job.effective = true;
+                            }
+                            self.account_write(cx);
+                            self.account_refresh(cx);
+                        }
+                        Err(error) => {
+                            self.finish_failed_trade(cx, request, error.venue_error(), true);
+                        }
+                    }
+                    return;
+                }
                 let wait_for_cancel = request
                     .command
                     .and_then(|id| self.trading.jobs.get(&id))
@@ -3395,6 +3503,26 @@ impl PhemexPerpetuals {
                 job.cancel_wait = None;
             }
         }
+        self.wake_moved_stops(cx, None);
+    }
+    /// Answers each stop move whose trigger is now proven, or that nothing will prove.
+    pub(crate) fn wake_moved_stops(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: Option<crate::account::AmendRead<'_>>,
+    ) {
+        let settled: Vec<_> = (self.trading.jobs.iter())
+            .filter_map(|(command, job)| Some((*command, &job.stop_move.as_ref()?.0)))
+            .filter(|(_, id)| !self.stop_move_unproven(cx, id, read))
+            .map(|(command, _)| command)
+            .collect();
+        for command in settled {
+            if let Some(job) = self.trading.jobs.get_mut(&command)
+                && let Some((_, wait)) = job.stop_move.take()
+            {
+                let _ = cx.release_condition_wait(&wait);
+            }
+        }
     }
     pub(crate) fn replacement_wait_expired(
         &mut self,
@@ -3413,6 +3541,16 @@ impl PhemexPerpetuals {
             return;
         };
         let job = self.trading.jobs.remove(&id).unwrap();
+        if job.stop_move.is_some() {
+            let mut error = VenueError::new(
+                "Phemex accepted your stop change but hasn’t shown it. Check your open orders before trying again.",
+            )
+            .outcome(safe_cex_engine::Outcome::Unknown);
+            error.presents = true;
+            let _ = cx.fail_plan(&job.plan, error.partial_ids(&job.ids));
+            self.orders_reconcile(cx);
+            return;
+        }
         let error = "Phemex cancel was accepted but not confirmed within 10 s; replacement was not sent. Check the order and any position it protected";
         cx.command_error(id, error);
         let _ = cx.fail_plan(&job.plan, error);
@@ -3427,6 +3565,11 @@ impl PhemexPerpetuals {
         else {
             return;
         };
+        // A settled stop move has no further call: only its answer is left.
+        if self.trading.jobs[&id].steps.is_empty() {
+            self.trade_next(cx, id);
+            return;
+        }
         let Some(slot) = cx
             .plan_slots(plan)
             .ok()
@@ -3665,6 +3808,7 @@ mod tests {
                     signed_until: None,
                     live: None,
                     cancel_wait: None,
+                    stop_move: None,
                     replacing: None,
                     protect: None,
                     restoring: false,

@@ -150,6 +150,8 @@ const ENTRY_POINTS: Readonly<Record<string, string>> = Object.freeze({
   // TEAL-751: the Auto SL stop is priced and sized by the enforced-risk crate (wasm), not
   // `prepareCliOrder`, and is sent only while this process holds the account's maintainer lease.
   'apps/cli/src/auto-stop/maintainer.ts': 'the CLI Auto SL maintainer — a reduce-only stop the crate priced',
+  // TEAL-1316: a spike rule's orders, each prepared with `prepareCliOrder`; the Rust engine decides when.
+  'apps/cli/src/spike-triggers/orders.ts': 'a spike rule firing in the CLI',
 
   // Lower-level managers and first-party callers.
   'packages/script-api-core/src/proxy/InProcessProxy.ts': 'the SDK’s own proxy seam',

@@ -11,6 +11,7 @@ pub use address_nonce_setup::{AddressSetupSlots, SetupRetirement};
 
 pub use crate::ControlFrame;
 use crate::book::{Book, BookSide};
+use crate::builder_fee::BuilderFee;
 use crate::capabilities::{AccountLookup, Capabilities};
 use crate::error::{ErrorKind, VenueError};
 use crate::json::{ArrayAt, ArraySplitter, ItemCheck};
@@ -894,9 +895,18 @@ pub enum Command {
     SetTickerSymbols {
         symbols: Vec<String>,
     },
+    /// Counts ticker deliveries for these symbols alone (`section::TICKER_RECEIPTS`).
+    SetTickerReceipts {
+        symbols: Vec<String>,
+    },
     /// Which non-option tickers stream (TEAL-943); reaches `Venue::on_ticker_interest`.
     SetTickerInterest {
         interest: TickerInterest,
+    },
+    /// The account's builder rate, for jobs that have not decided theirs yet
+    /// (TEAL-758); reaches `Venue::on_builder_fee`.
+    SetBuilderFee {
+        fee: BuilderFee,
     },
     SubscribeOrderBook {
         symbol: String,
@@ -1047,7 +1057,9 @@ impl Command {
             | Self::FetchOptionChains { .. }
             | Self::FetchAccountGreeks { .. }
             | Self::SetTickerSymbols { .. }
+            | Self::SetTickerReceipts { .. }
             | Self::SetTickerInterest { .. }
+            | Self::SetBuilderFee { .. }
             | Self::SubscribeOrderBook { .. }
             | Self::UnsubscribeOrderBook { .. }
             | Self::SubscribeCandles { .. }
@@ -1127,6 +1139,7 @@ pub enum Query {
     /// The account's own executions.
     Fills {
         symbol: Option<String>,
+        /// One venue order id. Hyperliquid also takes several joined by commas, one read for all.
         order_id: Option<String>,
         from_ms: Option<f64>,
         to_ms: Option<f64>,
@@ -4191,6 +4204,7 @@ impl<P> Cx<'_, P> {
     pub fn orders_stream_resumed(&mut self) {
         self.io.core.sockets.orders_stale = true;
         self.io.core.sockets.positions_stale |= self.store.loaded().positions_stale;
+        self.store.renew_currency_balances_gap(self.now);
     }
 
     /// A working order the venue reported but the SDK cannot read: the account's order list
@@ -4905,7 +4919,8 @@ impl<V: Venue> Clone for HttpRelease<V> {
 }
 
 /// One exchange implementation. All methods are synchronous and must not block.
-const PUBLIC_FEED_UNAVAILABLE_TEXT: &str = "Live market data couldn’t connect; charts and order books aren’t updating. Check your network connection.";
+const PUBLIC_FEED_UNAVAILABLE_TEXT: &str = "Live market data couldn’t connect; charts and order books aren’t updating. We’re still trying. If this continues, your network or region may be blocking the exchange.";
+const PUBLIC_FEED_RECOVERED_TEXT: &str = "Live market data reconnected";
 
 /// One notice per outage when no public socket opens. A connect timeout or a backoff
 /// timer always delivers an event while a feed is failing, so `is_due` needs no timer.
@@ -4932,11 +4947,13 @@ impl PublicFeedWatch {
         self.attempts.insert(socket);
         self.serial += 1;
     }
-    fn opened(&mut self, socket: SocketId) {
-        if self.attempts.remove(&socket) {
-            self.deadline = None;
-            self.noticed = false;
+    /// True when this open ends an outage that was noticed.
+    fn opened(&mut self, socket: SocketId) -> bool {
+        if !self.attempts.remove(&socket) {
+            return false;
         }
+        self.deadline = None;
+        std::mem::take(&mut self.noticed)
     }
     fn closed(&mut self, socket: SocketId) {
         self.attempts.remove(&socket);
@@ -4982,7 +4999,7 @@ mod public_feed_watch_tests {
     fn a_connect_that_opened_before_the_first_check_arms_no_deadline() {
         let mut watch = PublicFeedWatch::default();
         watch.attempted(SocketId(1));
-        watch.opened(SocketId(1));
+        assert!(!watch.opened(SocketId(1)), "nothing was noticed");
         assert!(!watch.is_due(300.));
         watch.attempted(SocketId(2));
         assert!(!watch.is_due(19000.));
@@ -5006,7 +5023,7 @@ mod public_feed_watch_tests {
         assert!(watch.is_due(20000.));
         watch.attempted(SocketId(1));
         assert!(!watch.is_due(45000.), "one notice per outage");
-        watch.opened(SocketId(1));
+        assert!(watch.opened(SocketId(1)), "the noticed outage is over");
         watch.attempted(SocketId(1));
         assert!(!watch.is_due(50000.));
         assert!(
@@ -5295,6 +5312,14 @@ pub trait Venue {
         false
     }
 
+    /// Whether placement sends a stop-loss or take-profit whose `price` differs from its
+    /// `triggerPrice` as a native stop-limit (TEAL-1178). The engine refuses that order
+    /// `NotSent` elsewhere; a declaring venue formats `PlaceOrderOpts::stop_limit_price`.
+    #[inline]
+    fn places_stop_limits(&self) -> bool {
+        false
+    }
+
     /// Whether every write a command makes is a managed request owned by that command's entry
     /// (or an execution it joins), so a host send authority reaches it (TEAL-872). A venue with
     /// any unmanaged command write (`Cx::request` plus a legacy signing selection) keeps false,
@@ -5564,6 +5589,10 @@ pub trait Venue {
     fn restart_link_count(&self) -> Option<u32> {
         None
     }
+    /// How many restart links were dropped for room while maybe still in use.
+    fn restart_links_dropped(&self) -> Option<u32> {
+        None
+    }
     /// Host scheduling reply for an unissued background intent; zero negotiates support.
     fn on_background_read_admission(
         &mut self,
@@ -5581,6 +5610,11 @@ pub trait Venue {
     /// Cancel and amend route only through stored orders: hold one naming an
     /// acknowledged placement until the store has it (`placement_acks`).
     fn cancel_needs_stored_order(&self) -> bool {
+        false
+    }
+    /// A placement may answer with its client id, so a cancel or amend may name one. It is
+    /// swapped for the listed row's id before any check, lock or venue sees it (TEAL-1124).
+    fn orders_named_by_client_id(&self) -> bool {
         false
     }
     /// The venue judges this stop or take profit edit's trigger itself: it may turn
@@ -5680,9 +5714,9 @@ pub trait Venue {
     ) {
         self.on_signing_receipt(target, release.receipt());
     }
-    /// The host proved this released request never left it (`Engine::http_not_sent`).
+    /// The host proved this released request never reached the venue: it never left the host
+    /// (`Engine::http_not_sent`), or our own proxy refused it before forwarding. Its slot is free.
     /// Undo what `on_signing_release` recorded; `on_http_preparation_failed` follows.
-    #[cfg(not(target_arch = "wasm32"))]
     fn on_release_withdrawn(&mut self, _request: RequestId, _pending: &mut Self::Pending) {}
     /// Shared dispatch signing failure, typed before transport. Composite jobs
     /// retain earlier attempt outcomes when projecting this attempted notSent.
@@ -5905,6 +5939,13 @@ pub trait Venue {
     /// The host named the tickers it reads. A venue that streams by interest must add
     /// every symbol the account holds, works or has a feed open on; others ignore it.
     fn on_ticker_interest(&mut self, _cx: &mut Cx<'_, Self::Pending>, _interest: TickerInterest) {}
+    /// The host learned the trader's builder rate. Only venues with per-trader rates act.
+    fn on_builder_fee(&mut self, _fee: BuilderFee) {}
+    /// Whether this symbol's stored `last` is a trade print. A venue that ever fills it
+    /// with a mid or mark must say so; a price trigger never acts on one (TEAL-750).
+    fn last_is_trade(&self, _store: &Store, _symbol: &str) -> bool {
+        true
+    }
     /// Revalue account-derived state after host-owned public prices change.
     fn on_public_feed(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
     fn on_timer(&mut self, cx: &mut Cx<'_, Self::Pending>, timer: TimerId);
@@ -6488,6 +6529,7 @@ impl<V: Venue> Engine<V> {
             if read_covers {
                 let read = applied.orders_read.as_ref()?;
                 Some(crate::ingest::ReadCovers {
+                    from_reads: true,
                     account: read.account.map(host_time),
                     symbols: (read.symbols.iter())
                         .map(|(symbol, sent)| (symbol.clone(), host_time(*sent)))
@@ -6496,6 +6538,7 @@ impl<V: Venue> Engine<V> {
             } else {
                 let stamp = f64::from_le_bytes(frame[8..16].try_into().expect("parsed header"));
                 Some(crate::ingest::ReadCovers {
+                    from_reads: false,
                     account: Some(host_time(stamp)),
                     symbols: Vec::new(),
                 })
@@ -6803,8 +6846,9 @@ impl<V: Venue> Engine<V> {
         crate::restart_state::seal(scope, &payload)
     }
 
-    /// Restore a record [`Engine::export_restart_state`] sealed for this same
-    /// `scope`. A refusal (another scope, version, a malformed record) applies nothing.
+    /// Merge in a record [`Engine::export_restart_state`] sealed for this same
+    /// `scope`, by an earlier engine or another tab's. A refusal (another scope,
+    /// version, a malformed record) applies nothing.
     pub fn restore_restart_state(
         &mut self,
         scope: &str,
@@ -6817,6 +6861,11 @@ impl<V: Venue> Engine<V> {
     /// [`Venue::restart_link_count`].
     pub fn restart_link_count(&self) -> Option<u32> {
         self.venue.restart_link_count()
+    }
+
+    /// [`Venue::restart_links_dropped`].
+    pub fn restart_links_dropped(&self) -> Option<u32> {
+        self.venue.restart_links_dropped()
     }
 
     pub fn store(&self) -> &Store {
@@ -6952,7 +7001,20 @@ impl<V: Venue> Engine<V> {
             self.io.receive_command_wait(id, deadline, now);
         }
         match &event {
-            Event::WsOpened { socket } => self.io.core.public_feed_watch.opened(*socket),
+            Event::WsOpened { socket } => {
+                if self.io.core.public_feed_watch.opened(*socket) {
+                    // Pushed like the notice it ends, so no log level can hide one of the pair.
+                    self.io
+                        .core
+                        .actions
+                        .push(Action::Notice(Notice::Event(LogEvent {
+                            level: Level::Info,
+                            code: log_code::PUBLIC_FEED_RECOVERED,
+                            message: PUBLIC_FEED_RECOVERED_TEXT.to_owned(),
+                            fields: Vec::new(),
+                        })));
+                }
+            }
             Event::WsClosed { socket, .. } | Event::WsRouteExhausted { socket } => {
                 self.io.core.public_feed_watch.closed(*socket)
             }
@@ -7068,6 +7130,8 @@ impl<V: Venue> Engine<V> {
         // Frame-fed, the source's STATUS says it, whatever this engine's own sockets do.
         if std::mem::take(&mut self.io.core.sockets.positions_stale) && !self.io.core.frame_fed {
             self.store.mark_positions_stale(self.io.core.dispatch_now);
+            self.store
+                .mark_currency_balances_stale(self.io.core.dispatch_now);
         }
     }
 
@@ -7465,6 +7529,11 @@ impl<V: Venue> Engine<V> {
                 }
             }
         }
+        if self.venue.orders_named_by_client_id()
+            && let Event::Command(command) = &mut event
+        {
+            crate::placement_acks::resolve_client_ids(&self.store, command);
+        }
         if self.public_feed_policy() != PublicFeedPolicy::Direct
             && matches!(&event, Event::WsOpened { socket } | Event::WsBinary { socket, .. }
             | Event::WsMessage { socket, .. } | Event::WsClosed { socket, .. }
@@ -7502,6 +7571,21 @@ impl<V: Venue> Engine<V> {
                 Event::Command(Command::SetTickerInterest { .. }) if self.io.core.frame_fed => {}
                 Event::Command(Command::UnsubscribeOrderBook { symbol }) => {
                     self.shared_books.remove(symbol);
+                    return;
+                }
+                Event::Command(Command::SetTickerReceipts { symbols }) => {
+                    if !symbols.is_empty() {
+                        let mut cx = Cx {
+                            now,
+                            store: &mut self.store,
+                            io: &mut self.io,
+                        };
+                        cx.notice(
+                            Level::Warn,
+                            log_code::TICKER_RECEIPTS_UNSUPPORTED,
+                            "Ticker receipts are not supported on an account without its own price feed",
+                        );
+                    }
                     return;
                 }
                 Event::Command(
@@ -7549,9 +7633,13 @@ impl<V: Venue> Engine<V> {
             Event::Command(Command::RepairSubscription(topic)) => {
                 self.repair_subscription(now, &topic);
             }
+            Event::Command(Command::SetTickerReceipts { symbols }) => {
+                cx.store.set_ticker_receipts(symbols);
+            }
             Event::Command(Command::SetTickerInterest { interest }) => {
                 self.venue.on_ticker_interest(&mut cx, interest)
             }
+            Event::Command(Command::SetBuilderFee { fee }) => self.venue.on_builder_fee(fee),
             // Before the frame-fed refusal: an unimplemented read is Unsupported there too.
             Event::Command(Command::Venue {
                 command,
@@ -7947,19 +8035,63 @@ impl<V: Venue> Engine<V> {
                     );
                     return;
                 }
-                // TEAL-1181: the entry would fill later with no stop, so nothing is sent.
+                // TEAL-1255: Spot has no short, so such a buy would spend cash; nothing is sent.
                 if let Command::PlaceOrders { command, orders } = &command
-                    && self.venue.capabilities().refuses_resting_entry_legs
-                    && orders
-                        .iter()
-                        .any(crate::model::PlaceOrderOpts::resting_entry_with_attached_legs)
+                    && let Some((index, order, reason)) =
+                        orders.iter().enumerate().find_map(|(index, order)| {
+                            let spot = cx.store.market(&order.symbol)?.is_spot == Some(true);
+                            let reason = order.position_only_buy().filter(|_| spot)?;
+                            Some((index, order, reason))
+                        })
+                {
+                    // The whole batch is refused, so say which order caused it.
+                    let message = if orders.len() == 1 {
+                        reason.to_owned()
+                    } else {
+                        format!(
+                            "Order {} of {} ({} buy): {reason}",
+                            index + 1,
+                            orders.len(),
+                            order.symbol
+                        )
+                    };
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(message)
+                            .kind(ErrorKind::InvalidInput)
+                            .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
+                // TEAL-1181, TEAL-1285: the legs are not tied to the entry's fill, so nothing is sent.
+                let capabilities = self.venue.capabilities();
+                if let Command::PlaceOrders { command, orders } = &command
+                    && capabilities.refuses_resting_entry_legs
+                    && orders.iter().any(|order| {
+                        order.limit_with_untied_legs(capabilities.enforces_reduce_only)
+                    })
                 {
                     cx.refuse_before_entry(
                         *command,
                         VenueError::new(crate::model::resting_entry_legs_refusal(
                             self.venue.display_name(),
+                            capabilities.enforces_reduce_only,
                         ))
                         .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
+                if let Command::PlaceOrders { command, orders } = &command
+                    && let Some(reason) = orders.iter().find_map(|order| {
+                        order.stop_limit_refusal(
+                            self.venue.display_name(),
+                            self.venue.places_stop_limits(),
+                        )
+                    })
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(reason).outcome(crate::Outcome::NotSent),
                     );
                     return;
                 }
@@ -9772,6 +9904,9 @@ impl<V: Venue> Engine<V> {
         }
         if let Some(pending) = &pending {
             self.store.write(pending, &mut w);
+            self.store.write_ticker_receipts(pending, &mut w, |symbol| {
+                self.venue.last_is_trade(&self.store, symbol)
+            });
             if let Some(state) = self.venue.export_venue_state_for(&self.store)
                 && self.venue_state_sent.as_deref() != Some(state.as_slice())
             {

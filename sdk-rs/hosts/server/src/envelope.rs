@@ -1,5 +1,6 @@
 //! Today's `wss /account` JSON envelope (NX `services/exchange-server/src/server.ts`).
 pub use crate::publication::{RequestedInterval, RequestedTickers};
+use safe_cex_engine::builder_fee::BuilderFee;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -64,6 +65,10 @@ pub struct InitPayload {
     /// selects keyed patches. Absent or anything else keeps whole sections.
     #[serde(default, skip_serializing)]
     pub scxf_section_deltas: Option<serde_json::Value>,
+    /// The trader's own builder rate (TEAL-758), `null` while the client does not know it.
+    /// Never part of the fingerprint: a running resident takes it as `set-builder-fee`.
+    #[serde(default, skip_serializing)]
+    pub builder_fee_bps: BuilderFee,
     #[serde(default, deserialize_with = "key")]
     pub key: String,
     #[serde(default, deserialize_with = "text")]
@@ -124,6 +129,7 @@ impl InitPayload {
     pub(crate) fn drop_client_broker(&mut self) {
         self.hyperliquid_builder = None;
         self.okx_broker_id = None;
+        self.builder_fee_bps = BuilderFee::Standard;
     }
 }
 
@@ -239,6 +245,73 @@ pub struct ApplySettings {
     pub instance_id: Option<String>,
 }
 
+/// A client's risk policy report. `mode` alone serves the automated-opening gate; the resident's
+/// Auto SL also needs every record, each `{}` when empty (`RiskPolicy::delivery`).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RiskPolicy {
+    pub account_name: String,
+    pub instance_id: Option<String>,
+    pub revision: u64,
+    pub mode: Value,
+    /// The client holds records it cannot send (unreadable or over its size limit), so the ones the
+    /// resident has may be out of date. An older client that never sends records leaves it out.
+    #[serde(default)]
+    pub unsendable: bool,
+    #[serde(default)]
+    pub planned_stops: Value,
+    #[serde(default)]
+    pub frozen: Value,
+    #[serde(default)]
+    pub excluded: Value,
+    #[serde(default)]
+    pub owned: Value,
+}
+
+impl RiskPolicy {
+    /// What the resident reads: only this account's rows, filed under the name it runs as, since a
+    /// second device may label the same venue account differently.
+    pub fn delivery(&self, resident: &str) -> crate::resident_auto_stop::Delivery {
+        let row = |record: &Value| match record.get(&self.account_name) {
+            Some(row) => json!({ resident: row }),
+            None => json!({}),
+        };
+        let planned = row(&self.planned_stops);
+        let planned_stops = serde_json::from_value(planned).ok();
+        let mode_only = self.unsendable
+            || planned_stops.is_none()
+            || [
+                &self.planned_stops,
+                &self.frozen,
+                &self.excluded,
+                &self.owned,
+            ]
+            .iter()
+            .any(|record| !record.is_object());
+        // the ownership record is maps by account, beside a few members of its own
+        let owned = self.owned.as_object().into_iter().flatten();
+        let owned = owned.map(|(key, member)| {
+            let member = if member.is_object() {
+                row(member)
+            } else {
+                member.clone()
+            };
+            (key.clone(), member)
+        });
+        crate::resident_auto_stop::Delivery {
+            revision: self.revision,
+            mode: self.mode.clone(),
+            planned_stops: planned_stops.unwrap_or_default(),
+            frozen: row(&self.frozen),
+            excluded: row(&self.excluded),
+            owned: Value::Object(owned.collect()),
+            mode_only,
+            unsendable: self.unsendable,
+            transit: None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "t", content = "d", rename_all = "kebab-case")]
 pub enum Inbound {
@@ -252,6 +325,8 @@ pub enum Inbound {
     OrderCancelQueued(crate::order_contract::CancelQueued),
     Init(Box<InitPayload>),
     ApplySettings(ApplySettings),
+    #[serde(rename = "risk.policy")]
+    RiskPolicy(RiskPolicy),
     Msg(AccountMsg),
     SignRes(Value),
     Dispose {
@@ -359,7 +434,21 @@ pub(crate) fn with_account_label(text: String, label: &str) -> String {
             }
         }
     }
-    data.insert("accountName".into(), label.into());
+    let named = data.insert("accountName".into(), label.into());
+    // the ownership record is keyed by account name, and a client reads only its own (TEAL-656)
+    if data.get("op").and_then(Value::as_str) == Some("auto-stop-owned")
+        && let Some(named) = named.as_ref().and_then(Value::as_str)
+        && let Some(maps) = data
+            .get_mut("data")
+            .and_then(|data| data.get_mut("autoStopOwned"))
+            .and_then(Value::as_object_mut)
+    {
+        for map in maps.values_mut().filter_map(Value::as_object_mut) {
+            if let Some(rows) = map.remove(named) {
+                map.insert(label.into(), rows);
+            }
+        }
+    }
     envelope(kind, frame["d"].take())
 }
 

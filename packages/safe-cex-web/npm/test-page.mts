@@ -1,6 +1,6 @@
 // The packed client, with its released engine, in a page whose every connection is a stub that
 // gives recorded answers. Nothing leaves this process.
-import type { Market, Order, Ticker } from '@tealstreet/safe-cex/src/types';
+import type { Market, Order, Position, Ticker } from '@tealstreet/safe-cex/src/types';
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -50,6 +50,8 @@ export const actions: any[] = [];
 export const approvals = new Map<string, string>();
 /** What Hyperliquid answers when asked about an address, unless a test changes that. */
 export const venue = {
+  /** What its answer to an order waits for. */
+  answers: undefined as Promise<void> | undefined,
   userRole(user: string): object {
     const owner = approvals.get(user.toLowerCase());
     return owner ? { role: 'agent', data: { user: owner } } : { role: 'missing' };
@@ -92,7 +94,9 @@ page.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   hosts.add(url.origin);
   assert.equal(url.origin, VENUE, `the page asked ${url.origin}`);
   const body = JSON.parse(request ? await request.text() : String(init?.body));
-  return Response.json(answer(url, body));
+  const answered = answer(url, body);
+  if (url.pathname === '/exchange') await venue.answers;
+  return Response.json(answered);
 };
 page.XMLHttpRequest = class {
   open(_: string, url: string) {
@@ -141,17 +145,23 @@ export const restingOrder = {
   ...{ id: '100', symbol: 'BTC-PERP', side: 'buy', type: 'limit', status: 'open' },
   ...{ price: 50_000, amount: 0.01, filled: 0, remaining: 0.01, reduceOnly: false },
 } as Order;
-const ticker = {
+export const ticker = {
   ...{ id: 'BTC', symbol: 'BTC-PERP', bid: 60_000, ask: 60_001, last: 60_000, mark: 60_000, index: 60_000 },
   ...{ percentage: 0, fundingRate: 0, volume: 0, quoteVolume: 0, openInterest: 0 },
 } as Ticker;
 
-const account = { orders: [restingOrder], positions: [], balance: { used: 0, free: 1, total: 1, upnl: 0 } };
+export const account = {
+  orders: [restingOrder],
+  positions: [] as Position[],
+  balance: { used: 0, free: 1, total: 1, upnl: 0 },
+};
 const LOADED = { markets: true, tickers: true, balance: true, orders: true, positions: true, positionsComplete: true };
 
 /** The hosted server: every account it was sent, and what it knows of each when asked for a snapshot. */
 export const server = {
   loaded: LOADED as object,
+  /** Everything the page sent, in order. */
+  frames: [] as { socket: Socket; t: string; d: any }[],
   inits: [] as { socket: Socket; accountName: string; instanceId: string; seq: number }[],
   /** Sends the latest registration a frame that says how complete the account's data is. */
   frame(loaded: object, { snapshot = false, skip = 0 } = {}) {
@@ -169,6 +179,8 @@ export const server = {
 
 function serve(socket: Socket, { t, d }: any) {
   assert.equal(new URL(socket.url).host, 'server.test');
+  server.frames.push({ socket, t, d });
+  if (t === 'ping') socket.receive({ t: 'pong', d });
   if (t !== 'init') return;
   assert.equal(d.hyperliquidBuilder, undefined, 'the page sent the server another builder');
   server.inits.push({ socket, accountName: d.accountName, instanceId: d.instanceId, seq: 0 });
