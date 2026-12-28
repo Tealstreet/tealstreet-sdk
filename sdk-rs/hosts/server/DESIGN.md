@@ -2340,12 +2340,31 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
     the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,
     `adopt_own_legs_after_fill`), which is how the page knows its own stop after a take profit
     rebuilds it under a new id. The resident has it off (`is_own_leg_after_fill` under
-    `AutoStopState::resident`, TEAL-871), so there a rebuilt stop reads as the trader's: the
-    resident stands aside on that whole-stop slot rather than adopting by price. On the page the path
+    `AutoStopState::resident`, TEAL-871), so on Bitunix a rebuilt stop reads as the trader's: the
+    resident stands aside on that whole-stop slot rather than adopting by price.
+    **On Orderly it follows its own stop across a rebuild (TEAL-1005, `follow_rebuilt_slot_stop`).**
+    The price alone proves nothing, so all of this must hold on complete order lists: its own whole
+    stop was listed on that symbol and side at that trigger and is gone; the new one is the only whole
+    stop there and was not there before it; the pair's take profit changed with it, which is what
+    makes Orderly rebuild; it shows within 30 s, in the same open trade. Either row may change first. The new
+    stop may be listed before the old one leaves. Where the old one leaves first, no stop is placed for up to
+    5 s (`rebuild_wait_left`, `PUT_BACK_MS`), since it would race the rebuild and the trader's new take
+    profit; with none listed by then a first stop goes in as usual, so a stop the trader cancels is put back that
+    much later. As usual includes the 10 s a fresh placement has to show (`WHOLE_PENDING_MS`): a stop that leaves
+    within them is placed again only once they end. The memory ends with the trade, also one whose stop filled and left nothing on the symbol
+    for a pass to look at (`forget_ended_slot_stops`). A trader's claim on the new id
+    or on the one it replaced wins whenever it is heard, and a whole stop a client sends for the trader
+    ends the memory at once. What is left: a trader who, on Orderly's own site, replaces the stop
+    at exactly its price while also changing the take profit cannot be told apart, and that stop is
+    moved as Auto SL's, as it is on the page. The memory is this process's: a pair rebuilt while the box
+    was away, or before a rebuilt account's first look, reads as the trader's. After a restart the followed
+    id is still the resident's (it is in the saved ids), but a late claim on the stop it replaced no longer
+    ends that; a claim on the followed id does (the limit TEAL-931 has too).
+    On the page the path
     carries Auto SL's stop across the rebuild only at its own symbol, side and trigger price; a stop
     left at another price, or on the other side, stays the trader's (TEAL-956,
-    `orderly_keeps_its_stop_rebuilt_under_a_new_id_at_its_price`; the resident's stand-aside:
-    `orderly_resident_stands_aside_on_its_rebuilt_stop`).
+    `orderly_keeps_its_stop_rebuilt_under_a_new_id_at_its_price`). With no take profit changed, the
+    resident stands aside (`orderly_resident_stands_aside_on_its_rebuilt_stop`).
   - Orderly's amount-0 whole-position stop (TEAL-956). It cancels the side's proven
     `POSITIONAL_TP_SL` in the resolved margin mode and re-posts it at the resident's price with
     its take-profit, so the trader's stop price is lost and the new one can be looser. A quantity

@@ -6,9 +6,15 @@ runs:
     - name: Fetch only tested source and landing history
       shell: bash
       working-directory: ${{ github.workspace }}
-      # This completes the checkout, so it gets one retry too. A second failure fails the job.
+      env:
+        # GitHub can prepare this much history for a minute before it sends any, so it waits longer than a checkout.
+        GIT_HTTP_LOW_SPEED_TIME: 90
+        GIT_LIMIT_SECONDS: 120
+      # This completes the checkout, so it gets three tries too. A third failure fails the job.
       run: |
-        python3 "$GITHUB_ACTION_PATH/fetch-history.py" && exit 0
-        echo "::warning::The history fetch failed; trying it once more"
-        sleep 10
+        for _ in 1 2; do
+          python3 "$GITHUB_ACTION_PATH/fetch-history.py" && exit 0
+          echo "::warning::The history fetch failed; trying it again"
+          sleep 10
+        done
         python3 "$GITHUB_ACTION_PATH/fetch-history.py"

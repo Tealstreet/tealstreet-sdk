@@ -1558,7 +1558,19 @@ impl Okx {
                 (p.clone(), risk)
             })
             .collect();
-        let rows = builder.commit(current, |(p, _)| p.id.clone());
+        // Another mode's flat row must not stand in for a stored position whose own row was rejected.
+        let rows = builder.commit(current, |(p, _)| {
+            if closes_another(cx.store, p) {
+                String::new()
+            } else {
+                p.id.clone()
+            }
+        });
+        let live: HashSet<_> = rows
+            .iter()
+            .filter(|(p, _)| !flat(p))
+            .map(|(p, _)| p.id.clone())
+            .collect();
         let changed: HashSet<_> = self
             .account
             .position_versions
@@ -1568,12 +1580,12 @@ impl Okx {
             .collect();
         self.account.risk.retain(|id, _| changed.contains(id));
         for (position, risk) in rows {
-            if changed.contains(&position.id) {
+            if changed.contains(&position.id) || (flat(&position) && live.contains(&position.id)) {
                 continue;
             }
             Self::setting(cx, &position);
             self.account.risk.insert(position.id.clone(), risk);
-            if position.contracts != 0.0 || position.notional != 0.0 {
+            if !flat(&position) {
                 positions.push(position);
             }
         }
@@ -2763,6 +2775,9 @@ impl Okx {
                 let decoded =
                     json::each::<PositionRow<'_>>(rows, |row| {
                         if let Some((p, risk)) = self.position(cx, &row) {
+                            if closes_another(cx.store, &p) {
+                                return;
+                            }
                             valid = true;
                             named.insert(p.id.clone());
                             self.account.revision += 1;
@@ -2980,10 +2995,11 @@ impl Okx {
                     pos.abs() * mark * m.contract_size.unwrap_or(1.0)
                 },
                 leverage,
-                margin_type: Some(if p.mgn_mode == "cross" {
-                    MarginType::Cross
-                } else {
+                // It decides a closing order's `tdMode`, so a row that names no mode stays cross.
+                margin_type: Some(if p.mgn_mode == "isolated" {
                     MarginType::Isolated
+                } else {
+                    MarginType::Cross
                 }),
                 position_mode: Some(if cx.store.hedged() {
                     PositionMode::Hedged
@@ -3228,6 +3244,13 @@ impl Okx {
                         } else {
                             None
                         },
+                        // Hedge mode ignores `reduceOnly`, so only the row's own leg says what
+                        // it closes (TEAL-487). Net-mode rows name `net`.
+                        position_side: match o.pos_side {
+                            "long" => Some(PositionSide::Long),
+                            "short" => Some(PositionSide::Short),
+                            _ => None,
+                        },
                         ..OrderExtra::default()
                     }),
                 }
@@ -3249,6 +3272,20 @@ pub(crate) fn trigger(value: &str) -> StopTriggerType {
         "index" => StopTriggerType::IndexPrice,
         _ => StopTriggerType::LastPrice,
     }
+}
+
+fn flat(position: &Position) -> bool {
+    position.contracts == 0.0 && position.notional == 0.0
+}
+
+/// OKX sends a size-0 row for the cross position when an entry is placed or cancelled beside an
+/// isolated one. Both share our position id, so only a row in the held mode closes it (TEAL-1313).
+fn closes_another(store: &safe_cex_engine::Store, row: &Position) -> bool {
+    flat(row)
+        && store
+            .positions()
+            .iter()
+            .any(|held| held.id == row.id && held.margin_type != row.margin_type)
 }
 
 /// An open position row on a listed market whose only missing input is a price.

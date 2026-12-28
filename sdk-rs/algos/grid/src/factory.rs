@@ -1,0 +1,662 @@
+//! Runs one account's grids on the shared algo runtime: `grid:*` ops arrive through
+//! [`AlgoFactory`], and the book's effects become engine commands and wire replies.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
+use std::rc::Rc;
+
+use safe_cex_algos::{AlgoCx, AlgoFactory, Change, executor};
+use safe_cex_engine::engine::{Command, Query, VenueAction};
+use safe_cex_engine::error::{Outcome, VenueError};
+use safe_cex_engine::model::{CancelOrderRef, PositionSide};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+use crate::answer;
+use crate::book::{Effect, GridBook, Key, OnDuration, Settings, View};
+use crate::outcome::CancelOutcome;
+use crate::plan::{GridParams, GridPlan, GridSide, PlanContext, Quote, Spacing, plan};
+
+/// The first eight hex digits of every grid order's client ID ("tsgd"), which an attached
+/// stop inherits.
+pub const CLIENT_ID_MARKER: &str = "0x74736764";
+/// How long a cancel has to answer (contract, section 5).
+pub const CANCEL_ANSWER_MS: u64 = 8_000;
+/// How long anything else has to answer before it counts as unknown. The engine's own wait
+/// only refuses a command that starts late: nothing ends one that is already on its way.
+/// Longer than that wait, so a slow answer is still used.
+pub const ANSWER_MS: u64 = safe_cex_engine::DEFAULT_COMMAND_WAIT_MS as u64 + 10_000;
+/// The only venue whose attached stops are proven (contract, section 12).
+const VENUE: &str = "hyperliquid";
+
+pub const GRID_OPS: &[&str] = &[
+    "grid:start",
+    "grid:update",
+    "grid:pause",
+    "grid:resume",
+    "grid:stop",
+];
+
+/// What only the host knows about the account.
+pub trait GridHost {
+    /// Fees (a builder fee included), margin and maintenance for a grid on `symbol` now.
+    fn context(&self, symbol: &str) -> Result<PlanContext, String>;
+    /// Why no grid may start on `symbol`: another algo is opening there, or a kill switch.
+    fn refuses_start(&self, symbol: &str) -> Option<String> {
+        let _ = symbol;
+        None
+    }
+}
+
+#[derive(Clone)]
+pub struct GridFactory(Rc<Inner>);
+
+struct Inner {
+    /// The account's context, never a socket's: a grid outlives the client that started it.
+    cx: AlgoCx,
+    host: Rc<dyn GridHost>,
+    grids: RefCell<Vec<GridBook>>,
+    /// Order IDs last seen in the store, to notice one that left it.
+    listed: RefCell<HashSet<String>>,
+    /// The last state sent, without the PnL that moves with every price.
+    published: RefCell<Value>,
+    woken: Notify,
+    started: Cell<bool>,
+    seed: RandomState,
+    minted: Cell<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Range {
+    side: String,
+    lower: f64,
+    upper: f64,
+    levels: u32,
+    spacing: String,
+    size: f64,
+    max_loss: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Start {
+    id: String,
+    symbol: String,
+    #[serde(flatten)]
+    range: Range,
+    #[serde(default)]
+    reanchor: bool,
+    #[serde(default)]
+    on_duration: Option<String>,
+    #[serde(default)]
+    duration_ms: Option<f64>,
+    /// The plan the user confirmed, as [`plan_json`] writes it.
+    plan: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Update {
+    id: String,
+    #[serde(default)]
+    reanchor: Option<bool>,
+    #[serde(default)]
+    on_duration: Option<String>,
+    /// Absent leaves it; null removes it.
+    #[serde(default, deserialize_with = "present")]
+    duration_ms: Option<Option<f64>>,
+    #[serde(default)]
+    range: Option<Range>,
+    #[serde(default)]
+    plan: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    id: String,
+    /// Only `grid:stop` reads it. The position is kept unless the user chose otherwise.
+    #[serde(default)]
+    close: bool,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Option<f64>>, D::Error> {
+    Option::<f64>::deserialize(value).map(Some)
+}
+
+impl Range {
+    fn params(&self) -> Result<GridParams, String> {
+        Ok(GridParams {
+            side: match self.side.as_str() {
+                "long" => GridSide::Long,
+                "short" => GridSide::Short,
+                other => return Err(format!("Unknown grid side {other}")),
+            },
+            lower: self.lower,
+            upper: self.upper,
+            levels: self.levels,
+            spacing: match self.spacing.as_str() {
+                "arithmetic" => Spacing::Arithmetic,
+                "geometric" => Spacing::Geometric,
+                other => return Err(format!("Unknown grid spacing {other}")),
+            },
+            size: self.size,
+            max_loss: self.max_loss,
+        })
+    }
+}
+
+fn on_duration(value: &str) -> Result<OnDuration, String> {
+    match value {
+        "keep" => Ok(OnDuration::Keep),
+        "close" => Ok(OnDuration::Close),
+        other => Err(format!("Unknown grid ending {other}")),
+    }
+}
+
+fn valid_duration(value: Option<f64>) -> Result<Option<f64>, String> {
+    match value {
+        Some(ms) if !(ms.is_finite() && ms > 0.0) => {
+            Err("The grid’s duration must be longer than zero".into())
+        }
+        value => Ok(value),
+    }
+}
+
+/// The orders a plan would place: what the user confirms, and what a start is held to.
+pub fn plan_json(plan: &GridPlan) -> Value {
+    json!({
+        "levels": plan.levels.iter()
+            .map(|level| json!({"open": level.open, "close": level.close}))
+            .collect::<Vec<_>>(),
+        "levelSize": plan.level_size,
+        "notional": plan.notional,
+        "stopPrice": plan.stop_price,
+        "liquidationPrice": plan.liquidation_price,
+    })
+}
+
+/// [`GridPlan::same_orders`] for a plan that came back over the wire.
+fn confirmed(ours: &GridPlan, theirs: &Value) -> bool {
+    let ours = plan_json(ours);
+    ["levels", "levelSize", "stopPrice"]
+        .iter()
+        .all(|field| ours[*field] == theirs[*field])
+}
+
+impl GridFactory {
+    pub fn new(account_cx: AlgoCx, host: Rc<dyn GridHost>) -> Self {
+        Self(Rc::new(Inner {
+            cx: account_cx,
+            host,
+            grids: RefCell::default(),
+            listed: RefCell::default(),
+            published: RefCell::default(),
+            woken: Notify::new(),
+            started: Cell::new(false),
+            seed: RandomState::new(),
+            minted: Cell::new(0),
+        }))
+    }
+
+    /// Every grid's state frame, for the account's store.
+    pub fn active_grids(&self) -> Vec<Value> {
+        let grids = self.0.grids.borrow();
+        grids.iter().map(|grid| self.0.state(grid)).collect()
+    }
+}
+
+impl AlgoFactory for GridFactory {
+    fn ops(&self) -> &'static [&'static str] {
+        GRID_OPS
+    }
+
+    fn handle(&self, op: &str, data: &str, _op_cx: &AlgoCx) -> Result<(), String> {
+        fn parse<'a, T: Deserialize<'a>>(op: &str, data: &'a str) -> Result<T, String> {
+            serde_json::from_str(data).map_err(|error| format!("{op}: {error}"))
+        }
+        let inner = &self.0;
+        if inner.cx.scope.is_disposed() {
+            return Err("The account is stopping".into());
+        }
+        match op {
+            "grid:start" => inner.start(parse(op, data)?),
+            "grid:update" => inner.update(parse(op, data)?),
+            "grid:pause" => inner.control(&parse::<Target>(op, data)?.id, GridBook::pause),
+            "grid:resume" => {
+                let id = parse::<Target>(op, data)?.id;
+                let symbol = inner.find(&id)?;
+                if let Some(reason) = inner.host.refuses_start(&symbol) {
+                    return Err(reason);
+                }
+                inner.control(&id, GridBook::resume)
+            }
+            "grid:stop" => {
+                let Target { id, close } = parse(op, data)?;
+                inner.control(&id, |grid, view| grid.stop(close, view))
+            }
+            _ => Err(format!("Unknown grid op {op}")),
+        }
+    }
+}
+
+impl Inner {
+    fn find(&self, id: &str) -> Result<String, String> {
+        let grids = self.grids.borrow();
+        grids
+            .iter()
+            .find(|grid| grid.id == id)
+            .map(|grid| grid.symbol.clone())
+            .ok_or_else(|| "The grid isn’t running".to_owned())
+    }
+
+    fn start(self: &Rc<Self>, start: Start) -> Result<(), String> {
+        let params = start.range.params()?;
+        let symbol = start.symbol;
+        let duration_ms = valid_duration(start.duration_ms)?;
+        let on_duration = start
+            .on_duration
+            .as_deref()
+            .map_or(Ok(OnDuration::Keep), on_duration)?;
+        {
+            let store = self.cx.port.store();
+            if store.venue != VENUE {
+                return Err("Grids are only available on Hyperliquid".into());
+            }
+            if !store.markets.contains_key(&symbol) {
+                return Err(format!("{symbol} isn’t available"));
+            }
+            if store.loaded.as_ref().is_none_or(|loaded| !loaded.positions) {
+                return Err("Your positions are still loading. Try again in a moment.".into());
+            }
+            if store
+                .positions
+                .iter()
+                .any(|position| position.symbol == symbol && position.contracts != 0.0)
+            {
+                return Err(format!(
+                    "Close your {symbol} position first: a grid can’t tell it from its own"
+                ));
+            }
+        }
+        for grid in self.grids.borrow().iter() {
+            if grid.id == start.id {
+                return Err("This grid is already running".into());
+            }
+            if grid.symbol == symbol {
+                return Err(format!("A grid is already running on {symbol}"));
+            }
+        }
+        if let Some(reason) = self.host.refuses_start(&symbol) {
+            return Err(reason);
+        }
+        let context = self.host.context(&symbol)?;
+        let plan = plan(&params, &context).map_err(|refusal| format!("{refusal:?}"))?;
+        if !confirmed(&plan, &start.plan) {
+            return Err("The grid’s plan changed. Review it and start again.".into());
+        }
+        let settings = Settings {
+            reanchor: start.reanchor,
+            on_duration,
+            duration_ms,
+        };
+        let now = self.cx.now_ms();
+        let grid = GridBook::new(start.id, symbol, params, settings, &context, plan, now);
+        self.grids.borrow_mut().push(grid);
+        self.ensure_driver();
+        self.advance(|_, _| {});
+        Ok(())
+    }
+
+    fn update(self: &Rc<Self>, update: Update) -> Result<(), String> {
+        let symbol = self.find(&update.id)?;
+        let (mut settings, side) = {
+            let grids = self.grids.borrow();
+            let grid = grids.iter().find(|grid| grid.id == update.id);
+            let grid = grid.expect("found above");
+            (grid.settings(), grid.side())
+        };
+        if let Some(reanchor) = update.reanchor {
+            settings.reanchor = reanchor;
+        }
+        if let Some(ending) = &update.on_duration {
+            settings.on_duration = on_duration(ending)?;
+        }
+        if let Some(duration) = update.duration_ms {
+            settings.duration_ms = valid_duration(duration)?;
+        }
+        let replan = match update.range {
+            None => None,
+            Some(range) => {
+                let params = range.params()?;
+                if params.side != side {
+                    return Err("A grid can’t change side. Start a new one.".into());
+                }
+                let context = self.host.context(&symbol)?;
+                let plan = plan(&params, &context).map_err(|refusal| format!("{refusal:?}"))?;
+                if !update.plan.is_some_and(|theirs| confirmed(&plan, &theirs)) {
+                    return Err("The grid’s plan changed. Review it and try again.".into());
+                }
+                Some((params, context, plan))
+            }
+        };
+        self.control(&update.id, |grid, view| grid.update(settings, replan, view))
+    }
+
+    fn control(
+        self: &Rc<Self>,
+        id: &str,
+        act: impl FnOnce(&mut GridBook, &View<'_>) -> Result<Vec<Effect>, String>,
+    ) -> Result<(), String> {
+        let effects = self
+            .with(id, act)
+            .unwrap_or_else(|| Err("The grid isn’t running".to_owned()))?;
+        self.run(id, effects);
+        self.publish();
+        self.woken.notify_one();
+        Ok(())
+    }
+
+    /// Calls `act` on one grid with the account as it is now. No borrow outlives it.
+    fn with<T>(&self, id: &str, act: impl FnOnce(&mut GridBook, &View<'_>) -> T) -> Option<T> {
+        let mut grids = self.grids.borrow_mut();
+        let grid = grids.iter_mut().find(|grid| grid.id == id)?;
+        let symbol = grid.symbol.clone();
+        let (quote, live) = {
+            let store = self.cx.port.store();
+            let tick = store
+                .markets
+                .get(&symbol)
+                .map_or(0.0, |market| market.precision.price);
+            // Without a watched book the venue reports no bid or ask, only a last price.
+            let quote = store.tickers.get(&symbol).map(|ticker| Quote {
+                bid: if ticker.bid > 0.0 {
+                    ticker.bid
+                } else {
+                    ticker.last - tick
+                },
+                ask: if ticker.ask > 0.0 {
+                    ticker.ask
+                } else {
+                    ticker.last
+                },
+                mark: ticker.mark,
+            });
+            let live: f64 = store
+                .positions
+                .iter()
+                .filter(|position| position.symbol == symbol)
+                .map(|position| match (position.side, grid.side()) {
+                    (PositionSide::Long, GridSide::Long)
+                    | (PositionSide::Short, GridSide::Short) => position.contracts,
+                    _ => -position.contracts,
+                })
+                .sum();
+            (quote, live)
+        };
+        let view = View {
+            now: self.cx.now_ms(),
+            quote,
+            live,
+            context: &|| self.host.context(&symbol),
+            mint: &|| self.mint(),
+        };
+        Some(act(grid, &view))
+    }
+
+    fn mint(&self) -> String {
+        let count = self.minted.get() + 1;
+        self.minted.set(count);
+        let nanos = (executor::now_ms() * 1e6) as u128;
+        let high = self.seed.hash_one((count, nanos, 0u8));
+        let low = self.seed.hash_one((count, nanos, 1u8)) as u32;
+        format!("{CLIENT_ID_MARKER}{high:016x}{low:08x}")
+    }
+
+    fn state(&self, grid: &GridBook) -> Value {
+        let store = self.cx.port.store();
+        grid.state(store.tickers.get(&grid.symbol).map(|ticker| ticker.mark))
+    }
+
+    fn ids(&self) -> Vec<String> {
+        let grids = self.grids.borrow();
+        grids.iter().map(|grid| grid.id.clone()).collect()
+    }
+
+    /// Gives every grid `event`, then lets each decide.
+    fn advance(self: &Rc<Self>, event: impl Fn(&mut GridBook, f64)) {
+        for id in self.ids() {
+            let effects = self.with(&id, |grid, view| {
+                event(grid, view.now);
+                grid.step(view)
+            });
+            self.run(&id, effects.unwrap_or_default());
+        }
+        self.publish();
+        self.woken.notify_one();
+    }
+
+    /// Gives one grid an answer.
+    fn settle(self: &Rc<Self>, id: &str, event: impl FnOnce(&mut GridBook, f64)) {
+        let effects = self.with(id, |grid, view| {
+            event(grid, view.now);
+            grid.step(view)
+        });
+        self.run(id, effects.unwrap_or_default());
+        self.publish();
+        self.woken.notify_one();
+    }
+
+    fn publish(&self) {
+        let states: Vec<Value> = {
+            let grids = self.grids.borrow();
+            grids.iter().map(|grid| self.state(grid)).collect()
+        };
+        let mut settled = json!(states);
+        for state in settled.as_array_mut().into_iter().flatten() {
+            state["unrealizedPnl"] = Value::Null;
+        }
+        if *self.published.borrow() == settled {
+            return;
+        }
+        self.published.replace(settled);
+        self.cx
+            .port
+            .emit("grid:stateUpdate", json!({ "grids": states }).to_string());
+        let stopped: Vec<Value> = states
+            .into_iter()
+            .filter(|state| state["status"] == "stopped")
+            .collect();
+        if stopped.is_empty() {
+            return;
+        }
+        self.grids.borrow_mut().retain(|grid| !grid.is_stopped());
+        for state in stopped {
+            self.cx.port.emit("grid:complete", state.to_string());
+        }
+    }
+
+    fn ensure_driver(self: &Rc<Self>) {
+        if self.started.replace(true) {
+            return;
+        }
+        // Subscribed before the first order goes out, so no fill of it is missed.
+        let mut changes = self.cx.port.subscribe();
+        let watcher = self.clone();
+        self.cx.spawn(async move {
+            while let Some(change) = changes.recv().await {
+                watcher.changed(&change);
+            }
+        });
+        let inner = self.clone();
+        self.cx.spawn(async move {
+            loop {
+                let now = inner.cx.now_ms();
+                let due = {
+                    let grids = inner.grids.borrow();
+                    let due = grids.iter().filter_map(|grid| grid.wake_at(now));
+                    due.min_by(f64::total_cmp)
+                };
+                match due {
+                    None => inner.woken.notified().await,
+                    Some(at) => {
+                        let wait = (at - now).ceil().max(1.0) as u64;
+                        if executor::timeout(wait, inner.woken.notified())
+                            .await
+                            .is_err()
+                        {
+                            inner.advance(|_, _| {});
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn changed(self: &Rc<Self>, change: &Change) {
+        if self.grids.borrow().is_empty() {
+            return;
+        }
+        let (rows, unlisted) = if change.orders || change.resync {
+            self.read_orders()
+        } else {
+            Default::default()
+        };
+        self.advance(|grid, now| {
+            // Fills first: they carry the price a row's total does not.
+            for fill in &change.fills {
+                grid.fill(fill, now);
+            }
+            if !rows.is_empty() {
+                grid.rows(
+                    |id| rows.iter().find(|row| row.0 == id).map(|row| row.1),
+                    now,
+                );
+            }
+            grid.unlisted(&unlisted, now);
+            if change.resync {
+                grid.reconcile(now);
+            }
+        });
+    }
+
+    /// The fills of the grids' listed orders, and the ones that left the list.
+    fn read_orders(&self) -> (Vec<(String, f64)>, Vec<String>) {
+        let ours: HashSet<String> = {
+            let grids = self.grids.borrow();
+            grids.iter().flat_map(GridBook::live_ids).collect()
+        };
+        let rows: Vec<(String, f64)> = {
+            let store = self.cx.port.store();
+            let orders = store.orders.iter().filter(|order| ours.contains(&order.id));
+            orders
+                .map(|order| (order.id.clone(), order.filled))
+                .collect()
+        };
+        let now: HashSet<String> = rows.iter().map(|row| row.0.clone()).collect();
+        let before = self.listed.replace(now.clone());
+        (rows, before.difference(&now).cloned().collect())
+    }
+
+    fn run(self: &Rc<Self>, id: &str, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Place { key, order } => {
+                    let command = Command::PlaceOrders {
+                        command: self.cx.port.next_command_id(),
+                        orders: vec![*order],
+                    };
+                    self.cx.port.manages(&command);
+                    self.send(id, command, move |grid, result, now| {
+                        grid.placed(key, answer::placed(result), now)
+                    });
+                }
+                Effect::Cancel {
+                    key,
+                    id: order,
+                    reduces,
+                } => self.cancel(id, key, order, reduces),
+                Effect::LookUp { key, client_id } => {
+                    let Ok(symbol) = self.find(id) else {
+                        continue;
+                    };
+                    let command = Command::Query {
+                        command: self.cx.port.next_command_id(),
+                        query: Query::OrderByClientId {
+                            symbol,
+                            client_order_id: client_id,
+                        },
+                    };
+                    self.send(id, command, move |grid, result, now| {
+                        grid.looked_up(key, answer::looked_up(result), now)
+                    });
+                }
+                Effect::ReadPositions => {
+                    let command = Command::Venue {
+                        command: self.cx.port.next_command_id(),
+                        action: VenueAction::ReadPositions,
+                    };
+                    self.send(id, command, |grid, result, now| {
+                        grid.positions_read(result.is_ok(), now)
+                    });
+                }
+                Effect::Tell { message } => self.cx.port.emit(
+                    "warning",
+                    json!({ "gridId": id, "message": message }).to_string(),
+                ),
+            }
+        }
+    }
+
+    fn send(
+        self: &Rc<Self>,
+        id: &str,
+        command: Command,
+        settle: impl FnOnce(&mut GridBook, Result<String, VenueError>, f64) + 'static,
+    ) {
+        let answer = self.cx.port.command(command);
+        let (inner, id) = (self.clone(), id.to_owned());
+        self.cx.spawn(async move {
+            let result = executor::timeout(ANSWER_MS, answer)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(VenueError::new("the exchange did not answer").outcome(Outcome::Unknown))
+                });
+            inner.settle(&id, |grid, now| settle(grid, result, now));
+        });
+    }
+
+    /// By ID and symbol: an order the store has no row for yet is still the grid's own.
+    fn cancel(self: &Rc<Self>, id: &str, key: Key, order: String, reduces: bool) {
+        let Ok(symbol) = self.find(id) else {
+            return;
+        };
+        let command = Command::CancelOrdersWithSymbols {
+            command: self.cx.port.next_command_id(),
+            orders: vec![CancelOrderRef {
+                id: order,
+                symbol: symbol.clone(),
+            }],
+            own_orders: true,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let answer = self
+            .cx
+            .port
+            .cancel_own_orders(command, reduces.then_some(symbol.as_str()));
+        #[cfg(target_arch = "wasm32")]
+        let answer = {
+            let _ = reduces;
+            self.cx.port.command(command)
+        };
+        let (inner, id) = (self.clone(), id.to_owned());
+        self.cx.spawn(async move {
+            let outcome = executor::timeout(CANCEL_ANSWER_MS, answer)
+                .await
+                .map_or(CancelOutcome::Unconfirmed, answer::cancelled);
+            inner.settle(&id, |grid, now| grid.cancelled(key, outcome, now));
+        });
+    }
+}

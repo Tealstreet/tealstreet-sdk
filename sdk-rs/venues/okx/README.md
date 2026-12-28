@@ -194,6 +194,38 @@ and an update that moves one across the price removes its old-suffix row. Sized 
 take the same leg deletion, also verified live. Partial-size placements and
 other positions are unaffected.
 
+## Margin mode of a closing order (TEAL-1313)
+
+OKX keys a position by margin mode, and an order that closes one must name that mode in `tdMode`.
+This crate opens every position as cross, but a position opened in OKX's own app can be isolated.
+A stop sent as cross for it is refused with `51023` ("Position doesn't exist"), so the position had
+no stop (TEALSTREET-NEXT-FHT). Stop loss, take profit, trailing stop and reduce-only orders therefore
+take `tdMode` from the open position on the side they close (`closing_mode`). With no such position,
+and for every opening order, it stays `cross`. A new entry's own TP/SL legs stay cross with it, and so
+does a trigger order, even one asked for as reduce-only (TEAL-1232).
+
+A standalone TP/SL refused with `51023` is counted. The second one repeats the request, since OKX may
+not have had the position yet; after that every other one names the other margin mode, so a caller that
+keeps retrying never sends the same refused request for good. The count starts over when OKX takes a
+TP/SL for the position, and when its side, margin mode, entry price or size changes. Size is OKX's own
+contract count, because an inverse row's `contracts` follow the mark price. Each refusal still reaches the caller.
+
+Only TP/SL orders look for the other mode. A trailing stop and an ordinary close always name the mode the
+position shows, and every trailing stop is sent `reduceOnly`: without it, one-way mode could open a
+position when it triggers.
+
+The TypeScript reference (`packages/safe-cex/src/__tests__/reference/okx/okx.exchange.ts`) still sends every
+order as `cross`. This crate differs from it on purpose; do not restore that parity.
+
+A cross entry placed or cancelled beside an isolated position makes OKX push a size-0 row for the cross one.
+Both share our position id, so a size-0 row closes the held position only when its `mgnMode` matches
+(`closes_another`). In a full list, a size-0 row never replaces the live row that shares its id. A full list
+without the position still ends it.
+The TypeScript reference closes on any size-0 row; no parity case covers that.
+
+Known limit (TEAL-1317): the store keeps one row per symbol and side, so where OKX holds a cross and an isolated
+position on the same side, only the last one reported is shown and closed.
+
 ## Stop-limits (TEAL-1178)
 
 A sized stop whose `price` differs from its `triggerPrice` goes out as a `conditional` algo
@@ -211,8 +243,12 @@ the native code and message. Mixed settings rows retain Unknown and include the
 failed-row reasons; they never prove the whole call was refused. Nonempty
 settings-envelope messages and successful ACK handling are unchanged.
 
-Cancellation keeps `51400` as a satisfied intent in every envelope, quiet behind
-any genuine sibling failure. On the protective cancel/replace path, which still
+A plain cancel answered `51400` ("filled, already canceled or does not exist") ends as the order's
+own row says (TEAL-1262, `src/gone_order.rs`): `GET /trade/order`, or `/trade/order-algo` for an
+algo. `canceled` succeeds, `filled` is `ORDER_GONE`, and an `effective` algo stays Unknown, since it
+does not say what its order filled. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
+
+`51400` stays quiet behind any genuine sibling failure, its row Unknown. On the protective cancel/replace path, which still
 stops on a nonzero envelope, an already-absent row supplies the native code/reason
 instead of an empty `OKX 1:`. Complete identity-validated cancellation batches
 also retain passive per-order outcomes on failure. Dispatch, retry, store and
@@ -246,7 +282,7 @@ code `2` ("Bulk operation partially successful") and code `1` when every row
 failed, each row carrying its own `sCode`. Stopping on that envelope left every
 later batch unsent, so cancel-all kept the algo SL and conditional orders open
 whenever one limit row answered `51400`. A cancel job now settles such rows
-individually: `0` is cancelled, `51400` is already gone, and other definitive
+individually: `0` is cancelled, `51400` waits for its own status (above), and other definitive
 codes are refused. Then the next batch goes. Once every batch has run, a job with
 refused rows fails with `OKX left N of M orders open: <id>: <reason> (code X); ...`
 and per-order `elements` across all batches. Optimistic `Canceling` rows revert
@@ -536,6 +572,13 @@ Missing, null, blank, malformed and non-finite monetary strings remain absent;
 a reported zero remains zero. Non-financial order fields, query scope, paging
 and write behavior are unchanged. Adding these fields does not promote the
 orders axis from unmeasured: an independent financial check is still required.
+
+## Hedge leg on order rows (TEAL-487)
+
+OKX documents `reduceOnly` for net mode only, and ignores it in long/short mode. Every ordinary
+and algo row therefore carries its own `posSide` as `Order.positionSide`: `long` or `short` only,
+so `net` and rows without one leave it unset. Contract and
+frame bits: `sdk-rs/venues/binance/README.md` "Hedge leg on order rows".
 
 ## Global cash Spot
 

@@ -1,4 +1,5 @@
 use crate::account::{clean, first, is_algo, is_hedged, is_preset_child, margin, plan_type};
+use crate::gone_order::{Book, Target};
 use crate::wire::{Envelope, Identifier, Number, SymbolConfig, UtaSettings};
 use crate::{BitgetFutures, Pending, paths, sign};
 use safe_cex_engine::Level;
@@ -194,6 +195,7 @@ const fn refused(code: i64, kind: ErrorKind) -> Row {
 
 #[derive(Default)]
 pub struct Trading {
+    pub(crate) gone: crate::gone_order::GoneTargets,
     /// minTradeUSDT by symbol. Market limits carry no value minimum.
     pub(crate) min_order_value: HashMap<String, f64>,
     /// Published `buyLimitPriceRatio`/`sellLimitPriceRatio` by symbol; zero is unpublished.
@@ -314,6 +316,8 @@ struct Job {
     /// Native ids this job already proved cancelled, or a symbol cancel's unnamed kept
     /// copies: a later per-order "does not exist" for one says it is done (TEAL-292).
     settled_if_absent: HashSet<String>,
+    /// Those of them no answer has ended yet: "does not exist" does not say how they did.
+    kept_unnamed: HashSet<String>,
     /// Why each named order a cancel left in place stayed, for the command's result.
     stayed: Vec<String>,
     /// Bitget refused one of them: the rest are still tried, then the command fails.
@@ -619,12 +623,15 @@ enum ReplyClientId<'a> {
 }
 #[derive(Deserialize)]
 struct ListResult {
+    #[serde(default, rename = "orderId")]
+    order_id: Option<FailureId>,
     #[serde(default)]
     code: Number,
     #[serde(default)]
     msg: String,
 }
-/// A per-order result that is a failure; 24056, not existed, is already gone and so done.
+/// A per-order result that is a failure; 24056, not existed, is an order already gone, whose
+/// own status settles it.
 fn listed_failures(list: &[ListResult]) -> Vec<(Option<i64>, String)> {
     list.iter()
         .filter_map(|item| {
@@ -936,6 +943,7 @@ impl BitgetFutures {
             replaces_order: None,
             guard: None,
             settled_if_absent: HashSet::new(),
+            kept_unnamed: HashSet::new(),
             stayed: Vec::new(),
             cancel_refused: false,
         };
@@ -2037,6 +2045,7 @@ impl BitgetFutures {
                     if let Some(kept) = self.routable_lost_order(cx.store, &kept.id) {
                         if !listed.contains(&native_id(kept)) {
                             job.settled_if_absent.insert(native_id(kept));
+                            job.kept_unnamed.insert(native_id(kept));
                         }
                         orders.push(kept.clone());
                     }
@@ -3742,6 +3751,13 @@ impl BitgetFutures {
                 .flatten();
             let (order, plan_type, unproven) = (order.clone(), *plan_type, unproven.clone());
             if listed == Some(false) {
+                let target = Target {
+                    native: native_id(&order),
+                    by_client: false,
+                    symbol: order.symbol.clone(),
+                    book: Book::Plan(plan_type),
+                };
+                self.cancel_found_gone(cx, request.command, &order.id, Some(target));
                 self.plan_cancel_proven_gone(cx, &order, plan_type);
                 job.plan_cancel_ack = None;
                 return self.drive(cx, job, At::Data(&request.slot, &request.context));
@@ -4049,13 +4065,23 @@ impl BitgetFutures {
         if gone {
             error = None;
             if let Effect::Cancel { orders, .. } = &request.call.effect {
+                self.note_gone(cx, &job, &request, orders);
                 for order in orders {
                     self.retire_acknowledged(order);
                 }
             }
         }
-        if let Effect::Cancel { idempotent_missing: true, .. } = &request.call.effect
-            && parsed.as_ref().is_ok_and(|reply| reply.msg == "Failed to stop the strategy because the corresponding strategy ID could not be found") { error = None; }
+        if let Effect::Cancel {
+            idempotent_missing: true,
+            orders,
+        } = &request.call.effect
+            && parsed
+                .as_ref()
+                .is_ok_and(|reply| reply.msg == STRATEGY_NOT_FOUND)
+        {
+            error = None;
+            self.note_gone(cx, &job, &request, orders);
+        }
         let mut answer = if error.is_none() {
             Answer::Accepted(vec![])
         } else {
@@ -4141,6 +4167,32 @@ impl BitgetFutures {
                     .filter_map(|f| f.order(orders))
                     .map(native_id),
             );
+            let gone: Vec<_> = failure_list
+                .iter()
+                .filter(|f| ended(f))
+                .filter_map(|f| f.order(orders))
+                .flat_map(|order| related(orders, order))
+                .collect();
+            self.note_gone(cx, &job, &request, &gone);
+            let swept: Vec<_> = data
+                .map_or(&[][..], |d| d.list.as_slice())
+                .iter()
+                .filter(|item| item.code.0 == Some(24056.0))
+                .filter_map(|item| match &item.order_id {
+                    Some(FailureId::Text(id)) => Some(id),
+                    _ => None,
+                })
+                .filter(|id| !job.settled_if_absent.contains(*id))
+                .collect();
+            for id in swept {
+                let target = Target {
+                    native: id.clone(),
+                    by_client: false,
+                    symbol: request.call.payload.symbol.clone().unwrap_or_default(),
+                    book: Book::Regular,
+                };
+                self.cancel_found_gone(cx, request.command, id, Some(target));
+            }
             let failures: Vec<_> = failure_messages(failure_list.iter().filter(|f| !ended(f)))
                 .into_iter()
                 .chain(data.map_or_else(Vec::new, |d| listed_failures(&d.list)))
@@ -4149,6 +4201,7 @@ impl BitgetFutures {
                 if accepted.contains(&native_id(order)) {
                     self.retire_acknowledged(order);
                     job.settled_if_absent.insert(native_id(order));
+                    job.kept_unnamed.remove(&native_id(order));
                     self.mark_canceled(cx, &order.id);
                     if !write_noted {
                         self.note_write(cx);
@@ -4704,6 +4757,7 @@ impl BitgetFutures {
                 for order in orders {
                     self.forget_whole(&native_id(order));
                     job.settled_if_absent.insert(native_id(order));
+                    job.kept_unnamed.remove(&native_id(order));
                     self.mark_canceled(cx, &order.id);
                 }
             }
@@ -5382,6 +5436,45 @@ impl BitgetFutures {
                 self.end(cx, job, current, error);
                 self.refresh_orders(cx, false);
             }
+        }
+    }
+
+    /// Bitget no longer has these, which does not say how they ended: the engine settles
+    /// each before the cancel succeeds. One this command already cancelled is settled.
+    fn note_gone(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        job: &Job,
+        request: &Request,
+        orders: &[Order],
+    ) {
+        let book = match request.call.path {
+            paths::CANCEL_PLAN => {
+                let plan = request.call.payload.plan_type.as_deref();
+                plan.and_then(pending_plan_type).map(Book::Plan)
+            }
+            paths::UTA_CANCEL_STRATEGY => Some(Book::Strategy),
+            _ => Some(Book::Regular),
+        };
+        for order in orders {
+            let native = native_id(order);
+            if job.settled_if_absent.contains(&native) && !job.kept_unnamed.contains(&native) {
+                continue;
+            }
+            // A preset leg its caller never named says nothing about the entry's cancel.
+            if book == Some(Book::Regular)
+                && order.id != native
+                && !cx.cancel_asked_for(request.command, &order.id)
+            {
+                continue;
+            }
+            let target = book.map(|book| Target {
+                by_client: order.client_order_id.as_ref() == Some(&native),
+                symbol: order.symbol.clone(),
+                native,
+                book,
+            });
+            self.cancel_found_gone(cx, request.command, &order.id, target);
         }
     }
 
@@ -6143,6 +6236,10 @@ fn failure_messages<'f>(
         })
         .collect()
 }
+
+/// A UTA strategy cancel for an order that already ended, by any means.
+const STRATEGY_NOT_FOUND: &str =
+    "Failed to stop the strategy because the corresponding strategy ID could not be found";
 
 /// The orders-plan-pending planType that lists a cancel-plan-order planType:
 /// `profit_loss` covers profit_plan, loss_plan, moving_plan, pos_profit and pos_loss.

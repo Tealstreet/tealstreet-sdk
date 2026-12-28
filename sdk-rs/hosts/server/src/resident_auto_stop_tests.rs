@@ -10349,6 +10349,56 @@ async fn a_restarted_resident_knows_its_stop_from_the_saved_ids() {
     }
 }
 
+/// The `lifecycle` records in `lines`, as `event=... orderId=...` pairs.
+fn stop_records(lines: &[String]) -> Vec<(&'static str, bool)> {
+    lines
+        .iter()
+        .filter(|line| line.contains("auto-sl lifecycle"))
+        .filter_map(|line| {
+            let event = ["stopGone", "adopted"]
+                .into_iter()
+                .find(|event| line.contains(&format!("event={event} ")))?;
+            Some((event, line.contains("positionOpen=false")))
+        })
+        .collect()
+}
+
+// TEAL-1036: the resident tells the records of a stop its amend replaced, and of one that closed the
+// whole position between two rounds. The control is a stop that left an open position.
+#[tokio::test]
+async fn a_replaced_stop_leaves_no_false_record_and_a_closing_one_leaves_its_own() {
+    let clock = ClockGuard::at(1_200_000.0);
+    let mut world = own_stop_to_move(Box::new(|command| match command {
+        Command::PlaceOrders { .. } => Ok(r#"["auto-9"]"#.to_owned()),
+        _ => Ok(r#"["auto-2"]"#.to_owned()),
+    }))
+    .await;
+    let log = crate::state::log_capture::capture();
+    world.round(true).await;
+    let amended = match &world.venue.sent.borrow()[1] {
+        Command::AmendOrder { price, .. } => price.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    rest(&world, vec![full_stop_at("auto-2", amended)]);
+    clock.set(1_201_000.0);
+    world.round(true).await;
+    assert_eq!(stop_records(&log.finish()), []);
+
+    for closes in [true, false] {
+        let log = crate::state::log_capture::capture();
+        rest(&world, vec![full_stop_at("auto-2", amended)]);
+        world.round(true).await;
+        let position = world.venue.store.borrow().positions[0].clone();
+        rest(&world, Vec::new());
+        if closes {
+            world.venue.store.borrow_mut().positions.clear();
+        }
+        world.round(true).await;
+        assert_eq!(stop_records(&log.finish()), [("stopGone", closes)]);
+        world.venue.store.borrow_mut().positions = vec![position];
+    }
+}
+
 /// A percentage delivery whose open trade's max loss was saved as `value`, in `currency` or in none.
 fn saved_delivery(revision: u64, value: f64, currency: Option<&str>) -> Delivery {
     let mut delivery = percent_delivery(revision, json!({}));
@@ -10465,6 +10515,117 @@ async fn a_pause_never_dates_a_hold_after_the_trader_took_its_stop() {
             "cleared {cleared}, disowned at {disowned:?}: {sent:?}"
         );
     }
+}
+
+/// A leg of an Orderly position's pair, under its pair's root.
+fn orderly_pair_leg(mut leg: engine::Order, root: &str) -> engine::Order {
+    leg.parent_id = Some(root.into());
+    leg.extra.get_or_insert_default().stop_scope = Some(engine::StopScope::Standalone);
+    leg
+}
+
+/// An Orderly resident whose own whole stop `201` rests, and its trigger.
+async fn orderly_with_own_stop(clock: &ClockGuard) -> (World, f64) {
+    let mut world = world();
+    *world.venue.answer.borrow_mut() = Some(Box::new(|command| {
+        Ok(match command {
+            Command::PlaceOrders { .. } => r#"["200"]"#.to_owned(),
+            _ => "null".to_owned(),
+        })
+    }));
+    orderly_first_stop(&mut world, clock, 1_000_000.0).await;
+    let trigger = world.placed()[0].trigger_price.unwrap();
+    rest(
+        &world,
+        vec![orderly_pair_leg(full_stop_at("201", trigger), "200")],
+    );
+    clock.set(1_002_000.0);
+    world.round(true).await;
+    assert_eq!(world.writes(), ["place"]);
+    (world, trigger)
+}
+
+/// The pair as it shows under a new root, its stop at `trigger`.
+fn orderly_new_pair(trigger: f64) -> Vec<engine::Order> {
+    vec![
+        orderly_pair_leg(full_stop_at("301", trigger), "300"),
+        orderly_pair_leg(resting_take_profit("302"), "300"),
+    ]
+}
+
+// TEAL-1005: the resident's stop fills and takes the position along, so the symbol holds nothing and no
+// pass looks at it. A new trade within 30 s whose stop is the trader's, at the same price, keeps it. The
+// control is the same pair in the same trade: Orderly's own rebuild, which the resident moves.
+#[tokio::test]
+async fn an_orderly_trade_that_ended_unseen_leaves_the_next_ones_stop_alone() {
+    for ended in [true, false] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let (mut world, trigger) = orderly_with_own_stop(&clock).await;
+        if ended {
+            let position = world.venue.store.borrow_mut().positions.remove(0);
+            rest(&world, Vec::new());
+            clock.set(1_003_000.0);
+            world.round(true).await;
+            world.venue.store.borrow_mut().positions.push(position);
+        }
+        rest(&world, orderly_new_pair(trigger));
+        clock.set(1_005_000.0);
+        world.round(true).await;
+        assert_eq!(world.writes(), ["place"], "ended {ended}");
+        let moved = moves_its_stop_on_an_add(&mut world, &clock).await;
+        assert_eq!(moved, !ended, "ended {ended}");
+    }
+}
+
+// TEAL-1005: a frame with neither stop is the middle of a rebuild: the resident sends nothing, then moves
+// the rebuilt one. Where none shows, a fresh stop goes in once the 5 s wait is over. The placement's own
+// 10 s wait to show, from 1,000,600, has ended before the stop leaves, so only the 5 s wait holds it here.
+#[tokio::test]
+async fn an_orderly_side_waits_out_a_rebuild_but_never_stays_without_a_stop() {
+    for rebuilt in [true, false] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let (mut world, trigger) = orderly_with_own_stop(&clock).await;
+        clock.set(1_011_000.0);
+        world.round(true).await;
+        rest(&world, Vec::new());
+        for at in [1_012_000.0, 1_014_000.0, 1_016_900.0] {
+            clock.set(at);
+            world.round(true).await;
+            assert_eq!(world.writes(), ["place"], "{at}: may be rebuilt");
+        }
+        if rebuilt {
+            rest(&world, orderly_new_pair(trigger));
+            clock.set(1_016_950.0);
+            world.round(true).await;
+            assert_eq!(world.writes(), ["place"]);
+            assert!(moves_its_stop_on_an_add(&mut world, &clock).await);
+            continue;
+        }
+        for at in [1_017_100.0, 1_017_700.0] {
+            clock.set(at);
+            world.round(true).await;
+        }
+        assert_eq!(world.writes(), ["place", "place"]);
+    }
+}
+
+// TEAL-1005: a stop that leaves just after it was placed also waits out that placement's own 10 s, which is
+// longer than the 5 s for a rebuild. The side still gets its stop then.
+#[tokio::test]
+async fn an_orderly_stop_gone_right_after_its_placement_is_placed_again_after_10_s() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let (mut world, _) = orderly_with_own_stop(&clock).await;
+    rest(&world, Vec::new());
+    for at in [1_003_000.0, 1_008_100.0, 1_010_500.0] {
+        clock.set(at);
+        world.round(true).await;
+        assert_eq!(world.writes(), ["place"], "{at}: still waited on");
+    }
+    for at in [1_010_700.0, 1_011_300.0] {
+        clock.set(at);
+        world.round(true).await;
+    }
+    assert_eq!(world.writes(), ["place", "place"]);
 }
 
 #[path = "resident_coinbase_tests.rs"]
