@@ -579,14 +579,16 @@ Measured live 2026-12-27: Hyperliquid accepts a stop or take profit worth under 
 separate, and refuses it only when it fires (`minTradeNtlRejected`). The position stays open.
 
 - `trading/small_stop.rs` refuses it `notSent`, for the whole command, when it is worth under $10 at its
-  trigger price and closes only part of the position. The position counts together with the plain orders
-  in the same command. A move that would land there is refused before the cancel, so the old stop stays.
+  trigger price and closes only part of the position. The position counts together with the market orders
+  and the adding limits in the same command. A move that would land there is refused before the cancel, so the old stop stays.
 - `mark_whole` decides once, when the command arrives, whether a reduce-only stop closes the whole
   position, and takes its size away if so. The check and the wire (`s: "0"`, `positionTpsl`) both read
-  that. Market orders in the command count as filled whether or not the fill was seen; limits do not.
+  that. Market orders in the command count as filled whether or not the fill was seen; limits do not,
+  so a limit that closes the rest never makes a smaller stop whole.
 - While the position list is incomplete or stale a new stop is not refused, but a move of a sized one
-  under $10 is: it keeps the old stop. A whole-position stop still moves.
-- Auto SL's own stops (cloid prefix `0x74736173`) are never refused by this check, on their own or on
+  under $10 is: it keeps the old stop. A whole-position stop still moves, and so does Auto SL's own when it
+  gets no looser and no smaller.
+- Auto SL's own stops (cloid prefix `0x74736173`) are otherwise never refused by this check, on their own or on
   the entry whose client ID carries that prefix. The entry's take profit is still checked.
 - A resting stop or take profit that the venue refuses as it fires raises `child_leg.failed` with
   `fired: true`, `orderType`, `reduceOnly` and, for a value refusal, `minimumValue` (`MIN_ORDER_VALUE`), so

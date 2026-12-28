@@ -2576,7 +2576,8 @@ impl Hyperliquid {
             if job.linked_entry && filled > 0. {
                 return Err(protective::LINKED_ENTRY.into());
             }
-            let reduce_only = cx.store.order(id).ok_or(SOURCE_ENDED)?.reduce_only;
+            let source = cx.store.order(id).ok_or(SOURCE_ENDED)?;
+            let (reduce_only, old_price) = (source.reduce_only, source.price);
             let Some(opts) = job.steps.iter_mut().find_map(|step| match step {
                 Step::Place(opts) => Some(opts),
                 Step::Modify { source, opts } => {
@@ -2610,7 +2611,7 @@ impl Hyperliquid {
             if opts.reduce_only == Some(true)
                 && matches!(opts.kind, OrderType::StopLoss | OrderType::TakeProfit)
             {
-                if let Some(small) = small_stop::small_move(cx.store, opts) {
+                if let Some(small) = small_stop::small_move(cx.store, opts, (old_price, left)) {
                     return Err(small.refusal("the old one was kept"));
                 }
             } else if opts.amount > 0. && value < MIN_ORDER_VALUE {

@@ -59,6 +59,10 @@ fn market(amount: f64) -> Value {
     json!({"symbol":"BTC-PERP","type":"market","side":"buy","amount":amount})
 }
 
+fn closing_limit(amount: f64) -> Value {
+    json!({"symbol":"BTC-PERP","type":"limit","side":"sell","amount":amount,"price":110,"reduceOnly":true})
+}
+
 /// An add of 0.04 whose stop Auto SL set: the entry's client ID says so.
 fn auto_entry(take_profit: Value) -> Value {
     let mut order = entry("BTC-PERP", 0.04, 95., 80.);
@@ -86,6 +90,23 @@ fn a_partial_stop_under_ten_dollars_is_refused_before_sending() {
             json!([market(0.04), stop(0.04)]),
             "stop loss",
             "$3.20",
+        ),
+        (
+            "all but a limit that closes the rest and may rest",
+            2.,
+            json!([closing_limit(1.96), stop(0.04)]),
+            "stop loss",
+            "$3.20",
+        ),
+        (
+            "one of two entries, each with its own stop",
+            2.,
+            json!([
+                entry("ETH-PERP", 0.06, 190., 150.),
+                entry("ETH-PERP", 0.06, 189., 150.)
+            ]),
+            "stop loss",
+            "$9.00",
         ),
         (
             "trader's target on an entry with Auto SL's stop",
@@ -193,6 +214,20 @@ fn whether_a_stop_closes_the_whole_position_is_decided_once() {
                 0.04,
                 ("0", "positionTpsl"),
             ),
+            (
+                "all, beside a limit that closes most",
+                2.,
+                closing_limit(1.96),
+                2.,
+                ("0", "positionTpsl"),
+            ),
+            (
+                "worth over $10, beside a limit that closes the rest",
+                2.,
+                closing_limit(1.8),
+                0.2,
+                ("0.2", "na"),
+            ),
         ] {
             assert_eq!(
                 stop_wire(held, first, size, is_fill_seen),
@@ -211,7 +246,7 @@ fn an_out_of_date_position_list_refuses_nothing() {
 }
 
 fn resting(client: &str) -> Value {
-    json!({"coin":"BTC","oid":9,"side":"A","limitPx":"70","triggerPx":"80","origSz":"1","sz":"1",
+    json!({"coin":"BTC","oid":9,"side":"A","limitPx":"70","triggerPx":"80","origSz":"0.04","sz":"0.04",
         "reduceOnly":true,"orderType":"Stop Market","children":[],"isTrigger":true,
         "isPositionTpsl":false,"cloid":client})
 }
@@ -224,15 +259,20 @@ fn stream(engine: &mut Engine<Hyperliquid>, socket: safe_cex_engine::SocketId, r
 #[test]
 fn a_move_that_would_land_under_ten_dollars_keeps_the_old_stop() {
     const TRADER_ID: &str = "0x11111111111111111111111111111111";
-    const PART: &str =
-        "at least $10 at its trigger price. This one is worth $3.00, so the old one was kept.";
-    const UNSURE: &str = "Your position list is out of date, and this stop loss is worth $3.00.";
-    for (client, held, is_known, refused) in [
-        (TRADER_ID, 2., true, Some(PART)),
-        (TRADER_ID, 0.04, true, None),
-        (AUTO_STOP_ID, 2., true, None),
-        (TRADER_ID, 2., false, Some(UNSURE)),
-        (TRADER_ID, 0.04, false, Some(UNSURE)),
+    const PART: &str = "at least $10 at its trigger price. This one is worth";
+    const UNSURE: &str = "Your position list is out of date, and this stop loss is worth";
+    // The old stop is 0.04 @ 80.
+    for (client, held, is_known, price, amount, refused) in [
+        (TRADER_ID, 2., true, 75., 0.04, Some(PART)),
+        (TRADER_ID, 0.04, true, 75., 0.04, None),
+        (AUTO_STOP_ID, 2., true, 75., 0.03, None),
+        (TRADER_ID, 2., false, 85., 0.05, Some(UNSURE)),
+        (TRADER_ID, 0.04, false, 75., 0.04, Some(UNSURE)),
+        // Out of date, Auto SL's own may tighten or grow, never loosen or shrink.
+        (AUTO_STOP_ID, 2., false, 85., 0.04, None),
+        (AUTO_STOP_ID, 2., false, 80., 0.05, None),
+        (AUTO_STOP_ID, 2., false, 75., 0.05, Some(UNSURE)),
+        (AUTO_STOP_ID, 2., false, 85., 0.03, Some(UNSURE)),
     ] {
         let (mut engine, socket) = ready("disabled");
         let row = resting(client);
@@ -247,8 +287,8 @@ fn a_move_that_would_land_under_ten_dollars_keeps_the_old_stop() {
         let command = Command::AmendOrder {
             command: 77,
             id: "9".into(),
-            price: Some(75.),
-            amount: Some(0.04),
+            price: Some(price),
+            amount: Some(amount),
         };
         engine.handle(2000., Event::Command(command));
         let read = prepared_now(&mut engine)
@@ -261,7 +301,11 @@ fn a_move_that_would_land_under_ten_dollars_keeps_the_old_stop() {
         let text = json!({"status":"order","order":{"order":row,"status":"open"}}).to_string();
         reply(&mut engine, &read, 200, &text);
         let sent = outcome(&prepared_now(&mut engine));
-        assert_eq!(sent.write, refused.is_none(), "{client} {held} {is_known}");
+        assert_eq!(
+            sent.write,
+            refused.is_none(),
+            "{client} {held} {is_known} {price} {amount}"
+        );
         if let Some(words) = refused {
             let refusal = sent.refusal.expect("visible refusal");
             assert_eq!(refusal.outcome, Some(Outcome::NotSent));
