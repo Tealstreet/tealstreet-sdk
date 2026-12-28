@@ -18,7 +18,7 @@ class FakeSocket extends EventTarget {
   constructor(readonly url: string) {
     super();
     const isTunnel = url.includes('/tunnel');
-    if (isTunnel) tunnel.sockets.push(this);
+    (isTunnel ? tunnel.sockets : servers).push(this);
     setTimeout(() => {
       if (isTunnel && tunnel.unreachable) return this.close(1006);
       this.readyState = 1;
@@ -50,12 +50,13 @@ class FakeSocket extends EventTarget {
 }
 
 const tunnel = { sockets: [] as FakeSocket[], unreachable: false, refuses: false, answers: true };
+let servers: FakeSocket[] = [];
 const live = () => tunnel.sockets.at(-1)!;
 const signIns = () => tunnel.sockets.flatMap(({ sent }) => sent).filter(({ type }) => type === 'rpc.auth');
 const part = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
-const jwt = (iss: string) =>
-  `${part({ alg: 'RS256' })}.${part({ iss, exp: Math.floor(Date.now() / 1000) + 3600, n: Math.random() })}.signature`;
-const flowstack = () => jwt('https://api.flowstack.build');
+const jwt = (iss: string, seconds = 3600) =>
+  `${part({ alg: 'RS256' })}.${part({ iss, exp: Math.floor(Date.now() / 1000) + seconds, n: Math.random() })}.signature`;
+const flowstack = (seconds?: number) => jwt('https://api.flowstack.build', seconds);
 const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 
 let client: CosignedClient;
@@ -72,7 +73,8 @@ beforeEach(() => {
   for (const method of ['info', 'log', 'error'] as const) vi.spyOn(console, method).mockImplementation(() => undefined);
   Object.assign(tunnel, { sockets: [], unreachable: false, refuses: false, answers: true });
   onOrderRoute.mockReset();
-  getToken = flowstack;
+  getToken = () => flowstack();
+  servers = [];
 });
 afterEach(() => {
   client.close();
@@ -145,7 +147,7 @@ describe('whether orders can get through', () => {
     await pass(30_000);
     expect(live().readyState).toBe(1);
     expect(said()).toEqual([true, false]);
-    getToken = flowstack;
+    getToken = () => flowstack();
     await pass(10_000);
     expect(said()).toEqual([true, false, true]);
     expect(tunnel.sockets).toHaveLength(2);
@@ -164,6 +166,45 @@ describe('whether orders can get through', () => {
       await pass(5);
       expect(client.orderRouteOpen).toBe(true);
     }
+    expect(said()).toEqual([true]);
+  });
+
+  it('signs in with the new token before the old one ends, though none could be had when the tunnel asked', async () => {
+    const old = flowstack(120);
+    getToken = () => old;
+    connect();
+    await pass(1000);
+    servers[0].receive({ t: 'session', d: { resumeId: 'r1', resumeProof: 'p1' } });
+    await pass(89_000);
+    live().receive({ type: 'rpc.auth', error: 'ExpiredSignature' });
+    await pass(5_000);
+    expect(signIns().map(({ token }) => token)).toEqual([old]);
+    const fresh = flowstack();
+    getToken = () => fresh;
+    await pass(22_000);
+    expect(signIns().map(({ token }) => token)).toEqual([old, fresh]);
+    expect(tunnel.sockets).toHaveLength(1);
+    expect(said()).toEqual([true]);
+  });
+
+  it.each([
+    ['has no session to resume', () => undefined],
+    // Its own token is far from its end, as after a change it made earlier.
+    ['has nothing to renew', () => servers[0].receive({ t: 'session', d: { resumeId: 'r1', resumeProof: 'p1' } })],
+    ['is down', () => servers.at(-1)!.close(1006)],
+  ])('renews by itself while the server connection %s', async (_, arrange) => {
+    const old = flowstack(3600);
+    getToken = () => old;
+    connect();
+    await pass(1000);
+    live().receive({ type: 'rpc.auth', error: 'ExpiredSignature' });
+    await pass(5_500);
+    arrange();
+    expect(signIns()).toHaveLength(1);
+    const fresh = flowstack(7200);
+    getToken = () => fresh;
+    await pass(11_000);
+    expect(signIns().map(({ token }) => token)).toEqual([old, fresh]);
     expect(said()).toEqual([true]);
   });
 

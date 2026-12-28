@@ -10,7 +10,8 @@ use safe_cex_num::{math_max, math_min};
 use serde::{Deserialize, Serialize};
 
 use crate::attached_legs::fold_attached_legs;
-use crate::core::decide::enforce_opening_risk;
+use crate::core::budget::read_enforced_risk_budget;
+use crate::core::decide::{enforce_opening_risk, executes_at_once};
 use crate::currency::{RiskCurrencyContext, native_position_size, risk_currency_of};
 use crate::host::maintainer::CorePricing;
 use crate::host::messages as host_messages;
@@ -35,7 +36,7 @@ use crate::settings::{
 use crate::types::{
     Book, Candidate, Decision, GateMode, Leg, Market, NotSentOutcome, Order, OrderSide,
     OrderStatus, OrderType, Outcome, PerSide, Position, PositionMode, PositionSide, Refusal,
-    Send as SendPart, SendReserve, SentOutcome, WorkingEntry,
+    Send as SendPart, SendReserve, SentOutcome, StopState, WorkingEntry,
 };
 
 /// TS: CliEnforcedRiskSettingsRead. `known`: the signed-in user's synced setting as last read;
@@ -436,21 +437,6 @@ pub fn cli_governed_account(
     host: Option<&CliHost>,
 ) -> Result<Option<String>, String> {
     Ok(governed_policy(scene, host, None)?.map(|governed| governed.account.to_owned()))
-}
-
-/// TS: nativeMinimumOf. The market's minimum order size in native units, or 0 (MEXC publishes base).
-fn native_minimum_of(trade: &TradeRead, exchange_name: &str) -> f64 {
-    let min = trade.minimum_amount;
-    if !positive(min) {
-        return 0.0;
-    }
-    if exchange_name != "mexc" {
-        return min;
-    }
-    match trade.market.contract_size {
-        Some(size) if positive(size) => min / size,
-        _ => 0.0,
-    }
 }
 
 /// TS (web): isHedgedTrade. Whether the symbol trades in hedge mode: the one rule for the leg an order is held on and
@@ -865,15 +851,11 @@ fn opening_sent(outcome: &SentOutcome) -> f64 {
 }
 
 /// TS: assertAboveMinimum.
-fn assert_above_minimum(
-    sizing: Option<&Sizing>,
-    trade: &TradeRead,
-    exchange_name: &str,
-) -> Result<(), String> {
+fn assert_above_minimum(sizing: Option<&Sizing>, trade: &TradeRead) -> Result<(), String> {
     let Some(sizing) = sizing.filter(|sizing| sizing.sent > 0.0) else {
         return Ok(());
     };
-    let minimum = native_minimum_of(trade, exchange_name);
+    let minimum = trade.minimum_amount;
     if sizing.sent < minimum * (1.0 - 1e-9) {
         let description = match sizing.max_loss {
             None => messages::mode(),
@@ -1185,6 +1167,7 @@ fn algo_decision(
             market_filled: true,
             trigger: None,
         }],
+        own_stop: false,
         reduce_only: None,
         closes_position: None,
         position_side: None,
@@ -1242,7 +1225,7 @@ fn algo_decision(
         return Err(messages::algo_needs_stop(input.kind));
     }
     let sizing = sizing_of(&decision_book, &candidate, &outcome);
-    assert_above_minimum(sizing.as_ref(), trade, scene.exchange_name)?;
+    assert_above_minimum(sizing.as_ref(), trade)?;
     Ok(AlgoDecision::Start {
         native_size: part.native_size,
         report: sizing.map(|sizing| messages::algo_sized_down(input.kind, &sizing.reason)),
@@ -1442,6 +1425,34 @@ pub fn with_own_stop(book: &Book, side: OrderSide, own: Option<f64>) -> Book {
         },
     });
     out
+}
+
+/// TS: openingWithOwnStop. The core reads a planned stop only while flat, so beside a position whose stops are all
+/// sized an order's own stop goes in as its attached one; the fold alone left it without a stop, and it was refused.
+fn opening_with_own_stop(
+    book: &Book,
+    candidate: Candidate,
+    own: Option<f64>,
+) -> (Book, Candidate, Outcome) {
+    let folded = with_own_stop(book, candidate.side, own);
+    let outcome = enforce_opening_risk(&folded, &candidate, GateMode::Cap);
+    let sent_with_it = matches!(&outcome, Outcome::Sent(sent) if !sent.capped
+        && sent.sends.iter().all(|part| part.reduce_only || part.bracket_stop == Some(own)));
+    let attachable = executes_at_once(&candidate) || book.attached_stop_on_resting;
+    if own.is_none() || sent_with_it || !attachable || !stops_all_sized(book, candidate.side) {
+        return (folded, candidate, outcome);
+    }
+    let attached = Candidate {
+        attached_stop: own,
+        ..candidate
+    };
+    let outcome = enforce_opening_risk(book, &attached, GateMode::Cap);
+    (book.clone(), attached, outcome)
+}
+
+fn stops_all_sized(book: &Book, side: OrderSide) -> bool {
+    read_enforced_risk_budget(book, position_side(side), None, None)
+        .is_some_and(|budget| budget.stop_state == StopState::SizedLadder)
 }
 
 /// TS: OpeningOrderSizing. What a sized-down order reports.
@@ -1667,16 +1678,16 @@ fn order_decision(
         )
     });
     let Some(auto) = auto else {
-        let decision_book = with_own_stop(book, order.side, own);
         let candidate = Candidate {
             side: order.side,
             legs: vec![leg.clone()],
+            own_stop: false,
             reduce_only: None,
             closes_position: None,
             position_side: None,
             attached_stop: None,
         };
-        let outcome = enforce_opening_risk(&decision_book, &candidate, GateMode::Cap);
+        let (decision_book, candidate, outcome) = opening_with_own_stop(book, candidate, own);
         if waits_for_balance(book, side, &outcome) {
             return Err(messages::account_not_loaded());
         }
@@ -1700,7 +1711,7 @@ fn order_decision(
             stop_loss = Some(bracket);
         }
         let sizing = sizing_of(&decision_book, &candidate, &outcome);
-        assert_above_minimum(sizing.as_ref(), trade, scene.exchange_name)?;
+        assert_above_minimum(sizing.as_ref(), trade)?;
         return Ok(OrderDecision {
             part,
             leg,
@@ -1751,6 +1762,7 @@ fn auto_order_decision(
     let candidate = Candidate {
         side: order.side,
         legs: vec![leg.clone()],
+        own_stop: false,
         reduce_only: None,
         closes_position: None,
         position_side: None,
@@ -1844,7 +1856,7 @@ fn auto_order_decision(
             currency,
         }
     });
-    assert_above_minimum(sizing.as_ref(), trade, scene.exchange_name)?;
+    assert_above_minimum(sizing.as_ref(), trade)?;
     // As web's gate (`applyBracketStop`): every entry carries the stop it was priced with, the trader's own or Auto
     // SL's, except where the side's Full stop already covers its fill. Beside the trader's Full stop farther out,
     // or over it on HyroTrader (whose entry stop takes the Full slot on fill), no stop of Auto SL's can go.
@@ -2087,5 +2099,122 @@ mod tests {
             gate_cli_algo_start(&exchange(&store, &extras, &[], &[]), None, &input, 0.0),
             unchanged
         );
+    }
+
+    /// A 0.03 long (or short) from 60,000 whose only stop covers `stopped` of it, on a 1% max loss of 10,000.
+    fn admit_market_add(side: OrderSide, stopped: f64, own: Option<f64>) -> Admission {
+        use crate::port::tests::{engine_market, engine_order, engine_position};
+        use safe_cex_engine::model as engine;
+
+        const SYMBOL: &str = "BTCUSDT";
+        let long = side == OrderSide::Buy;
+        let mut store = AlgoStore {
+            venue: "bybit".into(),
+            ..AlgoStore::default()
+        };
+        store.markets.insert(SYMBOL.into(), engine_market(SYMBOL));
+        store.tickers.insert(
+            SYMBOL.into(),
+            engine::Ticker {
+                symbol: SYMBOL.into(),
+                last: 60_000.0,
+                bid: 60_000.0,
+                ask: 60_000.0,
+                ..engine::Ticker::default()
+            },
+        );
+        store.balance = Some(engine::Balance {
+            used: 0.0,
+            free: 10_000.0,
+            total: 10_000.0,
+            upnl: 0.0,
+        });
+        store.loaded = Some(engine::Loaded {
+            balance: true,
+            orders: true,
+            markets: true,
+            tickers: true,
+            positions: true,
+            positions_complete: true,
+            orders_stale: false,
+            positions_stale: false,
+        });
+        let mut position = engine_position(SYMBOL, 1_800.0);
+        position.contracts = 0.03;
+        let mut stop = engine_order("sized", SYMBOL);
+        stop.kind = engine::OrderType::StopLoss;
+        stop.reduce_only = true;
+        stop.amount = stopped;
+        stop.remaining = stopped;
+        if long {
+            stop.side = engine::OrderSide::Sell;
+            stop.price = 59_500.0;
+        } else {
+            position.side = engine::PositionSide::Short;
+            stop.side = engine::OrderSide::Buy;
+            stop.price = 60_500.0;
+        }
+        store.positions.push(position);
+        store.orders.push(stop);
+
+        let trade = read_trade(&store, &StoreExtras::default(), SYMBOL).unwrap();
+        let scene = CliScene {
+            exchange_name: "bybit",
+            trade: &trade,
+            fresh_positions_read: true,
+            chases: &[],
+            twaps: &[],
+        };
+        let settings = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "maxLoss": { "kind": "percentOfAdjustedBalance", "value": 1 },
+            "bufferBps": 0,
+            "accountOverrides": {}
+        }));
+        let host = CliHost {
+            settings: SettingsRead::Known {
+                settings: settings.unwrap(),
+                planned_stops: PlannedStops::default(),
+            },
+            account: Some("main".into()),
+        };
+        let order = CliOrder {
+            symbol: SYMBOL.into(),
+            side,
+            order_type: OrderType::Market,
+            amount: 0.01,
+            price: None,
+            trigger_price: None,
+            stop_loss: own,
+            reduce_only: None,
+            close: None,
+            time_in_force: None,
+            opening: None,
+        };
+        let ledger = CliLedger::default();
+        admit_cli_order(&scene, Some(&host), &ledger, &order, "send", None, 0.0).outcome
+    }
+
+    #[test]
+    fn an_add_beside_sized_stops_goes_with_its_own_stop() {
+        for (side, own) in [
+            (OrderSide::Buy, 59_500.0),
+            (OrderSide::Buy, 59_600.0),
+            (OrderSide::Buy, 59_400.0),
+            (OrderSide::Sell, 60_400.0),
+        ] {
+            let Admission::Admitted(admitted) = admit_market_add(side, 0.03, Some(own)) else {
+                panic!("refused an add with its own stop at {own}");
+            };
+            assert_eq!((admitted.amount, admitted.stop_loss), (0.01, Some(own)));
+        }
+    }
+
+    #[test]
+    fn an_add_beside_sized_stops_is_refused_without_one_or_on_an_unstopped_part() {
+        for (stopped, own) in [(0.03, None), (0.02, Some(59_500.0))] {
+            let outcome = admit_market_add(OrderSide::Buy, stopped, own);
+            assert!(matches!(outcome, Admission::Refused(_)), "{outcome:?}");
+        }
     }
 }

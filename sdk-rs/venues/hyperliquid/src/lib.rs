@@ -1622,7 +1622,10 @@ impl Venue for Hyperliquid {
             Pending::ManagedInfo(read) => return self.http_budget_write_owned(&read.pending),
             Pending::Account(request) => {
                 request.amend_read().is_some()
-                    || matches!(request, account::Request::Builder { .. })
+                    || matches!(
+                        request,
+                        account::Request::Builder { .. } | account::Request::CancelCheck { .. }
+                    )
             }
             Pending::Trade(_) => true,
             _ => false,
@@ -1633,6 +1636,10 @@ impl Venue for Hyperliquid {
             Pending::ManagedInfo(read) => read.read_class,
             // The client-ID lookup settles a lost placement: order work (TEAL-797).
             Pending::History(read) if !read.streamed() => safe_cex_engine::HttpReadClass::Critical,
+            // Ahead of routine history, behind the lookups and checks above (TEAL-1311).
+            Pending::History(read) if read.settles_orders() => {
+                safe_cex_engine::HttpReadClass::Reconciliation
+            }
             Pending::ManagedCandles(_) | Pending::History(_) => {
                 safe_cex_engine::HttpReadClass::Bulk
             }

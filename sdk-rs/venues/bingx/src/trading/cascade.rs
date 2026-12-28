@@ -4,6 +4,7 @@
 //! BingX keeps `clientOrderId` on LIMIT and MARKET orders only (ET2), so a leg is
 //! found by the order ID it was placed with, or else by the symbol's open orders.
 use super::*;
+use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::restart_state::Refusal;
 
 #[path = "cascade/shared_links.rs"]
@@ -2051,6 +2052,20 @@ fn reply(status: u16, body: &str) -> Result<Reply<'_>, String> {
 fn absent(reply: &Reply<'_>) -> bool {
     reply.code == 80016 || context::missing_order(reply.code, &reply.msg)
 }
+/// How the order in this one-order reply ended (TEAL-1262); `None` while it is live or
+/// not the one asked for.
+pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
+    let reply = serde_json::from_str::<Reply<'_>>(body).ok()?;
+    let row = (reply.code == 0).then(|| row(reply.data))??;
+    if row.id() != id {
+        return None;
+    }
+    match row.status.as_str() {
+        "FILLED" => Some(OrderEnd::Filled(None)),
+        "FAILED" | "REJECTED" => Some(OrderEnd::Cancelled),
+        _ => row.cancelled().then_some(OrderEnd::Cancelled),
+    }
+}
 fn read_step(link: Link, params: Params) -> Step {
     Step {
         receipts: Vec::new(),
@@ -2331,6 +2346,13 @@ impl Cascade {
         }
     }
 
+    /// The caller's order a linked entry's link names.
+    pub(super) fn entry_id(&self, link: Link) -> Option<&str> {
+        match link {
+            Link::Entry(index) => Some(&self.entries[index].id),
+            _ => None,
+        }
+    }
     /// A cascade read's reply: the entry's own row, or one leg's.
     pub(super) fn after_read(
         &mut self,
@@ -2807,7 +2829,7 @@ impl Job {
     pub(super) fn next_call(&self) -> safe_cex_engine::request_context::plan::SerialCall {
         use safe_cex_engine::request_context::{Operation, plan::SerialCall};
         match self.steps.front().map(|step| &step.call) {
-            Some(Call::Read { .. }) => SerialCall {
+            Some(Call::Read { .. } | Call::ReadMode) => SerialCall {
                 operation: Operation::Read,
                 attempts: 1,
                 ..SERIAL
@@ -2820,6 +2842,9 @@ impl Job {
                 ..SERIAL
             },
             Some(Call::Cancel { .. }) if self.cascade.is_some() => SERIAL,
+            Some(Call::Leverage { .. }) if self.leverage.as_ref().is_some_and(|c| c.repeats()) => {
+                SERIAL
+            }
             _ => SerialCall {
                 attempts: 1,
                 ..SERIAL
