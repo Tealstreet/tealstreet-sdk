@@ -75,6 +75,11 @@ the pause ends. An unanswered leg waits for its signed expiry plus 5 s, unless i
 in view, which makes that read due at once (`Reconcile::landed`). `activeList` returned 312 rows in
 one answer, so its 20-row cut (`RESTING_LIST_MAX_ROWS`) is more careful than Phemex needs.
 
+An error code outside the documented refusals (`listed` in `trade_response_inner`, and `REFUSALS`) stays
+Unknown, but its number is kept as `venueCode`: the shown text replaces Phemex's, and without the code
+nobody could tell which answer ended a ladder (TEALSTREET-NEXT-FGQ). 11031 and 11032, the account's
+conditional and active order limits, are refusals.
+
 The 32-job trading cap refuses new writes before any position-mode read or mutation is admitted.
 It returns `rateLimited` / `notSent` with `PHEMEX_TRADING_CAPACITY`. A chaser stops on this
 placement refusal. Once a slot frees, a new explicit request can proceed.
@@ -107,9 +112,22 @@ An IP-whitelisted key authenticated from an unlisted IP: WS auth does not enforc
 **The first private order list is judged from the login, not the dial (TEAL-933).** It answers the
 subscription sent right after the login, so only an order change after that makes it unsafe. It is
 never trusted while a write is unfinished (`trading.settled()`): it may show either side of that write,
-and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out, so
-`loaded.ordersStale` stays set until the next reconnect. Do not reopen the stream to get a clean list: in a resize or an attached-leg move,
-a stop being moved waits on that stream for its cancel.
+and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out and
+`loaded.ordersStale` stays set. Skipped working orders and replacements without a successor row
+also leave the list incomplete. A list taken as current holds only rows the snapshot itself maps:
+a cached copy never survives it. A row with a finished status ends its order and legs even when its
+order type is unreadable, in a snapshot or an incremental frame. A working row it cannot read leaves
+the list incomplete on the live stream too, as in a snapshot.
+A frame refused before its orders land still holds coverage while replacement evidence is pending.
+Reconnect with backoff for a new account snapshot once trading is settled, except while the list
+is stale only because unreadable working orders still rest: a new snapshot would list them again, so
+the stream is kept until they end or read, then refreshed once; a 15-minute backstop also
+refreshes it once in case their end is never delivered. Each such order is told once through
+the engine's `orders.unreadable` notice and cleared by `orders.readable` (TEAL-935; per-symbol
+coverage is TEAL-992).
+Keep the stream open while a stop replacement still needs it for the cancel, or a moved stop for its row.
+A refused replace (`ReplaceRejected`) is no replacement: it never waits for a successor row or marks the
+live list stale. A snapshot showing only that row for a live order cannot cover it.
 
 An untriggered trigger order's `leavesQtyRq` is `0`, not its size; `OrderRow::orders` ignores it
 until the order fires, so `remaining` comes from the order size.

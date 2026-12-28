@@ -210,6 +210,12 @@ const REFUSALS: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
+        // The account is at its conditional or active order limit.
+        Row {
+            key: Key::Range(11031, 11032),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
         Row {
             key: Key::Range(11034, 11036),
             verdict: Verdict::Refused(ErrorKind::Rejected),
@@ -2670,6 +2676,7 @@ impl PhemexPerpetuals {
         self.trading.answered = false;
         let mut resolved = false;
         let mut refusal_code = None;
+        let mut unproven_code = None;
         let mut reduce_only_code = None;
         let mut known_effects = false;
         let http_failure = (!(200..300).contains(&response.status))
@@ -2714,6 +2721,8 @@ impl PhemexPerpetuals {
                     11001
                         | 11011
                         | 11027
+                        | 11031
+                        | 11032
                         | 11034
                         | 11035
                         | 11036
@@ -2765,6 +2774,8 @@ impl PhemexPerpetuals {
                         return Err(safe_cex_engine::error::REDUCE_ONLY_REFUSED.to_owned());
                     }
                 }
+                // The shown text replaces this one, so the code has to travel by itself.
+                unproven_code = (!resolved).then_some(code);
                 return Err(format!("Phemex {} {}", code, env.msg));
             }
             match &request.call {
@@ -2998,6 +3009,12 @@ impl PhemexPerpetuals {
                                         message.as_str()
                                     }
                                 }),
+                            })
+                        })
+                        .or_else(|| {
+                            unproven_code.map(|code| Native {
+                                code: NativeCode::Int(code),
+                                message: "",
                             })
                         });
                     let fact = match cx.classify_write(

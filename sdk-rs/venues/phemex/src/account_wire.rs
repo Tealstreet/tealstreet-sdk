@@ -275,18 +275,18 @@ impl OrderRow<'_> {
         self.transact_time_ns.max(self.action_time_ns)
     }
     /// A native replace's first row: the replaced version, Canceled, of an order that
-    /// keeps its id and is `ReAdded` next (live, TEAL-212). A refused replace reports the same id
-    /// as Rejected/`ReplaceRejected` while the order rests on (live). Neither ends the order.
-    /// A row still in a live status is the order itself, whatever last happened to it.
+    /// keeps its id and is `ReAdded` next (live, TEAL-212). It never ends the order.
     pub fn replaced_out(&self) -> bool {
-        match self.exec_status.as_ref() {
-            "ReplaceToCanceled" => true,
-            "ReplaceRejected" => self.status.eq_ignore_ascii_case("rejected"),
-            _ => false,
-        }
+        self.exec_status == "ReplaceToCanceled"
+    }
+    /// A refused replace reports the same id as Rejected/`ReplaceRejected` while the order rests
+    /// on, unchanged (live). A row still in a live status is the order itself.
+    pub fn replace_refused(&self) -> bool {
+        self.exec_status == "ReplaceRejected" && self.status.eq_ignore_ascii_case("rejected")
     }
     pub fn terminal(&self) -> bool {
         !self.replaced_out()
+            && !self.replace_refused()
             && matches!(
                 self.status.to_ascii_lowercase().as_str(),
                 "filled" | "canceled" | "cancelled" | "rejected" | "deactivated" | "expired"

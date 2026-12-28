@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::host::fixtures::*;
-use crate::host::telemetry::UNPROTECTED_REPORT_AFTER_MS;
+use crate::host::telemetry::{RecordBody, UNPROTECTED_REPORT_AFTER_MS};
 use crate::settings::MaxLoss;
 use crate::types::OrderExtra;
 use serde_json::{Value, json};
@@ -302,6 +302,7 @@ fn a_failed_move_is_retried_with_a_doubling_wait_until_it_lands() {
     for _ in 0..7 {
         world.pass();
         waits.extend(retries(&mut world));
+        world.advance(60_000.0);
     }
     assert_eq!(
         waits,
@@ -334,6 +335,8 @@ fn after_failed_moves(orders: Vec<Order>, size: Option<f64>) -> World {
     world.venue = Box::new(|_, _| fail("amend refused"));
     for _ in 0..6 {
         world.pass();
+        // a refused move is sent again only once its wait ends (TEAL-1176)
+        world.advance(60_000.0);
     }
     assert_eq!(retries(&mut world).last(), Some(&60_000.0));
     world
@@ -366,6 +369,7 @@ fn a_new_trade_never_waits_out_the_last_ones_failed_moves() {
                 true,
                 true,
                 true,
+                false,
                 false,
                 &|_, _| false,
                 world.now,
@@ -413,6 +417,8 @@ fn a_landed_move_leaves_the_refused_first_stops_warning() {
     ]);
     world.venue = Box::new(|_, _| fail("amend refused"));
     world.pass();
+    // the move's wait ends well before the first stop's
+    world.advance(4_000.0);
     world.venue = listing_venue();
     world.pass();
     let said: Vec<String> = world.warnings().into_iter().map(|w| w.text).collect();
@@ -502,6 +508,7 @@ fn a_failure_with_positions_unread_keeps_the_wait() {
     for complete in [true, true, false, true] {
         world.positions_complete = complete;
         world.pass();
+        world.advance(60_000.0);
     }
     assert_eq!(
         retries(&mut world),
@@ -1112,6 +1119,226 @@ fn blofin_refusing_duplicate_stops() -> World {
     world
 }
 
+/// One look of the host at the account: its round, then the side's pass where the symbol still holds something.
+fn read_round(world: &mut World) {
+    let symbols = world.maintainer.begin_account_round(
+        &mut world.state,
+        ACCOUNT,
+        &world.exchange,
+        &world.orders,
+        &world.positions,
+        true,
+        world.positions_complete,
+        true,
+        world.orders_stale,
+        world.positions_stale,
+        &|_, _| false,
+        world.now,
+    );
+    if symbols.iter().any(|symbol| symbol == SYMBOL) {
+        world.pass();
+    }
+}
+
+/// A protected long on a host that reads orders, its order list out of date since.
+fn protected_then_stale(venue: &str) -> World {
+    let mut world = World::new();
+    world.exchange = venue.into();
+    world.maintainer = MaintainerState::default().reading_before_first_stop();
+    world.positions = vec![long(1.0)];
+    read_round(&mut world);
+    assert!(reads(&world).is_empty(), "{venue}: its stop is listed");
+    world.orders_stale = true;
+    world.positions = vec![long(2.0)];
+    read_round(&mut world);
+    assert!(reads(&world).is_empty(), "{venue}: more of the same trade");
+    world
+}
+
+// TEAL-1011: the stop an out-of-date list shows may be the last trade's, so a new trade has the orders read at once
+#[test]
+fn a_new_trade_on_an_out_of_date_order_list_has_the_orders_read_at_once() {
+    for venue in ["blofin", "woo", "bybit", "okx", "hyperliquid"] {
+        for reopened_unseen in [false, true] {
+            let mut world = protected_then_stale(venue);
+            if !reopened_unseen {
+                world.positions = Vec::new();
+                read_round(&mut world);
+                assert!(reads(&world).is_empty(), "{venue}: nothing is open");
+            }
+            let mut next = long(1.0);
+            next.position.entry_price += 100.0;
+            world.positions = vec![next];
+            read_round(&mut world);
+            assert_eq!(reads(&world).len(), 1, "{venue}");
+            assert!(world.maintainer.awaits_orders_read());
+            read_round(&mut world);
+            assert_eq!(reads(&world).len(), 1, "{venue}: not on every look");
+        }
+    }
+}
+
+#[test]
+fn a_new_trades_read_is_asked_for_three_times_at_most() {
+    let ask = || {
+        let mut world = protected_then_stale("bybit");
+        world.positions = Vec::new();
+        read_round(&mut world);
+        world.positions = vec![long(1.0)];
+        read_round(&mut world);
+        world
+    };
+    let mut world = ask();
+    for _ in 0..60 {
+        world.advance(1_000.0);
+        read_round(&mut world);
+    }
+    let asked = reads(&world);
+    assert_eq!(asked.len(), 3);
+    assert!(
+        asked.iter().all(|read| *read == asked[0]),
+        "one read, asked again"
+    );
+    assert!(!world.maintainer.awaits_orders_read());
+
+    // a current list, a read that covers, and a venue that can prove none each end it
+    type End = fn(&mut World);
+    let ends: [(&str, End); 3] = [
+        ("current", |world| world.orders_stale = false),
+        ("covered", |world| {
+            world.orders_read = Box::new(|_| OrdersRead::Covers)
+        }),
+        ("unprovable", |world| {
+            world.orders_read = Box::new(|_| OrdersRead::Unprovable);
+        }),
+    ];
+    for (case, end) in ends {
+        let mut world = ask();
+        end(&mut world);
+        world.advance(5_000.0);
+        read_round(&mut world);
+        assert_eq!(reads(&world).len(), 1, "{case}");
+        assert!(!world.maintainer.awaits_orders_read(), "{case}");
+    }
+}
+
+// TEAL-1011: REST and WebSocket rows that round the entry differently move it on every view (TEAL-1063). That never
+// starts the three asks over; only a proven close does, for the next trade.
+#[test]
+fn an_entry_that_keeps_moving_never_starts_the_asks_over() {
+    // the read never lands, or the venue says once it was asked that it cannot prove one
+    for (answer, most) in [(OrdersRead::Pending, 3), (OrdersRead::Unprovable, 1)] {
+        let mut world = protected_then_stale("bybit");
+        let asked = std::cell::RefCell::new(BTreeSet::new());
+        world.orders_read = Box::new(move |read| {
+            if asked.borrow_mut().insert(read) {
+                OrdersRead::Pending
+            } else {
+                answer
+            }
+        });
+        for trade in 1..=2 {
+            let mut asked_at = Vec::new();
+            for look in 0..60 {
+                let mut row = long(1.0);
+                row.position.entry_price += if look % 2 == 0 { 0.01 } else { 0.0 };
+                world.positions = vec![row];
+                let before = reads(&world).len();
+                read_round(&mut world);
+                asked_at.extend((before..reads(&world).len()).map(|_| world.now));
+                world.advance(1_000.0);
+            }
+            assert_eq!(asked_at.len(), most, "{answer:?}, trade {trade}");
+            assert!(asked_at.windows(2).all(|at| at[1] - at[0] >= 3_000.0));
+            assert!(!world.maintainer.awaits_orders_read());
+            world.positions = Vec::new();
+            read_round(&mut world);
+        }
+    }
+}
+
+// TEAL-1011: the side alone counts, not its symbol, and its row at zero proves it closed on an incomplete list too
+#[test]
+fn a_close_beside_an_open_hedge_makes_only_its_own_side_a_new_trade() {
+    let short = HostPosition {
+        position: crate::types::Position {
+            side: PositionSide::Short,
+            ..long(1.0).position
+        },
+        liquidation_price: None,
+    };
+    for (complete, zero_row) in [(true, false), (true, true), (false, true), (false, false)] {
+        let mut world = protected_then_stale("bybit");
+        let (short_k, short_m) = (K.replace("long", "short"), M.replace("long", "short"));
+        let look = |world: &mut World| {
+            read_round(world);
+            world.pass_on(PositionSide::Short, &short_k, &short_m);
+            reads(world).len()
+        };
+        world.positions = vec![long(2.0), short.clone()];
+        for _ in 0..20 {
+            look(&mut world);
+            world.advance(1_000.0);
+        }
+        let shorts = look(&mut world);
+        assert!(shorts >= 3, "the short is a new trade itself");
+        world.positions_complete = complete;
+        world.positions = vec![short.clone()];
+        world.positions.extend(zero_row.then(|| long(0.0)));
+        assert_eq!(look(&mut world), shorts, "nothing for the short");
+        world.positions = vec![long(1.0), short.clone()];
+        let asked = usize::from(complete || zero_row);
+        assert_eq!(
+            look(&mut world),
+            shorts + asked,
+            "complete {complete}, zero row {zero_row}"
+        );
+    }
+}
+
+// TEAL-1011: BloFin said a stop rests: the orders are read at once, whether the list is out of date or not
+#[test]
+fn blofins_refusal_has_the_orders_read_at_once() {
+    for stale in [false, true] {
+        let mut world = blofin_refusing_duplicate_stops();
+        world.maintainer = MaintainerState::default().reading_before_first_stop();
+        // all but the read the refusal asks for: the first stop's, and the new trade's on an out-of-date list
+        let covered = if stale { 2 } else { 1 };
+        world.orders_read = Box::new(move |read| {
+            if read <= covered {
+                OrdersRead::Covers
+            } else {
+                OrdersRead::Pending
+            }
+        });
+        world.orders_stale = stale;
+        world.positions = vec![long(1.0)];
+        read_round(&mut world);
+        assert_eq!(world.placed().len(), 2, "sent and refused");
+        let asked = reads(&world).len();
+        assert_eq!(reads(&world).last(), Some(&(covered + 1)), "stale {stale}");
+        // a list asked for before the refusal is no answer to it
+        world.orders_read_at = Some(world.now - 1.0);
+        world.advance(3_000.0);
+        read_round(&mut world);
+        assert_eq!(reads(&world).len(), asked + 1, "stale {stale}");
+        world.orders_read_at = Some(world.now);
+        world.advance(3_000.0);
+        read_round(&mut world);
+        assert_eq!(reads(&world).len(), asked + 1, "stale {stale}");
+        assert!(!world.maintainer.awaits_orders_read());
+    }
+}
+
+// The page asks for its own reads: only a host that reads before a first stop is told to
+#[test]
+fn a_host_that_reads_no_orders_is_asked_for_none() {
+    let mut world = protected_then_stale("bybit");
+    world.maintainer = MaintainerState::default();
+    read_round(&mut world);
+    assert!(reads(&world).is_empty());
+}
+
 // TEAL-995 item 2: BloFin keeps refusing while its complete relists never list the blocker.
 // Relisting every 10 s used to resend at each one (31 sends in 300 s).
 #[test]
@@ -1666,6 +1893,264 @@ fn blofin_duplicate_stop_ignores_a_cancellation_in_a_stale_view() {
     );
 }
 
+/// One look of the host at the account: its round, then the side's pass where the symbol still holds something.
+fn round_and_pass(world: &mut World) {
+    if begin_round(world).iter().any(|symbol| symbol == SYMBOL) {
+        world.pass();
+    }
+}
+
+fn begin_round(world: &mut World) -> Vec<String> {
+    world.maintainer.begin_account_round(
+        &mut world.state,
+        ACCOUNT,
+        &world.exchange,
+        &world.orders,
+        &world.positions,
+        true,
+        world.positions_complete,
+        true,
+        world.orders_stale,
+        world.positions_stale,
+        &|_, _| false,
+        world.now,
+    )
+}
+
+// TEAL-1011: BloFin's refusal says that position's slot was taken, and the slot goes with the position. An
+// out-of-date order list says nothing of the next one, so its first stop is not held for it.
+#[test]
+fn blofin_a_new_position_gets_its_stop_at_once_on_a_stale_list() {
+    // the old trade seen closed while the list is stale, and the list stale or current again when the next one opens
+    for current_again in [false, true] {
+        let mut world = blofin_refusing_duplicate_stops();
+        world.orders_stale = true;
+        world.advance(1_000.0);
+        round_and_pass(&mut world);
+        assert_eq!(world.placed().len(), 1, "the refused trade is held");
+        world.positions = Vec::new();
+        round_and_pass(&mut world);
+        assert!(!world.maintainer.has_blofin_stop_slot_hold());
+        world.advance(1_000.0);
+        world.positions = vec![long(1.0)];
+        world.orders_stale = !current_again;
+        world.venue = Box::new(ok_venue);
+        round_and_pass(&mut world);
+        assert_eq!(world.placed().len(), 2, "current again: {current_again}");
+        assert!(world.cancelled().is_empty());
+    }
+}
+
+// TEAL-1011: refused on the stale list, the new position has a stop: it is looked for again, not sent again.
+#[test]
+fn blofin_a_new_position_refused_on_a_stale_list_waits_for_the_next_read() {
+    let mut world = blofin_refusing_duplicate_stops();
+    world.orders_stale = true;
+    world.positions = Vec::new();
+    round_and_pass(&mut world);
+    world.positions = vec![long(1.0)];
+    for _ in 0..30 {
+        round_and_pass(&mut world);
+        world.advance(10_000.0);
+    }
+    assert_eq!(world.placed().len(), 2, "one send, refused once");
+    // the read lists the stop the venue spoke of: nothing joins it, and nothing cancels it
+    world.orders_stale = false;
+    world.orders_read_at = Some(world.now);
+    world.set_orders(vec![full("trader", 57_000.0)]);
+    round_and_pass(&mut world);
+    world.advance(FIRST_STOP_MAX_BACKOFF_MS);
+    round_and_pass(&mut world);
+    assert_eq!(world.sent.len(), 2);
+}
+
+// TEAL-1011: a missing row on a list not proven complete ends no trade, so its refusal still stands.
+#[test]
+fn blofin_a_position_not_proven_closed_keeps_its_refusal_on_a_stale_list() {
+    let mut world = blofin_refusing_duplicate_stops();
+    world.orders_stale = true;
+    world.positions_complete = false;
+    world.positions = Vec::new();
+    round_and_pass(&mut world);
+    world.positions = vec![long(1.0)];
+    round_and_pass(&mut world);
+    assert_eq!(world.placed().len(), 1);
+}
+
+// TEAL-1011: a stop sent and never listed holds its side for the trade it was sent for, not for the next one. Whatever
+// the venue answered, whatever the order list is, and only once the positions prove the side closed: a complete list
+// without it, or its row at zero, complete or not.
+#[test]
+fn a_stop_never_listed_does_not_hold_the_next_trade() {
+    let unanswered = |_: &Action, _: &mut Vec<Rc<Order>>| SendResult::Failed {
+        message: "timeout".into(),
+        may_have_taken_effect: true,
+        fields: FailureFields::default(),
+    };
+    for exchange in ["blofin", "woo", "bybit", "okx", "hyperliquid", "coinbase"] {
+        for (answered, stale) in [(true, false), (true, true), (false, false), (false, true)] {
+            for (complete, zero_row) in [(true, false), (false, false), (false, true)] {
+                let proven = complete || zero_row;
+                let mut world = World::new();
+                world.exchange = exchange.into();
+                world.set_orders(Vec::new());
+                if !answered {
+                    world.venue = Box::new(unanswered);
+                }
+                round_and_pass(&mut world);
+                world.advance(1_000.0);
+                round_and_pass(&mut world);
+                assert_eq!(world.placed().len(), 1, "{exchange}: the same trade waits");
+                world.orders_stale = stale;
+                world.positions = zero_row.then(|| long(0.0)).into_iter().collect();
+                world.positions_complete = complete;
+                round_and_pass(&mut world);
+                world.advance(1_000.0);
+                world.positions = vec![long(1.0)];
+                round_and_pass(&mut world);
+                assert_eq!(
+                    world.placed().len(),
+                    if proven { 2 } else { 1 },
+                    "{exchange}: answered {answered}, stale {stale}, complete {complete}, zero row {zero_row}"
+                );
+                assert!(world.cancelled().is_empty());
+            }
+        }
+    }
+}
+
+// TEAL-1099: an out-of-date positions list without the row, or with it at zero, closes no trade, so what the side
+// waits for stands until a current one shows it closed.
+#[test]
+fn an_out_of_date_positions_list_ends_no_wait() {
+    for exchange in ["okx", "blofin"] {
+        for zero_row in [false, true] {
+            for stale in [true, false] {
+                let mut world = if exchange == "blofin" {
+                    blofin_refusing_duplicate_stops()
+                } else {
+                    let mut world = World::new();
+                    world.exchange = exchange.into();
+                    world.set_orders(Vec::new());
+                    round_and_pass(&mut world);
+                    world
+                };
+                assert_eq!(world.placed().len(), 1, "{exchange}");
+                world.advance(1_000.0);
+                world.positions = zero_row.then(|| long(0.0)).into_iter().collect();
+                world.positions_stale = stale;
+                begin_round(&mut world);
+                world.positions = vec![long(1.0)];
+                world.positions_stale = false;
+                round_and_pass(&mut world);
+                assert_eq!(
+                    world.placed().len(),
+                    if stale { 1 } else { 2 },
+                    "{exchange}: stale {stale}, zero row {zero_row}"
+                );
+            }
+        }
+    }
+}
+
+// TEAL-1011: the other side of a hedged symbol still open keeps the symbol visited; the closed side's wait ends all the same.
+#[test]
+fn a_closed_side_ends_its_wait_beside_an_open_one() {
+    let mut world = World::new();
+    world.set_orders(Vec::new());
+    let short = || HostPosition {
+        position: crate::types::Position {
+            side: PositionSide::Short,
+            ..long(1.0).position
+        },
+        liquidation_price: None,
+    };
+    world.positions = vec![long(1.0), short()];
+    round_and_pass(&mut world);
+    world.positions = vec![short()];
+    round_and_pass(&mut world);
+    world.advance(1_000.0);
+    world.positions = vec![long(1.0), short()];
+    round_and_pass(&mut world);
+    assert_eq!(world.placed().len(), 2);
+}
+
+// TEAL-1011: BloFin's refusal ends with its side too, though no pass sees the side flat and the symbol still holds a
+// short. The next trade's own refusal starts fresh: not refuted, and with no delay built up.
+#[test]
+fn blofin_a_closed_side_ends_its_refusal_beside_an_open_one() {
+    let short = HostPosition {
+        position: crate::types::Position {
+            side: PositionSide::Short,
+            ..long(1.0).position
+        },
+        liquidation_price: None,
+    };
+    for (complete, zero_row) in [(true, false), (false, true)] {
+        let mut world = blofin_refusing_duplicate_stops();
+        let first = world.maintainer.blofin_stop_slot_retries[M];
+        // what the last trade can leave behind: a slot seen free and refused again, and a read its stop waited on
+        let retry = world.maintainer.blofin_stop_slot_retries.get_mut(M);
+        retry.unwrap().refuted = true;
+        let read = FirstStopRead {
+            since: world.now,
+            read: 1,
+            watch_from: world.now,
+            asks: 1,
+            ask_again_at: world.now,
+            held_at: world.now,
+            rewatched: false,
+        };
+        world.maintainer.first_stop_reads.insert(M.into(), read);
+        world.orders_stale = true;
+        world.positions = vec![short.clone()];
+        world.positions.extend(zero_row.then(|| long(0.0)));
+        world.positions_complete = complete;
+        begin_round(&mut world);
+        assert!(!world.maintainer.first_stop_waits(M));
+        world.positions = vec![long(1.0), short.clone()];
+        round_and_pass(&mut world);
+        assert_eq!(world.placed().len(), 2, "zero row {zero_row}");
+        let next = world.maintainer.blofin_stop_slot_retries[M];
+        assert_eq!((next.refuted, next.delay), (false, first.delay));
+        assert_eq!(world.maintainer.first_stop_refusals[M].delay, first.delay);
+    }
+}
+
+// TEAL-1011: a sized stop ends BloFin's hold but not its backoff, which ends with the position all the same.
+#[test]
+fn blofin_a_closed_side_ends_the_backoff_a_sized_stop_outlived() {
+    let mut world = blofin_refusing_duplicate_stops();
+    let first = world.maintainer.blofin_stop_slot_retries[M];
+    world.maintainer.blofin_stop_slot_holds.remove(M);
+    world.maintainer.clear_first_stop(M);
+    world.orders_stale = true;
+    world.positions = Vec::new();
+    begin_round(&mut world);
+    world.positions = vec![long(1.0)];
+    round_and_pass(&mut world);
+    assert_eq!(world.placed().len(), 2);
+    let next = world.maintainer.blofin_stop_slot_retries[M];
+    assert_eq!((next.refuted, next.delay), (false, first.delay));
+}
+
+// TEAL-1011: a stop sent for an entry about to go is waited for, on a flat side and where its position closes meanwhile
+#[test]
+fn a_stop_sent_for_an_entry_is_still_waited_for_on_a_flat_side() {
+    for open in [false, true] {
+        let mut world = World::new();
+        world.exchange = "bitrue".into();
+        world.positions = open.then(|| long(1.0)).into_iter().collect();
+        world.set_orders(vec![stop("loose", 57_000.0)]);
+        tighten_before_an_entry(&mut world);
+        assert_eq!(world.placed().len(), 1, "open: {open}");
+        assert!(world.maintainer.whole_pending(K, world.now));
+        world.positions = Vec::new();
+        begin_round(&mut world);
+        assert!(world.maintainer.whole_pending(K, world.now), "open: {open}");
+    }
+}
+
 // TS: "does not loosen a stop another session has just tightened for an add it cannot see"
 #[test]
 fn holds_loosening_after_another_session_tightens() {
@@ -1713,6 +2198,32 @@ fn holds_loosening_after_this_sessions_tighten() {
     world.advance(16_000.0);
     world.pass();
     assert_eq!(world.amends().len(), 1);
+}
+
+// TEAL-1150: no time ends it, only the proof; a nearer stop and a first one never wait for it.
+#[test]
+fn never_loosens_while_the_count_may_be_low() {
+    let mut world = World::new();
+    world.count_may_be_low = true;
+    world.set_orders(vec![stop("a", 59_000.0)]);
+    world.pass();
+    world.advance(600_000.0);
+    world.pass();
+    assert!(world.amends().is_empty());
+    world.count_may_be_low = false;
+    world.pass();
+    assert_eq!(world.amends(), vec![("a".into(), Some(58_000.0), None)]);
+
+    let mut nearer = World::new();
+    nearer.count_may_be_low = true;
+    nearer.set_orders(vec![stop("a", 57_000.0)]);
+    nearer.pass();
+    assert_eq!(nearer.amends(), vec![("a".into(), Some(58_000.0), None)]);
+
+    let mut bare = World::new();
+    bare.count_may_be_low = true;
+    bare.pass();
+    assert!(!bare.sent.is_empty());
 }
 
 // TS: "sees a tighten behind a nearer stop on the side, and holds loosening for it"
@@ -1980,6 +2491,44 @@ fn an_excluded_side_is_untouched_until_seen_flat() {
     assert!(!world.amends().is_empty());
 }
 
+// TEAL-1099: a side missing from an out-of-date positions list, or shown at zero there, may still be open, however
+// long that lasts. Its exclusion, judged or pending, ends on the first current list without it
+#[test]
+fn an_out_of_date_positions_list_never_ends_an_exclusion() {
+    for mark in ["pending", "excluded"] {
+        for rows in [vec![], vec![long(0.0)]] {
+            let mut world = World::new();
+            if mark == "pending" {
+                let pending = json!({ACCOUNT: {SYMBOL: {"long": "pending"}}});
+                world.state.set_auto_stop_excluded(&pending);
+            } else {
+                world
+                    .state
+                    .set_auto_stop_exclusions(&[crate::host::state::SideRef {
+                        account: ACCOUNT.into(),
+                        symbol: SYMBOL.into(),
+                        side: PositionSide::Long,
+                    }]);
+            }
+            let left_alone = |world: &World| {
+                let (state, side) = (&world.state, PositionSide::Long);
+                state.is_auto_stop_excluded(ACCOUNT, SYMBOL, side)
+                    || state.is_auto_stop_exclusion_pending(ACCOUNT, SYMBOL, side)
+            };
+            world.positions = rows;
+            world.positions_stale = true;
+            for _ in 0..3 {
+                world.pass();
+                assert!(left_alone(&world), "{mark}");
+                world.advance(60_000.0);
+            }
+            world.positions_stale = false;
+            world.pass();
+            assert!(!left_alone(&world), "{mark}");
+        }
+    }
+}
+
 // TS: "does no maintenance or tightening with auto SL off"
 #[test]
 fn does_nothing_with_auto_stop_loss_off() {
@@ -2070,11 +2619,14 @@ fn view_of<'a>(
         private_live: true,
         orders_loaded: true,
         orders_stale: false,
+        positions_stale: false,
         account_orders_read_at: None,
+        orders_read: &|_| OrdersRead::Pending,
         market: Some(market),
         amount_limits: AmountLimits::default(),
         live_book: None,
         remaining_native,
+        count_may_be_low: false,
     }
 }
 
@@ -2149,7 +2701,7 @@ enum Row {
 }
 
 /// Every venue whose auto stop is sized.
-const SIZED_ROWS: [(&str, Row); 19] = [
+const SIZED_ROWS: [(&str, Row); 21] = [
     ("backpack", Row::Plain),
     ("binanceoptions", Row::Plain),
     ("binancespot", Row::Plain),
@@ -2163,6 +2715,8 @@ const SIZED_ROWS: [(&str, Row); 19] = [
     ("lighter", Row::Leaves),
     ("lighter-robinhood", Row::Leaves),
     ("coinbasespot", Row::Both),
+    ("okxspot", Row::Leaves),
+    ("okxdemospot", Row::Leaves),
     ("txflow", Row::Plain),
     ("apexomni", Row::Plain),
     ("kraken", Row::Plain),
@@ -2299,11 +2853,14 @@ fn a_tighten_moves_only_looser_own_stops() {
         private_live: true,
         orders_loaded: true,
         orders_stale: false,
+        positions_stale: false,
         account_orders_read_at: None,
+        orders_read: &|_| OrdersRead::Pending,
         market: Some(&world.market),
         amount_limits: AmountLimits::default(),
         live_book: Some(&book),
         remaining_native: &remaining_native,
+        count_may_be_low: false,
     };
     let legs = [Leg {
         price: 60_000.0,
@@ -2328,6 +2885,27 @@ fn a_tighten_moves_only_looser_own_stops() {
         .collect();
     assert_eq!(ids, vec!["loose".to_owned()]);
     assert!(!tighten_lacks_full(Some(&plan)));
+}
+
+// TEAL-1099: an own leg is still known as ours after a list that is out of date missed its position
+#[test]
+fn an_out_of_date_positions_list_never_ends_a_side_seen_open() {
+    let mut world = World::new();
+    world.pass();
+    *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
+        AutoStopOrRefused::None(crate::types::AutoStopNone {
+            reason: AutoStopNoneReason::Flat,
+            blocked_by: None,
+            min_stop_distance_percent: None,
+        })
+    }));
+    world.positions = Vec::new();
+    for stale in [true, false] {
+        world.positions_stale = stale;
+        world.pass();
+        let seen = &world.maintainer.sides_seen_open;
+        assert_eq!(seen.is_empty(), !stale, "stale: {stale}");
+    }
 }
 
 // TS: forgetSideTrigger on a flat side ("nothing on the side: its next trade starts with no memory of this
@@ -3036,6 +3614,25 @@ fn bitunix_waits_for_the_traders_stop_to_be_put_back() {
     assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
 }
 
+// TEAL-1099: a side missing from an out-of-date positions list keeps its wait for the stop's return
+#[test]
+fn an_out_of_date_positions_list_never_ends_the_wait_for_a_put_back() {
+    for (stale, placed) in [(true, 0), (false, 1)] {
+        let mut world = World::new();
+        world.exchange = "bitunix".into();
+        world.set_orders(vec![untagged(stop("77__9__sl", 55_000.0))]);
+        world.pass();
+        world.set_orders(Vec::new());
+        world.positions_stale = stale;
+        let position = std::mem::take(&mut world.positions);
+        world.pass();
+        world.positions = position;
+        world.clear();
+        world.pass();
+        assert_eq!(world.placed().len(), placed, "stale: {stale}");
+    }
+}
+
 // TS: "counts from when the old stop is gone, and waits 20 seconds at most" (TEAL-939)
 #[test]
 fn bitunix_counts_the_put_back_from_the_old_stop_gone_and_waits_20_s_at_most() {
@@ -3073,6 +3670,279 @@ fn bitunix_counts_the_put_back_from_the_old_stop_gone_and_waits_20_s_at_most() {
     world.advance(1_000.0);
     world.pass();
     assert_eq!(world.placed().len(), 1);
+}
+
+/// An Orderly positional stop as the venue lists it: untagged, under its pair's group id.
+fn orderly_slot_stop(id: &str, group: &str, price: f64) -> Order {
+    Order {
+        parent_id: Some(group.into()),
+        extra: Some(OrderExtra {
+            stop_scope: Some(crate::types::OrderStopScope::Standalone),
+            conditional_order_price: None,
+            filled_in_placement_units: None,
+        }),
+        ..untagged(stop(id, price))
+    }
+}
+
+/// Auto SL places its whole stop on Orderly and sees it rest under group `g1`.
+fn orderly_with_own_stop() -> World {
+    orderly_with_own_stop_in(state())
+}
+
+fn orderly_with_own_stop_in(state: AutoStopState) -> World {
+    let mut world = World::new();
+    world.state = state;
+    world.exchange = "woofi".into();
+    world.state.mark_auto_stop_ownership_fresh();
+    world.set_orders(Vec::new());
+    world.pass();
+    assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+    world.set_orders(vec![orderly_slot_stop("stop", "g1", 58_000.0)]);
+    world.advance(1_000.0);
+    world.pass();
+    world.sent.clear();
+    world
+}
+
+// TEAL-956 hold: the trader replacing or cancelling a take profit makes Orderly rebuild the pair,
+// so Auto SL's stop returns under a new id. Its trigger, recorded per symbol and side, keeps it own.
+#[test]
+fn orderly_keeps_its_stop_rebuilt_under_a_new_id_at_its_price() {
+    let mut world = orderly_with_own_stop();
+    let rebuilt = orderly_slot_stop("rebuilt", "g2", 58_000.0);
+    world.set_orders(vec![rebuilt.clone()]);
+    world.advance(1_000.0);
+    world.pass();
+    assert!(world.sent.is_empty(), "no second stop: {:?}", world.sent);
+    assert!(
+        world
+            .state
+            .owns_auto_stop(&rebuilt, &world.orders, ACCOUNT, world.now)
+    );
+
+    // and it keeps moving it: a tighter auto price amends the rebuilt stop
+    world.pricing.price.set(58_500.0);
+    world.advance(1_000.0);
+    world.pass();
+    assert_eq!(
+        world.amends(),
+        vec![("rebuilt".into(), Some(58_500.0), None)]
+    );
+}
+
+// The control: a stop the rebuild left at another price, or on the other side, is the trader's.
+#[test]
+fn orderly_takes_no_rebuilt_stop_at_another_price_or_side() {
+    let mut world = orderly_with_own_stop();
+    let elsewhere = orderly_slot_stop("theirs", "g2", 57_500.0);
+    world.set_orders(vec![elsewhere.clone()]);
+    world.advance(1_000.0);
+    world.pass();
+    assert!(
+        !world
+            .state
+            .owns_auto_stop(&elsewhere, &world.orders, ACCOUNT, world.now)
+    );
+    assert!(world.amends().is_empty() && world.placed().is_empty());
+
+    let short_side = Order {
+        side: OrderSide::Buy,
+        ..orderly_slot_stop("short", "g3", 58_000.0)
+    };
+    assert!(!world.state.owns_auto_stop(
+        &short_side,
+        &[Rc::new(short_side.clone())],
+        ACCOUNT,
+        world.now
+    ));
+}
+
+// TEAL-871 keeps the resident from adopting any stop by price, so the stop Orderly rebuilds under a
+// new id reads as the trader's there: the resident neither places a second stop nor moves it.
+#[test]
+fn orderly_resident_stands_aside_on_its_rebuilt_stop() {
+    let mut world = orderly_with_own_stop_in(state().resident());
+    let rebuilt = orderly_slot_stop("rebuilt", "g2", 58_000.0);
+    world.set_orders(vec![rebuilt.clone()]);
+    world.pricing.price.set(58_500.0);
+    world.advance(31_000.0);
+    world.pass();
+    assert!(
+        world.sent.is_empty(),
+        "the resident stands aside: {:?}",
+        world.sent
+    );
+    assert!(
+        !world
+            .state
+            .owns_auto_stop(&rebuilt, &world.orders, ACCOUNT, world.now)
+    );
+}
+
+/// The numbers of the orders reads a world's passes asked for.
+fn reads(world: &World) -> Vec<u64> {
+    world
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ReadOrders { read, .. } => Some(*read),
+            _ => None,
+        })
+        .collect()
+}
+
+fn unproven(world: &World) -> usize {
+    world
+        .events
+        .iter()
+        .filter(|event| matches!(event, Event::FirstStopUnproven { .. }))
+        .count()
+}
+
+fn reading_world() -> World {
+    let mut world = World::new();
+    world.maintainer = MaintainerState::default().reading_before_first_stop();
+    world.set_orders(Vec::new());
+    world
+}
+
+fn covering(read: u64) -> Box<dyn Fn(u64) -> OrdersRead> {
+    Box::new(move |asked| {
+        if asked == read {
+            OrdersRead::Covers
+        } else {
+            OrdersRead::Pending
+        }
+    })
+}
+
+/// Looks at the side as its own rechecks do, until it writes: how long that took.
+fn wait_for_the_stop(world: &mut World, step_ms: f64) -> f64 {
+    let from = world.now;
+    for _ in 0..100 {
+        world.pass();
+        if !writes(world).is_empty() {
+            return world.now - from;
+        }
+        world.advance(step_ms);
+    }
+    panic!("no stop after {} ms", world.now - from);
+}
+
+// TEAL-1002, NX #11900: a first stop waits for a read asked for once the side was empty. The
+// control places on its first pass.
+#[test]
+fn reading_before_first_stop_places_once_its_read_covers() {
+    let mut control = World::new();
+    control.set_orders(Vec::new());
+    control.pass();
+    assert_eq!(writes(&control), ["place"]);
+    assert!(reads(&control).is_empty());
+
+    let mut world = reading_world();
+    world.pass();
+    world.advance(FIRST_STOP_LOOK_MS + 100.0);
+    world.pass();
+    assert!(writes(&world).is_empty());
+    assert_eq!(world.recheck(), Some(FIRST_STOP_LOOK_MS));
+    world.orders_read = covering(reads(&world)[0]);
+    world.pass();
+    assert_eq!(writes(&world), ["place"]);
+    assert_eq!(unproven(&world), 0);
+}
+
+// TEAL-1006: no side waits for a read without end. A read that never covers costs 3 s and two asks
+// under one token; one the host can never prove costs nothing.
+#[test]
+fn a_first_stop_is_placed_when_no_read_ever_covers_it() {
+    let mut world = reading_world();
+    let waited = wait_for_the_stop(&mut world, FIRST_STOP_LOOK_MS + 100.0);
+    assert!(
+        (FIRST_STOP_READ_WAIT_MS..FIRST_STOP_READ_WAIT_MS + 700.0).contains(&waited),
+        "{waited}"
+    );
+    assert_eq!(reads(&world), [1, 1], "asked again under one token");
+    assert_eq!(unproven(&world), 1);
+
+    let mut world = reading_world();
+    world.orders_read = Box::new(|_| OrdersRead::Unprovable);
+    assert_eq!(wait_for_the_stop(&mut world, 1.0), 0.0);
+    assert!(reads(&world).is_empty());
+    assert_eq!(unproven(&world), 1);
+}
+
+// Passes too far apart to watch the side, or a clock set back, cannot stretch the wait: the first
+// break reads again and the second places.
+#[test]
+fn breaks_in_the_watch_cannot_hold_a_first_stop_for_good() {
+    let mut slow = reading_world();
+    assert_eq!(wait_for_the_stop(&mut slow, 60_000.0), 120_000.0);
+    assert_eq!(reads(&slow), [1, 2]);
+
+    let mut set_back = reading_world();
+    set_back.pass();
+    set_back.advance(-3_600_000.0);
+    let waited = wait_for_the_stop(&mut set_back, FIRST_STOP_LOOK_MS + 100.0);
+    assert!(waited < FIRST_STOP_READ_WAIT_MS + 700.0, "{waited}");
+}
+
+// Every wait before the gate still comes first: a refused first stop backs off, then its next one
+// reads again rather than reusing the spent bound.
+#[test]
+fn a_refused_unproven_stop_still_waits_out_its_backoff() {
+    let mut world = reading_world();
+    world.venue = Box::new(|_, _| fail("refused"));
+    wait_for_the_stop(&mut world, FIRST_STOP_LOOK_MS + 100.0);
+    world.advance(WHOLE_PENDING_MS - 1.0);
+    world.pass();
+    assert_eq!(writes(&world), ["place"], "backing off");
+    world.advance(2.0);
+    world.pass();
+    assert_eq!(writes(&world), ["place"], "reads first");
+    for _ in 0..6 {
+        world.advance(FIRST_STOP_LOOK_MS + 100.0);
+        world.pass();
+    }
+    assert_eq!(writes(&world), ["place", "place"]);
+}
+
+// A read asked for before the side was unwatched, before it last had a stop, or before another
+// writer acted proves nothing: a stop may have been placed since that the store has not shown.
+#[test]
+fn a_first_stop_read_speaks_only_for_one_watched_emptiness() {
+    type Between = fn(&mut World);
+    let cases: [(&str, Between); 4] = [
+        ("a break in the watch", |world| {
+            world.advance(FIRST_STOP_GAP_MS + 1.0);
+        }),
+        ("a stop on the side", |world| {
+            world.set_orders(vec![stop("a", 58_000.0)]);
+            world.pass();
+            world.set_orders(Vec::new());
+        }),
+        ("the side flat", |world| {
+            world.positions = Vec::new();
+            world.pass();
+            world.positions = vec![long(1.0)];
+        }),
+        ("another writer", |world| {
+            world.maintainer.forget_orders_reads();
+        }),
+    ];
+    for (case, between) in cases {
+        let mut world = reading_world();
+        world.pass();
+        assert_eq!(reads(&world), [1], "{case}");
+        between(&mut world);
+        world.orders_read = covering(1);
+        world.pass();
+        assert!(writes(&world).is_empty(), "{case}");
+        assert_eq!(reads(&world), [1, 2], "{case}: asks a read of its own");
+        world.orders_read = covering(2);
+        world.pass();
+        assert_eq!(writes(&world), ["place"], "{case}");
+    }
 }
 
 // TEAL-631 telemetry, as the TS maintainer test "records the rejected first stop with its venue
@@ -3229,12 +4099,8 @@ fn a_side_seen_flat_ends_its_window() {
     assert_eq!(windows[0]["durationMs"], 4_000.0);
 }
 
-#[test]
-fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
-    let mut world = World::new();
-    world.exchange = "bitrue".into();
-    world.set_orders(vec![stop("loose", 57_000.0)]);
-    world.venue = Box::new(refused_by_venue);
+/// The tighten of the side's stops that goes before an opening order, on `world` as it is.
+fn tighten_before_an_entry(world: &mut World) -> SidePass {
     let legs = vec![Leg {
         price: 60_000.0,
         native_size: 0.001,
@@ -3245,7 +4111,7 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
         let book = book(&world.orders, MaxLoss::Amount { value: 100.0 });
         let remaining_native = |_: &Order| None;
         let view = StoreView {
-            exchange_name: "bitrue",
+            exchange_name: &world.exchange,
             orders: &world.orders,
             positions: &world.positions,
             positions_loaded: true,
@@ -3256,11 +4122,14 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
             private_live: true,
             orders_loaded: true,
             orders_stale: false,
+            positions_stale: false,
             account_orders_read_at: None,
+            orders_read: &|_| OrdersRead::Pending,
             market: Some(&world.market),
             amount_limits: AmountLimits::default(),
             live_book: Some(&book),
             remaining_native: &remaining_native,
+            count_may_be_low: false,
         };
         plan_side(
             &world.pricing,
@@ -3278,8 +4147,19 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
     let mut step = world.step(|pass, ctx| pass.next(ctx), &mut pass);
     while let PassStep::Send(action) = step {
         let result = (world.venue)(&action, &mut world.orders);
+        world.sent.push(action);
         step = world.step(|pass, ctx| pass.resolve(ctx, result.clone()), &mut pass);
     }
+    pass
+}
+
+#[test]
+fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
+    let mut world = World::new();
+    world.exchange = "bitrue".into();
+    world.set_orders(vec![stop("loose", 57_000.0)]);
+    world.venue = Box::new(refused_by_venue);
+    let pass = tighten_before_an_entry(&mut world);
     assert!(matches!(
         pass.tighten_result(),
         Some(TightenResult::Failed(_))
@@ -3327,8 +4207,8 @@ fn a_symbol_left_with_nothing_ends_its_window_and_is_forgotten() {
     world.venue = Box::new(refused_by_venue);
     world.pass();
     world.clear();
-    // an incomplete list proves nothing: the window stays open
-    let round = |world: &mut World, complete: bool| {
+    // an incomplete list proves nothing, nor does an out-of-date one (TEAL-1099): the window stays open
+    let round = |world: &mut World, complete: bool, stale: bool| {
         world.maintainer.begin_account_round(
             &mut world.state,
             ACCOUNT,
@@ -3339,14 +4219,20 @@ fn a_symbol_left_with_nothing_ends_its_window_and_is_forgotten() {
             complete,
             true,
             false,
+            stale,
             &|_, _| false,
             world.now + 1_000.0,
         );
         world.events.extend(world.maintainer.take_events());
     };
-    round(&mut world, false);
-    assert!(world.records().is_empty());
-    round(&mut world, true);
+    assert!(!world.maintainer.sides_seen_open.is_empty());
+    for (complete, stale) in [(false, false), (true, true)] {
+        round(&mut world, complete, stale);
+        assert!(world.records().is_empty(), "{complete} {stale}");
+        assert!(!world.maintainer.sides_seen_open.is_empty());
+    }
+    round(&mut world, true, false);
+    assert!(world.maintainer.sides_seen_open.is_empty());
     let records = world.records();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["endReason"], "flat");
@@ -3533,6 +4419,49 @@ fn places_a_sized_stop_beside_the_traders_whole_take_profit() {
         world.pass();
         assert_eq!(world.placed(), vec![(58_000.0, 0.0)], "{venue}");
         assert!(world.cancelled().is_empty(), "{venue}: placed first");
+    }
+}
+
+// TEAL-1002: the whole stop replacing a sized one there is a first stop too. The sized one still
+// showing must not start its wait over each pass, or it would never go out
+#[test]
+fn a_whole_stop_replacing_a_sized_one_waits_once_for_its_read() {
+    for venue in ["woo", "blofin"] {
+        let mut world = world_on(venue, 0.002, vec![sized("own", 0.002, 58_000.0)]);
+        world.maintainer = MaintainerState::default().reading_before_first_stop();
+        let waited = wait_for_the_stop(&mut world, FIRST_STOP_LOOK_MS + 100.0);
+        assert!(
+            (FIRST_STOP_READ_WAIT_MS..FIRST_STOP_READ_WAIT_MS + 700.0).contains(&waited),
+            "{venue}: {waited}"
+        );
+        assert_eq!(reads(&world), [1, 1], "{venue}: one read, asked twice");
+        assert_eq!(world.placed(), vec![(58_000.0, 0.0)], "{venue}");
+    }
+}
+
+// an old whole stop the side no longer needs still shows beside its sized one: it neither ends the
+// wait nor starts it over, so a read that never covers still costs 3 s once
+#[test]
+fn a_showing_unneeded_stop_does_not_start_the_read_over() {
+    for venue in ["woo", "blofin"] {
+        let orders = vec![sized("own", 0.001, 58_000.0), stop("late", 56_000.0)];
+        let mut world = world_on(venue, 0.002, orders);
+        world.maintainer = MaintainerState::default().reading_before_first_stop();
+        let late = side_entry(K, "late");
+        world.maintainer.set_unneeded(&late, Unneeded::default());
+        let waited = wait_for_the_stop(&mut world, FIRST_STOP_LOOK_MS + 100.0);
+        assert!(
+            (FIRST_STOP_READ_WAIT_MS..FIRST_STOP_READ_WAIT_MS + 700.0).contains(&waited),
+            "{venue}: {waited}"
+        );
+        assert!(world.maintainer.is_unneeded(&late), "{venue}");
+        assert_eq!(reads(&world), [1, 1], "{venue}: one read, asked twice");
+        assert_eq!(world.placed(), vec![(58_000.0, 0.0)], "{venue}");
+        let waits = world.events.iter().filter_map(|event| match event {
+            Event::FirstStopUnproven { read, waited, .. } => Some((*read, *waited)),
+            _ => None,
+        });
+        assert_eq!(waits.collect::<Vec<_>>(), [(1, true)], "{venue}");
     }
 }
 
@@ -3997,6 +4926,92 @@ fn a_balance_that_is_no_finite_number_waits_as_an_unread_one() {
     assert!(!fixed.sent.is_empty(), "a fixed amount needs no balance");
 }
 
+fn none_for(reason: AutoStopNoneReason) -> AutoStopOrRefused {
+    AutoStopOrRefused::None(crate::types::AutoStopNone {
+        reason,
+        blocked_by: None,
+        min_stop_distance_percent: None,
+    })
+}
+
+/// A resident's world: the long was open at turn-on with its balance unread, which has loaded since.
+fn resident_with_pending() -> World {
+    let mut world = World::new();
+    world.state = world.state.resident();
+    world.set_orders(Vec::new());
+    world
+        .state
+        .set_auto_stop_excluded(&json!({ACCOUNT: {SYMBOL: {"long": "pending"}}}));
+    world
+}
+
+// TEAL-1043: a resident judges a pending side as the turn-on would, once it knows enough to
+#[test]
+fn a_resident_judges_a_pending_side_only_on_what_it_knows() {
+    use AutoStopNoneReason as Reason;
+    let pending = |world: &World| {
+        world
+            .state
+            .is_auto_stop_exclusion_pending(ACCOUNT, SYMBOL, PositionSide::Long)
+    };
+    // unknown is no verdict
+    type Unknown = fn(&mut World);
+    let unknowns: [(&str, Unknown); 5] = [
+        ("positions out of date", |world| {
+            world.positions_stale = true;
+        }),
+        ("price, costs or positions", |world| {
+            *world.pricing.answer.borrow_mut() = Some(Box::new(|_| none_for(Reason::Unknown)));
+        }),
+        ("balance not loaded", |world| {
+            world.state.mode.max_loss = MaxLoss::PercentOfAdjustedBalance { value: 1.0 };
+            world.balance_loaded = false;
+        }),
+        ("balance not finite", |world| {
+            world.state.mode.max_loss = MaxLoss::PercentOfAdjustedBalance { value: 1.0 };
+            world.adjusted_balance = f64::NAN;
+        }),
+        ("position not read", |world| {
+            world.positions = vec![long(f64::NAN)];
+        }),
+    ];
+    for (case, unknown) in unknowns {
+        let mut world = resident_with_pending();
+        unknown(&mut world);
+        look(&mut world);
+        assert!(pending(&world), "{case}");
+        assert!(world.sent.is_empty(), "{case}: {:?}", world.sent);
+        if std::mem::take(&mut world.positions_stale) {
+            world.pass();
+            assert!(!pending(&world), "judged on the first current list");
+        }
+    }
+    // past: excluded, and never taken over once the price recovers
+    for reason in [Reason::PastMaxLoss, Reason::NoFit] {
+        let mut world = resident_with_pending();
+        *world.pricing.answer.borrow_mut() = Some(Box::new(move |_| none_for(reason)));
+        world.pass();
+        *world.pricing.answer.borrow_mut() = None;
+        look(&mut world);
+        assert!(world.sent.is_empty(), "{:?}", world.sent);
+        assert!(
+            world
+                .state
+                .is_auto_stop_excluded(ACCOUNT, SYMBOL, PositionSide::Long)
+        );
+    }
+    // within: taken over in the same pass, and said once
+    let mut world = resident_with_pending();
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    look(&mut world);
+    let judged = world
+        .events
+        .iter()
+        .filter(|event| matches!(event, Event::JudgedPending { past: false, .. }));
+    assert_eq!(judged.count(), 1);
+}
+
 const CLOID: &str = "0x74736173000000000000000000000001";
 
 /// An own resting entry of `status` and its stop, as `exchange`'s engine lists them (TEAL-1076).
@@ -4207,6 +5222,9 @@ fn another_refusal_of_an_entrys_stop_is_sent_again() {
     let limited = || fail("Too many visits. Exceeded the API Rate Limit.");
     for mut world in [part_filled_entry(limited), part_filled_entry(unknown)] {
         world.pass();
+        world.pass();
+        assert_eq!(moves_of(&world, "e1__stop_loss"), 1, "held");
+        world.advance(60_000.0);
         world.pass();
         assert_eq!(moves_of(&world, "e1__stop_loss"), 2);
     }
@@ -4496,4 +5514,328 @@ fn several_leftover_coinbase_stops_are_counted_and_the_last_is_named() {
     }
     let perp = closed(true, "BTC_USDC-PERPETUAL");
     assert!(perp.cancelled().len() > 2 && perp.warnings().is_empty());
+}
+
+// TEAL-1099, NX #12522: a positions list that is out of date proves a side neither open nor flat. What it shows is still
+// protected; nothing is loosened, sized down, cancelled or judged from it until a list is current again.
+// Every case runs on both sides: a short is the long mirrored at 60,000.
+const SIDES: [PositionSide; 2] = [PositionSide::Long, PositionSide::Short];
+
+fn at(side: PositionSide, price: f64) -> f64 {
+    match side {
+        PositionSide::Long => price,
+        PositionSide::Short => 120_000.0 - price,
+    }
+}
+
+/// `world`, set up for a long, on `side`.
+fn on_side(mut world: World, side: PositionSide) -> World {
+    if side == PositionSide::Short {
+        let turned = world.orders.iter().map(|o| Order {
+            side: match o.side {
+                OrderSide::Buy => OrderSide::Sell,
+                OrderSide::Sell => OrderSide::Buy,
+            },
+            price: at(side, o.price),
+            ..(**o).clone()
+        });
+        let turned = turned.collect();
+        world.set_orders(turned);
+        for row in &mut world.positions {
+            row.position.side = side;
+        }
+        let price = at(side, world.pricing.price.get());
+        world.pricing.price.set(price);
+    }
+    world
+}
+
+fn pass_side(world: &mut World, side: PositionSide) {
+    let (k, m) = match side {
+        PositionSide::Long => (K.to_owned(), M.to_owned()),
+        PositionSide::Short => (K.replace("long", "short"), M.replace("long", "short")),
+    };
+    world.pass_on(side, &k, &m);
+}
+
+fn out_of_date_world(side: PositionSide, orders: Vec<Order>) -> World {
+    let mut world = World::new();
+    world.set_orders(orders);
+    world.positions_stale = true;
+    on_side(world, side)
+}
+
+fn begin_account_round(world: &mut World) {
+    world.maintainer.begin_account_round(
+        &mut world.state,
+        ACCOUNT,
+        &world.exchange,
+        &world.orders,
+        &world.positions,
+        true,
+        true,
+        true,
+        false,
+        world.positions_stale,
+        &|_, _| false,
+        world.now,
+    );
+    let events = world.maintainer.take_events();
+    world.events.extend(events);
+}
+
+/// A minute of looks: past every settle, hold and backoff a side has.
+fn look_for_a_minute(world: &mut World, side: PositionSide) {
+    for _ in 0..12 {
+        pass_side(world, side);
+        world.advance(5_000.0);
+    }
+}
+
+#[test]
+fn an_out_of_date_positions_list_still_places_a_missing_first_stop_at_once() {
+    for side in SIDES {
+        let mut world = out_of_date_world(side, Vec::new());
+        pass_side(&mut world, side);
+        assert_eq!(world.placed().len(), 1);
+    }
+}
+
+#[test]
+fn an_out_of_date_positions_list_still_moves_a_stop_nearer_and_none_farther() {
+    for side in SIDES {
+        let mut world = out_of_date_world(side, vec![stop("a", 57_000.0)]);
+        world.pricing.price.set(at(side, 58_000.0));
+        pass_side(&mut world, side);
+        assert_eq!(
+            world.amends(),
+            [("a".into(), Some(at(side, 58_000.0)), None)]
+        );
+
+        let mut world = out_of_date_world(side, vec![stop("a", 58_000.0)]);
+        world.pricing.price.set(at(side, 56_000.0));
+        look_for_a_minute(&mut world, side);
+        assert!(world.sent.is_empty(), "{:?}", world.sent);
+        world.positions_stale = false;
+        pass_side(&mut world, side);
+        assert_eq!(
+            world.amends(),
+            [("a".into(), Some(at(side, 56_000.0)), None)]
+        );
+    }
+}
+
+#[test]
+fn an_out_of_date_positions_list_grows_a_stop_and_sizes_none_down() {
+    for side in SIDES {
+        let of = |size: f64| {
+            let mut world = out_of_date_world(side, vec![sized("own", size, 58_000.0)]);
+            world.exchange = "kraken".into();
+            world.pricing.price.set(at(side, 58_000.0));
+            world
+        };
+        let mut world = of(0.5);
+        pass_side(&mut world, side);
+        assert_eq!(world.amends(), [("own".into(), None, Some(1.0))]);
+
+        let mut world = of(2.0);
+        look_for_a_minute(&mut world, side);
+        assert!(world.sent.is_empty(), "{:?}", world.sent);
+        world.positions_stale = false;
+        pass_side(&mut world, side);
+        assert_eq!(world.amends(), [("own".into(), None, Some(1.0))]);
+    }
+}
+
+#[test]
+fn an_out_of_date_positions_list_cancels_no_extra_stop() {
+    for side in SIDES {
+        let mut world = out_of_date_world(
+            side,
+            vec![full("f", 58_000.0), partial("p1", 0.001, 58_000.0)],
+        );
+        world.positions[0] = long(0.002);
+        world.positions[0].position.side = side;
+        look_for_a_minute(&mut world, side);
+        assert!(world.sent.is_empty(), "{:?}", world.sent);
+        world.positions_stale = false;
+        look_for_a_minute(&mut world, side);
+        assert!(world.cancelled().iter().all(|id| id == "p1"));
+        assert!(!world.cancelled().is_empty());
+    }
+}
+
+/// Bitrue's `old` stop of 2 at 57,000 on a position of 2, whose replacement at 58,000 was accepted and never listed.
+fn missed_replacement(side: PositionSide) -> World {
+    let mut world = replacing("bitrue", MaintainerState::default());
+    world.positions = vec![long(2.0)];
+    world.set_orders(vec![sized("old", 2.0, 57_000.0)]);
+    let mut world = on_side(world, side);
+    for _ in 0..4 {
+        pass_side(&mut world, side);
+        world.advance(WHOLE_PENDING_MS + 100.0);
+    }
+    assert_eq!(world.placed(), [(at(side, 58_000.0), 2.0)]);
+    world.clear();
+    world.positions[0] = long(1.0);
+    world.positions[0].position.side = side;
+    world.pricing.price.set(at(side, 58_100.0));
+    world
+}
+
+#[test]
+fn an_out_of_date_positions_list_sizes_no_replacement_down() {
+    for side in SIDES {
+        for (stale, size) in [(true, 2.0), (false, 1.0)] {
+            let mut world = missed_replacement(side);
+            world.positions_stale = stale;
+            pass_side(&mut world, side);
+            assert_eq!(
+                world.placed(),
+                [(at(side, 58_100.0), size)],
+                "stale: {stale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_out_of_date_positions_list_cancels_no_stop_for_a_smaller_one() {
+    for side in SIDES {
+        let mut world = missed_replacement(side);
+        pass_side(&mut world, side);
+        assert_eq!(world.placed(), [(at(side, 58_100.0), 1.0)]);
+        let new = Order {
+            client_order_id: Some("stop".into()),
+            side: world.orders[0].side,
+            ..sized("stop", 1.0, at(side, 58_100.0))
+        };
+        let old = (*world.orders[0]).clone();
+        world.set_orders(vec![old, new]);
+        world.clear();
+        world.positions_stale = true;
+        look_for_a_minute(&mut world, side);
+        assert!(world.sent.is_empty(), "{:?}", world.sent);
+        world.positions_stale = false;
+        pass_side(&mut world, side);
+        assert_eq!(world.cancelled(), ["old"]);
+    }
+}
+
+#[test]
+fn an_out_of_date_positions_list_moves_the_leg_of_a_part_filled_entry_nearer_and_never_farther() {
+    for side in SIDES {
+        let of = |from: f64, to: f64| {
+            let part_filled = Order {
+                filled: 0.0005,
+                remaining: 0.0005,
+                ..entry("e1", Some("tsaslentryaaaaaaaaaaaa"))
+            };
+            let mut world =
+                out_of_date_world(side, vec![part_filled, leg("e1__stop_loss", "e1", from)]);
+            world.positions[0] = long(0.0005);
+            world.positions[0].position.side = side;
+            world.pricing.price.set(at(side, to));
+            world
+        };
+        let moved = |world: &World| {
+            let legs = world
+                .amends()
+                .into_iter()
+                .filter(|(id, ..)| id == "e1__stop_loss");
+            legs.map(|(_, price, _)| price).collect::<Vec<_>>()
+        };
+        let mut world = of(57_000.0, 58_000.0);
+        pass_side(&mut world, side);
+        assert_eq!(moved(&world), [Some(at(side, 58_000.0))]);
+
+        let mut world = of(58_000.0, 56_000.0);
+        look_for_a_minute(&mut world, side);
+        assert!(moved(&world).is_empty(), "{:?}", world.sent);
+        world.positions_stale = false;
+        pass_side(&mut world, side);
+        assert_eq!(moved(&world), [Some(at(side, 56_000.0))]);
+    }
+}
+
+// TEAL-1099: no window opens for a position only an out-of-date list shows, so the log says once that it has no stop,
+// and once that the list is current again
+#[test]
+fn a_position_with_no_stop_on_an_out_of_date_list_is_logged_once() {
+    for side in SIDES {
+        let logged = |world: &World| {
+            let events = world.events.iter().filter_map(|event| match event {
+                Event::Record(record) => Some(&record.body),
+                _ => None,
+            });
+            let of = |body: &RecordBody| match body {
+                RecordBody::Lifecycle { event, .. } => Some(*event),
+                _ => None,
+            };
+            let ours = [
+                LifecycleEvent::NoStopOnStaleList,
+                LifecycleEvent::PositionsCurrent,
+            ];
+            let said = events.filter_map(of);
+            said.filter(|event| ours.contains(event))
+                .collect::<Vec<_>>()
+        };
+        let mut world = out_of_date_world(side, Vec::new());
+        world.venue = Box::new(|_, _| fail("refused"));
+        look_for_a_minute(&mut world, side);
+        assert_eq!(logged(&world), [LifecycleEvent::NoStopOnStaleList]);
+        world.positions_stale = false;
+        for _ in 0..2 {
+            begin_account_round(&mut world);
+        }
+        let both = [
+            LifecycleEvent::NoStopOnStaleList,
+            LifecycleEvent::PositionsCurrent,
+        ];
+        assert_eq!(logged(&world), both);
+
+        let mut world = out_of_date_world(side, vec![stop("a", 58_000.0)]);
+        look_for_a_minute(&mut world, side);
+        world.positions_stale = false;
+        begin_account_round(&mut world);
+        assert!(
+            logged(&world).is_empty(),
+            "a side with a stop is never named"
+        );
+    }
+}
+
+// a closed side's stop goes on the first current list, and neither moves nor goes before it
+#[test]
+fn an_out_of_date_positions_list_cancels_no_leftover_until_it_is_current_and_flat() {
+    for side in SIDES {
+        let mut world = on_side(coinbase(resident(), 1.0, &[("own", 1.0, 58_000.0)]), side);
+        pass_side(&mut world, side);
+        world.positions_stale = true;
+        world.pricing.price.set(at(side, 56_000.0));
+        look_for_a_minute(&mut world, side);
+        world.positions = Vec::new();
+        look_for_a_minute(&mut world, side);
+        assert!(wrote(&world).is_empty(), "{:?}", world.sent);
+        world.positions_stale = false;
+        world.pricing.price.set(at(side, 58_000.0)); // the core prices no flat side
+        look_for_a_minute(&mut world, side);
+        assert_eq!(world.cancelled()[0], "own");
+        assert!(world.placed().is_empty());
+    }
+}
+
+// where a stop cannot be amended, what the position grew by is covered at once, and nothing is replaced for less
+#[test]
+fn an_out_of_date_positions_list_covers_a_grown_coinbase_position_and_shrinks_none() {
+    for side in SIDES {
+        let mut grown = on_side(coinbase(resident(), 1.5, &[("a", 1.0, 58_000.0)]), side);
+        grown.positions_stale = true;
+        pass_side(&mut grown, side);
+        assert_eq!(grown.placed(), [(at(side, 58_000.0), 0.5)]);
+        let mut shrunk = on_side(coinbase(resident(), 0.4, &[("a", 1.0, 58_000.0)]), side);
+        shrunk.positions_stale = true;
+        look_for_a_minute(&mut shrunk, side);
+        assert!(wrote(&shrunk).is_empty(), "{:?}", shrunk.sent);
+    }
 }

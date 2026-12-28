@@ -306,11 +306,11 @@ export const EXCHANGE_SPECIFIC_PATTERNS: Record<string, ErrorPattern[]> = {
   ],
   kucoin: [
     {
-      // sdk-rs kucoin `account_market_close_ended`: a reduce-only close cancelled unfilled (TEAL-1092).
+      // sdk-rs kucoin `account_order_decided`: an order cancelled unfilled instead of refused.
       category: 'order_warning',
       severity: 'warning',
       patterns: [
-        /KuCoin cancelled your \S+ reduce-only market (?:buy|sell) without filling it, so it did not close anything/,
+        /KuCoin cancelled your \S+ (?:reduce-only )?(?:market|limit) (?:buy|sell) without filling it/,
       ],
     },
   ],
