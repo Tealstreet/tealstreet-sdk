@@ -1558,6 +1558,50 @@ describe('an access token about to run out', () => {
     expect(FakeSocket.all).toHaveLength(3);
   });
 
+  it.each([1006, 1008, 4100])('dials again when both connections close early, the old one with %s', async (code) => {
+    const fresh = await asked();
+    old.close(code);
+    fresh.close(1008);
+    expect(onConnection.mock.calls.map(([up]) => up)).toEqual([true, false]);
+    expect(current.current).toBe(false);
+    getToken.mockResolvedValue(jwt(LIFE_MS * 3));
+    await redial();
+    frame(latest());
+    expect(onConnection.mock.calls.map(([up]) => up)).toEqual([true, false, true]);
+    expect(current.current).toBe(true);
+  });
+
+  it('waits longer after each new connection that closes early', async () => {
+    const dialedAt: number[] = [];
+    getToken.mockImplementation(async () => jwt(LIFE_MS * 2 + dialedAt.length * 1_000));
+    for (let gone = 0; gone < 80_000; gone += 1_000) {
+      await pass(1_000, old);
+      const fresh = latest();
+      if (fresh === old) continue;
+      if (fresh.readyState === FakeSocket.CONNECTING) {
+        dialedAt.push(gone);
+        fresh.open();
+      } else if (fresh.of('resume').length > 0) fresh.close(1008);
+    }
+    const pauses = dialedAt.slice(1).map((at, n) => at - dialedAt[n]);
+    expect(pauses.length).toBeGreaterThanOrEqual(3);
+    expect(pauses[1]).toBeGreaterThan(pauses[0]);
+    expect(pauses[2]).toBeGreaterThan(pauses[1]);
+    unbroken();
+  });
+
+  it('gives a new connection up on time when the timer runs a moment before the clock', async () => {
+    const fresh = await dialed();
+    await vi.advanceTimersByTimeAsync(2_000);
+    chase();
+    expect(old.of('msg')).toEqual([]);
+    const now = performance.now.bind(performance);
+    vi.spyOn(performance, 'now').mockImplementation(() => now() - 0.5);
+    await vi.advanceTimersByTimeAsync(3_010);
+    expect(old.of('msg')).toMatchObject([{ op: 'chaser:start' }]);
+    expect(fresh.readyState).toBe(FakeSocket.CLOSED);
+  });
+
   it('stays on the old connection when the new one starts a session of its own', async () => {
     const fresh = await dialed();
     fresh.receive('session', { resumeId: 'r9' });

@@ -487,7 +487,7 @@ export function createCosignedClient({
     clearTimeout(next.timer);
     next.awaitedPong = main.pings;
     next.giveUpAt = now + OLD_SOCKET_READ_MS;
-    next.timer = setTimeout(onMoveTimer, OLD_SOCKET_READ_MS);
+    setMoveTimer();
   }
 
   /** The resume proof makes the server end the old connection and hand its accounts to this one. */
@@ -507,7 +507,6 @@ export function createCosignedClient({
     old = { connection: main, since, giveUpAt: since + TAKEOVER_MS };
     main = connection;
     main.lastInboundAt = Date.now();
-    renewal.use(main.token);
     for (const entry of accounts.values()) entry.moving = entry.attached;
     startSession();
     setMoveTimer();
@@ -522,7 +521,6 @@ export function createCosignedClient({
     clearTimeout(timer);
     main.ws.close();
     main = connection;
-    renewal.use(main.token);
     renewal.failed();
     removals.connectionOpened(true);
     for (const entry of accounts.values()) {
@@ -557,8 +555,13 @@ export function createCosignedClient({
   }
 
   function setMoveTimer(): void {
-    if (!old) return;
     const now = performance.now();
+    // Again even just after it ran: a timer can come a moment before the clock reaches the limit.
+    if (next?.giveUpAt !== undefined) {
+      clearTimeout(next.timer);
+      next.timer = setTimeout(onMoveTimer, Math.max(next.giveUpAt - now, 1));
+    }
+    if (!old) return;
     const dueAt = [...accounts.values()]
       .filter(({ moving, baseline }) => moving && baseline)
       .map(({ fedAt }) => Math.max(old!.since, fedAt) + UNFED_MS);
@@ -753,7 +756,9 @@ export function createCosignedClient({
       giveUpNext();
       return;
     }
-    if (connection === main && old && code === TOKEN_REFUSED_CLOSE_CODE && !connection.served) {
+    const turnedDown = connection === main && code === TOKEN_REFUSED_CLOSE_CODE && !connection.served;
+    // With the old one closed as well there is nothing to go back to: that is an ordinary drop.
+    if (turnedDown && old && isOpenOn(old.connection)) {
       refusedToken = connection.token;
       moveBack();
       return;
@@ -814,7 +819,11 @@ export function createCosignedClient({
       if (session?.resumeId) resumeId = session.resumeId;
       if (session) ({ resumeProof } = session);
       connection.sessionKnown = true;
-      if (old) old.giveUpAt = Math.max(old.giveUpAt, performance.now() + FIRST_SNAPSHOT_MS);
+      if (old) {
+        old.giveUpAt = Math.max(old.giveUpAt, performance.now() + FIRST_SNAPSHOT_MS);
+        // Only now is the new token known to work; until then the pauses between tries go on growing.
+        renewal.use(connection.token);
+      }
       finishMove();
       return;
     }
