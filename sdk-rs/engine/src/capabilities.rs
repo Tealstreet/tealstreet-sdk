@@ -84,7 +84,8 @@ pub struct Capabilities {
     pub reduce_only_market: bool,
     /// A stop-loss or take-profit cannot ride a limit order that may rest: the venue ties none to
     /// the entry and refuses it while flat. The engine refuses such an order whole, unsent
-    /// (TEAL-1181); market, IOC and FOK entries still carry legs. Unknown venues read `false`.
+    /// (TEAL-1181); market entries still carry legs, and so do IOC and FOK where the venue
+    /// `enforces_reduce_only`. Unknown venues read `false`.
     pub refuses_resting_entry_legs: bool,
     /// An entry's attached stop works only once the entry has filled whole, and goes when a
     /// part-filled entry is cancelled, though the venue lists it from the start (TEAL-1267). A

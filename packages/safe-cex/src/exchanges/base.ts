@@ -331,7 +331,8 @@ export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | u
 
 /**
  * Whether a limit order that may rest is refused, unsent, when it carries a stop-loss or take-profit
- * (TEAL-1181). Send it without one and place the stop after the fill. Unknown and older engines read false.
+ * (TEAL-1181). Without `enforcesReduceOnly` an IOC or FOK limit is refused too, so read both (TEAL-1285).
+ * Send it without one and place the stop after the fill. Unknown and older engines read false.
  */
 export const refusesRestingEntryLegs = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.refusesRestingEntryLegs === true;
@@ -596,6 +597,10 @@ export interface Exchange {
    * before, whatever is named.
    */
   setTickerInterest?: (interest: readonly string[] | 'all', visible?: readonly string[]) => boolean;
+  /** Rust engines only: the trader's own builder rate, null while unknown (TEAL-758). */
+  setBuilderFeeBps?: (bps: number | null) => void;
+  /** Rust engines only: report every delivery of these tickers to `store.subscribeTickerReceipts` (TEAL-750). */
+  setTickerReceipts?: (symbols: readonly string[]) => void;
   listenOHLCV: (
     o: OHLCVOptions,
     c: (c: Candle) => void,
@@ -1798,7 +1803,10 @@ export class BaseExchange implements Exchange {
   }
 
   /** Engine-backed venues take the record a snapshot frame carries; others have none. */
-  protected adoptEngineCapabilities(_capabilities: EngineCapabilities): void {}
+  protected adoptEngineCapabilities(
+    _capabilities: EngineCapabilities,
+    _unknown?: ReadonlyArray<{ field: string; value: number }>,
+  ): void {}
   private workerFrameRecoveryPending = false;
   private workerFrameRecoveryQueued = false;
   private workerFrameRecoveryTimer?: ReturnType<typeof setTimeout>;
@@ -1926,7 +1934,7 @@ export class BaseExchange implements Exchange {
       const decoded = (frame = new Frame(buffer));
       this.noteWorkerFrameTime(decoded.time);
       const capabilities = this.validateSourceFrameMetadata(decoded);
-      if (display && capabilities) this.adoptEngineCapabilities(capabilities);
+      if (display && capabilities) this.adoptEngineCapabilities(capabilities, decoded.unknownCapabilities());
       sourceAccepted = true;
     } catch (error) {
       this.invalidateFrameMarketIdentity();
@@ -2801,6 +2809,9 @@ export class BaseExchange implements Exchange {
       case 'orderly-ed25519':
       case 'grvt-order':
       case 'grvt-address':
+      case 'derive-address':
+      case 'derive-login':
+      case 'derive-order':
       case 'kucoin-batch':
       case 'hyperliquid-l1':
       case 'hyperliquid-address':

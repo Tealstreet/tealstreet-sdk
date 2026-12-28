@@ -2222,6 +2222,16 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 self.tickers();
                 return;
             }
+            Command::SetTickerReceipts { .. } => {
+                self.send(
+                    client,
+                    Outgoing::Text(encode_notice(ServerNotice::Error {
+                        command: None,
+                        error: "ticker receipts are not supported on a shared account",
+                    })),
+                );
+                return;
+            }
             // One engine serves every client, and hosted clients name tickers with
             // `SetTickerSymbols`: one client's interest must not narrow another's.
             Command::SetTickerInterest { .. } => {
@@ -2232,6 +2242,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         error: "ticker interest is not supported on a shared account",
                     })),
                 );
+                return;
+            }
+            // The trader's own rate: every client of this account belongs to them.
+            Command::SetBuilderFee { .. } => {
+                self.handle(command);
                 return;
             }
             // Shared and intent-neutral: the engine warns when nothing is live.
@@ -2558,7 +2573,9 @@ fn command_id(command: &mut Command) -> Option<&mut u32> {
         | Command::FetchCandles { command, .. }
         | Command::Venue { command, .. } => Some(command),
         Command::SetTickerSymbols { .. }
+        | Command::SetTickerReceipts { .. }
         | Command::SetTickerInterest { .. }
+        | Command::SetBuilderFee { .. }
         | Command::SubscribeOrderBook { .. }
         | Command::UnsubscribeOrderBook { .. }
         | Command::SubscribeCandles { .. }

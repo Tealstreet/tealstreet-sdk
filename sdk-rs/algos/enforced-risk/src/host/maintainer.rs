@@ -10,6 +10,7 @@ use std::rc::Rc;
 use safe_cex_num::{
     js_to_precision, math_max, math_max_of, math_min, math_min_of, number_from_string,
 };
+use serde::{Deserialize, Serialize};
 
 use super::client_order_id::is_auto_stop_client_order_id;
 use super::messages;
@@ -233,6 +234,9 @@ pub enum Action {
         side: OrderSide,
         price: f64,
         amount: f64,
+        /// TS `replacesOrderId`: the resting stop this one replaces, where none can be amended. The venue's
+        /// engine counts the position's size once for the two.
+        replaces: Option<String>,
     },
     /// TS cancelOrders, `initiator: 'autoStop'`.
     Cancel { orders: Vec<Rc<Order>> },
@@ -492,7 +496,7 @@ struct RefusedMove {
     price: Option<f64>,
     /// The side's position when it was asked, where it was read.
     position: Option<f64>,
-    error: Param,
+    error: WriteFailure,
 }
 
 /// How long a refused move waits, doubling while that same move stays refused.
@@ -659,7 +663,7 @@ struct FirstStopRead {
 #[derive(Clone, Debug, PartialEq)]
 struct PartFilledRefusal {
     entry: Option<EntryStanding>,
-    error: Param,
+    error: WriteFailure,
 }
 
 /// TS: entryStanding. An entry's status and filled size.
@@ -713,6 +717,11 @@ pub struct MaintainerState {
     own_replacements: BTreeMap<String, BTreeSet<String>>,
     /// TS: replacementIds. The ids a replacement rests under, by the old stop's `side_entry`.
     replacement_ids: BTreeMap<String, Vec<String>>,
+    /// The ids each stop was replaced under, by the old stop's `side_entry`, for as long as it rests: a fill may be
+    /// heard after `replacement_ids` let go of them. Only on a host whose stops arrive by id.
+    replaced_by: BTreeMap<String, BTreeSet<String>>,
+    /// Old stops whose replacement filled first, by `side_entry`, with their cancel's delay and when it may go out.
+    outlived: BTreeMap<String, (f64, f64)>,
     /// TS: replaceRetry, where no stop can be amended.
     replace_retry: BTreeMap<String, ReplaceRetry>,
     /// TS: openOn. Sides this host read open: only their leftover stops are cancelled (D4).
@@ -961,6 +970,70 @@ pub fn side_shown(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> boo
         })
 }
 
+/// A standalone loss stop works on the side now: one on an entry that still rests protects no position.
+fn has_live_stop(
+    state: &AutoStopState,
+    account: &str,
+    view: &StoreView<'_>,
+    symbol: &str,
+    side: PositionSide,
+) -> bool {
+    view.orders.iter().any(|o| {
+        !state.is_resting_entry_stop(o, view.orders, account)
+            && is_working(o)
+            && is_loss_stop_for(o, symbol, side)
+    })
+}
+
+/// What auto stop loss waits for on a shown position, for a host to say. No refusal is one: those warn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WaitReason {
+    BalanceUnread,
+    /// Open when auto stop loss was turned on, and not judged yet.
+    TurnOnPending,
+    ListOutOfDate,
+    /// The price or another part of the side's data.
+    DataUnread,
+    /// A stop was sent and its outcome is still open: a second one is never invited.
+    StopNotShown,
+    Placing,
+}
+
+/// What the order list shows of a waiting side's stop. An out-of-date list proves neither way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WaitStop {
+    Resting,
+    /// Shown by an out-of-date list only.
+    Unproven,
+    /// Not shown, but the list is out of date or the stop was just sent.
+    NotSeen,
+    None,
+}
+
+fn orders_current(view: &StoreView<'_>) -> bool {
+    view.orders_loaded && !view.orders_stale
+}
+
+fn wait_stop(
+    state: &AutoStopState,
+    account: &str,
+    view: &StoreView<'_>,
+    symbol: &str,
+    side: PositionSide,
+) -> WaitStop {
+    match (
+        has_live_stop(state, account, view, symbol, side),
+        orders_current(view),
+    ) {
+        (true, true) => WaitStop::Resting,
+        (true, false) => WaitStop::Unproven,
+        (false, true) => WaitStop::None,
+        (false, false) => WaitStop::NotSeen,
+    }
+}
+
 /// TS: waitsForBalance (TEAL-1035). The side's max loss is a share of a balance not read yet
 /// (or read as no finite number), which prices as 0. Only the open trade's own frozen max loss needs
 /// none; a flat side has nothing to price. TS `waitsForCoinRow` needs no counterpart: a host reads a coin
@@ -1200,6 +1273,18 @@ pub fn plan_side(
     state.adopt_own_legs_after_fill(account, view.exchange_name, orders, now);
     state.adopt_own_stops_placed_again(account, view.exchange_name, orders, now);
     state.adopt_legacy_auto_stops(account, view.exchange_name, orders, view.orders_loaded, now);
+    if view.orders_loaded {
+        state.follow_rebuilt_slot_stop(
+            account,
+            view.exchange_name,
+            orders,
+            symbol,
+            side,
+            open,
+            !view.orders_stale,
+            now,
+        );
+    }
     let working: Vec<Rc<Order>> = orders.iter().filter(|o| is_working(o)).cloned().collect();
     let stops: Vec<Rc<Order>> = working
         .iter()
@@ -1641,6 +1726,7 @@ impl MaintainerState {
     /// stops (stops taken over, stops gone).
     fn record_plan(
         &mut self,
+        state: &AutoStopState,
         k: &str,
         view: &StoreView<'_>,
         plan: &SidePlan,
@@ -1657,11 +1743,21 @@ impl MaintainerState {
                 .stops
                 .iter()
                 .map(|o| {
-                    let tagged = is_auto_stop_client_order_id(o.client_order_id.as_deref());
-                    (o.id.clone(), tagged, stop_trigger_of(o))
+                    let own = is_auto_stop_client_order_id(o.client_order_id.as_deref())
+                        || state.resident_knows_own(&side.account, o);
+                    (o.id.clone(), own, stop_trigger_of(o))
                 })
                 .collect();
-            let complete = view.orders_loaded && !view.orders_stale;
+            for (id, ..) in &stops {
+                if let Some(old) = state.rebuilt_original(&side.account, id) {
+                    self.telemetry.stop_rebuilt(k, old, id);
+                }
+            }
+            // a stop gone in the middle of a rebuild is told once it is known not to come back
+            let rebuilding =
+                state.rebuild_wait_left(&side.account, &side.symbol, side.side, PUT_BACK_MS, now)
+                    > 0.0;
+            let complete = view.orders_loaded && !view.orders_stale && !rebuilding;
             self.telemetry.observe_stops(
                 k,
                 &side,
@@ -1688,11 +1784,7 @@ impl MaintainerState {
         let Some(side) = AutoStopWhere::of_key(k, view.exchange_name) else {
             return;
         };
-        let live = view.orders.iter().any(|o| {
-            !state.is_resting_entry_stop(o, view.orders, &side.account)
-                && is_working(o)
-                && is_loss_stop_for(o, &side.symbol, side.side)
-        });
+        let live = has_live_stop(state, &side.account, view, &side.symbol, side.side);
         match side_open(view, &side.symbol, side.side) {
             // unproven: neither starts nor ends a window. What an out-of-date list shows is only logged, once
             None => {
@@ -1712,6 +1804,13 @@ impl MaintainerState {
                     return self
                         .telemetry
                         .protected(k, WindowEnd::StopLive, now, &mut self.events);
+                }
+                // a list still loading, or out of date and still waited on, misses live stops (TEAL-1036)
+                let settled = !view.orders_stale
+                    || (self.stale_orders.contains_key(&side.account)
+                        && self.stale_orders_wait_ends(&side.account, now).is_none());
+                if !(view.orders_loaded && settled) {
+                    return self.telemetry.protection_unread(k);
                 }
                 let reason = reason.unwrap_or(if self.first_stop_refusals.contains_key(m) {
                     UnprotectedReason::PlacementRejected
@@ -1748,6 +1847,130 @@ impl MaintainerState {
         );
     }
 
+    /// Why the side's shown position waits, and what is known of its stop meanwhile. Reads only what the
+    /// passes left and the store as it is now; it decides and records nothing. `sending`: a stop for the side is
+    /// with the venue, unanswered.
+    #[allow(clippy::too_many_arguments)]
+    pub fn side_wait(
+        &self,
+        pricing: &dyn Pricing,
+        state: &AutoStopState,
+        account: &str,
+        k: &str,
+        view: &StoreView<'_>,
+        symbol: &str,
+        side: PositionSide,
+        sending: bool,
+        now: f64,
+    ) -> Option<(WaitReason, WaitStop)> {
+        if !side_shown(view, symbol, side)
+            || !state.auto_stop_active(account, view.market, view.exchange_name)
+            || state.is_auto_stop_excluded(account, symbol, side)
+        {
+            return None;
+        }
+        let stop = wait_stop(state, account, view, symbol, side);
+        if stop != WaitStop::Resting && (sending || self.sent_stop_open(k, now)) {
+            return Some((WaitReason::StopNotShown, WaitStop::NotSeen));
+        }
+        if waits_for_balance(pricing, state, account, view, symbol, side, now) {
+            return Some((WaitReason::BalanceUnread, stop));
+        }
+        match stop {
+            // the position may have outgrown the stop: only a current list of both ends a wait
+            WaitStop::Resting if !view.positions_stale => return None,
+            WaitStop::Resting | WaitStop::Unproven => {
+                return Some((WaitReason::ListOutOfDate, stop));
+            }
+            WaitStop::NotSeen | WaitStop::None => {}
+        }
+        if state.is_auto_stop_exclusion_pending(account, symbol, side) {
+            return Some((WaitReason::TurnOnPending, stop));
+        }
+        let stale = view.positions_stale || !orders_current(view);
+        // whatever the send's answer: one that timed out leaves a refusal's window, and the stop may not exist
+        if stale && self.sent_stops(k).next().is_some() {
+            return Some((WaitReason::ListOutOfDate, stop));
+        }
+        match self.telemetry.open_window(k).map(|window| window.reason) {
+            Some(
+                UnprotectedReason::Unknown
+                | UnprotectedReason::AwaitingConfirmation
+                | UnprotectedReason::Placing
+                | UnprotectedReason::BalanceUnread,
+            )
+            | None
+                if stale =>
+            {
+                Some((WaitReason::ListOutOfDate, stop))
+            }
+            Some(UnprotectedReason::Unknown) => Some((WaitReason::DataUnread, stop)),
+            Some(
+                UnprotectedReason::AwaitingConfirmation
+                | UnprotectedReason::Placing
+                | UnprotectedReason::BalanceUnread,
+            ) => Some((WaitReason::Placing, stop)),
+            _ => None,
+        }
+    }
+
+    /// A side already waiting that no whole, current position list shows or clears: its wait stands, and only what is
+    /// known of its stop is read again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kept_wait(
+        &self,
+        state: &AutoStopState,
+        account: &str,
+        k: &str,
+        view: &StoreView<'_>,
+        symbol: &str,
+        side: PositionSide,
+        (reason, stop): (WaitReason, WaitStop),
+        sending: bool,
+        now: f64,
+    ) -> Option<(WaitReason, WaitStop)> {
+        let off = view.market.is_some()
+            && !state.auto_stop_active(account, view.market, view.exchange_name);
+        if off || state.is_auto_stop_excluded(account, symbol, side) {
+            return None;
+        }
+        let shown = wait_stop(state, account, view, symbol, side);
+        if shown != WaitStop::Resting && (sending || self.sent_stop_open(k, now)) {
+            return Some((WaitReason::StopNotShown, WaitStop::NotSeen));
+        }
+        let reason = match reason {
+            WaitReason::StopNotShown => WaitReason::ListOutOfDate, // that stop's outcome is no longer open
+            other => other,
+        };
+        let stop = match (shown, stop) {
+            (WaitStop::Resting | WaitStop::Unproven, _) => shown,
+            (_, WaitStop::Resting) => WaitStop::Unproven,
+            (WaitStop::NotSeen, WaitStop::None) => WaitStop::NotSeen,
+            (_, known) => known,
+        };
+        Some((reason, stop))
+    }
+
+    /// When each stop sent for the side and not seen since went out.
+    fn sent_stops(&self, k: &str) -> impl Iterator<Item = f64> {
+        let prefix = side_entry(k, "");
+        let replacements = self.unseen_replacements.iter();
+        let replacements = replacements.filter(move |(key, _)| key.starts_with(&prefix));
+        (self
+            .unseen_stops
+            .get(k)
+            .map(|sent| sent.sent_at)
+            .into_iter())
+        .chain(replacements.map(|(_, sent)| sent.sent_at))
+    }
+
+    /// Whether a stop sent for the side may still show. Bounded whatever the lists' state: one that never landed
+    /// must not hide for a whole outage that the side has no stop.
+    fn sent_stop_open(&self, k: &str, now: f64) -> bool {
+        self.whole_pending(k, now)
+            || (self.sent_stops(k)).any(|sent_at| now - sent_at < UNSEEN_STOP_READ_MS)
+    }
+
     fn record_window_end(&mut self, k: &str, end: WindowEnd, now: f64) {
         self.telemetry.protected(k, end, now, &mut self.events);
     }
@@ -1757,6 +1980,17 @@ impl MaintainerState {
             self.telemetry
                 .retry(k, &side, action, delay, now, &mut self.events);
         }
+    }
+
+    /// The venue answered the amend of stop `old` on side `k` with the orders in its place (`ids`):
+    /// recorded as neither a stop gone nor one taken over (TEAL-1036).
+    pub fn note_stop_replaced(
+        &mut self,
+        k: &str,
+        old: &str,
+        ids: impl IntoIterator<Item = String>,
+    ) {
+        self.telemetry.stop_replaced(k, old, ids);
     }
 
     /// TEAL-631: records each unprotected window open `UNPROTECTED_REPORT_AFTER_MS` as overdue,
@@ -2455,6 +2689,30 @@ impl MaintainerState {
         (unseen.looked_again, unseen.missed) = (false, false);
     }
 
+    /// The order `id` on venue key `k` filled. True where it replaced a stop that still rests: nothing it
+    /// protected is left for that one, which would open a position where reduce-only is not enforced, so the
+    /// next pass cancels it before anything else.
+    pub fn note_replacement_filled(&mut self, k: &str, id: &str) -> bool {
+        let prefix = format!("{k}:");
+        let outlived = self
+            .replaced_by
+            .iter()
+            .filter(|(key, ids)| key.starts_with(&prefix) && ids.contains(id));
+        let outlived: Vec<String> = outlived.map(|(key, _)| key.clone()).collect();
+        for key in &outlived {
+            let first = (MOVE_RETRY_MS / 2.0, 0.0);
+            self.outlived.entry(key.clone()).or_insert(first);
+        }
+        // it will not be listed, so what the side holds now does not wait for it to be
+        if let Some(awaiting) = self.awaiting_frame.get_mut(k)
+            && awaiting.remove(id)
+            && awaiting.is_empty()
+        {
+            self.whole_pending_until.remove(k);
+        }
+        !outlived.is_empty()
+    }
+
     /// TS `rerun.add(k)`: the side is planned again once this pass ends.
     fn pass_again(&mut self, k: &str) {
         self.events.push(Event::PassAgain { k: k.to_owned() });
@@ -2554,15 +2812,23 @@ impl MaintainerState {
         self.recheck_after(k, left);
     }
 
-    /// TS: noteNewTrades, for one side; a close is noted by the round ([`Self::end_closed_waits`]).
-    fn note_new_trade(&mut self, k: &str, symbol: &str, side: PositionSide, view: &StoreView<'_>) {
+    /// TS: noteNewTrades, for one side; a close is noted by the round ([`Self::end_closed_waits`]). Whether the
+    /// position closed and opened again since the last look.
+    fn note_new_trade(
+        &mut self,
+        k: &str,
+        symbol: &str,
+        side: PositionSide,
+        view: &StoreView<'_>,
+    ) -> bool {
         if !view.positions_loaded {
-            return;
+            return false;
         }
         let Some(seen) = seen_position(*view, symbol, side) else {
-            return;
+            return false;
         };
         let last = self.trades_seen.insert(k.to_owned(), seen);
+        let reopened = last.is_some_and(|last| last.reopened_as(&seen));
         // an entry can move on every view (TEAL-1063): only a proven close starts the asks over
         if view.orders_stale
             && last.is_none_or(|last| last.reopened_as(&seen))
@@ -2570,6 +2836,7 @@ impl MaintainerState {
         {
             self.want_orders(k, None);
         }
+        reopened
     }
 
     fn watch_first_stop(&mut self, since: f64, rewatched: bool, now: f64) -> FirstStopRead {
@@ -2664,7 +2931,12 @@ impl MaintainerState {
         full_only: bool,
         now: f64,
     ) -> bool {
-        let in_store: BTreeSet<&str> = view.orders.iter().map(|o| o.id.as_str()).collect();
+        let mut in_store: BTreeSet<&str> = view.orders.iter().map(|o| o.id.as_str()).collect();
+        if self.arrivals_by_id {
+            // Hyperliquid answers a whole stop with its client id, never its row's id (TEAL-1124)
+            let client_ids = view.orders.iter().map(|o| o.client_order_id.as_deref());
+            in_store.extend(client_ids.flatten().filter(|id| !id.is_empty()));
+        }
         let mut own_shown = false;
         if let Some(awaiting) = self.awaiting_frame.get_mut(k) {
             awaiting.retain(|id| {
@@ -2852,6 +3124,19 @@ impl MaintainerState {
             let live: BTreeSet<String> = symbols.iter().cloned().collect();
             state.forget_frozen_max_loss_beyond(account, &live, on_its_way);
         }
+        // whatever the order list shows, and even an incomplete list: without the memory a side only stands aside
+        if positions_loaded && !positions_stale {
+            state.forget_ended_slot_stops(account, &|symbol, side| {
+                positions
+                    .iter()
+                    .map(|row| &row.position)
+                    .any(|p| p.symbol == symbol && p.side == side && p.contracts != 0.0)
+            });
+        }
+        if orders_read {
+            self.replaced_by.retain(|key, _| !gone(key, 1));
+            self.outlived.retain(|key, _| !gone(key, 1));
+        }
         // whatever the order list shows
         self.end_closed_waits(account, &|symbol, side| {
             listed_open(
@@ -2945,7 +3230,13 @@ impl MaintainerState {
                 now,
                 &mut self.events,
             );
-            self.telemetry.forget_sides_beyond(account, &kept);
+            self.telemetry.forget_sides_beyond(
+                account,
+                &kept,
+                orders_loaded && !orders_stale,
+                now,
+                &mut self.events,
+            );
         }
         symbols
     }
@@ -3413,13 +3704,94 @@ fn shrink_by_replacing(
     PartsPlan { surplus, shrink }
 }
 
+/// A failed write as its warning reads it: the reason, and what the error says beside it (TEAL-626).
+#[derive(Clone, Debug, PartialEq)]
+struct WriteFailure {
+    /// A venue's text or a runtime message.
+    reason: Param,
+    /// TS mayHaveTakenEffect: the stop may rest all the same.
+    unknown: bool,
+    /// TS hasUnprotectedFact: the side's stop is gone.
+    unprotected: bool,
+    /// TS entryStopErrors: only a resting entry's own stop would not move, so the side's is as it was.
+    of_entry: bool,
+}
+
+impl WriteFailure {
+    fn sent(message: String, unknown: bool, fields: &FailureFields) -> Self {
+        WriteFailure {
+            unknown,
+            unprotected: fields.unprotected,
+            ..WriteFailure::from(Param::Text(message))
+        }
+    }
+}
+
+impl From<Param> for WriteFailure {
+    fn from(reason: Param) -> Self {
+        WriteFailure {
+            reason,
+            unknown: false,
+            unprotected: false,
+            of_entry: false,
+        }
+    }
+}
+
+impl From<RuntimeMessage> for WriteFailure {
+    fn from(message: RuntimeMessage) -> Self {
+        Param::from(message).into()
+    }
+}
+
+/// TS: isProtectionLossText. The SDK's wordings for a stop that is gone, read with `take profit` as `stop`.
+pub(super) fn says_stop_gone(text: &str) -> bool {
+    const SAID: [&str; 16] = [
+        "re-place protection",
+        "re-place your protection",
+        "protection is not in place",
+        "protection must be re-placed",
+        "protection could not be restored",
+        "the old stop was cancelled",
+        "the previous stop was cancelled",
+        "position has no stop",
+        "please re-place it",
+        "stop was removed: its replacement",
+        "stop was removed and its replacement",
+        "protection was removed: its replacement",
+        "protection was removed and its replacement",
+        "putting it back failed too",
+        "before adding protection",
+        "unprotected",
+    ];
+    const ENDED: [&str; 2] = [
+        "stop was cancelled",
+        "stop was already closed (filled or cancelled)",
+    ];
+    let text = text
+        .to_lowercase()
+        .replace("canceled", "cancelled")
+        .replace("take profit", "stop");
+    let ends = |ended: &&str| {
+        text.split(*ended).skip(1).any(|rest| {
+            let rest = rest.strip_prefix(',').or(rest.strip_prefix(" and"));
+            rest.is_some_and(|rest| {
+                rest.starts_with(" its replacement") || rest.starts_with(" but its replacement")
+            })
+        })
+    };
+    SAID.iter().any(|said| text.contains(said)) || ENDED.iter().any(ends)
+}
+
 /// Why a pass stopped with a warning (TS's thrown errors).
 #[derive(Clone, Debug, PartialEq)]
 enum PassError {
-    /// TS Error: a failed move, worded `autoMoveFailed`; a venue's text or a runtime message.
-    Move(Param),
+    /// TS Error: a failed move or placement, worded by [`SidePass::write_failed_message`].
+    Move(WriteFailure),
     /// TS OldStopKeptError, worded `autoCancelFailed`.
     OldStopKept(Param),
+    /// TS ExtraStopsKeptError, worded `autoExtraStopsKept`: the extras beside the one stop kept rest still.
+    ExtraStopsKept(Param),
     /// TS StopsTooLargeError: the side's stops still cover more than the position (TEAL-1074).
     StopsTooLarge(Param),
     /// TS PartUncoveredError: `uncovered` of `size` has no stop.
@@ -3452,6 +3824,8 @@ enum Stage {
         stop: Rc<Order>,
         /// What its entry showed as the move was sent.
         entry: Option<EntryStanding>,
+        /// That entry's id, where it was Auto SL's own: a venue may answer the move with a new entry.
+        own_entry: Option<String>,
         after: After,
     },
     AwaitReplacement {
@@ -3501,6 +3875,8 @@ enum Stage {
     AwaitUnneededRead(Option<After>),
     /// TS clearLeftoverStops: the cancel of a flat side's own stops.
     AwaitLeftovers(Vec<Rc<Order>>),
+    /// The cancel of old stops whose replacement filled first.
+    AwaitOutlived(Vec<Rc<Order>>),
     AwaitExtras(Vec<Rc<Order>>),
     AwaitSideStop {
         before: BTreeSet<String>,
@@ -3559,7 +3935,9 @@ pub struct SidePass {
     claimed: BTreeSet<String>,
     /// TS EntryStopFailure. What a resting entry's stop refused its move with, said only once the
     /// side's own stop is placed or moved (TEAL-1076).
-    entry_stop_failure: Option<Param>,
+    entry_stop_failure: Option<WriteFailure>,
+    /// Which of `refused_moves` that is, where it waits as one.
+    entry_stop_refusal: Option<usize>,
     pending_before_pass: bool,
     /// The replacement asked for sizes a stop down: a refusal leaves the side's stops too large.
     shrinking: bool,
@@ -3576,7 +3954,7 @@ pub struct SidePass {
     /// The moves this pass had refused. `finish` holds them until the side's retry (TEAL-1176).
     refused_moves: Vec<(String, RefusedMove)>,
     /// What the first move this pass held back was refused with.
-    held_error: Option<Param>,
+    held_error: Option<WriteFailure>,
     /// A stop of the side itself waits to be moved: nothing beside it is cancelled or made smaller.
     own_move_held: bool,
     stage: Stage,
@@ -3608,6 +3986,7 @@ impl SidePass {
             replaced: BTreeSet::new(),
             claimed: BTreeSet::new(),
             entry_stop_failure: None,
+            entry_stop_refusal: None,
             pending_before_pass: false,
             shrinking: false,
             none_goes_farther: false,
@@ -3726,7 +4105,9 @@ impl SidePass {
         }
         ctx.maintainer
             .note_blofin_position(&m, view, &symbol, side, now);
-        ctx.maintainer.note_new_trade(&k, &symbol, side, &view);
+        if ctx.maintainer.note_new_trade(&k, &symbol, side, &view) {
+            ctx.state.forget_slot_stop(&account, &symbol, side);
+        }
         ctx.maintainer.ask_wanted_orders(&k, &symbol, &view, now);
         // TEAL-1039: nothing is priced, frozen or written while the balance is unread, or on a side
         // not judged yet; the host rounds again once the balance or the price arrives
@@ -3756,7 +4137,8 @@ impl SidePass {
             now,
         );
         if let Some(plan) = &plan {
-            ctx.maintainer.record_plan(&k, &view, plan, true, now);
+            ctx.maintainer
+                .record_plan(ctx.state, &k, &view, plan, true, now);
             ctx.maintainer.observe_side_trigger(
                 ctx.state,
                 &k,
@@ -3841,6 +4223,9 @@ impl SidePass {
                 ctx.maintainer.replace_retry.remove(&m);
             }
         }
+        if let Some(step) = self.cancel_outlived(ctx, &plan) {
+            return Some(step);
+        }
         if plan.open != Some(false) {
             ctx.maintainer.forget_leftovers(&k);
         } else if places_before_cancel(view.exchange_name)
@@ -3867,8 +4252,8 @@ impl SidePass {
                 // TEAL-643: a price the venue refused on this side waits out its backoff, warned
                 let price = at.price;
                 if let Some(refusal) = ctx.maintainer.held_refusal(&k, price, &plan.market, now) {
-                    let reason = Param::reason(Param::Text(refusal.reason));
-                    let message = messages::auto_move_failed(&symbol, side, price, reason);
+                    let refused = Param::Text(refusal.reason).into();
+                    let message = self.stop_refused_message(ctx, &plan, price, refused);
                     ctx.maintainer.warn_once(&m, message, now);
                     let rejected = Some(UnprotectedReason::PlacementRejected);
                     ctx.maintainer
@@ -3883,6 +4268,90 @@ impl SidePass {
                 None
             }
         }
+    }
+
+    /// Cancels the old stops whose replacement filled first ([`MaintainerState::note_replacement_filled`]), whatever
+    /// the side now holds: a position there is the rest of the trade, or the next one, and gets a stop of its own.
+    /// Nothing else is done on the side until they are gone. `None` where none rests.
+    fn cancel_outlived(
+        &mut self,
+        ctx: &mut PassContext<'_, '_>,
+        plan: &SidePlan,
+    ) -> Option<PassStep> {
+        let (k, now, view) = (self.k.clone(), ctx.now, ctx.view);
+        let maintainer = &mut *ctx.maintainer;
+        let prefix = format!("{k}:");
+        let gone = |key: &String| {
+            let id = key.strip_prefix(&prefix);
+            lists_current(&view) && id.is_some_and(|id| live_row(&view, id).is_none())
+        };
+        maintainer.replaced_by.retain(|key, _| !gone(key));
+        maintainer.outlived.retain(|key, _| !gone(key));
+        let due = |o: &Order| maintainer.outlived.get(&side_entry(&k, &o.id)).copied();
+        let left: Vec<Rc<Order>> = plan
+            .stops
+            .iter()
+            .filter(|o| due(o).is_some())
+            .cloned()
+            .collect();
+        if left.is_empty() {
+            return None;
+        }
+        let wait = left
+            .iter()
+            .filter_map(|o| due(o))
+            .fold(0.0, |wait, (_, at)| math_max(wait, at - now));
+        if wait > 0.0 {
+            maintainer.recheck_after(&k, wait);
+            return Some(PassStep::Finished);
+        }
+        self.stage = Stage::AwaitOutlived(left.clone());
+        let action = Action::Cancel { orders: left };
+        self.record_sent(ctx, &action);
+        Some(PassStep::Send(action))
+    }
+
+    /// The answer to [`Self::cancel_outlived`]'s cancel. One still listed later is cancelled again.
+    fn outlived_answered(
+        &mut self,
+        ctx: &mut PassContext<'_, '_>,
+        left: &[Rc<Order>],
+        result: SendResult,
+    ) -> PassStep {
+        let (k, m, now) = (self.k.clone(), self.m.clone(), ctx.now);
+        let refused = match result {
+            SendResult::Failed { message, .. } => Some(message),
+            _ => None,
+        };
+        let maintainer = &mut *ctx.maintainer;
+        let mut wait = WHOLE_PENDING_MS;
+        for o in left {
+            if let Some((delay, at)) = maintainer.outlived.get_mut(&side_entry(&k, &o.id)) {
+                if refused.is_some() {
+                    *delay = math_min(*delay * 2.0, MOVE_RETRY_MAX_MS);
+                    wait = *delay;
+                }
+                *at = now + wait;
+            }
+        }
+        maintainer.recheck_after(&k, wait);
+        match refused {
+            Some(message) => {
+                let reason = Param::reason(Param::Text(message));
+                let flat = side_open(&ctx.view, &self.symbol, self.side) == Some(false);
+                let message = if flat {
+                    messages::auto_leftover_stop(&self.symbol, self.side, left[0].price, reason)
+                } else {
+                    messages::auto_stop_too_large(&self.symbol, self.side, reason)
+                };
+                maintainer.warn_once(&m, message, now);
+            }
+            None => {
+                maintainer.clear_warning(&m);
+                maintainer.pass_again(&k);
+            }
+        }
+        PassStep::Finished
     }
 
     /// TS: judgePendingExclusion. A side open at the turn-on with its balance unread: gone once flat,
@@ -4052,14 +4521,13 @@ impl SidePass {
             }
         }
         // nothing was refused where it is gone
-        if !(unread && gone)
-            && !is_coinbase_drb_perp(
-                ctx.view.exchange_name,
-                ctx.view.market.map_or("", |market| &market.symbol),
-            )
-        {
+        if !(unread && gone) {
             let reason = Param::reason(Param::Text(message));
-            let message = if cannot_amend_stops(ctx.view.exchange_name) {
+            // reduce-only is enforced on Coinbase's perps: one left there opens nothing
+            let symbol = ctx.view.market.map_or("", |market| &market.symbol);
+            let opens = cannot_amend_stops(ctx.view.exchange_name)
+                && !is_coinbase_drb_perp(ctx.view.exchange_name, symbol);
+            let message = if opens {
                 self.leftover_message(&left[0], left.len(), reason)
             } else {
                 messages::auto_unneeded_stop(&self.symbol, self.side, left[0].price, reason)
@@ -4216,6 +4684,7 @@ impl SidePass {
             ctx.now,
         )?;
         ctx.maintainer.record_plan(
+            ctx.state,
             &self.k,
             &view,
             &plan,
@@ -4470,20 +4939,42 @@ impl SidePass {
         self.note_move_answer(ctx, &result);
         let outcome = match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::AwaitAmend(after) => match result {
-                SendResult::Failed { message, .. } => Err(PassError::Move(Param::Text(message))),
+                SendResult::Failed {
+                    message,
+                    may_have_taken_effect,
+                    fields,
+                } => Err(PassError::Move(WriteFailure::sent(
+                    message,
+                    may_have_taken_effect,
+                    &fields,
+                ))),
                 _ => Ok(after),
             },
-            Stage::AwaitEntryStopAmend { stop, entry, after } => {
+            Stage::AwaitEntryStopAmend {
+                stop,
+                entry,
+                own_entry,
+                after,
+            } => {
+                // TS submitOrderAmend: without this the new entry's stop reads as the trader's
+                if let (SendResult::Done { ids }, Some(old)) = (&result, own_entry) {
+                    let mut entries = ids.clone();
+                    entries.retain(|id| *id != old && *id != stop.id);
+                    if !entries.is_empty() {
+                        ctx.state
+                            .remember_own_auto_stop_entries(&entries, &self.account, now);
+                    }
+                }
                 if let SendResult::Failed {
                     message,
                     may_have_taken_effect,
-                    ..
+                    fields,
                 } = result
                 {
                     ctx.maintainer.failed_moves.insert(k.clone());
                     self.landed = false;
                     let part_filled = !may_have_taken_effect && says_part_filled(&message);
-                    let error = Param::Text(message);
+                    let error = WriteFailure::sent(message, may_have_taken_effect, &fields);
                     if part_filled {
                         let refusal = PartFilledRefusal {
                             entry,
@@ -4493,7 +4984,12 @@ impl SidePass {
                             .part_filled_refusals
                             .insert(side_entry(&k, &stop.id), refusal);
                     }
-                    self.entry_stop_failure.get_or_insert(error);
+                    if self.entry_stop_failure.is_none() {
+                        self.entry_stop_failure = Some(error);
+                        // a part-filled entry's refusal waits on the entry, not as a move
+                        let nth = self.refused_moves.len().checked_sub(1);
+                        self.entry_stop_refusal = nth.filter(|_| !part_filled);
+                    }
                 }
                 Ok(after)
             }
@@ -4525,17 +5021,19 @@ impl SidePass {
                         self.landed = false;
                         Ok(after)
                     }
-                    SendResult::Failed { message, .. } => {
-                        let message = Param::Text(message);
+                    SendResult::Failed {
+                        message, fields, ..
+                    } => {
+                        let failure = WriteFailure::sent(message, false, &fields);
                         if cannot_amend_stops(ctx.view.exchange_name) {
-                            self.back_off_replacement(ctx, message.clone());
+                            self.back_off_replacement(ctx, failure.reason.clone());
                             let resize = self.refused_moves.last();
                             let resize = resize.is_some_and(|(_, refused)| refused.price.is_none());
                             if let Some(retry) = ctx.maintainer.replace_retry.get_mut(&m) {
                                 retry.of_resize = resize;
                             }
                         }
-                        Err(PassError::Move(message))
+                        Err(PassError::Move(failure))
                     }
                     SendResult::Done { ids } => {
                         for id in &ids {
@@ -4553,6 +5051,13 @@ impl SidePass {
                             .entry(k.clone())
                             .or_default()
                             .extend(ids.iter().cloned());
+                        if ctx.maintainer.arrivals_by_id {
+                            ctx.maintainer
+                                .replaced_by
+                                .entry(pending_key.clone())
+                                .or_default()
+                                .extend(ids.iter().cloned());
+                        }
                         if ctx.maintainer.cancels_once_accepted(ctx.view.exchange_name) {
                             ctx.maintainer
                                 .replacement_ids
@@ -4746,6 +5251,7 @@ impl SidePass {
                 Ok(after)
             }
             Stage::AwaitLeftovers(left) => return self.leftovers_answered(ctx, &left, result),
+            Stage::AwaitOutlived(left) => return self.outlived_answered(ctx, &left, result),
             Stage::AwaitUnneededRead(after) => {
                 if matches!(result, SendResult::Done { .. }) {
                     ctx.maintainer.orders_proven(&k);
@@ -4764,10 +5270,12 @@ impl SidePass {
                         .back_off_consolidation(&k, &m, WriteAction::Cancel, now);
                     self.refused = Some(RefusedWrite::Consolidation);
                     let message = Param::Text(message);
-                    Err(if cannot_amend_stops(ctx.view.exchange_name) {
+                    let venue = ctx.view.exchange_name;
+                    let may_open = cannot_amend_stops(venue) && !self.drb_perp(venue);
+                    Err(if may_open {
                         PassError::StopsTooLarge(message)
                     } else {
-                        PassError::OldStopKept(message)
+                        PassError::ExtraStopsKept(message)
                     })
                 }
                 _ => {
@@ -4781,12 +5289,20 @@ impl SidePass {
                 }
             },
             Stage::AwaitShrink => match result {
-                SendResult::Failed { message, .. } => {
+                SendResult::Failed {
+                    message,
+                    may_have_taken_effect,
+                    fields,
+                } => {
                     // the part keeps its size: over-covered, never uncovered
                     ctx.maintainer
                         .back_off_consolidation(&k, &m, WriteAction::Resize, now);
                     self.refused = Some(RefusedWrite::Consolidation);
-                    Err(PassError::Move(Param::Text(message)))
+                    Err(PassError::Move(WriteFailure::sent(
+                        message,
+                        may_have_taken_effect,
+                        &fields,
+                    )))
                 }
                 _ => {
                     ctx.maintainer.forget_consolidation(&m);
@@ -4816,13 +5332,20 @@ impl SidePass {
                     &result,
                     now,
                 );
+                let unprotected =
+                    matches!(&result, SendResult::Failed { fields, .. } if fields.unprotected);
+                let failure = |reason, unknown| WriteFailure {
+                    unknown,
+                    unprotected,
+                    ..WriteFailure::from(reason)
+                };
                 match answered {
                     SideStopAnswer::Placed => Ok(After::Done),
                     // it is waited for: nothing says yet that the part has no stop
                     SideStopAnswer::Refused {
                         reason,
                         may_rest: true,
-                    } => Err(PassError::Move(reason)),
+                    } => Err(PassError::Move(failure(reason, true))),
                     SideStopAnswer::Refused { reason, .. } => {
                         self.refused = Some(if part {
                             RefusedWrite::Part
@@ -4835,7 +5358,7 @@ impl SidePass {
                                 uncovered,
                                 size,
                             },
-                            None => PassError::Move(reason),
+                            None => PassError::Move(failure(reason, false)),
                         })
                     }
                 }
@@ -4885,8 +5408,9 @@ impl SidePass {
     /// True where the refusal taught a nearer band, at most [`MAX_REPRICES_PER_PASS`] times a round:
     /// the round then starts over inside it. An opening's tighten never re-prices.
     fn reprices(&mut self, ctx: &mut PassContext<'_, '_>, error: &PassError) -> bool {
-        let (PassError::Move(reason)
+        let (PassError::Move(WriteFailure { reason, .. })
         | PassError::OldStopKept(reason)
+        | PassError::ExtraStopsKept(reason)
         | PassError::StopsTooLarge(reason)
         | PassError::PartUncovered { reason, .. }) = error
         else {
@@ -5178,7 +5702,7 @@ impl SidePass {
         }
         maintainer.replaced_pending_cancel.remove(&pending_key);
         self.back_off_replacement(ctx, error.clone());
-        PassError::Move(error)
+        PassError::Move(error.into())
     }
 
     /// TS: heldStopPrice (TEAL-1071). The price a pass moves or places the side's stop at. While the trade there may
@@ -5227,7 +5751,7 @@ impl SidePass {
         let SendResult::Failed {
             message,
             may_have_taken_effect,
-            ..
+            fields,
         } = result
         else {
             ctx.maintainer.move_holds.remove(&key);
@@ -5248,7 +5772,7 @@ impl SidePass {
         let refused = RefusedMove {
             price,
             position,
-            error: Param::Text(message.clone()),
+            error: WriteFailure::sent(message.clone(), *may_have_taken_effect, fields),
         };
         self.refused_moves.push((key, refused));
     }
@@ -5519,9 +6043,18 @@ impl SidePass {
         self.note_asking(ctx, &stop.id, Some(price));
         let after = After::Stop(index + 1);
         self.stage = if of_entry {
+            let parent = ctx
+                .view
+                .orders
+                .iter()
+                .find(|o| Some(&o.id) == stop.parent_id.as_ref());
+            let own_entry = parent
+                .filter(|o| ctx.state.is_own_entry(o, &self.account))
+                .map(|o| o.id.clone());
             Stage::AwaitEntryStopAmend {
                 stop: Rc::clone(&stop),
                 entry,
+                own_entry,
                 after,
             }
         } else {
@@ -5710,6 +6243,7 @@ impl SidePass {
                 side: stop.side,
                 price,
                 amount: size,
+                replaces: cannot_amend_stops(view.exchange_name).then(|| stop.id.clone()),
             };
             self.note_asking(ctx, &stop.id, (!resize).then_some(price));
             self.stage = Stage::AwaitReplacement {
@@ -6558,6 +7092,7 @@ impl SidePass {
             side: stop_side(self.side),
             price,
             amount,
+            replaces: None,
         }
     }
 
@@ -6902,6 +7437,15 @@ impl SidePass {
             ctx.maintainer.recheck_after(&k, put_back_left);
             return self.done(ctx);
         }
+        // Orderly cancels a pair before it places it again: a stop sent in between would race the rebuild and the
+        // trader's new take profit (TEAL-1005). A tighten's stop never waits, as below
+        let rebuild_left = ctx
+            .state
+            .rebuild_wait_left(&account, &symbol, side, PUT_BACK_MS, now);
+        if rebuild_left > 0.0 && self.candidate_legs.is_none() {
+            ctx.maintainer.recheck_after(&k, rebuild_left);
+            return self.done(ctx);
+        }
         // a stop another session may have placed and not yet recorded: none is placed beside it
         if let Some(wait) = side_ownership_pending(ctx.state, &account, &view, &symbol, side, now) {
             ctx.maintainer.first_stop_reads.remove(&m);
@@ -6941,12 +7485,21 @@ impl SidePass {
     /// clear and notice.
     fn finish(&mut self, ctx: &mut PassContext<'_, '_>, outcome: Result<(), PassError>) {
         self.stage = Stage::Done;
-        let outcome = outcome.and_then(|()| match self.entry_stop_failure.take() {
-            Some(message) => Err(PassError::Move(message)),
-            None => Ok(()),
-        });
+        let outcome = match (outcome, self.entry_stop_failure.take()) {
+            (Ok(()), Some(mut failure)) => {
+                failure.of_entry = true;
+                let waits = self.entry_stop_refusal.take();
+                if let Some((_, refused)) = waits.and_then(|nth| self.refused_moves.get_mut(nth)) {
+                    refused.error.of_entry = true;
+                }
+                Err(PassError::Move(failure))
+            }
+            (outcome, _) => outcome,
+        };
         let outcome = match outcome {
-            Err(PassError::Move(reason)) if self.shrinking => Err(PassError::StopsTooLarge(reason)),
+            Err(PassError::Move(failure)) if self.shrinking => {
+                Err(PassError::StopsTooLarge(failure.reason))
+            }
             outcome => outcome,
         };
         let m = self.m.clone();
@@ -6963,8 +7516,11 @@ impl SidePass {
             let result = match outcome {
                 Err(PassError::Retired) => TightenResult::Retired,
                 Err(
-                    PassError::Move(message)
+                    PassError::Move(WriteFailure {
+                        reason: message, ..
+                    })
                     | PassError::OldStopKept(message)
+                    | PassError::ExtraStopsKept(message)
                     | PassError::StopsTooLarge(message)
                     | PassError::PartUncovered {
                         reason: message, ..
@@ -6997,8 +7553,8 @@ impl SidePass {
             && let Some(error) = self.held_error.take()
         {
             let of_move = ctx.maintainer.failed_moves.contains(&self.k);
-            let reason = Param::reason(error);
-            let message = messages::auto_move_failed(&self.symbol, side, price, reason);
+            // worded as the pass that was refused worded it, so the wait never says a lost stop is kept
+            let message = self.write_failed_message(ctx, &initial, price, error);
             return ctx.maintainer.warn(&m, message, of_move, now);
         }
         match &outcome {
@@ -7060,9 +7616,17 @@ impl SidePass {
         }
         match outcome {
             Err(PassError::Retired) => {}
-            Err(PassError::OldStopKept(reason)) => {
-                let reason = Param::reason(reason);
-                let message = messages::auto_cancel_failed(&self.symbol, side, price, reason);
+            Err(error @ (PassError::OldStopKept(_) | PassError::ExtraStopsKept(_))) => {
+                let message = match error {
+                    PassError::ExtraStopsKept(reason) => {
+                        messages::auto_extra_stops_kept(&self.symbol, side, Param::reason(reason))
+                    }
+                    PassError::OldStopKept(reason) => {
+                        let reason = Param::reason(reason);
+                        messages::auto_cancel_failed(&self.symbol, side, price, reason)
+                    }
+                    _ => return,
+                };
                 if let Some(write) = self.refused {
                     ctx.maintainer.note_refusal_said(&m, write, &message);
                 }
@@ -7084,13 +7648,15 @@ impl SidePass {
                     PassError::StopsTooLarge(reason) if !self.drb_perp(ctx.view.exchange_name) => {
                         messages::auto_stop_too_large(&self.symbol, side, Param::reason(reason))
                     }
-                    PassError::Move(reason)
-                    | PassError::StopsTooLarge(reason)
-                    | PassError::OldStopKept(reason) => {
-                        let reason = Param::reason(reason);
-                        messages::auto_move_failed(&self.symbol, side, price, reason)
+                    PassError::Move(failure) => {
+                        self.write_failed_message(ctx, &initial, price, failure)
                     }
-                    PassError::Retired => return,
+                    PassError::StopsTooLarge(reason) => {
+                        self.stop_refused_message(ctx, &initial, price, reason.into())
+                    }
+                    PassError::OldStopKept(_)
+                    | PassError::ExtraStopsKept(_)
+                    | PassError::Retired => return,
                 };
                 if let Some(write) = self.refused {
                     ctx.maintainer.note_refusal_said(&m, write, &message);
@@ -7152,6 +7718,63 @@ impl SidePass {
                 }
             }
         }
+    }
+
+    /// TS: stopRefusedMessage. "The current stop is kept" is said only where one is, or may be: an open position with
+    /// no loss stop listed has none, and neither has one whose only stop went before its replacement was refused.
+    fn stop_refused_message(
+        &self,
+        ctx: &PassContext<'_, '_>,
+        plan: &SidePlan,
+        price: f64,
+        failure: WriteFailure,
+    ) -> RuntimeMessage {
+        let (view, symbol, side) = (&ctx.view, self.symbol.as_str(), self.side);
+        let unprotected = failure.unprotected || says_stop_gone(&failure.reason.text());
+        let reason = Param::reason(failure.reason);
+        let open = plan.open == Some(true);
+        let size = self
+            .position_size(view, &plan.market)
+            .filter(|size| open && *size > 0.0);
+        if let Some(size) = size {
+            // a refused amend may still show as updating
+            let listed: Vec<&Rc<Order>> = view
+                .orders
+                .iter()
+                .filter(|o| is_working(o) || o.status == OrderStatus::Updating)
+                .filter(|o| is_loss_stop_for(o, symbol, side))
+                .collect();
+            // the list may still show the one just cancelled
+            let gone = unprotected
+                && listed.iter().any(|o| {
+                    ctx.state
+                        .owns_auto_stop(o, view.orders, &self.account, ctx.now)
+                });
+            if listed.len() == usize::from(gone) {
+                return if unprotected || !failure.unknown {
+                    messages::auto_part_uncovered(symbol, side, size, size, reason)
+                } else {
+                    let unconfirmed = messages::auto_place_unconfirmed(price, reason);
+                    messages::side_message(symbol, side, unconfirmed)
+                };
+            }
+        }
+        messages::auto_move_failed(symbol, side, price, reason)
+    }
+
+    /// TS: writeFailedMessage. An entry's own stop that would not move leaves the side's stop as it was.
+    fn write_failed_message(
+        &self,
+        ctx: &PassContext<'_, '_>,
+        plan: &SidePlan,
+        price: f64,
+        failure: WriteFailure,
+    ) -> RuntimeMessage {
+        if failure.of_entry {
+            let reason = Param::reason(failure.reason);
+            return messages::auto_move_failed(&self.symbol, self.side, price, reason);
+        }
+        self.stop_refused_message(ctx, plan, price, failure)
     }
 
     /// The stop still rests past `price` after a pass with nothing left to send.

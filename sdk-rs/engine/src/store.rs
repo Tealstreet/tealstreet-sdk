@@ -165,6 +165,9 @@ pub struct Store {
     orders: Vec<Order>,
     #[cfg(not(target_arch = "wasm32"))]
     filled_stop_groups: Option<Arc<VecDeque<FilledStopGroup>>>,
+    /// `account_orders_listed_at`.
+    #[cfg(not(target_arch = "wasm32"))]
+    orders_listed_at: Option<f64>,
     /// Broad late-ACK fence: every row change advances it. Kept separate from
     /// the snapshot fence by docs/plans/RUST_ORDER_FENCE_DOMAINS.md.
     orders_revision: u64,
@@ -193,11 +196,16 @@ pub struct Store {
     /// Parallel to positions. Frame-fed metadata is authoritative, including
     /// absent values; venue-owned rows compute their metadata at output time.
     position_native_extras: Vec<PositionNativeExtras>,
+    /// Ids a reset cleared, in their order, until the next list takes their places.
+    reset_position_ids: Vec<String>,
     position_ids: bool,
     positions_asked: PositionsAsked,
     positions_gap: Option<PositionsGap>,
     /// `set_no_positions`: a gap hides nothing.
     no_positions: bool,
+    /// When the private stream last closed or reopened, until a whole read of the currency
+    /// balances asked for since lands (`currency_balances_read`).
+    currencies_gap: Option<f64>,
     balance: Balance,
     request_stats: [u32; 5],
     public_message_stats: Option<PublicMessageStats>,
@@ -226,6 +234,9 @@ pub struct Store {
     clock: f64,
     dirty_tickers: Vec<u32>,
     ticker_deltas_spare: Vec<(u32, u16)>,
+    /// Symbols whose ticker deliveries a host counts, each with what arrived since the
+    /// last frame: nothing, or whether any of it reported last.
+    ticker_receipts: HashMap<Box<str>, Option<bool>>,
     /// Funded base assets awaiting valuation; live data may add their rows after the seed.
     wanted_ticker_bases: HashSet<String>,
 }
@@ -318,6 +329,8 @@ pub struct Pending {
     changes: Changes,
     /// `(ticker index, changed-field mask)`.
     ticker_deltas: Vec<(u32, u16)>,
+    /// `(ticker index, last was reported)` per watched row the venue delivered.
+    ticker_receipts: Vec<(u32, bool)>,
 }
 
 /// How far a consumer that keeps its own copy of a [`Store`] has read it.
@@ -326,6 +339,18 @@ pub struct ReadMark {
     catalogue: u64,
     tickers: u64,
     ticker_rows: usize,
+}
+
+/// Order `rows` so one whose id is already in `places` stays there; new ones follow as given.
+fn keep_places<'a, T>(rows: &mut [T], id: fn(&T) -> &str, places: impl Iterator<Item = &'a str>) {
+    if rows.len() < 2 {
+        return;
+    }
+    let mut ranks = HashMap::new();
+    for (rank, id) in places.enumerate() {
+        ranks.entry(id).or_insert(rank);
+    }
+    rows.sort_by_cached_key(|row| ranks.get(id(row)).copied().unwrap_or(usize::MAX));
 }
 
 impl Store {
@@ -694,8 +719,34 @@ impl Store {
     /// changed or not; delta omissions are not observations.
     pub fn observe_ticker_fields(&mut self, symbol: &str, mask: u16) {
         if let Some(index) = self.ticker_index(symbol) {
+            self.note_ticker_receipt(index, mask);
             self.mark_references_seen(index, mask);
             self.mark_observations_seen(index, mask);
+        }
+    }
+
+    /// Count ticker deliveries for exactly these symbols from now on.
+    pub(crate) fn set_ticker_receipts(&mut self, symbols: Vec<String>) {
+        let mut previous = std::mem::take(&mut self.ticker_receipts);
+        self.ticker_receipts = symbols
+            .into_iter()
+            .map(|symbol| {
+                let receipt = previous.remove(symbol.as_str()).flatten();
+                (symbol.into_boxed_str(), receipt)
+            })
+            .collect();
+    }
+
+    // A delivery counts whether or not it changed anything; a kept or refreshed row is none.
+    fn note_ticker_receipt(&mut self, index: u32, reported: u16) {
+        if self.ticker_receipts.is_empty() {
+            return;
+        }
+        let Some(ticker) = self.tickers.get(index as usize) else {
+            return;
+        };
+        if let Some(receipt) = self.ticker_receipts.get_mut(ticker.symbol.as_str()) {
+            *receipt = Some(receipt.unwrap_or(false) || reported & (1 << 2) != 0);
         }
     }
 
@@ -855,10 +906,13 @@ impl Store {
     }
 
     /// Replace a row with a price just read, which counts as seen now even when unchanged.
+    /// One order asked for it, so it is no `TICKER_RECEIPTS` delivery.
     pub fn read_ticker(&mut self, ticker: Ticker) {
         const REFERENCES: u16 = 0b11100;
         if let Some(index) = self.ticker_index(&ticker.symbol) {
-            self.update_ticker_at_observed(index, REFERENCES, |row| *row = ticker);
+            self.without_receipt(&ticker.symbol.clone(), |store| {
+                store.update_ticker_at_observed(index, REFERENCES, |row| *row = ticker);
+            });
         }
     }
 
@@ -866,10 +920,20 @@ impl Store {
     /// counts as a fresh reference (`protective_amend::fresh_reference`).
     pub fn show_ticker(&mut self, ticker: Ticker) {
         let symbol = ticker.symbol.clone();
-        self.update_ticker(&symbol, |row| *row = ticker);
+        self.without_receipt(&symbol, |store| {
+            store.update_ticker(&symbol, |row| *row = ticker);
+        });
         if let Some(index) = self.ticker_index(&symbol) {
             self.ticker_seen_at[index as usize] = [f64::NEG_INFINITY; 3];
             self.set_observation_times(index, [f64::NEG_INFINITY; 3]);
+        }
+    }
+
+    fn without_receipt(&mut self, symbol: &str, update: impl FnOnce(&mut Self)) {
+        let before = self.ticker_receipts.get(symbol).copied();
+        update(self);
+        if let (Some(before), Some(slot)) = (before, self.ticker_receipts.get_mut(symbol)) {
+            *slot = before;
         }
     }
 
@@ -906,6 +970,7 @@ impl Store {
             }
         }
         let reported = mask | observed;
+        self.note_ticker_receipt(index, reported);
         if reported == 0 {
             return;
         }
@@ -1167,6 +1232,19 @@ impl Store {
         self.read_covers.account()
     }
 
+    /// When the last account list whose rows are all the venue's own was asked for, at a venue that
+    /// commits no read cover (Coinbase). Host-only, so it grants a client no authority.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn account_orders_listed_at(&self) -> Option<f64> {
+        self.orders_listed_at
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_account_orders_listed_at(&mut self, asked: f64) {
+        self.orders_listed_at = Some(asked);
+        self.changes.orders = true;
+    }
+
     /// The causal covers the rows hold now, as `ORDERS_READ_TOKEN` carries them to a page: each
     /// token of a `RefreshOrdersWithToken` a later read answered, until a row change withdraws it.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1337,6 +1415,7 @@ impl Store {
             .cloned()
             .collect();
         next.extend(rows.into_iter().filter(|order| !kept(order)));
+        keep_places(&mut next, |order| &order.id, self.order_places());
         let written: Vec<String> = candidates
             .into_iter()
             .filter(|symbol| !refused.contains(symbol))
@@ -1383,6 +1462,7 @@ impl Store {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.filled_stop_groups = None;
+            self.orders_listed_at = None;
         }
         let before = std::mem::take(&mut self.orders);
         // Failed snapshots may leave candidates from an earlier reset. Bound
@@ -1408,7 +1488,11 @@ impl Store {
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.orders_freshness = self.orders_freshness.wrapping_add(1);
         self.read_covers.reset();
-        self.positions.clear();
+        for position in std::mem::take(&mut self.positions) {
+            if !self.reset_position_ids.contains(&position.id) {
+                self.reset_position_ids.push(position.id);
+            }
+        }
         self.position_native_extras.clear();
         self.balance = Balance::default();
         self.coin_balances = None;
@@ -1422,6 +1506,7 @@ impl Store {
         self.loaded.positions_complete = false;
         self.loaded.positions_stale = false;
         self.positions_gap = None;
+        self.currencies_gap = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.positions_asked.proven = None;
@@ -1433,7 +1518,15 @@ impl Store {
         self.changes.status = true;
     }
 
-    pub fn set_orders(&mut self, orders: Vec<Order>) {
+    /// The listed orders' ids in place order, led by those a reset cleared.
+    fn order_places(&self) -> impl Iterator<Item = &str> {
+        let cleared = self.reset_orders.iter().map(|(_, order)| order);
+        cleared.chain(&self.orders).map(|order| order.id.as_str())
+    }
+
+    /// Replace the list. An order already listed keeps its place; new ones follow.
+    pub fn set_orders(&mut self, mut orders: Vec<Order>) {
+        keep_places(&mut orders, |order| &order.id, self.order_places());
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.mutated_all();
         let before = std::mem::replace(&mut self.orders, orders);
@@ -1604,6 +1697,42 @@ impl Store {
         self.set_loaded(|loaded| loaded.positions_stale = loaded.positions);
     }
 
+    /// The private stream has a gap: the currency balances may miss changes until read again.
+    pub(crate) fn mark_currency_balances_stale(&mut self, now: f64) {
+        self.currencies_gap = Some(now);
+    }
+
+    /// The stream is only delivering again from now: a gap still open lasts until then.
+    pub(crate) fn renew_currency_balances_gap(&mut self, now: f64) {
+        if self.currencies_gap.is_some() {
+            self.currencies_gap = Some(now);
+        }
+    }
+
+    /// The response being handled listed every currency the account holds, with no row it could
+    /// not read. Only one asked for after the gap ends it; a revaluation never does.
+    pub fn currency_balances_read(&mut self) {
+        let sent = self.positions_asked.landing;
+        if self
+            .currencies_gap
+            .is_some_and(|gap| sent.is_some_and(|sent| sent >= gap))
+        {
+            self.currencies_gap = None;
+        }
+    }
+
+    /// A streamed frame listed every currency the account holds. The stream delivers only once
+    /// reopened, so the frame is newer than the gap.
+    pub fn currency_balances_streamed(&mut self) {
+        self.currencies_gap = None;
+    }
+
+    /// Whether `currency_balances` holds what the account holds now: loaded, and read whole since
+    /// the private stream's last gap. A venue that never reports such a read stays out of date.
+    pub fn currency_balances_current(&self) -> bool {
+        self.loaded.balance && self.currencies_gap.is_none()
+    }
+
     /// A private spot account holds no positions: its empty table is complete, and no gap makes it
     /// stale.
     pub fn set_no_positions(&mut self) {
@@ -1654,10 +1783,27 @@ impl Store {
         }
     }
 
+    /// Replace the list. A position already listed keeps its place, whatever order
+    /// the caller built the list in; new ones follow (TEAL-1263).
     pub fn set_positions(&mut self, positions: Vec<Position>) {
+        self.replace_positions(
+            positions
+                .into_iter()
+                .map(|position| (position, PositionNativeExtras::default()))
+                .collect(),
+        );
+    }
+
+    fn replace_positions(&mut self, mut rows: Vec<(Position, PositionNativeExtras)>) {
         self.invalidate_positions();
-        self.position_native_extras = vec![PositionNativeExtras::default(); positions.len()];
-        self.positions = positions;
+        let cleared = std::mem::take(&mut self.reset_position_ids);
+        let listed = self.positions.iter().map(|position| &position.id);
+        keep_places(
+            &mut rows,
+            |(position, _)| &position.id,
+            cleared.iter().chain(listed).map(String::as_str),
+        );
+        (self.positions, self.position_native_extras) = rows.into_iter().unzip();
         #[cfg(any(test, feature = "product-semantics"))]
         self.prune_position_greeks();
         #[cfg(feature = "prediction")]
@@ -1679,15 +1825,14 @@ impl Store {
     ) {
         assert_eq!(positions.len(), native_extras.len());
         let complete = self.positions_complete();
-        self.set_positions(positions);
-        self.reconcile_positions(complete);
-        self.position_native_extras = native_extras
+        let native_extras = native_extras
             .into_iter()
             .map(|values| PositionNativeExtras {
                 values,
                 imported: [true; 2],
-            })
-            .collect();
+            });
+        self.replace_positions(positions.into_iter().zip(native_extras).collect());
+        self.reconcile_positions(complete);
     }
 
     #[cfg(feature = "prediction")]
@@ -2125,6 +2270,7 @@ impl Store {
                 status: true,
             },
             ticker_deltas: Vec::new(),
+            ticker_receipts: Vec::new(),
         }
     }
 
@@ -2142,6 +2288,7 @@ impl Store {
                 ..Changes::default()
             },
             ticker_deltas: Vec::new(),
+            ticker_receipts: Vec::new(),
         }
     }
 
@@ -2177,9 +2324,19 @@ impl Store {
                 ticker_deltas.push((index, mask));
             }
         }
+        let mut ticker_receipts = Vec::new();
+        for (symbol, receipt) in &mut self.ticker_receipts {
+            if let Some(reported) = receipt.take()
+                && let Some(&index) = self.ticker_by_symbol.get(symbol)
+            {
+                ticker_receipts.push((index, reported));
+            }
+        }
+        ticker_receipts.sort_unstable();
         Pending {
             changes,
             ticker_deltas,
+            ticker_receipts,
         }
     }
 
@@ -2236,6 +2393,32 @@ impl Store {
         } else {
             (0, 0)
         }
+    }
+
+    /// Write one TICKER_RECEIPTS row per watched ticker the venue delivered. A last of
+    /// zero is no price, so it never counts as a trade.
+    pub(crate) fn write_ticker_receipts(
+        &self,
+        pending: &Pending,
+        w: &mut FrameWriter<'_>,
+        last_is_trade: impl Fn(&str) -> bool,
+    ) {
+        use crate::wire::ticker_receipt_flag;
+        if pending.ticker_receipts.is_empty() {
+            return;
+        }
+        w.begin(section::TICKER_RECEIPTS);
+        for &(index, reported) in &pending.ticker_receipts {
+            let ticker = &self.tickers[index as usize];
+            let trade =
+                ticker.last.is_finite() && ticker.last > 0. && last_is_trade(&ticker.symbol);
+            w.u32(index);
+            w.u32(
+                (u32::from(trade) * ticker_receipt_flag::LAST_IS_TRADE)
+                    | (u32::from(reported) * ticker_receipt_flag::LAST_REPORTED),
+            );
+        }
+        w.end();
     }
 
     /// Write the drained changes as frame sections.
@@ -3229,6 +3412,26 @@ mod tests {
             }
         }
 
+        #[test]
+        fn orders_keep_their_place_whatever_order_a_read_lists_them_in() {
+            let ids = |store: &Store| -> Vec<String> {
+                store.orders().iter().map(|o| o.id.clone()).collect()
+            };
+            let mut store = Store::default();
+            store.set_orders(vec![row("1", "BTC"), row("2", "ETH"), row("3", "BTC")]);
+            store.set_orders(vec![row("3", "BTC"), row("2", "ETH"), row("1", "BTC")]);
+            assert_eq!(ids(&store), ["1", "2", "3"]);
+            // One symbol's read replaces its rows where they are.
+            let read = release(&store, 1.);
+            let btc = OrderReadScope::Symbols(&["BTC"]);
+            let rows = vec![row("4", "BTC"), row("3", "BTC"), row("1", "BTC")];
+            store.commit_orders_read(read, btc, |_| false, rows, &[]);
+            assert_eq!(ids(&store), ["1", "2", "3", "4"]);
+            store.reset_account();
+            store.set_orders(vec![row("5", "BTC"), row("4", "BTC"), row("2", "ETH")]);
+            assert_eq!(ids(&store), ["2", "4", "5"]);
+        }
+
         #[cfg(feature = "order-locks")]
         #[test]
         fn orders_read_token_requires_a_post_ask_commit() {
@@ -4188,6 +4391,72 @@ mod tests {
         assert_eq!(by_index.tickers()[1].last, 7.);
     }
 
+    fn receipts(store: &mut Store) -> Vec<(u32, bool)> {
+        store.take_pending().ticker_receipts
+    }
+
+    #[test]
+    fn ticker_receipts_count_deliveries_and_never_kept_or_display_rows() {
+        let mut store = Store::default();
+        store.set_tickers(vec![priced("A", 1., 1.), priced("B", 1., 1.)]);
+        store.update_ticker("A", |row| row.last = 2.);
+        assert!(receipts(&mut store).is_empty(), "nobody asked");
+
+        store.set_ticker_receipts(vec!["B".into(), "GONE".into()]);
+        store.update_ticker("A", |row| row.last = 3.);
+        assert!(receipts(&mut store).is_empty(), "A is not watched");
+        store.update_ticker("B", |_| {});
+        assert_eq!(receipts(&mut store), [(1, false)], "an equal row arrived");
+        assert!(receipts(&mut store).is_empty(), "each frame starts over");
+        store.update_ticker("B", |row| row.mark = 4.);
+        store.observe_ticker_fields("B", 1 << 2);
+        store.update_ticker("B", |row| row.bid = 4.);
+        assert_eq!(receipts(&mut store), [(1, true)]);
+
+        store.show_ticker(priced("B", 9., 9.));
+        assert!(
+            receipts(&mut store).is_empty(),
+            "a display read is no delivery"
+        );
+        store.read_ticker(priced("B", 7., 9.));
+        assert!(
+            receipts(&mut store).is_empty(),
+            "nor is a price one order asked for"
+        );
+        store.set_tickers(vec![priced("B", 8., 9.), priced("A", 3., 1.)]);
+        assert!(receipts(&mut store).is_empty(), "a replaced table is none");
+        store.update_ticker("B", |row| row.last = 5.);
+        store.set_ticker_receipts(vec!["B".into(), "A".into()]);
+        store.set_tickers(vec![priced("A", 3., 1.), priced("B", 5., 9.)]);
+        assert_eq!(receipts(&mut store), [(1, true)], "kept by symbol, not row");
+        store.set_ticker_receipts(vec![]);
+        store.update_ticker("B", |row| row.last = 6.);
+        assert!(receipts(&mut store).is_empty());
+    }
+
+    #[test]
+    fn a_receipt_alone_makes_a_frame_and_a_zero_last_is_no_trade() {
+        let mut store = Store::default();
+        store.set_tickers(vec![priced("A", 1., 1.), priced("B", 0., 1.)]);
+        store.take_pending();
+        store.set_ticker_receipts(vec!["A".into(), "B".into()]);
+        store.update_ticker("B", |_| {});
+        store.observe_ticker_fields("A", 1 << 2);
+        let pending = store.take_pending();
+        let mut writer = FrameWriter::new(vec![], 0.);
+        store.write(&pending, &mut writer);
+        assert!(writer.is_empty());
+        store.write_ticker_receipts(&pending, &mut writer, |_| true);
+        assert!(!writer.is_empty());
+        let frame = writer.finish();
+        let rows: Vec<u32> = crate::wire::sections(&frame)
+            .filter(|(kind, _)| *kind == section::TICKER_RECEIPTS)
+            .flat_map(|(_, bytes)| bytes.as_chunks::<4>().0)
+            .map(|word| u32::from_le_bytes(*word))
+            .collect();
+        assert_eq!(rows, [0, 3, 1, 0]);
+    }
+
     #[test]
     fn indexed_observed_updates_preserve_reference_times_and_exact_delta_frames() {
         for export_observations in [false, true] {
@@ -4976,6 +5245,79 @@ mod tests {
         assert!(store.positions_complete() && !store.loaded().positions_stale);
         store.mark_positions_stale(10.);
         assert!(!store.loaded().positions_stale);
+    }
+
+    /// TEAL-566: a sale over a size cap counts only coins read since the gap.
+    #[test]
+    fn currency_balances_are_current_only_once_read_whole_after_the_gap() {
+        let mut store = Store::default();
+        assert!(!store.currency_balances_current(), "nothing read yet");
+        store.set_balance(Balance::default());
+        assert!(store.currency_balances_current());
+        let read = |store: &mut Store, sent: Option<f64>| {
+            store.note_read_landing(sent);
+            store.currency_balances_read();
+            store.note_read_landing(None);
+            store.currency_balances_current()
+        };
+        // An account without positions, as a spot one is, has the gap all the same.
+        store.set_no_positions();
+        store.mark_currency_balances_stale(10.);
+        store.set_currency_balances(Vec::new());
+        assert!(!store.currency_balances_current(), "rows prove nothing");
+        assert!(!read(&mut store, None), "a stream lists only what changed");
+        assert!(!read(&mut store, Some(9.)), "asked before the gap");
+        assert!(read(&mut store, Some(10.)));
+        store.mark_currency_balances_stale(11.);
+        store.currency_balances_streamed();
+        // The reopened stream moves the gap on, and only one still open.
+        store.renew_currency_balances_gap(12.);
+        assert!(store.currency_balances_current());
+        store.mark_currency_balances_stale(20.);
+        store.renew_currency_balances_gap(25.);
+        assert!(!read(&mut store, Some(24.)));
+        assert!(read(&mut store, Some(26.)));
+        store.mark_currency_balances_stale(30.);
+        store.reset_account();
+        store.set_balance(Balance::default());
+        assert!(store.currency_balances_current());
+    }
+
+    #[test]
+    fn positions_keep_their_place_whatever_order_an_update_lists_them_in() {
+        let mut store = market_position_store();
+        let template = store.positions()[0].clone();
+        let row = |id: &str, contracts: f64| Position {
+            id: id.into(),
+            contracts,
+            notional: contracts,
+            ..template.clone()
+        };
+        let ids = |store: &Store| -> Vec<String> {
+            store.positions().iter().map(|p| p.id.clone()).collect()
+        };
+        store.set_positions(vec![]);
+        store.set_positions(vec![row("B", 1.), row("A", 1.), row("C", 1.)]);
+        assert_eq!(ids(&store), ["B", "A", "C"]);
+        // A fill's rebuilt list, then a venue snapshot in the venue's own order.
+        store.set_positions(vec![row("A", 1.), row("C", 1.), row("B", 2.)]);
+        assert_eq!(ids(&store), ["B", "A", "C"]);
+        assert_eq!(store.positions()[0].contracts, 2.);
+        store.set_positions(vec![row("A", 3.), row("B", 2.), row("C", 1.)]);
+        assert_eq!(ids(&store), ["B", "A", "C"]);
+        store.upsert_position(row("A", 4.));
+        // New rows go last, in the order they came, and a closed row moves nothing else.
+        store.set_positions(vec![row("E", 1.), row("C", 1.), row("D", 1.), row("B", 1.)]);
+        assert_eq!(ids(&store), ["B", "C", "E", "D"]);
+        // A reconnect replaces the account with the source's list; the rows are the same ones.
+        store.reset_account();
+        store.reset_account();
+        store.set_positions(vec![row("D", 1.), row("F", 1.), row("C", 1.), row("B", 1.)]);
+        assert_eq!(ids(&store), ["B", "C", "D", "F"]);
+        // Closed and opened again is a new row.
+        store.set_positions(vec![]);
+        store.set_positions(vec![row("D", 1.), row("B", 1.)]);
+        assert_eq!(ids(&store), ["D", "B"]);
     }
 
     #[test]

@@ -705,6 +705,9 @@ impl KucoinSpot {
             sum.total += r.balance.total * p;
         }
         cx.store.set_currency_balances(currencies);
+        if !partial {
+            cx.store.currency_balances_read();
+        }
         let newly_unpriced = unpriced && !self.wallet_valuation_pending;
         self.wallet_valuation_pending = unpriced;
         if unpriced {

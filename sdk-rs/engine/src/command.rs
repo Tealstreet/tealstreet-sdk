@@ -1,4 +1,6 @@
 //! The shared JSON command boundary for engine hosts.
+#[cfg(feature = "command-builder-fee")]
+use crate::builder_fee::BuilderFee;
 #[cfg(any(
     feature = "command-asterdex",
     feature = "command-kucoinspot",
@@ -34,12 +36,21 @@ enum CommandIn {
     SetTickerSymbols {
         symbols: Vec<String>,
     },
+    /// Counts ticker deliveries for these symbols alone (`section::TICKER_RECEIPTS`).
+    SetTickerReceipts {
+        symbols: Vec<String>,
+    },
     #[cfg(feature = "command-ticker-interest")]
     /// `null` streams every ticker; a list, even an empty one, streams only what it names.
     /// `all` beside a list also says a list of every market is open.
     SetTickerInterest {
         symbols: Option<Vec<String>>,
         all: bool,
+    },
+    /// The trader's builder rate in bps; `null` while it is unknown.
+    #[cfg(feature = "command-builder-fee")]
+    SetBuilderFee {
+        bps: BuilderFee,
     },
     SubscribeOrderBook {
         symbol: String,
@@ -244,8 +255,11 @@ enum Op {
     #[cfg(feature = "command-options")]
     FetchAccountGreeks,
     SetTickerSymbols,
+    SetTickerReceipts,
     #[cfg(feature = "command-ticker-interest")]
     SetTickerInterest,
+    #[cfg(feature = "command-builder-fee")]
+    SetBuilderFee,
     SubscribeOrderBook,
     UnsubscribeOrderBook,
     SubscribeCandles,
@@ -330,6 +344,12 @@ struct SetTickerSymbolsIn {
     symbols: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::SetTickerReceipts with 1 element")]
+struct SetTickerReceiptsIn {
+    symbols: Vec<String>,
+}
+
 #[cfg(feature = "command-ticker-interest")]
 #[derive(Deserialize)]
 #[serde(expecting = "struct variant CommandIn::SetTickerInterest with 2 elements")]
@@ -337,6 +357,13 @@ struct SetTickerInterestIn {
     symbols: Option<Vec<String>>,
     #[serde(default)]
     all: bool,
+}
+
+#[cfg(feature = "command-builder-fee")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::SetBuilderFee with 1 element")]
+struct SetBuilderFeeIn {
+    bps: BuilderFee,
 }
 
 #[derive(Deserialize)]
@@ -731,10 +758,19 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let SetTickerSymbolsIn { symbols } = payload(json)?;
             CommandIn::SetTickerSymbols { symbols }
         }
+        Op::SetTickerReceipts => {
+            let SetTickerReceiptsIn { symbols } = payload(json)?;
+            CommandIn::SetTickerReceipts { symbols }
+        }
         #[cfg(feature = "command-ticker-interest")]
         Op::SetTickerInterest => {
             let SetTickerInterestIn { symbols, all } = payload(json)?;
             CommandIn::SetTickerInterest { symbols, all }
+        }
+        #[cfg(feature = "command-builder-fee")]
+        Op::SetBuilderFee => {
+            let SetBuilderFeeIn { bps } = payload(json)?;
+            CommandIn::SetBuilderFee { bps }
         }
         Op::SubscribeOrderBook => {
             let SubscribeOrderBookIn { symbol } = payload(json)?;
@@ -1099,6 +1135,7 @@ impl From<CommandIn> for Command {
                 },
             },
             CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
+            CommandIn::SetTickerReceipts { symbols } => Self::SetTickerReceipts { symbols },
             #[cfg(feature = "command-ticker-interest")]
             CommandIn::SetTickerInterest { symbols, all } => Self::SetTickerInterest {
                 interest: match symbols {
@@ -1106,6 +1143,8 @@ impl From<CommandIn> for Command {
                     symbols => TickerInterest::All(symbols.unwrap_or_default()),
                 },
             },
+            #[cfg(feature = "command-builder-fee")]
+            CommandIn::SetBuilderFee { bps } => Self::SetBuilderFee { fee: bps },
             CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
             CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
             CommandIn::SubscribeCandles { symbol, interval } => {

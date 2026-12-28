@@ -7,8 +7,9 @@ use crate::{
     wire::StrictNumber as Number,
 };
 use safe_cex_engine::Level;
+use safe_cex_engine::gone_order::{GoneRead, OrderEnd};
 use safe_cex_engine::log::code;
-use safe_cex_engine::model::{OrderSide, OrderType, PlaceOrderOpts, TimeInForce};
+use safe_cex_engine::model::{OrderSide, OrderType, PlaceOrderOpts, PositionSide, TimeInForce};
 use safe_cex_engine::num;
 use safe_cex_engine::request_context::{Context, Operation as HttpOperation, Policy, RetryPolicy};
 use safe_cex_engine::text::JoinWith;
@@ -176,6 +177,17 @@ impl Kind {
             | Self::Empty { report }
             | Self::Leverage { report, .. } => Some(report),
             Self::Quotes(_) | Self::TriggerProof => None,
+        }
+    }
+    /// The client id of a stop that a move placed or put back.
+    fn moved_stop(&self) -> Option<&str> {
+        match self {
+            Self::Place {
+                expected,
+                leg: Some(STOP_REPLACEMENT | STOP_RESTORE),
+                ..
+            } => expected.first()?.as_deref(),
+            _ => None,
         }
     }
     fn placement_labels(&self) -> Vec<String> {
@@ -348,9 +360,12 @@ pub struct Trading {
 }
 /// Paradex acknowledges a trigger edit it then drops (a crossed trigger, a size
 /// above the position), so only a re-read of the order settles one.
+/// The same goes for a stop placed after a cancel: accepted, then closed at once.
 struct TriggerProof {
-    /// The acknowledged edit, completed once the re-read settles it.
-    amend: Request,
+    /// The acknowledged edit or placement, completed once the re-read settles it.
+    acknowledged: Request,
+    /// The order it names.
+    id: String,
     expires: TimerId,
     retry: Option<TimerId>,
     polls: u8,
@@ -440,7 +455,8 @@ fn prepare(
             OrderType::Limit => "LIMIT",
             OrderType::Market => "MARKET",
             OrderType::Conditional => "STOP_LIMIT",
-            OrderType::StopLoss => "STOP_MARKET",
+            // Not STOP_MARKET, which Paradex cannot edit in place (`editable_trigger`).
+            OrderType::StopLoss => "STOP_LOSS_MARKET",
             OrderType::TakeProfit => "TAKE_PROFIT_MARKET",
             OrderType::TrailingStopLoss => {
                 return Err("Paradex trailing orders are unsupported".into());
@@ -653,10 +669,7 @@ fn place_operations(
                 child.stop_loss = None;
                 child.reduce_only = Some(true);
                 child.time_in_force = None;
-                let mut payload = prepare(cx, &child, true, None)?;
-                if kind == OrderType::StopLoss {
-                    payload.kind = "STOP_LOSS_MARKET";
-                }
+                let payload = prepare(cx, &child, true, None)?;
                 let (body, step) = signed(
                     account,
                     signer,
@@ -1131,8 +1144,14 @@ impl Trading {
                     index: state.placement_index,
                 });
             }
-            if let Kind::Place { expected, .. } = &operation.kind {
+            if let Kind::Place { expected, leg, .. } = &operation.kind {
                 state.placement_index += expected.len();
+                if matches!(leg, Some(STOP_REPLACEMENT | STOP_RESTORE)) {
+                    let moved = expected.iter().flatten();
+                    account
+                        .moved_stops
+                        .extend(moved.map(|id| (id.clone(), None)));
+                }
             }
             if let Kind::CancelProof { report } = &operation.kind
                 && let Some(proof) = self.cancel_proofs.get_mut(&job)
@@ -1344,10 +1363,7 @@ impl Trading {
         let Some(proof) = self.trigger_proofs.get_mut(&job) else {
             return;
         };
-        let Some(id) = proof.amend.amend_id() else {
-            return;
-        };
-        let path = format!("/orders/{}", encode(id));
+        let path = format!("/orders/{}", encode(&proof.id));
         proof.polls += 1;
         let Some(state) = self.jobs.get_mut(&job) else {
             return;
@@ -1374,10 +1390,12 @@ impl Trading {
         let Some(proof) = self.trigger_proofs.get_mut(&job) else {
             return;
         };
-        let Some(id) = proof.amend.amend_id() else {
+        let row = row.filter(|row| row.id == proof.id);
+        if matches!(proof.acknowledged.kind, Kind::Place { .. }) {
+            self.placed_stop_read(cx, account, job, row);
             return;
-        };
-        let evidence = row.filter(|row| row.id == id).and_then(|row| {
+        }
+        let evidence = row.and_then(|row| {
             let read = account.trigger_read(&row)?;
             Some((read, row))
         });
@@ -1407,6 +1425,63 @@ impl Trading {
             _ => proof.retry = Some(cx.set_timer(1_000.)),
         }
     }
+    /// The first read can come before the venue closes the order, so only a later one shows it rests.
+    fn placed_stop_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        account: &mut Account,
+        job: u64,
+        row: Option<NativeOrder>,
+    ) {
+        let Some(proof) = self.trigger_proofs.get_mut(&job) else {
+            return;
+        };
+        let cancelled = self.jobs.get(&job).is_some_and(|job| job.cancelled);
+        let client = proof.acknowledged.kind.moved_stop().unwrap_or_default();
+        let refused = matches!(account.moved_stops.get(client), Some(Some(_)));
+        let result = match row {
+            // The user's own cancel meanwhile is followed, not undone. A refusal the stream
+            // already showed needs no read: `complete` puts it in place of this answer.
+            _ if cancelled || refused => Ok(vec![proof.id.clone()]),
+            Some(mut row) if row.status == "CLOSED" => match closed_unplaced(&row) {
+                Some(error) => {
+                    // Applied now, so the same row from the stream later says nothing twice.
+                    row.client_id = client.to_owned();
+                    account.apply_order(cx, row);
+                    Err(error)
+                }
+                None => Ok(vec![proof.id.clone()]),
+            },
+            Some(_) if proof.polls > 1 => Ok(vec![proof.id.clone()]),
+            None if proof.polls >= TRIGGER_PROOF_POLLS => Err(unread_stop()),
+            _ => {
+                proof.retry = Some(cx.set_timer(1_000.));
+                return;
+            }
+        };
+        self.settle_trigger(cx, account, job, result);
+    }
+    fn prove_trigger(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        account: &mut Account,
+        request: Request,
+        id: String,
+    ) {
+        let job = request.job;
+        let expires = cx.set_timer(TRIGGER_PROOF_MS);
+        self.trigger_proofs.insert(
+            job,
+            TriggerProof {
+                acknowledged: request,
+                id,
+                expires,
+                retry: None,
+                polls: 0,
+            },
+        );
+        self.poll_trigger(cx, account, job);
+    }
     fn settle_trigger(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1424,7 +1499,7 @@ impl Trading {
         let rejected = result
             .as_ref()
             .is_err_and(|error| error.outcome == Some(Outcome::Rejected));
-        self.complete(cx, account, proof.amend, result, rejected);
+        self.complete(cx, account, proof.acknowledged, result, rejected);
     }
     pub(crate) fn on_timer(
         &mut self,
@@ -1438,7 +1513,11 @@ impl Trading {
             .find(|(_, proof)| proof.expires == timer || proof.retry == Some(timer))
         {
             if proof.expires == timer {
-                self.settle_trigger(cx, account, job, Err(unconfirmed_trigger()));
+                let error = match proof.acknowledged.kind {
+                    Kind::Place { .. } => unread_stop(),
+                    _ => unconfirmed_trigger(),
+                };
+                self.settle_trigger(cx, account, job, Err(error));
             } else {
                 proof.retry = None;
                 self.poll_trigger(cx, account, job);
@@ -1526,7 +1605,10 @@ impl Trading {
             return;
         }
         if let Kind::Place {
-            expected, batch, ..
+            expected,
+            batch,
+            leg,
+            ..
         } = &request.kind
         {
             let result = crate::success(response)
@@ -1549,6 +1631,17 @@ impl Trading {
                 Ok(PlacementResult { ids, error: None }) => Ok(ids),
                 Err(error) => Err(error),
             };
+            if matches!(leg, Some(STOP_REPLACEMENT | STOP_RESTORE))
+                && let Ok([id]) = result.as_deref()
+                && self
+                    .jobs
+                    .get(&request.job)
+                    .is_some_and(|job| !job.cancelled)
+            {
+                let id = id.clone();
+                self.prove_trigger(cx, account, request, id);
+                return;
+            }
             self.complete(cx, account, request, result, false);
             return;
         }
@@ -1568,7 +1661,13 @@ impl Trading {
                 }
             }
             Kind::Cancel { ids, .. } if ids.len() == 2 => {
-                decode_cancels(response.body, ids).map(|()| Vec::new())
+                let closed = decode_cancels(response.body, ids)?;
+                if let Some(job) = self.jobs.get(&request.job) {
+                    for id in &closed {
+                        cx.cancel_found_gone(job.command, id, None);
+                    }
+                }
+                Ok(Vec::new())
             }
             Kind::Leverage {
                 symbol, leverage, ..
@@ -1583,6 +1682,9 @@ impl Trading {
             _ => Ok(Vec::new()),
         });
         let result = if already_gone {
+            if let (Kind::Cancel { ids, .. }, Some(job)) = (kind, self.jobs.get(&request.job)) {
+                cx.cancel_found_gone(job.command, &ids[0], None);
+            }
             Ok(Vec::new())
         } else {
             result.map_err(|error| match crate::success(response) {
@@ -1591,21 +1693,11 @@ impl Trading {
             })
         };
         if result.is_ok()
-            && let Kind::Amend { target, .. } = &request.kind
+            && let Kind::Amend { target, id, .. } = &request.kind
         {
             if target.is_trigger() {
-                let job = request.job;
-                let expires = cx.set_timer(TRIGGER_PROOF_MS);
-                self.trigger_proofs.insert(
-                    job,
-                    TriggerProof {
-                        amend: request,
-                        expires,
-                        retry: None,
-                        polls: 0,
-                    },
-                );
-                self.poll_trigger(cx, account, job);
+                let id = id.clone();
+                self.prove_trigger(cx, account, request, id);
                 return;
             }
             account.amend_ack(cx, response.body);
@@ -1698,6 +1790,11 @@ impl Trading {
             self.amend_locks.remove(id);
             account.finish_amend(id, cx.now, rejected);
         }
+        // A refusal Paradex showed beats a lost answer, a failed read and a read that lags.
+        let refusal = (request.kind.moved_stop())
+            .and_then(|client| account.moved_stops.remove(client))
+            .flatten();
+        let result = refusal.map_or(result, Err);
         let Some(job) = self.jobs.get_mut(&request.job) else {
             return;
         };
@@ -1736,8 +1833,11 @@ impl Trading {
                             },
                         });
                     } else {
+                        let reason = (job.errors.last())
+                            .filter(|error| !error.message.is_empty())
+                            .map_or_else(String::new, |error| format!(" ({})", error.message));
                         let mut error = VenueError::new(format!(
-                            "Your {symbol} stop is unchanged: its replacement was refused, so the old stop was put back as a new order"
+                            "Your {symbol} stop is unchanged: its replacement was refused{reason}, so the old stop was put back as a new order"
                         ));
                         error.protection = Some(safe_cex_engine::error::Protection::Restored);
                         error.presents = true;
@@ -1886,7 +1986,8 @@ impl Trading {
                     // would double that. Beside an accepted order, this line is the only report.
                     let fails_command =
                         leg.is_none() && job.results.is_empty() && job.operations.is_empty();
-                    let level = if fails_command {
+                    let moved = matches!(leg, Some(STOP_REPLACEMENT | STOP_RESTORE));
+                    let level = if fails_command || moved {
                         Level::Warn
                     } else {
                         Level::Error
@@ -2159,6 +2260,27 @@ fn editable_trigger(kind: &str) -> bool {
 fn unconfirmed_trigger() -> VenueError {
     unproven("Paradex accepted the change, but the order could not be read back")
 }
+fn unread_stop() -> VenueError {
+    unproven("Paradex accepted it, but it could not be read back")
+}
+/// A stop Paradex accepted and then closed itself, untouched: it never protected anything.
+pub(crate) fn closed_unplaced(row: &NativeOrder) -> Option<VenueError> {
+    if matches!(row.cancel_reason.as_str(), "" | "USER_CANCELED")
+        || !same_quantity(&row.remaining_size, &row.size)
+    {
+        return None;
+    }
+    let cause = match row.cancel_reason.as_str() {
+        "INVALID_TPSL_TRIGGER_PRICE" => "its price is already past the market".to_owned(),
+        "REDUCE_ONLY_WILL_INCREASE" => "its size is above your position".to_owned(),
+        reason => format!("Paradex closed it ({reason})"),
+    };
+    Some(
+        VenueError::new(cause)
+            .kind(ErrorKind::Rejected)
+            .outcome(Outcome::Rejected),
+    )
+}
 fn unchanged_trigger(row: &NativeOrder) -> VenueError {
     let mut error = VenueError::new(format!(
         "Paradex didn’t apply your {} stop or take profit change, so the old one at {} is still open. Check that the new price is not past the market and the size is not above your position",
@@ -2245,6 +2367,7 @@ fn replace_trigger(
         kind: order.kind,
         filled: order.filled,
         trigger: trigger_price.ok_or("Paradex stop replacement has no trigger")?,
+        reduces: order.reduce_only.then_some(opts.amount),
     };
     guard
         .validate(account, cx.store, cx.now)
@@ -2341,6 +2464,27 @@ fn restore_operation(
         },
     })
 }
+fn positive_decimal(text: &str) -> Option<(&str, &str)> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    if whole.is_empty()
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let value = (
+        whole.trim_start_matches('0'),
+        fraction.trim_end_matches('0'),
+    );
+    (!value.0.is_empty() || !value.1.is_empty()).then_some(value)
+}
+fn same_quantity(a: &str, b: &str) -> bool {
+    positive_decimal(a)
+        .zip(positive_decimal(b))
+        .is_some_and(|(a, b)| a == b)
+}
 fn cancel_proven(body: &str, original: &NativeOrder) -> bool {
     #[derive(Deserialize)]
     struct Page {
@@ -2352,27 +2496,6 @@ fn cancel_proven(body: &str, original: &NativeOrder) -> bool {
     let mut targets = page.results.iter().filter(|row| row.id == original.id);
     let Some(row) = targets.next() else {
         return false;
-    };
-    fn positive_decimal(text: &str) -> Option<(&str, &str)> {
-        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
-        if whole.is_empty()
-            || !whole
-                .bytes()
-                .chain(fraction.bytes())
-                .all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        let value = (
-            whole.trim_start_matches('0'),
-            fraction.trim_end_matches('0'),
-        );
-        (!value.0.is_empty() || !value.1.is_empty()).then_some(value)
-    }
-    let same_quantity = |a: &str, b: &str| {
-        positive_decimal(a)
-            .zip(positive_decimal(b))
-            .is_some_and(|(a, b)| a == b)
     };
     targets.next().is_none()
         && row.market == original.market
@@ -2413,6 +2536,8 @@ pub(crate) struct StopGuard {
     filled: f64,
     /// The replacement's rounded native trigger.
     trigger: f64,
+    /// The replacement's size, when it may only reduce the position.
+    reduces: Option<f64>,
 }
 impl StopGuard {
     /// The original is unchanged and the replacement trigger is on the safe side
@@ -2436,6 +2561,25 @@ impl StopGuard {
         }) {
             return Err(refused(Some(format!(
                 "{}: the original order changed before cancellation",
+                unchanged()
+            ))));
+        }
+        // Paradex accepts a stop larger than the position, then closes it.
+        let closes = if self.side == OrderSide::Sell {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        let above = self.reduces.is_some_and(|size| {
+            (store.positions().iter()).any(|position| {
+                position.symbol == self.symbol
+                    && position.side == closes
+                    && size > position.contracts
+            })
+        });
+        if above {
+            return Err(refused(Some(format!(
+                "{}: its size is above your position",
                 unchanged()
             ))));
         }
@@ -2714,7 +2858,8 @@ fn decode_placement(
         error,
     })
 }
-fn decode_cancels(body: &str, ids: &[String]) -> Result<(), String> {
+/// Every id must be answered; returns those Paradex says had already closed.
+fn decode_cancels(body: &str, ids: &[String]) -> Result<Vec<String>, String> {
     #[derive(Deserialize)]
     struct Row {
         id: Option<String>,
@@ -2727,8 +2872,12 @@ fn decode_cancels(body: &str, ids: &[String]) -> Result<(), String> {
     let batch: Batch =
         serde_json::from_str(body).map_err(|_| "invalid Paradex cancellation response")?;
     let mut seen = HashSet::new();
+    let mut closed = Vec::new();
     for row in batch.results {
         let id = row.id.ok_or("uncorrelated Paradex cancellation result")?;
+        if row.status == "ALREADY_CLOSED" {
+            closed.push(id.clone());
+        }
         if !ids.contains(&id)
             || !seen.insert(id)
             || !matches!(
@@ -2742,7 +2891,45 @@ fn decode_cancels(body: &str, ids: &[String]) -> Result<(), String> {
     if seen.len() != ids.len() {
         return Err("Paradex batch cancellation missing IDs".into());
     }
-    Ok(())
+    Ok(closed)
+}
+/// The closed orders a gone order is looked up in: `GET /orders/{id}` answers open ones only.
+pub(crate) fn closed_order_path(cx: &Cx<'_, Pending>, read: &GoneRead) -> String {
+    let mut path = String::from("/orders-history?status=CLOSED&page_size=100");
+    if let Some(market) = cx.store.market(&read.symbol) {
+        path.push_str(&format!("&market={}", encode(&market.id)));
+    }
+    let client = (read.order.as_ref()).and_then(|order| order.client_order_id.as_deref());
+    if let Some(client) = client.filter(|client| !client.is_empty()) {
+        path.push_str(&format!("&client_id={}", encode(client)));
+    }
+    path
+}
+/// How the order ended by its own closed row (TEAL-1262). Only a cancel gives a reason, so a
+/// row with neither a reason nor a full fill proves nothing.
+pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
+    #[derive(Deserialize)]
+    struct Row {
+        id: String,
+        status: String,
+        size: String,
+        remaining_size: String,
+        #[serde(default)]
+        cancel_reason: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Page {
+        results: Vec<Row>,
+    }
+    let page = serde_json::from_str::<Page>(body).ok()?;
+    let row = (page.results.iter()).find(|row| row.id == id && row.status == "CLOSED")?;
+    let size = row.size.parse::<f64>().ok().filter(|size| *size > 0.)?;
+    let left = (row.remaining_size.parse::<f64>().ok()).filter(|left| *left >= 0.)?;
+    match row.cancel_reason.as_deref().unwrap_or_default() {
+        "" if left == 0. => Some(OrderEnd::filled(size, size)),
+        reason if !reason.is_empty() && left > 0. => Some(OrderEnd::Cancelled),
+        _ => None,
+    }
 }
 
 /// Refused before any request was sent.
@@ -2852,7 +3039,7 @@ mod tests {
     #[test]
     fn cancel_results_require_every_exact_id_and_successful_status() {
         let ids = vec!["first".into(), "second".into()];
-        assert!(decode_cancels(r#"{"results":[{"id":"second","status":"ALREADY_CLOSED"},{"id":"first","status":"QUEUED_FOR_CANCELLATION"}]}"#, &ids).is_ok());
+        assert!(decode_cancels(r#"{"results":[{"id":"second","status":"ALREADY_CLOSED"},{"id":"first","status":"QUEUED_FOR_CANCELLATION"}]}"#, &ids).is_ok_and(|closed| closed == ["second"]));
         for body in [
             r#"{"results":[{"id":"first","status":"QUEUED_FOR_CANCELLATION"}]}"#,
             r#"{"results":[{"id":"first","status":"NOT_FOUND"},{"id":"second","status":"ALREADY_CLOSED"}]}"#,

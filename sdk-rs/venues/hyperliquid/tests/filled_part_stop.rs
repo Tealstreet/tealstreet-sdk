@@ -1,7 +1,7 @@
 //! TEAL-1267: Hyperliquid cancels the attached stop with a part-filled entry, so a cancel gives the
 //! filled part a stop of its own first, and is sent only once a list shows it.
 mod support;
-use safe_cex_engine::error::CANCEL_HELD;
+use safe_cex_engine::error::{CANCEL_HELD, ErrorCause};
 use safe_cex_engine::{
     Action, Command, Engine, Event, HttpRequest, Notice, Outcome, SocketId, VenueError,
 };
@@ -13,6 +13,7 @@ const TRADERS: &str = "0x11111111111111111111111111111111";
 const TAGGED: &str = "0x74736173aaaaaaaaaaaaaaaaaaaaaaaa";
 const CANCELLED: &str =
     r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#;
+const GONE: &str = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled. asset=0"}]}}}"#;
 const RESTING: &str =
     r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":50}}]}}}"#;
 
@@ -557,9 +558,7 @@ fn auto_stop_loss_keeps_its_own_whole_stop_and_owns_a_stop_made_from_its_own() {
 fn an_entry_that_fills_whole_meanwhile_keeps_only_its_own_stop() {
     let mut run = started();
     let cancel = run.covered(&part(&legs()));
-    let gone = json!({"status":"ok","response":{"type":"cancel","data":{"statuses":[
-        {"error":"Order was never placed, already canceled, or filled. asset=0"}]}}});
-    let actions = run.answer(&cancel, &gone.to_string());
+    let actions = run.answer(&cancel, GONE);
     let last = read(&actions, "orderStatus").unwrap();
     let actions = run.answer(&last, &ended("filled", "0"));
     let orders = read(&actions, "frontendOpenOrders").expect("its own stop is looked for");
@@ -567,7 +566,79 @@ fn an_entry_that_fills_whole_meanwhile_keeps_only_its_own_stop() {
     let actions = run.answer(&orders, &rows.to_string());
     let sent = writes(&actions);
     assert_eq!(cancelled_ids(&sent[0]), [50]);
-    assert!(done(&run.answer(&sent[0], CANCELLED)));
+    // Its stops are in order, but the entry filled: it is never reported cancelled (TEAL-1262).
+    let actions = run.answer(&sent[0], CANCELLED);
+    assert!(!done(&actions));
+    let error = failure(&actions).expect("a filled order is not cancelled");
+    let text = "had already filled (3 of 3) before the cancel";
+    assert!(error.message.contains(text), "{}", error.message);
+    assert!(!error.message.contains(CANCEL_HELD), "{}", error.message);
+}
+
+#[test]
+fn an_unread_end_of_a_gone_entry_is_not_reported_cancelled() {
+    let mut run = started();
+    let cancel = run.covered(&part(&legs()));
+    let actions = run.answer(&cancel, GONE);
+    assert!(read(&actions, "orderStatus").is_some());
+    let actions = run.later(8_000.);
+    assert!(!done(&actions));
+    let error = failure(&actions).expect("nothing proves it was cancelled");
+    let text = "whether it filled is not confirmed yet";
+    assert!(error.message.contains(text), "{}", error.message);
+    let told = said(&actions);
+    assert!(told.contains("separate stop at 80"), "{told}");
+    assert!(!told.contains("was cancelled"), "{told}");
+}
+
+/// An entry that needed no stop of its own is cancelled last, so its end is read as any other's.
+#[test]
+fn an_unfilled_entry_that_fills_before_its_cancel_is_order_gone() {
+    let mut run = started();
+    let actions = run.cancel(&["9"]);
+    let rows = [entry(9, "3", &legs()), stop(10, "80", "3", TRADERS)];
+    let actions = run.judge(&actions, &rows, "2");
+    let actions = run.answer(&writes(&actions)[0], GONE);
+    assert!(!done(&actions));
+    let last = read(&actions, "orderStatus").expect("its final status is read");
+    let actions = run.answer(&last, &ended("filled", "0"));
+    let error = failure(&actions).expect("a filled order is not cancelled");
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.cause_code, Some(ErrorCause::OrderGone));
+}
+
+/// The plan still has an entry to protect, so the gone order is told as unproven, never cancelled.
+#[test]
+fn a_gone_order_beside_a_protected_entry_is_told_and_the_entry_is_still_cancelled() {
+    let mut run = Run::new(&[
+        entry(9, "3", &legs()),
+        stop(10, "80", "3", TRADERS),
+        json!({"coin":"ETH","oid":20,"side":"B","limitPx":"150","origSz":"1","sz":"1",
+            "reduceOnly":false,"orderType":"Limit","tif":"Gtc","children":[]}),
+    ]);
+    let actions = run.cancel(&["9", "20"]);
+    let first = writes(&actions);
+    assert_eq!(cancelled_ids(&first[0]), [20]);
+    let actions = run.answer(&first[0], GONE);
+    let actions = run.judge(&actions, &part(&legs()), "2");
+    let (place, cloid) = run.separate(&actions, "1");
+    run.answer(&place, RESTING);
+    let shown = run.show(&stop(50, "80", "1", &cloid));
+    let cancel = writes(&shown);
+    assert_eq!(cancelled_ids(&cancel[0]), [9]);
+    let actions = run.answer(&cancel[0], CANCELLED);
+    let last = read(&actions, "orderStatus").unwrap();
+    let actions = run.answer(&last, &ended("canceled", "2"));
+    assert!(!done(&actions));
+    let error = failure(&actions).expect("the gone order is told");
+    for text in [
+        "Cancelled: BTC-PERP buy at 99.",
+        "Your ETH-PERP order was already closed",
+        "Check your fills",
+    ] {
+        assert!(error.message.contains(text), "{}", error.message);
+    }
+    assert!(!error.message.contains(CANCEL_HELD), "{}", error.message);
 }
 
 #[test]

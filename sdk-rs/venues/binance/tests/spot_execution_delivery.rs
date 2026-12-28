@@ -110,7 +110,8 @@ fn cancel(h: &mut Harness, filled: &str, status: &str) {
     let request = h.take("/api/v3/order?");
     assert_eq!(request.method, Method::Delete);
     h.reply(request.id, 200, "", &ack(filled, status));
-    assert!(h.result(71).unwrap().is_ok());
+    // A row that says it filled was not cancelled (TEAL-1262).
+    assert_eq!(h.result(71).unwrap().is_ok(), status != "FILLED");
 }
 
 #[test]

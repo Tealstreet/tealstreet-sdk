@@ -11,6 +11,7 @@ import { OrderStopScope } from '../generated/OrderStopScope';
 import { OrderStopTriggerType } from '../generated/OrderStopTriggerType';
 import { OrderTimeInForce } from '../generated/OrderTimeInForce';
 import { OrderType } from '../generated/OrderType';
+import { PositionSide } from '../generated/PositionSide';
 
 const statuses = {
   open: OrderStatus.Open,
@@ -29,6 +30,7 @@ const types = {
   trailing_stop_market: OrderType.TrailingStopLoss,
 };
 const sides = { buy: OrderSide.Buy, sell: OrderSide.Sell };
+const legs = { long: PositionSide.Long, short: PositionSide.Short };
 const times = {
   GoodTillCancel: OrderTimeInForce.GoodTillCancel,
   ImmediateOrCancel: OrderTimeInForce.ImmediateOrCancel,
@@ -125,6 +127,7 @@ function readOrder(table: OrderTable, i: number, markets: readonly Market[], tex
   const clientOrderId = text ? text.clientOrderId : table.clientOrderId(i);
   const parentId = text ? text.parentId : table.parentId(i);
   const trigger = enums.triggerType === undefined ? undefined : triggers[enums.triggerType];
+  const leg = table.positionSide?.(i);
   const tp = table.tpTriggerType?.(i);
   const sl = table.slTriggerType?.(i);
   const takeProfit = optional(table.takeProfit[i]);
@@ -141,6 +144,7 @@ function readOrder(table: OrderTable, i: number, markets: readonly Market[], tex
     remaining: table.remaining[i],
     reduceOnly: enums.reduceOnly,
     lastUpdate: table.lastUpdate[i],
+    ...(leg !== undefined && { positionSide: legs[leg] }),
     ...(enums.close !== undefined && { close: enums.close }),
     ...(clientOrderId !== undefined && { clientOrderId }),
     ...(parentId !== undefined && { parentId }),
