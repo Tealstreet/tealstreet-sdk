@@ -94,7 +94,8 @@ Hosted `callMethod:done` errors already forward the engine error with roles, so 
 those frames must stay lenient: an unknown `role` drops only itself, never the leg or list.
 
 `PlaceOrderOpts.attachedStopScope` (`'position' | 'order'`, TEAL-644) asks for an entry's attached
-stop to cover the whole position or only that order. Only Bybit linear/inverse acts on it; every other
+stop to cover the whole position or only that order. Bybit linear/inverse acts on it. On a standalone
+Hyperliquid stop, `order` keeps the size as sent instead of covering the whole position. Every other
 venue ignores it, and absent keeps each venue's default. DELEGATED placements accept it.
 
 `Market.reduceOnlyMarket` (TEAL-477) is required in Rust and optional in TypeScript, so

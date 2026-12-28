@@ -31,6 +31,8 @@ import {
 import {
   attachedStopHeldBy,
   attachesStopOnResting,
+  entryStopRefusedOn,
+  marketEntryStopLimit,
   placesRealStopWhileFlat,
 } from '../../../../packages/script-api-core/src/order/enforcedRiskPlannedStopVenues';
 import {
@@ -324,9 +326,32 @@ export const LEAF_FAMILIES: Record<string, Family> = {
   },
   venues: {
     cases: 400,
-    input: (rng) => ({ venue: rng.pick(VENUES), conditional: rng.chance(0.5), label: rng.pick(['Bybit', 'X']) }),
-    run: ({ venue, conditional, label }: { venue: string; conditional: boolean; label: string }) => {
+    input: (rng) => ({
+      venue: rng.pick(VENUES),
+      conditional: rng.chance(0.5),
+      label: rng.pick(['Bybit', 'X']),
+      symbol: rng.pick(['BTCUSDT', 'BIT-29JAN27-CDE', 'BTC-PERP-INTX', 'BTC_USDC-PERPETUAL', 'BTC-PERP-INTX-X']),
+      maximum: rng.pick([0, 100]),
+    }),
+    run: ({
+      venue,
+      conditional,
+      label,
+      symbol,
+      maximum,
+    }: {
+      venue: string;
+      conditional: boolean;
+      label: string;
+      symbol: string;
+      maximum: number;
+    }) => {
       const support = autoStopVenueSupport(venue);
+      const market = {
+        id: symbol,
+        symbol,
+        limits: { amount: { min: 1, max: maximum }, leverage: { min: 1, max: 10 } },
+      };
       return {
         support,
         placesBeforeCancel: autoStopPlacesBeforeCancel(venue),
@@ -334,6 +359,8 @@ export const LEAF_FAMILIES: Record<string, Family> = {
         messageInfo: autoStopUnavailableMessageInfo(label, support) ?? null,
         attachesStopOnResting: attachesStopOnResting(venue, conditional),
         attachedStopHeldBy: attachedStopHeldBy(venue) ?? null,
+        entryStopRefused: entryStopRefusedOn(venue, market),
+        marketEntryStopLimit: marketEntryStopLimit(venue, market),
         realStopWhileFlat: placesRealStopWhileFlat(venue),
       };
     },

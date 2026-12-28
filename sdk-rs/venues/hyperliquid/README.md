@@ -15,6 +15,8 @@ can still proceed to replacement.
 
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486), like the frontend's own position TP/SL frames.
+A sized reduce-only stop at least as large as the position goes out as one too, unless it
+says `attachedStopScope: "order"`, which keeps its size.
 
 A cancel-then-replace amend's replacement and its put-back are placements: their
 legs and journal rows classify as `Place`, so HL's documented place refusals
@@ -38,6 +40,20 @@ continues to the replacement unfenced (TEAL-58), but HL cannot say whether the
 order filled. The amend's cancel row is `notSent` (rejected, HL's text), never an
 applied cancel. A failed replacement says the original "was already closed (filled or
 cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
+
+**A sent leverage or margin change holds only the orders that could open its coin**
+(`trading/setting_slot.rs`, TEAL-1338). Once sent it leaves the queue's one active place and waits
+beside it. Other coins, closes, reduce-only orders, cancels, stops and targets go out at once; before,
+all of them waited up to 20 s for its answer. An order that may open or grow a position in the same
+coin, or an amend of one, waits for every change asked for before it. A confirmed change lets it go,
+and so does a proven refusal, since the old setting is then still in force. A change that ends Unknown
+(20 s, or a 5xx) ends it `NotSent`: nobody knows which setting it would have opened with. An order sent
+after that goes out. One change is out at a time, none is ever resent, and a late answer finds no job.
+HL takes leverage and margin mode in one action, so sending one needs the other known. After an Unknown
+change the engine reads the coin's settings back (`activeAssetData`), a frame-fed page too, which also
+asks its source. Until that read lands, an engine that reads its own account refuses the coin's next
+change. A page refuses only the other kind, however long it takes, because it may have no address to
+read with; setting the unknown one again ends that. A proven refusal leaves a page as it was before.
 
 **A plain cancel never reports "cancelled" for an order that filled** (`trading/cancel_check.rs`,
 TEAL-1262). For the same answer it reads each such order's final `orderStatus` (a fence read,
@@ -319,7 +335,9 @@ by cloid. Every check is keyed by oid, and a client-ID lookup is answered from t
 held successor. The answer also carries `attached`: the TP/SL orders last listed under
 that entry's `children`, each with its ID, client ID, trigger price and size. A waiting stop
 has no row of its own and its client ID is minted here, so this is how an algo finds it. It
-says the stop was placed, not that it is still there. HL also accepts a cloid already on a live order, which would leave
+says the stop was placed, not that it is still there. Until a list has shown it, the answer
+carries `attachedStopClientId` instead: the ID minted for the stop sent with that entry, which
+does not say HL took it, only what to look up. HL also accepts a cloid already on a live order, which would leave
 two live orders sharing it. So a caller client ID is held, account-wide, by a stored
 order or by the record of a sent placement, and a placement carrying a held or
 queued cloid is refused `notSent` (TEAL-48). The check runs when the placement is
@@ -391,7 +409,8 @@ the gap between cancel and place. A tick-size refusal now leaves the order intac
 and the client ID stays with the order. It does not protect against every
 placement refusal (TEAL-246):
 
-- **$10 minimum value.** Every amend (modify or cancel-then-replace) is refused
+- **$10 minimum value.** Every amend (modify or cancel-then-replace) of an order that is not a
+  reduce-only stop or take profit (see "Small stops and take profits") is refused
   `notSent` when its remaining size at the new price is worth under $10. A limit is
   valued at its wire price, after the five-significant-figure and decimal rounding,
   because that is the price HL checks: on a market with five size decimals, 0.11 at
@@ -642,3 +661,47 @@ or adds to a position, so it is edited with or without one (TEALSTREET-NEXT-DZG)
 replacement is refused after the cancel, it reads as a replaced order's loss with no
 protection claim, unless it also closes an open position.
 The frame-fed entry-linkage proof remains the earlier guard in both cases.
+
+## Small stops and take profits (TEAL-1298)
+
+Measured live 2026-12-27: Hyperliquid accepts a stop or take profit worth under $10, attached or
+separate, and refuses it only when it fires (`minTradeNtlRejected`). The position stays open.
+
+- `trading/small_stop.rs` refuses it `notSent`, for the whole command, when it is worth under $10 at its
+  trigger price and closes only part of the position. The position counts together with the market orders
+  and the adding limits in the same command. A move that would land there is refused before the cancel, so the old stop stays.
+- `mark_whole` decides once, when the command arrives, whether a reduce-only stop closes the whole
+  position, and takes its size away if so. The check and the wire (`s: "0"`, `positionTpsl`) both read
+  that. Market orders in the command count as filled whether or not the fill was seen; limits do not,
+  so a limit that closes the rest never makes a smaller stop whole.
+- A stop with `attachedStopScope: "order"` keeps its size, so it never counts as whole: under $10 it is
+  refused even when it covers everything open. On an entry the scope changes nothing.
+- While the position list is incomplete or stale a new stop is not refused, but a move of a sized one
+  under $10 is: it keeps the old stop. A whole-position stop still moves, and so does Auto SL's own when it
+  gets no looser and no smaller.
+- Auto SL's own stops (cloid prefix `0x74736173`) are otherwise never refused by this check, on their own or on
+  the entry whose client ID carries that prefix. The entry's take profit is still checked.
+- A resting stop or take profit that the venue refuses as it fires raises `child_leg.failed` with
+  `fired: true`, `orderType`, `reduceOnly` and, for a value refusal, `minimumValue` (`MIN_ORDER_VALUE`), so
+  hosts need no minimum of their own. The message gives the reason in plain words; `status` keeps
+  Hyperliquid's own. Only a reduce-only one says the position may still be open; any other is called a
+  stop entry. The stream's row names no trigger and `triggered` arrives in the same frame, so the stored
+  order says what it was. `reduceOnlyRejected` (the position was already closed) stays silent.
+
+## New orders under $10
+
+Hyperliquid refuses a new order worth under $10. `trading/small_order.rs` refuses it first, `notSent`,
+and names a size that works. Rounding to the size step alone can put a $10 order there. This check is
+Rust-only: `packages/safe-cex` has no Hyperliquid order placement of its own.
+
+- An order that crosses the book is valued at the market, not at its limit. Live 2026-12-28 on BTC, sent
+  as limits 5% through the market: a sell worth $10.18 at the mark and $9.67 at its limit filled; a buy
+  worth $9.70 at the mark and $10.18 at its limit was refused.
+- So a market order counts at the market price, a sell limit at the higher of its own and the market
+  price, and a buy limit at its own. Which market price HL reads is not published: the highest of mark,
+  last, mid and oracle decides, and the size named is enough at the lowest.
+- A stop entry (a trigger that is not reduce-only) counts at its trigger price, when placed and when
+  edited alike.
+- Left to HL: reduce-only orders, an order that could close a position (`small_stop::may_close`, which
+  also covers a position list that is incomplete or stale), spot, and a batch with one order HL may take.
+- An entry that passes can still be refused by the small-stop check above for the stop sent with it.

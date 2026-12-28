@@ -657,6 +657,10 @@ impl Venue for Derive {
             safe_cex_engine::AddressSetupSlots::Primary
         }
     }
+    /// One request cancels one order, so the engine sends each as its own part.
+    fn splits_cancels() -> bool {
+        true
+    }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true

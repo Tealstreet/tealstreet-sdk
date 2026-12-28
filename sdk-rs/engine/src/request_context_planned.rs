@@ -408,6 +408,15 @@ impl ContextRegistry {
         Ok(body)
     }
 
+    #[cfg(feature = "serial-plans")]
+    pub(in crate::engine) fn validate_plan_owner(
+        &self,
+        handle: &Plan,
+        now: f64,
+    ) -> Result<(), Error> {
+        self.validate_plan(handle, now).map(drop)
+    }
+
     /// A row-attributed adoption target's policy, only while none of its
     /// calls has been issued: adopted rows must all be in its first write.
     #[cfg(feature = "serial-plans")]

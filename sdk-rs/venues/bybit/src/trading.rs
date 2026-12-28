@@ -13,6 +13,7 @@ mod partial;
 use crate::sign::Body;
 use crate::wire::*;
 use crate::{BybitLinear, Category, Pending};
+use safe_cex_engine::cancel_split::CancelGroup;
 use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::model::{
     AttachedStopScope, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus,
@@ -535,8 +536,7 @@ impl BybitLinear {
                 .iter()
                 .map(|id| {
                     cx.store
-                        .order(id)
-                        .or_else(|| cx.store.lost_order(id))
+                        .last_known_order(id)
                         .cloned()
                         .ok_or_else(|| unreconciled_cancel(cx.store, id))
                 })
@@ -550,16 +550,10 @@ impl BybitLinear {
                 orders, own_orders, ..
             } => orders
                 .iter()
-                .map(|named| {
-                    match cx
-                        .store
-                        .order(&named.id)
-                        .or_else(|| cx.store.lost_order(&named.id))
-                    {
-                        Some(order) => Ok(order.clone()),
-                        None if *own_orders => Ok(named.limit_stand_in()),
-                        None => Err(unreconciled_cancel(cx.store, &named.id)),
-                    }
+                .map(|named| match cx.store.last_known_order(&named.id) {
+                    Some(order) => Ok(order.clone()),
+                    None if *own_orders => Ok(named.limit_stand_in()),
+                    None => Err(unreconciled_cancel(cx.store, &named.id)),
                 })
                 .collect::<Result<Vec<Order>, String>>()
                 .map(|orders| self.plan_cancel(&orders))
@@ -1784,6 +1778,18 @@ fn spot_order_filter(kind: OrderType) -> &'static str {
 /// Cancel by id, ten per batch; attached TP/SL rows are not venue orders
 /// and go with their parent.
 impl BybitLinear {
+    /// Which cancels one Bybit request can hold: a batch of one category, else one order.
+    pub(crate) fn shared_cancel(&self, order: &Order) -> CancelGroup {
+        // An attached leg is cancelled by amending its parent.
+        if !self.paths.batch_orders || is_virtual(&order.id) {
+            return CancelGroup::ALONE;
+        }
+        CancelGroup {
+            key: self.category_for(&order.symbol) as u8 + 1,
+            max: CANCEL_BATCH_LIMIT,
+        }
+    }
+
     fn plan_cancel(&self, orders: &[Order]) -> Job {
         let mut job = Job::default();
         let real: Vec<&Order> = orders.iter().filter(|o| !is_virtual(&o.id)).collect();

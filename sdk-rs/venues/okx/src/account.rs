@@ -1597,12 +1597,12 @@ impl Okx {
                 .cloned(),
         );
         // Clean pushes that overtook this read are merged above, so a proven list stays proven.
-        let kept = cx.store.positions_complete();
-        let whole = !rejected && join.unlisted.is_empty();
+        let kept = !self.positions_prove_nothing(cx);
         let proven = kept || self.account.positions_heard == join.positions_heard;
         cx.store.set_positions(positions);
-        cx.store.reconcile_positions(whole && proven);
-        if !proven {
+        cx.store
+            .reconcile_positions_except(!rejected && proven, &join.unlisted);
+        if !proven || cx.store.positions_outlisted() {
             self.reread_positions(cx);
         }
         if self.account.balance_version <= join.balance_version {
@@ -1655,8 +1655,13 @@ impl Okx {
         }
     }
 
+    /// The list says nothing of absence, not even for the listed markets.
+    fn positions_prove_nothing(&self, cx: &Cx<'_, Pending>) -> bool {
+        !cx.store.positions_complete() && cx.store.positions_complete_except().is_empty()
+    }
+
     /// Until a list lands with no position frame meanwhile, a missing row proves nothing (TEAL-1258).
-    fn reread_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+    pub(crate) fn reread_positions(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.positions_reread.is_none() && !cx.frame_fed() {
             self.account.positions_reread = Some(cx.set_timer(POSITIONS_REREAD_MS));
         }
@@ -2044,7 +2049,7 @@ impl Okx {
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
         if self.account.positions_reread == Some(timer) {
             self.account.positions_reread = None;
-            if !cx.store.positions_complete() {
+            if cx.store.loaded().positions && self.positions_prove_nothing(cx) {
                 self.reconcile(cx, false);
             }
             return true;
@@ -2767,6 +2772,7 @@ impl Okx {
                 let mut valid = false;
                 let mut unread = false;
                 let mut named = HashSet::new();
+                let missing = cx.store.positions_complete_except().to_vec();
                 let readable = serde_json::from_str::<Vec<PositionRow<'_>>>(data.get())
                     .is_err()
                     .then(|| readable_rows(data.get()))
@@ -2793,6 +2799,10 @@ impl Okx {
                             cx.store.upsert_position(p);
                         } else if cx.store.market_by_id(row.inst_id).is_some() {
                             unread = true;
+                        } else if missing.iter().any(|name| **name == *row.inst_id) {
+                            // The list already misses it: only its end needs a new one.
+                            let size = row.pos.parse::<f64>();
+                            unread |= !size.is_ok_and(|size| size.is_finite() && size != 0.0);
                         } else if row.pos.parse::<f64>().ok() != Some(0.0) {
                             unread = true;
                             cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED,
@@ -3086,20 +3096,9 @@ impl Okx {
             "trigger" => {
                 let trigger = trigger(o.trigger_px_type);
                 let reference = cx.store.ticker(&m.symbol).map_or(0.0, |t| match trigger {
-                    StopTriggerType::MarkPrice => {
-                        if self.marks.contains(&m.id) {
-                            t.mark
-                        } else {
-                            0.0
-                        }
-                    }
-                    StopTriggerType::IndexPrice => {
-                        if self.indexes.contains(&m.id) {
-                            t.index
-                        } else {
-                            0.0
-                        }
-                    }
+                    _ if !self.price_delivered(&m.id, trigger) => 0.0,
+                    StopTriggerType::MarkPrice => t.mark,
+                    StopTriggerType::IndexPrice => t.index,
                     StopTriggerType::LastPrice => t.last,
                 });
                 let price = num::parse(o.trigger_px);

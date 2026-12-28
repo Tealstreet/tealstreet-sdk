@@ -310,6 +310,19 @@ fn reduce_only_abort((code, message): (String, String)) -> VenueError {
     };
     VenueError::reduce_only_refused(message).venue_code(code)
 }
+/// Phemex's code for a market at its open-interest limit (`TE_OI_LIMIT_REDUCE_ONLY`).
+/// https://phemex-docs.github.io/
+const MARKET_FULL: i64 = 11150;
+/// Phemex's answer as the trader reads it: code and words, or a sentence where the
+/// words are only a code name.
+fn refusal_text(code: i64, message: &str) -> String {
+    if code == MARKET_FULL {
+        return format!(
+            "Phemex says this market is full right now and only takes orders that reduce a position ({code})"
+        );
+    }
+    format!("Phemex {code} {message}")
+}
 /// How a failed write ended, which decides when its open orders are read.
 pub(crate) enum Outcome {
     /// The venue proved no order was created; no read is owed.
@@ -2781,15 +2794,14 @@ impl PhemexPerpetuals {
                     resolved = true;
                     refusal_code = Some(NativeCode::Int(code));
                     return Err(format!(
-                        "Your {} {} was not changed: Phemex {} {}",
+                        "Your {} {} was not changed: {}",
                         before.symbol,
                         match before.kind {
                             OrderType::StopLoss => "stop loss",
                             OrderType::TakeProfit => "take profit",
                             _ => "limit order",
                         },
-                        code,
-                        env.msg
+                        refusal_text(code, &env.msg)
                     ));
                 }
                 if matches!(call, Call::Place { .. })
@@ -2808,7 +2820,7 @@ impl PhemexPerpetuals {
                 }
                 // The shown text replaces this one, so the code has to travel by itself.
                 unproven_code = (!resolved).then_some(code);
-                return Err(format!("Phemex {} {}", code, env.msg));
+                return Err(refusal_text(code, &env.msg));
             }
             match &request.call {
                 Call::Place {

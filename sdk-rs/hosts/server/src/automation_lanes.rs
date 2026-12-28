@@ -245,6 +245,13 @@ impl Turn {
         Arc::new(Self { held, ends, limit })
     }
 
+    /// A turn of no account's lane.
+    #[cfg(test)]
+    pub(crate) fn unshared() -> Arc<Self> {
+        let lane = Arc::new(tokio::sync::Mutex::new(()));
+        Self::new(lane.try_lock_owned().unwrap())
+    }
+
     /// When the turn ends whatever is still unanswered.
     pub fn ends(&self) -> tokio::time::Instant {
         self.ends
