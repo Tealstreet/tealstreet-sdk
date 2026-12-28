@@ -762,10 +762,14 @@ merely because its name is registered in Rust.
 
 ## Exchange event listeners
 
-`utils/diagnosticRedaction.ts` makes detached diagnostic copies before console,
-log events, telemetry or retained diagnostic buffers receive them. It shares the
-HTTP diagnostic string policy; live command and market messages stay untouched.
-Its parity fixtures are pinned to the host diagnostic contract at `6fde9450cf`.
+`utils/diagnosticRedaction.ts` only re-exports the policy `service-telemetry` owns
+(`diagnostic-redaction-policy.md` there); never add a second matcher here. It makes
+detached copies before console, log events, telemetry or retained diagnostic buffers
+receive them; live command and market messages stay untouched. Emitter listeners act
+on these copies (order ids, stack frames, field names), so a policy change must keep
+`service-telemetry/src/diagnosticReadability.test.ts` true. Worker `error` ops go through
+`redactWorkerError`: message and options are named parts, because as a pair an
+auth-sounding message would drop its options.
 Structured `ws-diagnostic` events use this same detached redaction boundary before
 emitter listeners and worker forwarding; live-result events retain their identity.
 
@@ -1089,7 +1093,13 @@ report there once. `fetchHistoricalPositions` is NOT forwarded: the mirror
 loads the worker's capability record and folds the journal itself with the TS
 mappers, from forwarded raw reads (fills, orders, income, and the raw
 `fetchClosedPositions` rows), because the hosted Rust server has no TS mappers
-and serves only those reads. The hosted server answers `fetchOrders` and
+and serves only those reads. OKX, BloFin, Bitunix and WOO map in
+`buildVenuePositionRecords` (`src/journal/venueRecords.ts`), the one
+implementation for `RustEngineExchange` and for DELEGATED clients, which have
+the raw hosted reads but no engine; add a venue's mapping there, never in the
+engine class. It takes the live store, because markets are looked up after the
+rows arrive. Reported closes keep `provenance: 'reported'`. Bybit still maps in
+`bybitJournal`. The hosted server answers `fetchOrders` and
 `fetchPositions` with `{ accountFrame }`, its engine's base64 snapshot frame,
 which the mirror applies to a scratch store with `FrameApplier`, so hosted rows
 carry the same native-unit extras and NaN handling as a worker's. This holds even if a
@@ -1480,6 +1490,9 @@ timers, up to 45 s apart (Kraken's public connect timeout, 30 s backoff caps), a
 tab's timers run once a minute. At 20 s each of those gaps read as a wake and the notice
 never fired. A sleep under 120 s can still notice on wake. A feed still failing a full wait
 after resuming is noticed, at error level, as before.
+When a public socket opens after that notice, the engine emits `ws.public_recovered` (info) once, at
+any `logLevel` like the notice itself, so a host can take the notice down. The socket retries on its own backoff either way. A venue's public connect
+timeout should stay well under the 20 s wait, or one hung dial is noticed before its retry (TEAL-1226).
 
 A soft-shape read (`[]` plus `commandError`) is downgraded to a warning tagged
 `kind: 'network'` only for the transport causes that mean no answer arrived:
@@ -1487,6 +1500,9 @@ A soft-shape read (`[]` plus `commandError`) is downgraded to a warning tagged
 `aborted` and `disposed` keep their error report. The page candle source counts a
 `network` read as unanswered (no `succeeded()`, no reset of its timeout run) but not
 as a wedged engine; only `timeout` counts toward the rebuild.
+`timeout` includes this transport's own deadline expiring after send
+(`HttpPreparationError('timedOut')`, which has no own `name`); it read as `unknown`
+before TEALSTREET-NEXT-EJZ. A write's outcome is unchanged: it stays Unknown.
 
 `store.latency` is nullable: null means no measurement, including on reset.
 STATUS keeps its fixed layout and uses `LATENCY_MEASURED` to distinguish an
@@ -2525,6 +2541,12 @@ other venue keeps the set `setActiveTickerSymbols` gives it, because only those 
 price again before trading on it. Bitget never streams a whole list: under `'all'` it streams
 `visible` and reads the rest every 2 s. Contract: `docs/plans/callers/ticker-interest.md`.
 
+**`setBuilderFeeBps(bps | null)` names the trader's own builder rate on Lighter and AsterDEX**
+(TEAL-758; worker: `ui:state` with `builderFeeBps`, which a page mirror emits itself). Never
+called, the venue's standard fee applies; `null` (unknown) and 0 send no builder fields. It
+reaches a running engine, and an order already being prepared keeps its rate. Contract:
+`docs/plans/callers/teal-758-lighter-aster-link-rates.md`.
+
 **`setTickerReceipts(symbols)` reports every delivery of those tickers**, equal prices included, to
 `store.subscribeTickerReceipts`, saying whether `last` is a trade print (TEAL-750). LOCAL with its own
 feed only. Contract: the last section of `docs/plans/callers/ticker-interest.md`.
@@ -2630,12 +2652,18 @@ Is requiresCors true?
   provider's `authorize` polls for up to `PROXY_TOKEN_WAIT_MS` (15 s), then
   throws `ProxyTokenUnavailableError` ("Tealstreet proxy authorization
   missing"), naming the last `/api/proxykey` failure when there is one
-  (`lastProxyKeyFailure`: HTTP status, timeout, network error or no token). The edge's plain-text 401 (`Authorization header is missing` /
-  `Invalid JWT`) reaches a Rust engine as a transport failure, after a token
-  refresh, never as a 401: venues classify a 401 as a refused key
-  (`auth.rejected`). The engine transport reports either failure once per
+  (`lastProxyKeyFailure`: HTTP status, timeout, network error or no token). The edge's plain-text refusal on a proxied
+  route (401 `Authorization header is missing`, 403 `Invalid JWT` for a rejected
+  token, TEALSTREET-NEXT-FB9) reaches a Rust engine as a transport failure, after a
+  token refresh, never as a 401/403: venues classify those as a refused key
+  (`auth.rejected`). The edge checks the login before it forwards, so its own refusal
+  means nothing was sent: its `x-ts-edge-refusal: 1` header, or its exact status and body pair
+  (`EDGE_REFUSALS`, native `edge_refused`; TEAL-1120, remove once every proxy sends the header). A write settles
+  `notSent` with cause `PROXY_AUTHORIZATION` through `httpProxyRefused`, is never resent, and
+  stops a chaser. An unmarked mismatched pair, an engine without that export, or a grouped write stays
+  `unknown`. Any other 401/403 body, and every direct route, stays the venue's. The engine transport reports either failure once per
   outage through `createEngineTransport`'s `onProxyAuthorizationFailure`, which
-  `RustEngineExchange` sends to `emitAndLogError`. A venue's own 401 passes through.
+  `RustEngineExchange` sends to `emitAndLogError`. A venue's own 401/403 passes through.
 - **Proxy-token freshness**: browser/worker caches and custom refresh caches
   renew within 60 seconds of expiry, using the same margin as scheduled refresh.
   Every lookup rechecks wall time after suspension; a near-expiry token cannot

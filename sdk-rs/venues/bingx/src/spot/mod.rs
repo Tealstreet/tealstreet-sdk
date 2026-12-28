@@ -507,7 +507,10 @@ impl BingxSpot {
                     .map(Wallet::map)
                     .collect::<Result<Vec<_>, _>>()?;
                 if revision == self.balance_revision {
-                    self.valuation(cx, rows)?;
+                    // It keeps the coins it read even when it cannot price them.
+                    let valued = self.valuation(cx, rows);
+                    cx.store.currency_balances_read();
+                    valued?;
                 }
             }
             ReadKind::Orders { epoch } => {

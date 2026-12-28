@@ -268,15 +268,255 @@ fn only_the_holder_fires_and_only_on_the_edge() {
     }
 }
 
-#[test]
-fn a_takeover_settles_before_it_may_fire() {
+/// A new holder at 10 s, whose rule crosses at 11 s: inside the settle, which ends at 12 s.
+fn crossed_while_settling() -> Host {
     let mut host = Host::new(&[up_rule()], 1.0);
     host.engine.set_standing(Standing::Holder, true, 10_000.0);
     host.price(10_000.0, 42_000.0);
     let steps = host.price(11_000.0, 42_400.0);
+    assert!(steps.is_empty(), "kept, not reported yet: {steps:?}");
+    assert_eq!(host.engine.next_wake(), Some(12_000.0));
+    host
+}
+
+#[test]
+fn a_crossing_while_a_takeover_settles_fires_when_it_ends() {
+    let mut host = crossed_while_settling();
+    // a current settings read, which every host call brings, does not end the wait early
+    let steps = host
+        .engine
+        .set_settings_current(true, 0, &host.view, 11_500.0);
+    assert!(steps.is_empty(), "{steps:?}");
+    // the move grew meanwhile: the claim carries it as it stands
+    assert!(host.price(11_800.0, 42_450.0).is_empty());
+    let steps = host.engine.tick(&host.view, 12_000.0);
+    let claims = records(&steps);
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].crossing.price, 42_450.0);
+    assert!(sends(&steps).is_empty(), "nothing goes before the claim");
+    // the same move fires nothing more
+    host.land(&claims[0].id);
+    assert!(records(&host.price(12_500.0, 42_500.0)).is_empty());
+}
+
+#[test]
+fn a_crossing_that_fell_back_while_settling_is_told_to_the_trader() {
+    let mut host = crossed_while_settling();
+    assert!(host.price(11_500.0, 42_000.0).is_empty());
+    let steps = host.engine.tick(&host.view, 12_000.0);
+    assert!(records(&steps).is_empty());
     assert_eq!(not_fired(&steps), vec![NotFiredReason::Settling]);
-    host.price(12_500.0, 42_000.0);
+    assert!(events(&steps)[0].feed);
+    assert!(host.engine.tick(&host.view, 12_100.0).is_empty(), "once");
+    // the next crossing is a fresh one
     assert_eq!(records(&host.price(13_000.0, 42_400.0)).len(), 1);
+}
+
+#[test]
+fn a_second_crossing_while_settling_fires_once() {
+    let mut host = crossed_while_settling();
+    host.price(11_400.0, 42_000.0);
+    let steps = host.price(11_800.0, 42_400.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::Settling]);
+    assert!(!events(&steps)[0].feed, "the later one stands for it");
+    // released by the price that arrives first after the settle
+    assert_eq!(records(&host.price(12_100.0, 42_410.0)).len(), 1);
+    assert!(records(&host.engine.tick(&host.view, 12_200.0)).is_empty());
+}
+
+#[test]
+fn a_crossing_kept_while_settling_ends_with_the_lease() {
+    let mut host = crossed_while_settling();
+    let steps = host.engine.set_standing(Standing::Standby, false, 11_500.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::Standby]);
+    host.engine.set_standing(Standing::Holder, false, 11_600.0);
+    assert!(records(&host.engine.tick(&host.view, 12_000.0)).is_empty());
+
+    // taken over again before the first settle ended: it waits out the later one
+    let mut host = crossed_while_settling();
+    host.engine.set_standing(Standing::Holder, true, 11_500.0);
+    assert_eq!(host.engine.next_wake(), Some(13_500.0));
+    assert!(host.engine.tick(&host.view, 12_000.0).is_empty());
+    assert_eq!(records(&host.engine.tick(&host.view, 13_500.0)).len(), 1);
+}
+
+#[test]
+fn a_crossing_kept_while_settling_ends_with_a_disarm_an_edit_or_a_removal() {
+    let mut disarmed = up_rule();
+    disarmed["armed"] = json!(false);
+    let mut edited = up_rule();
+    edited["trigger"]["threshold"]["value"] = json!(350.0);
+    for rules in [vec![disarmed], vec![edited], vec![]] {
+        let mut host = crossed_while_settling();
+        let steps = host
+            .engine
+            .configure(&rules, &Firings::new(), &host.view, 11_500.0);
+        assert_eq!(not_fired(&steps), vec![NotFiredReason::RuleChanged]);
+        assert!(records(&steps).is_empty());
+        assert!(host.engine.tick(&host.view, 12_000.0).is_empty());
+        assert!(records(&host.price(12_500.0, 42_410.0)).is_empty());
+    }
+}
+
+#[test]
+fn a_crossing_kept_while_settling_ends_with_lost_prices_and_is_told() {
+    let mut host = crossed_while_settling();
+    let steps = host.engine.reset_symbol("BTCUSDT", 11_500.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::PricesLost]);
+    assert!(events(&steps)[0].feed);
+    assert!(host.engine.tick(&host.view, 12_000.0).is_empty());
+    assert!(records(&host.price(12_500.0, 42_410.0)).is_empty());
+}
+
+#[test]
+fn a_crossing_while_settling_is_refused_while_a_firing_is_still_out() {
+    let mut host = Host::new(&[up_rule()], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0))[0].clone();
+    host.engine.set_standing(Standing::Holder, true, 1_100.0);
+    host.price(1_200.0, 42_000.0);
+    let steps = host.price(1_300.0, 42_400.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::Busy]);
+    assert!(events(&steps)[0].feed, "the trader is told");
+    host.engine
+        .record_result(&claim.id, RecordResult::Failed, &host.view, 1_400.0);
+    assert!(records(&host.engine.tick(&host.view, 3_100.0)).is_empty());
+}
+
+#[test]
+fn a_repeat_rule_never_fires_later_from_a_crossing_seen_while_busy() {
+    let mut rule = up_rule();
+    rule["repeat"] = json!({ "mode": "repeat", "cooldownMs": 60_000 });
+    let mut host = Host::new(&[rule], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0))[0].clone();
+    host.engine.set_standing(Standing::Holder, true, 1_100.0);
+    host.price(1_200.0, 42_000.0);
+    let steps = host.price(1_300.0, 42_400.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::Busy]);
+    // the failed claim left no cooldown, so only the dropped crossing keeps the rule quiet
+    host.engine
+        .record_result(&claim.id, RecordResult::Failed, &host.view, 1_400.0);
+    assert!(records(&host.engine.tick(&host.view, 3_100.0)).is_empty());
+    assert!(records(&host.price(3_200.0, 42_410.0)).is_empty());
+    // a fresh edge fires as ever
+    host.price(3_300.0, 42_000.0);
+    assert_eq!(records(&host.price(3_400.0, 42_400.0)).len(), 1);
+}
+
+#[test]
+fn a_crossing_held_for_settings_and_one_kept_from_the_settle_end_in_one_claim_or_one_notice() {
+    for settings_arrive in [true, false] {
+        let mut host = Host::new(&[up_rule()], 1.0);
+        host.price(0.0, 42_000.0);
+        host.engine
+            .set_settings_current(false, 0, &host.view, 500.0);
+        assert!(host.price(1_000.0, 42_400.0).is_empty(), "held");
+        host.engine.set_standing(Standing::Holder, true, 1_100.0);
+        host.price(1_200.0, 42_000.0);
+        // the later crossing takes the held one's place, which is recorded
+        let mut steps = host.price(1_300.0, 42_400.0);
+        assert_eq!(not_fired(&steps), vec![NotFiredReason::Settling]);
+        if settings_arrive {
+            steps.extend(
+                host.engine
+                    .set_settings_current(true, 1, &host.view, 1_400.0),
+            );
+        }
+        for now in [3_100.0, 4_000.0, 6_100.0, 9_000.0] {
+            steps.extend(host.engine.tick(&host.view, now));
+        }
+        let told = events(&steps).iter().filter(|event| event.feed).count();
+        assert_eq!(records(&steps).len(), usize::from(settings_arrive));
+        // with the claim out, its own timeout is the one notice
+        assert_eq!(told, 1);
+    }
+}
+
+#[test]
+fn a_crossing_kept_while_settling_never_fires_on_a_silent_feed() {
+    let mut host = crossed_while_settling();
+    // a throttled page wakes long after: its last price is no proof the move still stands
+    let steps = host.engine.tick(&host.view, 50_000.0);
+    assert!(records(&steps).is_empty());
+    assert!(not_fired(&steps).contains(&NotFiredReason::Settling));
+}
+
+#[test]
+fn a_crossing_kept_while_settling_still_waits_for_stale_settings() {
+    let mut host = crossed_while_settling();
+    host.engine
+        .set_settings_current(false, 0, &host.view, 11_500.0);
+    assert!(host.engine.tick(&host.view, 12_000.0).is_empty());
+    assert_eq!(host.engine.next_wake(), Some(12_000.0 + SETTINGS_WAIT_MS));
+    let steps = host
+        .engine
+        .set_settings_current(true, 1, &host.view, 13_000.0);
+    assert_eq!(records(&steps).len(), 1);
+}
+
+#[test]
+fn a_move_that_reversed_while_a_settled_crossing_waited_for_settings_never_fires() {
+    let mut host = crossed_while_settling();
+    host.engine
+        .set_settings_current(false, 0, &host.view, 11_500.0);
+    assert!(host.engine.tick(&host.view, 12_000.0).is_empty());
+    assert!(host.price(12_500.0, 42_000.0).is_empty());
+    let steps = host
+        .engine
+        .set_settings_current(true, 1, &host.view, 13_000.0);
+    assert!(records(&steps).is_empty());
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::Settling]);
+    assert!(events(&steps)[0].feed);
+}
+
+#[test]
+fn a_second_settings_move_ends_a_crossing_that_waited_out_a_settle_between() {
+    let mut host = Host::new(&[up_rule()], 1.0);
+    host.price(0.0, 42_000.0);
+    let first = records(&host.price(1_000.0, 42_400.0))[0].clone();
+    host.engine
+        .record_result(&first.id, RecordResult::SettingsMoved, &host.view, 1_100.0);
+    host.engine.set_standing(Standing::Holder, true, 1_200.0);
+    host.engine
+        .set_settings_current(true, 1, &host.view, 1_300.0);
+    host.engine
+        .set_settings_current(false, 1, &host.view, 1_400.0);
+    assert!(host.engine.tick(&host.view, 3_200.0).is_empty());
+    let second = records(
+        &host
+            .engine
+            .set_settings_current(true, 1, &host.view, 3_300.0),
+    )[0]
+    .clone();
+    let steps =
+        host.engine
+            .record_result(&second.id, RecordResult::SettingsMoved, &host.view, 3_400.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::StaleSettings]);
+    let steps = host
+        .engine
+        .set_settings_current(true, 2, &host.view, 3_500.0);
+    assert!(records(&steps).is_empty(), "no third claim");
+}
+
+#[test]
+fn a_crossing_kept_while_settling_is_not_claimed_once_the_rule_fired_elsewhere() {
+    let mut host = crossed_while_settling();
+    let mut firings = Firings::new();
+    firings.insert(
+        "r1".into(),
+        vec![StoredFiring {
+            id: "web-2:Main:r1:1:1".into(),
+            armed_at: ARMED_AT,
+            fired_at: None,
+            host: None,
+        }],
+    );
+    host.engine
+        .configure(&[up_rule()], &firings, &host.view, 11_500.0);
+    let steps = host.engine.tick(&host.view, 12_000.0);
+    assert!(records(&steps).is_empty());
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::ClaimedElsewhere]);
 }
 
 #[test]

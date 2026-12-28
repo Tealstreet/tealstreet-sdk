@@ -175,6 +175,13 @@ stable nonce identity (`localSigner.primary.stableId`) and an account migration;
 deriving that identity from key hashes or slot names is forbidden. If Kraken Spot
 demand appears, this identity and migration work is the path to hosted signing.
 
+## Kraken Spot attached stop-loss and take-profit
+
+Kraken Spot takes none (`refusesRestingEntryLegs`, TEAL-1285): on a limit order they would be
+orders of their own, sent without waiting for the fill, so one could fill although the entry never
+did. The engine refuses the whole command, scaled orders included, before anything is sent. A
+market order with one is refused too.
+
 ## Kraken Spot native amend
 
 A proven `/0/private/AmendOrder` (an ack carrying a non-empty `amend_id`) moves the

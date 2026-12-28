@@ -195,6 +195,8 @@ pub mod code {
     pub const WS_DISCONNECTED: &str = "ws.disconnected";
     /// A public socket has not opened in 20 s; a browser sees a refused upgrade only as this.
     pub const PUBLIC_FEED_UNAVAILABLE: &str = "ws.public_unavailable";
+    /// A public socket opened after `PUBLIC_FEED_UNAVAILABLE`; hosts can take that notice down.
+    pub const PUBLIC_FEED_RECOVERED: &str = "ws.public_recovered";
     /// A private or user-data stream could not be established or kept alive.
     pub const STREAM_UNAVAILABLE: &str = "stream.unavailable";
     /// A frame or response could not be decoded and was ignored.
