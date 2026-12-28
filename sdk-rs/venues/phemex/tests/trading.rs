@@ -4530,6 +4530,31 @@ fn listed_refusals_leave_no_uncertain_lock() {
     }
 }
 
+/// Phemex names this refusal only as `TE_OI_LIMIT_REDUCE_ONLY`; the trader reads what it means.
+#[test]
+fn a_full_market_is_refused_in_plain_words() {
+    let mut e = engine();
+    let a = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts("first")],
+        },
+    );
+    let a = respond(
+        &mut e,
+        &writes(&a)[0],
+        json!({"code":11150,"msg":"TE_OI_LIMIT_REDUCE_ONLY","data":null}),
+    );
+    let error = failure(&a);
+    assert_eq!(
+        error.message,
+        "Phemex says this market is full right now and only takes orders that reduce a position (11150)"
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("11150"));
+}
+
 /// An answer that proves nothing still names itself: the shown text replaces Phemex's.
 #[test]
 fn an_answer_mid_ladder_keeps_its_code() {

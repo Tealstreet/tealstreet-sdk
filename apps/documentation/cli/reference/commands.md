@@ -150,6 +150,11 @@ A limit stop with no size covers the position's size when you place it and does
 not grow with the position. OKX, Phemex and Bitget hold limit stops; on other
 exchanges the command is refused and nothing is placed.
 
+On a spot market `stop buy` closes nothing, so it is an ordinary buy that waits
+for its trigger, not a reduce-only one: it needs a size (`stop buy $500 at 1%`)
+and follows the same [fatfinger](./safety.md#fatfinger) and
+[budget](./safety.md#budget) limits as `buy`. Without a size it is refused. `stop sell` works as it does elsewhere.
+
 Source: `StopCommand.ts`.
 
 ---
@@ -300,6 +305,10 @@ connection. It closes what is listed first (a partial close checks
 first, and isn't sent if your position can't be read while the list is out of date), asks the exchange again where it can, and closes what that shows too. If the list
 can't be confirmed, `close` says a position may still be open and exits 1, even when it closed
 others.
+
+On exchanges with no reduce-only close, such as Coinbase US futures, every `close` and `nuke`
+checks the position first while the list is out of date. If it can't be read, or is now on the
+other side, `close` isn't sent and says why.
 
 Plain `close` closes both legs in hedge mode.
 
@@ -1018,7 +1027,10 @@ spike add <symbol> move <300|1.5%> in <30s|5m> [up|down] [once|every <5m>]
 
 Sizes are in coins. Each action is sent as a market order; add `limit` for a
 limit at the trigger price (`limit 30s` cancels what is left after 30 seconds),
-or `chase` to chase the price, which cannot open a position.
+or `chase` to chase the price, which cannot open a position. An exchange that
+cannot confirm order fills allows one action per rule. A rule saved earlier with
+more does not run there, and `spike list` says so: keep one action, or make a
+separate rule for each.
 
 ```bash
 spike add BTC move 1% in 30s down name dip do close 50%

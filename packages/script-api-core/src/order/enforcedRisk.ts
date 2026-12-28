@@ -140,7 +140,7 @@ export interface EnforcedRiskCandidate {
    * the host passes none, and a flat order with no planned stop
    * then refuses `noStop`. Pricing does not rely on that premise; see `attachedStopOnResting` for the one place an
    * entry's own stop still matters. A plan or another entry's bracket never proves that an unread resting entry
-   * has its own stop (TEAL-540).
+   * has its own stop (TEAL-540). One at or past the market on the wrong side refuses `ownStopWrongSide` (TEAL-1281).
    */
   readonly attachedStop?: number;
   /**
@@ -281,7 +281,9 @@ export type EnforcedRiskRefusal =
    * (`attachedStopOnResting` false): it could fill after the position closes, with no stop of its own. Or a resting order
    * on a venue whose engine refuses any that carries a stop (`entryStopRefused`).
    */
-  | 'restingNeedsStop';
+  | 'restingNeedsStop'
+  /** The order's own `attachedStop` is at or past the price it fills at, so it closes nothing (TEAL-1281). */
+  | 'ownStopWrongSide';
 
 /** Shared entry-level context for an unbounded budget or stop-edit warning. */
 export interface EnforcedRiskWarning {
@@ -2345,13 +2347,61 @@ const canSendOpening = (decision: EnforcedRiskDecision, mode: EnforcedRiskGateMo
 const executesAtOnce = (candidate: EnforcedRiskCandidate) =>
   candidate.legs.every((leg) => leg.marketFilled && leg.trigger === undefined);
 
+/** Where the leg fills: at the market or its trigger, or at its limit where that is nearer the stop. */
+const fillNearestStop = ({ price, trigger, marketFilled }: EnforcedRiskLeg, reference: number, isLong: boolean) => {
+  const from = trigger ?? reference;
+  if (marketFilled) return from;
+  return isLong ? Math.min(from, price) : Math.max(from, price);
+};
+
+/**
+ * Whether `stop` sits strictly on the loss side of the market, as a planned stop must (`onLossSide`): one at or past it
+ * fires at once and protects nothing (TEAL-1281). A trigger still ahead of the market is judged where its order fills.
+ */
+const isOnLossSide = (stop: number, reference: number, legs: readonly EnforcedRiskLeg[], isLong: boolean) =>
+  legs.every((leg) => {
+    const fill = fillNearestStop(leg, reference, isLong);
+    return isLong ? stop < Math.max(reference, fill) : stop > Math.min(reference, fill);
+  });
+
+/**
+ * Whether a leg fills only at or past the order's own stop. The walk sees that flat; beside an open position's stop it
+ * prices the leg at the farther of the two, though the order's own stop closes nothing (TEAL-1281).
+ */
+const fillsPastOwnStop = (stop: number, reference: number, legs: readonly EnforcedRiskLeg[], isLong: boolean) =>
+  legs.some((leg) => {
+    const fill = fillNearestStop(leg, reference, isLong);
+    return leg.nativeSize !== 0 && (isLong ? fill <= stop : fill >= stop);
+  });
+
+/**
+ * Flat, the planned stop of an entry whose trigger is ahead of the market, where it sits past the market yet on the loss
+ * side of the fill: the walk judges a plan at the market only, but nothing is held there before the entry fills.
+ */
+const plannedAtFill = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): number | undefined => {
+  const side = sideOfOrder(candidate.side);
+  const isLong = side === PositionSide.Long;
+  const planned = isLong ? book.plannedStops?.long : book.plannedStops?.short;
+  const reference = book.referencePrice;
+  if (validPrice(candidate.attachedStop) || !validPrice(planned) || !validPrice(reference)) return undefined;
+  if (sidePosition(book, side)?.nativeSize !== 0 || (isLong ? planned < reference : planned > reference))
+    return undefined;
+  return isOnLossSide(planned, reference, candidate.legs, isLong) ? planned : undefined;
+};
+
+/** Such a plan is sent attached to the order, so it is decided as the order's own stop (TEAL-1281). */
+const withPlannedAtFill = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate): EnforcedRiskCandidate => {
+  const planned = book.attachedStopOnResting === true ? plannedAtFill(book, candidate) : undefined;
+  return planned === undefined ? candidate : { ...candidate, attachedStop: planned };
+};
+
 /**
  * The decision, and an admitted opening part's own bracket: its attached stop, flat the planned stop, open beside a
  * venue stop the riding bracket for a resting part, or null for an at-once part riding an open position's stops.
  */
 const decideWithBracketOnly = (
   book: EnforcedRiskBook,
-  candidate: EnforcedRiskCandidate,
+  asked: EnforcedRiskCandidate,
   mode: EnforcedRiskGateMode = 'cap',
   /**
    * Only whether the order fits as it is: an order too big is refused `exceedsMaxLoss` without solving the size it
@@ -2363,6 +2413,7 @@ const decideWithBracketOnly = (
   readonly bracketStop?: number | null;
   readonly refusalAdvice?: string;
 } => {
+  const candidate = withPlannedAtFill(book, asked);
   const decision = exactOpening(book, candidate, decideOpening(book, candidate, mode, verdictOnly), verdictOnly);
   if (decision.kind !== 'fits' && decision.kind !== 'cap') return { decision };
   if (validPrice(candidate.attachedStop)) return { decision, bracketStop: candidate.attachedStop };
@@ -2401,10 +2452,11 @@ const decideWithBracketOnly = (
 /** `checkAdds` false for probes that keep only the decision: the warning's checked add costs a gate decision. */
 const decideWithBracket = (
   book: EnforcedRiskBook,
-  candidate: EnforcedRiskCandidate,
+  asked: EnforcedRiskCandidate,
   mode: EnforcedRiskGateMode = 'cap',
   checkAdds = true,
 ) => {
+  const candidate = withPlannedAtFill(book, asked);
   const outcome = decideWithBracketOnly(book, candidate, mode);
   if (outcome.refusalAdvice !== undefined || outcome.decision.kind !== 'refuse') return outcome;
   const strict = outcome.decision;
@@ -2575,7 +2627,12 @@ const decideOpening = (
   }
   if (before.stopState === 'none') {
     // flat, an order bringing its own stop is priced with every entry at the farthest bracket among them
-    if (!(hasAttached && Number.isFinite(before.committedLoss))) return refusal('noStop', exposure);
+    if (!(hasAttached && Number.isFinite(before.committedLoss)))
+      return refusal(plannedAtFill(book, candidate) === undefined ? 'noStop' : 'restingNeedsStop', exposure);
+  }
+  const isLong = exposure.openingSide === PositionSide.Long;
+  if (hasAttached && !isOnLossSide(candidate.attachedStop!, book.referencePrice!, candidate.legs, isLong)) {
+    return refusal('ownStopWrongSide', exposure);
   }
   if (before.stopState === 'partially') return refusal('notFullyStopped', exposure);
   if (beforeRead.committedLoss > before.maxLoss + LOSS_EPSILON) return refusal('overRisked', exposure, beforeRead);
@@ -2597,6 +2654,9 @@ const decideOpening = (
   const after = withCandidate(openingLegs);
   // an entry the walk cannot place is never priced as anything, whatever the candidate's close leaves open
   if (after.unknown) return refusal(after.unknown, exposure, beforeRead, after.unknownBracketEntries);
+  if (hasAttached && fillsPastOwnStop(candidate.attachedStop!, book.referencePrice!, candidate.legs, isLong)) {
+    return refusal('ownStopWrongSide', exposure, beforeRead);
+  }
   // the candidate's own bracket may also leave a resting entry with nothing to close it
   if (after.candidateBeyondLastStop || after.entriesBeyondLastStop > 0) {
     return refusal('beyondLastStop', exposure, beforeRead, after.beyondUnknownEntries);
@@ -2843,6 +2903,7 @@ const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
     "The market's taker fee or the safety buffer is invalid. Check the safety buffer in Trading settings.",
   unknownBracket: "A resting entry's stop loss cannot be read, so its risk cannot be measured. Cancel that entry.",
   pastMarket: 'A stop loss on this side is past the market and fires at once. Retry when the position updates.',
+  ownStopWrongSide: "Your stop loss is on the wrong side of the entry price, so it doesn't protect this trade.",
 };
 
 /** What replaces `REFUSAL_TEXT` where auto stop loss places the stops, for each reason that reads as asking for one. */
