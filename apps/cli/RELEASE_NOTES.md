@@ -90,7 +90,8 @@ above the new bullet points before running `yarn release`.
   open a second one, so every fill was shown twice.
 - **Closing a live view keeps your earlier output on screen.**
 - **Demo money is left out of totals across accounts.**
-- **Accounts load on slow connections** instead of starting over.
+- **Bybit: accounts load on slow connections.** Market-list pages that already
+  loaded are kept, and a page that timed out is asked for again in smaller pieces.
 
 ## v0.10.0 — 2026-06-02
 
