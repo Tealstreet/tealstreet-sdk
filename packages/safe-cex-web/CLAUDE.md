@@ -55,7 +55,12 @@ Usage is in [`README.md`](README.md).
   silent for 2 s, because a refused token closes it at once. Its `resume` proof then makes the server end
   the old socket and hand the accounts over, so before it is sent, no call may be unanswered, no removed
   account may still be signing, and a last ping must be answered. Commands given from then on wait, and are
-  sent once or refused as not sent. The old socket feeds each account until its snapshot on the new one.
+  sent once or refused as not sent. The server ends the old socket as soon as it reads the proof, normally
+  long before the new one's `session` frame and snapshots, so nothing feeds the accounts in between: usually a
+  fraction of a second, but up to 12 s if the old socket is stuck in a send. An account unfed for 5 s is not
+  `current`, while its commands go on waiting; only after 15 s without a `session` frame is the change given up.
+  `checkMove` judges these limits by the clock at every message, command, tick and wake-up, never by a timer alone.
+  A new socket that cannot take over is dropped, and the old one stays in use (`giveUpNext`, `moveBack`).
   Every signature goes back on the socket that asked: the server asks again for what it had not read.
   Incoming messages drive this as well as timers, which a hidden page may run only once a minute.
 - **`current` is the only word on whether an account's data is fresh** (`updateCurrent`, TEAL-1245): the
@@ -96,8 +101,8 @@ Usage is in [`README.md`](README.md).
   only `/info` goes direct. A tunnel out of reach fails the order `notSent` after 20 s: never add a
   fallback to direct or to the HTTP proxy. An order cut off after it was sent is `unknown` and is
   never sent again. Sign-in and renewal ask `getToken` each time, never a kept token: the tunnel
-  asks for a new one once, 30 s before the old one ends, so `renewIfDue` tells the route (`renew`) when
-  a new one came only later. Other sessions never open the tunnel.
+  asks for a new one once, 30 s before the old one ends, so the route tries again itself (`retryRenewal`) if
+  there was none yet, whatever the server connection is doing. Other sessions never open the tunnel.
 - A Hyperliquid account needs `applicationId`, the wallet holding the funds. With only the API wallet
   the join succeeds and orders go out, but the balance, orders and positions never arrive.
 

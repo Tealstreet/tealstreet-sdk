@@ -187,6 +187,27 @@ describe('whether orders can get through', () => {
     expect(said()).toEqual([true]);
   });
 
+  it.each([
+    ['has no session to resume', () => undefined],
+    // Its own token is far from its end, as after a change it made earlier.
+    ['has nothing to renew', () => servers[0].receive({ t: 'session', d: { resumeId: 'r1', resumeProof: 'p1' } })],
+    ['is down', () => servers.at(-1)!.close(1006)],
+  ])('renews by itself while the server connection %s', async (_, arrange) => {
+    const old = flowstack(3600);
+    getToken = () => old;
+    connect();
+    await pass(1000);
+    live().receive({ type: 'rpc.auth', error: 'ExpiredSignature' });
+    await pass(5_500);
+    arrange();
+    expect(signIns()).toHaveLength(1);
+    const fresh = flowstack(7200);
+    getToken = () => fresh;
+    await pass(11_000);
+    expect(signIns().map(({ token }) => token)).toEqual([old, fresh]);
+    expect(said()).toEqual([true]);
+  });
+
   it('is false at once when a slept connection is replaced, also while an answer is awaited', async () => {
     const opened = vi.fn();
     const route = createOrderRoute(flowstack, () => true, opened);

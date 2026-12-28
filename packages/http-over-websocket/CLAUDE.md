@@ -203,8 +203,7 @@ yarn test           # Vitest
   wait. Requests already sent are untouched. A second notice within 30 s of the last renewal
   means tokens too short-lived to chase: the next request renews, not the notice. If the fetch
   fails or takes 5 s, or the new token is refused (a refusal ends the session, so the old token
-  is sent again), the old token keeps serving, and the owner's `adapter.renew()` tries once more when
-  it knows of a newer one. Once it ends, the next request takes the Bad path above. `RelayWebSocket` and the native relay ignore such a push once signed in, because a relay
+  is sent again), the old token keeps serving, and the owner's `adapter.renew()` tries again. Once it ends, the next request takes the Bad path above. `RelayWebSocket` and the native relay ignore such a push once signed in, because a relay
   cannot renew.
 - **`onState` tells an adapter's owner how its own socket is** (`HOWWebSocket.reportState`): `ready` is open,
   time-synced and signed in, and lasts through a renewal while the old token works; `open` is not signed in,

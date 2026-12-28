@@ -79,6 +79,8 @@ export class HOWWebSocket {
   /** The token this session was accepted with; empty when the tunnel admitted it without one. */
   acceptedToken = '';
   private sentToken = '';
+  /** What the tunnel turned down on this connection: a renewal never sends it again. */
+  refusedToken = '';
   /** The tunnel asked for a new token before the accepted one ends: not tried yet, or tried and failed. */
   renewal?: 'due' | 'failed';
   /** Renews with the token lookup that signed this session in. */
@@ -243,6 +245,7 @@ export class HOWWebSocket {
   private clearAcceptedToken() {
     this.acceptedToken = '';
     this.sentToken = '';
+    this.refusedToken = '';
     this.renewal = undefined;
     this.renew = undefined;
   }

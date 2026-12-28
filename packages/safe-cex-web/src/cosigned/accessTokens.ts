@@ -9,6 +9,9 @@ export class TokenRefusedError extends Error {
   override readonly name = 'TokenRefusedError';
 }
 
+/** How long to leave `getToken` alone after it said that no token will come, while the current one still works. */
+export const REFUSED_PAUSE_MS = 60_000;
+
 /** Why the client is not connected. It keeps trying in both cases, but never sends a refused token again. */
 export interface ConnectionProblem {
   /** `tokenRefused`: only another token helps. `unavailable`: a retry may work. */

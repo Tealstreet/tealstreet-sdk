@@ -11,7 +11,7 @@ import type { HostSignRefusalReport } from './signRefusal';
 import { ReconnectingWebSocket } from '@tealstreet/reconnecting-websocket/src/ReconnectingWebsocket';
 import { createExchange } from '@tealstreet/safe-cex/src';
 
-import { isFlowstackToken, isPastExpiry, TokenRefusedError } from './accessTokens';
+import { isFlowstackToken, isPastExpiry, REFUSED_PAUSE_MS, TokenRefusedError } from './accessTokens';
 import { frameFedReady, ingestSourceFrame, setAccountDataSource } from './frameFed';
 import {
   acceptFrameAccountSnapshot,
@@ -82,8 +82,15 @@ const REINIT_AFTER_MS = 30_000;
 const NEW_SOCKET_PROOF_MS = 2_000;
 /** Commands wait at most this long for the old connection to confirm it has read the earlier ones. */
 const OLD_SOCKET_READ_MS = 3_000;
-/** And this long for an account's first snapshot on the new connection. */
-const TAKEOVER_MS = 5_000;
+/**
+ * How long the server may take to answer the resume proof. It waits up to 12 s for the old connection to end
+ * (`TAKEOVER_WAIT` in its `session.rs`); giving up sooner would cut off a change that is about to succeed.
+ */
+const TAKEOVER_MS = 15_000;
+/** Once it has answered, the accounts' first snapshots may take at least this long. */
+const FIRST_SNAPSHOT_MS = 5_000;
+/** While the connection changes, an account that neither connection has fed for this long is not current. */
+const UNFED_MS = 5_000;
 /** A call to the server unanswered for this long no longer holds the change of connection back. */
 const CALL_ANSWER_MS = 15_000;
 /** Calls whose answer comes back on the connection they were sent on. */
@@ -165,8 +172,10 @@ interface Entry extends SignResponderAccount {
   attached: boolean;
   /** The store's rows follow a snapshot of this connection, with nothing missed since. */
   baseline: boolean;
-  /** The connection is changing: the old one still feeds the account until the new one's snapshot. */
+  /** The connection is changing, and the new one's first snapshot of the account has not come yet. */
   moving: boolean;
+  /** When its last frame was applied. */
+  fedAt: number;
   current: boolean;
   /** The page has slept, and no snapshot has come since: the rows and prices are from before. */
   slept: boolean;
@@ -238,9 +247,10 @@ export function createCosignedClient({
   let refusedToken: string | undefined;
   const renewal = createTokenRenewal(getToken);
   /** The connection that will replace `main`, until it is ready to. */
-  let next: { connection: Connection; openedAt?: number; awaitedPong?: number; timer?: Timer } | undefined;
+  let next:
+    { connection: Connection; openedAt?: number; awaitedPong?: number; giveUpAt?: number; timer?: Timer } | undefined;
   /** The connection `main` has just replaced, until every account has its snapshot on `main`. */
-  let old: { connection: Connection; timer: Timer } | undefined;
+  let old: { connection: Connection; since: number; giveUpAt: number; timer?: Timer } | undefined;
   /** Commands for the server that wait while the connection changes. */
   let held: Array<{ entry: Entry; op: string; data: unknown }> = [];
   /** When each call still unanswered was sent, by its request id. */
@@ -454,13 +464,13 @@ export function createCosignedClient({
     void renewal.ask(refusedToken).then((token) => {
       if (!token || closing || next || old || !connected || main !== from || from.generation !== generation) return;
       next = { connection: connect(token) };
-      orders.renew();
     });
   }
 
   function giveUpNext(): void {
+    // A browser can't say why a socket never opened, so the tries get ever further apart.
+    renewal.failed(next?.openedAt === undefined ? REFUSED_PAUSE_MS : undefined);
     dropNext();
-    renewal.failed();
     releaseHeld();
   }
 
@@ -476,7 +486,8 @@ export function createCosignedClient({
     if (!ping()) return;
     clearTimeout(next.timer);
     next.awaitedPong = main.pings;
-    next.timer = setTimeout(giveUpNext, OLD_SOCKET_READ_MS);
+    next.giveUpAt = now + OLD_SOCKET_READ_MS;
+    next.timer = setTimeout(onMoveTimer, OLD_SOCKET_READ_MS);
   }
 
   /** The resume proof makes the server end the old connection and hand its accounts to this one. */
@@ -485,24 +496,90 @@ export function createCosignedClient({
     if (stops.size > 0) {
       clearTimeout(next.timer);
       next.awaitedPong = undefined;
+      next.giveUpAt = undefined;
       releaseHeld();
       return;
     }
     const { connection, timer } = next;
     next = undefined;
     clearTimeout(timer);
-    old = { connection: main, timer: setTimeout(takeoverLate, TAKEOVER_MS) };
+    const since = performance.now();
+    old = { connection: main, since, giveUpAt: since + TAKEOVER_MS };
     main = connection;
     main.lastInboundAt = Date.now();
     renewal.use(main.token);
     for (const entry of accounts.values()) entry.moving = entry.attached;
     startSession();
+    setMoveTimer();
+    orders.renew();
+  }
+
+  /** The new connection ended before the server read its proof, so the old one still serves every account. */
+  function moveBack(): void {
+    if (!old) return;
+    const { connection, timer } = old;
+    old = undefined;
+    clearTimeout(timer);
+    main.ws.close();
+    main = connection;
+    renewal.use(main.token);
+    renewal.failed();
+    removals.connectionOpened(true);
+    for (const entry of accounts.values()) {
+      entry.moving = false;
+      if (!entry.attached) sendInit(entry);
+      else if (!entry.baseline) requestFrameAccountSnapshot(entry.accountName, true, entry.publishing);
+    }
+    releaseHeld();
+  }
+
+  const isUnfed = (entry: Entry): boolean =>
+    old !== undefined && entry.moving && performance.now() - Math.max(old.since, entry.fedAt) >= UNFED_MS;
+
+  /**
+   * The limits of a change, by the clock. Everything that runs asks, because a hidden page's timers may be a
+   * minute late; what has just arrived is handled first, so an answer in hand still counts.
+   */
+  function checkMove(): void {
+    if (next?.giveUpAt !== undefined && performance.now() >= next.giveUpAt) giveUpNext();
+    if (!old) return;
+    if (performance.now() >= old.giveUpAt) {
+      takeoverLate();
+      return;
+    }
+    for (const entry of accounts.values()) if (entry.baseline && isUnfed(entry)) lostData(entry);
+  }
+
+  function onMoveTimer(): void {
+    if (noticeSleep()) return;
+    checkMove();
+    setMoveTimer();
+  }
+
+  function setMoveTimer(): void {
+    if (!old) return;
+    const now = performance.now();
+    const dueAt = [...accounts.values()]
+      .filter(({ moving, baseline }) => moving && baseline)
+      .map(({ fedAt }) => Math.max(old!.since, fedAt) + UNFED_MS);
+    clearTimeout(old.timer);
+    old.timer = setTimeout(onMoveTimer, Math.max(Math.min(old.giveUpAt, ...dueAt) - now, 1));
+  }
+
+  /** Its rows no longer follow the server, until a snapshot comes. */
+  function lostData(entry: Entry): void {
+    entry.baseline = false;
+    entry.exchange.store.invalidateOrdersReadProof();
+    updateCurrent(entry);
   }
 
   /** The old connection has done its part once every account is served by the new one. */
   function finishMove(): void {
     if (!old || !main.sessionKnown || [...accounts.values()].some(({ moving }) => moving)) return;
     dropOld();
+    // An answer that was lost with the old connection is not waited for any more.
+    const now = performance.now();
+    for (const [requestId, sentAt] of unanswered) if (now - sentAt >= CALL_ANSWER_MS) unanswered.delete(requestId);
     releaseHeld();
   }
 
@@ -516,9 +593,7 @@ export function createCosignedClient({
       if (!entry.moving) continue;
       entry.moving = false;
       entry.attached = false;
-      entry.baseline = false;
-      entry.exchange.store.invalidateOrdersReadProof();
-      updateCurrent(entry);
+      lostData(entry);
     }
     finishMove();
   }
@@ -569,7 +644,12 @@ export function createCosignedClient({
   function scheduleTick(): void {
     clearTimeout(tickTimer);
     tickTimer = setTimeout(() => {
-      if (!noticeSleep() && isOpen()) {
+      const slept = noticeSleep();
+      if (!slept) {
+        checkMove();
+        orders.retryRenewal();
+      }
+      if (!slept && isOpen()) {
         const now = Date.now();
         // A clock set back must not hide a silence.
         main.lastInboundAt = Math.min(main.lastInboundAt, now);
@@ -584,7 +664,7 @@ export function createCosignedClient({
 
   const page = globalThis.document as Document | undefined;
   const onVisibility = () => {
-    if (page?.visibilityState === 'visible') noticeSleep();
+    if (page?.visibilityState === 'visible' && !noticeSleep()) checkMove();
   };
   page?.addEventListener('visibilitychange', onVisibility);
   scheduleTick();
@@ -598,6 +678,7 @@ export function createCosignedClient({
       const applied = ingestSourceFrame(entry.exchange, data, snapshot);
       entry.baseline = applied && (snapshot || entry.baseline);
       if (!applied) return;
+      entry.fedAt = performance.now();
     } finally {
       entry.publishing = false;
     }
@@ -623,9 +704,7 @@ export function createCosignedClient({
         updateCurrent(entry);
       }
     } else if (op === 'frame:gap') {
-      entry.baseline = false;
-      exchange.store.invalidateOrdersReadProof();
-      updateCurrent(entry);
+      lostData(entry);
     } else if (VALUE_EVENTS.has(op)) {
       if (isRecord(data)) unanswered.delete(data.requestId);
       exchange.emitter.emit(op as string, data);
@@ -674,6 +753,11 @@ export function createCosignedClient({
       giveUpNext();
       return;
     }
+    if (connection === main && old && code === TOKEN_REFUSED_CLOSE_CODE && !connection.served) {
+      refusedToken = connection.token;
+      moveBack();
+      return;
+    }
     if (connection !== main) {
       // Replaced: the server closes it, and it must not dial again.
       connection.ws.close();
@@ -700,8 +784,17 @@ export function createCosignedClient({
   function received(connection: Connection, raw: unknown): void {
     // What arrived before the sleep is delivered after it, and is old.
     if (closed || noticeSleep() || typeof raw !== 'string') return;
-    // The first frame it is sent must be the resume proof, so nothing is answered before that.
-    if (connection === next?.connection) return;
+    handle(connection, raw);
+    checkMove();
+  }
+
+  function handle(connection: Connection, raw: string): void {
+    // The first frame it is sent must be the resume proof, so nothing is answered before that. A session
+    // that starts without the proof can't take the accounts over.
+    if (connection === next?.connection) {
+      if (raw.startsWith(SESSION_FRAME_PREFIX)) giveUpNext();
+      return;
+    }
     const isMain = connection === main;
     // One that was dropped, not replaced, has nothing more to say.
     if (!isMain && connection !== old?.connection) return;
@@ -712,6 +805,7 @@ export function createCosignedClient({
     if (isMain) {
       renewIfDue();
       moveWhenQuiet();
+      orders.retryRenewal();
     }
     if (answerEcho(raw, (message) => sendOn(connection, message))) return;
     if (raw.startsWith(SESSION_FRAME_PREFIX)) {
@@ -720,6 +814,7 @@ export function createCosignedClient({
       if (session?.resumeId) resumeId = session.resumeId;
       if (session) ({ resumeProof } = session);
       connection.sessionKnown = true;
+      if (old) old.giveUpAt = Math.max(old.giveUpAt, performance.now() + FIRST_SNAPSHOT_MS);
       finishMove();
       return;
     }
@@ -762,7 +857,7 @@ export function createCosignedClient({
 
   function forwardToServer(entry: Entry, op: string, data: unknown): void {
     const { accountName, instanceId, exchange } = entry;
-    noticeSleep();
+    if (!noticeSleep()) checkMove();
     const known = accounts.get(accountName) === entry && entry.attached;
     if (known && isOpen() && (entry.moving || next?.awaitedPong !== undefined)) {
       held.push({ entry, op, data });
@@ -844,6 +939,7 @@ export function createCosignedClient({
       attached: false,
       baseline: false,
       moving: false,
+      fedAt: -Infinity,
       current: false,
       slept: false,
       onCurrent,
@@ -908,7 +1004,8 @@ export function createCosignedClient({
       exchange,
       ready,
       get current() {
-        return entry.current;
+        // Asked, it judges by the clock too: `onCurrent` may still wait for a timer.
+        return entry.current && !isUnfed(entry);
       },
       keyUnchecked,
       dispose: entry.dispose,
