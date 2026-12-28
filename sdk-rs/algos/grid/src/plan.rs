@@ -66,7 +66,8 @@ impl MarketRules {
         positive(self.price_tick)
             && positive(self.amount_step)
             && positive(self.contract_size)
-            && self.price_digits != Some(0)
+            // An f64 holds 17 significant digits.
+            && self.price_digits.is_none_or(|digits| (1..=17).contains(&digits))
             && not_negative(self.min_amount)
             && not_negative(self.min_notional)
     }
@@ -122,7 +123,9 @@ pub struct GridPlan {
     /// Every level's attached stop. The loss here, fees included, is within `max_loss`
     /// with every level filled.
     pub stop_price: f64,
-    /// `None` when no price liquidates the full grid. An estimate from live equity.
+    /// `None` when no price liquidates the grid. An estimate: from live equity on cross
+    /// margin with every level filled, and on isolated margin with only the first level
+    /// filled, which is liquidated soonest.
     pub liquidation_price: Option<f64>,
     /// Whole spacings the range has moved in the grid's favour since the start.
     pub shift: u32,
@@ -186,8 +189,9 @@ pub enum StartRefusal {
     LevelsTooClose,
     /// A short grid's lowest closing price would be zero or below.
     NoRoomToClose,
-    /// `level_minimum` and `most_levels` let the message say what would fit. `most_levels`
-    /// is 0 when the size is too small for any grid.
+    /// Some planned order, a close or a stop included, is worth less than the venue
+    /// accepts. `level_minimum` is the least size per level at these prices. `most_levels`
+    /// is the largest count that starts with everything else unchanged, or 0 for none.
     BelowMinimum {
         level_minimum: f64,
         most_levels: u32,
@@ -230,8 +234,24 @@ pub fn plan(params: &GridParams, context: &PlanContext) -> Result<GridPlan, Star
     if !(MIN_GRID_LEVELS..=MAX_GRID_LEVELS).contains(&params.levels) || params.levels > most {
         return Err(StartRefusal::LevelCount { most });
     }
-    let lots = |size: f64| steps(size, context.market.amount_step, Round::Down);
-    build(params, context, 0, |_| lots(params.size))
+    let total_lots = steps(params.size, context.market.amount_step, Round::Down);
+    let try_levels = |levels| {
+        build(&GridParams { levels, ..*params }, context, 0, |_| {
+            total_lots
+        })
+    };
+    match try_levels(params.levels) {
+        Err(StartRefusal::BelowMinimum { level_minimum, .. }) => Err(StartRefusal::BelowMinimum {
+            level_minimum,
+            // Tried rather than divided out: the count moves a short's lowest close and
+            // the stop, which decide the minimum.
+            most_levels: (MIN_GRID_LEVELS..params.levels)
+                .rev()
+                .find(|&levels| try_levels(levels).is_ok())
+                .unwrap_or(0),
+        }),
+        result => result,
+    }
 }
 
 /// The open price of level `index` counted from `lower`, before rounding. Indexes outside
@@ -315,26 +335,30 @@ pub(crate) fn build(
         })
         .collect();
 
-    // The lowest level is worth the least, so it decides the minimum.
     let lowest = levels[0].open;
     let price_sum: f64 = levels.iter().map(|level| level.open).sum();
-    let total = total_lots(price_sum);
-    let level_lots = (total / count).floor();
-    let minimum_lots = steps(
-        market
-            .min_amount
-            .max(market.min_notional / (lowest * market.contract_size)),
-        market.amount_step,
-        Round::Up,
-    )
-    .max(1.0);
-    if level_lots < minimum_lots {
-        let fits = (total / minimum_lots).floor() as u32;
-        return Err(StartRefusal::BelowMinimum {
-            level_minimum: from_steps(minimum_lots, market.amount_step),
-            most_levels: if fits < MIN_GRID_LEVELS { 0 } else { fits },
-        });
-    }
+    let level_lots = (total_lots(price_sum) / count).floor();
+    // The order worth the least decides the minimum, and no reduce-only exemption is
+    // assumed. `prices[0]` is a short's lowest close or a long's lowest open.
+    let meets_minimum = |price: f64| {
+        let minimum = steps(
+            market
+                .min_amount
+                .max(market.min_notional / (price * market.contract_size)),
+            market.amount_step,
+            Round::Up,
+        )
+        .max(1.0);
+        if level_lots >= minimum {
+            Ok(())
+        } else {
+            Err(StartRefusal::BelowMinimum {
+                level_minimum: from_steps(minimum, market.amount_step),
+                most_levels: 0,
+            })
+        }
+    };
+    meets_minimum(prices[0])?;
     let level_size = from_steps(level_lots, market.amount_step);
 
     // Opens are post-only and closes rest one spacing away, so a normal round trip pays
@@ -360,13 +384,9 @@ pub(crate) fn build(
     } else {
         (notional - entry_fees + params.max_loss) / (base * (1.0 + taker))
     };
+    // Only a long gets here: a short's fees stay below its notional.
     if exact_stop <= 0.0 {
-        // For a short, the fees alone exceed the notional.
-        return Err(if long {
-            StartRefusal::MaxLossUnreachable
-        } else {
-            StartRefusal::InvalidMarket
-        });
+        return Err(StartRefusal::MaxLossUnreachable);
     }
     // Rounded towards the market, so the loss at the stop stays within the limit.
     let stop_price = market.price(exact_stop, if long { Round::Up } else { Round::Down });
@@ -379,14 +399,30 @@ pub(crate) fn build(
         return Err(StartRefusal::StopInsideRange { stop_price });
     }
 
-    let collateral = match margin {
-        Margin::Isolated { leverage } => notional / leverage,
-        Margin::Cross { equity } => equity,
-    } - entry_fees;
+    // The stop of every filled level must fire before liquidation, whichever levels are
+    // filled: a pause or a lost host can leave any of them without the rest.
+    //   Cross: each filled level adds its own loss at the stop against one fixed equity,
+    //   so the full grid is the worst case.
+    //   Isolated: each level brings its own margin, so what counts is the average entry,
+    //   and the first level to fill alone has the one closest to liquidation.
+    let (value, amount, collateral) = match margin {
+        Margin::Cross { equity } => (notional, base, equity),
+        Margin::Isolated { leverage } => {
+            let first = if long {
+                levels[levels.len() - 1]
+            } else {
+                levels[0]
+            };
+            let amount = level_size * market.contract_size;
+            let value = amount * first.open;
+            (value, amount, value / leverage)
+        }
+    };
+    let collateral = collateral - maker * value;
     let liquidation = if long {
-        (notional - collateral) / (base * (1.0 - maintenance_rate))
+        (value - collateral) / (amount * (1.0 - maintenance_rate))
     } else {
-        (notional + collateral) / (base * (1.0 + maintenance_rate))
+        (value + collateral) / (amount * (1.0 + maintenance_rate))
     };
     let liquidation_price = if long {
         positive(liquidation).then_some(liquidation)
@@ -406,6 +442,8 @@ pub(crate) fn build(
             liquidation_price,
         });
     }
+
+    meets_minimum(stop_price)?;
 
     Ok(GridPlan {
         side: params.side,

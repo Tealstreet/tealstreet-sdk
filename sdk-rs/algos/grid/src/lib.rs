@@ -10,10 +10,11 @@ mod reanchor;
 mod rounding;
 
 pub use outcome::{
-    AttachedStop, CLOSE_RETRIES, CancelAction, CancelOutcome, CloseAction, LevelAction, LevelState,
-    MissingStop, Placement, REFUSALS_BEFORE_PAUSE, SETTLE_CHECKS_MS, StopAction, StopReason,
-    attached_stop_refused, attached_stop_unconfirmed, level_cancel, level_placement, market_close,
-    next_settle_check, separate_stop, stop_gone,
+    AfterCancel, AttachedStop, CLOSE_RETRIES, CancelAction, CancelOutcome, CloseAction,
+    LevelAction, LevelState, MissingStop, Placement, REFUSALS_BEFORE_PAUSE, SETTLE_CHECKS_MS,
+    StopAction, StopReason, attached_stop_absent, attached_stop_unconfirmed, level_cancel,
+    level_placement, market_close, next_settle_check, protect_after_cancel, separate_stop,
+    stop_gone, uncovered,
 };
 pub use plan::{
     Fees, GridLevel, GridParams, GridPlan, GridSide, MAX_GRID_LEVELS, MIN_GRID_LEVELS, Margin,

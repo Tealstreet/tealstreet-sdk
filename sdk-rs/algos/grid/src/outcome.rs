@@ -1,6 +1,8 @@
 //! What the grid does with each order answer. Unknown is never resent, and an answer that
 //! does not prove an order is gone never counts as proof.
 
+use crate::rounding::{Round, from_steps, steps};
+
 /// Reads of an order whose outcome is unknown, each after this delay: the chaser's
 /// schedule for a lost placement.
 pub const SETTLE_CHECKS_MS: [u64; 4] = [1_000, 2_000, 4_000, 8_000];
@@ -128,7 +130,21 @@ pub fn level_cancel(outcome: CancelOutcome, closing_for_loss: bool) -> CancelAct
     }
 }
 
-/// What an accepted level needs when its own stop is not there.
+/// How much of an open fill no stop covers, in whole lots, so float dust is zero. Pass the
+/// fill that is not closed yet. Every amount the functions below take comes from here.
+/// `None` when either amount is not known.
+pub fn uncovered(filled: f64, covered: f64, amount_step: f64) -> Option<f64> {
+    let known = |value: f64| value.is_finite() && value >= 0.0;
+    if !(known(filled) && known(covered) && amount_step.is_finite() && amount_step > 0.0) {
+        return None;
+    }
+    let lots =
+        steps(filled, amount_step, Round::Nearest) - steps(covered, amount_step, Round::Nearest);
+    Some(from_steps(lots.max(0.0), amount_step))
+}
+
+/// What an accepted level needs when its own stop is not there. Every cancel here is
+/// followed by [`protect_after_cancel`], because the level can fill until it settles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttachedStop {
     LookUpAfter {
@@ -138,24 +154,55 @@ pub enum AttachedStop {
     /// Place a separate stop for the filled part and cancel the level. Neither waits for
     /// the other, because the remainder has no stop to lose.
     CancelLevelAndPlaceStop,
+    /// The stop may still be live, so place no other. Cancel the level, keep the stop
+    /// blocked for a later look-up and pause with `stopUnconfirmed`. `warn` when the level
+    /// has filled and the position may be unprotected.
+    CancelLevelAndPause {
+        warn: bool,
+    },
 }
 
-/// The venue accepted the level and refused its stop.
-pub fn attached_stop_refused(filled: f64) -> AttachedStop {
-    // Anything but a proven zero fill counts as filled.
-    if filled == 0.0 {
+/// The venue accepted the level, and its stop is proven absent: refused, or read as gone.
+pub fn attached_stop_absent(uncovered: Option<f64>) -> AttachedStop {
+    if uncovered == Some(0.0) {
         AttachedStop::CancelLevel
     } else {
         AttachedStop::CancelLevelAndPlaceStop
     }
 }
 
-/// The level is accepted and nothing confirms its stop yet. The stop is never resent.
-pub fn attached_stop_unconfirmed(checks_done: usize, filled: f64) -> AttachedStop {
-    next_settle_check(checks_done).map_or_else(
-        || attached_stop_refused(filled),
+/// The level is accepted and no read has said whether its stop exists. Silence is not
+/// proof that it is gone, so the stop is never replaced.
+pub fn attached_stop_unconfirmed(checks_done: usize, filled: Option<f64>) -> AttachedStop {
+    next_settle_check(checks_done).map_or(
+        AttachedStop::CancelLevelAndPause {
+            warn: filled != Some(0.0),
+        },
         |ms| AttachedStop::LookUpAfter { ms },
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AfterCancel {
+    Covered,
+    /// Place a separate stop for this much at once; [`separate_stop`] answers a failure.
+    PlaceStop {
+        size: f64,
+    },
+    /// Place no stop. Pause with `stopUnconfirmed` and tell the user the position may be
+    /// unprotected.
+    PauseAndWarn,
+}
+
+/// The cancel of an unprotected level has settled, so its fill is final. A fill that landed
+/// after the cancel was decided shows up here. `stop_unknown` when a stop of this level may
+/// still be live: a second one is then never placed.
+pub fn protect_after_cancel(uncovered: Option<f64>, stop_unknown: bool) -> AfterCancel {
+    match uncovered {
+        Some(0.0) => AfterCancel::Covered,
+        Some(size) if !stop_unknown => AfterCancel::PlaceStop { size },
+        _ => AfterCancel::PauseAndWarn,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,11 +229,14 @@ pub enum MissingStop {
     PlaceStopThenCancelLevel,
 }
 
+/// `inventory` is the level's fill that no other stop covers. After either cancel,
+/// [`protect_after_cancel`] checks the final fill again.
+///
 /// A removed stop is a normal cancel only once its level no longer rests (lead,
 /// 2026-12-22). A flat position does not prove that: a partly filled level's filled part
 /// can close while the remainder rests. An unknown level counts as resting.
-pub fn stop_gone(level: LevelState, inventory: f64) -> MissingStop {
-    match (level, inventory == 0.0) {
+pub fn stop_gone(level: LevelState, inventory: Option<f64>) -> MissingStop {
+    match (level, inventory == Some(0.0)) {
         (LevelState::Ended, true) => MissingStop::ConfirmedCancel,
         (LevelState::Ended, false) => MissingStop::PlaceStop,
         (_, true) => MissingStop::CancelUnprotectedLevel,
@@ -194,37 +244,45 @@ pub fn stop_gone(level: LevelState, inventory: f64) -> MissingStop {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StopAction {
     Retry,
     /// Keep any old stop, cancel the opening levels, place none and pause with
-    /// `stopUnconfirmed`. `look_up` when the stop may exist, `warn` when the fill has no
-    /// other stop and the user must be told the position may be unprotected.
+    /// `stopUnconfirmed`. `look_up` when the stop may exist, `warn` when part of the fill
+    /// has no other stop and the user must be told the position may be unprotected.
     PauseUnconfirmed {
         look_up: bool,
         warn: bool,
     },
-    /// The stop is proven refused and nothing else protects the filled part: close that
-    /// part at market, reduce-only, then pause with `stopUnconfirmed` and tell the user
-    /// (lead, 2026-12-28). A stop is often refused because price is already past it, so
-    /// waiting only grows the loss. [`market_close`] answers a close that fails.
-    CloseThenPause,
+    /// The stop is proven refused and nothing else protects this much of the fill: close
+    /// that much and no more at market, reduce-only, then pause with `stopUnconfirmed` and
+    /// tell the user (lead, 2026-12-28). A stop is often refused because price is already
+    /// past it, so waiting only grows the loss. [`market_close`] answers a close that fails.
+    CloseThenPause {
+        size: f64,
+    },
 }
 
-/// A separate stop that was not placed. `retries` counts those already made. An unknown
-/// outcome is looked up, never resent, and never leads to a close.
-pub fn separate_stop(placement: Placement, retries: u32, other_stop: bool) -> StopAction {
+/// A separate stop that was not placed. `retries` counts those already made and `uncovered`
+/// is the fill no other stop covers. An unknown outcome is looked up, never resent, and
+/// never leads to a close.
+pub fn separate_stop(placement: Placement, retries: u32, uncovered: Option<f64>) -> StopAction {
     match placement {
         Placement::Unknown => StopAction::PauseUnconfirmed {
             look_up: true,
-            warn: !other_stop,
+            warn: uncovered != Some(0.0),
         },
-        _ if retries < CLOSE_RETRIES => StopAction::Retry,
-        _ if other_stop => StopAction::PauseUnconfirmed {
-            look_up: false,
-            warn: false,
-        },
-        _ => StopAction::CloseThenPause,
+        Placement::NotSent { .. } | Placement::PostOnlyCross | Placement::Rejected => {
+            match uncovered {
+                _ if retries < CLOSE_RETRIES => StopAction::Retry,
+                Some(size) if size > 0.0 => StopAction::CloseThenPause { size },
+                // An amount that is not known cannot be closed safely.
+                _ => StopAction::PauseUnconfirmed {
+                    look_up: false,
+                    warn: uncovered.is_none(),
+                },
+            }
+        }
     }
 }
 
@@ -233,12 +291,13 @@ pub enum CloseAction {
     Retry,
     /// Resting closing orders already use the position: cancel them, then retry.
     CancelClosingLevelsThenRetry,
-    /// Send no further close. The venue stops stay and the user is told to check the
-    /// position.
+    /// Send no further close. Any venue stops stay and the user is told to check the
+    /// position. After [`StopAction::CloseThenPause`] that fill has no stop, so the grid
+    /// still pauses with `stopUnconfirmed` and says the position is unprotected.
     KeepStopsAndTellUser,
 }
 
-/// A market close at the loss limit that did not go through. `retries` counts those
+/// A market close that did not go through, at the loss limit or for a refused stop. `retries` counts those
 /// already made.
 pub fn market_close(placement: Placement, retries: u32, closing_orders_rest: bool) -> CloseAction {
     match placement {
@@ -265,7 +324,7 @@ mod tests {
                 CloseAction::KeepStopsAndTellUser
             );
             assert_eq!(
-                separate_stop(Placement::Unknown, count, true),
+                separate_stop(Placement::Unknown, count, Some(0.0)),
                 StopAction::PauseUnconfirmed {
                     look_up: true,
                     warn: false
@@ -305,37 +364,89 @@ mod tests {
     #[test]
     fn a_removed_stop_is_a_cancel_only_once_its_level_has_ended() {
         use LevelState::{Ended, Resting, Unknown};
-        assert_eq!(stop_gone(Ended, 0.0), MissingStop::ConfirmedCancel);
-        assert_eq!(stop_gone(Ended, 0.5), MissingStop::PlaceStop);
+        assert_eq!(stop_gone(Ended, Some(0.0)), MissingStop::ConfirmedCancel);
+        for open in [Some(0.5), None] {
+            assert_eq!(stop_gone(Ended, open), MissingStop::PlaceStop);
+            for level in [Resting, Unknown] {
+                assert_eq!(
+                    stop_gone(level, open),
+                    MissingStop::PlaceStopThenCancelLevel
+                );
+            }
+        }
         for level in [Resting, Unknown] {
-            assert_eq!(stop_gone(level, 0.0), MissingStop::CancelUnprotectedLevel);
-            assert_eq!(stop_gone(level, 0.5), MissingStop::PlaceStopThenCancelLevel);
             assert_eq!(
-                stop_gone(level, f64::NAN),
-                MissingStop::PlaceStopThenCancelLevel
+                stop_gone(level, Some(0.0)),
+                MissingStop::CancelUnprotectedLevel
             );
         }
-        assert_eq!(stop_gone(Ended, f64::NAN), MissingStop::PlaceStop);
     }
 
     #[test]
-    fn a_level_without_its_stop_is_looked_up_then_cancelled() {
+    fn silence_about_an_attached_stop_never_places_a_second_one() {
         for (done, ms) in SETTLE_CHECKS_MS.into_iter().enumerate() {
             assert_eq!(
-                attached_stop_unconfirmed(done, 0.0),
+                attached_stop_unconfirmed(done, Some(0.1)),
                 AttachedStop::LookUpAfter { ms }
             );
         }
-        assert_eq!(attached_stop_unconfirmed(4, 0.0), AttachedStop::CancelLevel);
+        for (filled, warn) in [(Some(0.0), false), (Some(0.1), true), (None, true)] {
+            assert_eq!(
+                attached_stop_unconfirmed(4, filled),
+                AttachedStop::CancelLevelAndPause { warn }
+            );
+        }
+        // A fill that lands during that cancel still gets no second stop.
         assert_eq!(
-            attached_stop_unconfirmed(4, 0.1),
-            AttachedStop::CancelLevelAndPlaceStop
+            protect_after_cancel(Some(0.4), true),
+            AfterCancel::PauseAndWarn
         );
-        assert_eq!(attached_stop_refused(0.0), AttachedStop::CancelLevel);
+    }
+
+    #[test]
+    fn a_stop_proven_absent_is_replaced_for_the_filled_part() {
+        assert_eq!(attached_stop_absent(Some(0.0)), AttachedStop::CancelLevel);
+        for filled in [Some(0.1), None] {
+            assert_eq!(
+                attached_stop_absent(filled),
+                AttachedStop::CancelLevelAndPlaceStop
+            );
+        }
+    }
+
+    #[test]
+    fn a_fill_that_lands_before_the_cancel_still_gets_a_stop() {
+        // Nothing had filled when the cancel was decided; 0.4 had when it settled.
         assert_eq!(
-            attached_stop_refused(f64::NAN),
-            AttachedStop::CancelLevelAndPlaceStop
+            stop_gone(LevelState::Resting, uncovered(0.0, 0.0, 0.1)),
+            MissingStop::CancelUnprotectedLevel
         );
+        assert_eq!(
+            protect_after_cancel(uncovered(0.4, 0.0, 0.1), false),
+            AfterCancel::PlaceStop { size: 0.4 }
+        );
+        // A stop sized to the earlier fill leaves the later part.
+        assert_eq!(
+            protect_after_cancel(uncovered(0.7, 0.4, 0.1), false),
+            AfterCancel::PlaceStop { size: 0.3 }
+        );
+        assert_eq!(
+            protect_after_cancel(uncovered(0.4, 0.4, 0.1), false),
+            AfterCancel::Covered
+        );
+        assert_eq!(
+            protect_after_cancel(uncovered(f64::NAN, 0.0, 0.1), false),
+            AfterCancel::PauseAndWarn
+        );
+    }
+
+    #[test]
+    fn dust_is_not_a_fill() {
+        assert_eq!(uncovered(1e-17, 0.0, 0.001), Some(0.0));
+        assert_eq!(uncovered(1_000.3, 1_000.2, 0.001), Some(0.1));
+        assert_eq!(uncovered(0.1, 0.4, 0.1), Some(0.0));
+        assert_eq!(uncovered(0.1, -0.1, 0.1), None);
+        assert_eq!(uncovered(0.1, 0.0, 0.0), None);
     }
 
     #[test]
@@ -359,38 +470,48 @@ mod tests {
     }
 
     #[test]
-    fn only_a_proven_refusal_with_no_other_stop_closes_the_fill() {
-        for refused in [Placement::Rejected, Placement::NotSent { retryable: true }] {
-            assert_eq!(separate_stop(refused, 2, false), StopAction::Retry);
-            assert_eq!(separate_stop(refused, 3, false), StopAction::CloseThenPause);
+    fn only_a_proven_refusal_closes_and_only_what_is_uncovered() {
+        let pause = |look_up, warn| StopAction::PauseUnconfirmed { look_up, warn };
+        for refused in [
+            Placement::Rejected,
+            Placement::PostOnlyCross,
+            Placement::NotSent { retryable: true },
+        ] {
+            assert_eq!(separate_stop(refused, 2, Some(1.0)), StopAction::Retry);
+            // An old stop covers 0.6 of a fill of 1.
             assert_eq!(
-                separate_stop(refused, 3, true),
-                StopAction::PauseUnconfirmed {
-                    look_up: false,
-                    warn: false
-                }
+                separate_stop(refused, 3, uncovered(1.0, 0.6, 0.1)),
+                StopAction::CloseThenPause { size: 0.4 }
+            );
+            assert_eq!(separate_stop(refused, 3, Some(0.0)), pause(false, false));
+            assert_eq!(separate_stop(refused, 3, None), pause(false, true));
+        }
+        for open in [Some(0.4), None] {
+            assert_eq!(
+                separate_stop(Placement::Unknown, 3, open),
+                pause(true, true)
             );
         }
-        assert_eq!(
-            separate_stop(Placement::Unknown, 3, false),
-            StopAction::PauseUnconfirmed {
-                look_up: true,
-                warn: true
-            }
-        );
     }
 
     #[test]
     fn proven_failures_of_protection_retry_three_times() {
         let refused = Placement::NotSent { retryable: false };
         for retries in 0..3 {
-            assert_eq!(separate_stop(refused, retries, false), StopAction::Retry);
+            assert_eq!(
+                separate_stop(refused, retries, Some(1.0)),
+                StopAction::Retry
+            );
             assert_eq!(market_close(refused, retries, true), CloseAction::Retry);
             assert_eq!(
                 market_close(Placement::Rejected, retries, true),
                 CloseAction::CancelClosingLevelsThenRetry
             );
         }
+        assert_eq!(
+            market_close(Placement::Rejected, 0, false),
+            CloseAction::Retry
+        );
         assert_eq!(
             market_close(Placement::Rejected, 3, true),
             CloseAction::KeepStopsAndTellUser

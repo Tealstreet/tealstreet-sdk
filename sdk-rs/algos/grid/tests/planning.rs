@@ -127,8 +127,8 @@ fn size_splits_equally_and_rounds_down() {
 }
 
 #[test]
-fn a_level_below_the_minimum_is_refused_with_what_would_fit() {
-    // $10 at 900 needs 0.012, so 0.05 carries four levels and not five.
+fn the_cheapest_planned_order_decides_the_minimum() {
+    // The stop is near 750, where $10 needs 0.014: three levels of 0.05, not four or five.
     let params = GridParams {
         size: 0.05,
         max_loss: 10.0,
@@ -138,23 +138,55 @@ fn a_level_below_the_minimum_is_refused_with_what_would_fit() {
         plan(&params, &context()),
         Err(StartRefusal::BelowMinimum {
             level_minimum: 0.012,
-            most_levels: 4,
+            most_levels: 3,
         })
     );
-    let fits = GridParams {
+    let four = GridParams {
         levels: 4,
         ..params
     };
-    assert_eq!(plan(&fits, &context()).unwrap().level_size, 0.012);
+    assert!(
+        matches!(
+            plan(&four, &context()),
+            Err(StartRefusal::BelowMinimum { level_minimum, most_levels: 3 })
+                if level_minimum > 0.012
+        ),
+        "enough for the lowest open, too little for the stop"
+    );
+    let three = GridParams {
+        levels: 3,
+        ..params
+    };
+    assert_eq!(plan(&three, &context()).unwrap().level_size, 0.016);
     let tiny = GridParams {
         size: 0.02,
         ..params
     };
-    assert_eq!(
+    assert!(matches!(
         plan(&tiny, &context()),
+        Err(StartRefusal::BelowMinimum { most_levels: 0, .. })
+    ));
+
+    // A short's lowest close, 875, is cheaper than its lowest open.
+    let mut fine = context();
+    fine.market.amount_step = 0.0001;
+    let params = GridParams {
+        size: 0.056,
+        max_loss: 10.0,
+        ..short()
+    };
+    assert!(matches!(
+        plan(&params, &fine),
+        Err(StartRefusal::BelowMinimum { level_minimum, .. }) if level_minimum == 0.0115
+    ));
+
+    let mut by_amount = context();
+    by_amount.market.min_amount = 2.0;
+    assert_eq!(
+        plan(&long(), &by_amount),
         Err(StartRefusal::BelowMinimum {
-            level_minimum: 0.012,
-            most_levels: 0,
+            level_minimum: 2.0,
+            most_levels: 2,
         })
     );
 }
@@ -212,7 +244,70 @@ fn a_stop_inside_the_range_or_past_liquidation_is_refused() {
     let mut context = context();
     context.margin = Margin::Isolated { leverage: 2.0 };
     let liquidation = plan(&long(), &context).unwrap().liquidation_price.unwrap();
-    assert!((liquidation - 479.99).abs() < 0.1, "{liquidation}");
+    // Only the 1,000 level filled: (1000 - 500 + 0.2) / 0.99.
+    assert!((liquidation - 505.25).abs() < 0.01, "{liquidation}");
+}
+
+/// Maintenance reached with exactly these entries filled, one unit each.
+fn liquidated_at(side: GridSide, entries: &[f64], leverage: f64, context: &PlanContext) -> f64 {
+    let value: f64 = entries.iter().sum();
+    let margin = value / leverage - context.fees.maker * value;
+    let count = entries.len() as f64;
+    match side {
+        GridSide::Long => (value - margin) / (count * (1.0 - context.maintenance_rate)),
+        GridSide::Short => (value + margin) / (count * (1.0 + context.maintenance_rate)),
+    }
+}
+
+#[test]
+fn an_isolated_grid_is_never_liquidated_before_its_stop_however_much_has_filled() {
+    let mut context = context();
+    context.maintenance_rate = 0.005;
+    context.margin = Margin::Isolated { leverage: 10.0 };
+    // Stop 88.1. Full, it liquidates near 86; with only the 100 level filled, near 90.5.
+    let params = GridParams {
+        lower: 90.0,
+        upper: 100.0,
+        levels: 2,
+        size: 2.0,
+        max_loss: 14.0,
+        ..long()
+    };
+    assert!(matches!(
+        plan(&params, &context),
+        Err(StartRefusal::StopPastLiquidation { stop_price, liquidation_price })
+            if stop_price == 88.1 && (liquidation_price - 90.47).abs() < 0.01
+    ));
+
+    let mut accepted = 0;
+    for side in [GridSide::Long, GridSide::Short] {
+        for leverage in [2.0, 3.0, 4.0, 5.0, 8.0] {
+            for max_loss in [500.0, 800.0, 1_000.0, 1_500.0] {
+                context.margin = Margin::Isolated { leverage };
+                let params = GridParams {
+                    side,
+                    max_loss,
+                    ..long()
+                };
+                let Ok(plan) = plan(&params, &context) else {
+                    continue;
+                };
+                accepted += 1;
+                let mut entries = opens(&plan);
+                if side == GridSide::Long {
+                    entries.reverse();
+                }
+                for filled in 1..=entries.len() {
+                    let at = liquidated_at(side, &entries[..filled], leverage, &context);
+                    match side {
+                        GridSide::Long => assert!(plan.stop_price > at),
+                        GridSide::Short => assert!(plan.stop_price < at),
+                    }
+                }
+            }
+        }
+    }
+    assert!(accepted > 10, "{accepted}");
 }
 
 #[test]
@@ -235,6 +330,18 @@ fn spacing_must_beat_a_round_trip_of_fees() {
     assert_eq!(plan(&long(), &context), Err(StartRefusal::SpacingBelowFees));
     context.fees.maker = -0.0001;
     assert!(plan(&long(), &context).is_ok(), "a rebate is no fee");
+}
+
+#[test]
+fn a_range_whose_last_close_overflows_is_refused() {
+    let params = GridParams {
+        lower: 1.0,
+        upper: 1e200,
+        levels: 2,
+        spacing: Spacing::Geometric,
+        ..long()
+    };
+    assert_eq!(plan(&params, &context()), Err(StartRefusal::InvalidRange));
 }
 
 #[test]
@@ -319,7 +426,17 @@ fn unusable_numbers_are_refused() {
     unknown_fee.fees.taker = f64::NAN;
     let mut no_equity = context();
     no_equity.margin = Margin::Cross { equity: 0.0 };
-    for context in [unknown_step, unknown_fee, no_equity] {
+    let mut no_digits = context();
+    no_digits.market.price_digits = Some(0);
+    let mut too_many_digits = context();
+    too_many_digits.market.price_digits = Some(u32::MAX);
+    for context in [
+        unknown_step,
+        unknown_fee,
+        no_equity,
+        no_digits,
+        too_many_digits,
+    ] {
         assert_eq!(plan(&base, &context), Err(StartRefusal::InvalidMarket));
     }
 }
@@ -375,7 +492,8 @@ fn a_flat_grid_follows_price_by_whole_spacings() {
     let start = plan(&long(), &context()).unwrap();
     let context = context();
     let stay = |price| reanchor(&long(), &context, &start, &start, at(price));
-    for price in [800.0, 1_000.0, 1_024.9, f64::NAN] {
+    // The last is too far to count in spacings.
+    for price in [800.0, 1_000.0, 1_024.9, f64::NAN, 1e300] {
         assert_eq!(stay(price), Reanchor::Stay(StayReason::PriceInRange));
     }
     let next = moved(&long(), &start, &start, 1_060.0);
@@ -394,6 +512,34 @@ fn a_flat_grid_follows_price_by_whole_spacings() {
     assert_eq!(opens(&next), [875.0, 900.0, 925.0, 950.0, 975.0]);
     // A lower range is worth less, and the size still does not grow.
     assert_eq!(next.level_size, start.level_size);
+}
+
+#[test]
+fn a_geometric_grid_moves_by_its_ratio() {
+    let long = GridParams {
+        lower: 100.0,
+        upper: 400.0,
+        levels: 3,
+        spacing: Spacing::Geometric,
+        max_loss: 600.0,
+        size: 3.0,
+        ..long()
+    };
+    let start = plan(&long, &context()).unwrap();
+    assert_eq!(
+        reanchor(&long, &context(), &start, &start, at(799.0)),
+        Reanchor::Stay(StayReason::PriceInRange)
+    );
+    let next = moved(&long, &start, &start, 1_700.0);
+    assert_eq!((next.shift, opens(&next)), (2, vec![400.0, 800.0, 1_600.0]));
+
+    let short = GridParams {
+        side: GridSide::Short,
+        ..long
+    };
+    let start = plan(&short, &context()).unwrap();
+    let next = moved(&short, &start, &start, 49.0);
+    assert_eq!((next.shift, opens(&next)), (1, vec![50.0, 100.0, 200.0]));
 }
 
 #[test]
@@ -438,6 +584,13 @@ fn a_reanchor_waits_for_flat_settled_and_a_minute() {
         ),
         (
             ReanchorInput {
+                since_last_ms: Some(f64::NAN),
+                ..ready
+            },
+            StayReason::TooSoon,
+        ),
+        (
+            ReanchorInput {
                 since_last_ms: Some(-5.0),
                 ..ready
             },
@@ -454,14 +607,14 @@ fn a_reanchor_waits_for_flat_settled_and_a_minute() {
 }
 
 #[test]
-fn a_new_range_that_fails_a_check_does_not_replace_the_old_one() {
+fn a_new_range_below_the_minimum_pauses_and_any_other_failure_stays() {
     let small = GridParams {
-        size: 0.06,
-        max_loss: 12.0,
+        size: 0.07,
+        max_loss: 14.0,
         ..long()
     };
     let start = plan(&small, &context()).unwrap();
-    // The notional cap rounds each level down below $10.
+    // The notional cap shrinks each level until its stop is worth less than $10.
     assert_eq!(
         reanchor(&small, &context(), &start, &start, at(1_200.0)),
         Reanchor::PauseBelowMinimum
@@ -505,7 +658,12 @@ fn every_accepted_plan_keeps_the_contract() {
                         accepted += 1;
                         assert_eq!(plan.levels.len(), levels as usize);
                         assert!(plan.total_size() <= params.size * (1.0 + 1e-12));
-                        assert!(plan.level_size * lower >= 9.99);
+                        let cheapest = plan
+                            .levels
+                            .iter()
+                            .flat_map(|level| [level.open, level.close])
+                            .fold(plan.stop_price, f64::min);
+                        assert!(plan.level_size * cheapest >= 10.0 - 1e-9);
                         assert!(
                             loss_at(&plan, plan.stop_price, &context) <= params.max_loss + 1e-6
                         );

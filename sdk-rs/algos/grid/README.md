@@ -14,6 +14,11 @@ What the code settles where the contract leaves room:
   current price, so `price_digits` also limits significant digits.
 - **The stop price rounds towards the market**, so rounding never takes the loss at the
   stop past `max_loss`. Fees assume maker entries and a taker stop.
+- **The venue minimum is checked at the cheapest planned order**, closes and stops
+  included. No reduce-only exemption is assumed.
+- **On isolated margin the stop is checked against the first level filled alone**, which is
+  liquidated sooner than the full grid. A later level cannot be counted on to fill: a pause
+  or a lost host cancels or strands it.
 - **The fee check assumes maker on both sides** of a round trip. A close that ends up as
   taker costs more, a known cost. `Fees` must carry
   everything the user pays, a builder fee included.
@@ -23,8 +28,12 @@ What the code settles where the contract leaves room:
   rounded range, and capped by the start plan. Repeated moves cannot drift or grow.
 - **A new range that fails a start check other than the minimum is not used**, and the old
   range stays. Below the minimum the grid pauses.
-- **A separate stop refused 3 times over with nothing else covering the fill closes that
-  fill** at market, then pauses (`separate_stop`; lead, 2026-12-28). An unknown one is
+- **Silence is not proof that a stop is gone.** Once the look-ups run out, the level is
+  cancelled, no stop is placed and the grid pauses (`attached_stop_unconfirmed`).
+- **Every cancel of an unprotected level ends in `protect_after_cancel`**, because the level
+  can fill until the cancel settles.
+- **A separate stop refused 3 times over with part of the fill uncovered closes that
+  part** at market, then pauses (`separate_stop`; lead, 2026-12-28). An unknown one is
   looked up and never leads to a close.
 - **A removed stop is a normal cancel only when its level has ended** (`stop_gone`; lead,
   2026-12-22). Flat is not enough, and an unknown level counts as resting.

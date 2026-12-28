@@ -12,7 +12,7 @@ pub(crate) enum Round {
 pub(crate) fn steps(value: f64, step: f64, round: Round) -> f64 {
     let exact = value / step;
     let nearest = exact.round();
-    if (exact - nearest).abs() <= 1e-9 * exact.abs().max(1.0) {
+    if (exact - nearest).abs() <= 1e-12 * exact.abs().max(1.0) {
         return nearest;
     }
     match round {
