@@ -12,6 +12,10 @@ above the new bullet points before running `yarn release`.
   is closed. One device at a time does this, and an open web app tab takes over
   from the CLI. Turn Auto SL on in the web or mobile app. `autosl status` shows
   what it is doing, and `autosl off` turns it off on every device.
+- **Auto SL says when it is waiting.** If it can't place a stop yet, for example
+  because a balance has not loaded, the interactive CLI warns after 15 seconds
+  and names each position without a stop, so you can place your own.
+  `autosl status` lists every wait and its reason.
 - **Enforced risk mode now uses the same rules as the web app.** An opening
   order that is too big for your max loss is sized down or refused, and the CLI
   says why. Closing orders always go through. `risk status` shows the settings
@@ -29,6 +33,12 @@ above the new bullet points before running `yarn release`.
   too,** because it would not protect the trade. A stop between the market and
   a trigger order's own trigger price is now accepted, where the exchange can
   attach a stop to that order.
+- **Under enforced risk mode, an entry whose stop loss the exchange won't take is
+  refused before anything is sent,** and the CLI says why. This covers Crypto.com,
+  Derive, TxFlow, Polymarket and most Coinbase markets, market orders on Kraken,
+  and very large market orders on ApeX.
+- **Adding to a position whose stops are all sized works again** when the market
+  order carries its own stop loss. It used to be refused as having none.
 - **After a lost connection, an order that may have filled still counts toward
   your max loss** until your orders and your positions have been read again.
 - **Symbols work as in the web app.** `btc`, `BTC/USDT` and `BYBIT:BTCUSDT.P`
@@ -50,6 +60,13 @@ above the new bullet points before running `yarn release`.
 - **Spot: `stop buy` with a size is now an ordinary buy.** It follows the same
   checks as `buy`, including `fatfinger` and `budget`. Without a size it is
   refused and asks for one. `trail` is refused if it would buy.
+- **`close` and `nuke` no longer rely on an out-of-date position list.** After a
+  dropped connection, `nuke` does not report success from an old list. Where the
+  exchange has no reduce-only market order but can be asked again, as on Coinbase
+  futures, a close reads your position first. If it can't, it is not sent and the
+  CLI says why.
+- **HyroTrader challenge accounts connect.** Their keys used to be refused because
+  the CLI used HyroTrader's demo server.
 - **Derive: `close all` no longer says a position may still be open after
   everything has closed.**
 - **MEXC: closing orders and stops sized in dollars are rounded down to whole
