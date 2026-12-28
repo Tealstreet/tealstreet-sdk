@@ -38,6 +38,8 @@ mod all_venues_tests;
 #[cfg(test)]
 mod fill_claim_tests;
 #[cfg(test)]
+mod fill_replay_tests;
+#[cfg(test)]
 mod identity_tests;
 
 /// The unauthenticated public pseudo-account, as in NX `server.ts`.
@@ -688,15 +690,14 @@ impl Account {
         &self,
         deadline_ms: u64,
     ) -> (
-        Arc<dyn Fn() -> bool + Send + Sync>,
+        crate::automation::MayStart,
         Option<safe_cex_engine::CommandAuthority>,
     ) {
         let signing = Arc::downgrade(&self.signing);
-        let may_start: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-            now_ms() < deadline_ms
-                && signing
-                    .upgrade()
-                    .is_some_and(|signing| signing.resident_available())
+        let may_start: crate::automation::MayStart = Arc::new(move || {
+            (now_ms() < deadline_ms)
+                .then(|| signing.upgrade()?.hold_resident())
+                .flatten()
         });
         let authority = self.handle.fences_command_writes().then(|| {
             let lease = self.signing.resident_authority();
@@ -1886,6 +1887,24 @@ fn exempt_from_builder_fees(options: String) -> Result<String, String> {
         .as_object_mut()
         .ok_or("Invalid engine options")?
         .insert("builderFeeExempt".into(), true.into());
+    Ok(value.to_string())
+}
+
+/// Built engine options with the trader's builder rate, when the client named one. Kept out of
+/// `engine_options`, so two devices that know different rates still share the account.
+fn with_builder_fee(
+    options: String,
+    fee: safe_cex_engine::builder_fee::BuilderFee,
+) -> Result<String, String> {
+    let Some(bps) = fee.bps() else {
+        return Ok(options);
+    };
+    let mut value: Value =
+        serde_json::from_str(&options).map_err(|_| "Invalid engine options".to_owned())?;
+    value
+        .as_object_mut()
+        .ok_or("Invalid engine options")?
+        .insert("builderFeeBps".into(), bps.into());
     Ok(value.to_string())
 }
 
@@ -3291,6 +3310,11 @@ impl Registry {
             exempt_from_builder_fees(options)?
         } else {
             options
+        };
+        let options = if public_only {
+            options
+        } else {
+            with_builder_fee(options, init.builder_fee_bps)?
         };
         let options = with_session_blofin_broker_id(
             options,
@@ -5907,6 +5931,37 @@ pub mod testing {
         run_algos_with(account, link, inbox, notify, None)
     }
 
+    /// `setup`'s Cosigned signer with `resident` installed in place, and its engine options.
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn upgraded_signing(
+        setup: &InitPayload,
+        link: Arc<SignerLink>,
+        resident: Arc<ResidentCopy>,
+    ) -> (
+        String,
+        Arc<AccountSigner>,
+        safe_cex_engine::signing::Provider,
+    ) {
+        let remote = prepare(setup, false, Some(link.clone()))
+            .unwrap()
+            .remote
+            .unwrap();
+        let options: serde_json::Value = serde_json::from_str(&remote.options_json).unwrap();
+        let identities = serde_json::from_value(options["signing"].clone()).unwrap();
+        let signing = AccountSigner::new(Some(remote.provider), identities, Some(link), None);
+        assert_eq!(signing.upgrade(resident), Ok(true));
+        let provider = signing.provider();
+        (remote.options_json, signing, provider)
+    }
+
+    /// Whether the account returned to `out`'s browser signer.
+    #[cfg(all(test, feature = "delegated-order-frames"))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn return_to_browser(account: &Account, out: Outbox) -> bool {
+        account.signing.return_to_browser(9, out).is_ok()
+    }
+
     /// Whether a signature or resident write in flight holds the account's signer, which refuses
     /// a return to the browser `Busy`.
     #[cfg(test)]
@@ -8149,6 +8204,38 @@ pub(crate) mod tests {
             json!({"other": 1, "blofinBrokerId": "SyntheticAffil02"})
         );
         assert!(with_session_blofin_broker_id("[]".into(), "blofin", false, broker()).is_err());
+    }
+
+    #[test]
+    fn a_builder_rate_reaches_the_build_but_never_the_fingerprint() {
+        let plain = init_frame("");
+        for (field, expected) in [
+            ("2.5", json!(2.5)),
+            ("0", json!(0.0)),
+            ("null", Value::Null),
+            ("11", Value::Null),
+            (r#""1""#, Value::Null),
+        ] {
+            let init = init_frame(&format!(r#","builderFeeBps":{field}"#));
+            let built = with_builder_fee("{}".into(), init.builder_fee_bps).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&built).unwrap(),
+                json!({ "builderFeeBps": expected }),
+                "{field}"
+            );
+            assert_eq!(build_fingerprint(&init), build_fingerprint(&plain));
+        }
+        assert_eq!(
+            with_builder_fee("{}".into(), plain.builder_fee_bps).unwrap(),
+            "{}"
+        );
+        assert!(
+            with_builder_fee(
+                "[]".into(),
+                init_frame(r#","builderFeeBps":1"#).builder_fee_bps
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]

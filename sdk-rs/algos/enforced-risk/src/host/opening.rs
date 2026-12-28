@@ -62,12 +62,23 @@ impl From<AttachedStopHeld> for AutoStopRefusalReason {
     }
 }
 
+/// TS: holdsPositionOn. Whether the book holds a position on that side; one of unknown size is not held.
+fn holds_position_on(book: &Book, side: PositionSide) -> bool {
+    book.positions.iter().any(|position| {
+        position.side == side
+            && native_position_size(position, &book.ctx.market)
+                .is_some_and(|size| size.is_finite() && size > 0.0)
+    })
+}
+
 /// TS: AUTO_STOP_REFUSALS. `blocked_by` names what keeps the stop from sitting nearer (TEAL-736).
+/// Reduce or close is offered only where `holds_position` (TEAL-626).
 pub fn auto_stop_refusal(
     reason: AutoStopRefusalReason,
     symbol: &str,
     side: PositionSide,
     blocked_by: Option<&AutoStopBlock>,
+    holds_position: bool,
 ) -> RuntimeMessage {
     let blocked = |kind: AutoStopBlockKind| {
         blocked_by
@@ -79,10 +90,14 @@ pub fn auto_stop_refusal(
         AutoStopRefusalReason::Flat => messages::auto_flat(),
         AutoStopRefusalReason::Unknown => messages::auto_data(),
         // past the market the general sentence is the reason: the trade itself already uses all of its max loss
-        AutoStopRefusalReason::PastMaxLoss => match blocked(AutoStopBlockKind::Entry) {
-            Some(price) => messages::auto_past_max_loss_past_entry(price),
-            None => messages::auto_past_max_loss(),
-        },
+        AutoStopRefusalReason::PastMaxLoss => {
+            match (blocked(AutoStopBlockKind::Entry), holds_position) {
+                (Some(price), true) => messages::auto_past_max_loss_past_entry(price),
+                (Some(price), false) => messages::auto_past_max_loss_past_entry_no_position(price),
+                (None, true) => messages::auto_past_max_loss(),
+                (None, false) => messages::auto_past_max_loss_no_position(),
+            }
+        }
         AutoStopRefusalReason::NoFit => match (
             blocked(AutoStopBlockKind::Entry),
             blocked(AutoStopBlockKind::Market),
@@ -569,7 +584,7 @@ pub fn decide_enforced_risk_opening(
     let reason = AutoStopRefusalReason::from(held_by);
     OpeningDecision::Refuse {
         reason,
-        message: auto_stop_refusal(reason, &market.symbol, side, None),
+        message: auto_stop_refusal(reason, &market.symbol, side, None, true),
     }
 }
 
@@ -651,7 +666,13 @@ fn decide_opening(
                     {
                         messages::auto_no_fit_distance(percent)
                     }
-                    _ => auto_stop_refusal(reason, symbol, side, none.blocked_by.as_ref()),
+                    _ => auto_stop_refusal(
+                        reason,
+                        symbol,
+                        side,
+                        none.blocked_by.as_ref(),
+                        holds_position_on(as_read, side),
+                    ),
                 };
                 return (OpeningDecision::Refuse { reason, message }, None);
             }

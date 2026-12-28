@@ -1,10 +1,15 @@
-import calculateUpnlFromLast from './exchange-display-policy.json';
 import type { AnyTimeframe } from './types';
 
 import { privateProxyIpsVultrTokyo } from '@tealstreet/proxy-ips-lists/src';
 import {
-  ExchangeName, MarginType, OrderStopTriggerType, OrderTimeInForce, OrderType, PositionMode,
+  ExchangeName,
+  MarginType,
+  OrderStopTriggerType,
+  OrderTimeInForce,
+  OrderType,
+  PositionMode,
 } from '@tealstreet/safe-cex/src/types';
+import calculateUpnlFromLast from './exchange-display-policy.json';
 
 /** Features supported by an exchange - used to skip health checks for unsupported features */
 export type ExchangeFeatures = {
@@ -1583,7 +1588,20 @@ const WhatMetadata: ExchangeMetadata = {
 };
 
 const hyperliquidCandleIntervals: readonly AnyTimeframe[] = [
-  '1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '8h', '12h', '1d', '3d', '1w', '1M',
+  '1m',
+  '3m',
+  '5m',
+  '15m',
+  '30m',
+  '1h',
+  '2h',
+  '4h',
+  '8h',
+  '12h',
+  '1d',
+  '3d',
+  '1w',
+  '1M',
 ];
 
 const HyperliquidMetadata: ExchangeMetadata = {
@@ -2453,6 +2471,15 @@ export const getExchangeMetadata = (exchange: ExchangeName, opts: Record<string,
   const metadata = exchangeMetadata[exchange];
   if (!metadata) {
     throw unknownExchangeMetadata(exchange);
+  }
+  // Coinbase's USDC perpetuals take a trigger source; its US futures and spot trigger on last only and refuse one.
+  if (exchange === 'coinbase' && /(_USDC-PERPETUAL|-PERP-INTX)$/.test(opts.symbol ?? '')) {
+    return {
+      ...metadata,
+      supportedTPSLTriggerTypes: [OrderStopTriggerType.LastPrice, OrderStopTriggerType.MarkPrice],
+      defaultTPTriggerType: OrderStopTriggerType.LastPrice,
+      defaultSLTriggerType: OrderStopTriggerType.LastPrice,
+    };
   }
   if (['bitget', 'bitgetusdc', 'bitgetinverse'].includes(exchange)) {
     // The native inverse engine has no UTA route.

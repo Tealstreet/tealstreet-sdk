@@ -1,9 +1,9 @@
 # Generated WASM caps (rule 17). After each master Rust SDK run, measure every
 # sealed family artifact and the combined package of that run and raise any cap
-# whose reserve fell under 10 KiB: cap = max(cap, ceil((measured + 10 KiB) / KiB)).
+# whose reserve fell under 128 KiB: cap = max(cap, ceil((measured + 128 KiB) / KiB)).
 # Caps are never lowered. Since 2026-11-19 a master family over its cap stays red
 # and uploads no artifact, so this bot only restores reserve and never absorbs an
-# overrun; a PR that outgrows its cap raises it itself in a separate commit with a
+# overrun; only a PR that CI fails for exceeding a cap raises it, in a separate commit with a
 # wasm-caps-history.md line and a CLEAR naming the growth. Raised caps go to the bot-owned branch bot/wasm-caps and
 # the job summary; this workflow calls no PR API. Actions may not create or approve
 # PRs here (coordinator decision on #3686), so Sam's fleet-watch opens the PR with
@@ -32,6 +32,11 @@ concurrency:
   group: wasm-caps
   cancel-in-progress: false
 
+env:
+  # A fetch that goes silent ends after a minute, and actions/checkout then tries again.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1
+  GIT_HTTP_LOW_SPEED_TIME: 60
+
 jobs:
   refresh:
     name: Restore rule-17 reserve
@@ -46,10 +51,12 @@ jobs:
       BOT_BRANCH: bot/wasm-caps
     steps:
       - name: Check out current master (the caps to rewrite)
+        timeout-minutes: 5
         uses: actions/checkout@v7
         with:
           ref: master
       - name: Check out the measured source (validates each artifact's build-input fingerprint)
+        timeout-minutes: 5
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha }}

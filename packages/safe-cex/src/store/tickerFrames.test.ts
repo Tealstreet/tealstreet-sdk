@@ -1,6 +1,6 @@
 import type { Ticker } from '../generated/Ticker';
 
-import { expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { Frame } from '@tealstreet/safe-cex-wasm/wire';
 import { nativeFixture } from '../__tests__/cutover/nativeFixture';
@@ -194,4 +194,89 @@ it('deltas and observations in one frame copy each row once and never touch publ
   expect(store.tickersBySymbol['BTC-PERP']).toBe(store.tickers[0]);
   expect(store.tickersById.ETH).toBe(store.tickers[1]);
   expect(published).toEqual(before);
+});
+
+const receiptFrame = (...words: number[]) => {
+  const bytes = new ArrayBuffer(24 + words.length * 4);
+  const view = new DataView(bytes);
+  new Uint8Array(bytes, 0, 4).set([83, 67, 88, 70]);
+  view.setUint16(4, 1, true);
+  view.setUint16(6, 1, true);
+  view.setFloat64(8, 99_000, true);
+  view.setUint16(16, 38, true);
+  view.setUint32(20, words.length * 4, true);
+  words.forEach((value, slot) => view.setUint32(24 + slot * 4, value, true));
+  return new Frame(bytes);
+};
+
+describe('ticker receipts', () => {
+  const loaded = () => {
+    const store = new FrameStore();
+    store.apply(nativeFixture({ tickers: [ticker] }, []));
+    return store;
+  };
+
+  it('reports equal deliveries to their own subscribers and wakes nobody else', () => {
+    const store = loaded();
+    const ui = vi.fn();
+    const heard = vi.fn();
+    store.subscribe(ui);
+    const stop = store.subscribeTickerReceipts(heard);
+    const before = store.data;
+    store.apply(receiptFrame(0, 3));
+    store.apply(receiptFrame(0, 0));
+    const receipt = { symbol: 'BTC-PERP', last: 3 };
+    expect(heard.mock.calls).toEqual([
+      [[{ ...receipt, lastIsTrade: true, lastReported: true }]],
+      [[{ ...receipt, lastIsTrade: false, lastReported: false }]],
+    ]);
+    expect(store.data).toBe(before);
+    expect(ui).not.toHaveBeenCalled();
+    stop();
+    store.apply(receiptFrame(0, 3));
+    expect(heard).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses a row the table lacks, and one failing subscriber does not silence another', () => {
+    const store = loaded();
+    const heard = vi.fn();
+    store.subscribeTickerReceipts(() => {
+      throw new Error('broken');
+    });
+    store.subscribeTickerReceipts(heard);
+    expect(() => store.apply(receiptFrame(5, 3))).toThrow('Invalid ticker receipt row');
+    expect(heard).not.toHaveBeenCalled();
+    expect(() => store.apply(receiptFrame(0, 3))).toThrow('ticker receipt subscriber failed');
+    expect(heard).toHaveBeenCalledOnce();
+  });
+
+  it('delivers no receipt from a frame whose ticker update was refused', () => {
+    const store = loaded();
+    const heard = vi.fn();
+    store.subscribeTickerReceipts(heard);
+    const receipts = receiptFrame(0, 3);
+    // Each section fails after the frame decoded, so the receipt beside it reads a stale row.
+    for (const broken of ['tickers', 'tickerDeltas', 'tickerObservations', 'optionTickers'] as const) {
+      const frame = receiptFrame(0, 3);
+      vi.spyOn(frame, broken).mockImplementation(() => {
+        throw new Error(`bad ${broken}`);
+      });
+      expect(() => store.apply(frame)).toThrow(`bad ${broken}`);
+    }
+    expect(heard).not.toHaveBeenCalled();
+    store.apply(receipts);
+    expect(heard).toHaveBeenCalledOnce();
+  });
+
+  it('still delivers a receipt beside a refused section that is not about tickers', () => {
+    const store = loaded();
+    const heard = vi.fn();
+    store.subscribeTickerReceipts(heard);
+    const frame = receiptFrame(0, 3);
+    vi.spyOn(frame, 'balance').mockImplementation(() => {
+      throw new Error('bad balance');
+    });
+    expect(() => store.apply(frame)).toThrow('bad balance');
+    expect(heard).toHaveBeenCalledOnce();
+  });
 });

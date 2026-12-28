@@ -40,10 +40,7 @@ impl Case {
                 .unwrap();
                 let mut orders = vec![good.clone()];
                 if matches!(self, Self::EntropyValidation) {
-                    orders.push(PlaceOrderOpts {
-                        amount: -1.,
-                        ..good
-                    });
+                    orders.push(PlaceOrderOpts { amount: 0., ..good });
                 }
                 Command::PlaceOrders { command, orders }
             }

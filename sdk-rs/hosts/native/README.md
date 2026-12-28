@@ -142,6 +142,15 @@ its own refused IP and the load balancer picks a node per request. A pool refusa
 that names no IP is not attributable and is dropped. Tunnelled sends are left to
 the tunnel's own policy.
 
+The tunnel may ask a signed-in HOW socket for a newer token shortly before the accepted
+one ends (`src/how_sign_in.rs`). The socket then looks for one every 250 ms through the
+account's own token provider and signs in with it on the same connection. The old token
+serves until then; requests already sent keep their answers, and new ones wait only for
+the tunnel's answer to a sign-in. A refused newer token is tried once and the old one is
+sent again. Once the sign-in has ended, readiness waits for a newer token. A request the
+tunnel answers with exactly `Unauthorized: Please authenticate first` was never forwarded,
+so it is `NotSent`; any other lost answer stays unconfirmed. Neither is sent again here.
+
 Private socket relays hide tunnel authentication and report open only after the
 upstream is ready, under a 15-second deadline. Per-feed silent connections
 advance the sticky candidate chain, matching the SDK's `WsDirectFallback`.

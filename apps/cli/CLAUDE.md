@@ -182,6 +182,7 @@ src/
 ├── audit-log.ts             # ~/.tealstreet/audit.log append-only write-op trail (TSBUG-107; off by default, `audit` cmd)
 ├── enforced-risk-settings.ts # synced enforced-risk settings read/PATCH (TEAL-471, TEAL-751)
 ├── auto-stop/               # Auto SL host: news-gateway socket, maintainer lease, crate-driven driver (REPL), `one-shot.ts`, `autosl`/`risk`
+├── spike-triggers/          # Spike rule host on Auto SL's gateway socket (REPL), claims, orders, the `spike` command (TEAL-1316)
 ├── scripts-store.ts         # ~/.tealstreet/scripts/*.ts file-based loader (SPEC §5.1) + initial-load promise for the dispatcher race-fix
 ├── script-dispatcher.ts     # parseScriptInvocation — pure helper for runStep's `script:<name>` arm (SPEC §6.1)
 ├── bun-transpile.ts         # Bun.Transpiler primitive for `runScriptFromHost` (fn-ref skips it; here for forward-compat)
@@ -426,6 +427,15 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   position has not shown yet (`unprovenCliFills`, cli-core's `ledger.ts`), and a read that proves them schedules a round.
 - **`pause` and `readOrders` steps send nothing**: a pause answers `done` after its wait, and an orders read only once
   the store holds a read asked for after the step. Of the crate's recheck times for a side, the earliest wins.
+- **What Auto SL waits on is the crate's answer too** (`AutoStopMaintainer.waits`: an unread balance, a side not judged
+  since the turn-on, an out-of-date list, unread data, a stop not shown yet). `waits.ts` only dates and words it, for
+  `autosl status` and one `warn` per wait after 15 s (web's `BALANCE_WAIT_NOTICE_MS`), with all accounts in one line because
+  the terminal drops lines past its rate limit. It is asked after each round and never schedules one. Refusals
+  (past max loss, a rejected stop) are the crate's own warnings, not waits. **An out-of-date or incomplete list proves
+  nothing**: a stop only it shows is `unproven`, a wait it no longer shows goes back to the crate as `kept` and is
+  answered again, and status says `unknown`. For 30 s after a stop is sent no text asks for
+  one's own; past that it does, whatever the lists' state: the stop may never have landed.
+  `storeViewOf` only reads; a run's view goes through `runViewOf`, which first settles the fills the store proves.
 - **`breakeven` on Auto SL's own stop makes it the trader's** (cli-core's `editTraderStop`); `move` and `bump` do not.
 - **An exclusion the crate forgot is scoped to its revision and written back** (TEAL-600): an excluded flat symbol is
   visited so the crate can forget the mark when it sees the side flat. Each forgotten mark keeps the critical
@@ -455,6 +465,30 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   registers the maintainer class in `core.ts` when it loads. `terminal-gone.test.ts` runs without a wasm build in CI.
 - `autosl off` is refused from a webhook body or web-tab `cmd:exec` locally in `repl.ts`; cli-core's
   `webhookRefusal` list should carry `autosl` too.
+
+### Spike rules in the REPL (`src/spike-triggers/`, TEAL-1316)
+
+The CLI HOSTS the crate's `SpikeEngineHost` through the host shared with the web
+(`packages/script-api-core/src/order/spikeTriggers`); there is no rule logic in TypeScript here.
+
+- **It lives and dies with Auto SL's gateway socket** (`onGateway` in `auto-stop/index.ts`), so a login change
+  rebuilds both. Its lease is its own (`spike:<Auto SL's lease key>`), always claimed `visible: false`. No answer from
+  the gateway means nothing fires; there is no fallback standing.
+- **Only a `landed` claim sends** (`claims.ts`). A 4xx is `failed`; a lost or unclear answer returns nothing, and the
+  engine's own 5 s wait ends the firing unsent. Keep the claim timeout under that wait.
+- **Orders take the typed command's path** (`orders.ts`): `prepareCliOrder`, `openingGuards`, `startCliChase`, the
+  audit log. A deferred Auto SL opening is sized as it is sent, so the size told to the engine is `cliOrderAsSent`.
+  `fatFingerCeiling` (USD, synced) is asked again at every opening send, as on the web. A rule's close skips the TradFi
+  preflight (`prepareRuleClose`); a typed close does not. No order id back is audited `sent, not confirmed`.
+- **Simulation is standing `off`**: every send is refused `notSent`, and so is every cancel except of a rule's own limit.
+  Stopping a chase still works.
+- **On exit** `stopAutoStop()` stops the hosts, then `spikeOrdersEnded()` waits up to 5 s for their cancels and chases
+  before the exchanges stop. `left-behind.ts` files name their process, so a CLI still running is not taken for dead.
+- **Rules are saved whole against the critical revision** (`saveSpikeTriggers`); a rule this version cannot read is
+  written back untouched. A server without the field reads as `spikeTriggers: undefined`, never as no rules.
+- `spike add|edit|arm|disarm|remove` are refused from a webhook body or web-tab `cmd:exec`. In the shell, `add`, `edit`
+  and `arm` run through `runSingleCommand` because they need the market and Auto SL's state.
+- `session.wasm.test.ts` fires a rule on the real engine (`SAFE_CEX_WASM_TESTS=1`).
 
 ### `login` / `logout` / `auth` exist as subcommands AND REPL commands
 
@@ -725,6 +759,13 @@ still render watch messages while waiting for their first candle.
 
 **Exchange events (`✓ Fill:`, command output, `Exchange error:` / `warning:`) are wired by `setupExchangeListeners`, once per emitter** — `use` on an already enabled account returns the same exchange, and re-wiring it printed every fill once per switch. Add handlers there; never call `exchange.emitter.on(...)` at a call site.
 
+**One account, one connection.** `ExchangeManager.enable` shares a connect that is still running, and
+`account <name>` goes through it (`CLIPlatformAdapter.connectAccount`). It used to open its own, so typing it while
+the startup connect ran left two engines: every fill printed twice, was counted twice by enforced risk, and put Auto
+SL's stop too close. **The manager's `onConnected` attaches the listeners** (`repl.ts`), for every way in: an override run
+(a web tab's `cmd:exec`, a scoped `when`) skips the session update, so wiring there left its fills uncounted. The
+connect runs outside the command's adapter context, or later fills would print to a finished web command. Never pair `createExchange` with `startExchange` outside the manager in the REPL.
+
 **`logger.ts` must add no module-level timers at all.** `src/index.ts` imports
 it at the top, so every subcommand pays for it: a ref'd `setInterval` here meant
 `account add`, `exec` and friends printed their output, finished, and then hung
@@ -853,10 +894,11 @@ name}` footer segment auto-runs the named script ~1×/sec
   `set ec`, blocking waits, and capture writeback all see failures.
   Do not collapse returned failures back into plain `{ handled: true }`.
   `command-outcome.ts` restores allowlisted `errorDetails` (including client IDs,
-  unknown outcomes and partial accepted IDs) before the REPL throws. Its retry
-  loop stops on unknown outcomes or accepted partial members; it must never
-  reissue the whole write in those cases. Fully rejected operations retain the
-  explicit retry count and the already-reported flag.
+  unknown outcomes and partial accepted IDs) before the REPL throws. `retry` repeats a
+  command only when it is proven `notSent` with no effects. A rejection, an unknown
+  outcome or a missing one is never repeated. `retry N script:<name>` follows the same
+  rule over every write the run made, even ones the script caught (`script-runner.ts`
+  `trackWrites`), on top of the idempotent gate.
 - **`FilePreprocessStore` (`src/preprocess-store.ts`).** Subclasses
   `MemoryPreprocessStore` from `cli-core` to persist vars/aliases to
   `~/.tealstreet/vars.json` + `~/.tealstreet/aliases.json` after every
