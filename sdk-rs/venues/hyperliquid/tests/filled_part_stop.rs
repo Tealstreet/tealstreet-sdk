@@ -581,7 +581,7 @@ fn a_refused_stop_for_a_part_that_grew_is_never_called_covered() {
     assert!(done(&actions), "{actions:?}");
     let told = said(&actions);
     assert!(
-        told.contains("A stop for 1 of it was not confirmed"),
+        told.contains("A stop for 1 of it was refused by Hyperliquid"),
         "{told}"
     );
     assert!(!told.contains("covers"), "{told}");
@@ -932,6 +932,139 @@ fn a_failed_cancel_of_the_others_is_the_reason_an_unread_entry_stays() {
     // Trying again protects the filled part, so this is no "cancel anyway".
     assert!(!error.message.contains(CANCEL_HELD), "{}", error.message);
     assert!(writes(&actions).is_empty());
+}
+
+/// Someone else cancelled the entry first: its end is told, never as this cancel's doing.
+#[test]
+fn an_entry_already_closed_with_a_part_filled_is_not_called_cancelled_by_this() {
+    let mut run = started();
+    let cancel = run.covered(&part(&legs()));
+    let covered = run.answer(&cancel, GONE);
+    let (bare_run, bare) = bare(GONE);
+    for (mut run, actions, open, stop) in [
+        (
+            run,
+            covered,
+            "2",
+            "A separate stop at 80 covers the filled part.",
+        ),
+        (bare_run, bare, "2.9", "That is too small for a stop"),
+    ] {
+        let last = read(&actions, "orderStatus").unwrap();
+        let actions = run.answer(&last, &ended("canceled", open));
+        assert!(done(&actions), "{actions:?}");
+        let told = said(&actions);
+        for text in ["was already closed after", stop] {
+            assert!(told.contains(text), "{told}");
+        }
+        assert!(!told.contains("was cancelled"), "{told}");
+    }
+}
+
+/// The second entry, order 20, with its own stop 21.
+fn second(size: &str, open: &str) -> Value {
+    let mut row = entry(20, open, &[stop(21, "80", size, TRADERS)]);
+    row["origSz"] = size.into();
+    row
+}
+/// Cancels order 9, 1 of 3 filled, and then order 20. Order 9 ends on the stream while its status
+/// is being read, and the read's answer closes it. Returns what follows order 20's accepted cancel.
+fn second_cancelled(size: &str, open: &str, filled: &str, held: &str) -> (Run, Vec<Action>) {
+    let mut run = Run::new(&[
+        entry(9, "3", &legs()),
+        legs()[0].clone(),
+        second(size, size),
+        stop(21, "80", size, TRADERS),
+    ]);
+    let mut rows = part(&legs());
+    rows.extend([second(size, open), stop(21, "80", size, TRADERS)]);
+    let actions = run.cancel(&["9", "20"]);
+    let actions = run.judge(&actions, &rows, held);
+    let (place, cloid) = run.separate(&actions, "1");
+    run.answer(&place, RESTING);
+    let shown = run.show(&stop(50, "80", "1", &cloid));
+    let sent = writes(&shown);
+    assert_eq!(cancelled_ids(&sent[0]), [9]);
+    let actions = run.answer(&sent[0], CANCELLED);
+    let last = read(&actions, "orderStatus").unwrap();
+    let s = run.s;
+    let late = stream(
+        &mut run.e,
+        s,
+        &[update(&entry(9, "2", &[]), "canceled", 77.)],
+    );
+    run.keep(late);
+    let actions = run.answer(&last, &ended("canceled", "2"));
+    assert!(said(&actions).contains("cancelled after 1 filled"));
+    let sent = writes(&actions);
+    assert_eq!(sent.len(), 1, "{actions:?}");
+    let cancel = if action(&sent[0])["type"] == "cancel" {
+        sent[0].clone()
+    } else {
+        let (place, cloid) = run.separate(&actions, filled);
+        run.answer(&place, &RESTING.replace("50", "60"));
+        writes(&run.show(&stop(60, "80", filled, &cloid)))[0].clone()
+    };
+    assert_eq!(cancelled_ids(&cancel), [20]);
+    let actions = run.answer(&cancel, CANCELLED);
+    (run, actions)
+}
+fn second_ended(size: &str, open: &str) -> String {
+    json!({"status":"order","order":{"order":second(size, open),"status":"canceled"}}).to_string()
+}
+
+/// Order 9's 1 is all of order 20 (0.5), or more than it had filled (0.1 of 3).
+#[test]
+fn a_late_end_of_one_entry_never_closes_the_next_one() {
+    for (size, open) in [("0.5", "0.4"), ("3", "2.9")] {
+        let (mut run, actions) = second_cancelled(size, open, "0.1", "1.1");
+        assert!(writes(&actions).is_empty(), "{size}: {actions:?}");
+        let last = read(&actions, "orderStatus").expect("its own end is read");
+        let actions = run.answer(&last, &second_ended(size, open));
+        assert!(done(&actions) && writes(&actions).is_empty(), "{size}");
+        let told = said(&actions);
+        let text = "after 0.1 filled. That is too small for a stop";
+        assert!(told.contains(text), "{size}: {told}");
+    }
+}
+
+/// Order 9's 1 is less than the 1.5 of order 20 that had filled.
+#[test]
+fn a_smaller_late_end_of_one_entry_never_hides_what_the_next_one_filled() {
+    for (open, total, more) in [("1.5", "1.5", None), ("1", "2", Some("0.5"))] {
+        let (mut run, actions) = second_cancelled("3", "1.5", "1.5", "2.5");
+        let last = read(&actions, "orderStatus").expect("its own end is read");
+        let mut actions = run.answer(&last, &second_ended("3", open));
+        let told = said(&actions);
+        let text = format!("cancelled after {total} filled");
+        assert!(told.contains(&text), "{told}");
+        if let Some(more) = more {
+            let (place, _) = run.separate(&actions, more);
+            actions = run.answer(&place, &RESTING.replace("50", "61"));
+        }
+        assert!(done(&actions) && writes(&actions).is_empty(), "{total}");
+    }
+}
+
+/// The stream can tell the end before the cancel is answered: no status read is needed then.
+#[test]
+fn a_small_part_whose_end_the_stream_told_first_is_told_at_once() {
+    let mut run = started();
+    let actions = run.cancel(&["9"]);
+    let rows = [entry(9, "2.9", &legs()), legs()[0].clone()];
+    let actions = run.judge(&actions, &rows, "2");
+    let sent = writes(&actions);
+    let s = run.s;
+    let row = entry(9, "2.88", &[]);
+    let late = stream(&mut run.e, s, &[update(&row, "canceled", 77.)]);
+    assert!(said(&late).is_empty(), "{late:?}");
+    run.keep(late);
+    let actions = run.answer(&sent[0], CANCELLED);
+    assert!(read(&actions, "orderStatus").is_none());
+    assert!(done(&actions), "{actions:?}");
+    let told = said(&actions);
+    let text = "after 0.12 filled. That is too small for a stop";
+    assert!(told.contains(text), "{told}");
 }
 
 /// A sent leverage change, never answered here.
