@@ -172,7 +172,7 @@ const baseOf = (exchange: ExchangeLike, market: Market, gate: Gate): CliGateBase
     settings: knownRead(gate.host.readSettings()),
     ...(account ? { account } : {}),
     freshPositionsRead: hasFreshPositionsRead(exchange),
-    trade: { ...cliTradeSpec(exchange, market), minimumAmount: cliSmallestOrder(exchange, market.symbol) },
+    trade: cliTradeSpec(exchange, market),
     chases: runningCliChases(exchange, market.symbol),
     twaps: runningCliTwaps(exchange, market.symbol),
     ledger: account ? heldCliLedger(account) : null,
@@ -180,6 +180,12 @@ const baseOf = (exchange: ExchangeLike, market: Market, gate: Gate): CliGateBase
     sentBrackets: account ? sentBracketsOf(account, market.symbol) : {},
     at: Date.now(),
   };
+};
+
+/** As `baseOf`, for deciding a size: asks the engine for its smallest order, which no fill listener may do. */
+const decisionBaseOf = (exchange: ExchangeLike, market: Market, gate: Gate): CliGateBase => {
+  const base = baseOf(exchange, market, gate);
+  return { ...base, trade: { ...base.trade, minimumAmount: cliSmallestOrder(exchange, market.symbol) } };
 };
 
 const admitInputOf = (
@@ -192,7 +198,7 @@ const admitInputOf = (
 ): CliAdmitInput => {
   feedEvidence(exchange, market, gate.account);
   return {
-    ...baseOf(exchange, market, gate),
+    ...decisionBaseOf(exchange, market, gate),
     sendId,
     order: {
       symbol: order.symbol,
@@ -976,7 +982,7 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
   const outcome = decide(
     (): CliAlgoStartOutcome => {
       feedEvidence(exchange, market, gate.account);
-      const gated = { ...baseOf(exchange, market, gate), input, sendId };
+      const gated = { ...decisionBaseOf(exchange, market, gate), input, sendId };
       return viaAutoStop ? autoStop!.algoStart!(exchange, gate.account!, gated) : cliAlgoStart(gated);
     },
     !input.reduceOnly,
