@@ -7,6 +7,45 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — rule-17 reserve raised from 10 KiB to 128 KiB, every cap
+
+Under a 10 KiB reserve almost every engine change needed its own cap raise. Every cap is now the size
+[master CI](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52190003519) measured at `4a25df80e5`, plus the
+131072 B reserve, rounded up to a KiB by `update-wasm-caps.mjs`. From here a PR touches the caps only when CI fails it
+for exceeding one.
+
+| module | master B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 23001415 | 23023616 | 23133184 |
+| apexomni | 2432974 | 2438144 | 2564096 |
+| asterdex | 2636401 | 2642944 | 2767872 |
+| backpack | 2467997 | 2468864 | 2599936 |
+| binance | 2779917 | 2786304 | 2911232 |
+| bingx | 2650053 | 2656256 | 2781184 |
+| bitget | 3304398 | 3308544 | 3435520 |
+| bitrue | 2232338 | 2238464 | 2364416 |
+| bitunix | 2382384 | 2393088 | 2513920 |
+| blofin | 2466882 | 2469888 | 2598912 |
+| bybit | 3060762 | 3061760 | 3192832 |
+| coinbase | 2648275 | 2654208 | 2780160 |
+| cryptocom | 2132959 | 2139136 | 2264064 |
+| derive | 2375994 | 2380800 | 2507776 |
+| grvt | 2435007 | 2440192 | 2566144 |
+| hyperliquid | 2721967 | 2727936 | 2853888 |
+| kraken | 2590354 | 2595840 | 2721792 |
+| kucoin | 2191783 | 2196480 | 2323456 |
+| kucoinspot | 2922164 | 2927616 | 3053568 |
+| lighter | 2631047 | 2633728 | 2762752 |
+| mexc | 2273391 | 2276352 | 2405376 |
+| okx | 2477466 | 2487296 | 2609152 |
+| orderly | 2070522 | 2073600 | 2201600 |
+| paradex | 2672499 | 2672640 | 2803712 |
+| phemex | 2478087 | 2481152 | 2610176 |
+| polymarket | 1937136 | 1943552 | 2068480 |
+| txflow | 2456352 | 2462720 | 2587648 |
+| weex | 2333850 | 2337792 | 2465792 |
+| woo | 3189384 | 3197952 | 3320832 |
+
 ## 2026-12-27 — #4728 raises the combined ceiling
 
 SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
