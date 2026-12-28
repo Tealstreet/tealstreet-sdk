@@ -126,8 +126,12 @@ label, header tuple or auth operation) is kept only when `isSafeDiagnosticPrefix
 plainly value-free: ASCII words of at most 15 letters, lowercase hyphen- or
 underscore-joined words of at most 3 parts and 32 characters (`private-uninitialized`),
 a lone `-`, numbers of at most 8
-digits and `[tag]` tokens (`[lighter-robinhood]`). Mixed letters and digits
-(`1000PEPEUSDT`), uppercase joined symbols (`BTC-PERP`), decimals, paths,
+digits in all, with or without a decimal point (`0.0123`), a market symbol, a listed
+contraction (`can't`) and `[tag]` tokens (`[lighter-robinhood]`). A market symbol is an optional
+10, 100, 1000… multiplier, 2 to 10 capitals and a `USDT`, `USDC`, `USD` or `PERP` ending
+(`1000PEPEUSDT`, `BTC-PERP`, `BTC-USDT-SWAP`), whose capitals are not themselves a credential word: an
+order's refusal names its market and price, and without them the trader lost the reason.
+Other mixed letters and digits, other uppercase joined words, paths, other
 apostrophes, an assignment, quote, `%` escape, hex/base64 run, JWT, joined header
 name (`X-CH-SIGN`), marker or non-ASCII lookalike redacts the whole string, as before:
 short alphanumeric secrets are exactly what the check cannot tell apart.
@@ -164,7 +168,7 @@ real message readable, and the set stays minimal.
 **Accepted residuals (Review A @4d97f26f).** With no credential word in the prefix,
 these shapes are kept even when they happen to hold a value, because the predicate
 cannot tell them from prose: a lone letters-only word of at most 15 letters; a number
-of at most 8 digits (so a short numeric PIN); a `[tag]` token; a lowercase joined word
+of at most 8 digits (so a short numeric PIN); a word shaped as a market symbol; a `[tag]` token; a lowercase joined word
 of at most 3 parts and 32 characters (`correct-horse-battery`); and any of these with
 trailing `.,:;!?)` stripped (`Hunter!` counts as a word). Also kept: a plain word after
 `Unauthorized`, which is not a credential word (`Unauthorized hunterword apiKey=x`),

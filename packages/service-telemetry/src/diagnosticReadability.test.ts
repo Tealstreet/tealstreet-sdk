@@ -218,3 +218,10 @@ describe('context a report needs', () => {
     expect(performance.now() - start).toBeLessThan(3_000);
   });
 });
+
+it.each([
+  'Order 1000PEPEUSDT refused at 0.0123: request timed out',
+  "Can't edit BTC-PERP: price 97250.5 is too far from the market",
+])('keeps the market, the price and the reason before a labelled value: %s', (reason) => {
+  expect(diagnosticText(`${reason} signature=made-up-value`)).toBe(`${reason} signature=[REDACTED]`);
+});
