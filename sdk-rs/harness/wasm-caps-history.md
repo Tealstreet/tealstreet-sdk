@@ -6520,6 +6520,8 @@ rounds up to a KiB.
 | --- | ---: | ---: | ---: | ---: | --- |
 | bitget | [3312098](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52096358229/job/161089377700) | 3308544 | 3322880 | 10782 | n/a |
 
+Merged with master `6a1c6fb61b`, the combined, KuCoin Spot and WOO caps take master's values until CI measures the merge.
+
 ## 2026-12-27 — Hyperliquid for cancels that find the order gone (#4742)
 
 At `306db5b7`, reading an already-gone order's status before a cancel counts as done (TEAL-1262) puts the family
