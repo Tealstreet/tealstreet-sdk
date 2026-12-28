@@ -31,6 +31,9 @@ struct Venue {
     proofs: Vec<f64>,
     /// How many of the first proof reads Lighter's rate limit refuses.
     limited_proofs: usize,
+    /// How many `nextNonce` reads are answered before the rate limit refuses the rest.
+    open_nonce_reads: usize,
+    nonce_reads: usize,
     nonce: u64,
     /// The nonce each cancel took.
     nonces: Vec<u64>,
@@ -78,6 +81,8 @@ impl Venue {
             sent: Vec::new(),
             proofs: Vec::new(),
             limited_proofs: 0,
+            open_nonce_reads: usize::MAX,
+            nonce_reads: 0,
             nonce: 10,
             nonces: Vec::new(),
             counted_after: 0.0,
@@ -150,6 +155,11 @@ impl Venue {
             self.nonce = self.nonce.max(nonce);
         }
         if r.url.contains("nextNonce") {
+            self.nonce_reads += 1;
+            if self.nonce_reads > self.open_nonce_reads {
+                reply_at(&mut self.engine, now, r, 429, LIMITED);
+                return;
+            }
             let body = json!({"code":200,"nonce":self.nonce}).to_string();
             reply_at(&mut self.engine, now, r, 200, &body);
         } else if r.url.contains("sendTx") {
@@ -414,7 +424,7 @@ fn a_rate_limit_stops_the_rest_and_the_accepted_ones_keep_their_proof() {
         );
         assert!(
             error.message.contains(
-                "The cancel of your ETH order was not sent, so it may still be open: Lighter rate limit is active"
+                "The cancel of 2 of your ETH orders was not sent, so they may still be open: Lighter rate limit is active"
             ),
             "{error:?}"
         );
@@ -427,6 +437,127 @@ fn a_rate_limit_stops_the_rest_and_the_accepted_ones_keep_their_proof() {
             v.proofs
         );
     }
+}
+
+/// The nonce read between two cancels is what a real rate limit refuses next. It stops the
+/// rest like a refused cancel, and what was sent still gets its proof.
+#[test]
+fn a_rate_limited_nonce_read_stops_the_rest_and_keeps_the_proof_of_what_was_sent() {
+    const UNSENT: &str = "so they may still be open: Lighter rate limit is active";
+    // Accepted, accepted, then an HTML 429 whose cancel stays unknown.
+    let mut v = Venue::new(&[43, 44, 45, 46])
+        .ends(42, "canceled", "0")
+        .ends(43, "canceled", "0");
+    v.open_nonce_reads = 1;
+    v.limited_proofs = 1;
+    v.answers.insert(44, vec![(429, "<html>slow down</html>")]);
+    let error = v.cancel(&[42, 43, 44, 45, 46]).unwrap_err();
+    assert_eq!(v.sent, [42, 43, 44], "nothing is sent or resent");
+    assert_eq!(v.nonce_reads, 2);
+    assert_eq!(
+        statuses(&error),
+        ["applied", "applied", "unknown", "notSent", "notSent"]
+    );
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert!(error.message.contains(UNSENT), "{error:?}");
+    let last = *v.sent_at.last().unwrap();
+    assert!(v.proofs[0] >= last + 2_000.0, "{:?}", v.proofs);
+    assert!(v.proofs[1] >= v.proofs[0] + 2_000.0, "{:?}", v.proofs);
+
+    // Accepted, then refused as gone: a read still settles how that one ended.
+    let mut v = Venue::new(&[43, 44, 45, 46])
+        .ends(42, "canceled", "0")
+        .ends(43, "filled", "2");
+    v.open_nonce_reads = 1;
+    v.answers.insert(43, vec![(400, INACTIVE)]);
+    let error = v.cancel(&[42, 43, 44, 45, 46]).unwrap_err();
+    assert_eq!(v.sent, [42, 43]);
+    assert_eq!(v.nonce_reads, 2);
+    assert_eq!(
+        elements(&error),
+        [
+            ("applied".to_owned(), None),
+            ("notSent".to_owned(), Some(Outcome::Rejected)),
+            ("notSent".to_owned(), Some(Outcome::NotSent)),
+            ("notSent".to_owned(), Some(Outcome::NotSent)),
+            ("notSent".to_owned(), Some(Outcome::NotSent)),
+        ]
+    );
+    assert_eq!(error.outcome, None, "{error:?}");
+    assert!(error.message.contains("already filled"), "{error:?}");
+    assert!(error.message.contains("3 of your ETH orders"), "{error:?}");
+    assert!(error.message.contains(UNSENT), "{error:?}");
+    assert!(v.proofs[0] >= v.sent_at[1] + 2_000.0, "{:?}", v.proofs);
+
+    // Only a plain refusal is out: nothing is left to prove, so it ends at once.
+    let mut v = Venue::new(&[43, 44]);
+    v.open_nonce_reads = 1;
+    v.answers
+        .insert(42, vec![(400, r#"{"code":21701,"message":"refused"}"#)]);
+    let error = v.cancel(&[42, 43, 44]).unwrap_err();
+    assert_eq!(v.sent, [42]);
+    assert_eq!(v.nonce_reads, 2);
+    assert!(v.proofs.is_empty());
+    assert_eq!(
+        elements(&error),
+        [
+            ("notSent".to_owned(), Some(Outcome::Rejected)),
+            ("notSent".to_owned(), Some(Outcome::NotSent)),
+            ("notSent".to_owned(), Some(Outcome::NotSent)),
+        ]
+    );
+    assert!(error.message.contains("2 of your ETH orders"), "{error:?}");
+    assert!(error.message.contains(UNSENT), "{error:?}");
+}
+
+/// Every sentence the summary can hold, said of one order and of several.
+#[test]
+fn the_summary_says_how_many_orders_a_sentence_is_about() {
+    let mut v = Venue::new(&[43, 44])
+        .ends(43, "filled", "2")
+        .ends(44, "filled", "2");
+    let error = v.cancel(&[42, 43, 44]).unwrap_err();
+    assert_eq!(
+        error.message,
+        "Lighter accepted the cancel of your ETH order but did not confirm how it ended, so it may still be open or may have filled. Check your open orders and fills before trying again. 2 of your ETH orders had already filled (2 of 2) before the cancel, so they were not cancelled."
+    );
+
+    let mut v = Venue::new(&[43, 44, 45]);
+    v.lost.extend([44, 45]);
+    let error = v.cancel(&[42, 43, 44, 45]).unwrap_err();
+    assert_eq!(
+        error.message,
+        "Lighter accepted the cancel of 2 of your ETH orders but did not confirm how they ended, so they may still be open or may have filled. Check your open orders and fills before trying again. We couldn’t confirm the cancel of 2 of your ETH orders, so they may still be open. Check your open orders and fills before trying again."
+    );
+
+    let mut v = Venue::new(&[43]);
+    v.answers.insert(42, vec![(200, INACTIVE)]);
+    v.answers.insert(43, vec![(200, INACTIVE)]);
+    let error = v.cancel(&[42, 43]).unwrap_err();
+    assert_eq!(
+        error.message,
+        "2 of your ETH orders were already closed when the cancel arrived, and whether they filled is not confirmed yet. Check your fills before placing them again."
+    );
+}
+
+/// A proxy can answer in Lighter's shape with any amount of text.
+#[test]
+fn a_long_refusal_is_cut_in_the_text_shown() {
+    let body: &'static str = Box::leak(
+        json!({"code":21707,"message":"é".repeat(5_000)})
+            .to_string()
+            .into_boxed_str(),
+    );
+    let mut v = Venue::new(&[]);
+    v.answers.insert(42, vec![(200, body)]);
+    let error = v.cancel(&[42]).unwrap_err();
+    assert_eq!(
+        error.message,
+        format!(
+            "Lighter refused the cancel of your ETH order, so it may still be open: {}…",
+            "é".repeat(200)
+        )
+    );
 }
 
 /// A refusal of the account or key is no word about the order, and the next would get it too.

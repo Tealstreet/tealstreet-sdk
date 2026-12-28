@@ -30,6 +30,8 @@ const PACE_MS: u32 = 100;
 /// its nonce is read again before another cancel may take it.
 const LOST_WAIT_MS: u32 = 750;
 const LOST_WAITS: u8 = 2;
+/// Lighter's own refusals are short; anything longer is some proxy's page.
+const REASON_CHARS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum End {
@@ -235,14 +237,21 @@ impl Sweep {
         if !several {
             return Err(whole);
         }
-        let mut messages: Vec<&str> = Vec::new();
-        for error in &failed {
+        // Orders on one market can share a sentence: it then says how many they are.
+        let mut said: Vec<(&str, &str, usize)> = Vec::new();
+        for (row, error) in self.rows.iter().zip(&errors) {
+            let Some(error) = error else { continue };
             let message = error.message.trim_end_matches('.');
-            if !messages.contains(&message) {
-                messages.push(message);
+            match said.iter_mut().find(|(own, ..)| *own == message) {
+                Some((.., orders)) => *orders += 1,
+                None => said.push((message, &row.symbol, 1)),
             }
         }
-        whole.message = format!("{}.", messages.join(". "));
+        let said: Vec<String> = said
+            .into_iter()
+            .map(|(message, symbol, orders)| counted(message, symbol, orders))
+            .collect();
+        whole.message = format!("{}.", said.join(". "));
         whole.presents = true;
         let filled = |row: &Row| matches!(row.end, Some(End::Filled(_)));
         if !self.rows.iter().all(filled) {
@@ -293,6 +302,28 @@ fn their_order(symbol: &str) -> String {
         format!("your {symbol} order")
     }
 }
+/// One of this file's sentences about `orders` orders on one market. The reason after ": "
+/// may be Lighter's own words, so it stays as it is.
+fn counted(message: &str, symbol: &str, orders: usize) -> String {
+    if orders < 2 {
+        return message.to_owned();
+    }
+    let (head, why) = message
+        .split_once(": ")
+        .map_or((message, String::new()), |(head, why)| {
+            (head, format!(": {why}"))
+        });
+    let one = their_order(symbol);
+    let many = format!("{orders} of {one}s");
+    let head = head
+        .replacen(&one, &many, 1)
+        .replacen(&one.replacen('y', "Y", 1), &many, 1)
+        .replace(" it was ", " they were ")
+        .replace(" was already ", " were already ")
+        .replace(" it ", " they ")
+        .replace(" placing they ", " placing them ");
+    format!("{head}{why}")
+}
 fn already_filled(symbol: &str, amount: Option<(f64, f64)>) -> VenueError {
     let amount = amount
         .map(|(filled, size)| format!(" ({filled} of {size})"))
@@ -337,14 +368,18 @@ fn stops_the_rest(error: &VenueError) -> bool {
             Some(20013 | 20558 | 21100..=21103 | 21107..=21110 | 21120 | 21136 | 23100)
         )
 }
-/// Why, in words fit for the user: Lighter's own text only cleaned, never alone.
+/// Why, in words fit for the user: Lighter's own text only cleaned and cut, never alone.
 fn reason(error: &VenueError) -> String {
     if rate_limited(error) {
         RATE_MESSAGE.into()
     } else if error.cause_code == Some(ErrorCause::StaleNonce) {
         NONCE_REASON.into()
     } else {
-        scrub_text(error.venue_message.as_deref().unwrap_or(&error.message))
+        let text = scrub_text(error.venue_message.as_deref().unwrap_or(&error.message));
+        match text.char_indices().nth(REASON_CHARS) {
+            Some((end, _)) => format!("{}…", text[..end].trim_end()),
+            None => text,
+        }
     }
 }
 

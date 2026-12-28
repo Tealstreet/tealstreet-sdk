@@ -215,7 +215,9 @@ answer stops none of the others, and no cancel is ever sent twice after an uncle
 
 A rate limit (HTTP 405/429 or code 23000) and a refusal of the account, API key, signature
 or permission do stop the rest: the next cancel would get the same answer. Orders not sent
-yet are NotSent, and the accepted ones keep waiting for their proof. After a rate limit,
+yet are NotSent. With up to 100 cancels in the command, the accepted ones keep waiting for their
+proof, also when the limit hits a `nextNonce` read between two cancels. Over 100, an unproven
+answer (HTTP 429) ends the command at once and the accepted ones are Unknown. After a rate limit,
 the proof reads run at most every two seconds. The refused cancel itself is Unknown on an HTTP
 429, which the engine never takes as proof that a write was refused.
 
