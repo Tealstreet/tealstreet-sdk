@@ -25,7 +25,10 @@ have no TypeScript, so its functional tests are the spec and the parity oracle d
 DELEGATED resident natively): it watches last prices, claims a firing (`Step::Record`) and sends
 nothing until the host reports the claim landed, then plans one order at a time for the host's own
 gated write path. A `close` after a market order waits until the position the host shows has moved.
-Nothing hosts it yet; the wasm export and the resident's `SpikeFactory` are later phases.
+The web page hosts it through the wasm export `SpikeEngineHost`; the resident's `SpikeFactory` is a later phase.
+A host that takes the account over waits 2 s before it may fire (`TAKEOVER_SETTLE_MS`). A crossing in that time is
+kept (TEAL-1331): at its end the rule fires if the move still stands on prices that still arrive, else the trader is told.
+If the settings are stale then, it waits for their read as any crossing does and is judged once more when that lands.
 
 `host::lease_key` derives the key a venue account's automation lease is held under (TEAL-750), byte
 for byte what the web's `autoStopLeaseKey` returns, so a page, the CLI and the resident contend for
@@ -363,10 +366,17 @@ existing diagnostic path. No host builds them.
   maintainer did not place, once, even when it leaves the maintainer's stops and comes back),
   `stopGone` (gone without the maintainer's cancel: the venue cancelled it, it triggered or it
   filled) and `warning`. Stops are observed only on a loaded, current order list: one still
-  loading or stale records nothing.
+  loading or stale records nothing. A stop that closed the whole position before the next round is
+  recorded gone as its side is forgotten. A resident adopts no stop it placed, restored or was
+  delivered the id of (`resident_knows_own`), and a host tells the records of an amend the venue
+  answered with a new order (`note_stop_replaced`), so that is neither gone nor adopted (TEAL-1036). Nor is a stop Orderly
+  rebuilt that a resident followed (TEAL-1005); one that does not come back is told gone only once the
+  rebuild wait (`PUT_BACK_MS`) ends.
 - **Unprotected windows.** An open side with no working standalone loss stop starts a window with
   its reason: the core's, `placementRejected`, `moveFailed`, `awaitingConfirmation`, `placing` or
-  `balanceUnread`.
+  `balanceUnread`. An order list not loaded, or stale and still waited on, starts none and holds back
+  an open one's report until a list can be read again (TEAL-1036), so a report can come up to
+  `ORDERS_WAIT_MS` (15 s) later than the 20 s below.
   It ends with `stopLive`, `flat`, `inactive`, `excluded` or `handedOver`. A window still open after
   `UNPROTECTED_REPORT_AFTER_MS` (20 s) is recorded `overdue` once per episode, carrying its decision
   and the last venue error. The crate has no clock: the host calls

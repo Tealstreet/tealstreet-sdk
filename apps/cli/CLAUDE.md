@@ -182,6 +182,7 @@ src/
 ├── audit-log.ts             # ~/.tealstreet/audit.log append-only write-op trail (TSBUG-107; off by default, `audit` cmd)
 ├── enforced-risk-settings.ts # synced enforced-risk settings read/PATCH (TEAL-471, TEAL-751)
 ├── auto-stop/               # Auto SL host: news-gateway socket, maintainer lease, crate-driven driver (REPL), `one-shot.ts`, `autosl`/`risk`
+├── spike-triggers/          # Spike rule host on Auto SL's gateway socket (REPL), claims, orders, the `spike` command (TEAL-1316)
 ├── scripts-store.ts         # ~/.tealstreet/scripts/*.ts file-based loader (SPEC §5.1) + initial-load promise for the dispatcher race-fix
 ├── script-dispatcher.ts     # parseScriptInvocation — pure helper for runStep's `script:<name>` arm (SPEC §6.1)
 ├── bun-transpile.ts         # Bun.Transpiler primitive for `runScriptFromHost` (fn-ref skips it; here for forward-compat)
@@ -455,6 +456,30 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   registers the maintainer class in `core.ts` when it loads. `terminal-gone.test.ts` runs without a wasm build in CI.
 - `autosl off` is refused from a webhook body or web-tab `cmd:exec` locally in `repl.ts`; cli-core's
   `webhookRefusal` list should carry `autosl` too.
+
+### Spike rules in the REPL (`src/spike-triggers/`, TEAL-1316)
+
+The CLI HOSTS the crate's `SpikeEngineHost` through the host shared with the web
+(`packages/script-api-core/src/order/spikeTriggers`); there is no rule logic in TypeScript here.
+
+- **It lives and dies with Auto SL's gateway socket** (`onGateway` in `auto-stop/index.ts`), so a login change
+  rebuilds both. Its lease is its own (`spike:<Auto SL's lease key>`), always claimed `visible: false`. No answer from
+  the gateway means nothing fires; there is no fallback standing.
+- **Only a `landed` claim sends** (`claims.ts`). A 4xx is `failed`; a lost or unclear answer returns nothing, and the
+  engine's own 5 s wait ends the firing unsent. Keep the claim timeout under that wait.
+- **Orders take the typed command's path** (`orders.ts`): `prepareCliOrder`, `openingGuards`, `startCliChase`, the
+  audit log. A deferred Auto SL opening is sized as it is sent, so the size told to the engine is `cliOrderAsSent`.
+  `fatFingerCeiling` (USD, synced) is asked again at every opening send, as on the web. A rule's close skips the TradFi
+  preflight (`prepareRuleClose`); a typed close does not. No order id back is audited `sent, not confirmed`.
+- **Simulation is standing `off`**: every send is refused `notSent`, and so is every cancel except of a rule's own limit.
+  Stopping a chase still works.
+- **On exit** `stopAutoStop()` stops the hosts, then `spikeOrdersEnded()` waits up to 5 s for their cancels and chases
+  before the exchanges stop. `left-behind.ts` files name their process, so a CLI still running is not taken for dead.
+- **Rules are saved whole against the critical revision** (`saveSpikeTriggers`); a rule this version cannot read is
+  written back untouched. A server without the field reads as `spikeTriggers: undefined`, never as no rules.
+- `spike add|edit|arm|disarm|remove` are refused from a webhook body or web-tab `cmd:exec`. In the shell, `add`, `edit`
+  and `arm` run through `runSingleCommand` because they need the market and Auto SL's state.
+- `session.wasm.test.ts` fires a rule on the real engine (`SAFE_CEX_WASM_TESTS=1`).
 
 ### `login` / `logout` / `auth` exist as subcommands AND REPL commands
 

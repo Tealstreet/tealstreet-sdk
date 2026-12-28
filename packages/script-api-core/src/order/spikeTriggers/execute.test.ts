@@ -1,0 +1,487 @@
+import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
+import type { SpikeAction, SpikeActionResult } from './engine';
+import type { SpikeExecutorDeps, SpikeOrders } from './execute';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { createSpikeExecutor } from './execute';
+
+const market = {
+  symbol: 'BTCUSDT',
+  precision: { amount: 0.1, price: 0.5 },
+  contractSize: 1,
+  limits: { amount: { min: 0.1 } },
+};
+const long = {
+  id: 'BTCUSDT:long',
+  symbol: 'BTCUSDT',
+  side: 'long',
+  contracts: 1,
+  extra: { contractsNative: 1 },
+  market,
+};
+const stop = { id: 'sl-1', symbol: 'BTCUSDT', side: 'sell', type: 'stop_market', status: 'open', reduceOnly: true };
+
+const open = (over: Partial<SpikeAction> = {}) =>
+  ({ kind: 'open', symbol: 'BTCUSDT', side: 'buy', size: 1, execution: { style: 'market' }, ...over }) as SpikeAction;
+const close = (over: Partial<SpikeAction> = {}) =>
+  open({ kind: 'close', positionSide: 'long', side: 'sell', ...over } as Partial<SpikeAction>);
+const limit = { style: 'limit', price: 100, restMs: 60_000 } as const;
+const chase = { style: 'chase' } as const;
+const fill = (orderId: string, qty: number) => ({
+  orderId,
+  qty,
+  price: 100,
+  symbol: 'BTCUSDT',
+  side: 'buy',
+  timestamp: 1,
+});
+const unknown = () => Object.assign(new Error('timed out'), { outcome: 'unknown' });
+const refused = () => Object.assign(new Error('Insufficient margin'), { outcome: 'rejected' });
+
+/** Hyperliquid drops an entry's attached stop when the entry is cancelled partly filled. */
+const hyperliquid = (over: Overrides = {}, store: object = {}) => {
+  const fills = { now: 0.2 };
+  const log: string[] = [];
+  const row = { id: 'o1', symbol: 'BTCUSDT', side: 'buy', type: 'limit', status: 'open' };
+  const h = setup(
+    {
+      limit: vi.fn(async () => ({ ids: ['o1'], sent: 1, stopLoss: 90 })),
+      stop: vi.fn(async (_s, _side, _p, amount) => {
+        log.push(`stop ${amount}`);
+        return [`s${log.length}`];
+      }),
+      cancel: vi.fn(async (orders) => void log.push(`cancel ${orders.map((o: { id: string }) => o.id)}`)),
+      readOrderFills: vi.fn(async () => (fills.now ? [fill('o1', fills.now)] : [])),
+      ...over,
+    },
+    { orders: [row], ...store },
+  );
+  h.exchange.name = 'hyperliquid';
+  const expire = async () => {
+    void h.send(open({ execution: limit }));
+    await pass(1_000);
+    void h.cancel({ kind: 'placement', action: 1, clientOrderIds: [], orderIds: ['o1'] });
+  };
+  return { ...h, fills, log, row, expire };
+};
+
+type Overrides = Partial<Record<keyof SpikeExecutorDeps | keyof SpikeOrders, unknown>>;
+
+const setup = (over: Overrides = {}, store: object = {}) => {
+  const listeners = new Set<(event: object) => void>();
+  const exchange = {
+    name: 'bybit',
+    isDisposed: false,
+    store: {
+      orders: [] as object[],
+      positions: [long],
+      marketsBySymbol: { BTCUSDT: market },
+      ...store,
+    },
+    emitter: {
+      on: (_: string, listener: (event: object) => void) => listeners.add(listener),
+      off: (_: string, listener: (event: object) => void) => listeners.delete(listener),
+    },
+  };
+  const deps = {
+    market: vi.fn(async () => ({ ids: ['o1'], sent: 1 })),
+    limit: vi.fn(async () => ({ ids: ['o1'], sent: 1 })),
+    stop: vi.fn(async () => ['s1']),
+    startChase: vi.fn(async () => 'started'),
+    stopChase: vi.fn(() => true),
+    refusal: vi.fn(),
+    closeRefusal: vi.fn(),
+    describeError: (error: Error & { outcome?: string }) => ({
+      reason: error.message,
+      mayHaveTakenEffect: error.outcome !== 'rejected',
+    }),
+    cancel: vi.fn(async () => undefined),
+    readOrderFills: vi.fn(async () => [fill('o1', 1)]),
+    awaitCancelSettled: vi.fn(async (_: unknown, __: unknown, order: object) => ({ kind: 'cancelled', latest: order })),
+    ...over,
+  };
+  const answers: SpikeActionResult[] = [];
+  const executor = createSpikeExecutor(
+    exchange as unknown as Exchange,
+    deps as unknown as SpikeOrders,
+    (_, result) => answers.push(result),
+    deps as unknown as Partial<SpikeExecutorDeps>,
+  );
+  return {
+    exchange,
+    deps,
+    answers,
+    executor,
+    complete: (event: object) => [...listeners].forEach((listener) => listener(event)),
+    listeners,
+    send: (action: SpikeAction, id = 1) =>
+      executor.send({ step: 'send', id, ruleId: 'r1', firingId: 'f1', account: 'Main', action }),
+    cancel: (target: object, id = 1) =>
+      executor.cancel({ step: 'cancel', id, ruleId: 'r1', firingId: 'f1', target } as never),
+  };
+};
+
+beforeEach(() => void vi.useFakeTimers());
+afterEach(() => void vi.useRealTimers());
+const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+describe('a market order', () => {
+  it('answers with its proven fill', async () => {
+    const { send, deps, answers } = setup();
+    void send(open());
+    await pass(1_000);
+    expect(deps.market).toHaveBeenCalledExactlyOnceWith(open());
+    expect(answers).toEqual([{ kind: 'placed', orderIds: ['o1'], sent: 1, filled: 1 }]);
+  });
+
+  it('answers with the size the max loss gate let through', async () => {
+    const { send, answers } = setup({
+      market: vi.fn(async () => ({ ids: ['o1'], sent: 0.4 })),
+      readOrderFills: vi.fn(async () => [fill('o1', 0.4)]),
+    });
+    void send(open());
+    await pass(1_000);
+    expect(answers).toMatchObject([{ kind: 'placed', sent: 0.4, filled: 0.4 }]);
+  });
+
+  it('reports a part only once later reads agree on it', async () => {
+    const { send, answers } = setup({ readOrderFills: vi.fn(async () => [fill('o1', 0.3)]) });
+    void send(open());
+    await pass(1_500);
+    expect(answers).toEqual([]);
+    await pass(10_000);
+    expect(answers).toMatchObject([{ kind: 'placed', sent: 1, filled: 0.3 }]);
+  });
+
+  it.each([
+    ['the venue has no fill history', undefined],
+    ['no fill ever shows', []],
+  ])('never assumes a fill when %s', async (_, fills) => {
+    const { send, answers } = setup({ readOrderFills: vi.fn(async () => fills) });
+    void send(open());
+    await pass(29_000);
+    expect(answers).toEqual([{ kind: 'placed', orderIds: ['o1'], sent: 1 }]);
+  });
+
+  it('counts contracts, on linear and inverse markets', async () => {
+    for (const [isInverse, qty] of [
+      [false, 0.02],
+      [true, 0.2],
+    ] as const) {
+      const contract = { ...market, precision: { amount: 1, price: 0.5 }, contractSize: 0.01, isInverse };
+      const { send, answers } = setup(
+        {
+          market: vi.fn(async () => ({ ids: ['o1'], sent: 2 })),
+          readOrderFills: vi.fn(async () => [fill('o1', isInverse ? qty / 1_000 : qty)]),
+        },
+        { marketsBySymbol: { BTCUSDT: contract } },
+      );
+      void send(open({ size: 2 }));
+      await pass(1_000);
+      expect(answers).toMatchObject([{ filled: 2 }]);
+    }
+  });
+
+  it('tells a refusal from an outcome nobody confirmed', async () => {
+    for (const [error, kind] of [
+      [refused(), 'refused'],
+      [unknown(), 'unknown'],
+    ] as const) {
+      const { send, answers } = setup({ market: vi.fn(async () => Promise.reject(error)) });
+      await send(open());
+      expect(answers).toMatchObject([{ kind }]);
+    }
+  });
+
+  it('calls an answer without an order id unknown', async () => {
+    const { send, answers } = setup({ market: vi.fn(async () => ({ ids: [], sent: 1 })) });
+    await send(open());
+    expect(answers).toEqual([{ kind: 'unknown' }]);
+  });
+});
+
+describe('a close', () => {
+  it('leaves the stop until the fill is whole and the position is gone', async () => {
+    const { send, deps, answers, exchange } = setup({}, { orders: [stop] });
+    void send(close());
+    await pass(3_000);
+    expect(answers).toMatchObject([{ filled: 1 }]);
+    expect(deps.cancel).not.toHaveBeenCalled();
+    exchange.store.positions = [];
+    await pass(1_000);
+    expect(deps.cancel).toHaveBeenCalledWith([stop]);
+  });
+
+  it.each([
+    ['a part of the fill is proven', [fill('o1', 0.5)], 1],
+    ['no fill is proven', undefined, 1],
+    ['only part of the position is closed', [fill('o1', 0.5)], 0.5],
+  ])('keeps the stop when %s', async (_, fills, size) => {
+    const { send, deps, exchange } = setup({ readOrderFills: vi.fn(async () => fills) }, { orders: [stop] });
+    void send(close({ size }));
+    exchange.store.positions = [];
+    // the leg was read before the send, so an empty list afterwards is what a flat account shows
+    await pass(60_000);
+    expect(deps.cancel).not.toHaveBeenCalled();
+  });
+
+  it('is refused on a side locked since the firing was planned', async () => {
+    const { send, deps, answers } = setup({ closeRefusal: vi.fn(() => 'The position is locked') });
+    await send(close());
+    expect(answers).toEqual([{ kind: 'refused', reason: 'The position is locked' }]);
+    expect(deps.market).not.toHaveBeenCalled();
+  });
+
+  it('is refused when the position is gone', async () => {
+    const { send, deps, answers } = setup({}, { positions: [] });
+    await send(close());
+    expect(answers).toMatchObject([{ kind: 'refused' }]);
+    expect(deps.market).not.toHaveBeenCalled();
+  });
+});
+
+describe('a limit', () => {
+  it('rests as good-till-cancel at the measured price, then ends when it fills', async () => {
+    const row = { id: 'o1', symbol: 'BTCUSDT', status: 'open' };
+    const { send, deps, answers, exchange } = setup({}, { orders: [row] });
+    void send(open({ execution: limit }));
+    await pass(5_000);
+    expect(deps.limit).toHaveBeenCalledExactlyOnceWith(open({ execution: limit }), 100);
+    expect(answers).toEqual([{ kind: 'placed', orderIds: ['o1'], sent: 1 }]);
+    exchange.store.orders = [];
+    await pass(2_000);
+    expect(answers[1]).toEqual({ kind: 'ended', filled: 1 });
+  });
+
+  it('does not take a missing row for an ended order', async () => {
+    const { send, answers } = setup({ readOrderFills: vi.fn(async () => [fill('o1', 0.2)]) });
+    void send(open({ execution: limit }));
+    await pass(20_000);
+    expect(answers).toHaveLength(1);
+  });
+
+  it('is cancelled by its own id and answers with what filled', async () => {
+    const row = { id: 'o1', symbol: 'BTCUSDT', status: 'open' };
+    const other = { id: 'o2', symbol: 'BTCUSDT', status: 'open' };
+    const { send, cancel, deps, answers } = setup(
+      { readOrderFills: vi.fn(async () => [fill('o1', 0.2)]) },
+      { orders: [row, other] },
+    );
+    void send(open({ execution: limit }));
+    await pass(1_000);
+    void cancel({ kind: 'placement', action: 1, clientOrderIds: [], orderIds: ['o1'] });
+    await pass(3_000);
+    expect(deps.cancel).toHaveBeenCalledWith([row]);
+    expect(answers[1]).toEqual({ kind: 'ended', filled: 0.2 });
+    await pass(10_000);
+    expect(answers).toHaveLength(2);
+  });
+
+  it.each([
+    ['the cancel is refused and the order still shows', { cancel: vi.fn(async () => Promise.reject(refused())) }],
+    ['the order still shows open', { awaitCancelSettled: vi.fn(async () => ({ kind: 'stillOpen' })) }],
+    ['its fills cannot be read', { readOrderFills: vi.fn(async () => undefined) }],
+  ])('is unknown when %s', async (_, over) => {
+    const { send, cancel, answers } = setup(
+      { readOrderFills: vi.fn(async () => [fill('o1', 0.2)]), ...over },
+      { orders: [{ id: 'o1', symbol: 'BTCUSDT', status: 'open' }] },
+    );
+    void send(open({ execution: limit }));
+    await pass(1_000);
+    void cancel({ kind: 'placement', action: 1, clientOrderIds: [], orderIds: ['o1'] });
+    await pass(3_000);
+    expect(answers[1]).toEqual({ kind: 'unknown' });
+  });
+});
+
+describe('a chase', () => {
+  const started = async (over: Overrides = {}) => {
+    const run = setup(over);
+    void run.send(close({ execution: chase }));
+    await pass(0);
+    const job = vi.mocked(run.deps.startChase as SpikeOrders['startChase']).mock.calls[0]![1];
+    return { ...run, job };
+  };
+
+  it('ends on its own completion, not another chase’s', async () => {
+    const { answers, complete, job, listeners } = await started();
+    expect(answers).toEqual([{ kind: 'chaseStarted', job, sent: 1 }]);
+    complete({ clientId: 'other', filled: 1 });
+    expect(answers).toHaveLength(1);
+    complete({ clientId: job, filled: 0.7 });
+    expect(answers[1]).toMatchObject({ kind: 'ended', filled: 0.7 });
+    expect(listeners.size).toBe(0);
+  });
+
+  it('is unknown when the engine never shows it', async () => {
+    const startChase: SpikeOrders['startChase'] = async (_action, _job, { onUnconfirmed }) => {
+      setTimeout(onUnconfirmed, 15_000);
+      return 'claimed';
+    };
+    const { answers } = await started({ startChase: vi.fn(startChase) });
+    expect(answers).toEqual([]);
+    await pass(15_000);
+    expect(answers).toEqual([{ kind: 'unknown' }]);
+  });
+
+  it('is refused, with nothing left listening, when it cannot start', async () => {
+    const { answers, listeners } = await started({ startChase: vi.fn(async () => Promise.reject(refused())) });
+    expect(answers).toEqual([{ kind: 'refused', reason: 'Insufficient margin' }]);
+    expect(listeners.size).toBe(0);
+  });
+
+  it('is stopped by its own job, and unknown when it cannot be told apart', async () => {
+    const { cancel, deps, job, answers } = await started();
+    await cancel({ kind: 'chase', action: 1, job });
+    expect(deps.stopChase).toHaveBeenCalledWith(job);
+    expect(answers).toHaveLength(1);
+    vi.mocked(deps.stopChase).mockReturnValue(false);
+    await cancel({ kind: 'chase', action: 1, job });
+    expect(answers.at(-1)).toEqual({ kind: 'unknown' });
+  });
+
+  it('never opens a position', async () => {
+    const { send, deps, answers } = setup();
+    await send(open({ execution: chase }));
+    expect(deps.startChase).not.toHaveBeenCalled();
+    expect(answers).toMatchObject([{ kind: 'refused' }]);
+  });
+});
+
+it('answers nothing once disposed', async () => {
+  const { send, executor, answers } = setup();
+  void send(open());
+  executor.dispose();
+  await pass(30_000);
+  expect(answers).toEqual([]);
+});
+
+describe('a partly filled opening limit on Hyperliquid', () => {
+  it('gets a reduce-only stop at its own stop price for what filled, then is cancelled', async () => {
+    const { expire, deps, log, answers } = hyperliquid();
+    await expire();
+    await pass(3_000);
+    expect(deps.stop).toHaveBeenCalledWith('BTCUSDT', 'sell', 90, 0.2);
+    expect(log).toEqual(['stop 0.2', 'cancel o1']);
+    expect(answers[1]).toEqual({ kind: 'ended', filled: 0.2 });
+  });
+
+  it('stays open when the stop is refused, and says so', async () => {
+    const { expire, answers, deps } = hyperliquid({
+      stop: vi.fn(async () => Promise.reject(refused())),
+    });
+    await expire();
+    await pass(3_000);
+    expect(deps.cancel).not.toHaveBeenCalled();
+    expect(answers[1]).toEqual({ kind: 'kept', filled: 0.2, reason: 'Insufficient margin' });
+  });
+
+  it('stays open when the stop is never confirmed, or the position never shows', async () => {
+    const cases: [Overrides, object][] = [
+      [{ stop: vi.fn(async () => []) }, {}],
+      [{}, { positions: [] }],
+    ];
+    for (const [over, store] of cases) {
+      const { expire, answers, deps } = hyperliquid(over, store);
+      await expire();
+      await pass(8_000);
+      expect(deps.cancel).not.toHaveBeenCalled();
+      expect(answers[1]).toMatchObject({ kind: 'kept', filled: 0.2 });
+    }
+  });
+
+  it('takes a stop answered without an id once its order shows', async () => {
+    const { expire, exchange, log, answers, row } = hyperliquid({ stop: vi.fn(async () => []) });
+    await expire();
+    await pass(100);
+    exchange.store.orders = [
+      row,
+      { id: 's9', symbol: 'BTCUSDT', side: 'sell', type: 'stop_market', status: 'open', price: 90, amount: 0.2 },
+    ];
+    await pass(4_000);
+    expect(log).toEqual(['cancel o1']);
+    expect(answers[1]).toEqual({ kind: 'ended', filled: 0.2 });
+  });
+
+  it('covers what filled while the stop was being placed before it cancels', async () => {
+    const h = hyperliquid({
+      stop: vi.fn(async (_s, _side, _p, amount) => {
+        h.log.push(`stop ${amount.toFixed(1)}`);
+        h.fills.now = 0.5;
+        return [`s${h.log.length}`];
+      }),
+    });
+    await h.expire();
+    await pass(3_000);
+    expect(h.log).toEqual(['stop 0.2', 'stop 0.3', 'cancel o1']);
+    expect(h.answers[1]).toEqual({ kind: 'ended', filled: 0.5 });
+  });
+
+  it.each([
+    ['covers', undefined],
+    ['reports', refused()],
+  ])('%s what filled while the cancel was on its way', async (_, refusal) => {
+    const h = hyperliquid({
+      stop: vi.fn(async (_s, _side, _p, amount) => {
+        h.log.push(`stop ${amount.toFixed(1)}`);
+        if (h.log.length > 2 && refusal) throw refusal;
+        return ['s1'];
+      }),
+      cancel: vi.fn(async () => {
+        h.log.push('cancel');
+        h.fills.now = 0.6;
+      }),
+    });
+    await h.expire();
+    await pass(4_000);
+    expect(h.log).toEqual(['stop 0.2', 'cancel', 'stop 0.4']);
+    expect(h.answers[1]).toMatchObject({ kind: 'ended', filled: 0.6 });
+    const { unprotected } = h.answers[1] as { unprotected?: number };
+    if (refusal) expect(unprotected).toBeCloseTo(0.4);
+    else expect(unprotected).toBeUndefined();
+  });
+
+  it('is cancelled at once when nothing filled or it carried no stop', async () => {
+    const empty = hyperliquid();
+    empty.fills.now = 0;
+    await empty.expire();
+    await pass(3_000);
+    const bare = hyperliquid({ limit: vi.fn(async () => ({ ids: ['o1'], sent: 1 })) });
+    await bare.expire();
+    await pass(3_000);
+    for (const { log } of [empty, bare]) expect(log).toEqual(['cancel o1']);
+  });
+
+  it('is not cancelled while what filled cannot be read', async () => {
+    const { expire, log, answers } = hyperliquid({ readOrderFills: vi.fn(async () => undefined) });
+    await expire();
+    await pass(3_000);
+    expect(log).toEqual([]);
+    expect(answers[1]).toMatchObject({ kind: 'unknown' });
+  });
+
+  it('drops the separate stop once it filled whole and its own stop shows', async () => {
+    const own = {
+      id: 'own',
+      symbol: 'BTCUSDT',
+      side: 'sell',
+      type: 'stop_market',
+      status: 'open',
+      price: 90,
+      amount: 1,
+    };
+    const h = hyperliquid({
+      cancel: vi.fn(async (orders) => {
+        h.log.push(`cancel ${orders.map((o: { id: string }) => o.id)}`);
+        if (h.fills.now === 1) return;
+        h.fills.now = 1;
+        h.exchange.store.orders = [own, { ...own, id: 's1', amount: 0.2 }];
+      }),
+    });
+    await h.expire();
+    await pass(5_000);
+    expect(h.log).toEqual(['stop 0.2', 'cancel o1', 'cancel s1']);
+    expect(h.answers[1]).toEqual({ kind: 'ended', filled: 1 });
+  });
+});
