@@ -25,7 +25,8 @@ above the new bullet points before running `yarn release`.
   interactive CLI or the web app is open. `spike list`, `add`, `edit`, `arm`,
   `disarm` and `remove` manage them. New and changed rules stay off until you
   turn them on. A rule that opens a position needs Auto SL on. On an exchange
-  that cannot confirm order fills, a rule can have only one action.
+  that cannot confirm order fills, a rule can have only one action. Order sizes
+  are shown in coins, also where the exchange counts contracts.
 - **A spike rule checks the Fat Finger Protection limit again just before its
   opening order goes out.**
 - **A spike rule never opens a position with a market order while the price has
@@ -51,6 +52,15 @@ above the new bullet points before running `yarn release`.
 - **An order the exchange refuses just after accepting it is now reported** on
   Paradex, ApeX, KuCoin, MEXC, BloFin and Lighter. If the entry went in but its
   stop was refused, the CLI says so.
+- **Cancelling several orders: one bad order no longer spoils the rest** on
+  Binance, BingX, Bitget, BloFin, Bybit, Derive and OKX. A missing or refused
+  order does not stop the other cancels, and each order gets its own result.
+  After a rate limit or a lost connection, the CLI names the orders it did not
+  send a cancel for.
+- **Phemex: `twap` and `chase` count every fill before sending the rest.** If the
+  CLI can't tell how much was filled, it sends nothing more and says so.
+- **`twap stop`, `kill` and `chasers cancel` take the start of an ID in upper or
+  lower case.** If it fits several tasks, none is stopped and the CLI lists them.
 - **Break-even (`be`) leaves other orders alone.** It no longer moves or cancels
   the stop of an entry that has not filled yet.
 - **Bitget unified accounts: a full stop covers the whole position.**
