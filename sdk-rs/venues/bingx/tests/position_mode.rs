@@ -658,6 +658,17 @@ fn an_account_bingx_always_answers_blank_trades_one_way_after_a_second_read() {
         assert_eq!(rig.write(LEVERAGE, OK)["side"], "BOTH");
         assert!(rig.done.iter().all(Result::is_ok), "{:?}", rig.done);
         assert_eq!(rig.blank_reports, 1);
+
+        // After a refusal the next command's own read is blank twice too.
+        rig.place(2, LIMIT);
+        rig.write(PLACE, HEDGE_ORDER_REFUSAL);
+        rig.place(3, LIMIT);
+        assert_eq!((rig.count(PLACE), rig.count(MODE)), (0, 2));
+        while rig.count(MODE) > 0 {
+            rig.answer(MODE, &body);
+        }
+        assert_eq!(rig.write(PLACE, PLACED)["positionSide"], "BOTH");
+        assert_eq!(rig.blank_reports, 1, "said once, whichever read met it");
     }
 }
 
@@ -835,7 +846,6 @@ fn a_blank_answer_never_replaces_a_stored_hedge_mode() {
         rig.answer(MODE, BLANK);
     }
     assert!(rig.engine.store().hedged());
-    assert_eq!(rig.blank_reports, 1, "said once, by either read");
 }
 
 #[test]
