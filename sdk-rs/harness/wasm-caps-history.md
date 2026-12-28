@@ -16,6 +16,15 @@ fix(lighter): confirm an entry with stops in Local and Cosigned CI measured `803
 | --- | ---: | ---: | ---: |
 | lighter | [2635428](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52176160752/job/161345462592) | 2633728 | 2646016 |
 
+## 2026-12-27 — #4728 raises the combined ceiling
+
+SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [23012403](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52175441413/job/161342068858) | 23003136 | 23023616 |
+
 ## 2026-12-27 — combined ceiling for #4789 from CI's measurement on master
 
 CI measured the combined module at 22992259 B at `514e976c74`, this PR merged with master `774cb20944` (which
