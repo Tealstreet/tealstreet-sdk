@@ -40,6 +40,16 @@ applied cancel; a plain cancel's row stays `applied`, which TWAP and the chaser 
 as gone. A failed replacement says the original "was already closed (filled or
 cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
 
+**A sent leverage or margin change holds no order** (`trading/setting_slot.rs`). Once sent it leaves
+the queue's one active place and waits beside it, so orders, cancels and closes go out in their usual
+order at once; before, all of them waited up to 20 s for its answer. One change is out at a time: a
+second waits for the first. Without an answer it ends Unknown after 20 s and is never resent; a late
+answer finds no job. An engine that reads its own account then refuses the coin's next change until a
+read confirms the settings. A frame-fed page reads nothing back and its source may report no change,
+so it asks the source to re-read, lets a change that replaces the unknown value go at once, and holds
+the other kind for at most `HOLD_MS`: HL takes leverage and margin mode in one action, so sending one
+needs the other known. A proven refusal leaves a page as it was before the change.
+
 **A whole-position stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158).
 Whole stops rest side by side on HL (live, TEAL-1182), so the old one is cancelled only
 once an order list shows the new one; `waitingForTrigger`, or an `oid` in the answer, proves nothing
