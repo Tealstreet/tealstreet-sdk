@@ -517,7 +517,7 @@ fn sized_stop_clamps_and_floors_while_explicit_zero_stays_full_position() {
 }
 
 #[test]
-fn plan_size_uses_correct_hedge_side_and_dust_downgrades() {
+fn plan_size_uses_correct_hedge_side_and_dust_keeps_the_typed_size() {
     let mut h = Harness::classic();
     h.engine.store_mut().set_hedged(true);
     h.engine
@@ -530,8 +530,8 @@ fn plan_size_uses_correct_hedge_side_and_dust_downgrades() {
     );
     let (_, p) = body(&mut h, "/place-tpsl-order");
     assert_eq!(p["holdSide"], "long");
-    assert_eq!(p["planType"], "pos_loss");
-    assert!(p.get("size").is_none());
+    assert_eq!(p["planType"], "loss_plan");
+    assert_eq!(p["size"], "1");
 }
 
 #[test]

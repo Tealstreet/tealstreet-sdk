@@ -762,10 +762,14 @@ merely because its name is registered in Rust.
 
 ## Exchange event listeners
 
-`utils/diagnosticRedaction.ts` makes detached diagnostic copies before console,
-log events, telemetry or retained diagnostic buffers receive them. It shares the
-HTTP diagnostic string policy; live command and market messages stay untouched.
-Its parity fixtures are pinned to the host diagnostic contract at `6fde9450cf`.
+`utils/diagnosticRedaction.ts` only re-exports the policy `service-telemetry` owns
+(`diagnostic-redaction-policy.md` there); never add a second matcher here. It makes
+detached copies before console, log events, telemetry or retained diagnostic buffers
+receive them; live command and market messages stay untouched. Emitter listeners act
+on these copies (order ids, stack frames, field names), so a policy change must keep
+`service-telemetry/src/diagnosticReadability.test.ts` true. Worker `error` ops go through
+`redactWorkerError`: message and options are named parts, because as a pair an
+auth-sounding message would drop its options.
 Structured `ws-diagnostic` events use this same detached redaction boundary before
 emitter listeners and worker forwarding; live-result events retain their identity.
 
