@@ -188,45 +188,58 @@ fn ack(e: &mut Engine<Lighter>, timers: &mut Timers, r: &HttpRequest) -> Vec<Act
 
 /// The page's reads can fail while its data source still streams the account (FGM).
 #[test]
-fn a_stop_the_source_lists_is_placed_even_when_the_page_reads_fail() {
-    let (mut e, mut timers) = fed();
-    let stop = serde_json::from_value(serde_json::json!(
-        {"symbol":"ETH","type":"stop_market","side":"sell","amount":0.2,"price":80}
-    ))
-    .unwrap();
-    place(&mut e, 7, vec![stop]);
-    let sent = http(&seed_nonce(&mut e, &mut timers));
-    let send = sent.iter().find(|r| creates(r)).expect("stop write");
-    reply(&mut e, send, 200, r#"{"code":200,"tx_hash":"0xstop"}"#);
-    let reads = http(&run(&mut e, &mut timers, NOW));
-    let read = reads
-        .iter()
-        .find(|r| r.url.contains("/api/v1/accountOrders?"))
-        .expect("proof read");
-    let id = proof_ids(read).remove(0);
+fn a_stop_the_source_lists_as_taken_is_placed_even_when_the_page_reads_fail() {
+    for taken in [true, false] {
+        let (mut e, mut timers) = fed();
+        let stop = serde_json::from_value(serde_json::json!(
+            {"symbol":"ETH","type":"stop_market","side":"sell","amount":0.2,"price":80}
+        ))
+        .unwrap();
+        place(&mut e, 7, vec![stop]);
+        let sent = http(&seed_nonce(&mut e, &mut timers));
+        let send = sent.iter().find(|r| creates(r)).expect("stop write");
+        reply(&mut e, send, 200, r#"{"code":200,"tx_hash":"0xstop"}"#);
+        let reads = http(&run(&mut e, &mut timers, NOW));
+        let read = reads
+            .iter()
+            .find(|r| r.url.contains("/api/v1/accountOrders?"))
+            .expect("proof read");
+        let id = proof_ids(read).remove(0);
 
-    let mut source = safe_cex_engine::Store::default();
-    source.set_orders(vec![
-        resting(),
-        Order {
-            id: "77".into(),
-            kind: OrderType::StopLoss,
-            side: OrderSide::Sell,
-            price: 80.0,
-            amount: 0.2,
-            remaining: 0.2,
-            reduce_only: true,
-            client_order_id: Some(id.clone()),
-            ..resting()
-        },
-    ]);
-    e.apply_frame(NOW, &snapshot_frame(&source), true).unwrap();
-    reply(&mut e, read, 429, "<html>Too many requests</html>");
-    let done = terminal(&run(&mut e, &mut timers, NOW), 7);
-    let Some(Notice::CommandDone { result, .. }) = done else {
-        panic!("a listed stop is placed: {done:?}");
-    };
-    assert_eq!(result, format!("[\"{id}\"]"));
+        let mut source = safe_cex_engine::Store::default();
+        source.set_orders(vec![
+            resting(),
+            Order {
+                id: "77".into(),
+                kind: OrderType::StopLoss,
+                side: OrderSide::Sell,
+                price: 80.0,
+                amount: 0.2,
+                remaining: 0.2,
+                reduce_only: true,
+                client_order_id: Some(id.clone()),
+                extra: Some(OrderExtra {
+                    taken,
+                    ..OrderExtra::default()
+                }),
+                ..resting()
+            },
+        ]);
+        e.apply_frame(NOW, &snapshot_frame(&source), true).unwrap();
+        reply(&mut e, read, 429, "<html>Too many requests</html>");
+        let done = terminal(&run(&mut e, &mut timers, NOW), 7);
+        if !taken {
+            assert!(
+                done.is_none(),
+                "still in progress, or an older source: {done:?}"
+            );
+            continue;
+        }
+        let Some(Notice::CommandDone { result, .. }) = done else {
+            panic!("a listed stop is placed: {done:?}");
+        };
+        assert_eq!(result, format!("[\"{id}\"]"));
+    }
 }
 
 #[test]

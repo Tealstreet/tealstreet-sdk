@@ -748,6 +748,7 @@ fn orders(
             native_algo: tp_sl & word::NATIVE_ALGO != 0,
             stop_loss_absent: tp_sl & word::STOP_LOSS_ABSENT != 0,
             position_side: word::position_side(tp_sl),
+            taken: tp_sl & word::TAKEN != 0,
         };
         orders.push(Order {
             id: strings.required(id)?.to_owned(),
@@ -2644,6 +2645,36 @@ pub(crate) mod tests {
         let flag = |id: &str| store.order(id).unwrap().extra.as_ref().unwrap().native_algo;
         assert!(flag("algo"));
         assert!(!flag("legacy"));
+    }
+
+    /// Bit 22 says the venue has taken the order. An older producer's word never says it, and
+    /// an older reader's masks do not see it.
+    #[test]
+    fn a_taken_order_round_trips_and_an_older_word_does_not_claim_it() {
+        use crate::model::{OrderExtra, PositionSide, order_trigger_word as word};
+        let extra = |taken| OrderExtra {
+            native_algo: true,
+            position_side: Some(PositionSide::Short),
+            taken,
+            ..OrderExtra::default()
+        };
+        let (older, newer) = (word::encode(&extra(false)), word::encode(&extra(true)));
+        assert_eq!(older >> 22, 0);
+        assert_eq!(newer, older | (1 << 22));
+        assert_eq!(word::position_side(newer), Some(PositionSide::Short));
+        let row = |id: &str, taken| {
+            let mut order = crate::model::CancelOrderRef {
+                id: id.into(),
+                symbol: "BTCUSDT".into(),
+            }
+            .limit_stand_in();
+            order.extra = Some(extra(taken));
+            order
+        };
+        let mut source = Store::default();
+        source.set_orders(vec![row("taken", true), row("undecided", false)]);
+        let (store, _) = round_trip(&source);
+        assert_eq!(store.orders(), source.orders());
     }
 
     #[test]

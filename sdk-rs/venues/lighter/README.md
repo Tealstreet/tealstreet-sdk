@@ -123,8 +123,10 @@ both 0. The same two zeros are needed for `21738`. Otherwise the outcome stays U
 **A missing or unreadable field never proves anything here.** A read without its `orders` list, or with
 a row that does not say whose it is, shows no order missing. An ended row refuses only with a readable
 `filled_base_amount` of 0.
-While a read fails or shows nothing, a stop or take-profit the account's own orders already list
-under its client index counts as placed. A listed limit order does not: Lighter can still refuse it.
+While a read fails or shows nothing, a stop or take-profit counts as placed once the account's own
+orders list it under its client index as `open` or `pending` (`OrderExtra::taken`, which also crosses to
+a page engine). `in-progress` does not count, and neither does a listed limit order: Lighter can still
+refuse both.
 Reads back off 250 ms to 2 s. One still unanswered after 4 seconds is joined by a second, so a read
 that hangs does not use up the bound; the slow one stays open and its late answer still counts. A proven placement keeps the legacy 100 ms pace
 before the command's next write, which continues from the settled call. Grouped

@@ -2072,6 +2072,8 @@ impl Lighter {
                 remaining_native: Some(remaining),
                 remaining_notional: Some(remaining_notional),
                 reject_reason,
+                // `in-progress` also reads as Open: only this says Lighter is done deciding.
+                taken: crate::trading::taken(&wire.status, protective),
                 ..OrderExtra::default()
             }),
         }))

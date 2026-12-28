@@ -735,39 +735,118 @@ fn an_executed_transaction_without_a_reason_decides_nothing() {
     }
 }
 
-/// The account's own stream names the order while the reads that would prove it are refused.
+/// The account's own stream lists `id` as Lighter order `native`, in the given state.
+fn streamed(native: u64, id: &str, stop: bool, status: &str) -> String {
+    let (kind, trigger) = if stop {
+        ("stop-loss", "80")
+    } else {
+        ("limit", "0")
+    };
+    json!({"type":"update/account_all_orders","channel":"account_all_orders:718895",
+        "orders":{"1":[{"order_index":native,"client_order_index":id.parse::<u64>().unwrap(),
+            "market_index":1,"type":kind,"status":status,"is_ask":stop,
+            "reduce_only":stop,"trigger_price":trigger,"price":"80",
+            "time_in_force":"good-till-time","initial_base_amount":"0.2",
+            "remaining_base_amount":"0.2","filled_base_amount":"0"}]}})
+    .to_string()
+}
+const NO_ROWS: (u16, &str) = (200, r#"{"code":200,"orders":[]}"#);
+const REFUSED_READ: (u16, &str) = (429, "<html>Too many requests</html>");
+
+/// The account's own stream names the order while the reads that would prove it say nothing.
+/// Only a stop Lighter has taken is placed: one still in progress, or a limit order, can
+/// still be refused, so it waits for a read.
 #[test]
-fn a_stop_the_account_lists_is_placed_even_when_its_reads_fail() {
-    for (order, placed) in [(stop(), true), (limit(), false)] {
-        let mut opts = options();
-        opts.testnet = true;
-        let (mut e, socket, mut timers) = ready_tracked(opts);
-        let (out, id) = acknowledged(&mut e, &mut timers, order);
-        let (kind, status, trigger) = if placed {
-            ("stop-loss", "pending", "80")
-        } else {
-            ("limit", "open", "0")
-        };
-        message(
-            &mut e,
-            socket,
-            NOW,
-            &json!({"type":"update/account_all_orders","channel":"account_all_orders:718895",
-                "orders":{"1":[{"order_index":77,"client_order_index":id.parse::<u64>().unwrap(),
-                    "market_index":1,"type":kind,"status":status,"is_ask":placed,
-                    "reduce_only":placed,"trigger_price":trigger,"price":"80",
-                    "time_in_force":"good-till-time","initial_base_amount":"0.2",
-                    "remaining_base_amount":"0.2","filled_base_amount":"0"}]}})
-            .to_string(),
-        );
-        drain(&mut e, &mut timers);
-        assert!(e.store().order("77").is_some(), "the stream lists it");
-        let proof = find(&out, "/api/v1/accountOrders?").unwrap();
-        reply(&mut e, &proof, 429, "<html>Too many requests</html>");
-        let out = drain(&mut e, &mut timers);
-        // A listed limit order can still be refused, so it waits for a read.
-        let expected = placed.then(|| Ok(format!("[\"{id}\"]")));
-        assert_eq!(terminal(&out), expected, "{out:?}");
-        assert!(find(&out, "sendTx").is_none(), "nothing is resent");
+fn a_stop_counts_as_placed_only_once_the_account_lists_it_as_taken() {
+    for (stop_order, status, placed) in [
+        (true, "pending", true),
+        (true, "open", true),
+        (true, "in-progress", false),
+        (true, "a-new-status", false),
+        (false, "open", false),
+    ] {
+        for (http, body) in [NO_ROWS, REFUSED_READ] {
+            let mut opts = options();
+            opts.testnet = true;
+            let (mut e, socket, mut timers) = ready_tracked(opts);
+            let order = if stop_order { stop() } else { limit() };
+            let (out, id) = acknowledged(&mut e, &mut timers, order);
+            let row = streamed(77, &id, stop_order, status);
+            message(&mut e, socket, NOW, &row);
+            drain(&mut e, &mut timers);
+            assert!(e.store().order("77").is_some(), "the stream lists it");
+            let proof = find(&out, "/api/v1/accountOrders?").unwrap();
+            reply(&mut e, &proof, http, body);
+            let out = drain(&mut e, &mut timers);
+            let expected = placed.then(|| Ok(format!("[\"{id}\"]")));
+            assert_eq!(terminal(&out), expected, "{status} {http}: {out:?}");
+            assert!(find(&out, "sendTx").is_none(), "nothing is resent");
+            assert!(
+                !placed || find(&out, "/api/v1/tx?by=hash").is_none(),
+                "no further read"
+            );
+        }
     }
+}
+
+/// An in-progress stop is placed by the read that follows its next stream row.
+#[test]
+fn a_stop_in_progress_is_placed_once_lighter_lists_it_as_pending() {
+    let mut opts = options();
+    opts.testnet = true;
+    let (mut e, socket, mut timers) = ready_tracked(opts);
+    let (out, id) = acknowledged(&mut e, &mut timers, stop());
+    message(&mut e, socket, NOW, &streamed(77, &id, true, "in-progress"));
+    let proof = find(&out, "/api/v1/accountOrders?").unwrap();
+    reply(&mut e, &proof, REFUSED_READ.0, REFUSED_READ.1);
+    let out = advance(&mut e, &mut timers, NOW + 300.0);
+    assert_eq!(terminal(&out), None, "{out:?}");
+    let next = find(&out, "/api/v1/accountOrders?").expect("a later read");
+    let row = streamed(77, &id, true, "pending");
+    message(&mut e, socket, NOW + 300.0, &row);
+    reply_at(&mut e, NOW + 300.0, &next, REFUSED_READ.0, REFUSED_READ.1);
+    let out = drain_at(&mut e, &mut timers, NOW + 300.0);
+    assert_eq!(terminal(&out), Some(Ok(format!("[\"{id}\"]"))), "{out:?}");
+}
+
+/// Lighter's own order numbers and ours can overlap.
+#[test]
+fn a_listed_stop_whose_native_number_equals_ours_is_placed() {
+    let mut opts = options();
+    opts.testnet = true;
+    let (mut e, socket, mut timers) = ready_tracked(opts);
+    let (out, id) = acknowledged(&mut e, &mut timers, stop());
+    let proof = find(&out, "/api/v1/accountOrders?").unwrap();
+    // Our own row for the stop, before Lighter lists it, proves nothing.
+    assert!(e.store().order(&id).is_some());
+    reply(&mut e, &proof, REFUSED_READ.0, REFUSED_READ.1);
+    let out = advance(&mut e, &mut timers, NOW + 300.0);
+    assert_eq!(terminal(&out), None, "{out:?}");
+    let next = find(&out, "/api/v1/accountOrders?").expect("a later read");
+    let row = streamed(id.parse().unwrap(), &id, true, "pending");
+    message(&mut e, socket, NOW + 300.0, &row);
+    reply_at(&mut e, NOW + 300.0, &next, REFUSED_READ.0, REFUSED_READ.1);
+    let out = drain_at(&mut e, &mut timers, NOW + 300.0);
+    assert_eq!(terminal(&out), Some(Ok(format!("[\"{id}\"]"))), "{out:?}");
+}
+
+/// The first read's late answer asks about the transaction; the order is still read again on time.
+#[test]
+fn a_late_empty_answer_keeps_the_next_order_read() {
+    let (mut e, mut timers) = ready_testnet();
+    let (out, id) = acknowledged(&mut e, &mut timers, limit());
+    let first = find(&out, "/api/v1/accountOrders?").unwrap();
+    let out = advance(&mut e, &mut timers, NOW + 4_000.0);
+    find(&out, "/api/v1/accountOrders?").expect("a second read");
+    let at = NOW + 7_900.0;
+    reply_at(&mut e, at, &first, NO_ROWS.0, NO_ROWS.1);
+    let out = drain_at(&mut e, &mut timers, at);
+    find(&out, "/api/v1/tx?by=hash").expect("tx status read");
+    // Neither the second read nor the transaction read answers.
+    let at = NOW + 8_100.0;
+    let out = advance(&mut e, &mut timers, at);
+    let third = find(&out, "/api/v1/accountOrders?").expect("a third order read");
+    reply_at(&mut e, at, &third, 200, &rows(&id, "open", "0"));
+    let out = drain_at(&mut e, &mut timers, at);
+    assert_eq!(terminal(&out), Some(Ok(format!("[\"{id}\"]"))), "{out:?}");
 }

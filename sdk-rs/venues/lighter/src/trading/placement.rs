@@ -307,6 +307,10 @@ fn reason_text(status: &str) -> Option<&'static str> {
         _ => None,
     })
 }
+/// Lighter has the order resting, or a stop waiting for its trigger or its entry.
+pub(crate) fn taken(status: &str, trigger: bool) -> bool {
+    status == "open" || trigger && status == "pending"
+}
 /// Exact native statuses only: an unlisted spelling, or `in-progress` before
 /// execution, stays unresolved and ends Unknown at the bound, never ok.
 fn verdict(row: &OrderRow, shape: Shape) -> Option<Verdict> {
@@ -336,13 +340,39 @@ fn verdict(row: &OrderRow, shape: Shape) -> Option<Verdict> {
             | "canceled-liquidation"
     );
     match status {
-        "open" | "filled" => Some(Verdict::Live),
-        "pending" if shape.trigger => Some(Verdict::Live),
+        "filled" => Some(Verdict::Live),
+        _ if taken(status, shape.trigger) => Some(Verdict::Live),
         // An unfilled market/IOC order that ended had no effect at all.
         _ if later_cancel && shape.immediate => refused(),
         // A resting order the venue accepted and something later cancelled.
         _ if later_cancel => Some(Verdict::Live),
         _ => None,
+    }
+}
+/// A stop Lighter has taken, by the account's own orders, needs no further read, which may be
+/// failing (FGM). A listed limit order can still be refused, so it waits.
+fn accept_listed_stops(cx: &mut Cx<'_, Pending>, proof: &mut Proof) {
+    // An edit's order was listed before it: that says nothing about the edit.
+    if proof.modify {
+        return;
+    }
+    let listed: Vec<String> = proof
+        .ids
+        .iter()
+        .zip(&proof.shapes)
+        .filter(|(id, shape)| shape.trigger && !proof.verdicts.contains_key(*id))
+        .filter(|(id, _)| {
+            cx.store.orders().iter().any(|order| {
+                order.status == OrderStatus::Open
+                    && order.client_order_id.as_ref() == Some(*id)
+                    && order.extra.as_ref().is_some_and(|extra| extra.taken)
+            })
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in listed {
+        cx.order_accepted(&id);
+        proof.verdicts.insert(id, Verdict::Live);
     }
 }
 /// The venue's decision on one order of a group, its entry included, from the order's row: the
@@ -625,8 +655,12 @@ impl Lighter {
             return;
         };
         proof.reads = number;
-        proof.waiting = Some(number);
+        let joins = proof.waiting.replace(number).is_some();
         let deadline = proof.deadline;
+        // A late answer's follow-up joins a read still waiting: that read's own timer stays.
+        if joins && self.trading.proof_timer.is_some() {
+            return;
+        }
         self.clear_proof_timer(cx);
         if cx.now + SLOW_READ_MS < deadline {
             self.trading.proof_timer = Some(cx.set_timer(SLOW_READ_MS));
@@ -763,6 +797,7 @@ impl Lighter {
                         }
                     }
                 }
+                accept_listed_stops(cx, proof);
                 // A row that has not appeared may belong to a failed transaction.
                 let missing = reply.is_some().then(|| {
                     let rowless: Vec<(String, String)> = proof
@@ -842,30 +877,12 @@ impl Lighter {
         self.proof_retry(cx, token);
     }
 
-    /// Nothing decided yet: a stop the account's own orders already list needs no further read,
-    /// which may be failing (FGM). A listed limit order can still be refused, so it waits.
+    /// Nothing decided yet: the account's own orders may still prove a stop.
     fn proof_retry(&mut self, cx: &mut Cx<'_, Pending>, token: u64) {
         let Some(proof) = self.proof_mut(token) else {
             return;
         };
-        let listed: Vec<String> = proof
-            .ids
-            .iter()
-            .zip(&proof.shapes)
-            .filter(|(id, shape)| shape.trigger && !proof.verdicts.contains_key(*id))
-            .filter(|(id, _)| {
-                cx.store.orders().iter().any(|order| {
-                    order.status == OrderStatus::Open
-                        && order.id != **id
-                        && order.client_order_id.as_ref() == Some(*id)
-                })
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in listed {
-            cx.order_accepted(&id);
-            proof.verdicts.insert(id, Verdict::Live);
-        }
+        accept_listed_stops(cx, proof);
         if !self.proof_conclude(cx, token) {
             self.proof_schedule(cx);
         }
