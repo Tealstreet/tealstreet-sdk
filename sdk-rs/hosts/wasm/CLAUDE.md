@@ -15,11 +15,14 @@ how orders are sent, so an unknown value stays refused. Never map one to a value
 
 An unknown value of these only turns off what it describes, and the rest of the account loads:
 
-| Field                                     | Read as       | What the user meets                             |
-| ----------------------------------------- | ------------- | ----------------------------------------------- |
-| `positionHistory`, `closedPositionFormat` | `unsupported` | no closed-position history                      |
-| `fillHistoryTime`                         | `unknown`     | reading past fills says the app needs an update |
-| option `accountGreeks`, `rfq`             | `none`        | not offered; asking for greeks says the same    |
+| Field                                     | Read as       | What the user meets                               |
+| ----------------------------------------- | ------------- | ------------------------------------------------- |
+| `positionHistory`, `closedPositionFormat` | `unsupported` | no closed-position history                        |
+| `fillHistoryTime`                         | `unknown`     | with the page's own engine, reading fills refuses |
+| option `accountGreeks`, `rfq`             | `none`        | not offered; asking for greeks says the same      |
+
+The fills read is refused only where the page's own engine would have to apply the rule. A read forwarded
+to the server still goes out, because the server converts the window itself.
 
 `RustEngineExchange` logs each such field once per account, with its number. A record that arrives as JSON
 is not decoded here, so it keeps the newer name: test for the values you know (`unknownCapabilityFields`),

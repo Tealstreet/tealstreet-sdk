@@ -89,7 +89,7 @@ it.each([
 );
 
 // 'unknown' is the frame reader's name; a server's JSON record carries its own newer one.
-it.each(['unknown', 'aNewerRule'])('refuses to read fills under the %s time rule, unsent', async (rule) => {
+it.each(['unknown', 'aNewerRule'])('refuses to read fills under the %s time rule with its own engine, unsent', async (rule) => {
   const { exchange, command } = make('binance', {
     fillHistoryTime: rule as EngineCapabilities['fillHistoryTime'],
   });

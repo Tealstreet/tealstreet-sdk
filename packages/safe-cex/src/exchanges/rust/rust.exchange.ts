@@ -1206,7 +1206,7 @@ export class RustEngineExchange extends BaseExchange {
       this.unknownCapabilities.add(field);
       const number = numbers.has(field) ? ` (${numbers.get(field)})` : '';
       this.log(
-        `The server's ${field}${number} is newer than this app, which treats it as not available`,
+        `The server's ${field}${number} is newer than this app, which can't use it`,
         LogSeverity.Warning,
       );
     }
@@ -3011,7 +3011,8 @@ export class RustEngineExchange extends BaseExchange {
         // The explicit flag, not isPublicDataOnly: a keyed account's mirror holds no key and derives public.
         if (this.routesToWorker && this.options.publicDataOnly === true && PRIVATE_HISTORY_READS.has(method))
           return Promise.reject(notReadOnPublicData(method));
-        const tooNew = this.readTooNew(method);
+        // Not fills: a server that runs the read converts their window by its own rule.
+        const tooNew = method === 'fetchAccountGreeks' ? this.readTooNew(method) : undefined;
         if (tooNew) return Promise.reject(tooNew);
         if (
           method === 'fetchOHLCV' &&

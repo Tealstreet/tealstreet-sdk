@@ -1218,14 +1218,21 @@ describe('frame-fed main-thread mirror', () => {
     // Once, though two snapshots came: the field and its number, nothing of the account.
     expect(notices).toEqual(
       ['positionHistory', 'closedPositionFormat', 'fillHistoryTime', 'accountGreeks', 'rfq'].map(
-        (field) => `[bybit] The server's ${field} (15) is newer than this app, which treats it as not available`,
+        (field) => `[bybit] The server's ${field} (15) is newer than this app, which can't use it`,
       ),
     );
     mirror.calls.length = 0;
     const refusal = { outcome: 'notSent', message: expect.stringContaining('this app is older than the server') };
-    await expect(exchange.fetchHistoricalFills({ from: 1, to: 2 })).rejects.toMatchObject(refusal);
     await expect(exchange.fetchAccountGreeks()).rejects.toMatchObject(refusal);
-    expect([...mirror.calls, ...fake.commands]).toEqual([]);
+    expect(mirror.calls).toEqual([]);
+    // The server converts the window by its own rule, so the read goes to it as it was asked.
+    const asked = vi.fn();
+    exchange.on('callMethod', asked);
+    await expect(exchange.fetchHistoricalFills({ from: 1, to: 2 })).resolves.toEqual([]);
+    expect(asked).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ method: 'fetchHistoricalFills', args: [{ from: 1, to: 2 }] }),
+    );
+    expect(fake.commands).toEqual([]);
   });
 
   it.each([
