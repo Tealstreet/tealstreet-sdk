@@ -283,6 +283,7 @@ fn an_edit_of_a_filled_order_says_so_and_sends_nothing() {
     let filled = order_frame("90", "2", "2").replace(r#""status":"open""#, r#""status":"filled""#);
     message(&mut e, socket, NOW + 1.0, &filled);
     drain_at(&mut e, &mut timers, NOW + 1.0);
+    assert_eq!(e.store().order("42").unwrap().status, OrderStatus::Closed);
     e.handle(
         NOW + 2.0,
         Event::Command(Command::AmendOrder {
@@ -305,6 +306,34 @@ fn an_edit_of_a_filled_order_says_so_and_sends_nothing() {
         error.cause_code,
         Some(safe_cex_engine::ErrorCause::OrderGone)
     );
+    assert!(find(&out, "sendTx").is_none(), "{out:?}");
+}
+
+/// A cancelled order's row is dropped, and a missing row is no proof of a cancel.
+#[test]
+fn an_edit_of_a_cancelled_order_is_not_found_and_sends_nothing() {
+    let (mut e, socket, mut timers) = ready_live();
+    let cancelled =
+        order_frame("90", "2", "0").replace(r#""status":"open""#, r#""status":"canceled""#);
+    message(&mut e, socket, NOW + 1.0, &cancelled);
+    drain_at(&mut e, &mut timers, NOW + 1.0);
+    assert!(e.store().order("42").is_none());
+    e.handle(
+        NOW + 2.0,
+        Event::Command(Command::AmendOrder {
+            command: 8,
+            id: "42".into(),
+            price: Some(95.0),
+            amount: None,
+        }),
+    );
+    let out = drain_at(&mut e, &mut timers, NOW + 2.0);
+    let Some(Err(error)) = terminal(&out, 8) else {
+        panic!("an edit of a cancelled order fails: {out:?}");
+    };
+    assert_eq!(error.message, "Lighter order not found");
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(error.cause_code, None);
     assert!(find(&out, "sendTx").is_none(), "{out:?}");
 }
 

@@ -621,7 +621,8 @@ impl Lighter {
                     refuse(cx, not_sent("Lighter order not found"));
                     return;
                 };
-                if matches!(old.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                // Only a filled order keeps its row; a cancelled one is not found above.
+                if old.status == OrderStatus::Closed {
                     refuse(
                         cx,
                         not_sent(
