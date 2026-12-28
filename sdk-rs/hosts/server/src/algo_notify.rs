@@ -315,6 +315,7 @@ fn algo_name(algo: AlgoType) -> &'static str {
         AlgoType::Chase => "chase",
         AlgoType::Twap => "twap",
         AlgoType::Exec => "exec",
+        AlgoType::Grid => "grid",
     }
 }
 

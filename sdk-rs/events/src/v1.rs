@@ -109,6 +109,8 @@ pub enum AlgoType {
     Chase,
     Twap,
     Exec,
+    /// The receiver must know this one before a box may run grids.
+    Grid,
 }
 
 /// safe-cex's order types, by their wire spelling (pinned against
