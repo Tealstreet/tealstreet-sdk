@@ -536,6 +536,8 @@ struct ShownWarning {
 struct RefusedPrice {
     price: f64,
     reason: String,
+    /// See [`WriteFailure::of_placement`]: the wait is told in the refusal's own words, so once.
+    of_placement: bool,
     hold_ms: f64,
     until: f64,
 }
@@ -2237,6 +2239,7 @@ impl MaintainerState {
         &mut self,
         k: &str,
         message: &str,
+        of_placement: bool,
         market: &Market,
         now: f64,
     ) -> Option<f64> {
@@ -2252,6 +2255,7 @@ impl MaintainerState {
         kept.push(RefusedPrice {
             price,
             reason: message.to_owned(),
+            of_placement,
             hold_ms,
             until: now + hold_ms,
         });
@@ -3880,8 +3884,10 @@ struct MovingStop {
     /// Where an accepted move put it, until an orders read has the last word.
     moved_to: Option<f64>,
     since: f64,
-    /// The one read asked for at the limit is spent, unless it proved the list.
+    /// The one read asked for is spent.
     read: bool,
+    /// That read showed it still there: it stands until its row changes, with no other wait or read.
+    proven: bool,
     /// It covers the side, so no other stop is placed.
     holds: bool,
 }
@@ -3893,6 +3899,7 @@ impl MovingStop {
             moved_to,
             since,
             read: false,
+            proven: false,
             holds: false,
         }
     }
@@ -3903,6 +3910,8 @@ enum MovingStopStep {
     Place,
     Wait(f64),
     Read,
+    /// It stands: nothing is placed, and only a change of its row brings another look.
+    Leave,
 }
 
 /// A failed write as its warning reads it: the reason, and what the error says beside it (TEAL-626).
@@ -3916,7 +3925,7 @@ struct WriteFailure {
     unprotected: bool,
     /// TS entryStopErrors: only a resting entry's own stop would not move, so the side's is as it was.
     of_entry: bool,
-    /// A new stop the venue refused, never a move.
+    /// A new stop the venue refused or did not answer for, never a move.
     of_placement: bool,
 }
 
@@ -4458,7 +4467,10 @@ impl SidePass {
                 // TEAL-643: a price the venue refused on this side waits out its backoff, warned
                 let price = at.price;
                 if let Some(refusal) = ctx.maintainer.held_refusal(&k, price, &plan.market, now) {
-                    let refused = Param::Text(refusal.reason).into();
+                    let refused = WriteFailure {
+                        of_placement: refusal.of_placement,
+                        ..WriteFailure::from(Param::Text(refusal.reason))
+                    };
                     let message = self.stop_refused_message(ctx, &plan, price, refused);
                     ctx.maintainer.warn_once(&m, message, now);
                     let rejected = Some(UnprotectedReason::PlacementRejected);
@@ -5478,8 +5490,8 @@ impl SidePass {
                 if matches!(result, SendResult::Done { .. }) {
                     // the list is as the exchange has it now: only the price it shows counts
                     for moving in ctx.maintainer.moving_stops.entry(k.clone()).or_default() {
-                        (moving.moved_to, moving.since) = (None, now);
-                        (moving.read, moving.holds) = (false, false);
+                        (moving.moved_to, moving.proven) = (None, moving.read);
+                        moving.holds = false;
                     }
                     // a stop it shows open again is judged like any other
                     ctx.maintainer.pass_again(&k);
@@ -5568,7 +5580,10 @@ impl SidePass {
                     SideStopAnswer::Refused {
                         reason,
                         may_rest: true,
-                    } => Err(PassError::Move(failure(reason, true))),
+                    } => Err(PassError::Move(WriteFailure {
+                        of_placement: true,
+                        ..failure(reason, true)
+                    })),
                     SideStopAnswer::Refused { reason, .. } => {
                         self.refused = Some(if part {
                             RefusedWrite::Part
@@ -5653,9 +5668,13 @@ impl SidePass {
             return false;
         }
         let (k, m, now) = (&self.k, &self.m, ctx.now);
-        let rejected_price = ctx
-            .maintainer
-            .hold_refused_price(k, message, &plan.market, now);
+        let of_placement = match error {
+            PassError::Move(failure) => failure.of_placement,
+            other => matches!(other, PassError::PartUncovered { .. }),
+        };
+        let rejected_price =
+            ctx.maintainer
+                .hold_refused_price(k, message, of_placement, &plan.market, now);
         if self.repriced >= MAX_REPRICES_PER_PASS {
             return false;
         }
@@ -7647,10 +7666,10 @@ impl SidePass {
     ) -> MovingStopStep {
         let (view, state, now) = (ctx.view, &*ctx.state, ctx.now);
         let maintainer = &mut *ctx.maintainer;
-        let mut known = maintainer.moving_stops.remove(&self.k).unwrap_or_default();
         let Some(market) = view.market else {
             return MovingStopStep::Place;
         };
+        let mut known = maintainer.moving_stops.remove(&self.k).unwrap_or_default();
         let covering = view.orders.iter().find(|o| {
             let moved_to = known.iter().find(|moving| moving.id == o.id);
             let moved_to = moved_to.and_then(|moving| moving.moved_to);
@@ -7670,9 +7689,9 @@ impl SidePass {
         });
         // a row that vanished was filled, cancelled or dropped by the list: the exchange says which
         let listed = |id: &str| view.orders.iter().any(|o| o.id == id);
-        let vanished = known
-            .iter()
-            .position(|moving| moving.holds && !moving.read && !listed(&moving.id));
+        let vanished = known.iter().position(|moving| {
+            moving.holds && !(moving.read && !moving.proven) && !listed(&moving.id)
+        });
         for moving in &mut known {
             moving.holds = false;
         }
@@ -7685,8 +7704,10 @@ impl SidePass {
             let moving = &mut known[index];
             moving.since = math_min(moving.since, now); // a clock set back never stretches the wait
             let left = moving.since + MOVING_STOP_WAIT_MS - now;
-            moving.holds = left > 0.0 || !moving.read;
-            if left > 0.0 {
+            moving.holds = left > 0.0 || !moving.read || moving.proven;
+            if moving.proven {
+                MovingStopStep::Leave
+            } else if left > 0.0 {
                 MovingStopStep::Wait(left)
             } else if std::mem::replace(&mut moving.read, true) {
                 MovingStopStep::Place
@@ -7694,7 +7715,7 @@ impl SidePass {
                 MovingStopStep::Read
             }
         } else if let Some(index) = vanished {
-            known[index].read = true;
+            (known[index].read, known[index].proven) = (true, false);
             MovingStopStep::Read
         } else {
             MovingStopStep::Place
@@ -7721,6 +7742,7 @@ impl SidePass {
                 ctx.maintainer.recheck_after(&k, left);
                 return self.done(ctx);
             }
+            MovingStopStep::Leave => return self.done(ctx),
             MovingStopStep::Read => {
                 self.stage = Stage::AwaitMovingRead;
                 return Ok(Some(Action::ReadOrders { symbol }));
@@ -8079,7 +8101,12 @@ impl SidePass {
             }
         }
         if failure.of_placement && !listed.is_empty() {
-            return messages::auto_place_refused(symbol, side, price, reason);
+            return if failure.unknown {
+                let unconfirmed = messages::auto_place_unconfirmed(price, reason);
+                messages::side_message(symbol, side, unconfirmed)
+            } else {
+                messages::auto_place_refused(symbol, side, price, reason)
+            };
         }
         messages::auto_move_failed(symbol, side, price, reason)
     }

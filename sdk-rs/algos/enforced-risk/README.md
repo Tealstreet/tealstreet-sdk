@@ -233,7 +233,8 @@ toast is not ported, and each host scrubs its own.
 **An own stop that reads `updating` still protects its side** (`moving_stop_step`). OKX accepts a move before its row shows it, so for a
 moment the list has no open stop. No other stop is placed while the updating one covers the whole position at the auto price or nearer,
 judged where its accepted move put it, else where it is listed; one that covers less holds nothing. After 5 s (`MOVING_STOP_WAIT_MS`), or if its
-row vanishes, the orders are read once (`Action::ReadOrders`) and that list decides. If the read fails, the pass carries on: the resident,
+row vanishes, the orders are read once (`Action::ReadOrders`) and that list decides. A stop it still shows updating, near enough and
+whole, stands with no second wait or read until its row changes or it is moved again. If the read fails, the pass carries on: the resident,
 whose executor proves no read, then still waits for its own read before a first stop. While it holds, nothing is backed off from or
 recorded as unprotected.
 

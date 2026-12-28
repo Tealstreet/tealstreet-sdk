@@ -6,6 +6,9 @@ use super::telemetry::FailureFields;
 use crate::types::{Order, OrderSide, OrderStatus, PositionSide};
 use std::rc::Rc;
 
+/// A refusal for the stop's distance that teaches no nearer price.
+const TOO_FAR: &str = "Order price is not within the price limit";
+
 fn refused(message: &str) -> SendResult {
     SendResult::Failed {
         message: message.into(),
@@ -182,15 +185,123 @@ fn a_stop_stuck_at_the_limit_is_read_once_and_that_answer_decides() {
 }
 
 #[test]
-fn a_stop_a_read_proves_is_there_is_never_doubled() {
+fn a_stop_a_read_proves_is_there_stands_with_no_other_wait_or_read() {
     let mut world = okx(vec![updating(stop("a", 58_000.0))]);
     reads(&mut world, |_| proven());
     for _ in 0..5 {
         world.pass();
         world.advance(MOVING_STOP_WAIT_MS);
     }
-    assert_eq!(asked(&world), 4, "one at each limit");
+    assert_eq!(asked(&world), 1);
     assert_quiet(&world);
+    world.events.clear();
+    world.pass();
+    assert_eq!(world.recheck(), None, "no timer of its own");
+    // its row going is looked for, then it is replaced
+    world.orders.clear();
+    world.pass();
+    assert_eq!((asked(&world), world.placed().len()), (2, 1));
+}
+
+#[test]
+fn a_stop_a_read_proved_holds_nothing_once_it_covers_less() {
+    let covers_less: [fn(&mut World); 2] = [
+        |world| world.pricing.price.set(58_300.0),
+        |world| row(world, |o| o.status = OrderStatus::Canceling),
+    ];
+    for change in covers_less {
+        let mut world = okx(vec![updating(stop("a", 58_000.0))]);
+        reads(&mut world, |_| proven());
+        world.pass();
+        world.advance(MOVING_STOP_WAIT_MS);
+        world.pass();
+        assert_quiet(&world);
+        change(&mut world);
+        world.pass();
+        assert_eq!((asked(&world), world.placed().len()), (1, 1));
+    }
+}
+
+#[test]
+fn a_new_move_of_a_proven_stop_is_waited_for_once_more() {
+    let mut world = okx(vec![stop("a", 57_000.0)]);
+    reads(&mut world, |orders| {
+        Rc::make_mut(&mut orders[0]).price = 58_000.0;
+        proven()
+    });
+    world.pass();
+    world.advance(MOVING_STOP_WAIT_MS);
+    world.pass();
+    row(&mut world, |o| o.status = OrderStatus::Open);
+    world.pricing.price.set(58_500.0);
+    world.pass();
+    assert_eq!((world.amends().len(), asked(&world)), (2, 1));
+    assert_eq!(world.recheck(), Some(MOVING_STOP_WAIT_MS));
+    assert_quiet(&world);
+}
+
+#[test]
+fn a_refused_new_stop_is_told_once_however_long_it_waits() {
+    // the last is a refusal for the distance: its price is held back, and the wait is told in its words
+    for refusal in ["one full-position stop", TOO_FAR] {
+        let mut world = okx(vec![stop("a", 57_000.0)]);
+        world.venue = Box::new(move |action, orders| match action {
+            Action::Amend { .. } => {
+                Rc::make_mut(&mut orders[0]).status = OrderStatus::Updating;
+                ok_venue(action, orders)
+            }
+            Action::PlaceStop { .. } => refused(refusal),
+            Action::ReadOrders { .. } => refused("no read"),
+            _ => ok_venue(action, orders),
+        });
+        world.pass();
+        world.advance(MOVING_STOP_WAIT_MS);
+        for _ in 0..60 {
+            world.pass();
+            world.advance(2_000.0);
+        }
+        assert!(world.placed().len() > 1, "it was tried again");
+        let warnings = world.warnings();
+        let keys: Vec<&str> = warnings.iter().map(|warning| warning.key).collect();
+        assert_eq!(keys, ["trade.enforced-risk-runtime-auto-place-refused"]);
+    }
+}
+
+#[test]
+fn a_new_stop_not_answered_for_beside_a_listed_one_is_unconfirmed() {
+    let mut world = World::new();
+    world.set_orders(vec![updating(stop("a", 57_000.0))]);
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "timed out".into(),
+        may_have_taken_effect: true,
+        fields: FailureFields::default(),
+    });
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    let warnings = world.warnings();
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0]
+            .text
+            .contains("could not confirm a new stop at 58000 (timed out)"),
+        "{}",
+        warnings[0].text
+    );
+}
+
+#[test]
+fn one_hedge_sides_moving_stop_holds_nothing_on_the_other() {
+    let mut short = long(1.0);
+    short.position.side = PositionSide::Short;
+    let mut world = okx(vec![updating(stop("a", 58_200.0))]);
+    world.positions = vec![long(1.0), short];
+    world.venue = Box::new(ok_venue);
+    world.pass();
+    assert_quiet(&world);
+    world.pricing.price.set(62_000.0);
+    let (k, m) = (K.replace("long", "short"), M.replace("long", "short"));
+    world.pass_on(PositionSide::Short, &k, &m);
+    assert_eq!(world.placed(), vec![(62_000.0, 0.0)]);
 }
 
 #[test]
