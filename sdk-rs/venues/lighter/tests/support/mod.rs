@@ -433,6 +433,35 @@ pub fn answer_proofs(
 pub fn prove_open(e: &mut Engine<Lighter>, now: f64) -> Vec<Action> {
     prove_with(e, now, "open")
 }
+/// Answer a cancel's proof reads among `actions` with `ids` cancelled; return the rest.
+pub fn answer_cancels(
+    e: &mut Engine<Lighter>,
+    now: f64,
+    actions: Vec<Action>,
+    ids: &[u64],
+) -> Vec<Action> {
+    let rows: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| {
+            serde_json::json!({"order_index": id, "client_order_index": 0, "status": "canceled",
+                "filled_base_amount": "0", "initial_base_amount": "2"})
+        })
+        .collect();
+    let body = serde_json::json!({"code":200,"orders":rows}).to_string();
+    let mut rest = Vec::new();
+    for action in actions {
+        match &action {
+            Action::Http(r)
+                if r.url.contains("/api/v1/accountInactiveOrders?")
+                    || r.url.contains("/api/v1/accountOrders?") =>
+            {
+                reply_at(e, now, r, 200, &body);
+            }
+            _ => rest.push(action),
+        }
+    }
+    rest
+}
 /// The client order indexes a placement-proof read asks for.
 pub fn proof_ids(r: &HttpRequest) -> Vec<String> {
     r.url

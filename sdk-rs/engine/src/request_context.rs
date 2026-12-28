@@ -2077,13 +2077,9 @@ impl CommandWrites {
         }
         Ok(())
     }
-    /// A pending placement the venue's authoritative order state proves never
-    /// rested or filled: a definite, effects-free refusal of that attempt.
-    pub(super) fn reject_placement(
-        &mut self,
-        id: RequestId,
-        error: VenueError,
-    ) -> Result<(), Error> {
+    /// A pending write the venue's authoritative order state proves took no effect: a
+    /// placement that never rested or filled, or a cancel of an order already filled.
+    pub(super) fn reject_pending(&mut self, id: RequestId, error: VenueError) -> Result<(), Error> {
         if self.sealed || error.outcome != Some(Outcome::Rejected) || !effects_free(&error) {
             return Err(Error::Invalid);
         }

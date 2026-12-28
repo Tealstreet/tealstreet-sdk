@@ -2690,38 +2690,10 @@ fn a_post_write_census_keeps_the_returned_id_cancelling_its_native_order() {
     );
 }
 
-/// Cancels `id` at `now` expecting a refusal: nothing is signed, and the refusal
-/// is NotSent.
-fn cancel_refused(e: &mut Engine<Lighter>, now: f64, id: &str) -> String {
-    e.handle(
-        now,
-        Event::Command(Command::CancelOrders {
-            command: 8,
-            ids: vec![id.into()],
-        }),
-    );
-    let actions = safe_cex_engine::test_support::prepared_actions(e, now);
-    assert!(
-        !actions
-            .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.contains("sendTx") || r.url.contains("nextNonce"))),
-        "nothing is signed: {actions:?}"
-    );
-    let failed = actions
-        .iter()
-        .find_map(|a| match a {
-            Action::Notice(Notice::CommandFailed { command: 8, error }) => Some(error.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("refused: {actions:?}"));
-    assert_eq!(failed.outcome, Some(Outcome::NotSent), "{failed:?}");
-    failed.message
-}
-
 /// A different native order later arrives under our placement's client index, then a
-/// snapshot drops both. The returned id still maps to the named native order, whose
-/// row is gone, so the cancel is refused unsent exactly as before TEAL-303; neither
-/// lost copy is signed.
+/// snapshot drops both. The returned id still maps to the named native order, which a
+/// list without it does not prove gone, so its cancel is sent (TEAL-1303); the other
+/// order's copy is never signed.
 #[test]
 fn a_stale_placement_id_never_routes_a_different_native_orders_cancel() {
     let (mut e, socket) = ready_unattributed();
@@ -2743,10 +2715,11 @@ fn a_stale_placement_id_never_routes_a_different_native_orders_cancel() {
     e.store_mut().set_orders(vec![]);
     assert!(e.store().lost_order(&client).is_some());
     assert!(e.store().lost_order(NAMED_NATIVE).is_some());
-    let message = cancel_refused(&mut e, NOW, &client);
-    assert!(message.contains("has no row yet"), "{message}");
-    assert!(e.store().lost_order(&client).is_some());
-    assert!(e.store().lost_order(NAMED_NATIVE).is_some());
+    assert_eq!(
+        cancel_signs(&mut e, NOW, &client),
+        NAMED_NATIVE.parse::<u64>().unwrap(),
+        "its own native order, never the other one under the client number"
+    );
 }
 
 /// The bounded client mapping table cycles while our placement's row is a lost copy;
@@ -2901,6 +2874,14 @@ fn every_cancel_of_a_multi_order_cancel_resyncs_its_own_stale_nonce() {
         200,
         r#"{"code":200,"tx_hash":"cancel-43"}"#,
     );
+    let acked = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 400.0);
+    assert!(
+        !acked
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { .. }))),
+        "an acknowledgement alone proves no cancel: {acked:?}"
+    );
+    answer_cancels(&mut e, NOW + 400.0, acked, &[42, 43]);
     assert!(
         safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 400.0)
             .into_iter()
@@ -2936,6 +2917,8 @@ fn a_final_nonce_refusal_after_an_acknowledged_cancel_never_says_try_again() {
     let send = cancel_send(&mut e, NOW + 250.0, 12);
     assert_eq!(wire(&send)["Index"], 43);
     reply_at(&mut e, NOW + 250.0, &send, 200, refused);
+    let refused = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 250.0);
+    answer_cancels(&mut e, NOW + 250.0, refused, &[42]);
     let error = failed_error(&mut e, NOW + 250.0).expect("command rejection");
     assert_eq!(error.cause_code, None, "{error:?}");
     assert!(!error.message.contains("Try again"), "{error:?}");

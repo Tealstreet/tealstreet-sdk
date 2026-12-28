@@ -1103,6 +1103,17 @@ impl Venue for Lighter {
     ) -> Option<safe_cex_engine::request_context::Preflight> {
         self.trade_retired(owner)
     }
+    fn independent_write_plans() -> bool {
+        true
+    }
+    fn independent_write_expired(
+        &mut self,
+        _: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: VenueError,
+    ) -> VenueError {
+        self.sweep_expired(owner, error)
+    }
     fn on_condition_wait_expired(
         &mut self,
         cx: &mut Cx<'_, Pending>,

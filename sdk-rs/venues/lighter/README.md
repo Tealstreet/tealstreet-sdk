@@ -201,10 +201,31 @@ acknowledged write) keeps the existing outcome and wording rules: see `Request::
 A cancel id is a native order index or the client index a placement returned. A
 current row under the id wins, then a frame-fed UI cancel's pinned row. A client
 index's mapping resolves only to its native order's current row (or an unnamed
-placement); when that row is gone, the cancel is refused NotSent and open orders are
-re-read, as before TEAL-303. A lost copy kept after a snapshot is never consulted for a
-mapped id, so another order's copy under the same number cannot be signed. Only an id
-with no current row and no client mapping cancels through its lost copy.
+placement), or to that native order's own kept copy when a list dropped its row: a list
+without an order does not prove it gone (TEAL-1303). Another order's copy under the same
+number is never signed. A mapped id with neither is refused NotSent and open orders are
+re-read. An id with no current row and no client mapping cancels through its lost copy.
+
+## Cancelling several orders (TEAL-1303)
+
+Cancel by id, by symbol and everything built on them (cancel all, nuke, Auto SL, leftover
+TP/SL) go through `src/trading/cancel.rs`. Each order that may still exist gets its own
+cancel transaction. An id nothing here knows, a refused cancel or one left without an
+answer stops none of the others, and no cancel is ever sent twice after an unclear answer.
+
+The `sendTx` ACK only queues the transaction, so each order's outcome comes from Lighter's
+own rows (`accountOrders` by client index, else `accountInactiveOrders`) or the private
+stream, for up to 10 seconds after the last send:
+
+- cancelled or expired: a success, even when part of it filled first.
+- filled: `ORDER_GONE`, "had already filled before the cancel".
+- not shown either way: Unknown, check your open orders and fills.
+- nothing known about any named order: nothing is sent, NotSent.
+
+The command succeeds only when every order is proven cancelled. Otherwise it fails with one
+element per order, and is Unknown while any order is. Over 100 cancels in one command run as
+one plain sequence, because the engine lends at most 120 independent writes: there a lost
+answer still leaves the rest unsent, each reported as such.
 
 ## Stop-entry brackets (AGT-115)
 
