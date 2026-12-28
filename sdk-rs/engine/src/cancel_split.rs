@@ -188,7 +188,7 @@ impl Splits {
             .into_iter()
             .map(|(id, symbol)| {
                 let row = store.last_known_order(id);
-                let own = row.and_then(|row| row.parent_id.as_deref()).unwrap_or(id);
+                let own = row.and_then(Order::attached_to).unwrap_or(id);
                 Target {
                     id: id.to_owned(),
                     symbol: row.map_or(symbol, |row| &row.symbol).to_owned(),

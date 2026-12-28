@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use safe_cex_num::sizing::convert_from_native_size_to_base;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -17,7 +18,7 @@ use super::rules::{
 use super::window::{Moves, PriceWindow};
 use crate::currency::native_position_size;
 use crate::host::messages::RuntimeMessage;
-use crate::types::{OrderSide, PositionMode, PositionSide};
+use crate::types::{Market, OrderSide, PositionMode, PositionSide};
 
 /// How long a new holder waits after a takeover before it may fire (the maintainer's settle). A
 /// crossing in that time is kept and fires at its end if the move still stands.
@@ -342,6 +343,20 @@ enum Pending {
     StoppingChase,
 }
 
+/// Orders go out in the venue's native size; the trader wrote the rule, and reads its lines, in coins.
+#[derive(Clone, Debug)]
+struct Coins {
+    market: Market,
+    /// The price the order was sized at, which values an inverse contract.
+    measured: f64,
+}
+
+impl Coins {
+    fn of(&self, native: f64) -> f64 {
+        convert_from_native_size_to_base(native, &self.market, self.measured)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Order {
     id: u64,
@@ -349,11 +364,18 @@ struct Order {
     firing_id: String,
     action_index: usize,
     action: SpikeAction,
+    coins: Coins,
     pending: Pending,
     /// When the host must have answered a send or a cancel; past it the order is unknown.
     answer_by: Option<f64>,
     /// The chase job the host named when the chase started.
     job: Option<String>,
+}
+
+impl Order {
+    fn summary(&self) -> RuntimeMessage {
+        messages::order_summary(&self.action, self.coins.of(self.action.size()))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1720,6 +1742,13 @@ impl SpikeEngine {
                 }
                 interrupted.trimmed.insert(active.next_action - 1);
             }
+            let coins = Coins {
+                market: view
+                    .market(&rule.symbol)
+                    .expect("rechecked against it")
+                    .clone(),
+                measured: active.firing.crossing.price,
+            };
             let id = self.next_id;
             self.next_id += 1;
             if action.execution() == PlannedExecution::Market {
@@ -1738,6 +1767,7 @@ impl SpikeEngine {
                 firing_id: active.firing.id.clone(),
                 action_index: active.next_action - 1,
                 action: action.clone(),
+                coins,
                 pending: Pending::Placement,
                 answer_by: Some(now + ORDER_ANSWER_MS),
                 job: None,
@@ -1800,7 +1830,8 @@ impl SpikeEngine {
             .expect("order");
         let stopped = firing.stopped;
         let order = &mut firing.orders[order_index];
-        let summary = messages::order_summary(&order.action);
+        let summary = order.summary();
+        let coins = order.coins.clone();
         let requested = order.action.size();
         let mut events: Vec<(SpikeEventKind, RuntimeMessage)> = Vec::new();
         let mut placed_action = false;
@@ -1842,14 +1873,14 @@ impl SpikeEngine {
                 if sent + 1e-12 < requested {
                     events.push((
                         SpikeEventKind::SizedDown,
-                        messages::sized(&summary, requested, sent),
+                        messages::sized(&summary, coins.of(requested), coins.of(sent)),
                     ));
                 }
                 match order.action.execution() {
                     PlannedExecution::Market if filled + 1e-12 < sent => {
                         events.push((
                             SpikeEventKind::Partial,
-                            messages::market_partial(&summary, filled, sent),
+                            messages::market_partial(&summary, coins.of(filled), coins.of(sent)),
                         ));
                         done = true;
                     }
@@ -1884,7 +1915,7 @@ impl SpikeEngine {
                 {
                     events.push((
                         SpikeEventKind::SizedDown,
-                        messages::sized(&summary, requested, sent),
+                        messages::sized(&summary, coins.of(requested), coins.of(sent)),
                     ));
                 }
                 events.push((SpikeEventKind::Chasing, messages::chasing(&summary)));
@@ -1905,7 +1936,7 @@ impl SpikeEngine {
                 } else if filled > 0.0 {
                     (
                         SpikeEventKind::Partial,
-                        messages::partial(&summary, filled, rest_ms / 1_000.0),
+                        messages::partial(&summary, coins.of(filled), rest_ms / 1_000.0),
                     )
                 } else {
                     (
@@ -1924,7 +1955,7 @@ impl SpikeEngine {
                 if filled + 1e-12 < requested {
                     events.push((
                         SpikeEventKind::Partial,
-                        messages::market_partial(&summary, filled, requested),
+                        messages::market_partial(&summary, coins.of(filled), coins.of(requested)),
                     ));
                 } else {
                     events.push((SpikeEventKind::Filled, messages::filled(&summary)));
@@ -1960,7 +1991,7 @@ impl SpikeEngine {
                 });
                 events.push((
                     SpikeEventKind::Kept,
-                    messages::kept(&summary, filled, reason.as_deref()),
+                    messages::kept(&summary, coins.of(filled), reason.as_deref()),
                 ));
                 done = true;
             }
@@ -1975,7 +2006,7 @@ impl SpikeEngine {
                 } else if filled > 0.0 {
                     (
                         SpikeEventKind::Partial,
-                        messages::partial(&summary, filled, rest_ms / 1_000.0),
+                        messages::partial(&summary, coins.of(filled), rest_ms / 1_000.0),
                     )
                 } else {
                     (
@@ -1997,7 +2028,7 @@ impl SpikeEngine {
             ) => {
                 events.push((
                     SpikeEventKind::ChaseEnded,
-                    messages::chase_ended(&summary, filled, reason.as_deref()),
+                    messages::chase_ended(&summary, coins.of(filled), reason.as_deref()),
                 ));
                 done = true;
             }
@@ -2011,7 +2042,7 @@ impl SpikeEngine {
         if let Some(size) = unprotected {
             events.push((
                 SpikeEventKind::Unprotected,
-                messages::unprotected(&summary, size),
+                messages::unprotected(&summary, coins.of(size)),
             ));
         }
         if stopped && !done {
@@ -2249,7 +2280,7 @@ impl SpikeEngine {
             {
                 firing.in_flight = None;
             }
-            let summary = messages::order_summary(&order.action);
+            let summary = order.summary();
             let message = match order.pending {
                 Pending::Cancelling { .. } | Pending::StoppingChase => {
                     messages::cancel_unknown(&summary)
@@ -2346,7 +2377,7 @@ impl SpikeEngine {
                         Pending::Resting { order_ids, .. }
                         | Pending::Cancelling { order_ids, .. } => Some(RestingLimit {
                             order_ids: order_ids.clone(),
-                            order: messages::order_summary(&order.action),
+                            order: order.summary(),
                         }),
                         _ => None,
                     })
@@ -2433,7 +2464,7 @@ fn closed_message(rule: &SpikeRule, firing: &ActiveFiring) -> Option<RuntimeMess
             .orders
             .iter()
             .filter(placing)
-            .map(|order| messages::order_summary(&order.action))
+            .map(|order| order.summary())
             .collect();
         return (!orders.is_empty()).then(|| messages::page_closed_unconfirmed(orders));
     }
