@@ -1038,8 +1038,9 @@ entries } }` names every entry the trader can cancel (working rows and
   one Full stop covered the position); Phemex and HyroTrader stay
   position-scoped. The admitted venues and resting kinds are
   `attachesStopOnResting` in `enforcedRiskPlannedStopVenues.ts` (TEAL-465),
-  which hosts pass as the book's `attachedStopOnResting`; resting limits only:
-  no venue is measured with a stop on a stop entry. `attachedStopHeldBy` beside
+  which hosts pass as the book's `attachedStopOnResting`; resting limits,
+  and a trigger (stop) entry on Bybit linear only (TEAL-1286: a venue needs the
+  stop order-scoped and covering a part fill). `attachedStopHeldBy` beside
   it says where auto stop loss cannot move such a stop afterwards, and why
   (TEAL-1004): a host whose stop follows the order refuses an add that needs one
   moved there. A venue admitted to the first list goes on the second until its
