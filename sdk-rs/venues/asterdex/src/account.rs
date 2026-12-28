@@ -1767,6 +1767,7 @@ impl AsterDex {
                 working_type: o.wt.clone(),
                 time_in_force: o.f.clone(),
                 client_order_id: o.c.clone(),
+                order_list_id: None,
                 position_side: o.ps.clone(),
                 price_rate: None,
                 activate_price: None,
