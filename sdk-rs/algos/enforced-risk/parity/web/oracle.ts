@@ -1,4 +1,5 @@
 import type { Market, Order, Position } from '@tealstreet/safe-cex/src/types';
+import type { EnforcedRiskBook } from '../../../../../packages/script-api-core/src/order/enforcedRisk';
 import type { BookSpec } from '../book';
 import type { Rng } from '../generate';
 import type { Answer, Send } from './stubs/world';
@@ -13,7 +14,11 @@ import { i18nController } from '@tealstreet/i18n-controller/src/i18nController';
 
 import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { autoStopPrice, enforceOpeningRisk } from '../../../../../packages/script-api-core/src/order/enforcedRisk';
+import {
+  autoStopPrice,
+  enforceOpeningRisk,
+  readEnforcedRiskBudget,
+} from '../../../../../packages/script-api-core/src/order/enforcedRisk';
 import {
   resolveEnforcedRiskAccount,
   withEnforcedRiskDefaults,
@@ -274,6 +279,9 @@ let maintainer: Web;
 let closedTrade: Web;
 let owner: Web;
 let marketEntry: Web;
+let planned: Web;
+/** What the web's order reads find; only the planned-stop family puts an account's store there. */
+const accountStores: { current: Record<string, unknown> } = { current: {} };
 let settingsAtom: unknown;
 let diagnosticLogAtom: unknown;
 let createStore: () => { set: (atom: unknown, update: unknown) => void };
@@ -707,6 +715,328 @@ const FAMILIES: Record<string, Family> = {
     sample: { first: 40, keep: [] },
     run: (rng, index) => repeatedAddsCase(rng, index),
   },
+  // 400 cases of 50 commands: until the web gate runs on the crate and its TypeScript goes (TEAL-657)
+  'web.plannedStops': { cases: 400, run: (rng) => plannedStopsCase(rng) },
+};
+
+// --- planned stops: commands in any order, on the page state the web holds -------------------------------------
+
+const PLANNED_COMMANDS = 50;
+/** Repeats weigh a kind: most draws hold or latch a side, then look at it. */
+const PLANNED_KINDS = [
+  ...Array.from({ length: 14 }, () => 'frame' as const),
+  ...Array.from({ length: 6 }, () => 'reconcile' as const),
+  ...Array.from({ length: 10 }, () => 'hold' as const),
+  ...Array.from({ length: 4 }, () => 'latch' as const),
+  'confirmed',
+  'clear',
+  'lose',
+  'lose',
+  'forget',
+  'exempt',
+] as const;
+const PLANNED_ACCOUNTS = [ACCOUNT, 'other'];
+const PLANNED_SYMBOLS = [SYMBOL, 'OTHER'];
+const SENDS = ['s1', 's2', 's3'];
+
+const PLANNED_SIDES = [PositionSide.Long, PositionSide.Short];
+
+/** Rows for one side: none, open, zero, one zero beside an open one, or one with no readable size. */
+const plannedPositions = (rng: Rng, symbol: string, side: PositionSide) => {
+  const row = (contracts: number) => ({
+    symbol,
+    side,
+    contracts,
+    notional: contracts * 100,
+    entryPrice: 100,
+    leverage: 1,
+  });
+  return rng.pick([[], [], [row(0)], [row(5)], [row(5)], [row(0), row(5)], [{ ...row(0), contracts: Number.NaN }]]);
+};
+
+/** A loss stop, a take profit or an entry, in any state, some of the stops a resting entry's own. */
+const plannedOrders = (rng: Rng, symbol: string, side: PositionSide) => {
+  const row = (id: string, fields: object) => ({
+    id: `${id}-${symbol}-${side}`,
+    symbol,
+    status: rng.pick([OrderStatus.Open, OrderStatus.Open, OrderStatus.Open, ...Object.values(OrderStatus)]),
+    amount: 5,
+    filled: 0,
+    remaining: 5,
+    lastUpdate: T0,
+    ...fields,
+  });
+  const entry = row('entry', {
+    type: OrderType.Limit,
+    side: entrySide(side),
+    price: side === PositionSide.Long ? 95 : 105,
+    reduceOnly: false,
+    ...(rng.chance(0.5) ? { clientOrderId: tag('entry') } : {}),
+  });
+  const size = rng.pick([0, 5, 5, 2]);
+  const stop = row('stop', {
+    type: rng.pick([OrderType.StopLoss, OrderType.StopLoss, OrderType.TrailingStopLoss, OrderType.TakeProfit]),
+    side: exitSide(side),
+    price: side === PositionSide.Long ? 90 : 110,
+    amount: size,
+    remaining: size,
+    reduceOnly: true,
+    ...(size === 0 && rng.chance(0.5) ? { close: true } : {}),
+    ...rng.pick([{}, {}, {}, { parentId: entry.id }, { id: `${entry.id}__stop` }, { clientOrderId: tag('stop') }]),
+  });
+  return [...(rng.chance(0.3) ? [entry] : []), ...(rng.chance(0.5) ? [stop] : [])];
+};
+
+const plannedMarket = (symbol: string) => ({
+  id: symbol,
+  symbol,
+  base: 'BASE',
+  quote: 'USDT',
+  active: true,
+  precision: { amount: 1, price: 1 },
+  limits: { amount: { min: 1, max: 1e7 }, leverage: { min: 1, max: 100 } },
+  contractSize: 1,
+  takerFee: 0.0005,
+});
+
+/** The store a frame or a placement reads: rows, and how far each list can be trusted (TEAL-1099). */
+const plannedStore = (rng: Rng) => {
+  const each = <T>(rows: (rng: Rng, symbol: string, side: PositionSide) => T[]) =>
+    PLANNED_SYMBOLS.flatMap((symbol) => PLANNED_SIDES.flatMap((side) => rows(rng, symbol, side)));
+  const current = rng.chance(0.5);
+  return {
+    loaded: current
+      ? { positions: true, positionsComplete: true, orders: true }
+      : {
+          positions: rng.pick([true, true, true, true, false, undefined]),
+          positionsComplete: rng.chance(0.7),
+          positionsStale: rng.chance(0.4),
+          orders: rng.pick([true, true, true, true, false, undefined]),
+          ordersStale: rng.chance(0.4),
+        },
+    positions: each(plannedPositions),
+    orders: each(plannedOrders),
+    // a frame skips a symbol with no market, a spot market and an option
+    markets: PLANNED_SYMBOLS.filter(() => !rng.chance(0.05)).map((symbol) => ({
+      ...plannedMarket(symbol),
+      ...(rng.chance(0.1) ? rng.pick([{ isSpot: true }, { option: {} }]) : {}),
+    })),
+    /** With no price the budget cannot be read. */
+    priced: rng.chance(0.6),
+  };
+};
+
+const plannedCommand = (rng: Rng) => ({
+  kind: rng.pick(PLANNED_KINDS),
+  // most on one account and symbol, so that a side sees many commands
+  account: rng.chance(0.85) ? ACCOUNT : 'other',
+  symbol: rng.chance(0.85) ? SYMBOL : 'OTHER',
+  side: rng.pick(['long', 'short'] as const),
+  price: rng.chance(0.05) ? rng.pick([Number.NaN, Number.POSITIVE_INFINITY, 0, -1]) : rng.int(1, 5_000) / 10,
+  // hold
+  venue: rng.pick(VENUES),
+  store: plannedStore(rng),
+  /** This page's sends on the side; the last two open nothing now. */
+  opening: rng.chance(0.25)
+    ? [
+        rng.pick([
+          { sendId: 'opening', closeOnly: false },
+          { sendId: 'closing', closeOnly: true },
+          { sendId: 'resting:entry', closeOnly: false },
+        ]),
+      ]
+    : [],
+  /** The symbol's fill journals: a blind one and one with a fill may hide a position. */
+  journals: rng.chance(0.25)
+    ? [
+        rng.pick([
+          { baseline: null, fills: [] },
+          { baseline: 0, fills: [{ amount: 1 }] },
+          { baseline: 0, fills: [] },
+        ]),
+      ]
+    : [],
+  onStopSide: !rng.chance(0.15),
+  // latch
+  sendId: rng.pick(SENDS),
+  autoStopLatch: rng.chance(0.3),
+  // frame: what the ledger still holds
+  sends: [...SENDS, 'resting:entry']
+    .filter(() => rng.chance(0.2))
+    .map((sendId) => ({
+      sendId,
+      closeOnly: rng.chance(0.2),
+      symbol: rng.pick(PLANNED_SYMBOLS),
+      side: rng.pick([OrderSide.Buy, OrderSide.Sell]),
+    })),
+  // reconcile
+  observation: {
+    open: rng.pick([true, true, false, undefined]),
+    fullyStopped: rng.chance(0.2),
+    covered: rng.chance(0.35),
+    coverKnown: rng.chance(0.7),
+    reducingStopRests: rng.chance(0.5),
+    lossStopShown: rng.chance(0.3),
+    sending: rng.chance(0.25),
+    autoStop: rng.chance(0.25),
+    heldSends: SENDS.filter(() => rng.chance(0.3)),
+  },
+});
+type PlannedCommand = ReturnType<typeof plannedCommand> & {
+  /** Each shown side's stops as the shared core reads them, which the crate's own core families cover. */
+  stopStates?: { symbol: string; side: string; stopState: string | null }[];
+};
+
+const plannedEngine = ({ venue, store }: PlannedCommand) => {
+  const { priced, markets, ...lists } = store;
+  return {
+    name: venue,
+    store: {
+      ...lists,
+      balance: { total: 10_000, free: 10_000, used: 0, upnl: 0 },
+      marketsBySymbol: Object.fromEntries(markets.map((market) => [market.symbol, market])),
+      tickersBySymbol: priced
+        ? Object.fromEntries(PLANNED_SYMBOLS.map((symbol) => [symbol, { symbol, last: 100 }]))
+        : {},
+      tickersById: {},
+    },
+  };
+};
+
+/** The real gate's reconcile on one account's frame. */
+const framePlanned = (command: PlannedCommand) => {
+  const { account } = command;
+  const engine = plannedEngine(command);
+  accountStores.current = { [account]: engine.store };
+  world.ledger = { sends: command.sends.map((send) => ({ ...send })), journals: [] };
+  try {
+    const policy = (gate.enforcedRiskPolicyFor as unknown as (a: string) => unknown)(account);
+    command.stopStates = PLANNED_SYMBOLS.flatMap((symbol) => {
+      const market = engine.store.marketsBySymbol[symbol];
+      if (!market || market.isSpot || market.option) return [];
+      const book = (gate.buildEnforcedRiskBook as unknown as (input: unknown) => EnforcedRiskBook)({
+        accountName: account,
+        symbol,
+        market,
+        exchange: engine,
+        policy,
+      });
+      return PLANNED_SIDES.map((side) => ({
+        symbol,
+        side: sideName(side),
+        stopState: readEnforcedRiskBudget({ ...book, plannedStops: {} }, side)?.stopState ?? null,
+      }));
+    });
+    (gate.reconcileEnforcedRiskPlannedStops as unknown as (a: string, e: unknown) => void)(account, engine);
+  } finally {
+    world.ledger = { sends: [], journals: [] };
+    accountStores.current = {};
+  }
+};
+
+const setTrade = (fields: object) =>
+  getDefaultStore().set(
+    settingsAtom as never,
+    ((settings: { trade?: object }) => ({ ...settings, trade: { ...settings.trade, ...fields } })) as never,
+  );
+
+interface PlannedMode {
+  readonly enabled: true;
+  /** Auto stop loss places the stop on the venues it supports, so no held stop is handed back there. */
+  readonly autoStopLoss: boolean;
+}
+
+/** The real gate's `holdStopAsPlanned`. */
+const holdPlanned = (command: PlannedCommand): string => {
+  const { account, symbol, side, price } = command;
+  const engine = plannedEngine(command);
+  const entry = side === 'long' ? OrderSide.Buy : OrderSide.Sell;
+  world.ledger = {
+    sends: command.opening.map((send) => ({ ...send, symbol, side: entry })),
+    journals: command.journals.map((journal) => ({ ...journal, symbol })),
+  };
+  try {
+    const held = (gate.holdStopAsPlanned as unknown as (input: unknown) => boolean)({
+      accountName: account,
+      symbol,
+      market: { isSpot: false },
+      binding: { assertCurrent: () => undefined, getEngine: () => engine },
+      side: side === 'long' ? OrderSide.Sell : OrderSide.Buy,
+      price,
+      onStopSide: command.onStopSide,
+    });
+    return held ? 'hold' : 'send';
+  } catch (error) {
+    if (error instanceof RangeError && !(price > 0 && Number.isFinite(price))) return 'refusePrice';
+    if ((error as { outcome?: unknown }).outcome !== 'notSent') throw error;
+    return 'refuseWrongSide';
+  } finally {
+    world.ledger = { sends: [], journals: [] };
+  }
+};
+
+const applyPlanned = (command: PlannedCommand, mode: PlannedMode): string | null => {
+  const { kind, account, symbol, side, price, observation } = command;
+  const call = (name: string, ...args: unknown[]) =>
+    (planned[name] as unknown as (...a: unknown[]) => unknown)(account, symbol, side, ...args);
+  if (kind === 'hold') return holdPlanned(command);
+  if (kind === 'frame') framePlanned(command);
+  else if (kind === 'confirmed') call('noteBracketConfirmed');
+  // another tab or device, or restored settings, removed them
+  else if (kind === 'lose') setTrade({ enforcedRiskPlannedStops: {} });
+  else if (kind === 'forget') (planned.forgetPlannedStopWarnings as unknown as (a: string) => void)(account);
+  else if (kind === 'exempt') {
+    setTrade({ enforcedRiskMode: { ...mode, accountOverrides: { [account]: { exempt: true } } } });
+    setTrade({ enforcedRiskMode: mode });
+  } else if (kind === 'clear') call('clearPlannedStop');
+  else if (kind === 'latch') call('latchUnconfirmedStop', command.sendId, price, undefined, command.autoStopLatch);
+  else {
+    const { heldSends, ...seen } = observation;
+    const holdsSend = (ids: ReadonlySet<string>) => heldSends.some((id) => ids.has(id));
+    call('reconcilePlannedStop', { ...seen, holdsSend });
+  }
+  return null;
+};
+
+/** What the trader has after each command: the planned stops, the closed sides and the warnings on screen. */
+const plannedStopsCase = (rng: Rng) => {
+  const input: { mode: PlannedMode; commands: PlannedCommand[] } = drawn({
+    mode: { enabled: true, autoStopLoss: rng.chance(0.3) },
+    commands: Array.from({ length: PLANNED_COMMANDS }, () => plannedCommand(rng)),
+  });
+  settle(input.mode, undefined, T0);
+  setTrade({ enforcedRiskPlannedStops: {} });
+  (planned.forgetPlannedStopState as unknown as () => void)();
+  world.toasts.clear();
+  const sides = PLANNED_ACCOUNTS.flatMap((account) =>
+    PLANNED_SYMBOLS.flatMap((symbol) => (['long', 'short'] as const).map((side) => ({ account, symbol, side }))),
+  );
+  const steps = input.commands.map((command) => {
+    world.warnings = [];
+    const result = applyPlanned(command, input.mode);
+    const heldWarnings = world.warnings.map(
+      ({ message }) => (decodeMessage(message) as { params?: { held?: unknown } } | null)?.params?.held,
+    );
+    return {
+      result,
+      warned: heldWarnings.filter((held): held is number => typeof held === 'number').sort((a, b) => a - b),
+      sides: sides.map(({ account, symbol, side }) => {
+        const shown = (kind: string) => world.toasts.has(`enforced-risk-${kind}:${account}\0${symbol}\0${side}`);
+        const stops = (planned.readPlannedStops as unknown as (a: string, s: string) => Record<string, number>)(
+          account,
+          symbol,
+        );
+        const latched = (planned.latchedSides as unknown as (a: string) => { symbol: string; side: string }[])(account);
+        return {
+          planned: stops[side] ?? null,
+          latched: latched.some((latch) => latch.symbol === symbol && latch.side === side),
+          heldWarning: shown('held-stop-open'),
+          latchWarning: shown('unconfirmed-stop'),
+        };
+      }),
+    };
+  });
+  return { input, output: steps };
 };
 
 // --- the maintainer: seeded events on a clock ----------------------------------------------------------------
@@ -2183,7 +2513,7 @@ const main = async () => {
   Object.defineProperty(globalThis.navigator, 'locks', { value: undefined, configurable: true });
   (i18nController as unknown as { getInstance: () => unknown }).getInstance = () => recorder;
   const load = (name: string) => import(join(ORDER_DIR, `${name}.ts`)) as Promise<Web>;
-  [state, gate, opening, exclusion, record, maintainer, closedTrade, owner, marketEntry] = await Promise.all(
+  [state, gate, opening, exclusion, record, maintainer, closedTrade, owner, marketEntry, planned] = await Promise.all(
     [
       'enforcedRiskAutoStopState',
       'enforcedRiskGate',
@@ -2194,12 +2524,17 @@ const main = async () => {
       'autoStopClosedTrade',
       'ownerBinding',
       'marketEntryStopSupport',
+      'enforcedRiskPlannedStops',
     ].map(load),
   );
   settingsAtom = ((await import(join(NX, 'apps/web/src/atoms/settings.atoms.ts'))) as { appSettingsAtom: unknown })
     .appSettingsAtom;
   diagnosticLogAtom = ((await import(join(NX, 'apps/web/src/atoms/dev.atoms.ts'))) as { diagnosticLogAtom: unknown })
     .diagnosticLogAtom;
+  const { exchangeAccountController } = (await import(
+    join(NX, 'apps/web/src/controllers/exchangeController/exchangeAccountController.ts')
+  )) as { exchangeAccountController: { getStore: (account: string) => unknown } };
+  exchangeAccountController.getStore = (account) => accountStores.current[account];
   world.placementAmountOf = gate.placementAmountOf as unknown as typeof world.placementAmountOf;
   createStore = createJotaiStore as unknown as typeof createStore;
   for (const [family, { cases, sample, run }] of Object.entries(FAMILIES)) {
