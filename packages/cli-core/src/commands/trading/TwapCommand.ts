@@ -263,7 +263,7 @@ export class TwapCommand extends TradingBaseCommand {
       const sliceInterval = (options.duration * 60_000) / options.ordersCount;
       const remainingSlices = options.ordersCount - state.ordersExecuted;
       const remaining = Math.max(0, remainingSlices * sliceInterval);
-      const remainingStr = remaining > 0 ? formatDuration(remaining) : 'done';
+      const remainingStr = remaining > 0 ? formatDuration(remaining) : state.status === TwapStatus.Running ? 'settling the last slice' : 'done';
 
       lines.push(`  ${DIM}[${shortId}]${RESET} ${sideColor}${sideStr}${RESET} ${options.activeMarket.symbol}`);
       lines.push(`    Progress: ${state.ordersExecuted}/${options.ordersCount} slices (${progress}%)`);
@@ -306,7 +306,7 @@ export class TwapCommand extends TradingBaseCommand {
     }
 
     // Find TWAP by ID prefix
-    const twap = Array.from(twapManager.runningTwaps.values()).find((t) => t.id.startsWith(target.toLowerCase()));
+    const twap = Array.from(twapManager.runningTwaps.values()).find((t) => t.id.toLowerCase().startsWith(target.toLowerCase()));
 
     if (!twap) {
       return this.error(`No TWAP found with ID starting with "${target}"`);

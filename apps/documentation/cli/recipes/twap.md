@@ -85,6 +85,8 @@ Management. `<id-prefix>` is any unique leading substring of the run id.
 - On Phemex, a chaser waits for confirmation that the previous order ended
   and for its cumulative fills before repricing or sending a market remainder.
   If either is still unknown, the CLI reports it and skips the remainder.
+  The TWAP stays listed as running until its last slice has settled, and
+  `twap stop` or `kill` in that time prevents the market remainder.
 - `twap chase` consumes a chaser slot per slice. If your venue rate-limits
   cancel-replace, a 60-slice TWAP can burn the budget fast.
 - The CLI doesn't randomize slice timing — it fires on a uniform grid. If

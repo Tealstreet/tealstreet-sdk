@@ -36,16 +36,22 @@ This includes detached chasers finishing STOP and placements that have yet to an
 Cleanup cancels any acknowledged late IDs, reports unconfirmed orders, and skips
 capacity-refused cancels even if it copied the order list before the refusal.
 An order the store already shows Closed or Canceled is neither cancelled again nor reported
-as possibly open.
+as possibly open, also when it ended while its cancel was failing.
 
 `PhemexChaseSettlement` owns each Phemex chase's cancels. Repricing, STOP and a TWAP
 deadline share one request per order; a refused or unsent cancel is retried once by
 cleanup, a capacity refusal or a cancel whose outcome is unknown never is (its order is named as
 possibly open). A replacement or market remainder is sized only after the order
 ended with `extra.filledInPlacementUnits`, from the store or its client-ID lookup, and that
-total is not below a fill already seen. Otherwise `settlePhemexSlice` returns `undefined` and
+total is not below a fill already seen. Phemex's lookup reports an unfilled ended row as
+`ended`, not `found`; it settles only the order whose ID the chase already holds. Otherwise `settlePhemexSlice` returns `undefined` and
 the TWAP sends nothing. It also sends nothing after a capacity-refused placement, as in the
 Rust TWAP. STOP, nuke and disconnect size nothing, so they wait for cancels but not for fills.
+A size above the exchange's per-order maximum is sent whole and split by the adapter, as for
+every other venue; each split order settles by its own client ID from its stored row. A size
+below the exchange minimum ends the chase with a warning.
+A TWAP whose slices are all sent stays Running until the last one settles, so `twap stop` and
+`kill` still reach it.
 The web app keeps "may still be open" warnings visible until dismissal.
 Each chase keeps its original exchange as an immutable session generation;
 late placement, lookup and completion continuations drop results once it is disposed.

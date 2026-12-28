@@ -16,6 +16,7 @@ export function phemexTerminalFill(order: Order | undefined): number | undefined
   return filled;
 }
 
+/** The remaining size rounded down to the step, or 0 when it is below the exchange minimum. */
 export function phemexChaseQuantity(instance: ChaserOrderInstance): number {
   const { exchange, remainingSize, options } = instance;
   const market = exchange.store.marketsBySymbol[options.symbol];
@@ -24,8 +25,8 @@ export function phemexChaseQuantity(instance: ChaserOrderInstance): number {
   const nearest = adjust(remainingSize, step);
   const tolerance = Math.min(step * 1e-8, options.size * Number.EPSILON * 4);
   const amount = nearest > remainingSize + tolerance ? adjust(nearest - step, step) : nearest;
-  // A single lot avoids the venue's split-order rounding.
-  return amount >= market.limits.amount.min && amount <= market.limits.amount.max ? amount : 0;
+  // Above the per-order maximum the exchange adapter splits it, as for every other chase.
+  return amount >= market.limits.amount.min ? amount : 0;
 }
 
 type CancelOrders = (orders: Order[]) => Promise<void>;
@@ -103,11 +104,13 @@ export class PhemexChaseSettlement {
   ): Promise<boolean> {
     const { exchange } = instance;
     const { symbol } = instance.options;
-    const clientOrderId = this.clientOrderId;
+    // Split orders each carry their own ID, seen only on their stored rows.
+    let clientOrderId = this.stored(instance, orderId)?.clientOrderId ?? this.clientOrderId;
     let unanswered: unknown;
     try {
       await request;
     } catch (error) {
+      if (this.recordFinalFill(instance, orderId, this.stored(instance, orderId))) return true;
       if (!isUnknownOutcome(error)) throw error;
       unanswered = error;
     }
@@ -119,16 +122,14 @@ export class PhemexChaseSettlement {
       if (this.recordFinalFill(instance, orderId, this.stored(instance, orderId))) return true;
       // Nothing is sized after a STOP or disconnect, so neither waits for the fills.
       if (this.stoppedExternally) break;
+      clientOrderId ??= this.stored(instance, orderId)?.clientOrderId;
       if (!clientOrderId) continue;
       try {
         const result = await exchange.findOrderByClientOrderId(symbol, clientOrderId);
         if (exchange.isDisposed) return false;
-        if (
-          result.found &&
-          result.order.id === orderId &&
-          result.order.symbol === symbol &&
-          this.recordFinalFill(instance, orderId, result.order)
-        ) {
+        // An unfilled ended row proves nothing about a lost send, but this order's ID is known.
+        const order = result.found ? result.order : result.ended;
+        if (order?.id === orderId && order.symbol === symbol && this.recordFinalFill(instance, orderId, order)) {
           return true;
         }
       } catch {

@@ -233,7 +233,7 @@ export class TwapInstance {
       } else if (chaser.remainingSize > 0) {
         this.exchange.emitter.emit(
           'warning',
-          `The TWAP remainder on ${chaser.options.symbol} is outside the supported order size and was skipped.`,
+          `The TWAP remainder on ${chaser.options.symbol} is below the exchange’s minimum order size and was skipped.`,
         );
       }
     } catch (error) {
@@ -246,15 +246,18 @@ export class TwapInstance {
       }
     } finally {
       this.settlingPhemexSlices--;
-      this.removeCompletedTwap();
+      if (!this.terminated && this.state.ordersSizes.length === 0) this.completeWhenSettled(this.state.ordersExecuted);
     }
   }
 
-  private removeCompletedTwap() {
-    if (this.state.status !== TwapStatus.Completed) return;
-    // A final Phemex slice can still place its remainder. Keep it visible to
-    // explicit TWAP stops and account-wide algo shutdown until settlement.
-    if (this.exchange.name === 'phemex' && (this.sliceTimers.length || this.settlingPhemexSlices)) return;
+  private completeWhenSettled(ordersExecuted: number) {
+    // A final Phemex slice can still place its remainder, so the TWAP keeps
+    // running, and stoppable, until that settles.
+    if (this.exchange.name === 'phemex' && (this.sliceTimers.length || this.settlingPhemexSlices)) {
+      this.updateState({ ordersExecuted });
+      return;
+    }
+    this.updateState({ status: TwapStatus.Completed, ordersExecuted });
     twapManager.remove(this.id);
   }
 
@@ -301,8 +304,7 @@ export class TwapInstance {
     }
 
     if (this.state.ordersSizes.length === 0) {
-      this.updateState({ status: TwapStatus.Completed, ordersExecuted });
-      this.removeCompletedTwap();
+      this.completeWhenSettled(ordersExecuted);
       return false;
     }
 
@@ -313,7 +315,8 @@ export class TwapInstance {
   };
 
   pause = async () => {
-    if (this.state.status === TwapStatus.Running) {
+    // With every slice sent there is nothing left to pause.
+    if (this.state.status === TwapStatus.Running && this.state.ordersSizes.length > 0) {
       this.updateState({ status: TwapStatus.Paused });
       if (this.timerId) {
         clearTimeout(this.timerId);

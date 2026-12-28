@@ -298,6 +298,10 @@ export class ChaserOrderManager {
 
     const amount = phemex ? phemexChaseQuantity(instance) : instance.remainingSize;
     if (phemex && amount <= 0) {
+      exchange.emitter.emit(
+        'warning',
+        `The chase on ${instance.options.symbol} ended. Its remaining size is below the exchange’s minimum order size.`,
+      );
       instance.markComplete('No tradable chase remainder');
       return [];
     }
@@ -1035,26 +1039,32 @@ export class ChaserOrderManager {
   private async cancelChaseOrders(instance: ChaserOrderInstance, orders: Order[]) {
     const exchange = instance.exchange;
     // An order the store already shows ended needs no cancel, and is never reported possibly open.
-    const ended = new Set(
-      exchange.store.orders
-        .filter((order) => order.status === OrderStatus.Closed || order.status === OrderStatus.Canceled)
-        .map((order) => order.id),
-    );
-    const pending = orders.filter((order) => !ended.has(order.id));
+    const notEnded = (candidates: Order[]) => {
+      const ended = new Set(
+        exchange.store.orders
+          .filter((order) => order.status === OrderStatus.Closed || order.status === OrderStatus.Canceled)
+          .map((order) => order.id),
+      );
+      return candidates.filter((order) => !ended.has(order.id));
+    };
+    const pending = notEnded(orders);
     if (!pending.length || exchange.isDisposed) return;
     try {
       await exchange.cancelOrders(pending);
     } catch (error) {
+      if (!exchange.isDisposed) exchange.syncAccountState?.();
+      const open = notEnded(pending);
+      if (!open.length) throw error;
       if (isPhemexTradingCapacityRefusal(error)) {
         if (!exchange.isDisposed) {
-          for (const order of pending) this.phemexSettlements.get(instance)?.reportedOpen.add(order.id);
+          for (const order of open) this.phemexSettlements.get(instance)?.reportedOpen.add(order.id);
           exchange.emitter.emit(
             'warning',
-            `The chase stopped. ${instance.options.symbol} orders ${pending.map((order) => order.id).join(', ')} may still be open. Cancel them from your open orders.`,
+            `The chase stopped. ${instance.options.symbol} orders ${open.map((order) => order.id).join(', ')} may still be open. Cancel them from your open orders.`,
           );
         }
       } else if (exchange.name === 'phemex' && instance.isStopped && !exchange.isDisposed) {
-        this.warnUnconfirmedCancel(instance, pending.map((order) => order.id));
+        this.warnUnconfirmedCancel(instance, open.map((order) => order.id));
       }
       throw error;
     }

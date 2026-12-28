@@ -4,9 +4,10 @@
  * the singletons `chaserOrderManagerInstance` and `twapManager`, so
  * the harness drains both before each test.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { TasksCommand, listTasks } from './TasksCommand';
 import { KillCommand } from './KillCommand';
+import { TwapCommand } from '../trading/TwapCommand';
 import { armTrigger, clearTriggers, listTriggers } from '../../triggers/triggerRegistry';
 import { ChaserOrderInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderInstance';
 import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
@@ -112,6 +113,28 @@ function spawnChaser(symbol = 'BTCUSDT', side: OrderSide = OrderSide.Buy): Chase
   });
   chaserOrderManagerInstance.add(inst);
   return inst;
+}
+
+/** A Phemex `twap chase` whose only slice is out and not yet settled. */
+async function spawnFinalPhemexSlice() {
+  const exchange = Object.assign(makeExchange(), { name: 'phemex' });
+  const twap = new TwapInstance(exchange, { postMessage: vi.fn() } as unknown as Worker, {
+    accountName: 'a',
+    activeMarket: MARKET,
+    size: 0.2,
+    duration: 1,
+    ordersCount: 1,
+    side: OrderSide.Buy,
+    chaserDelay: 1000,
+    reduceOnly: false,
+    randomnessPercentage: 0,
+    useLimitOrders: false,
+    useChaserOrders: true,
+    timeoutPct: 10,
+  }, vi.fn());
+  twapManager.add(twap);
+  await twap.start();
+  return { exchange, twap };
 }
 
 function spawnTwap(symbol = 'BTCUSDT', side: OrderSide = OrderSide.Buy): TwapInstance {
@@ -415,5 +438,38 @@ describe('KillCommand', () => {
     it('exposes "fuck" and "terminate" as aliases', () => {
       expect(cmd.aliases).toEqual(expect.arrayContaining(['fuck', 'terminate']));
     });
+  });
+});
+
+describe('a Phemex TWAP settling its final slice', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    drainSingletons();
+  });
+  afterEach(() => {
+    drainSingletons();
+    vi.useRealTimers();
+  });
+
+  it('is an active task that kill stops before any market remainder', async () => {
+    const { exchange, twap } = await spawnFinalPhemexSlice();
+    expect(listTasks().find((row) => row.id === twap.id)).toMatchObject({ status: 'running', active: true });
+    const result = await new KillCommand().execute(ctx(['kill', twap.id], makeAdapter()));
+    expect(result.success).toBe(true);
+    expect(twapManager.getById(twap.id)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(exchange.placeOrder).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'market' }));
+  });
+
+  it.each(['id', 'all'])('is accepted by twap stop (%s)', async (target) => {
+    const { twap } = await spawnFinalPhemexSlice();
+    // Generated ids mix cases.
+    Object.assign(twap, { id: 'AbCdEfGh-final' });
+    twapManager.runningTwaps.clear();
+    twapManager.add(twap);
+    const result = await new TwapCommand().execute(
+      ctx(['twap', 'stop', target === 'all' ? 'all' : twap.id.slice(0, 8)], makeAdapter()),
+    );
+    expect(result).toMatchObject({ success: true, taskAction: { action: 'stop', type: 'twap' } });
   });
 });
