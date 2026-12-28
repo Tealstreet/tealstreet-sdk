@@ -14,6 +14,8 @@ algos = ["dep:safe-cex-algos", "dep:safe-cex-chaser", "dep:safe-cex-algo-twap"]
 algos-exec = ["algos", "dep:safe-cex-exec"]
 # Enforced risk and Auto SL over JSON for TS hosts (the CLI, TEAL-751): the combined build only.
 enforced-risk = ["dep:safe-cex-enforced-risk"]
+# The spike rule engine over JSON (TEAL-750): every family and the combined build.
+spike-triggers = ["dep:safe-cex-enforced-risk"]
 # Algos read a price nothing streams before they trade on it (venues with a ticker interest).
 ticker-interest = ["safe-cex-algos?/ticker-interest", "safe-cex-algo-twap?/ticker-interest", "safe-cex-exec?/ticker-interest", "safe-cex-engine/command-ticker-interest"]
 hosted-operation-proof = ["kraken", "safe-cex-engine/test-support"]
@@ -60,6 +62,7 @@ phemex = ["safe-cex-venues/phemex", "safe-cex-chaser?/phemex-trading-capacity", 
 default = [
     "algos-exec",
     "enforced-risk",
+    "spike-triggers",
     "cold-subscriptions",
     "bitunix",
     "derive",
