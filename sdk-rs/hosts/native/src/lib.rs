@@ -8,6 +8,7 @@
 use safe_cex_engine::ControlFrame;
 
 mod how_pool;
+mod how_sign_in;
 mod managed_http;
 pub mod own_placements;
 pub mod report;
