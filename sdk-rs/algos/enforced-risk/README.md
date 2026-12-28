@@ -153,7 +153,8 @@ maintainer family runs as four shards (`ENFORCED_RISK_PARITY_SHARD=k/n` in the o
 120 s per-test cap. `web.restingEntryStop` is the same maintainer drawn around resting entries, and `web.restingMaxLoss` around one on a flat side whose balance moves. `web.coinbase` is the maintainer on Coinbase alone, whose venue refuses half the cancels; each of its shards must still move, shrink, clear and take back a stop. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. `web.plannedStops`
 runs 20,000 random commands (400 cases of 50) through the web's planned-stop rules and `host/planned_stops.rs`,
 comparing the planned stops, closed sides and warnings on screen after each. Its frames go through the web gate's own
-reconcile, on lists that may be unread, incomplete or out of date. The oracle's stderr and the full divergent cases go to files under `target/tmp/enforced-risk-web-parity/`, never to
+reconcile, on lists that may be unread, incomplete or out of date. The test holds the count at 400 and fails when the
+draws stop reaching an answer to a placement or an effect of a frame (`PLANNED_REACHED`). The oracle's stderr and the full divergent cases go to files under `target/tmp/enforced-risk-web-parity/`, never to
 the log, because CI runs in a public mirror's job and the oracle is private NX code. The log
 lists every divergent case with where and how it first differs, never the values, so two runs can be compared. The shared core resolves
 from the checkout that holds this crate, so that checkout needs its own `yarn install` as well as the NX one:

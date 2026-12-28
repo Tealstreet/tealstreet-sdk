@@ -65,15 +65,21 @@ pub enum HoldDecision {
     Hold,
     /// Refuse it: its trigger is on the wrong side of its reference.
     RefuseWrongSide,
+    /// Refuse it: its price is not a positive number, which no planned stop can hold.
+    RefusePrice,
 }
 
 /// TS: holdStopAsPlanned's checks, in order. `side_open` is the positions read for the side the stop guards
 /// (`None` when it proves nothing). Only a side PROVEN flat with nothing this device may be opening there is
-/// held: holding the stop of a position that is in fact open would leave it unprotected.
+/// held: holding the stop of a position that is in fact open would leave it unprotected. The host asks only for an
+/// account the mode enforces, on a market that is neither spot nor an option; any other stop is sent. Its
+/// `may_be_opening` is a latched side, a send as [`PlannedStopObservation::sending`] counts them, or a journal of the
+/// symbol with no baseline or with fills.
 pub fn decide_hold(
     side_open: Option<bool>,
     may_be_opening: bool,
     on_stop_side: bool,
+    price: f64,
 ) -> HoldDecision {
     if side_open != Some(false) || may_be_opening {
         return HoldDecision::Send;
@@ -81,8 +87,20 @@ pub fn decide_hold(
     if !on_stop_side {
         return HoldDecision::RefuseWrongSide;
     }
+    if !is_held_price(price) {
+        return HoldDecision::RefusePrice;
+    }
     HoldDecision::Hold
 }
+
+/// TS: setPlannedStop's check.
+fn is_held_price(price: f64) -> bool {
+    price.is_finite() && price > 0.0
+}
+
+/// A stop to hold came without a positive price. Nothing was held and nothing else changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldPriceRefused;
 
 /// TS: PlannedStopObservation. What one accepted position frame proved about a side.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -101,18 +119,20 @@ pub struct PlannedStopObservation {
     pub reducing_stop_rests: bool,
     /// A current order list shows a loss stop at the venue for the position.
     pub loss_stop_shown: bool,
-    /// This page has an opening send on the side still in its ledger: its stop may yet be attaching.
+    /// This page has an opening send on the side still in its ledger: its stop may yet be attaching. The host leaves
+    /// out close-only sends and the ledger's own `resting:` rows, which open nothing now.
     pub sending: bool,
     /// Auto stop loss manages the side: it places the stop, so a held stop is never handed back to the trader.
     pub auto_stop: bool,
-    /// The opening sends the ledger still holds (`holdsSend`'s set).
+    /// Every send the ledger still holds, unfiltered (`holdsSend`'s set).
     pub held_sends: BTreeSet<String>,
 }
 
 impl PlannedStopObservation {
     /// TS: what `reconcileEnforcedRiskPlannedStops` reads of a side. `stop_state` is the budget's, read without the
-    /// planned stop. `view.orders_loaded` must mean read, not merely "not known to be unread". The host adds what
-    /// its ledger and settings say: `sending`, `auto_stop` and `held_sends`.
+    /// planned stop. The host reads no side of an account the mode does not enforce, nor of a symbol whose market it
+    /// does not know, a spot market or an option, and adds what its ledger and settings say: `sending`, `auto_stop`
+    /// and `held_sends`.
     pub fn of_lists(
         view: &StoreView<'_>,
         state: &AutoStopState,
@@ -124,7 +144,7 @@ impl PlannedStopObservation {
         // on an out-of-date list `open` is unknown, but cover of the position it shows still releases a latch (TEAL-1099)
         let stop_state = stop_state.filter(|_| side_shown(view, &key.symbol, side));
         // for the held-stop warning alone: a latch or a planned stop never waits for this list (TEAL-1049)
-        let orders_current = view.orders_loaded && !view.orders_stale;
+        let orders_current = view.orders_list_read && !view.orders_stale;
         let mut stops = view
             .orders
             .iter()
@@ -190,9 +210,13 @@ impl PlannedStopTracker {
         Self::default()
     }
 
-    /// TS: noteStopHeld. This page held the stop instead of sending it.
-    pub fn note_stop_held(&mut self, key: SideKey, price: f64) {
+    /// TS: noteStopHeld. This page held the stop instead of sending it, as [`decide_hold`] said.
+    pub fn note_stop_held(&mut self, key: SideKey, price: f64) -> Result<(), HeldPriceRefused> {
+        if !is_held_price(price) {
+            return Err(HeldPriceRefused);
+        }
         self.held_unsent.insert(key, price);
+        Ok(())
     }
 
     /// TS: noteBracketConfirmed. An entry's attached stop was confirmed at the venue.

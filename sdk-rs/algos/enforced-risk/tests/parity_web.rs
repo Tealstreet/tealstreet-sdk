@@ -35,10 +35,11 @@ use safe_cex_enforced_risk::js::wire::Wire;
 use safe_cex_enforced_risk::settings::with_enforced_risk_defaults;
 use safe_cex_enforced_risk::types::{
     AutoStopOpening, BracketEntry, Candidate, GateMode, Market, Order, OrderSide, Position,
-    PositionSide, WorkingEntry,
+    PositionSide, StopState, WorkingEntry,
 };
 use safe_cex_enforced_risk::venues::{
-    attached_stop_held_by, attaches_stop_on_resting, cannot_amend_stops, is_coinbase_drb_perp,
+    AutoStopVenueSupport, attached_stop_held_by, attaches_stop_on_resting, auto_stop_venue_support,
+    cannot_amend_stops, is_coinbase_drb_perp,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader};
@@ -428,20 +429,27 @@ struct ShownSide {
     latch_warning: bool,
 }
 
-/// The oracle's commands on the crate's tracker, with its effects applied as a host does. It goes with the web's
-/// TypeScript when the web gate moves to the crate (TEAL-657).
-fn planned_stops(input: &Wire) -> Wire {
-    let state = state_of(input);
-    let mut tracker = PlannedStopTracker::new();
-    // in the oracle's order, which is not the keys' own
-    let sides: Vec<SideKey> = [ACCOUNT, "other"]
+/// The sides a case shows, in the oracle's order, which is not the keys' own.
+fn planned_sides() -> Vec<SideKey> {
+    [ACCOUNT, "other"]
         .into_iter()
         .flat_map(|account| [SYMBOL, "OTHER"].map(|symbol| (account, symbol)))
         .flat_map(|(account, symbol)| {
             [PositionSide::Long, PositionSide::Short]
                 .map(|side| SideKey::new(account, symbol, side))
         })
-        .collect();
+        .collect()
+}
+
+/// The oracle's commands on the crate's tracker, with its effects applied as a host does. The filters the web's gate
+/// runs before the rules are the host's, not the crate's: `opens_now`, `may_hold_fills` and `perp_markets` copy them so
+/// the draws can hold such rows, and prove nothing about a real host. An account the mode does not enforce, and a
+/// placement on a spot market, an option or an unknown market, are not drawn at all. It goes with the web's
+/// TypeScript when the web gate moves to the crate (TEAL-657).
+fn planned_stops(input: &Wire) -> Wire {
+    let state = state_of(input);
+    let mut tracker = PlannedStopTracker::new();
+    let sides = planned_sides();
     let mut shown: BTreeMap<SideKey, ShownSide> = sides
         .iter()
         .map(|key| (key.clone(), ShownSide::default()))
@@ -463,7 +471,12 @@ fn planned_stops(input: &Wire) -> Wire {
             positions_requested_at: None,
             positions_undated: 0,
             private_live: true,
-            orders_loaded: loaded("orders"),
+            // as the real host builds it (js/maintainer.rs)
+            orders_loaded: store
+                .get("loaded")
+                .opt("orders")
+                .is_none_or(|orders| orders.is_true()),
+            orders_list_read: loaded("orders"),
             orders_stale: loaded("ordersStale"),
             positions_stale: loaded("positionsStale"),
             account_orders_read_at: None,
@@ -486,12 +499,20 @@ fn planned_stops(input: &Wire) -> Wire {
             "hold" => {
                 let decision = decide_hold(
                     side_open(&view, &key.symbol, key.side.into()),
-                    tracker.is_latched(&key) || command.get("opening").is_true(),
+                    tracker.is_latched(&key)
+                        || command.get("opening").arr().unwrap().iter().any(opens_now)
+                        || command
+                            .get("journals")
+                            .arr()
+                            .unwrap()
+                            .iter()
+                            .any(may_hold_fills),
                     command.get("onStopSide").is_true(),
+                    price,
                 );
                 if decision == HoldDecision::Hold {
                     shown.get_mut(&key).unwrap().planned = Some(price);
-                    tracker.note_stop_held(key.clone(), price);
+                    tracker.note_stop_held(key.clone(), price).unwrap();
                 }
                 result = Wire::of(&decision);
                 Vec::new()
@@ -574,6 +595,38 @@ fn planned_stops(input: &Wire) -> Wire {
     Wire::Arr(commands.iter().map(step).collect())
 }
 
+/// The host's part of `sending`: a close-only send and a `resting:` row open nothing now.
+fn opens_now(send: &Wire) -> bool {
+    !send.get("closeOnly").is_true() && !send.get("sendId").str().unwrap().starts_with("resting:")
+}
+
+/// The host's part of `may_be_opening`: a journal of the symbol that is blind or has heard a fill.
+fn may_hold_fills(journal: &Wire) -> bool {
+    journal.get("baseline").num().is_err() || !journal.get("fills").arr().unwrap().is_empty()
+}
+
+fn sending_on(sends: &[Wire], key: &SideKey) -> bool {
+    let entry = match key.side {
+        PlannedStopSide::Long => OrderSide::Buy,
+        PlannedStopSide::Short => OrderSide::Sell,
+    };
+    sends.iter().any(|send| {
+        opens_now(send)
+            && send.get("symbol").str().unwrap() == key.symbol
+            && send.get("side").read::<OrderSide>().unwrap() == entry
+    })
+}
+
+/// The markets a frame looks at: a symbol with none, a spot market and an option are skipped by the host.
+fn perp_markets(command: &Wire) -> BTreeMap<String, Market> {
+    let markets: Vec<Market> = command.get("store").get("markets").read().unwrap();
+    markets
+        .into_iter()
+        .filter(|market| market.is_spot != Some(true) && market.option.is_none())
+        .map(|market| (market.symbol.clone(), market))
+        .collect()
+}
+
 /// TS: reconcileEnforcedRiskPlannedStops. One account's frame, over the sides the web looks at.
 fn planned_stops_frame(
     tracker: &mut PlannedStopTracker,
@@ -599,8 +652,12 @@ fn planned_stops_frame(
     }));
     let sends = command.get("sends").arr().unwrap();
     let states = command.get("stopStates").arr().unwrap();
+    let markets = perp_markets(command);
     let mut effects = Vec::new();
     for key in visited {
+        let Some(market) = markets.get(&key.symbol) else {
+            continue;
+        };
         let stop_state = states
             .iter()
             .find(|row| {
@@ -608,15 +665,14 @@ fn planned_stops_frame(
                     && row.get("side").read::<PlannedStopSide>().unwrap() == key.side
             })
             .and_then(|row| row.maybe("stopState").unwrap());
-        let entry = match key.side {
-            PlannedStopSide::Long => OrderSide::Buy,
-            PlannedStopSide::Short => OrderSide::Sell,
-        };
         let seen = PlannedStopObservation {
-            sending: sends.iter().any(|send| {
-                send.get("symbol").str().unwrap() == key.symbol
-                    && send.get("side").read::<OrderSide>().unwrap() == entry
-            }),
+            sending: sending_on(sends, &key),
+            auto_stop: state.auto_stop_active_for_side(
+                account,
+                Some(market),
+                view.exchange_name,
+                key.side.into(),
+            ),
             held_sends: sends
                 .iter()
                 .map(|send| send.get("sendId").str().unwrap().to_owned())
@@ -649,6 +705,7 @@ fn placement_amount(input: &Wire) -> Wire {
         positions_undated: 0,
         private_live: true,
         orders_loaded: true,
+        orders_list_read: true,
         orders_stale: false,
         positions_stale: false,
         account_orders_read_at: None,
@@ -1152,6 +1209,7 @@ impl Replay {
                 positions_undated: self.loads.tables,
                 private_live: self.loads.live,
                 orders_loaded: true,
+                orders_list_read: true,
                 orders_stale: self.loads.orders_stale,
                 positions_stale: self.loads.positions_stale,
                 account_orders_read_at: self.orders_read_at,
@@ -1348,7 +1406,7 @@ struct Checked {
     failures: BTreeMap<String, Vec<(f64, String)>>,
     unknown: Vec<String>,
     /// What `web.attachedStop` answered and `web.restingEntryStop` warned, by venue, and what
-    /// `web.coinbase` did.
+    /// `web.coinbase` and `web.plannedStops` did.
     reached: BTreeSet<String>,
 }
 
@@ -1381,6 +1439,158 @@ fn resting_moves(input: &Wire, expected: &Wire) -> BTreeSet<String> {
         .filter_map(|send| events.iter().rev().find(|event| at(event) < at(send)))
         .map(|event| event.get("kind").str().unwrap().to_owned())
         .collect()
+}
+
+/// What `web.plannedStops` must reach: every answer to a placement, and every effect of a real frame by each kind of
+/// evidence that causes it.
+const PLANNED_REACHED: [&str; 17] = [
+    "hold: send",
+    "hold: hold",
+    "hold: refuseWrongSide",
+    "hold: refusePrice",
+    "frame: retired on full cover",
+    "frame: retired as the trade ended",
+    "frame: warned of a held stop",
+    "frame: warned with no readable budget",
+    "frame: auto stop kept the warning back",
+    "frame: warning gone on cover",
+    "frame: warning gone on a loss stop shown",
+    "frame: warning gone as the trade ended",
+    "frame: latch released on cover",
+    "frame: latch released on an out-of-date list",
+    "frame: latch released on a flat side",
+    "frame: an unknown market kept its latch",
+    "frame: a spot or option market kept its latch",
+];
+
+/// Which of `PLANNED_REACHED` the web did in one case, read from its commands and what each changed on screen.
+fn planned_reached(input: &Wire, expected: &Wire) -> BTreeSet<String> {
+    let mut reached = BTreeSet::new();
+    let auto_stop = input
+        .get("mode")
+        .opt("autoStopLoss")
+        .is_some_and(Wire::is_true);
+    let commands = input.get("commands").arr().unwrap();
+    let steps = expected.arr().unwrap();
+    let sides = planned_sides();
+    // the sides whose stop the account's last command held here
+    let mut just_held = BTreeSet::new();
+    for (index, (command, step)) in commands.iter().zip(steps).enumerate() {
+        let key: SideKey = command.read().unwrap();
+        let kind = command.get("kind").str().unwrap();
+        let was_held = std::mem::take(&mut just_held);
+        if kind == "hold" {
+            let result = step.get("result").str().unwrap();
+            reached.insert(format!("hold: {result}"));
+            if result == "hold" {
+                just_held.insert(key);
+            }
+            continue;
+        }
+        if kind != "frame" || index == 0 {
+            continue;
+        }
+        let store = command.get("store");
+        let loaded = |name: &str| store.get("loaded").get(name).is_true();
+        let positions_current = loaded("positions") && !loaded("positionsStale");
+        let budget_counts = loaded("orders") && !loaded("ordersStale");
+        let positions = positions_of(store.get("positions"));
+        let markets = perp_markets(command);
+        let before = steps[index - 1].get("sides").arr().unwrap();
+        let after = step.get("sides").arr().unwrap();
+        for ((side, was), now) in sides.iter().zip(before).zip(after) {
+            if side.account != key.account {
+                continue;
+            }
+            let shown = positions.iter().map(|row| &row.position).any(|row| {
+                row.symbol == side.symbol
+                    && row.side == PositionSide::from(side.side)
+                    && row.contracts > 0.0
+            });
+            let stop_state = command
+                .get("stopStates")
+                .arr()
+                .unwrap()
+                .iter()
+                .find(|row| {
+                    row.get("symbol").str().unwrap() == side.symbol
+                        && row.get("side").read::<PlannedStopSide>().unwrap() == side.side
+                })
+                .and_then(|row| row.maybe::<StopState>("stopState").unwrap());
+            let on = |row: &Wire, name: &str| row.get(name).is_true();
+            let gone = |name: &str| on(was, name) && !on(now, name);
+            let mut reach = |what: &str| reached.insert(format!("frame: {what}"));
+            if was.get("planned").num().is_ok() && now.get("planned").num().is_err() {
+                reach(if shown {
+                    "retired on full cover"
+                } else {
+                    "retired as the trade ended"
+                });
+            }
+            if !on(was, "heldWarning") && on(now, "heldWarning") {
+                reach("warned of a held stop");
+                if stop_state.is_none() {
+                    reach("warned with no readable budget");
+                }
+            }
+            if gone("heldWarning") {
+                reach(match (shown, stop_state.is_some() && budget_counts) {
+                    (false, _) => "warning gone as the trade ended",
+                    (true, true) => "warning gone on cover",
+                    (true, false) => "warning gone on a loss stop shown",
+                });
+            }
+            if gone("latched") {
+                reach(match (shown, positions_current) {
+                    (false, _) => "latch released on a flat side",
+                    (true, true) => "latch released on cover",
+                    (true, false) => "latch released on an out-of-date list",
+                });
+            }
+            // a flat side with no send left: a perpetual's latch would go
+            let row = |row: &&HostPosition| {
+                row.position.symbol == side.symbol
+                    && row.position.side == PositionSide::from(side.side)
+            };
+            let flat = positions_current
+                && loaded("positionsComplete")
+                && positions
+                    .iter()
+                    .filter(row)
+                    .all(|row| row.position.contracts == 0.0)
+                && command.get("sends").arr().unwrap().is_empty();
+            if flat
+                && !markets.contains_key(&side.symbol)
+                && on(was, "latched")
+                && on(now, "latched")
+            {
+                let listed = store.get("markets").arr().unwrap();
+                let known = |row: &Wire| row.get("symbol").str().unwrap() == side.symbol;
+                reach(if listed.iter().any(known) {
+                    "a spot or option market kept its latch"
+                } else {
+                    "an unknown market kept its latch"
+                });
+            }
+            let uncovered = matches!(stop_state, Some(StopState::None | StopState::Partially));
+            let would_warn = was_held.contains(side)
+                && markets.contains_key(&side.symbol)
+                && shown
+                && positions_current
+                && uncovered
+                && budget_counts
+                && !sending_on(command.get("sends").arr().unwrap(), side);
+            let supported = matches!(
+                auto_stop_venue_support(command.get("venue").str().unwrap()),
+                AutoStopVenueSupport::Supported { .. }
+            );
+            if would_warn && auto_stop && supported && step.get("warned").arr().unwrap().is_empty()
+            {
+                reach("auto stop kept the warning back");
+            }
+        }
+    }
+    reached
 }
 
 /// What the web did in one `web.coinbase` case: each kind of write, and the short keys of its warnings.
@@ -1515,6 +1725,9 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
         }
         if family == "web.coinbase" && expected.opt("$error").is_none() {
             checked.reached.extend(coinbase_reached(input, expected));
+        }
+        if family == "web.plannedStops" && expected.opt("$error").is_none() {
+            checked.reached.extend(planned_reached(input, expected));
         }
         let found = if expected.opt("$error").is_some() {
             Some(format!(
@@ -1738,6 +1951,18 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
             checked.reached
         );
         assert!(!checked.reached.contains("amend"), "Coinbase takes none");
+    }
+    if family == "web.plannedStops" {
+        if std::env::var_os("ENFORCED_RISK_PARITY_SCALE").is_none() {
+            assert_eq!(checked.cases[family], 400, "the oracle's case count");
+        }
+        for wanted in PLANNED_REACHED {
+            assert!(
+                checked.reached.contains(wanted),
+                "the draws no longer reach {wanted}: {:?}",
+                checked.reached
+            );
+        }
     }
     assert_agrees(&label, &checked);
 }
