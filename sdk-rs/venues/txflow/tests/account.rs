@@ -939,6 +939,7 @@ fn owned_position_on_unlisted_asset_holds_until_discovery_settles() {
     let (e, logs) = read(META);
     assert!(e.store().loaded().positions);
     assert!(e.store().positions().is_empty());
+    assert_eq!(e.store().positions_complete_except().join(","), "7");
     assert!(
         logs.iter().any(|(level, m)| *level == Level::Error
             && m == "TxFlow skipped position on unlisted asset 7")

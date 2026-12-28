@@ -330,6 +330,7 @@ describe('the host sends the store as data and applies the answer', () => {
     expect(input.trade).toMatchObject({
       exchangeName: 'binance',
       minimumAmount: 0.001,
+      maximumAmount: 1_000,
       reduceOnlyMarket: true,
       positionsLoaded: true,
       referencePrice: 60_000,

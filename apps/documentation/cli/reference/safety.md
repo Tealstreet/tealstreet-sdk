@@ -291,6 +291,10 @@ twap buy $100000 into 5 over 10   # the whole TWAP sized down at start
 
 Three limits compared with the web app, all on the side of refusing:
 
+- **Some venues take no stop loss on an order that opens a position**, so an
+  opening that needs one is refused and nothing is sent: Crypto.com, Derive,
+  TxFlow, Polymarket and Coinbase (except its international perpetuals), and
+  market orders on Kraken. ApeX takes one only up to its largest order size.
 - **Resting opening orders are refused** (`buy ... at <price>`, `scale`): the
   CLI cannot attach a stop loss to a resting order yet. Use a market order, or
   place the order from the web app.

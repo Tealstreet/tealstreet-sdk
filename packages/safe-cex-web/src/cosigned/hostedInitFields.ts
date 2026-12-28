@@ -42,6 +42,8 @@ export const INIT_FIELDS = [
   'autoStopStandsDown',
   // The trader's own rate on Lighter and AsterDEX (TEAL-758); null while unknown, absent for the standard fee.
   'builderFeeBps',
+  // Only the HyroTrader demo mark; projectHostedInitField drops every other `extra` key.
+  'extra',
 ] as const satisfies ReadonlyArray<
   | keyof ExchangeOptions
   | 'publicOnly'
@@ -58,6 +60,11 @@ export function projectHostedInitField(field: typeof INIT_FIELDS[number], value:
   if (field === 'scxfSectionDeltas') return Number.isInteger(value) && (value as number) >= 2 ? value : undefined;
   if (field === 'autoStopStandsDown') return value === true ? true : undefined;
   if (field === 'builderFeeBps') return value === null || Number.isFinite(value) ? value : undefined;
+  if (field === 'extra') {
+    return typeof value === 'object' && value !== null && 'hyrotraderMode' in value && value.hyrotraderMode === 'demo'
+      ? { hyrotraderMode: 'demo' }
+      : undefined;
+  }
   if (field !== 'tuning') return value;
   if (
     typeof value !== 'object' || value === null ||
