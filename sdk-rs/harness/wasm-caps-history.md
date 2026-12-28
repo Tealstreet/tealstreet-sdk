@@ -7,6 +7,15 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4835 raises the combined ceiling
+
+#4835 (Auto SL waiting status in the CLI) CI measured `0d302fe9ce` at the size below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [23034364](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52206540835/job/161441352361) | 23023616 | 23045120 |
+
 ## 2026-12-27 — #4728 raises the combined ceiling
 
 SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
