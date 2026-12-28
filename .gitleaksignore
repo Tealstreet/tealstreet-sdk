@@ -199,3 +199,7 @@ f8a99b6f8ac5dd0f7eb3756ac23e84054942293c:sdk-rs/registry/tests/construction.rs:g
 # file's account-0 key) in a variable named "key", renamed in the next commit
 # (TEAL-798, PR #4407). Exact historical fingerprint only.
 51084562b7e2c869660150ded267cfb91b321c73:packages/safe-cex/src/transport/hyperliquidColdStart.wasm.test.ts:generic-api-key:478
+# Placeholder Coinbase key name "organizations/test/apiKeys/test" in a test, as the
+# Coinbase crate's own tests use it; its secret is 32 bytes of 7. Never a credential
+# (TEAL-1122, PR #4690). Exact historical fingerprint only.
+23a8f251f23af278366479b55bc594195aacddde:sdk-rs/hosts/server/src/resident_coinbase_tests.rs:generic-api-key:255

@@ -1915,3 +1915,19 @@ fn the_spike_host_refuses_what_it_does_not_know() {
             .is_err()
     );
 }
+
+#[test]
+fn a_replacement_tells_the_host_which_stop_it_replaces() {
+    let sent = |replaces: Option<&str>| {
+        let action = crate::host::maintainer::Action::PlaceStop {
+            symbol: "BTC-CDE".into(),
+            side: crate::types::OrderSide::Sell,
+            price: 59_000.0,
+            amount: 1.0,
+            replaces: replaces.map(str::to_owned),
+        };
+        super::maintainer::action_wire(&action, "coinbase").to_json()
+    };
+    assert_eq!(sent(Some("old"))["replacesOrderId"], "old");
+    assert!(sent(None).get("replacesOrderId").is_none());
+}

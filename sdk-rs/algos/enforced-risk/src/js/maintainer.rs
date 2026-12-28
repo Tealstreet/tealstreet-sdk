@@ -356,7 +356,7 @@ fn result_of(result: &Wire) -> Res<Option<SendResult>> {
 }
 
 /// `venue` names the account's exchange: an Auto SL stop goes out on its trigger source (TEAL-755).
-fn action_wire(action: &Action, venue: &str) -> Wire {
+pub(super) fn action_wire(action: &Action, venue: &str) -> Wire {
     match action {
         Action::Amend {
             order,
@@ -382,6 +382,7 @@ fn action_wire(action: &Action, venue: &str) -> Wire {
             side,
             price,
             amount,
+            replaces,
         } => {
             let mut out = obj([
                 ("kind", Wire::Str("placeStop".into())),
@@ -395,6 +396,10 @@ fn action_wire(action: &Action, venue: &str) -> Wire {
                 (&mut out, crate::auto_stop_trigger(venue, symbol))
             {
                 members.insert("slTriggerType".into(), Wire::of(&trigger));
+            }
+            // else the engine counts the old stop too and refuses this one (TEAL-1122)
+            if let (Wire::Obj(members), Some(old)) = (&mut out, replaces) {
+                members.insert("replacesOrderId".into(), Wire::Str(old.clone()));
             }
             out
         }
@@ -1438,6 +1443,7 @@ impl Maintainer {
                                 side: stop_side(side),
                                 price,
                                 amount: 0.0,
+                                replaces: None,
                             },
                         );
                     }
