@@ -344,6 +344,8 @@ pub struct AccountState {
     pub startup_rejected: bool,
     pub(crate) fresh_positions: safe_cex_engine::fresh_positions::FreshPositions,
     fresh_positions_timer: Option<TimerId>,
+    /// A stream frame left the position list unproven, so it is read again.
+    positions_reread: Option<TimerId>,
     census_follow_up: Option<TimerId>,
     unproven_census_streak: u8,
     /// The census an amend burst asks for 250 ms after its last ack (TEAL-226).
@@ -361,6 +363,8 @@ impl AccountState {
 
 /// How soon `readPositions` tries again after a read a stream frame overrode.
 const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
+/// How soon the list is read again once a stream frame left it unproven: nothing polls it.
+const POSITIONS_REREAD_MS: f64 = 500.0;
 
 fn stable(coin: &str) -> bool {
     ["USD", "USDT", "USDC"]
@@ -1569,12 +1573,12 @@ impl Okx {
                 .cloned(),
         );
         cx.store.set_positions(positions);
-        cx.store.reconcile_positions(
-            !rejected
-                && changed.is_empty()
-                && join.unlisted.is_empty()
-                && self.account.revision == join.position_version,
-        );
+        let held = self.account.revision != join.position_version;
+        cx.store
+            .reconcile_positions(!rejected && !held && join.unlisted.is_empty());
+        if held {
+            self.reread_positions(cx);
+        }
         if self.account.balance_version <= join.balance_version {
             let equity = join.equity.expect("equity ready");
             let mapped: Vec<String> = equity
@@ -1622,6 +1626,21 @@ impl Okx {
         let need = self.account.generation as u32 + 1;
         if self.account.fresh_positions.admit(cx, vec![(0, need)]) {
             self.reconcile(cx, false);
+        }
+    }
+
+    /// A push whose every row can be stored leaves the list as complete as it was.
+    pub(crate) fn positions_readable(&self, cx: &Cx<'_, Pending>, rows: &str) -> bool {
+        let mut readable = true;
+        json::each::<PositionRow<'_>>(rows, |row| readable &= self.position(cx, &row).is_some())
+            .is_ok()
+            && readable
+    }
+
+    /// Until a list lands with no frame meanwhile, a missing row proves nothing (TEAL-1258).
+    pub(crate) fn reread_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.positions_reread.is_none() {
+            self.account.positions_reread = Some(cx.set_timer(POSITIONS_REREAD_MS));
         }
     }
 
@@ -1922,6 +1941,7 @@ impl Okx {
         self.account.fresh_positions.failed(cx, 0, u32::MAX, &error);
         for timer in [
             self.account.retry.take(),
+            self.account.positions_reread.take(),
             self.account.amend_census.take(),
             self.account.amend_confirm.take(),
         ]
@@ -1944,6 +1964,13 @@ impl Okx {
     }
 
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
+        if self.account.positions_reread == Some(timer) {
+            self.account.positions_reread = None;
+            if !cx.store.positions_complete() {
+                self.reconcile(cx, false);
+            }
+            return true;
+        }
         if self.account.fresh_positions_timer == Some(timer) {
             self.account.fresh_positions_timer = None;
             if self.account.fresh_positions.owed(0) {

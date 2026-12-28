@@ -1213,12 +1213,117 @@ fn an_algo_start_under_auto_stop_loss_uses_the_sides_frozen_max_loss() {
     );
 }
 
+/// TEAL-1162: a max loss saved in another currency than the side is priced in now is not used, by an order or an algo.
+#[test]
+fn an_opening_never_reads_a_saved_max_loss_in_another_currency() {
+    let sized = |currency: Option<&str>| {
+        let mut record = json!({ "value": 400, "from": { "kind": "amount", "value": 500 } });
+        if let Some(currency) = currency {
+            record["currency"] = json!(currency);
+        }
+        let settings = json!({
+            "mode": { "enabled": true, "autoStopLoss": true, "maxLoss": { "kind": "amount", "value": 500 } },
+            "frozen": { "main": { "BTCUSDT": { "long": record } } },
+        });
+        let mut m = Maintainer::new(&settings.to_string()).unwrap();
+        let mut input = admit_input(Value::Null, vec![own_stop("keep", 59_800.0, 0.0)]);
+        input["input"] = json!({ "symbol": "BTCUSDT", "side": "buy", "nativeSize": 1.0, "reduceOnly": false, "kind": "TWAP" });
+        let algo = step(m.algo_start(&input.to_string()).unwrap());
+        input["order"] =
+            json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 1.0 });
+        let order = step(m.admit_order(&input.to_string()).unwrap());
+        (algo["nativeSize"].clone(), order)
+    };
+    let (none, dollars, coins) = (sized(None), sized(Some("USD")), sized(Some("BTC")));
+    assert_eq!(none, dollars, "dollars are one currency");
+    assert!(coins.0.as_f64().unwrap() > dollars.0.as_f64().unwrap());
+    assert_ne!(coins.1, dollars.1);
+}
+
+/// TEAL-1099: a resting entry's max loss goes only once both lists are current and show neither it nor a position.
+#[test]
+fn an_out_of_date_list_keeps_a_resting_entrys_max_loss() {
+    let frozen = json!({ "main": { "BTCUSDT": { "long": {
+        "value": 400, "from": { "kind": "amount", "value": 500 }, "resting": true,
+    } } } });
+    let settings = json!({
+        "mode": { "enabled": true, "autoStopLoss": true, "maxLoss": { "kind": "amount", "value": 500 } },
+        "frozen": frozen,
+    });
+    let mut m = Maintainer::new(&settings.to_string()).unwrap();
+    let held = |m: &Maintainer| {
+        let record: Value = serde_json::from_str(&m.frozen()).unwrap();
+        record["main"]["BTCUSDT"]["long"]["value"].as_f64()
+    };
+    let mut round = |orders_stale: bool, positions_stale: bool, at: f64| {
+        let mut shown = view("okx", vec![], vec![]);
+        shown["ordersStale"] = json!(orders_stale);
+        shown["positionsStale"] = json!(positions_stale);
+        begin(&mut m, shown, T0 + at);
+        held(&m)
+    };
+    assert_eq!(round(false, true, 0.0), Some(400.0), "positions");
+    assert_eq!(round(true, false, 60_000.0), Some(400.0), "orders");
+    assert_eq!(
+        round(true, false, 120_000.0),
+        Some(400.0),
+        "no wait ends it"
+    );
+    assert_eq!(round(false, false, 180_000.0), None, "both current");
+}
+
 fn two_stop_tighten(stops: Vec<Value>) -> Value {
     json!({
         "account": "main", "symbol": "BTCUSDT", "side": "long", "now": T0, "settingsCurrent": true,
         "legs": [{ "price": 60_001.0, "nativeSize": 0.5, "marketFilled": true }],
         "view": view("okx", stops, vec![position(1.0)]),
     })
+}
+
+/// TEAL-1099: an out-of-date positions list proves no trade closed, whether or not its row was seen here first.
+#[test]
+fn an_out_of_date_positions_list_closes_no_trade() {
+    let settings = json!({
+        "mode": { "enabled": true, "autoStopLoss": true, "maxLoss": { "kind": "amount", "value": 500 } },
+        "frozen": { "main": { "BTCUSDT": { "long": { "value": 400, "from": { "kind": "amount", "value": 500 } } } } },
+    });
+    let held = |m: &Maintainer| {
+        let record: Value = serde_json::from_str(&m.frozen()).unwrap();
+        record["main"]["BTCUSDT"]["long"]["value"].as_f64()
+    };
+    let look = |m: &mut Maintainer, rows: Vec<Value>, positions_stale: bool, at: f64| {
+        let mut shown = view("okx", vec![], rows);
+        shown["positionsStale"] = json!(positions_stale);
+        shown["positionsRequestedAt"] = json!(T0 + at - 1.0);
+        let input = json!({
+            "account": "main", "view": shown, "listedMarkets": ["BTCUSDT"], "canAsk": true, "now": T0 + at,
+        });
+        step(m.note_store(&input.to_string()).unwrap())
+    };
+    for seen in [false, true] {
+        let mut m = Maintainer::new(&settings.to_string()).unwrap();
+        if seen {
+            look(&mut m, vec![position(1.0)], false, 0.0);
+        }
+        let mut at = 10_000.0;
+        for _ in 0..4 {
+            let said = look(&mut m, vec![], true, at);
+            assert_eq!(held(&m), Some(400.0), "out of date, seen {seen}, {at}");
+            assert_eq!(said["round"], json!(false), "seen {seen}, {at}");
+            at += 10_000.0;
+        }
+        // the row back on the next current list is the same trade
+        let mut back = Maintainer::new(&settings.to_string()).unwrap();
+        look(&mut back, vec![position(1.0)], false, 0.0);
+        look(&mut back, vec![], true, 10_000.0);
+        look(&mut back, vec![position(1.0)], false, 20_000.0);
+        assert_eq!(held(&back), Some(400.0));
+
+        // current, complete and flat: closed
+        look(&mut m, vec![], false, at);
+        look(&mut m, vec![], false, at + 5_000.0);
+        assert_eq!(held(&m), None, "current, seen {seen}");
+    }
 }
 
 /// S6: between two amends, the second stop moved nearer by the trader, or disowned by a fresh read, is left as is.

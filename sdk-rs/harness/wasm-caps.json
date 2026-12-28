@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "reserveBytes": 10240,
-  "combined": 22957056,
+  "combined": 23023616,
   "families": {
     "apexomni": 2438144,
     "asterdex": 2642944,
@@ -10,7 +10,7 @@
     "bingx": 2656256,
     "bitget": 3308544,
     "bitrue": 2238464,
-    "bitunix": 2381824,
+    "bitunix": 2393088,
     "blofin": 2469888,
     "bybit": 3061760,
     "coinbase": 2654208,
