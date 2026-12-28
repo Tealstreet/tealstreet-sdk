@@ -148,3 +148,41 @@ fn a_cancel_all_reads_its_gone_orders_one_at_a_time() {
     assert_eq!(rows[1]["status"], "notSent");
     assert_eq!(rows[2]["status"], "applied");
 }
+
+/// Cancel All without a current order list reads OKX's own first. A listed order that fills
+/// before its cancel is told apart there too.
+#[test]
+fn a_cancel_all_that_reads_the_list_first_proves_its_gone_order() {
+    let mut e = trading_engine();
+    e.store_mut().reset_account();
+    e.store_mut().upsert_order(stored("1", OrderType::Limit));
+    e.handle(
+        5.,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 2,
+            symbol: "BTCUSDT".into(),
+        }),
+    );
+    let mut out = Vec::new();
+    let mut pending = prepared(&mut e, 5.);
+    while let Some(action) = pending.pop() {
+        if let Action::Http(request) = &action {
+            let row = if request.url.contains("/trade/orders-pending?instId=") {
+                r#"{"instId":"BTC-USDT-SWAP","ordId":"1","ordType":"limit","state":"live"}"#
+            } else if request.url.contains("/trade/cancel-batch-orders") {
+                r#"{"ordId":"1","sCode":"51400","sMsg":"gone"}"#
+            } else if request.url.contains("/trade/order?") {
+                r#"{"instId":"BTC-USDT-SWAP","ordId":"1","state":"filled"}"#
+            } else {
+                ""
+            };
+            reply(&mut e, &action, &envelope(row), 6.);
+            pending.extend(prepared(&mut e, 6.));
+        }
+        out.push(action);
+    }
+    assert_eq!(status_reads(&out).len(), 1);
+    let error = only_failure(&out);
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{}", error.message);
+    assert_eq!(error.cause_code, Some(ErrorCause::OrderGone));
+}
