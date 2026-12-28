@@ -1,6 +1,7 @@
 //! Hyperliquid perpetuals: typed, deterministic state machines without I/O.
 mod account;
 mod candle_read;
+mod exchange_cancel;
 mod history;
 pub mod sign;
 mod socket_codec;
@@ -2327,6 +2328,7 @@ impl Venue for Hyperliquid {
         self.account.fresh_positions.retired(owner);
     }
     fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.settle_retired_setting(cx);
         self.referrer_sealed(cx);
         self.resume_candle_reads(cx);
     }
