@@ -843,6 +843,7 @@ Stops monitors, listener, exchanges, then `process.exit(0)`.
 
 Switching to an account that is still connecting, for example right after the
 CLI starts, waits for that connection instead of opening a second one.
+If the connection fails, `account` fails too and a chain stops there.
 
 Disabling a Phemex account stops its scheduled TWAPs and blocks new orders
 while the CLI finishes chaser cleanup. Check any orders named in a warning.

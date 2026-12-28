@@ -728,7 +728,9 @@ still render watch messages while waiting for their first candle.
 **One account, one connection.** `ExchangeManager.enable` shares a connect that is still running, and
 `account <name>` goes through it (`CLIPlatformAdapter.connectAccount`). It used to open its own, so typing it while
 the startup connect ran left two engines: every fill printed twice, was counted twice by enforced risk, and put Auto
-SL's stop too close. Never pair `createExchange` with `startExchange` outside the manager in the REPL.
+SL's stop too close. **The manager's `onConnected` attaches the listeners** (`repl.ts`), for every way in: an override run
+(a web tab's `cmd:exec`, a scoped `when`) skips the session update, so wiring there left its fills uncounted. The
+connect runs outside the command's adapter context, or later fills would print to a finished web command. Never pair `createExchange` with `startExchange` outside the manager in the REPL.
 
 **`logger.ts` must add no module-level timers at all.** `src/index.ts` imports
 it at the top, so every subcommand pays for it: a ref'd `setInterval` here meant

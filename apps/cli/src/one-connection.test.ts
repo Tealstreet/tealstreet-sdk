@@ -49,7 +49,6 @@ const setup = async () => {
     updateAccount: vi.fn(() => true),
   };
   const manager = new ExchangeManager(adapter);
-  const printError = vi.fn();
   const ctx = {
     args: { _: ['account', 'Main'] },
     raw: 'account Main',
@@ -63,7 +62,7 @@ const setup = async () => {
       connectAccount: (config: ExchangeAccountConfig) => manager.enable(config),
       printInfo: vi.fn(),
       printSuccess: vi.fn(),
-      printError,
+      printError: vi.fn(),
     },
   } as unknown as CommandContext;
   const printed = vi.fn();
@@ -78,7 +77,7 @@ const setup = async () => {
   };
   const wire = (exchange: ExchangeLike) => setupExchangeListeners(exchange, listeners, account.name);
   const typeAccount = () => new AccountCommand().execute(ctx);
-  return { manager, adapter, starts, opened, printed, printError, wire, typeAccount };
+  return { manager, adapter, starts, opened, printed, wire, typeAccount };
 };
 
 beforeEach(() => countedFills.mockClear());
@@ -107,19 +106,27 @@ it('joins a connect that is still running, so a fill is printed and counted once
 });
 
 it('fails both when the shared connect fails, stops it once, and connects afresh the next time', async () => {
-  const { manager, adapter, starts, printError, typeAccount } = await setup();
+  const { manager, adapter, starts, typeAccount } = await setup();
   const startup = manager.enable(account);
   const typed = typeAccount();
   await vi.waitFor(() => expect(starts).toHaveLength(1));
   starts[0].reject(new Error('venue unreachable'));
   await expect(startup).rejects.toThrow('venue unreachable');
-  await typed;
-  expect(printError).toHaveBeenCalledWith('Failed to connect: venue unreachable');
+  const failure = await startup.catch((error: unknown) => error);
+  // the command reports it, so the background connect stays quiet: told once
+  expect(await typed).toMatchObject({ success: false, error: 'Failed to connect: venue unreachable' });
+  expect(manager.isToldByCommand(failure)).toBe(true);
   expect(adapter.stopExchange).toHaveBeenCalledTimes(1);
 
-  const again = manager.enable(account);
+  // with no command waiting, the background connect has to tell it
+  const alone = manager.enable(account);
   await vi.waitFor(() => expect(starts).toHaveLength(2));
-  starts[1].resolve();
+  starts[1].reject(new Error('still unreachable'));
+  expect(manager.isToldByCommand(await alone.catch((error: unknown) => error))).toBe(false);
+
+  const again = manager.enable(account);
+  await vi.waitFor(() => expect(starts).toHaveLength(3));
+  starts[2].resolve();
   const exchange = await again;
   expect(manager.getExchange(account.name)).toBe(exchange);
   await manager.stopAll();

@@ -120,8 +120,7 @@ export class AccountCommand extends BaseCommand {
         },
       };
     } catch (error) {
-      this.printError(ctx, `Failed to connect: ${(error as Error).message}`);
-      return this.success();
+      return this.error(`Failed to connect: ${(error as Error).message}`);
     }
   }
 

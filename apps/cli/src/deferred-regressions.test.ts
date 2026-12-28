@@ -131,8 +131,7 @@ it.each(switches)('does not install an old account after the actual start await:
   wait.resolve();
   await pending;
   expect(session.currentExchange).toBe(change === 'same' ? a : b);
-  // the start and the manager each dispose a stale connect; disposing twice is safe
-  expect(vi.mocked(a.dispose!).mock.calls.length > 0).toBe(change !== 'same');
+  expect(a.dispose).toHaveBeenCalledTimes(change === 'same' ? 0 : 1);
   unsubscribe();
   await manager.stopAll();
 });

@@ -96,6 +96,12 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
   });
   let getReadlineRef: (() => import('readline').Interface | null) | null = null;
   let isInMonitorRef: (() => boolean) | null = null;
+  const disposed = new WeakSet<ExchangeLike>();
+  const disposeOnce = (exchange: ExchangeLike) => {
+    if (disposed.has(exchange)) return;
+    disposed.add(exchange);
+    exchange.dispose?.();
+  };
 
   // Wire the proxy-token refresh function once, regardless of account flags.
   // Many exchanges (Bitget, KuCoin, etc.) force the HOW tunnel via metadata
@@ -301,12 +307,8 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
         // cleared once the race settles — left armed it keeps the event loop
         // alive for its full duration after the work is done, which is the
         // class of leak that made one-shot commands hang.
-        let disposed = false;
         const disposeIfStale = () => {
-          if (!disposed && !session.isCurrent()) {
-            disposed = true;
-            exchange.dispose?.();
-          }
+          if (!session.isCurrent()) disposeOnce(exchange);
         };
         const startPromise = (async () => {
           try {
@@ -352,7 +354,7 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
           for (const result of settled) if (result.status === 'rejected') throw result.reason;
         }
       } finally {
-        exchange.dispose?.();
+        disposeOnce(exchange);
       }
     },
 

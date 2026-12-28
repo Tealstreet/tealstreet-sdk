@@ -1,6 +1,7 @@
 import { getStorageOwner, getStorageEpoch, assertStorageSession, onStorageOwnerChange } from './storage-context';
 import type { ExchangeLike, CLIPlatformAdapter, ExchangeAccountConfig } from '@tealstreet/cli-core';
 import { ExchangeHealthMonitor, type HealthState } from '../../../packages/safe-cex/src/health/ExchangeHealthMonitor';
+import { getAdapterContext, runOutsideAdapterContext } from './listener/adapter-context';
 import { claimVenueAccountInBackground } from './venue-claims';
 
 /**
@@ -22,10 +23,15 @@ export class ExchangeManager {
   private readonly disabling = new Set<string>();
   /** Connects still running, per account and login: a second request joins the first (one account, one connection). */
   private readonly connecting = new Map<string, Promise<ExchangeLike>>();
+  /** Running connects a command on this terminal waits for, and the failures of those: the command tells them. */
+  private readonly awaited = new Set<string>();
+  private readonly toldByCommand = new WeakSet<object>();
   private adapter: Pick<CLIPlatformAdapter, 'createExchange' | 'startExchange' | 'stopExchange' | 'updateAccount'>;
 
   constructor(
     adapter: Pick<CLIPlatformAdapter, 'createExchange' | 'startExchange' | 'stopExchange' | 'updateAccount'>,
+    /** Runs once for every connection opened here, before anyone can trade on it: the REPL attaches its listeners. */
+    private readonly onConnected?: (exchange: ExchangeLike, accountName: string) => void,
   ) {
     this.adapter = adapter;
     onStorageOwnerChange(() => {
@@ -130,10 +136,27 @@ export class ExchangeManager {
 
     const key = `${epoch}|${this.key(account.name)}`;
     const running = this.connecting.get(key);
-    if (running) return running;
-    const connect = this.connect(account, epoch).finally(() => this.connecting.delete(key));
+    if (running) {
+      // a web tab's command answers the tab, so this terminal still needs telling
+      if (!getAdapterContext()?.printSink) this.awaited.add(key);
+      return running;
+    }
+    const connect = runOutsideAdapterContext(() => this.connect(account, epoch))
+      .catch((error: unknown) => {
+        if (this.awaited.has(key) && error instanceof Error) this.toldByCommand.add(error);
+        throw error;
+      })
+      .finally(() => {
+        this.connecting.delete(key);
+        this.awaited.delete(key);
+      });
     this.connecting.set(key, connect);
     return connect;
+  }
+
+  /** Whether a command that joined this failed connect reports it, so the background connect need not. */
+  isToldByCommand(error: unknown): boolean {
+    return error instanceof Error && this.toldByCommand.has(error);
   }
 
   private async connect(account: ExchangeAccountConfig, epoch: number): Promise<ExchangeLike> {
@@ -158,6 +181,7 @@ export class ExchangeManager {
 
     // Create health monitor for this exchange
     this.createHealthMonitor(account.name, account.exchange);
+    this.onConnected?.(exchange, account.name);
 
     // Update the active state in config
     this.adapter.updateAccount(account.name, { active: true });
