@@ -64,6 +64,12 @@ alike, `cutText` words it, and `placeOrder`/`placeOrders` results carry it as `c
 The Rust `clamp` (`sdk-rs/algos/exec/src/placement.rs`) still cuts without saying so, and
 its `close` still reports success on acceptance (TEAL-1180).
 
+**Spike triggers' host side is `src/order/spikeTriggers/`** (TEAL-1316). The rules run only in the Rust engine
+(`SpikeEngineHost`); this folder feeds it one account's prices, orders and settings and carries out its steps.
+A host supplies `SpikeOrders` (its own gated order path), a `SpikeElection`, the claim and firing calls and a
+translator. Never decide here whether a rule fires: `execute.ts` only reports what the venue proved, and an order
+with an unknown answer is reported `unknown`, never sent again.
+
 **Enforced risk mode's policy is here** (TEAL-452,
 `docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):
 `enforcedRisk.ts` (classify, the forward function, the gate decision, the
