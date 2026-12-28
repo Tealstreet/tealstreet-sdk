@@ -5,6 +5,43 @@ script extracts the section matching the current `package.json` version
 and uses it as the GitHub release body — so put the version heading
 above the new bullet points before running `yarn release`.
 
+## v0.10.31 — 2026-12-28
+
+- **New: the CLI keeps your Auto SL stops.** With Auto SL on, the interactive
+  CLI keeps a stop at your max loss on every open position, also while the app
+  is closed. One device at a time does this, and an open web app tab takes over
+  from the CLI. Turn Auto SL on in the web or mobile app. `autosl status` shows
+  what it is doing, and `autosl off` turns it off on every device.
+- **Enforced risk mode now uses the same rules as the web app.** An opening
+  order that is too big for your max loss is sized down or refused, and the CLI
+  says why. Closing orders always go through. `risk status` shows the settings
+  the CLI applies.
+- **After a lost connection, an order that may have filled still counts toward
+  your max loss** until your orders and your positions have been read again.
+- **Symbols work as in the web app.** `btc`, `BTC/USDT` and `BYBIT:BTCUSDT.P`
+  pick the right market on your account. A name that fits no market, or fits
+  several equally, is refused, and nothing is sent.
+- **Numbers are read in full or refused.** `87,500` and `1,5` now get an error
+  that says what to type instead.
+- **An order the exchange refuses just after accepting it is now reported** on
+  Paradex, ApeX, KuCoin, MEXC, BloFin and Lighter. If the entry went in but its
+  stop was refused, the CLI says so.
+- **Break-even (`be`) leaves other orders alone.** It no longer moves or cancels
+  the stop of an entry that has not filled yet.
+- **Bitget unified accounts: a full stop covers the whole position.**
+- **Backpack: moving a part-filled order places only what is left of it.**
+- **Paradex: stops and take profits are moved in place.**
+- **Binance Spot: moving one side of a linked take profit and stop loss is
+  refused,** because Binance would cancel both.
+- **Spot: a reduce-only buy is refused,** since there is no position to reduce.
+- **Derive: `close all` no longer says a position may still be open after
+  everything has closed.**
+- **MEXC: closing orders and stops sized in dollars are rounded down to whole
+  contracts** instead of being refused.
+- **Closing a live view keeps your earlier output on screen.**
+- **Demo money is left out of totals across accounts.**
+- **Accounts load on slow connections** instead of starting over.
+
 ## v0.10.0 — 2026-06-02
 
 Headless cross-trade engine + dual-runtime safety wiring.
