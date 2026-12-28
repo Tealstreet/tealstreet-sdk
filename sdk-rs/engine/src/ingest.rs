@@ -337,6 +337,12 @@ pub fn apply(
                     status(store, state, frame, section)?;
                     applied.status = true;
                 }
+                section::POSITIONS_COMPLETE_EXCEPT => {
+                    // Anything unreadable leaves the list plainly incomplete, as STATUS said.
+                    if let Some(names) = positions_complete_except(frame, section) {
+                        store.set_positions_except(names);
+                    }
+                }
                 section::VENUE_STATE => {
                     applied.venue_state = Some(venue_state(section)?.to_vec());
                 }
@@ -369,6 +375,9 @@ pub fn apply(
             bits.positions_complete &= bits.positions && proof_allowed;
             bits.balance &= !failed.contains(&section::BALANCE);
         });
+        if !proof_allowed {
+            store.invalidate_positions();
+        }
         return Err(error);
     }
     // A snapshot's STATUS cannot prove a table the same frame did not carry, and a
@@ -413,6 +422,25 @@ fn orders_read(frame: &Frame<'_>, section: &Section<'_>) -> Option<ReadCovers> {
         account,
         symbols,
     })
+}
+
+/// `POSITIONS_COMPLETE_EXCEPT` (`Store::write`): what the STATUS before it calls incomplete.
+fn positions_complete_except(frame: &Frame<'_>, section: &Section<'_>) -> Option<Vec<Box<str>>> {
+    let mut cursor = Cursor::new(section.payload);
+    let count = cursor.u32().ok()? as usize;
+    if section.revision != 0
+        || count == 0
+        || count > crate::store::MAX_POSITIONS_EXCEPT
+        || count > section.payload.len() / 4
+    {
+        return None;
+    }
+    (0..count)
+        .map(|_| {
+            let name = frame.strings.required(cursor.u32().ok()?).ok()?;
+            (!name.is_empty()).then(|| name.into())
+        })
+        .collect()
 }
 
 /// `VENUE_STATE`: a u32 length, then the venue's own encoding.
@@ -1029,6 +1057,8 @@ fn status(
     let mut cursor = Cursor::new(section.payload);
     let (loaded, flags, latency) = (cursor.u32()?, cursor.u32()?, cursor.f64()?);
     let has = |flag: u32| loaded & flag != 0;
+    // The section after this one names the missing symbols again.
+    store.set_positions_except(Vec::new());
     store.set_loaded(|bits| {
         bits.balance = has(loaded_flag::BALANCE);
         bits.orders = has(loaded_flag::ORDERS);
@@ -1197,6 +1227,102 @@ pub(crate) mod tests {
         source.invalidate_positions();
         ingest(&mut source, &mut state, &mut target, false);
         assert!(!target.positions_complete());
+    }
+
+    /// TEAL-1258: the missing symbols travel beside the flag; without them nothing is proven.
+    #[test]
+    fn the_symbols_a_position_list_misses_round_trip_and_an_older_source_proves_nothing() {
+        fn names(store: &Store) -> Vec<&str> {
+            let except = store.positions_complete_except().iter();
+            except.map(|name| &**name).collect()
+        }
+        let missing =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+        let (mut source, mut target) = (Store::default(), Store::default());
+        let mut state = IngestState::default();
+        source.set_markets(vec![market("BTCUSDT")]);
+        target.set_markets(vec![market("BTCUSDT")]);
+        source.set_positions(vec![]);
+        source.reconcile_positions_except(true, &missing(&["NEW-PERP"]));
+        ingest(&mut source, &mut state, &mut target, true);
+        assert_eq!(names(&target), ["NEW-PERP"]);
+        assert!(target.positions_complete_for("BTCUSDT") && !target.positions_complete());
+        source.upsert_position(native_position());
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.positions().len() == 1 && target.positions_complete_for("BTCUSDT"));
+        // A second name moves no loaded bit, and is sent all the same.
+        source.reconcile_positions_except(true, &missing(&["NEW-PERP", "OLD-PERP"]));
+        ingest(&mut source, &mut state, &mut target, false);
+        assert_eq!(names(&target), ["NEW-PERP", "OLD-PERP"]);
+        source.invalidate_positions();
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(names(&target).is_empty() && !target.positions_complete_for("BTCUSDT"));
+        source.reconcile_positions(true);
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.positions_complete() && names(&target).is_empty());
+
+        // A STATUS alone, as an older source sends, or beside names that cannot be read or are too many.
+        let many = |count: u32| {
+            let refs = std::iter::repeat_n(0, count as usize);
+            Some(std::iter::once(count).chain(refs).collect())
+        };
+        let cases = [None, Some(vec![0]), Some(vec![2, 0]), many(65), many(64)];
+        for refs in cases {
+            let proves = refs.as_ref().is_some_and(|refs| refs[0] == 64);
+            source.reconcile_positions_except(true, &missing(&["NEW-PERP"]));
+            ingest(&mut source, &mut state, &mut target, false);
+            assert!(target.positions_complete_for("BTCUSDT"), "control");
+            source.invalidate_positions();
+            let mut writer = FrameWriter::new(Vec::new(), 0.0);
+            writer.begin(section::STATUS);
+            writer.u32s([crate::wire::loaded_flag::POSITIONS, 0]);
+            writer.f64(0.0);
+            writer.end();
+            if let Some(refs) = refs {
+                assert_eq!(writer.string("NEW-PERP"), 0);
+                writer.begin(section::POSITIONS_COMPLETE_EXCEPT);
+                writer.u32s(refs);
+                writer.end();
+            }
+            let frame = writer.finish();
+            apply(&mut target, &mut state, &parse(&frame).unwrap(), false).unwrap();
+            assert_eq!(target.positions_complete_for("BTCUSDT"), proves);
+        }
+    }
+
+    /// `frameStore.test.ts` replays the same frames, so both readers prove the same.
+    #[test]
+    fn recorded_frames_prove_what_the_page_reads_from_them() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Step {
+            step: String,
+            frame: Vec<u8>,
+            snapshot: bool,
+            positions_complete: bool,
+            positions_complete_except: Vec<Box<str>>,
+        }
+        let steps: Vec<Step> =
+            serde_json::from_str(include_str!("../tests/fixtures/position-proof-frames.json"))
+                .unwrap();
+        assert!(!steps.is_empty());
+        let (mut store, mut state) = (Store::default(), IngestState::default());
+        for step in steps {
+            let frame = parse(&step.frame).unwrap();
+            apply(&mut store, &mut state, &frame, step.snapshot).unwrap();
+            assert_eq!(
+                store.positions_complete(),
+                step.positions_complete,
+                "{}",
+                step.step
+            );
+            assert_eq!(
+                store.positions_complete_except(),
+                step.positions_complete_except,
+                "{}",
+                step.step
+            );
+        }
     }
 
     /// TEAL-933: rows that change during a gap travel without proof that the list is whole again.

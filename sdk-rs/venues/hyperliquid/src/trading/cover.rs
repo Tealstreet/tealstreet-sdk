@@ -1135,7 +1135,8 @@ fn separate_stop(filled: &Filled, amount: f64, cloid: String) -> PlaceOrderOpts 
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
-        attached_stop_scope: None,
+        // It never grows with the position.
+        attached_stop_scope: Some(AttachedStopScope::Order),
         replaces_order_id: None,
     }
 }

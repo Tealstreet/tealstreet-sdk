@@ -2721,7 +2721,9 @@ fn segment_frame(frame: &[u8], max: usize) -> Option<Vec<Arc<[u8]>>> {
         at += bytes.len();
         match (kind, section_parent(kind)) {
             (section::STRINGS, _) => strings = bytes,
-            (section::STATUS | section::SETTINGS, _) => tail.push(bytes),
+            (section::STATUS | section::POSITIONS_COMPLETE_EXCEPT | section::SETTINGS, _) => {
+                tail.push(bytes)
+            }
             (_, Some(parent)) => {
                 let unit = units.last_mut().filter(|unit| unit.0 == parent)?;
                 unit.1 += bytes.len();
@@ -4330,6 +4332,26 @@ mod tests {
         assert!(segment_frame(&frame, 1_000).is_none());
         let orphan = kinded_frame(&[(TICKERS, 400), (POSITION_GREEKS, 400), (BOOK, 400)]);
         assert!(segment_frame(&orphan, 900).is_none());
+    }
+
+    /// TEAL-1258: the symbols a position list misses follow the STATUS they narrow.
+    #[test]
+    fn segments_keep_the_missing_position_symbols_with_their_status() {
+        use safe_cex_engine::wire::section::*;
+        let frame = kinded_frame(&[
+            (STATUS, 64),
+            (POSITIONS_COMPLETE_EXCEPT, 16),
+            (ORDERS, 400),
+            (POSITIONS, 400),
+            (BOOK, 400),
+        ]);
+        let segments = segment_frame(&frame, 900).expect("units fit");
+        assert!(segments.len() >= 2);
+        let kinds: Vec<u16> = safe_cex_engine::wire::sections(segments.last().unwrap())
+            .map(|(kind, _)| kind)
+            .collect();
+        let status = kinds.iter().position(|kind| *kind == STATUS).unwrap();
+        assert_eq!(kinds.get(status + 1), Some(&POSITIONS_COMPLETE_EXCEPT));
     }
 
     /// Codex on #4068 at 435edbcd: a segment carrying a replacement POSITIONS table

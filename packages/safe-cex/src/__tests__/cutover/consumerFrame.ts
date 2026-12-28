@@ -310,6 +310,8 @@ export function consumerFrame(
       ],
       [[data.latency ?? 0]],
     );
+  const except = data.positionsCompleteExcept;
+  if (except) table(39, [except.length, ...except.map((name) => ref(name))], []);
   if (data.fetchedLeverage) {
     const entries = Object.entries(data.fetchedLeverage);
     const rows = entries.map(([, value]) => value);

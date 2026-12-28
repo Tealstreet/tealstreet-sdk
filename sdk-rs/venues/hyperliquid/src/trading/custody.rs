@@ -56,6 +56,15 @@ pub(super) struct Custody {
     settled: bool,
 }
 impl Custody {
+    pub(super) fn context(&self) -> Option<&Context> {
+        self.context.as_ref()
+    }
+    pub(super) fn plan(&self) -> Option<&Plan> {
+        self.plan.as_ref()
+    }
+    pub(super) fn take_intent_timer(&mut self) -> Option<TimerId> {
+        self.intent_timer.take()
+    }
     pub(super) fn settled(&self) -> bool {
         self.settled
     }
@@ -141,7 +150,9 @@ impl Hyperliquid {
             Ok(owner) => owner,
             Err(_) => return,
         };
-        let ready = self.trading.active.is_none() && self.trading.queue.is_empty();
+        let ready = self.trading.active.is_none()
+            && self.trading.queue.is_empty()
+            && !self.setting_holds(&job, std::iter::empty());
         let intent_timer = cx.set_timer(f64::from(remaining));
         if !ready && let Err(error) = cx.park_preflight_for(&preflight, None) {
             cx.clear_timer(intent_timer);
@@ -345,6 +356,10 @@ impl Hyperliquid {
         let mut total = founder_rows;
         let mut candidates = 0;
         for queued in &self.trading.queue {
+            // Taken in queue order, so everything before this one is already in the batch.
+            if self.setting_holds(queued, std::iter::empty()) {
+                break;
+            }
             let parked = queued.custody.as_ref().is_some_and(|custody| {
                 !custody.ready
                     && custody.plan.is_none()
@@ -699,6 +714,14 @@ impl Hyperliquid {
             };
         }
     }
+    /// The job whose write `request` is, in the active place or the setting slot.
+    fn sent_job(&self, request: &Request) -> Option<&Job> {
+        self.trading
+            .active
+            .iter()
+            .chain(self.trading.setting.iter().map(|setting| &setting.job))
+            .find(|job| job.sent(request))
+    }
     pub(crate) fn check_trade_intent(
         &self,
         request: &Request,
@@ -706,12 +729,10 @@ impl Hyperliquid {
     ) -> Result<(), safe_cex_engine::request_context::Error> {
         request.check_intent_deadline(now)?;
         if request.intent_deadline.is_some()
-            && self.trading.active.as_ref().is_some_and(|job| {
-                job.command == request.command
-                    && job.custody.as_ref().is_some_and(|custody| {
-                        custody.context.as_ref() == Some(&request.context) && custody.intent_expired
-                    })
-            })
+            && self
+                .sent_job(request)
+                .and_then(|job| job.custody.as_ref())
+                .is_some_and(|custody| custody.intent_expired)
         {
             return Err(safe_cex_engine::request_context::Error::TimedOut);
         }
@@ -738,11 +759,19 @@ impl Hyperliquid {
             self.finish_trade_owner(cx, &job, Err(intent_expired()), UnknownReporter::Venue);
             return true;
         }
-        let Some(job) = self.trading.active.as_mut().filter(|job| {
+        let times = |job: &Job| {
             job.custody
                 .as_ref()
                 .is_some_and(|custody| custody.intent_timer == Some(timer))
-        }) else {
+        };
+        let setting = self.trading.setting.as_mut();
+        if let Some(job) = setting.map(|sent| &mut sent.job).filter(|job| times(job)) {
+            let custody = job.custody.as_mut().unwrap();
+            custody.intent_timer = None;
+            custody.intent_expired = true;
+            return true;
+        }
+        let Some(job) = self.trading.active.as_mut().filter(|job| times(job)) else {
             return false;
         };
         let custody = job.custody.as_mut().unwrap();
@@ -778,6 +807,7 @@ impl Hyperliquid {
             }
             !retired
         });
+        self.retire_setting(retired);
         if self
             .trading
             .active
@@ -816,6 +846,10 @@ impl Hyperliquid {
         }
         if self.trading.active.is_none() {
             self.trading.active = self.take_next_trade();
+        }
+        // An amend waiting on its own read is woken by that read, not by another command's end.
+        if self.trading.builder_wait.is_some() || self.trading.amend_wait.is_some() {
+            return None;
         }
         self.trading
             .active
@@ -1027,6 +1061,10 @@ impl Hyperliquid {
         request: Request,
         mut error: VenueError,
     ) {
+        if self.takes_setting_slot(&request) {
+            self.settle_setting(cx, |venue, cx| venue.trade_failed(cx, request, error));
+            return;
+        }
         if self
             .trading
             .active
@@ -1052,8 +1090,8 @@ impl Hyperliquid {
         } else if error.outcome == Some(Outcome::Unknown) {
             self.mark_settings_uncertain(cx, &request.effect);
             self.schedule_orders(cx);
-        } else if let Effect::Leverage { symbol, .. } = &request.effect {
-            self.settings_reconciled(symbol);
+        } else if let Effect::Leverage { symbol, before, .. } = &request.effect {
+            self.setting_refused(symbol, *before);
         }
         // Released transport failures are reported by the engine hook. Signing
         // failures before release remain NotSent and produce no Unknown event.
@@ -1065,10 +1103,7 @@ impl Hyperliquid {
         response: Response<'_>,
         evidence: &mut safe_cex_engine::request_context::UnprovenEvidence,
     ) {
-        if let Some(job) = self.trading.active.as_ref().filter(|job| {
-            job.command == request.command
-                && job.custody.as_ref().and_then(|c| c.context.as_ref()) == Some(&request.context)
-        }) {
+        if let Some(job) = self.sent_job(request) {
             job.journal.evidence(evidence);
         }
         if let Ok(reply) = serde_json::from_str::<Reply<'_>>(response.body)
