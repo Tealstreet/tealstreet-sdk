@@ -120,8 +120,9 @@ pub enum ErrorCause {
     ReduceOnlyNoPosition,
     /// Native proof of a post-only refusal or auto-cancel because it would match.
     PostOnlyWouldTake,
-    /// The venue says the target order was already filled or cancelled, and this
-    /// write changed nothing: an expected refusal, never set on an Unknown outcome.
+    /// The target order was already filled or cancelled, and this write changed nothing:
+    /// the venue refused it, or its own report of the fill stopped it unsent. An expected
+    /// refusal, never set on an Unknown outcome.
     OrderGone,
     /// The venue refused the signed transaction's sequence number (nonce) even after a
     /// fresh resync, so it was not accepted: an expected refusal, never on an Unknown.
@@ -853,6 +854,18 @@ impl VenueError {
     pub(crate) fn clear_unsafe_protective_refusal(&mut self) {
         if self.cause_code == Some(ErrorCause::ProtectiveAmendRefused)
             && !self.unsent_without_effects()
+        {
+            self.cause_code = None;
+        }
+    }
+
+    /// An expected refusal is safe to present only when nothing else happened. A gone
+    /// order may also be known before the write is sent (TEALSTREET-NEXT-FH3).
+    #[inline(never)]
+    pub(crate) fn clear_unsafe_expected_refusal(&mut self) {
+        if self.cause_code.is_some_and(ErrorCause::expected_refusal)
+            && self.outcome != Some(Outcome::Rejected)
+            && !(self.cause_code == Some(ErrorCause::OrderGone) && self.unsent_without_effects())
         {
             self.cause_code = None;
         }
