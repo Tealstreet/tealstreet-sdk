@@ -34,13 +34,21 @@ pub(super) struct Watch {
     read: bool,
     /// The trade's row was in this engine's list.
     seen: bool,
-    /// The side showed no row here and nothing proved the trade closed: a row that shows now may be another's.
+    /// The last loaded list shows no row for the side.
+    missing: bool,
+    /// A current list showed no row here and nothing proved the trade closed: a row that shows now may be another's.
     unproven: bool,
+    /// The list was out of date at the last look.
+    out_of_date: bool,
+    /// It was since the row last showed on a current one, so the row's leaving alone ends nothing (TEAL-1099).
+    gap: bool,
     absent: Option<Absent>,
     /// The last look found no row at all, so the exchange may be asked.
     askable: bool,
     ask_at: f64,
     ask_delay: f64,
+    /// Where auto stop loss's own nearest stop for this trade rests, or was last written (TEAL-1162).
+    pub(super) last_stop: Option<f64>,
 }
 
 /// Since when the side has shown no row on a live connection, and the complete lists known by then.
@@ -58,6 +66,7 @@ pub struct TradesView<'a> {
     pub positions: &'a [HostPosition],
     pub positions_loaded: bool,
     pub positions_complete: bool,
+    pub positions_stale: bool,
     pub balance_loaded: bool,
     /// [`lists_live`].
     pub live: bool,
@@ -82,6 +91,21 @@ pub struct SideAsk {
     watch: u64,
 }
 
+impl SideAsk {
+    /// The ask as a TS host hands it back with its answer: `id` is [`Self::id`].
+    pub fn with_id(symbol: String, side: PositionSide, id: u64) -> Self {
+        SideAsk {
+            symbol,
+            side,
+            watch: id,
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.watch
+    }
+}
+
 /// TS: SidePositionRead. `Unlisted`: the symbol's rows could not be mapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidePosition {
@@ -104,11 +128,15 @@ impl Watch {
             closed: false,
             read: false,
             seen: false,
+            missing: false,
             unproven: false,
+            out_of_date: false,
+            gap: false,
             absent: None,
             askable: false,
             ask_at: 0.0,
             ask_delay: ASK_AGAIN_MS,
+            last_stop: None,
         }
     }
 
@@ -125,6 +153,13 @@ impl Watch {
         if self.closed {
             return true;
         }
+        let stale = view.positions_stale;
+        // current again: the wait between reads that failed during the gap ends with it
+        if self.out_of_date && !stale {
+            (self.ask_at, self.ask_delay) = (0.0, ASK_AGAIN_MS);
+        }
+        self.out_of_date = stale;
+        self.gap |= stale;
         let rows = || {
             view.positions
                 .iter()
@@ -133,16 +168,21 @@ impl Watch {
         };
         if rows().any(|p| p.contracts.is_finite() && p.contracts != 0.0) {
             self.seen = true;
+            self.gap = stale;
+            self.missing = false;
             self.held_since = now;
             self.at_start = false;
             self.absent = None;
             return false;
         }
+        self.missing = true;
         // a row that cannot be read is not a missing one
         if rows().any(|p| p.contracts != 0.0 || p.notional != Some(0.0)) {
             return false;
         }
-        if self.seen {
+        // TS sideOpen's `false`: a complete list, or a row at zero, on a current one
+        let flat = !stale && (view.positions_complete || rows().next().is_some());
+        if self.seen && (!self.gap || flat) {
             return true;
         }
         // a list on its way before the record was held here may be older than the trade
@@ -152,7 +192,8 @@ impl Watch {
         let first = self.at_start && asked_since == Some(true);
         let proven = view.live && view.positions_complete && (first || landed);
         self.askable = !proven;
-        self.unproven = !proven;
+        // an out-of-date list may only lack the row: the side is held until it is current
+        self.unproven |= !stale && !proven;
         proven
     }
 
@@ -285,6 +326,7 @@ impl AutoStopState {
             if !list_read || !(view.has_market)(&symbol) {
                 watch.read = false;
                 watch.seen = false;
+                watch.missing = false;
                 watch.absent = None;
                 watch.askable = false;
                 self.closed_trades.insert(key, watch);
@@ -312,6 +354,7 @@ impl AutoStopState {
             positions: view.positions,
             positions_loaded: view.positions_loaded,
             positions_complete: view.positions_complete,
+            positions_stale: view.positions_stale,
             balance_loaded: view.balance_loaded,
             live: lists_live(view.private_live, view.orders_stale, view.positions_stale),
             positions_requested_at: view.positions_requested_at,
@@ -381,7 +424,7 @@ impl AutoStopState {
     pub fn closed_trade_unsettled(&self, account: &str, symbol: &str, side: PositionSide) -> bool {
         self.closed_trades
             .get(&key_of(account, symbol, side))
-            .is_some_and(|watch| watch.read && !watch.seen)
+            .is_some_and(|watch| watch.read && watch.missing)
     }
 
     /// TS: mayBeNextTrade. The side's record may be a closed trade's, whatever row shows by now: its stops may move
@@ -389,6 +432,6 @@ impl AutoStopState {
     pub fn may_be_next_trade(&self, account: &str, symbol: &str, side: PositionSide) -> bool {
         self.closed_trades
             .get(&key_of(account, symbol, side))
-            .is_some_and(|watch| !watch.closed && (watch.unproven || (watch.read && !watch.seen)))
+            .is_some_and(|watch| !watch.closed && (watch.unproven || (watch.read && watch.missing)))
     }
 }
