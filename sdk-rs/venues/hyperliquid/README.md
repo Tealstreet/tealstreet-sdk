@@ -585,5 +585,6 @@ separate, and refuses it only when it fires (`minTradeNtlRejected`). The positio
   position.
 - Auto SL's own stops (cloid prefix `0x74736173`) are never refused by this check.
 - A resting stop or take profit that the venue refuses as it fires raises `child_leg.failed` with
-  `fired: true`. The stream's row names no trigger and `triggered` arrives in the same frame, so the
+  `fired: true`, `orderType`, `reduceOnly` and, for a value refusal, `minimumValue` (`MIN_ORDER_VALUE`), so
+  hosts need no minimum of their own. Only a reduce-only one says the position may still be open. The stream's row names no trigger and `triggered` arrives in the same frame, so the
   stored order says what it was. `reduceOnlyRejected` (the position was already closed) stays silent.

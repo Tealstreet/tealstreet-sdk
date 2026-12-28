@@ -179,13 +179,15 @@ fn a_move_that_would_land_under_ten_dollars_keeps_the_old_stop() {
 }
 
 /// The rows as Hyperliquid sent them live, 2026-12-27: no trigger fields, both in one frame.
-fn fired(status: &str) -> Vec<LogEvent> {
+fn fired(order_type: &str, reduce_only: bool, status: &str) -> Vec<LogEvent> {
     let (mut engine, socket) = ready("disabled");
     let mut row = resting("");
     row["cloid"] = json!(null);
+    row["orderType"] = json!(order_type);
+    row["reduceOnly"] = json!(reduce_only);
     stream(&mut engine, socket, json!([{"order":row,"status":"open"}]));
     engine.drain_actions().for_each(drop);
-    let row = json!({"coin":"BTC","side":"A","limitPx":"70","sz":"1","oid":9,"origSz":"1","reduceOnly":true});
+    let row = json!({"coin":"BTC","side":"A","limitPx":"70","sz":"1","oid":9,"origSz":"1","reduceOnly":reduce_only});
     stream(
         &mut engine,
         socket,
@@ -203,20 +205,68 @@ fn fired(status: &str) -> Vec<LogEvent> {
 
 #[test]
 fn a_resting_stop_refused_as_it_fires_is_told_once() {
-    for (status, reason) in [
-        ("minTradeNtlRejected", "it was worth under $10"),
-        ("perpMarginRejected", "perpMarginRejected"),
+    let open = " Your position may still be open.";
+    for (order_type, reduce_only, status, name, reason, risk) in [
+        (
+            "Stop Market",
+            true,
+            "minTradeNtlRejected",
+            "stop loss",
+            "it was worth under $10",
+            open,
+        ),
+        (
+            "Take Profit Market",
+            true,
+            "minTradeNtlRejected",
+            "take profit",
+            "it was worth under $10",
+            open,
+        ),
+        (
+            "Stop Market",
+            true,
+            "perpMarginRejected",
+            "stop loss",
+            "perpMarginRejected",
+            open,
+        ),
+        // Not reduce-only: a stop entry, so no position was waiting for it.
+        (
+            "Stop Market",
+            false,
+            "perpMarginRejected",
+            "stop loss",
+            "perpMarginRejected",
+            "",
+        ),
     ] {
-        let events = fired(status);
-        assert_eq!(events.len(), 1, "{status}");
+        let events = fired(order_type, reduce_only, status);
+        assert_eq!(events.len(), 1, "{order_type} {status}");
         assert_eq!(
             events[0].message,
             format!(
-                "Your BTC-PERP stop loss was triggered, but Hyperliquid refused it ({reason}). Your position may still be open. Check your position."
+                "Your BTC-PERP {name} was triggered, but Hyperliquid refused it ({reason}).{risk} Check your position."
             )
         );
-        assert!(events[0].fields.contains(&("orderId", "9".into())));
-        assert!(events[0].fields.contains(&("fired", true.into())));
+        let kind = if name == "stop loss" {
+            "stop_market"
+        } else {
+            "take_profit_market"
+        };
+        let fields = &events[0].fields;
+        for field in [
+            ("orderId", "9".into()),
+            ("orderType", kind.into()),
+            ("reduceOnly", reduce_only.into()),
+            ("fired", true.into()),
+        ] {
+            assert!(fields.contains(&field), "{field:?} in {fields:?}");
+        }
+        assert_eq!(
+            fields.contains(&("minimumValue", 10.0.into())),
+            status == "minTradeNtlRejected"
+        );
     }
 }
 
@@ -229,6 +279,6 @@ fn an_ordinary_end_of_a_resting_stop_is_not_reported() {
         "reduceOnlyCanceled",
         "reduceOnlyRejected",
     ] {
-        assert!(fired(status).is_empty(), "{status}");
+        assert!(fired("Stop Market", true, status).is_empty(), "{status}");
     }
 }
