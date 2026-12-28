@@ -940,8 +940,13 @@ fn already_gone_cancel_only_removes_correlated_identity() {
     h.collect();
     h.reply("cancel-batch-orders",r#"{"code":"1","data":[{"orderId":"12","code":"1000","msg":"Cancel failed as the order has been filled, triggered, canceled or does not exist"}]}"#);
     assert!(!done(&h));
-    assert!(h.e.store().order("12").is_none());
-    assert!(h.e.store().order("123").is_some());
+    // An order that opens stays until the read; its near-namesake is never touched.
+    use safe_cex_engine::model::OrderStatus;
+    assert_eq!(
+        h.e.store().order("12").unwrap().status,
+        OrderStatus::Canceling
+    );
+    assert_eq!(h.e.store().order("123").unwrap().status, OrderStatus::Open);
 }
 #[test]
 fn rejected_cancel_prevents_amend_replacement() {
@@ -3128,7 +3133,11 @@ fn a_partly_succeeded_cancel_envelope_stops_but_retains_applied_facts() {
         })
         .collect();
     assert_eq!(applied, [false, true]);
-    assert!(h.e.store().order("1000171264712").is_none());
+    // It stays listed until the order read answers (TEAL-1279).
+    assert_eq!(
+        h.e.store().order("1000171264712").unwrap().status,
+        safe_cex_engine::model::OrderStatus::Canceling
+    );
 }
 
 /// BloFin documents 1000 as an order already cancelled: without the ambiguous text it is
