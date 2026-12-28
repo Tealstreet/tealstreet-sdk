@@ -71,15 +71,33 @@ describe('the cut keeps only a value-free prefix', () => {
     ['an underscored word', 'socket private_uninitialized session: x', 'socket private_uninitialized session: [REDACTED]'],
     ['a hyphenated venue tag', '[lighter-robinhood] stream stopped, session: x', '[lighter-robinhood] stream stopped, session: [REDACTED]'],
     ['a 3-part joined word', 'socket private-read-only, session: x', 'socket private-read-only, session: [REDACTED]'],
+    // An order's refusal names its market and price; whole-string redaction lost the reason (moved from the list below).
+    ['a multiplied market symbol', '1000PEPEUSDT order failed, session: x', '1000PEPEUSDT order failed, session: [REDACTED]'],
+    ['a joined market symbol', 'BTC-PERP order failed, session: x', 'BTC-PERP order failed, session: [REDACTED]'],
+    ['a swap symbol', 'BTC-USDT-SWAP order failed, session: x', 'BTC-USDT-SWAP order failed, session: [REDACTED]'],
+    ['a pair', 'ETH/USDT order failed, session: x', 'ETH/USDT order failed, session: [REDACTED]'],
+    ['a decimal', 'size 0.5 refused, session: x', 'size 0.5 refused, session: [REDACTED]'],
+    ['a contraction', "can't place it, session: x", "can't place it, session: [REDACTED]"],
   ])('keeps %s', (_name, input, expected) => {
     expect(safeCex(input)).toBe(expected);
     expect(telemetry(input)).toBe(expected);
   });
 
   it.each([
-    ['mixed letters and digits', '1000PEPEUSDT order failed, session: x'],
-    ['a symbol with a digit part', 'BTC-PERP order failed, session: x'],
-    ['a decimal', 'size 0.5 refused, session: x'],
+    ['mixed letters and digits', '1000PEPE4USDT order failed, session: x'],
+    ['another multiplier', '2741PEPEUSDT order failed, session: x'],
+    ['no quote currency', '1000PEPE order failed, session: x'],
+    ['another ending', 'BTC-HUNTER order failed, session: x'],
+    ['a lowercase symbol', '1000hunterusdt order failed, session: x'],
+    ['a base over 10 letters', '1000ABCDEFGHIJKUSDT order failed, session: x'],
+    ['a pair with a path before it', '/ETH/USDT order failed, session: x'],
+    ['a decimal over 8 digits', 'size 12345.6789 refused, session: x'],
+    ['two decimal points', 'size 10.20.30 refused, session: x'],
+    // A credential word stays one when it is written like a market or with a price after it.
+    ['a credential word as the base', 'KEY-USDT hunter session: x'],
+    ['a multiplied credential word', '1000PWDUSDT hunter session: x'],
+    ['a credential word before a price', 'pin 0.1234 session: x'],
+    ['a credential word before a market', 'password 1000PEPEUSDT session: x'],
     ['a URL path', 'request (/v5/position/list) failed, session: x'],
     ['an apostrophe', "the venue's reply, session: x"],
     ['a joined header name', 'X-CH-SIGN hunter session: x'],

@@ -22,6 +22,8 @@ use tokio::task::LocalSet;
 mod lost_rows;
 #[path = "chaser/two_owner_deferral.rs"]
 mod two_owner_deferral;
+#[path = "chaser/unread_fills.rs"]
+mod unread_fills;
 
 type Responder = Box<dyn FnMut(&Command) -> Result<String, VenueError>>;
 
@@ -1003,6 +1005,23 @@ async fn a_full_phemex_trading_table_stops_placement_without_retry() {
             warnings(&port),
             [format!(r#""Chaser for BTCUSDT stopped: {message}""#)]
         );
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_our_own_proxy_refused_is_not_placed_again() {
+    local(async {
+        let port = FakePort::new("okx");
+        let tries = refuse_placements(
+            &port,
+            VenueError::proxy_authorization().outcome(Outcome::NotSent),
+        );
+        let _chase = start(&port, BUY_ONE);
+        settle(30_000).await;
+        assert_eq!(tries.get(), 1);
+        assert_eq!(port.completes().len(), 1);
+        assert_eq!(port.errors().len(), 1, "{:?}", port.errors());
     })
     .await;
 }

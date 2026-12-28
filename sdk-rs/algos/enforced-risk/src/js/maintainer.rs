@@ -13,15 +13,16 @@ use serde::Deserialize;
 use super::trade::trade_of;
 use super::wire::{Res, Wire, obj};
 use crate::cli_gate::{
-    AutoStopHost, CliOrder, RunningChase, RunningTwap, build_cli_enforced_risk_book, leg_of,
-    messages as cli_messages, proven_legs, running_cli_algo_entries,
+    AutoStopHost, CliOrder, RunningChase, RunningTwap, build_cli_enforced_risk_book,
+    is_hedged_trade, leg_of, messages as cli_messages, proven_legs, running_cli_algo_entries,
 };
 use crate::host::closed_trade::{SideAsk, SidePosition, TradesView, lists_live};
 use crate::host::maintainer::{
     Action, AmountLimits, Connection, CorePricing, Event, MaintainerState, OrdersRead, PassContext,
     PassStep, SendResult, SentSideStop, SidePass, SidePlan, SideStopAnswer, StoreView,
-    TightenResult, has_whole_position_tpsl, opening_on_its_way, places_before_cancel, plan_side,
-    side_ownership_pending, tighten_lacks_full, tighten_settled, tighten_targets,
+    TightenResult, WaitReason, WaitStop, has_whole_position_tpsl, opening_on_its_way,
+    places_before_cancel, plan_side, side_ownership_pending, tighten_lacks_full, tighten_settled,
+    tighten_targets,
 };
 use crate::host::messages::{self, Param, RuntimeMessage};
 use crate::host::owned_record::{AutoStopOwned, merge_auto_stop_owned};
@@ -34,8 +35,7 @@ use crate::reservations::{
 };
 use crate::settings::{AccountPolicy, PlannedStops, resolve_enforced_risk_account};
 use crate::types::{
-    AutoStopOrRefused, Book, Leg, Market, Order, OrderSide, PerSide, Position, PositionMode,
-    PositionSide,
+    AutoStopOrRefused, Book, Leg, Market, Order, OrderSide, PerSide, Position, PositionSide,
 };
 use crate::venues::attached_stop_held_by;
 
@@ -117,14 +117,11 @@ fn live_book(
             .unwrap_or_default(),
         running_cli_algo_entries(&extras.chases, &extras.twaps, symbol, trade.reference_price),
     );
-    let hedged = base
-        .positions
-        .iter()
-        .any(|p| p.position_mode == Some(PositionMode::Hedged));
     let ledger = match &extras.ledger {
         Some(ledger) => absorb_fills(ledger, account, symbol, &proven_legs(trade)),
         None => no_reservations(),
     };
+    let hedged = is_hedged_trade(&trade.positions, symbol, &ledger, trade.account_hedged);
     let ledger = reserve_resting_entries(
         &ledger,
         &base,
@@ -243,6 +240,15 @@ enum Step {
     Retired,
 }
 
+/// A wait answered before, given back by the host.
+#[derive(Deserialize)]
+struct KeptWait {
+    symbol: String,
+    side: PositionSide,
+    reason: WaitReason,
+    stop: WaitStop,
+}
+
 /// An account round: each side's pass with its outstanding write, the first one the host's.
 /// One side's pass in a round, with the write it asks for next.
 struct Queued {
@@ -350,6 +356,7 @@ fn result_of(result: &Wire) -> Res<Option<SendResult>> {
             may_have_taken_effect: result.get("mayHaveTakenEffect").is_true(),
             fields: FailureFields {
                 venue_code: result.maybe("venueCode")?,
+                unprotected: result.get("unprotected").is_true(),
                 ..FailureFields::default()
             },
         }),
@@ -360,7 +367,7 @@ fn result_of(result: &Wire) -> Res<Option<SendResult>> {
 }
 
 /// `venue` names the account's exchange: an Auto SL stop goes out on its trigger source (TEAL-755).
-fn action_wire(action: &Action, venue: &str) -> Wire {
+pub(super) fn action_wire(action: &Action, venue: &str) -> Wire {
     match action {
         Action::Amend {
             order,
@@ -386,6 +393,7 @@ fn action_wire(action: &Action, venue: &str) -> Wire {
             side,
             price,
             amount,
+            replaces,
         } => {
             let mut out = obj([
                 ("kind", Wire::Str("placeStop".into())),
@@ -395,9 +403,14 @@ fn action_wire(action: &Action, venue: &str) -> Wire {
                 ("amount", Wire::Num(*amount)),
                 ("reduceOnly", Wire::Bool(true)),
             ]);
-            if let (Wire::Obj(members), Some(trigger)) = (&mut out, crate::auto_stop_trigger(venue))
+            if let (Wire::Obj(members), Some(trigger)) =
+                (&mut out, crate::auto_stop_trigger(venue, symbol))
             {
                 members.insert("slTriggerType".into(), Wire::of(&trigger));
+            }
+            // else the engine counts the old stop too and refuses this one (TEAL-1122)
+            if let (Wire::Obj(members), Some(old)) = (&mut out, replaces) {
+                members.insert("replacesOrderId".into(), Wire::Str(old.clone()));
             }
             out
         }
@@ -534,10 +547,6 @@ fn event_wire(event: Event) -> Option<Wire> {
 
 /// TS tightenFailedMessage: the venue's reason after the sentence, without its full stop.
 fn tighten_failed(reason: Param) -> RuntimeMessage {
-    let reason = match reason {
-        Param::Text(text) => Param::Text(text.trim_end_matches('.').to_owned()),
-        other => other,
-    };
     messages::auto_tighten_failed(Param::reason(reason))
 }
 
@@ -978,6 +987,84 @@ impl Maintainer {
             });
         }
         Ok(step_wire(step, &venue).to_text())
+    }
+
+    /// Whether the run's outstanding write is a stop placed for the side.
+    fn sending_stop(&self, k: &str) -> bool {
+        match &self.run {
+            Some(Run::Round { round, .. }) => (round.pending.front())
+                .is_some_and(|q| q.k == k && matches!(q.action, Action::PlaceStop { .. })),
+            Some(Run::Tighten(run)) => {
+                let placing = matches!(
+                    run.stage,
+                    Tighten::AwaitFull { .. } | Tighten::Full { placed: true, .. }
+                );
+                run.k == k && placing
+            }
+            None => false,
+        }
+    }
+
+    /// `{account, owner?, lifetime?, view, now, kept?}`: `[{symbol, side, reason, stop}]`, each shown position auto
+    /// stop loss waits on, by [`MaintainerState::side_wait`]. `kept`: earlier answers for sides the position list
+    /// no longer shows but cannot clear. A read, for the host to show; ask at any time.
+    pub fn waits(&self, input: &str) -> Res<String> {
+        let input = Wire::parse(input)?;
+        let account = input.get("account").str()?;
+        let now = input.get("now").num()?;
+        let data = view_of(input.get("view"), &self.state, account, now)?;
+        let remaining = |order: &Order| data.native.get(&order.id).copied();
+        let kept: Vec<KeptWait> = input.maybe("kept")?.unwrap_or_default();
+        let wire = |symbol: &str, side: PositionSide, (reason, stop): (WaitReason, WaitStop)| {
+            obj([
+                ("symbol", Wire::Str(symbol.to_owned())),
+                ("side", Wire::of(&side)),
+                ("reason", Wire::of(&reason)),
+                ("stop", Wire::of(&stop)),
+            ])
+        };
+        let mut seen = BTreeSet::new();
+        let mut waits = Vec::new();
+        for row in &data.positions {
+            let (symbol, side) = (row.position.symbol.as_str(), row.position.side);
+            let (k, _) = keys(&input, account, symbol, side)?;
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            let view = data.store(symbol, &remaining);
+            let wait = self.maintainer.side_wait(
+                &CorePricing,
+                &self.state,
+                account,
+                &k,
+                &view,
+                symbol,
+                side,
+                self.sending_stop(&k),
+                now,
+            );
+            waits.extend(wait.map(|wait| wire(symbol, side, wait)));
+        }
+        for kept in &kept {
+            let (symbol, side) = (kept.symbol.as_str(), kept.side);
+            let (k, _) = keys(&input, account, symbol, side)?;
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            let wait = self.maintainer.kept_wait(
+                &self.state,
+                account,
+                &k,
+                &data.store(symbol, &remaining),
+                symbol,
+                side,
+                (kept.reason, kept.stop),
+                self.sending_stop(&k),
+                now,
+            );
+            waits.extend(wait.map(|wait| wire(symbol, side, wait)));
+        }
+        Ok(Wire::Arr(waits).to_text())
     }
 
     fn round_step(pending: &VecDeque<Queued>) -> Step {
@@ -1441,6 +1528,7 @@ impl Maintainer {
                                 side: stop_side(side),
                                 price,
                                 amount: 0.0,
+                                replaces: None,
                             },
                         );
                     }

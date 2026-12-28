@@ -9,7 +9,8 @@ pub(crate) struct OrderLocks {
     /// caller-wait receipt each carries. Only the fields are kept, so no
     /// whole Command is cloned.
     waiting: Vec<(CommandId, String, bool, Option<u64>)>,
-    uncertain: HashMap<String, u64>,
+    /// Symbols (`""`: every symbol) a fresh order read must still speak for.
+    uncertain: HashMap<String, Mark>,
     /// Exclusive Unknown seals, used only by authoritative single-order proofs.
     #[cfg(feature = "order-command-proofs")]
     uncertain_commands: Vec<(u64, CommandId)>,
@@ -25,6 +26,15 @@ pub(crate) struct OrderLocks {
     repairs: Vec<(u64, Scope)>,
 }
 
+/// Clears on an order read newer than `epoch`.
+#[derive(Clone, Copy)]
+struct Mark {
+    epoch: u64,
+    /// Refuses placements and amends until then. An order a plain cancel found gone only
+    /// needs the read: a cancel cannot have created a duplicate (TEAL-1279).
+    blocks: bool,
+}
+
 struct Scope {
     placing: bool,
     sent: bool,
@@ -38,6 +48,15 @@ struct Scope {
     ids: Vec<String>,
     symbols: Vec<String>,
     all_symbol: Option<String>,
+}
+
+fn seal(marks: &mut HashMap<String, Mark>, symbol: &str, epoch: u64, blocks: bool) {
+    let mark = marks.entry(symbol.to_owned()).or_insert(Mark {
+        epoch,
+        blocks: false,
+    });
+    mark.epoch = epoch;
+    mark.blocks |= blocks;
 }
 
 pub(crate) fn native(id: &str) -> &str {
@@ -121,10 +140,7 @@ fn scope_of(command: &Command, store: &Store) -> Option<(CommandId, Scope)> {
     };
     for id in &mut scope.ids {
         let normalized = native(id);
-        let order = store
-            .order(id)
-            .or_else(|| store.order(normalized))
-            .or_else(|| store.order_by_client_id(id));
+        let order = store.order(id).or_else(|| store.order(normalized));
         if let Some(order) = order {
             scope.symbols.push(order.symbol.clone());
             *id = native(order.parent_id.as_deref().unwrap_or(&order.id)).to_owned();
@@ -237,7 +253,7 @@ impl OrderLocks {
     fn fenced(&self, scope: &Scope) -> bool {
         self.fence_placements
             && mutates(scope)
-            && (scope.unknown_symbol && !self.uncertain.is_empty()
+            && (scope.unknown_symbol && self.uncertain("")
                 || scope.symbols.iter().any(|symbol| self.uncertain(symbol)))
     }
 
@@ -274,7 +290,7 @@ impl OrderLocks {
             #[cfg(feature = "order-command-proofs")]
             {
                 self.uncertain_commands
-                    .retain(|(epoch, _)| self.uncertain.values().any(|held| held == epoch));
+                    .retain(|(epoch, _)| self.uncertain.values().any(|held| held.epoch == *epoch));
                 if exclusive {
                     self.uncertain_commands.push((self.epoch, command));
                 }
@@ -434,7 +450,7 @@ impl OrderLocks {
         {
             self.epoch = self.epoch.saturating_add(1);
             for symbol in &scope.symbols {
-                self.uncertain.insert(symbol.clone(), self.epoch);
+                seal(&mut self.uncertain, symbol, self.epoch, true);
             }
             marked.clone_from(&scope.symbols);
             for (_, symbol, failed, _) in &mut self.waiting {
@@ -472,6 +488,7 @@ impl OrderLocks {
         #[cfg(feature = "repair-mutations")]
         let repairs = &self.repairs;
         let (active, uncertain) = (&self.active, &self.uncertain);
+        let blocks = |symbol: &str| uncertain.get(symbol).is_some_and(|mark| mark.blocks);
         self.waiting
             .extract_if(.., |(_, symbol, ..)| {
                 #[cfg(feature = "repair-mutations")]
@@ -486,9 +503,9 @@ impl OrderLocks {
             })
             .map(|(command, symbol, failed, receipt)| {
                 let failed = failed
-                    || uncertain.contains_key("")
-                    || uncertain.contains_key(&symbol)
-                    || symbol.is_empty() && !uncertain.is_empty();
+                    || blocks("")
+                    || blocks(&symbol)
+                    || symbol.is_empty() && uncertain.values().any(|mark| mark.blocks);
                 (
                     Command::CancelSymbolOrders { command, symbol },
                     failed,
@@ -509,16 +526,12 @@ impl OrderLocks {
                 .find(|(id, scope)| *id == command && scope.placing && scope.sent)
         {
             self.epoch = self.epoch.saturating_add(1);
-            self.uncertain.extend(
-                scope
-                    .symbols
-                    .iter()
-                    .cloned()
-                    .map(|symbol| (symbol, self.epoch)),
-            );
+            for symbol in &scope.symbols {
+                seal(&mut self.uncertain, symbol, self.epoch, true);
+            }
             marked.clone_from(&scope.symbols);
             if scope.symbols.is_empty() {
-                self.uncertain.insert(String::new(), self.epoch);
+                seal(&mut self.uncertain, "", self.epoch, true);
                 marked.push(String::new());
             }
             for (_, symbol, failed, _) in &mut self.waiting {
@@ -532,19 +545,22 @@ impl OrderLocks {
         marked
     }
     /// Fence symbols (`None`: every symbol) until a fresh order read clears
-    /// them through `reconciled`: an absent-order answer proved the order is not
-    /// open, not that it was cancelled.
+    /// them through `reconciled`.
     pub fn fence(&mut self, symbols: Option<&[String]>) {
+        self.mark_uncertain(symbols, true);
+    }
+
+    /// Ask for that same read. An absent-order answer proved the order is not open, not that
+    /// it was cancelled; `blocks` as for `fence`, and a standing fence keeps blocking.
+    pub fn mark_uncertain(&mut self, symbols: Option<&[String]>, blocks: bool) {
         self.epoch = self.epoch.saturating_add(1);
         match symbols {
             Some(symbols) => {
                 for symbol in symbols {
-                    self.uncertain.insert(symbol.clone(), self.epoch);
+                    seal(&mut self.uncertain, symbol, self.epoch, blocks);
                 }
             }
-            None => {
-                self.uncertain.insert(String::new(), self.epoch);
-            }
+            None => seal(&mut self.uncertain, "", self.epoch, blocks),
         }
     }
 
@@ -553,8 +569,8 @@ impl OrderLocks {
     pub fn reconciled_command(&mut self, command: CommandId, symbol: &str, token: u64) {
         if !symbol.is_empty()
             && token != u64::MAX
-            && self.uncertain.get(symbol).is_some_and(|epoch| {
-                *epoch <= token && self.uncertain_commands.contains(&(*epoch, command))
+            && self.uncertain.get(symbol).is_some_and(|mark| {
+                mark.epoch <= token && self.uncertain_commands.contains(&(mark.epoch, command))
             })
         {
             self.uncertain.remove(symbol);
@@ -652,10 +668,12 @@ impl OrderLocks {
         }
     }
 
+    /// Whether an unconfirmed write blocks `symbol` (empty: any symbol).
     pub fn uncertain(&self, symbol: &str) -> bool {
-        self.uncertain.contains_key("")
-            || self.uncertain.contains_key(symbol)
-            || symbol.is_empty() && !self.uncertain.is_empty()
+        let blocks = |symbol: &str| self.uncertain.get(symbol).is_some_and(|mark| mark.blocks);
+        blocks("")
+            || blocks(symbol)
+            || symbol.is_empty() && self.uncertain.values().any(|mark| mark.blocks)
     }
 
     pub fn token(&self) -> u64 {
@@ -669,11 +687,11 @@ impl OrderLocks {
         self.epoch
     }
 
-    /// Each uncertain symbol (`""`: every symbol) with the epoch that sealed it.
+    /// Each symbol awaiting a read (`""`: every symbol) with the epoch that sealed it.
     pub fn uncertain_epochs(&self) -> impl Iterator<Item = (&str, u64)> {
         self.uncertain
             .iter()
-            .map(|(symbol, epoch)| (symbol.as_str(), *epoch))
+            .map(|(symbol, mark)| (symbol.as_str(), mark.epoch))
     }
 
     /// A whole-account read cleared every fence up to `token` but `unproven`
@@ -715,12 +733,12 @@ impl OrderLocks {
             if self
                 .uncertain
                 .get(symbol)
-                .is_some_and(|epoch| *epoch <= token)
+                .is_some_and(|mark| mark.epoch <= token)
             {
                 self.uncertain.remove(symbol);
             }
         } else {
-            self.uncertain.retain(|_, epoch| *epoch > token);
+            self.uncertain.retain(|_, mark| mark.epoch > token);
         }
     }
 }

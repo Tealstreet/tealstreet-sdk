@@ -45,7 +45,13 @@ import { adjust, subtract } from '../../../utils/safe-math';
 import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
-import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
+import {
+  REDUCE_ONLY_LEGS_REFUSAL,
+  refusesReduceOnlyLegs,
+  replacing,
+  spotLimitLegsRefusal,
+  spotLimitWithAttachedLegs,
+} from '../stopEntryLegs';
 import { createAPI } from './binancespot.api';
 import { BinancePrivateWebsocket } from './binancespot.ws-private';
 import { BinancePublicWebsocket } from './binancespot.ws-public';
@@ -504,6 +510,7 @@ export class BinanceSpotExchange extends BaseExchange {
   placeOrder = async (opts: PlaceOrderOpts) => {
     // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
     if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
+    if (spotLimitWithAttachedLegs(opts)) this.rejectPreflight(spotLimitLegsRefusal('Binance'));
     const payloads = this.formatCreateOrder(opts);
     return await this.placeOrderBatch(payloads);
   };
@@ -511,6 +518,7 @@ export class BinanceSpotExchange extends BaseExchange {
   placeOrders = async (orders: PlaceOrderOpts[]) => {
     // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
     if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
+    if (orders.some(spotLimitWithAttachedLegs)) this.rejectPreflight(spotLimitLegsRefusal('Binance'));
     this.assertCallerClientOrderIds(orders);
     const requests = orders.flatMap((o) => this.formatCreateOrder(o));
     return await this.placeOrderBatch(requests);

@@ -5,7 +5,7 @@ import type { ExchangeName, ExchangeOptions, PayloadSigner, RemoteSigner } from 
 import { expect, it, vi } from 'vitest';
 
 import { exchangeMetadata } from '../../exchangeMetadata';
-import { assertBetaAccount, BETA_VENUES, remoteSignerPending } from '../../exchanges/rust/betaVenues';
+import { assertBetaAccount, BETA_VENUES } from '../../exchanges/rust/betaVenues';
 import { deriveRemoteSigningPolicy } from '../../exchanges/rust/construction';
 import rules from '../../exchanges/rust/construction-rules.json';
 import { DelegatedSignerSetup } from '../../exchanges/rust/delegatedSignerSetup';
@@ -272,10 +272,6 @@ const privateRefusal = ({ name, version }: VenueCase, kind: 'remote' | 'payload'
     return kind === 'remote'
       ? `${exchangeMetadata[name].prettyName} isn’t available for server trading yet. Use browser trading for this exchange.`
       : `Server trading for ${exchangeMetadata[name].prettyName} isn’t available in this version`;
-  // Derive enables server signing, but its TS remote-signer adapter cannot sign yet, so
-  // admission refuses a private RemoteSigner (TEAL-492; betaVenues.ts REMOTE_SIGNER_PENDING).
-  if (kind === 'remote' && remoteSignerPending(name))
-    return `${exchangeMetadata[name].prettyName} isn’t available for server trading yet. Use browser trading for this exchange.`;
   if (kind === 'remote') return undefined;
   if (name === 'asterdex' && version === 'v3')
     return 'This signing connection supports AsterDEX V1 but not V3 account keys';
@@ -911,7 +907,7 @@ it.each<ExchangeName>(['apexomni'])('%s disposed public-only setup cannot constr
   expect(Engine).not.toHaveBeenCalled();
 });
 
-it('refuses a private Derive RemoteSigner until its adapter can sign (TEAL-492)', () => {
+it('admits a private Derive RemoteSigner without calling it', () => {
   const { remoteSigner } = unusedSigners();
   const keyed: Partial<ExchangeOptions> = {
     applicationId: '0x2222222222222222222222222222222222222222',
@@ -919,9 +915,7 @@ it('refuses a private Derive RemoteSigner until its adapter can sign (TEAL-492)'
     secret: '',
     remoteSigner,
   };
-  expect(() => assertBetaAccount('derive', keyed)).toThrow(
-    `${exchangeMetadata.derive.prettyName} isn’t available for server trading yet. Use browser trading for this exchange.`,
-  );
+  expect(() => assertBetaAccount('derive', keyed)).not.toThrow();
   // An unused callback on a public account is not custody, so it stays admitted.
   expect(() => assertBetaAccount('derive', { ...keyed, publicDataOnly: true })).not.toThrow();
   expect(remoteSigner.sign).not.toHaveBeenCalled();

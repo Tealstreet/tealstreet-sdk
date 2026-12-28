@@ -1439,7 +1439,6 @@ impl ContextRegistry {
     }
 
     /// Undo a release the host proved never left it. An error leaves the release standing.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn withdraw_release(
         &mut self,
         context: &Context,
@@ -3057,8 +3056,9 @@ impl crate::engine::CoreCx<'_> {
         }
     }
 
-    /// A Satisfied(Cancel) answer is success without a store transition: fence
-    /// the command's symbols and ask the venue for exactly one fresh order read.
+    /// A Satisfied(Cancel) answer is success without a store transition: ask the venue
+    /// for exactly one fresh order read. Only a command that also places or amends stays
+    /// blocked until it: a plain cancel leaves no order to duplicate (TEAL-1279).
     fn fence_absent_orders(&mut self, context: &Context) {
         #[cfg(feature = "order-locks")]
         {
@@ -3066,12 +3066,17 @@ impl crate::engine::CoreCx<'_> {
                 Owner::Command { id, .. } => Some(id),
                 _ => None,
             };
-            let scope =
-                command.and_then(|id| self.io.core.order_locks.reconcile_scope(id).flatten());
-            self.io.core.order_locks.fence(scope.as_deref());
+            let plain = command.is_some_and(|id| {
+                self.io.core.request_contexts.owner_intent(id)
+                    == Some(crate::classify::Intent::Cancel)
+            });
+            let locks = &mut self.io.core.order_locks;
+            let scope = command.and_then(|id| locks.reconcile_scope(id).flatten());
             // A held placing scope would make a read now unable to clear the
-            // fence; finish queues it instead.
-            if !command.is_some_and(|id| self.io.core.order_locks.defer_absent(id)) {
+            // mark; finish queues it instead.
+            let deferred = command.is_some_and(|id| locks.defer_absent(id));
+            locks.mark_uncertain(scope.as_deref(), deferred || !plain);
+            if !deferred {
                 self.io.queue_reconcile(scope, self.now);
             }
         }

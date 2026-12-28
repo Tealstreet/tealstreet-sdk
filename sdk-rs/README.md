@@ -228,6 +228,17 @@ the typed write handoff and consume its single-use binding through
 `Engine::claim_websocket_write` immediately before the physical send. The shared
 write lifecycle reports transport-neutral timeout and unproven-outcome errors.
 
+## Stops with a limit price (TEAL-1178)
+
+A standalone `stop_market` or `take_profit_market` order fires at `triggerPrice` and runs at
+market when `price` agrees with it or is absent. When the two differ it is a stop-limit:
+fire at `triggerPrice`, rest at `price`. An adapter that reads only one of them places a
+different order than the one asked for, so the engine refuses a two-price stop `NotSent`
+before any venue sees it (`PlaceOrderOpts::stop_limit_refusal`) unless the venue declares
+`Venue::places_stop_limits` and formats `PlaceOrderOpts::stop_limit_price`. OKX, Phemex
+perpetuals and Bitget futures do. They need a size (a whole-position stop runs at market only,
+OKX 51330) and good-till-cancelled.
+
 ## Journal-only Unknown telemetry
 
 Sometimes only the write journal makes a command Unknown: a released, answered
@@ -699,6 +710,16 @@ same command ID. The caller still hears one terminal, with every order's result 
 
 Only a venue that refuses with `notSent` before anything went out may turn it on: a part refused
 that way is tried again order by order. Bybit and Derive have it.
+
+## Stop sizes that round to zero (TEAL-1165)
+
+Many venues read a stop or take profit of size 0 as the whole position. The engine
+(`engine/src/order_minimum.rs`) therefore refuses a command `notSent`, before any venue
+sees it, when a stop, take profit or trailing stop has a non-zero size that rounds to 0,
+or when any row's size is negative or not finite. One such row refuses its whole batch.
+An explicit 0 still means the whole position, and `close: true` rows are exempt because
+their amount is not the size sent. Other rows below the venue minimum keep the older rule:
+a batch with any sendable row goes to the venue.
 
 ## Independent cascade cleanup (TEAL-362)
 

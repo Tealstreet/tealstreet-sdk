@@ -579,6 +579,12 @@ orders, 150 at 0.044 and 150 at 0.046 (BTCUSD inverse alike). A resting entry ge
 only on fill, and a fill's leg is a Partial position stop, so later edits take the Partial
 stop path (`plan_partial_stop_amend`; TEAL-159).
 
+A trigger entry carrying a stop is listed with `stopOrderType: Stop` and the leg's own `tpslMode`
+(live 2026-12-27, TEAL-1286). `map_order` keeps it an opening `Conditional` with the stop as its
+leg; only a closing row's `tpslMode` marks a position TP/SL. Its fill creates a `PartialStopLoss`
+for the filled size, and a part-filled limit entry has one for the filled part. The position's own
+`stopLoss` stays empty. HyroTrader's rows were not measured and keep their earlier reading.
+
 Spot keeps its own attached-leg fields, and HyroTrader keeps first-and-remainder Full legs:
 the Hyro simulator ignores `tpslMode` and still replaced the first stop with a 300 one at 0.046.
 

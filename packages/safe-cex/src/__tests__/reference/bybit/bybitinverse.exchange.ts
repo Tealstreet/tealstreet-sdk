@@ -80,7 +80,7 @@ import { inverseUnrealizedPnlInQuote } from '../inverseUnrealizedPnl';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, stopEntryLegsRefusal } from '../stopEntryLegs';
 import { createAPI } from './bybit.api';
 import { mapBybitClosedPnl } from './bybit.closed-pnl';
-import { bybitDropsStopEntryLegs, bybitStopScopes } from './bybit.exchange';
+import { bybitDropsStopEntryLegs, bybitStopScopes, isBybitTriggerEntry } from './bybit.exchange';
 import { normalizeBybitExecutionTimestampMs, normalizeBybitExecutionTimestampSeconds } from './bybit.execution-time';
 import { bybitFeeOverlay } from './bybit.fee-overlay';
 import { fetchBybitIncomeHistory, fetchBybitIncomeHistoryRange } from './bybit.income';
@@ -2636,7 +2636,7 @@ export class BybitInverseExchange extends BaseExchange {
     const reduceOnly = v(o, 'reduceOnly') === true || v(o, 'reduceOnly') === 'true';
     const closeOnTrigger = v(o, 'closeOnTrigger') === true || v(o, 'closeOnTrigger') === 'true';
     const tpslMode = v(o, 'tpslMode');
-    const isPositionTpslMode = isBybitPositionTpslMode(tpslMode);
+    const isPositionTpslMode = isBybitPositionTpslMode(tpslMode) && !isBybitTriggerEntry(o);
     const createTypeOrderType = isPositionTpslMode
       ? POSITION_TPSL_ORDER_TYPE_FROM_CREATE_TYPE[v(o, 'createType')]
       : undefined;

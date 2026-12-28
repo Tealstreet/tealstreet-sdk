@@ -475,6 +475,10 @@ fn apply(book: &mut Book, d: Depth) {
     }
 }
 impl Venue for PhemexPerpetuals {
+    fn places_stop_limits(&self) -> bool {
+        true
+    }
+
     /// Every working order a snapshot or frame row cannot read is told (TEAL-935).
     fn reports_unreadable_orders() -> bool {
         true
@@ -952,6 +956,13 @@ impl Venue for PhemexPerpetuals {
             self.planned_trade_response(cx, read, r);
             return;
         }
+        let p = match p {
+            Pending::Account(read) if account::no_wallet(&r) => {
+                self.account_read_no_wallet(cx, read);
+                return;
+            }
+            p => p,
+        };
         if matches!(p, Pending::Account(_)) {
             self.account.read_error = account::read_refusal(&r);
         }
@@ -1098,7 +1109,6 @@ impl Venue for PhemexPerpetuals {
             }
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
     fn on_release_withdrawn(&mut self, request: safe_cex_engine::RequestId, pending: &mut Pending) {
         if let Pending::PlannedTrade(read) = pending {
             self.trade_release_withdrawn(request, &mut read.native);
@@ -1164,6 +1174,13 @@ impl Venue for PhemexPerpetuals {
         response: Response<'_>,
     ) {
         self.settle_retired_trading(cx);
+        let pending = match pending {
+            Pending::Account(read) if account::no_wallet(&response) => {
+                self.account_read_no_wallet(cx, read);
+                return;
+            }
+            pending => pending,
+        };
         if matches!(pending, Pending::Account(_)) {
             self.account.read_error = account::read_refusal(&response);
         }

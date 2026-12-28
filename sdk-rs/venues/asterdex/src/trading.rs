@@ -5,6 +5,7 @@ use crate::account::{V1_ROUTE_RETIRED, venue_error};
 use crate::request::NONCE_REJECTED;
 use crate::sign::{Query, Version};
 use crate::{AsterDex, Options, Pending};
+use safe_cex_engine::builder_fee::BuilderFee;
 use safe_cex_engine::classify::{
     CodeTable, Intent, Key, Native, NativeCode, Row, Verdict, WriteFact,
 };
@@ -549,18 +550,21 @@ fn builder(options: &Options) -> Result<Option<Builder>, String> {
     if options.skip_builder_fee {
         return Ok(None);
     }
-    let maker = fee_rate(
-        options
-            .builder_fee_rate_maker
-            .as_deref()
-            .unwrap_or("0.0001"),
-    )?;
-    let taker = fee_rate(
-        options
-            .builder_fee_rate_taker
-            .as_deref()
-            .unwrap_or("0.0001"),
-    )?;
+    let (maker, taker) = match options.builder_fee {
+        BuilderFee::Unknown => return Ok(None),
+        BuilderFee::Rate(rate) => {
+            // A hundredth of a basis point is 1e-6 of notional.
+            let rate = fee_rate(&format!("0.{rate:06}"))?;
+            (rate.clone(), rate)
+        }
+        BuilderFee::Standard => {
+            let configured = |rate: &Option<String>| fee_rate(rate.as_deref().unwrap_or("0.0001"));
+            (
+                configured(&options.builder_fee_rate_maker)?,
+                configured(&options.builder_fee_rate_taker)?,
+            )
+        }
+    };
     if maker == "0" && taker == "0" {
         return Ok(None);
     }

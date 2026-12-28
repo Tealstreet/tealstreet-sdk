@@ -104,6 +104,7 @@ pub fn read_enforced_risk_budget(
             let candidate = Candidate {
                 side: entry_side_of(side),
                 legs: vec![leg],
+                own_stop: false,
                 reduce_only: None,
                 closes_position: None,
                 position_side: Some(side),

@@ -160,6 +160,65 @@ async fn dedicated_actions_coexist_with_partial_activation_on_the_same_session()
         .await;
 }
 
+/// A hand-placed order, edit or cancel already sent when the server stops.
+#[tokio::test]
+async fn a_shutdown_reports_the_real_result_of_a_write_already_sent() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let resting = json!({"id":"resting-order","symbol":"BTCUSDT"});
+            for (kind, payload) in [
+                ("place", Value::Null),
+                (
+                    "amend",
+                    json!({"kind":"amend","order":resting,"update":{"price":51000}}),
+                ),
+                ("cancel", json!({"kind":"cancel","order":resting})),
+            ] {
+                let registry = crate::accounts::tests::registry();
+                let tape = Tape {
+                    hold: true,
+                    ..Tape::default()
+                };
+                let account =
+                    delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
+                account.running.attach(registry.user_drains.get("A"));
+                let (mut session, mut sent) = joined(registry.clone(), "A", account.clone()).await;
+                if kind == "place" {
+                    call(&mut session, "place", "placeOrder", json!([placement()])).await;
+                } else {
+                    action(&mut session, payload, 1, false).await;
+                }
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while tape.writes.lock().unwrap().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the write reaches the venue");
+                registry.start_drain();
+                assert!(
+                    session.drain_close().is_none(),
+                    "{kind}: the socket stays for its answer"
+                );
+                shut_down(&registry, &account).await;
+                if kind == "place" {
+                    tape.finish_placed();
+                    let placed = reply(&mut sent, "place").await;
+                    assert_eq!(placed["success"], true, "{placed}");
+                    assert_eq!(placed["result"], json!(["native-one"]));
+                } else {
+                    tape.finish_resting();
+                    let result = action_frame(&mut sent, "order.actionOutcome").await;
+                    assert_eq!(result["d"]["outcome"], "applied", "{kind}: {result}");
+                }
+                assert!(session.drain_close().is_some(), "{kind}: then it moves");
+                assert_eq!(tape.writes.lock().unwrap().len(), 1, "{kind}");
+                session.close();
+            }
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn action_frames_use_real_native_amend_cancel_cancel_all_and_nuke_paths() {
     tokio::task::LocalSet::new().run_until(async {
@@ -1525,6 +1584,7 @@ async fn full_write_leverage_fanout_cannot_refuse_after_another_leg_completed() 
             )
             .unwrap(),
             stages: crate::audit::Stages::default(),
+            sent: None,
         }),
         whole_orders: None,
     };

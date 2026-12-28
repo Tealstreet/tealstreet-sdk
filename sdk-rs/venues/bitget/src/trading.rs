@@ -6,7 +6,6 @@ use safe_cex_engine::Level;
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Row, Verdict, WriteFact,
 };
-use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
     MarginType, Market, Order, OrderExtra, OrderIdentityKind, OrderIdentityReceipt, OrderSide,
     OrderStatus, OrderType, PlaceOrderOpts, PositionMode, PositionSide, StopTriggerType,
@@ -831,7 +830,9 @@ impl BitgetFutures {
                     .market(&o.symbol)
                     .ok_or_else(|| format!("Market {} not found", o.symbol))?;
                 if o.kind == OrderType::Conditional
-                    || (o.trigger_price.is_some() && !o.redundant_protective_trigger())
+                    || (o.trigger_price.is_some()
+                        && !o.redundant_protective_trigger()
+                        && o.stop_limit_price().is_none())
                 {
                     return Err("Bitget conditional orders are unsupported".into());
                 }
@@ -839,10 +840,12 @@ impl BitgetFutures {
                     return Err("invalid Bitget order amount".into());
                 }
                 if o.kind != OrderType::Market
-                    && !o.price.is_some_and(|v| {
-                        v.is_finite()
-                            && num::adjust(v, market.precision.price).is_finite()
-                            && num::adjust(v, market.precision.price) > 0.0
+                    && ![o.price, o.stop_trigger()].into_iter().all(|v| {
+                        v.is_some_and(|v| {
+                            v.is_finite()
+                                && num::adjust(v, market.precision.price).is_finite()
+                                && num::adjust(v, market.precision.price) > 0.0
+                        })
                     })
                 {
                     return Err("Bitget order requires a positive price".into());
@@ -863,6 +866,7 @@ impl BitgetFutures {
                             .all(|b| b.is_ascii_alphanumeric() || b".:/_-".contains(&b))
                         || !ids.insert(id)
                         || o.kind == OrderType::TrailingStopLoss
+                        || o.stop_limit_price().is_some()
                         || o.take_profit.is_some()
                         || o.stop_loss.is_some()
                         || (!standalone_stop
@@ -1012,7 +1016,6 @@ impl BitgetFutures {
             if let Err(error) = self.plan_job(cx, job) {
                 return Step::Fail(error.outcome(Outcome::NotSent));
             }
-            self.warn_stop_downgrade(cx, job);
             job.planned = true;
         }
         match job.calls.pop_front() {
@@ -2291,70 +2294,6 @@ impl BitgetFutures {
         Ok(())
     }
 
-    fn warn_stop_downgrade(&self, cx: &mut Cx<'_, Pending>, job: &Job) {
-        let orders = match &job.intent {
-            Command::PlaceOrders { orders, .. } => orders.clone(),
-            Command::AmendOrder { amount, .. } => job
-                .original
-                .as_ref()
-                .map(|order| {
-                    let mut opts = place_opts(order);
-                    opts.amount = amount.unwrap_or(order.amount);
-                    vec![opts]
-                })
-                .unwrap_or_default(),
-            _ => vec![],
-        };
-        for order in orders {
-            if order.amount <= 0.0
-                || !matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
-            {
-                continue;
-            }
-            let no_sized_plan = self
-                .plan_size(cx, &order)
-                .is_ok_and(|(_, size)| size <= 0.0);
-            let uta_fallback_size = cx
-                .store
-                .positions()
-                .iter()
-                .find(|position| {
-                    position.symbol == order.symbol
-                        && (!cx.store.hedged() || position.side == protected_position(order.side))
-                        && position.contracts > 0.0
-                })
-                .map_or(0.0, |position| {
-                    cx.store.market(&order.symbol).map_or(0.0, |market| {
-                        num::adjust(position.contracts, market.precision.amount)
-                    })
-                });
-            let downgraded = no_sized_plan
-                && (!self.account.uta || uta_fallback_size <= 0.0)
-                && job.calls.iter().any(|call| {
-                    call.payload.symbol.as_deref() == Some(order.symbol.as_str())
-                        && (matches!(
-                            call.payload.plan_type.as_deref(),
-                            Some("pos_loss" | "pos_profit")
-                        ) || call.payload.tpsl_mode == Some("full"))
-                });
-            if downgraded {
-                let positions = cx
-                    .store
-                    .positions()
-                    .iter()
-                    .filter(|position| position.symbol == order.symbol)
-                    .map(|position| format!("{:?}:{}", position.side, position.contracts))
-                    .collect::<Vec<_>>()
-                    .join_with(", ");
-                cx.notice(Level::Warn, code::COMMAND_UNSUPPORTED, format!(
-                    "Sized {} stop became a full-position stop: no open {:?} position to size requested {} against, positions seen [{}]",
-                    order.symbol, protected_position(order.side), order.amount,
-                    if positions.is_empty() { "none" } else { &positions },
-                ));
-            }
-        }
-    }
-
     /// Bitget's refusal of a close beyond the position's unlocked size, worded
     /// as the action it needs. `client` names the refused order; without it only
     /// a batch whose closes share one side names that side.
@@ -2465,6 +2404,13 @@ impl BitgetFutures {
         // Recheck the detected route after queued work or an account-mode change.
         for order in orders {
             self.tpsl_trigger_selection(order)?;
+            // Refuses the whole command: an entry must not go out without its stop.
+            if matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit) {
+                let m = cx.store.market(&order.symbol).ok_or("unknown market")?;
+                if let Some(refusal) = stop_below_lot(m, order.amount) {
+                    return Ok((vec![], Some(refusal)));
+                }
+            }
         }
         let mut calls = vec![];
         let mut groups: Vec<(String, Vec<Payload>)> = vec![];
@@ -2476,16 +2422,7 @@ impl BitgetFutures {
             // refused visibly while the rest of the batch is sent. Explicit caller
             // ids were rejected in preflight because a dropped row cannot honor them.
             if total <= 0.0 {
-                below_lot.get_or_insert_with(|| {
-                    VenueError::new(format!(
-                        "Order size {} {base} is below Bitget's smallest order step of {} {base}.",
-                        num::format(o.amount),
-                        num::format(m.precision.amount),
-                        base = m.base,
-                    ))
-                    .kind(ErrorKind::InvalidInput)
-                    .outcome(Outcome::NotSent)
-                });
+                below_lot.get_or_insert_with(|| below_lot_refusal(m, o.amount));
                 continue;
             }
             let cap = self
@@ -2674,9 +2611,17 @@ impl BitgetFutures {
         } else {
             0.0
         };
+        // Only a typed 0 means the whole position.
+        if let Some(refusal) = stop_below_lot(m, o.amount) {
+            return Err(refusal.message);
+        }
         let requested = num::adjust(o.amount, m.precision.amount);
-        let size = if o.amount == 0.0 || capacity < m.precision.amount {
+        // No position seen yet keeps the typed size: an entry sent just before can fill first, and a
+        // whole-position stop would then close all of it. Bitget refuses either while flat (31008).
+        let size = if o.amount == 0.0 {
             0.0
+        } else if capacity < m.precision.amount {
+            requested
         } else {
             requested.min(capacity)
         };
@@ -2698,7 +2643,8 @@ impl BitgetFutures {
         let mut p = self.classic(cx, &o.symbol)?;
         p.client_oid = Some(o.client_order_id.clone().map_or_else(|| mint(cx), Ok)?);
         p.reduce_only = (!cx.store.hedged()).then_some("YES");
-        p.trigger_price = o.price.map(|v| number(v, m.precision.price));
+        p.trigger_price = o.stop_trigger().map(|v| number(v, m.precision.price));
+        p.execute_price = o.stop_limit_price().map(|v| number(v, m.precision.price));
         p.trigger_type = Some(trigger(if o.kind == OrderType::TakeProfit {
             o.tp_trigger_type.or(o.trigger_type)
         } else {
@@ -2724,6 +2670,9 @@ impl BitgetFutures {
             p.callback_ratio = Some(num::format(ratio));
         } else {
             let (plan, size) = self.plan_size(cx, o)?;
+            if size == 0.0 && o.stop_limit_price().is_some() {
+                return Err(stop_limit_size_unknown());
+            }
             p.plan_type = Some(plan);
             p.size = (size > 0.0).then(|| num::format(size));
             p.hold_side = Some(if cx.store.hedged() {
@@ -2952,6 +2901,9 @@ impl BitgetFutures {
         }
         let m = cx.store.market(&o.symbol).ok_or("unknown market")?;
         let (_, mut size) = self.plan_size(cx, o)?;
+        if size == 0.0 && o.stop_limit_price().is_some() {
+            return Err(stop_limit_size_unknown());
+        }
         if size == 0.0 {
             size = cx
                 .store
@@ -2987,14 +2939,19 @@ impl BitgetFutures {
             .then(|| margin_text(MarginType::Isolated)),
             ..Payload::default()
         };
+        let trigger = o.stop_trigger().map(|v| number(v, m.precision.price));
+        let limit = o.stop_limit_price().map(|v| number(v, m.precision.price));
+        let execution = Some(if limit.is_some() { "limit" } else { "market" });
         if o.kind == OrderType::TakeProfit {
-            p.take_profit = o.price.map(|v| number(v, m.precision.price));
+            p.take_profit = trigger;
             p.tp_trigger_by = Some(uta_trigger(o.tp_trigger_type.or(o.trigger_type)));
-            p.tp_order_type = Some("market");
+            p.tp_order_type = execution;
+            p.tp_limit_price = limit;
         } else {
-            p.stop_loss = o.price.map(|v| number(v, m.precision.price));
+            p.stop_loss = trigger;
             p.sl_trigger_by = Some(uta_trigger(o.sl_trigger_type.or(o.trigger_type)));
-            p.sl_order_type = Some("market");
+            p.sl_order_type = execution;
+            p.sl_limit_price = limit;
         }
         Ok(diagnostic_payload(o, p))
     }
@@ -4222,9 +4179,10 @@ impl BitgetFutures {
                 .iter()
                 .filter(|item| item.code.0 == Some(24056.0))
                 .filter_map(|item| match &item.order_id {
-                    Some(FailureId::Text(id)) if !job.settled_if_absent.contains(id) => Some(id),
+                    Some(FailureId::Text(id)) => Some(id),
                     _ => None,
                 })
+                .filter(|id| !job.settled_if_absent.contains(*id))
                 .collect();
             for id in swept {
                 let target = Target {
@@ -5802,6 +5760,21 @@ pub(crate) fn is_whole_tag(client: &str) -> bool {
 fn whole_slot(payload: &Payload) -> Option<(String, &'static str)> {
     Some((payload.symbol.clone()?, payload.pos_side?))
 }
+fn below_lot_refusal(m: &Market, amount: f64) -> VenueError {
+    VenueError::new(format!(
+        "Order size {} {base} is below Bitget's smallest order step of {} {base}.",
+        num::format(amount),
+        num::format(m.precision.amount),
+        base = m.base,
+    ))
+    .kind(ErrorKind::InvalidInput)
+    .outcome(Outcome::NotSent)
+}
+/// A typed stop size that rounds to 0, which Bitget would read as the whole position.
+fn stop_below_lot(m: &Market, amount: f64) -> Option<VenueError> {
+    (amount != 0.0 && num::adjust(amount, m.precision.amount) == 0.0)
+        .then(|| below_lot_refusal(m, amount))
+}
 /// Only the caller's mark asks for one. Without it, or under Auto SL's own ID, an amount of 0
 /// keeps the size held now: an unmarked stop may be Auto SL's, which must stay a separate order.
 fn whole_position(o: &PlaceOrderOpts) -> bool {
@@ -6128,6 +6101,12 @@ fn native_code<'a>(reply: Option<&'a Reply<'a>>, status: u16) -> Option<Native<'
         code: NativeCode::Int(code as i64),
         message: &reply.msg,
     })
+}
+
+/// Without a seen position Bitget's plan becomes a whole-position one, which only runs at market.
+fn stop_limit_size_unknown() -> String {
+    "Bitget’s position for this stop hasn’t loaded, so its size can’t be checked. Try again shortly."
+        .into()
 }
 
 fn resized(sources: &[Order], updated: &[Order]) -> bool {
