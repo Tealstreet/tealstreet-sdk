@@ -582,13 +582,21 @@ fn legacy_equal_lots_normalize_to_thousandth_step() {
 #[test]
 fn split_native_unknown_reports_first_middle_and_last_lots() {
     for index in [0, 1, 3] {
-        assert_split_unknown(index, json!({"code":10500,"msg":"internal","data":null}));
+        assert_split_unknown(
+            index,
+            json!({"code":10500,"msg":"internal","data":null}),
+            "Phemex 10500 internal",
+        );
     }
 }
 
 #[test]
 fn split_malformed_ack_reports_unknown_with_same_contract() {
-    assert_split_unknown(1, json!({"code":0,"data":null}));
+    assert_split_unknown(
+        1,
+        json!({"code":0,"data":null}),
+        "Phemex missing create result",
+    );
 }
 
 #[test]
@@ -725,10 +733,13 @@ fn split_definite_refusal_then_unknown_still_stops_suffix() {
     assert!(writes(&actions).is_empty());
     let error = failure(&actions);
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-    assert!(safe_cex_engine::error::carries_guidance(
-        &error.message,
-        "We couldn’t confirm this change. Check your open orders before trying again."
-    ));
+    assert_eq!(
+        safe_cex_engine::test_support::named_cause(
+            &error.message,
+            safe_cex_engine::UNKNOWN_OUTCOME_TEXT
+        ),
+        "Phemex 10500 internal"
+    );
     let rows = error.elements.as_ref().unwrap();
     assert!(matches!(
         rows[0].result,
@@ -743,7 +754,7 @@ fn split_definite_refusal_then_unknown_still_stops_suffix() {
     assert_eq!(actions.iter().filter(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown")).count(), 1);
 }
 
-fn assert_split_unknown(unknown: usize, body: Value) {
+fn assert_split_unknown(unknown: usize, body: Value, cause: &str) {
     use safe_cex_engine::write_plan::ElementResult;
     const GUIDANCE: &str =
         "We couldn’t confirm this change. Check your open orders before trying again.";
@@ -783,10 +794,10 @@ fn assert_split_unknown(unknown: usize, body: Value) {
     assert!(writes(&actions).is_empty(), "no suffix after Unknown");
     let error = failure(&actions);
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-    assert!(safe_cex_engine::error::carries_guidance(
-        &error.message,
-        GUIDANCE
-    ));
+    assert_eq!(
+        safe_cex_engine::test_support::named_cause(&error.message, GUIDANCE),
+        cause
+    );
     assert_eq!(
         error
             .partial
@@ -817,7 +828,7 @@ fn assert_split_unknown(unknown: usize, body: Value) {
             );
         } else if index == unknown {
             assert!(
-                matches!(&row.result, ElementResult::Unknown { error } if safe_cex_engine::error::carries_guidance(&error.message, GUIDANCE) && error.outcome == Some(safe_cex_engine::Outcome::Unknown))
+                matches!(&row.result, ElementResult::Unknown { error } if safe_cex_engine::test_support::named_cause(&error.message, GUIDANCE) == cause && error.outcome == Some(safe_cex_engine::Outcome::Unknown))
             );
         } else {
             assert_eq!(row.result, ElementResult::NotSent { error: None });
@@ -835,10 +846,10 @@ fn assert_split_unknown(unknown: usize, body: Value) {
         .collect();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].level, safe_cex_engine::Level::Warn);
-    assert!(safe_cex_engine::error::carries_guidance(
-        &events[0].message,
-        GUIDANCE
-    ));
+    assert_eq!(
+        safe_cex_engine::test_support::named_cause(&events[0].message, GUIDANCE),
+        cause
+    );
     assert!(
         events[0]
             .fields

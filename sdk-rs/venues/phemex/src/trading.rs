@@ -2715,7 +2715,7 @@ impl PhemexPerpetuals {
                     }
                 }
                 // The shown text replaces this one, so the code has to travel by itself.
-                unproven_code = (!resolved).then_some(code);
+                unproven_code = (!resolved).then(|| (code, env.msg.clone()));
                 return Err(format!("Phemex {} {}", code, env.msg));
             }
             match &request.call {
@@ -2965,9 +2965,9 @@ impl PhemexPerpetuals {
                             })
                         })
                         .or_else(|| {
-                            unproven_code.map(|code| Native {
-                                code: NativeCode::Int(code),
-                                message: "",
+                            unproven_code.as_ref().map(|(code, message)| Native {
+                                code: NativeCode::Int(*code),
+                                message,
                             })
                         });
                     let fact = match cx.classify_write(

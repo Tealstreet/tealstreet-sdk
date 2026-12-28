@@ -69,7 +69,13 @@ fn unknown_hook_frame_fed_unknowns_emit_once_and_refusal_emits_zero() {
             .collect();
         assert_eq!(events.len(), usize::from(mode != 3), "mode {mode}");
         if let Some(event) = events.first() {
-            unknown_fields::assert_event(event, 77, request.id.0, status);
+            unknown_fields::assert_event(
+                event,
+                77,
+                request.id.0,
+                status,
+                ["unlisted (100)", "", "unlisted (100)"][mode],
+            );
         }
         assert!(
             requests(&actions).is_empty(),

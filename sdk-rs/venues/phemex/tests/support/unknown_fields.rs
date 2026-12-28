@@ -4,12 +4,18 @@ fn decimal(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-pub fn assert_event(event: &LogEvent, command: u32, request: u64, status: Option<u16>) {
+pub fn assert_event(
+    event: &LogEvent,
+    command: u32,
+    request: u64,
+    status: Option<u16>,
+    cause: &str,
+) {
     assert_eq!(event.code, "order.outcome_unknown");
-    assert!(safe_cex_engine::error::carries_guidance(
-        &event.message,
-        UNKNOWN_OUTCOME_TEXT
-    ));
+    assert_eq!(
+        safe_cex_engine::test_support::named_cause(&event.message, UNKNOWN_OUTCOME_TEXT),
+        cause
+    );
     assert_eq!(event.level, Level::Warn);
     let allowed = [
         "command",

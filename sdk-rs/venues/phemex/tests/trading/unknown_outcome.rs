@@ -30,7 +30,7 @@ fn unknown_hook_engine_seals_once_without_resending() {
         assert!(writes(&actions).is_empty());
         let diagnostics = events(&actions);
         assert_eq!(diagnostics.len(), 1, "HTTP {status}");
-        unknown_fields::assert_event(diagnostics[0], 77, request.id.0, Some(status));
+        unknown_fields::assert_event(diagnostics[0], 77, request.id.0, Some(status), "");
         let late = raw_status(&mut e, &request, status);
         assert!(events(&late).is_empty());
         assert!(writes(&late).is_empty());
@@ -63,7 +63,17 @@ fn unknown_hook_native_decode_emits_once_and_refusal_emits_zero() {
         assert_eq!(diagnostics.len(), usize::from(unknown), "{body}");
         if unknown {
             assert_eq!(failure(&actions).outcome, Some(Outcome::Unknown));
-            unknown_fields::assert_event(diagnostics[0], 77, request.id.0, Some(200));
+            unknown_fields::assert_event(
+                diagnostics[0],
+                77,
+                request.id.0,
+                Some(200),
+                if body == "malformed" {
+                    ""
+                } else {
+                    "unlisted (100)"
+                },
+            );
         } else {
             assert_eq!(failure(&actions).outcome, Some(Outcome::Rejected));
         }
@@ -95,7 +105,7 @@ fn unknown_hook_transport_omits_status_and_never_projects_failure_text() {
     let actions: Vec<_> = e.drain_actions().collect();
     let diagnostics = events(&actions);
     assert_eq!(diagnostics.len(), 1);
-    unknown_fields::assert_event(diagnostics[0], 77, request.id.0, None);
+    unknown_fields::assert_event(diagnostics[0], 77, request.id.0, None, "");
     assert!(writes(&actions).is_empty());
 }
 
@@ -145,6 +155,7 @@ fn unknown_hook_projection_matches_nx_bounds_and_caps() {
             u32::MAX,
             u64::MAX,
             status.filter(|s| (100..=599).contains(s)),
+            "",
         );
         for key in ["placedOrderIds", "unknownIndices"] {
             let value = event
@@ -185,7 +196,7 @@ fn unknown_hook_projection_matches_nx_bounds_and_caps() {
         status: None,
         error: &error,
     });
-    unknown_fields::assert_event(&event, 77, 1, None);
+    unknown_fields::assert_event(&event, 77, 1, None, "");
     assert_eq!(
         event
             .fields
@@ -205,7 +216,7 @@ fn unknown_hook_projection_matches_nx_bounds_and_caps() {
         status: None,
         error: &error,
     });
-    unknown_fields::assert_event(&event, 77, 0, None);
+    unknown_fields::assert_event(&event, 77, 0, None, "");
     let ids = event
         .fields
         .iter()
@@ -281,7 +292,17 @@ fn unknown_hook_retains_native_prefix_for_engine_and_decoded_unknowns() {
         );
         let diagnostics = events(&actions);
         assert_eq!(diagnostics.len(), 1);
-        unknown_fields::assert_event(diagnostics[0], 77, second.id.0, Some(status));
+        unknown_fields::assert_event(
+            diagnostics[0],
+            77,
+            second.id.0,
+            Some(status),
+            if status == 200 {
+                "Phemex’s reply couldn’t be read"
+            } else {
+                ""
+            },
+        );
         assert_eq!(
             diagnostics[0]
                 .fields
