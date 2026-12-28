@@ -95,10 +95,13 @@ const CAPABILITY_ENUMS = [
   ['leverageQuery', ['settings', 'onRead', 'onMetadata', 'onReadAndMetadata']],
   ['maxLeverage', ['market', 'query', 'rails', 'unsupported']],
   ['quantityUnits', QUANTITY_UNITS],
-  ['positionHistory', ['unsupported', 'fillsAccount', 'fillsSymbol', 'bybit', 'okx', 'blofin', 'wooOrders', 'bitunix']],
+  ['positionHistory', ['unsupported', 'fillsAccount', 'fillsSymbol', 'bybit', 'okx', 'blofin', 'wooOrders', 'bitunix', 'bybitLifecycles']],
   ['closedPositionFormat', ['unsupported', 'bybit', 'okx', 'blofin', 'bitunix']],
   ['fillHistoryTime', ['asProvided', 'secondsOrMilliseconds', 'nonnegativeSecondsOrMilliseconds']],
 ];
+// These only choose a history reader, so a newer engine's value reads as `unsupported`:
+// refusing it kept the whole account from loading. Any other unknown value is refused.
+const HISTORY_READERS = new Set(['positionHistory', 'closedPositionFormat']);
 // CAPABILITIES' optional third word: the option record, absent from older engines.
 const OPTION_FLAGS = ['chain', 'ivOrders', 'marketOrders', 'triggerOrders', 'restingReduceOnly', 'nativeAmend'];
 const OPTION_TIME_IN_FORCE = ['GoodTillCancel', 'ImmediateOrCancel', 'FillOrKill', 'PostOnly'];
@@ -1210,7 +1213,7 @@ export class Frame {
       if (name !== null) record[name] = ((flags >>> bit) & 1) === 1;
     });
     CAPABILITY_ENUMS.forEach(([name, values], field) => {
-      const value = values[(enums >>> (field * 4)) & 0xf];
+      const value = values[(enums >>> (field * 4)) & 0xf] ?? (HISTORY_READERS.has(name) ? 'unsupported' : undefined);
       if (value === undefined) throw new Error(`unknown capability ${name}`);
       record[name] = value;
     });

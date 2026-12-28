@@ -122,6 +122,8 @@ export interface HttpPacket {
   /** Native admission hint; never sent as an HTTP header or payload field. */
   readClass?: 'normal' | 'critical' | 'reconciliation' | 'bulk';
   signal?: AbortSignal;
+  /** Once sent, only `signal` ends the request: its owner keeps the time limit. */
+  endsBySignal?: boolean;
   /** Host-only observation; never serialized or used for admission authority. */
   onPreparationStage?(stage: HttpPreparationStage, route?: 'direct' | 'proxy' | 'tunnel'): void;
   /** Diagnostic-only observation after invoking fetch; never grants admission. */
@@ -163,6 +165,8 @@ export interface Transport {
   /** Upgrade headers must be supported without dropping authentication. */
   webSocketHeaders?: boolean;
   now(): number;
+  /** A write is going out: until the returned call, `now` leaves out any time the page does not run. */
+  awaitAnswer?(): () => void;
   connect(
     url: string,
     handlers: { binary?: boolean; onBinary?(data: Uint8Array): void; context?: { feed: string; recover: boolean; rejectRoute?: boolean }; channel?: 'public' | 'private' | 'business'; publicTopics?: boolean; headers?: Record<string, string>; onOpen(): void; onMessage(text: string): void; onClose(code?: number): void; onRouteExhausted?(): void },
@@ -505,6 +509,11 @@ export interface CommandOptions {
    * Checked at command-owned managed HTTP continuations/handoffs until native terminal, even after caller timeout.
    * Requires native httpCommandOwner metadata. */
   assertCurrent?(): void;
+  /** Synchronously return undefined, or throw to keep a request of this command from being sent; the
+   * command then fails NotSent with that error's message and kind. Asked before each request until the
+   * command's first write has gone out, and never of an answer: a command that has begun must finish.
+   * Requires native httpCommandOwner metadata. */
+  beforeSend?(): void;
   /** Override the host deadline for this call only; same bounds as commandTimeoutMs.
    * The effective wait also enters the engine as receipt metadata; never the venue. */
   timeoutMs?: number;
