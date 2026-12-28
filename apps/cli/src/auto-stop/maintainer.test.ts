@@ -2839,6 +2839,12 @@ describe('Auto SL waits shown in the CLI', () => {
     loaded.positions = false;
     await run(60_000);
     expect(info).not.toHaveBeenCalled();
+    // the orders alone not loaded: nothing shows a stop either
+    Object.assign(loaded, { positions: true, positionsStale: false, orders: false });
+    expect(driver.status().accounts[0].waits).toContainEqual(expect.objectContaining({ symbol: 'BTCUSD' }));
+    await run(60_000);
+    expect(info).not.toHaveBeenCalled();
+    loaded.orders = true;
     loaded.positions = true;
     loaded.positionsStale = false;
     await run(31_000);

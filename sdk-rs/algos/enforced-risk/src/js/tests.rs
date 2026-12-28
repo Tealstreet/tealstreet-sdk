@@ -1662,17 +1662,10 @@ fn a_sent_stop_is_said_to_be_sent_while_its_outcome_is_open() {
     };
     let sent = long_waits("stopNotShown", "notSeen");
     let answers = [
-        (
-            json!({ "kind": "done", "ids": ["s1"] }),
-            long_waits("listOutOfDate", "none"),
-        ),
-        // the crate warns of this failure itself, so it is no wait once its outcome is settled
-        (
-            json!({ "kind": "failed", "message": "timeout", "mayHaveTakenEffect": true }),
-            json!([]),
-        ),
+        json!({ "kind": "done", "ids": ["s1"] }),
+        json!({ "kind": "failed", "message": "timeout", "mayHaveTakenEffect": true }),
     ];
-    for (answer, settled) in answers {
+    for answer in answers {
         let mut m = maintainer();
         assert_eq!(
             begin(&mut m, bare(), T0)["send"]["kind"],
@@ -1693,10 +1686,14 @@ fn a_sent_stop_is_said_to_be_sent_while_its_outcome_is_open() {
                 assert_eq!(at(&m, scene, T0 + 100.0), sent);
             }
         }
-        // a current order list settles it in time, an out-of-date one never does
-        let late = T0 + 40_000.0;
-        assert_eq!(at(&m, stale(bare(), "positionsStale"), late), settled);
-        assert_eq!(at(&m, stale(bare(), "ordersStale"), late), sent);
+        // past the bound the trader is asked for a stop again: this one may never have landed
+        for (list, stop) in [("positionsStale", "none"), ("ordersStale", "notSeen")] {
+            assert_eq!(at(&m, stale(bare(), list), T0 + 29_000.0), sent);
+            assert_eq!(
+                at(&m, stale(bare(), list), T0 + 40_000.0),
+                long_waits("listOutOfDate", stop)
+            );
+        }
         let shown = view(
             "okx",
             vec![own_stop("s1", 59_500.0, 0.0)],
@@ -1760,4 +1757,20 @@ fn a_kept_wait_keeps_its_stop_only_where_a_current_list_shows_it() {
         kept(&theirs, unlisted(vec![]), "placing", "none"),
         json!([])
     );
+}
+
+#[test]
+fn a_wait_ends_on_a_resting_stop_only_once_the_positions_are_current() {
+    let mut m = maintainer();
+    begin(&mut m, view("okx", vec![], vec![position(1.0)]), T0);
+    let shown = view(
+        "okx",
+        vec![own_stop("own", 59_800.0, 0.0)],
+        vec![position(1.0)],
+    );
+    assert_eq!(
+        waits(&m, stale(shown.clone(), "positionsStale")),
+        long_waits("listOutOfDate", "resting")
+    );
+    assert_eq!(waits(&m, shown), json!([]));
 }

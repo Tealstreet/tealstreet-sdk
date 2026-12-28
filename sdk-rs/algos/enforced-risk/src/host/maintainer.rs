@@ -1790,21 +1790,28 @@ impl MaintainerState {
             return None;
         }
         let stop = wait_stop(state, account, view, symbol, side);
-        if stop != WaitStop::Resting && (sending || self.sent_stop_open(k, view, now)) {
+        if stop != WaitStop::Resting && (sending || self.sent_stop_open(k, now)) {
             return Some((WaitReason::StopNotShown, WaitStop::NotSeen));
         }
         if waits_for_balance(pricing, state, account, view, symbol, side, now) {
             return Some((WaitReason::BalanceUnread, stop));
         }
         match stop {
-            WaitStop::Resting => return None,
-            WaitStop::Unproven => return Some((WaitReason::ListOutOfDate, stop)),
+            // the position may have outgrown the stop: only a current list of both ends a wait
+            WaitStop::Resting if !view.positions_stale => return None,
+            WaitStop::Resting | WaitStop::Unproven => {
+                return Some((WaitReason::ListOutOfDate, stop));
+            }
             WaitStop::NotSeen | WaitStop::None => {}
         }
         if state.is_auto_stop_exclusion_pending(account, symbol, side) {
             return Some((WaitReason::TurnOnPending, stop));
         }
         let stale = view.positions_stale || !orders_current(view);
+        // whatever the send's answer: one that timed out leaves a refusal's window, and the stop may not exist
+        if stale && self.sent_stops(k).next().is_some() {
+            return Some((WaitReason::ListOutOfDate, stop));
+        }
         match self.telemetry.open_window(k).map(|window| window.reason) {
             Some(
                 UnprotectedReason::Unknown
@@ -1818,12 +1825,11 @@ impl MaintainerState {
                 Some((WaitReason::ListOutOfDate, stop))
             }
             Some(UnprotectedReason::Unknown) => Some((WaitReason::DataUnread, stop)),
-            Some(UnprotectedReason::AwaitingConfirmation) => {
-                Some((WaitReason::StopNotShown, WaitStop::NotSeen))
-            }
-            Some(UnprotectedReason::Placing | UnprotectedReason::BalanceUnread) => {
-                Some((WaitReason::Placing, stop))
-            }
+            Some(
+                UnprotectedReason::AwaitingConfirmation
+                | UnprotectedReason::Placing
+                | UnprotectedReason::BalanceUnread,
+            ) => Some((WaitReason::Placing, stop)),
             _ => None,
         }
     }
@@ -1849,7 +1855,7 @@ impl MaintainerState {
             return None;
         }
         let shown = wait_stop(state, account, view, symbol, side);
-        if shown != WaitStop::Resting && (sending || self.sent_stop_open(k, view, now)) {
+        if shown != WaitStop::Resting && (sending || self.sent_stop_open(k, now)) {
             return Some((WaitReason::StopNotShown, WaitStop::NotSeen));
         }
         let reason = match reason {
@@ -1865,17 +1871,24 @@ impl MaintainerState {
         Some((reason, stop))
     }
 
-    /// Whether a stop sent for the side may still show: for a bounded time, or while the order list cannot tell.
-    fn sent_stop_open(&self, k: &str, view: &StoreView<'_>, now: f64) -> bool {
-        let open = |sent_at: f64| !orders_current(view) || now - sent_at < UNSEEN_STOP_READ_MS;
+    /// When each stop sent for the side and not seen since went out.
+    fn sent_stops(&self, k: &str) -> impl Iterator<Item = f64> {
         let prefix = side_entry(k, "");
+        let replacements = self.unseen_replacements.iter();
+        let replacements = replacements.filter(move |(key, _)| key.starts_with(&prefix));
+        (self
+            .unseen_stops
+            .get(k)
+            .map(|sent| sent.sent_at)
+            .into_iter())
+        .chain(replacements.map(|(_, sent)| sent.sent_at))
+    }
+
+    /// Whether a stop sent for the side may still show. Bounded whatever the lists' state: one that never landed
+    /// must not hide for a whole outage that the side has no stop.
+    fn sent_stop_open(&self, k: &str, now: f64) -> bool {
         self.whole_pending(k, now)
-            || self
-                .unseen_stops
-                .get(k)
-                .is_some_and(|sent| open(sent.sent_at))
-            || (self.unseen_replacements.iter())
-                .any(|(key, sent)| key.starts_with(&prefix) && open(sent.sent_at))
+            || (self.sent_stops(k)).any(|sent_at| now - sent_at < UNSEEN_STOP_READ_MS)
     }
 
     fn record_window_end(&mut self, k: &str, end: WindowEnd, now: f64) {

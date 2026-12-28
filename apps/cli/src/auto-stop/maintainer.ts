@@ -588,7 +588,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     const shown = (wait: AutoStopSideWait) =>
       store.positions?.some((p) => p.symbol === wait.symbol && p.side === wait.side) === true;
     // a list that is not whole and current proves no position gone, so a wait it does not show stays
-    const kept = positionsProven(store) ? [] : sides.filter((wait) => loading || !shown(wait));
+    const kept = loading ? sides : positionsProven(store) ? [] : sides.filter((wait) => !shown(wait));
     if (loading && kept.length === 0) return { waits: account };
     try {
       const symbols = kept.map(({ symbol }) => symbol);
