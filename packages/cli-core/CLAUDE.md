@@ -308,6 +308,10 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
   TWAP starts and flights (`ledger.ts`); apply the answer (sent amount and stop, `reserved` under the host's
   `sendId`, the `ledger` and `sentBrackets` records stored as returned, the `sizing.reason` line through
   `host.report`). A fill is journaled under the account `cliGovernedAccount` names.
+- **Under a percentage max loss, a balance not read yet refuses as not loaded** (TEAL-1136, web's TEAL-1132 rule).
+  `book.ts` reads a coin the venue lists no row for as NaN (`lacksMarginRow`), never as the account total; the crate
+  refuses all but an order that purely closes. With no currency listed, or a dollar one missing, the total still
+  stands. A fixed max loss, or Auto SL's frozen one, never waits.
 - **Callers must read `exchange.placeOrder` after preparing**: the first reservation (or deferred admission) installs
   `installCliEnforcedRiskSettlement` (`exchange.placeOrder(prepareCliOrder(...))` reads the callee first, so the
   first send would bypass the wrapper). A prepared order that will not be sent must be released with
@@ -923,19 +927,29 @@ resync also empties. One rule says what the current list is, `currentPositions` 
 `order/positionProof.ts`, for `close`, its confirmation and `be`. `confirmClosed` waits 5 s, up to
 10 s for a read still out (Bitget holds one for up to 5 s after a fill), then fails naming what is
 still open or could not be confirmed, always `unknown`: an accepted close never reads as having had
-no effect.
+no effect. Derive never sets `positionsComplete`, so its full closes end unconfirmed. The engine keeps
+`positionsComplete` when the private stream drops, so read it only through `positionProof.ts`, which also
+refuses `positionsStale`. On such a list every named symbol is uncertain and a partial close reads first.
 Listed positions are sent before the read that looks for missing ones (a partial close of one symbol
 reads first), and what it shows is closed too. When nothing is open, `close` says "No open position
 on X" and exits 0, never "Positions closed", but only on that proof. Without it, it ends `unknown`.
 A close of several positions also fails when any leg was refused, `notSent` only when nothing
-was accepted or in doubt. This is the CLI on the user's own
-machine only: the typed `close` that runs in Rust (web terminal, hosted) does none of it yet (TEAL-1180).
+was accepted or in doubt. The typed `close` that runs in Rust (web terminal, hosted) is its twin
+(`sdk-rs/algos/exec/src/native/close.rs`, TEAL-1180): change the proof or the words in both.
 Every `prepareCliOrder` caller passes `cutNotice`, so a reduced order is always printed.
-Swarm returns `errorDetails` for all its orders (`order/swarmOutcome.ts`, TEAL-1082),
-the twin of `swarm::settle` in `sdk-rs/algos/exec/src/swarm.rs`: `notSent` only when
-every order is proven not sent, `unknown` when any may be live. An unknown swarm fails even when
-other orders were accepted; it keeps and names their IDs. Change both together. `commandRouter`
-also emits an `unknown` swarm as an `error` event, because a macro button reads no reply.
+Swarm, multi-symbol `buy`/`sell` and `bump` return `errorDetails` for all their
+requests (`order/orderOutcome.ts`, TEAL-1082 and TEAL-1108), the twin of
+`sdk-rs/algos/exec/src/outcome.rs`, which the hosted `close` also uses: `notSent` only when every
+request is proven not sent, `unknown` when any may be live. Change both together. All of them fail
+when any request is `unknown`, and all but swarm when any was refused; the error names what was
+accepted, what was not and what is unconfirmed, and `data.orderIds` keeps a swarm's accepted IDs.
+`commandRouter` also emits an `unknown` failure as an `error` event, because a macro button reads
+no reply.
+
+`BaseCommand.error()` is for a refusal BEFORE anything was sent: it carries `notSent`, which
+lets `retry` repeat the command. After sending began, return `failure()`, which keeps the
+error's own outcome. The worker's reply to a `;` chain is the last step's, but it never reads
+`notSent` once an earlier step went out, nor less than `unknown` after an `@` step.
 
 ## Side words and market aliases
 

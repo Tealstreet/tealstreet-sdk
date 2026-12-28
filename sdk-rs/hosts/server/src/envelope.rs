@@ -1,5 +1,6 @@
 //! Today's `wss /account` JSON envelope (NX `services/exchange-server/src/server.ts`).
 pub use crate::publication::{RequestedInterval, RequestedTickers};
+use safe_cex_engine::builder_fee::BuilderFee;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -64,6 +65,10 @@ pub struct InitPayload {
     /// selects keyed patches. Absent or anything else keeps whole sections.
     #[serde(default, skip_serializing)]
     pub scxf_section_deltas: Option<serde_json::Value>,
+    /// The trader's own builder rate (TEAL-758), `null` while the client does not know it.
+    /// Never part of the fingerprint: a running resident takes it as `set-builder-fee`.
+    #[serde(default, skip_serializing)]
+    pub builder_fee_bps: BuilderFee,
     #[serde(default, deserialize_with = "key")]
     pub key: String,
     #[serde(default, deserialize_with = "text")]
@@ -124,6 +129,7 @@ impl InitPayload {
     pub(crate) fn drop_client_broker(&mut self) {
         self.hyperliquid_builder = None;
         self.okx_broker_id = None;
+        self.builder_fee_bps = BuilderFee::Standard;
     }
 }
 
