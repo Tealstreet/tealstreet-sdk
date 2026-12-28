@@ -84,6 +84,32 @@ after this check, so a later ambiguous replacement reply remains Unknown and is
 never retried. This is a deliberate parity exception: legacy TS cancels without
 checking the published limit band.
 
+## Amend size and put-back (TEAL-1160, TEAL-866)
+
+Backpack has no order modify, so an amend cancels and places again. The amended size is
+the order's new total, so the replacement is that total less every fill. Fills come from
+the cancel reply's `executedQuantity` (documented as required, with `id` and `status`) or
+the order stream, whichever is higher, so one that lands during the cancel counts.
+
+- Nothing left: refused before the cancel when the known fills show it, otherwise nothing
+  is placed and the error says the order had already filled.
+- Below the market minimum: refused before the cancel when the known fills show it,
+  otherwise the error says the rest was not placed.
+- A reply without this order's ID, a terminal status and its fills: nothing is placed and
+  the outcome is Unknown. A stop or take profit is still replaced for its planned size,
+  because it is reduce-only and withholding it would leave the position unprotected.
+
+A trigger-limit order stays one: the edited price moves its trigger, and its own limit
+price and trigger source are kept. Both rules are deliberate parity exceptions: legacy TS
+places the whole total again, and a trigger-limit as a plain limit at the trigger price.
+Neither has been run live.
+
+A stop, take profit or trigger order whose replacement is refused is put back for what the
+cancel's `executedQuantity` leaves unfilled, once an open-orders read shows no replacement
+resting. The new stop is not placed first: that Backpack accepts a second reduce-only stop
+beside the old one is unproven. With no cancel proof, a lost read or a refused put-back, the
+error says the stop was removed and must be placed again.
+
 ## Entry-cancel TP/SL cascade (TEAL-180)
 
 A limit entry's SL and TP are standalone reduce-only trigger orders, so cancelling
@@ -232,7 +258,10 @@ Unknown replies stop without another write. Background missing-trigger-source
 repair continues its separate legacy cancel/re-place behavior.
 
 Account leverage is global. Position mode is fixed hedged, and margin mode is
-fixed cross; requests for another mode return an error. Private reconciliation
+fixed cross; requests for another mode return an error. A streamed position has no
+leverage field, so its leverage is `1 / f` (initial margin fraction) to two
+decimals: 0.4 is 2.5x. PARITY-EXCEPTION (TEAL-1251): legacy TS rounds it to a whole
+number, so 2.5x read as 3x until the next account read. Private reconciliation
 runs every ten seconds. Failed reads preserve prior state; stream revisions
 protect newer data from delayed snapshots. Execution IDs suppress duplicate
 fills. Missing trigger sources on existing protection orders are repaired by

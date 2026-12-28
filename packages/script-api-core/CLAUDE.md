@@ -207,9 +207,16 @@ before editing:
   Distinct child placement intents retain the caller's timestamp across the wait,
   and account replacement withholds openings without losing earlier close receipts.
   The existing admission's optional `beforeSend` also selects partial dispatch:
-  its shared hook runs once for openings, never before closes. Its shared reservation
+  its shared hook runs once for openings, never before closes, with the opening
+  legs as split (`HostOpeningLeg`: the host prices those, not the unsplit order).
+  A `beforeSend` (either contract) may answer the terms admitted at the send
+  (`HostAdmittedOpening`); the body checks them (same symbol, side and type,
+  never larger, already rounded) and sends them, so an admission decided only at
+  the send (the CLI's Auto SL) cuts size or adds its stop before the order freezes. Its shared reservation
   stays uncertain for mixed/split or multi-ID native receipts until fresh venue evidence;
-  only one ID per original opening proves the shared mapping. Empty receipts stay unknown. The
+  only one ID per original opening proves the shared mapping. Empty receipts stay unknown. The settlement also
+  carries `results` (`HostAdmissionOutcome`: every original order's parts), so a host can settle each opening on its
+  own receipt (the CLI does). The
   per-opening policy supplies independent settlement. Without either acknowledgement
   contract, native payloads, dispatch timing and receipts remain unchanged.
   Cancels never consult the policy. Hosts without the mode (mobile) omit it. The standalone CLI's commands gate
@@ -1219,9 +1226,9 @@ were bounded by the independent venue walk before refreshing the digests.
       the hosts, but only to a journal opened with `openFillJournal`: one a host builds by hand gets no resting rule.
     - **Accepted edge, only for an order that fills at once** (same ruling). An unreserved order's frame that beats
       its own fill (against the premise below) and matches our heard fill makes the count LOW by our fill, until
-      our own frame or the other order's fill. A host must not move a resting stop farther meanwhile: web
-      loosens nothing for 15 s after each opening (`enforcedRiskFirstStop.arrivalOrders.test.ts` in
-      tealstreet-next checks it). Past that, with neither having come, the stop can move farther.
+      our own frame or the other order's fill. A host must not move a resting stop farther until the
+      position moves by our fill, the other's fill comes, the exchange's own answer asked for after the fill agrees, or
+      the side closes: web `countMayBeLow`, box resident `count_may_be_low`. Time alone is no proof.
   - Rule 4, `applyVenueRead`: an open-orders read issued no earlier than the send's
     `readAfter` (set by `acknowledgeSend` at the ack or timeout, at least one
     venue round trip later) that proves its order gone, applied once the
@@ -2116,12 +2123,22 @@ zero with a visible size/step error; 100% keeps the full native size. CoreAdapte
 and CLI share the rule, and MCP delegates its close tool to CoreAdapter. Explicit
 amounts and amendments keep preserve-or-refuse; unknown native sizes refuse.
 
+**A reduce-only market size under one lot goes out raw only when it is the whole position (TEAL-1044).**
+`assertWholeSubLotClose` refuses any other as too small. On a store marked `positionsStale` nothing proves
+the whole position, so it is refused as out of date until the list is current: read first, or say it was not
+sent. Pass a store's `positions` and `loaded` together. The Rust `prepare_order_and_cut`
+(`sdk-rs/algos/exec/src/placement.rs`, hosted and web terminal closes) does not have this rule yet.
+
 ## Combined exposure requires complete valuation
 
 `getCombinedBalance` refuses when any included position has null or nonfinite
 notional, or exposure overflows. Its numeric summary never substitutes zero
 or publishes a partial sum. Position reads preserve unknown valuation; native
 close sizing continues through the SDK sizing helper.
+
+Demo money never adds to real money: the sum leaves out `demoNamesOutsideTotal`
+(`safe-cex/src/accounts/demoTotals.ts`), judged on the accounts named, or on the saved
+active ones when none are. A demo account alone, or named alone, still sums to itself.
 
 ## Caller action identity
 

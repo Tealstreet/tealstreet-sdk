@@ -161,7 +161,13 @@ screen or the scrollback; only the `clear` command clears the screen, when you
 run it. Besides colours, the REPL only moves the cursor, erases within a line
 or below the prompt, and sets or resets a scroll region that starts at row 1.
 Only [watch views](#scrolling-a-tall-view) use the alternate screen, and they
-scroll on their own.
+scroll on their own. Closing one brings back the screen you left, with the
+prompt below your earlier output, also after resizing the window.
+
+A Linux text console without an alternate screen (older kernels) scrolls your
+output up before showing the view instead. Consoles that keep no scrollback
+at all (Linux 5.9 and later) cannot scroll back to it; run the CLI inside tmux
+there.
 
 **Inside tmux or GNU screen the alert bar and footer are hidden.** Those
 multiplexers keep history only for a full-screen region, so pinning anything
@@ -288,7 +294,7 @@ messages.
 ### Terminal recovery
 
 Watch modes use the alt screen + raw mode. If the CLI exits during a watch,
-even on a crash or a `SIGTERM`, it switches your terminal back to the main screen and its
+even on a crash, a `SIGTERM` or a `SIGINT`, it switches your terminal back to the main screen and its
 scrollback, then prints the watch's messages, including the error. On exit the CLI runs
 `recreateReadline()` because readline state can corrupt across raw-mode
 toggles. There's a 200 ms cooldown (`MONITOR_EXIT_COOLDOWN_MS`) where prompt

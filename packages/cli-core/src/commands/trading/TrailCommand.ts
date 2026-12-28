@@ -75,9 +75,8 @@ export class TrailCommand extends TradingBaseCommand {
 
     // A percentage is of the current PRICE, so `trail 20%` is the same 20% the
     // venue's own field means. An absolute is taken as-is.
-    const distance = distanceArg.trim().endsWith('%')
-      ? (last * Math.abs(parseFloat(distanceArg))) / 100
-      : Math.abs(parseFloat(distanceArg));
+    const typed = Math.abs(this.parseOrderNumber(distanceArg.replace('%', '')));
+    const distance = distanceArg.endsWith('%') ? (last * typed) / 100 : typed;
     if (!Number.isFinite(distance) || distance <= 0) {
       return this.error(`trail: "${distanceArg}" is not a usable distance.`);
     }

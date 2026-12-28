@@ -592,6 +592,11 @@ async fn cosigned_variant_bybitdemo_requires_connection_proof() {
 }
 
 #[tokio::test]
+async fn cosigned_variant_paper_requires_connection_proof() {
+    venue_case("paper").await;
+}
+
+#[tokio::test]
 async fn cosigned_variant_bybitspot_requires_connection_proof() {
     venue_case("bybitspot").await;
 }
