@@ -1931,7 +1931,7 @@ fn a_symbol_with_an_unreadable_order_is_not_forgotten() {
             &[],
             &[],
             true,
-            true,
+            &|_| true,
             true,
             false,
             false,
