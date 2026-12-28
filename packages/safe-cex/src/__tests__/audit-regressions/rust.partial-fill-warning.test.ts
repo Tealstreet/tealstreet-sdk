@@ -1,0 +1,45 @@
+import { afterEach, expect, it, vi } from 'vitest';
+
+import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
+import { FrameStore } from '../../store/frameStore';
+
+const accounts: RustEngineExchange[] = [];
+afterEach(() => accounts.splice(0).forEach((exchange) => exchange.dispose()));
+
+const receive = (listen: boolean, fields: object = {}) => {
+  const exchange = new RustEngineExchange('hyperliquid', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
+  accounts.push(exchange);
+  const warning = vi.fn();
+  if (listen) exchange.on('warning', warning);
+  const log = vi.spyOn(exchange, 'log').mockImplementation(() => {});
+  (exchange as any).receiveEvent({
+    code: 'order.partially_filled',
+    level: 'warn',
+    message: 'Only 1 of 2 was filled.',
+    fields,
+  });
+  return { warning, log };
+};
+
+// TEAL-1057: hosts show 'warning' to the user, while a warning log reaches only the console.
+it('shows a partial market fill as a user warning', () => {
+  const { warning, log } = receive(true);
+  expect(warning).toHaveBeenCalledExactlyOnceWith('Only 1 of 2 was filled.');
+  expect(log).not.toHaveBeenCalled();
+});
+
+const partialFill = { orderId: '1', symbol: 'BTC-PERP', side: 'sell', amount: 2, filled: 1 };
+
+it('gives the numbers of a partial fill beside the unchanged text', () => {
+  const { warning } = receive(true, partialFill);
+  expect(warning).toHaveBeenCalledExactlyOnceWith('Only 1 of 2 was filled.', partialFill);
+});
+
+it.each(Object.keys(partialFill))('sends the text alone when the engine gives no %s', (missing) => {
+  const { warning } = receive(true, { ...partialFill, [missing]: undefined });
+  expect(warning).toHaveBeenCalledExactlyOnceWith('Only 1 of 2 was filled.');
+});
+
+it('logs it when the host has no warning listener', () => {
+  expect(receive(false).log).toHaveBeenCalledOnce();
+});

@@ -1,5 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Documented g-API payloads and mutation lifecycle regressions.
+#[path = "trading/long_ladder.rs"]
+mod long_ladder;
 #[path = "trading/native_amend.rs"]
 mod native_amend;
 mod support;
@@ -259,6 +261,7 @@ fn opts(id: &str) -> PlaceOrderOpts {
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 
@@ -3672,6 +3675,33 @@ fn transport_timeout_cancel_all_goes_out_now_and_cancels_the_late_landing_after_
     );
 }
 
+/// TEAL-1015: a released placement the host refused before its send cannot land later.
+#[test]
+fn a_released_placement_that_never_left_the_host_is_not_sent() {
+    let mut e = rejection_engine(vec![live_row("old-live")]);
+    let create = place_at(&mut e, 1000., 173, "unsent-caller");
+    e.http_not_sent(
+        1500.,
+        create.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("refused before send"),
+    );
+    let a: Vec<_> = e.drain_actions().collect();
+    let error = failure(&a);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(error.message.contains("refused before send"), "{error:?}");
+    // A placement that may have landed is looked for once its signature expires, at 66 s.
+    assert!(
+        latest_timer(&a).is_none_or(|(_, wake)| wake < 60_000.),
+        "{a:?}"
+    );
+    let resent = requests(&a);
+    assert!(
+        resent.iter().all(|request| request.method == Method::Get),
+        "never sent again on its own: {resent:?}"
+    );
+}
+
 #[test]
 fn failed_late_cancel_is_reported_as_an_error() {
     let mut e = rejection_engine(vec![]);
@@ -4221,7 +4251,10 @@ fn the_venue_trimming_an_oversize_reduce_only_order_is_accepted() {
 
 #[test]
 fn listed_refusals_leave_no_uncertain_lock() {
-    for code in [11011, 11041, 11043, 11044, 11048, 11150, 20004, 39999] {
+    // 11031 and 11032: the account is at its conditional or active order limit.
+    for code in [
+        11011, 11031, 11032, 11041, 11043, 11044, 11048, 11150, 20004, 39999,
+    ] {
         let mut e = engine();
         let a = command(
             &mut e,
@@ -4246,6 +4279,51 @@ fn listed_refusals_leave_no_uncertain_lock() {
         );
         assert_eq!(writes(&a).len(), 1, "{code}: no lock after a refusal");
     }
+}
+
+/// An answer that proves nothing still names itself: the shown text replaces Phemex's.
+#[test]
+fn an_answer_mid_ladder_keeps_its_code() {
+    use safe_cex_engine::Outcome;
+    // Three legs land, then every later one gets `body`. Returns the failure and how many got it.
+    let ladder = |body: &str| {
+        let mut e = engine();
+        let mut a = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 1,
+                orders: (0..6).map(|leg| opts(&format!("leg-{leg}"))).collect(),
+            },
+        );
+        for leg in 0..3 {
+            let r = writes(&a)[0].clone();
+            a = respond(&mut e, &r, ack(&r, &format!("order-{leg}")));
+        }
+        let mut answered = 0;
+        while let Some(r) = writes(&a).first().cloned() {
+            a = raw(&mut e, &r, body);
+            answered += 1;
+        }
+        let error = failure(&a).clone();
+        assert_eq!(error.partial.as_ref().unwrap().order_ids.len(), 3);
+        (error, answered)
+    };
+
+    let (unlisted, answered) = ladder(r#"{"code":11025,"msg":"TE_ROUTE_ERROR","data":null}"#);
+    assert_eq!(unlisted.outcome, Some(Outcome::Unknown));
+    assert_eq!(unlisted.venue_code.as_deref(), Some("11025"));
+    assert_eq!(answered, 1, "nothing follows an unproven answer");
+
+    let (unreadable, answered) = ladder("malformed");
+    assert_eq!(unreadable.outcome, Some(Outcome::Unknown));
+    assert_eq!(unreadable.venue_code, None);
+    assert_eq!(answered, 1);
+
+    // A refusal proves its leg was not placed, so the later legs are still tried.
+    let (limit, answered) = ladder(r#"{"code":11032,"msg":"TE_AO_NUM_EXCEEDS","data":null}"#);
+    assert_ne!(limit.outcome, Some(Outcome::Unknown));
+    assert_eq!(limit.venue_code.as_deref(), Some("11032"));
+    assert_eq!(answered, 3);
 }
 
 // 11011 TE_REDUCE_ONLY_ABORT reads as the engine's one reduce-only refusal.

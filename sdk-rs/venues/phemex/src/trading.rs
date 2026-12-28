@@ -37,6 +37,8 @@ pub(crate) struct State {
     /// Venue-originated late cancels, sent one at a time so no ack sees another's revision bump.
     late: VecDeque<Step>,
     repair: repair::State,
+    /// When every leg sent so far, spaced `LEG_GAP_MS` apart, would have gone out.
+    legs_paced_to: f64,
 }
 impl State {
     /// No command, nor any late cancel, still waits for its answer.
@@ -78,8 +80,41 @@ struct Job {
     protect: Option<Box<StopProtect>>,
     /// The put-back is under way: the replacement was refused.
     restoring: bool,
+    /// When the caller stops waiting for this command.
+    deadline: Option<f64>,
+    /// The next leg is admitted and waits for its turn (`trading_plan_ready`).
+    pacing: bool,
+    /// Phemex answered the live write 429, so it cannot still land.
+    answered: bool,
 }
 impl Job {
+    /// No later leg starts once its answer could miss the caller's deadline.
+    fn out_of_time(&self, at: f64) -> bool {
+        self.placement_report.is_some()
+            && self.deadline.is_some_and(|deadline| {
+                at + f64::from(WRITE_TIMEOUT_MS) + STOP_MARGIN_MS > deadline
+            })
+    }
+
+    /// Ends a part-placed command: each leg keeps its own answer, the rest were never sent.
+    fn stopped_early(&self, reason: &str) -> VenueError {
+        let legs = self
+            .placement_report
+            .as_ref()
+            .map_or(0, |report| report.outcomes().len());
+        // Counts the leg just taken off `steps`, which was not sent either.
+        let unsent = self.steps.len() + 1;
+        let mut error = VenueError::new(format!(
+            "Placed {} of {legs} orders. {unsent} weren’t sent because {reason}.",
+            self.ids.len()
+        ));
+        error.presents = true;
+        if self.ids.is_empty() && !self.effective {
+            error = error.outcome(safe_cex_engine::Outcome::NotSent);
+        }
+        error
+    }
+
     fn record_placement(&mut self, client_order_id: &Option<String>, result: ElementResult) {
         if let Some(report) = &mut self.placement_report
             && let Some(row) = report.outcomes().iter().find(|row| {
@@ -111,11 +146,13 @@ pub struct SymbolModeRead {
     command: Command,
     symbol: String,
     tried: Vec<String>,
+    deadline: Option<f64>,
 }
 struct RetiredWrite {
     request: Request,
     placing: Vec<String>,
     signed_until: Option<f64>,
+    answered: bool,
 }
 #[derive(Clone)]
 pub struct Request {
@@ -133,11 +170,22 @@ pub struct PlannedRequest {
     slot: Slot,
     pub(crate) context: Context,
 }
+const WRITE_TIMEOUT_MS: u32 = 20_000;
+/// Kept free between a leg's own timeout and the caller's deadline, to report every leg.
+const STOP_MARGIN_MS: f64 = 5_000.;
+/// Phemex allows 500 contract requests a minute per user, reads and writes together, and
+/// browsers cannot see what is left. A minute's first `FREE_LEGS` go at once, then 300 a
+/// minute: at most 360, which leaves room for the account reads.
+const LEG_GAP_MS: f64 = 200.;
+const FREE_LEGS: f64 = 60.;
+/// The gap once `x-ratelimit-remaining-contract` shows the minute nearly spent.
+const LOW_BUDGET_LEG_GAP_MS: f64 = 3_000.;
+const LOW_BUDGET: u32 = 100;
 fn serial_call() -> SerialCall {
     SerialCall {
         auth: Default::default(),
         operation: Operation::Mutation,
-        timeout_ms: 20_000,
+        timeout_ms: WRITE_TIMEOUT_MS,
         attempts: 1,
         pacing: None,
     }
@@ -156,6 +204,12 @@ const REFUSALS: CodeTable = CodeTable {
         },
         Row {
             key: Key::Int(11027),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
+        // The account is at its conditional or active order limit.
+        Row {
+            key: Key::Range(11031, 11032),
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
@@ -604,6 +658,13 @@ fn reject(cx: &mut Cx<'_, Pending>, preflight: &Preflight, error: VenueError) {
 fn not_sent(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(safe_cex_engine::Outcome::NotSent)
 }
+
+fn trading_capacity_refusal() -> VenueError {
+    not_sent("Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.")
+        .kind(ErrorKind::RateLimited)
+        .cause_code(safe_cex_engine::error::ErrorCause::PhemexTradingCapacity)
+}
+
 fn query(pairs: Vec<(&str, String)>) -> String {
     pairs
         .into_iter()
@@ -1329,6 +1390,7 @@ impl PhemexPerpetuals {
             bybit_slippage_tolerance_ticks: None,
             implied_volatility: None,
             attached_stop_scope: None,
+            replaces_order_id: None,
         };
         let stop = self.stop_protect(cx, &opts, parent, child, original_tp, original_sl)?;
         let mut replacement = self.place_plan(cx, vec![opts])?;
@@ -1656,6 +1718,7 @@ impl PhemexPerpetuals {
         symbol: String,
         resume: Option<Preflight>,
         tried: Vec<String>,
+        deadline: Option<f64>,
     ) -> Result<(), Command> {
         let Some((credential, identity)) = self
             .read_slots
@@ -1730,6 +1793,7 @@ impl PhemexPerpetuals {
             command,
             symbol,
             tried,
+            deadline,
         }));
         if let Err((Pending::SymbolMode(read), error)) = cx.request_signed_managed(
             context,
@@ -1771,20 +1835,26 @@ impl PhemexPerpetuals {
             command,
             symbol,
             mut tried,
+            deadline,
         } = read;
         if cx.finish_preflight_call(&preflight, &context).is_err() {
             return;
         }
         self.install_symbol_mode(cx, &symbol, body);
         tried.push(symbol);
-        let _ = self.trade_command_resumed(cx, command, Some(preflight), tried);
+        let _ = self.trade_command_resumed(cx, command, Some(preflight), tried, deadline);
     }
     pub(crate) fn trade_command(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         command: Command,
     ) -> Option<Command> {
-        self.trade_command_resumed(cx, command, None, Vec::new())
+        // Readable only here: a resumed or later leg has left the command's own entry.
+        let deadline = cx.command_wait().map(|wait| match wait {
+            safe_cex_engine::CommandWait::Remaining(ms) => cx.now + f64::from(ms),
+            safe_cex_engine::CommandWait::Expired => cx.now,
+        });
+        self.trade_command_resumed(cx, command, None, Vec::new(), deadline)
     }
     fn trade_command_resumed(
         &mut self,
@@ -1792,13 +1862,16 @@ impl PhemexPerpetuals {
         command: Command,
         resume: Option<Preflight>,
         tried: Vec<String>,
+        deadline: Option<f64>,
     ) -> Option<Command> {
-        let command = if !self.options.public_data_only
+        let trading_full = self.trading.jobs.len() >= 32;
+        let command = if !trading_full
+            && !self.options.public_data_only
             && !cx.frame_fed()
             && self.credentials.is_some()
             && let Some(symbol) = self.unread_symbol(cx, &command, &tried)
         {
-            match self.read_symbol_mode(cx, command, symbol, resume.clone(), tried) {
+            match self.read_symbol_mode(cx, command, symbol, resume.clone(), tried, deadline) {
                 Ok(()) => return None,
                 Err(command) => command,
             }
@@ -1995,8 +2068,8 @@ impl PhemexPerpetuals {
             .as_ref()
             .map(|(selection, identity)| selection.credential(identity.credential.clone()));
         if credential.is_none() {
-            let error = if self.trading.jobs.len() >= 32 {
-                not_sent("Phemex too many active trading commands")
+            let error = if trading_full {
+                trading_capacity_refusal()
             } else {
                 not_sent("Phemex private credentials are required").kind(ErrorKind::AuthInvalid)
             };
@@ -2026,12 +2099,8 @@ impl PhemexPerpetuals {
                 preflight
             }
         };
-        if self.trading.jobs.len() >= 32 {
-            reject(
-                cx,
-                &preflight,
-                not_sent("Phemex too many active trading commands"),
-            );
+        if trading_full {
+            reject(cx, &preflight, trading_capacity_refusal());
             return None;
         }
         if self.options.public_data_only || self.credentials.is_none() {
@@ -2137,6 +2206,9 @@ impl PhemexPerpetuals {
                         replacing: None,
                         protect: None,
                         restoring: false,
+                        deadline,
+                        pacing: false,
+                        answered: false,
                     },
                 );
                 if let Some(symbol) = cancel_all {
@@ -2180,7 +2252,7 @@ impl PhemexPerpetuals {
 
     fn trade_next(&mut self, cx: &mut Cx<'_, Pending>, id: CommandId) {
         self.note_canceled_replacement(cx, id);
-        let Some(job) = self.trading.jobs.get_mut(&id) else {
+        let Some(job) = self.trading.jobs.get_mut(&id).filter(|job| !job.pacing) else {
             return;
         };
         let Some(step) = job.steps.pop_front() else {
@@ -2209,8 +2281,20 @@ impl PhemexPerpetuals {
             self.orders_reconcile(cx);
             return;
         };
+        let started = job.placement_report.is_some() && job.signed_until.is_some();
+        if started && job.out_of_time(cx.now) {
+            let error = job.stopped_early("the exchange was answering too slowly");
+            self.fail_unissued_trade(cx, id, error);
+            return;
+        }
         if cx.now < self.paused_until {
-            if job.protect.is_some() {
+            if started {
+                let error = job
+                    .stopped_early("Phemex’s request limit was reached")
+                    .kind(ErrorKind::RateLimited)
+                    .retry_after_ms(self.paused_until - cx.now);
+                self.fail_unissued_trade(cx, id, error);
+            } else if job.protect.is_some() {
                 let _ = cx.inherit_plan_uncertainty(&job.plan);
                 let error = VenueError::new("Phemex requests are rate limited after cancellation")
                     .kind(ErrorKind::RateLimited)
@@ -2259,6 +2343,9 @@ impl PhemexPerpetuals {
             );
             return;
         };
+        if job.placement_report.is_some() && !started {
+            self.trading.legs_paced_to = self.trading.legs_paced_to.max(cx.now) + LEG_GAP_MS;
+        }
         let plan = job.plan.clone();
         let identity = job.identity.clone();
         let context = match cx.plan_leg_context(&plan, &slot) {
@@ -2419,6 +2506,7 @@ impl PhemexPerpetuals {
                     request,
                     placing: std::mem::take(&mut job.placing),
                     signed_until: job.signed_until,
+                    answered: job.answered,
                 });
             }
             false
@@ -2443,7 +2531,12 @@ impl PhemexPerpetuals {
                     _ => None,
                 };
                 let symbols = uncertain_symbols(retired.placing, &retired.request.call);
-                self.note_uncertain_orders(symbols, lost, expiry + CLOCK_SKEW_MS);
+                let read_at = if retired.answered {
+                    cx.now
+                } else {
+                    expiry + CLOCK_SKEW_MS
+                };
+                self.note_uncertain_orders(symbols, lost, read_at);
             }
         }
         restored
@@ -2487,6 +2580,29 @@ impl PhemexPerpetuals {
         }
     }
 
+    /// The write never left the host, so it has no signature that could still land.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn trade_release_withdrawn(
+        &mut self,
+        id: safe_cex_engine::RequestId,
+        request: &mut Request,
+    ) {
+        if request.released_request != Some(id) {
+            return;
+        }
+        request.released_request = None;
+        request.signed_until = None;
+        if let Some(live) = request
+            .command
+            .and_then(|command| self.trading.jobs.get_mut(&command))
+            .and_then(|job| job.live.as_mut())
+            .filter(|live| live.released_request == Some(id))
+        {
+            live.released_request = None;
+            live.signed_until = None;
+        }
+    }
+
     fn trade_response_inner(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -2507,6 +2623,7 @@ impl PhemexPerpetuals {
         self.trading.answered = false;
         let mut resolved = false;
         let mut refusal_code = None;
+        let mut unproven_code = None;
         let mut reduce_only_code = None;
         let mut known_effects = false;
         let http_failure = (!(200..300).contains(&response.status))
@@ -2551,6 +2668,8 @@ impl PhemexPerpetuals {
                     11001
                         | 11011
                         | 11027
+                        | 11031
+                        | 11032
                         | 11034
                         | 11035
                         | 11036
@@ -2595,6 +2714,8 @@ impl PhemexPerpetuals {
                         return Err(safe_cex_engine::error::REDUCE_ONLY_REFUSED.to_owned());
                     }
                 }
+                // The shown text replaces this one, so the code has to travel by itself.
+                unproven_code = (!resolved).then_some(code);
                 return Err(format!("Phemex {} {}", code, env.msg));
             }
             match &request.call {
@@ -2842,6 +2963,12 @@ impl PhemexPerpetuals {
                                     }
                                 }),
                             })
+                        })
+                        .or_else(|| {
+                            unproven_code.map(|code| Native {
+                                code: NativeCode::Int(code),
+                                message: "",
+                            })
                         });
                     let fact = match cx.classify_write(
                         context,
@@ -2911,15 +3038,8 @@ impl PhemexPerpetuals {
                         }
                     }
                 } else if has_next {
-                    match cx.continue_serial_plan(plan, slot, context, serial_call()) {
-                        Ok(next) => {
-                            if let Some(job) = request
-                                .command
-                                .and_then(|id| self.trading.jobs.get_mut(&id))
-                            {
-                                job.slot = Some(next);
-                            }
-                        }
+                    match self.continue_trade(cx, request.command, plan, slot, context) {
+                        Ok(()) => {}
                         Err(error) => {
                             self.finish_failed_trade(cx, request, error.venue_error(), false);
                             return;
@@ -2932,15 +3052,19 @@ impl PhemexPerpetuals {
             } else if resolved
                 && let Err(message) = &result
                 && let Call::Place { order, .. } = &request.call
-                && let Some(job) = request
-                    .command
-                    .and_then(|id| self.trading.jobs.get_mut(&id))
+                && let Some(job) = request.command.and_then(|id| self.trading.jobs.get(&id))
                 && !job.placing.is_empty()
                 && !job.steps.is_empty()
             {
                 // TS placeOrder keeps later payloads after a proven native refusal.
-                match cx.continue_serial_plan(plan, slot, context, serial_call()) {
-                    Ok(next) => {
+                match self.continue_trade(cx, request.command, plan, slot, context) {
+                    Ok(()) => {
+                        let Some(job) = request
+                            .command
+                            .and_then(|id| self.trading.jobs.get_mut(&id))
+                        else {
+                            return;
+                        };
                         let error = reduce_only_code
                             .clone()
                             .map(reduce_only_abort)
@@ -2955,7 +3079,6 @@ impl PhemexPerpetuals {
                             },
                         );
                         job.placement_refusal = Some(error.clone());
-                        job.slot = Some(next);
                         let command = request.command;
                         self.restore_failed_trade(cx, &request);
                         if let Some(command) = command {
@@ -3013,7 +3136,15 @@ impl PhemexPerpetuals {
                     job.effective = true;
                 }
                 self.account_write(cx);
-                self.account_refresh(cx);
+                // Two reads after every leg spent Phemex's minute limit mid-ladder (TEAL-1219):
+                // the private stream and the 2 s poll carry the account until the last leg.
+                if !request
+                    .command
+                    .and_then(|id| self.trading.jobs.get(&id))
+                    .is_some_and(|job| job.placement_report.is_some() && !job.steps.is_empty())
+                {
+                    self.account_refresh(cx);
+                }
                 if let Some(command) = request.command {
                     self.trade_next(cx, command);
                 }
@@ -3052,6 +3183,101 @@ impl PhemexPerpetuals {
                 self.trade_failed(cx, request, error, outcome)
             }
         }
+    }
+
+    /// Admits the command's next write: at once, or when a multi-leg placement's turn comes.
+    fn continue_trade(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: Option<CommandId>,
+        plan: &Plan,
+        slot: &Slot,
+        context: &Context,
+    ) -> Result<(), safe_cex_engine::request_context::Error> {
+        let Some(job) = id.and_then(|id| self.trading.jobs.get_mut(&id)) else {
+            return cx
+                .continue_serial_plan(plan, slot, context, serial_call())
+                .map(drop);
+        };
+        let mut at = cx.now;
+        if job.placement_report.is_some() {
+            let paced_to = self.trading.legs_paced_to.max(cx.now) + LEG_GAP_MS;
+            let low = self
+                .contract_remaining
+                .is_some_and(|left| left <= LOW_BUDGET);
+            let gap = if low { LOW_BUDGET_LEG_GAP_MS } else { 0. };
+            let turn = (cx.now + gap)
+                .max(paced_to - (FREE_LEGS + 1.) * LEG_GAP_MS)
+                .max(self.paused_until);
+            // A turn past the deadline is not worth waiting for: stop now and say so.
+            if !job.out_of_time(turn) {
+                at = turn;
+                self.trading.legs_paced_to = paced_to;
+            }
+        }
+        if at > cx.now {
+            let delay = (at - cx.now).ceil() as u32;
+            cx.continue_serial_plan_after(plan, slot, context, delay, serial_call())?;
+            job.pacing = true;
+        } else {
+            job.slot = Some(cx.continue_serial_plan(plan, slot, context, serial_call())?);
+        }
+        Ok(())
+    }
+
+    /// The engine seals a 408, 429 or 5xx itself: name every leg's own result in that report.
+    pub(crate) fn trade_unproven_evidence(
+        &self,
+        request: &PlannedRequest,
+        evidence: &mut safe_cex_engine::request_context::UnprovenEvidence,
+    ) {
+        if let Some(job) = self.live_job(request)
+            && let Some(report) = &job.placement_report
+            && let Call::Place { order, .. } = &request.native.call
+        {
+            let mut rows = WritePlan::new(
+                report
+                    .outcomes()
+                    .into_iter()
+                    .map(|row| row.element)
+                    .collect(),
+            );
+            for row in report.outcomes() {
+                let live = row.element.client_order_id == order.client_order_id
+                    && matches!(row.result, ElementResult::NotSent { error: None });
+                let result = if live {
+                    ElementResult::Unknown {
+                        error: Box::new(
+                            VenueError::new("Phemex’s reply didn’t confirm this order")
+                                .outcome(safe_cex_engine::Outcome::Unknown),
+                        ),
+                    }
+                } else {
+                    row.result
+                };
+                let _ = rows.record(row.element.index, result);
+            }
+            evidence.write_plan(&rows);
+        }
+    }
+
+    /// A 429 answers the write, so its order is read back once the pause ends.
+    pub(crate) fn trade_rate_limited(&mut self, request: &PlannedRequest) {
+        if self.live_job(request).is_some()
+            && let Some(job) = request
+                .native
+                .command
+                .and_then(|id| self.trading.jobs.get_mut(&id))
+        {
+            job.answered = true;
+        }
+    }
+
+    fn live_job(&self, request: &PlannedRequest) -> Option<&Job> {
+        self.trading
+            .jobs
+            .get(&request.native.command?)
+            .filter(|job| job.plan.owner() == request.plan.owner())
     }
 
     pub(crate) fn trade_failed(
@@ -3095,6 +3321,9 @@ impl PhemexPerpetuals {
         }
         self.account_refresh(cx);
         cx.command_error(id, error.message.clone());
+        if let Some(report) = &job.placement_report {
+            error = report.attach(error);
+        }
         let error = error.partial_ids(&job.ids);
         let gone = gone.filter(|_| error.protection.is_none());
         let _ = match &gone {
@@ -3224,6 +3453,7 @@ impl PhemexPerpetuals {
         };
         if let Some(job) = self.trading.jobs.get_mut(&id) {
             job.slot = Some(slot);
+            job.pacing = false;
         }
         self.trade_next(cx, id);
     }
@@ -3455,6 +3685,9 @@ mod tests {
                     replacing: None,
                     protect: None,
                     restoring: false,
+                    deadline: None,
+                    pacing: false,
+                    answered: false,
                 },
             );
             self.0.trade_next(cx, 1);

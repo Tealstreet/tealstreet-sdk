@@ -1,0 +1,861 @@
+{
+  "observedAt": "2026-12-16T17:04:14Z",
+  "instruments": [
+    {
+      "instrument_type": "option",
+      "instrument_name": "ETH-20261218-1200-C",
+      "risk_universe_id": 1,
+      "scheduled_activation": 1795766400,
+      "scheduled_deactivation": 1797580740,
+      "is_active": true,
+      "tick_size": "0.1",
+      "minimum_amount": "0.1",
+      "maximum_amount": "10000",
+      "amount_step": "0.01",
+      "mark_price_fee_rate_cap": "0.125",
+      "maker_fee_rate": "0.0001",
+      "taker_fee_rate": "0.0003",
+      "base_fee": "0.5",
+      "base_currency": "ETH",
+      "quote_currency": "USDC",
+      "option_details": {
+        "index": "ETH-USD",
+        "expiry": 1797580800,
+        "strike": "1200",
+        "option_type": "C",
+        "settlement_price": null
+      },
+      "perp_details": null,
+      "erc20_details": null,
+      "base_asset_address": "0x4BB4C3CDc7562f08e9910A0C7D8bB7e108861eB4",
+      "base_asset_sub_id": "39614081772528244318569555968",
+      "pro_rata_fraction": "0.8",
+      "fifo_min_allocation": "10",
+      "pro_rata_amount_step": "1"
+    },
+    {
+      "instrument_type": "option",
+      "instrument_name": "ETH-20261218-1200-P",
+      "risk_universe_id": 1,
+      "scheduled_activation": 1795766400,
+      "scheduled_deactivation": 1797580740,
+      "is_active": true,
+      "tick_size": "0.1",
+      "minimum_amount": "0.1",
+      "maximum_amount": "10000",
+      "amount_step": "0.01",
+      "mark_price_fee_rate_cap": "0.125",
+      "maker_fee_rate": "0.0001",
+      "taker_fee_rate": "0.0003",
+      "base_fee": "0.5",
+      "base_currency": "ETH",
+      "quote_currency": "USDC",
+      "option_details": {
+        "index": "ETH-USD",
+        "expiry": 1797580800,
+        "strike": "1200",
+        "option_type": "P",
+        "settlement_price": null
+      },
+      "perp_details": null,
+      "erc20_details": null,
+      "base_asset_address": "0x4BB4C3CDc7562f08e9910A0C7D8bB7e108861eB4",
+      "base_asset_sub_id": "515396075521797580800",
+      "pro_rata_fraction": "0.8",
+      "fifo_min_allocation": "10",
+      "pro_rata_amount_step": "1"
+    },
+    {
+      "instrument_type": "option",
+      "instrument_name": "BTC-20261218-68000-P",
+      "risk_universe_id": 1,
+      "scheduled_activation": 1795766400,
+      "scheduled_deactivation": 1797580740,
+      "is_active": true,
+      "tick_size": "1",
+      "minimum_amount": "0.01",
+      "maximum_amount": "1000",
+      "amount_step": "0.00001",
+      "mark_price_fee_rate_cap": "0.125",
+      "maker_fee_rate": "0.0001",
+      "taker_fee_rate": "0.0003",
+      "base_fee": "0.5",
+      "base_currency": "BTC",
+      "quote_currency": "USDC",
+      "option_details": {
+        "index": "BTC-USD",
+        "expiry": 1797580800,
+        "strike": "68000",
+        "option_type": "P",
+        "settlement_price": null
+      },
+      "perp_details": null,
+      "erc20_details": null,
+      "base_asset_address": "0xd0711b9eBE84b778483709CDe62BacFDBAE13623",
+      "base_asset_sub_id": "29205777612801797580800",
+      "pro_rata_fraction": "0.8",
+      "fifo_min_allocation": "1",
+      "pro_rata_amount_step": "0.001"
+    },
+    {
+      "instrument_type": "option",
+      "instrument_name": "ZEC-20261218-700-C",
+      "risk_universe_id": 3,
+      "scheduled_activation": 1795766400,
+      "scheduled_deactivation": 1797580740,
+      "is_active": true,
+      "tick_size": "0.1",
+      "minimum_amount": "1",
+      "maximum_amount": "100000",
+      "amount_step": "0.1",
+      "mark_price_fee_rate_cap": "0.125",
+      "maker_fee_rate": "0.0001",
+      "taker_fee_rate": "0.0003",
+      "base_fee": "0.5",
+      "base_currency": "ZEC",
+      "quote_currency": "USDC",
+      "option_details": {
+        "index": "ZEC-USD",
+        "expiry": 1797580800,
+        "strike": "700",
+        "option_type": "C",
+        "settlement_price": null
+      },
+      "perp_details": null,
+      "erc20_details": null,
+      "base_asset_address": "0x5003551215f9f31954A2775FF42870ce8D902E27",
+      "base_asset_sub_id": "39614081557779879518569555968",
+      "pro_rata_fraction": "0.8",
+      "fifo_min_allocation": "100",
+      "pro_rata_amount_step": "10"
+    },
+    {
+      "instrument_type": "option",
+      "instrument_name": "ETH-20261217-1350-C",
+      "risk_universe_id": 1,
+      "scheduled_activation": 1797148800,
+      "scheduled_deactivation": 1797494340,
+      "is_active": true,
+      "tick_size": "0.1",
+      "minimum_amount": "0.1",
+      "maximum_amount": "10000",
+      "amount_step": "0.01",
+      "mark_price_fee_rate_cap": "0.125",
+      "maker_fee_rate": "0.0001",
+      "taker_fee_rate": "0.0003",
+      "base_fee": "0.5",
+      "base_currency": "ETH",
+      "quote_currency": "USDC",
+      "option_details": {
+        "index": "ETH-USD",
+        "expiry": 1797494400,
+        "strike": "1350",
+        "option_type": "C",
+        "settlement_price": null
+      },
+      "perp_details": null,
+      "erc20_details": null,
+      "base_asset_address": "0x4BB4C3CDc7562f08e9910A0C7D8bB7e108861eB4",
+      "base_asset_sub_id": "39614081836952753758569469568",
+      "pro_rata_fraction": "0.8",
+      "fifo_min_allocation": "10",
+      "pro_rata_amount_step": "1"
+    }
+  ],
+  "snapshots": {
+    "ETH:20261218": {
+      "id": "6d7a9607-9e97-4b2e-af55-f5a09db550e4",
+      "result": {
+        "tickers": {
+          "ETH-20261218-1200-C": {
+            "t": 1797440646479,
+            "A": "2",
+            "a": "122.8",
+            "B": "28.83",
+            "b": "121.4",
+            "f": null,
+            "option_pricing": {
+              "d": "0.88033",
+              "t": "-6.56239",
+              "g": "0.00187204",
+              "v": "0.17511",
+              "i": "1.21579",
+              "r": "0.54322",
+              "f": "1315.7",
+              "m": "122.2",
+              "df": "1.000",
+              "bi": "1.16387",
+              "ai": "1.24482"
+            },
+            "I": "1316",
+            "M": "122.2",
+            "stats": {
+              "c": "20.2",
+              "v": "27800.343",
+              "pr": "3572.643",
+              "n": 8,
+              "oi": "106",
+              "h": "185.6",
+              "l": "166.3",
+              "p": "-0.103"
+            },
+            "minp": "101.6",
+            "maxp": "143.9"
+          },
+          "ETH-20261218-1200-P": {
+            "t": 1797440652446,
+            "A": "2",
+            "a": "6.4",
+            "B": "167.53",
+            "b": "5.9",
+            "f": null,
+            "option_pricing": {
+              "d": "-0.12052",
+              "t": "-6.59351",
+              "g": "0.00188224",
+              "v": "0.17593",
+              "i": "1.21579",
+              "r": "0.02912",
+              "f": "1315.2",
+              "m": "6.5",
+              "df": "1.000",
+              "bi": "1.17771",
+              "ai": "1.20686"
+            },
+            "I": "1315.6",
+            "M": "6.5",
+            "stats": {
+              "c": "141.98",
+              "v": "187573.626",
+              "pr": "966.69",
+              "n": 15,
+              "oi": "263.79",
+              "h": "8.676",
+              "l": "2.8",
+              "p": "2.098"
+            },
+            "minp": "2.1",
+            "maxp": "14.8"
+          }
+        }
+      }
+    },
+    "ETH:20261217": {
+      "id": "356822c4-5137-466f-8536-9e4e05f85555",
+      "result": {
+        "tickers": {
+          "ETH-20261217-1350-C": {
+            "t": 1797440654877,
+            "A": "5.05",
+            "a": "5.5",
+            "B": "60",
+            "b": "5.4",
+            "f": null,
+            "option_pricing": {
+              "d": "0.21970",
+              "t": "-10.33566",
+              "g": "0.00680753",
+              "v": "0.16064",
+              "i": "0.80045",
+              "r": "0.00918",
+              "f": "1315.2",
+              "m": "5.3",
+              "df": "1.000",
+              "bi": "0.80108",
+              "ai": "0.80728"
+            },
+            "I": "1315.3",
+            "M": "5.3",
+            "stats": {
+              "c": "61.1",
+              "v": "82780.989",
+              "pr": "1863.9",
+              "n": 18,
+              "oi": "31",
+              "h": "76.3",
+              "l": "4.9",
+              "p": "-0.935"
+            },
+            "minp": "1.1",
+            "maxp": "14.5"
+          }
+        }
+      }
+    },
+    "ZEC:20261218": {
+      "id": "5bb27dae-c755-4586-95c7-ee9294097d01",
+      "result": {
+        "tickers": {
+          "ZEC-20261218-700-C": {
+            "t": 1797440654643,
+            "A": "1.7",
+            "a": "2.6",
+            "B": "9.2",
+            "b": "1.9",
+            "f": null,
+            "option_pricing": {
+              "d": "0.08280",
+              "t": "-2.79667",
+              "g": "0.00256593",
+              "v": "0.06188",
+              "i": "1.46618",
+              "r": "0.00960",
+              "f": "608.3",
+              "m": "2.1",
+              "df": "0.999",
+              "bi": "1.42290",
+              "ai": "1.53423"
+            },
+            "I": "607.9",
+            "M": "2.1",
+            "stats": {
+              "c": "0",
+              "v": "0",
+              "pr": "0",
+              "n": 0,
+              "oi": "0",
+              "h": "0",
+              "l": "0",
+              "p": "0"
+            },
+            "minp": "0.3",
+            "maxp": "8.2"
+          }
+        }
+      }
+    },
+    "BTC:20261218": {
+      "id": "c96f7b79-111f-4080-b129-34f43b545134",
+      "result": {
+        "tickers": {
+          "BTC-20261218-68000-P": {
+            "t": 1797440650014,
+            "A": "0",
+            "a": "0",
+            "B": "0",
+            "b": "0",
+            "f": null,
+            "option_pricing": {
+              "d": "-0.99999",
+              "t": "0",
+              "g": "0",
+              "v": "0",
+              "i": "1.14691",
+              "r": "111.28586",
+              "f": "42954",
+              "m": "25040",
+              "df": "1.000",
+              "bi": "0",
+              "ai": "0"
+            },
+            "I": "42980",
+            "M": "25040",
+            "stats": {
+              "c": "0",
+              "v": "0",
+              "pr": "0",
+              "n": 0,
+              "oi": "0.013",
+              "h": "0",
+              "l": "0",
+              "p": "0"
+            },
+            "minp": "24397",
+            "maxp": "25675"
+          }
+        }
+      }
+    }
+  },
+  "notification": {
+    "method": "subscription",
+    "params": {
+      "channel": "ticker_slim.ETH-20261218-1200-C.1000",
+      "data": {
+        "timestamp": 1797440673762,
+        "instrument_ticker": {
+          "t": 1797440673762,
+          "A": "2",
+          "a": "121.9",
+          "B": "19.56",
+          "b": "120.5",
+          "f": null,
+          "option_pricing": {
+            "d": "0.87772",
+            "t": "-6.65442",
+            "g": "0.00190364",
+            "v": "0.17759",
+            "i": "1.21541",
+            "r": "0.53747",
+            "f": "1314.3",
+            "m": "120.9",
+            "df": "1.000",
+            "bi": "1.18643",
+            "ai": "1.26447"
+          },
+          "I": "1314.5",
+          "M": "120.9",
+          "stats": {
+            "c": "20.2",
+            "v": "27800.343",
+            "pr": "3572.643",
+            "n": 8,
+            "oi": "106",
+            "h": "185.6",
+            "l": "166.3",
+            "p": "-0.103"
+          },
+          "minp": "100.4",
+          "maxp": "142.6"
+        }
+      }
+    }
+  },
+  "expected": {
+    "snapshots": {
+      "ETH:20261218": [
+        {
+          "market": {
+            "reduceOnlyMarket": false,
+            "id": "ETH-20261218-1200-C",
+            "symbol": "ETH-20261218-1200-C",
+            "base": "ETH",
+            "quote": "USDC",
+            "active": true,
+            "precision": {
+              "amount": 0.01,
+              "price": 0.1
+            },
+            "limits": {
+              "amount": {
+                "min": 0.1,
+                "max": 10000
+              },
+              "leverage": {
+                "min": 1,
+                "max": 1
+              }
+            },
+            "contractSize": 1,
+            "isExpiring": true,
+            "isInverse": false,
+            "isSpot": false,
+            "isPerpetual": false,
+            "takerFee": 0.0003,
+            "makerFee": 0.0001,
+            "isReadOnly": true,
+            "option": {
+              "underlying": "ETH",
+              "strike": 1200,
+              "expiry": 1797580800000,
+              "right": "call",
+              "style": "european",
+              "settlement": "cash",
+              "premiumAsset": "USDC",
+              "settleAsset": "USDC",
+              "chain": "ETH-USD",
+              "index": "ETH-USD",
+              "settlementPrice": null
+            }
+          },
+          "ticker": {
+            "id": "ETH-20261218-1200-C",
+            "symbol": "ETH-20261218-1200-C",
+            "bid": 121.4,
+            "ask": 122.8,
+            "last": 122.2,
+            "mark": 122.2,
+            "index": 1316,
+            "percentage": -10.299999999999999,
+            "openInterest": 106,
+            "fundingRate": 0,
+            "fundingTime": 0,
+            "volume": 20.2,
+            "quoteVolume": 27800.343,
+            "option": {
+              "markIv": 1.21579,
+              "bidIv": 1.16387,
+              "askIv": 1.24482,
+              "bidSize": 28.83,
+              "askSize": 2,
+              "underlyingPrice": 1316,
+              "forwardPrice": 1315.7,
+              "minPrice": 101.6,
+              "maxPrice": 143.9,
+              "greeks": {
+                "delta": 0.88033,
+                "gamma": 0.00187204,
+                "theta": -6.56239,
+                "vega": 0.17511,
+                "rho": 0.54322,
+                "convention": "bsQuote",
+                "units": "Black-Scholes in USDC per underlying unit, using the venue forward: vega per vol point, theta per calendar day; rho as published (premium times years)"
+              }
+            }
+          }
+        },
+        {
+          "market": {
+            "reduceOnlyMarket": false,
+            "id": "ETH-20261218-1200-P",
+            "symbol": "ETH-20261218-1200-P",
+            "base": "ETH",
+            "quote": "USDC",
+            "active": true,
+            "precision": {
+              "amount": 0.01,
+              "price": 0.1
+            },
+            "limits": {
+              "amount": {
+                "min": 0.1,
+                "max": 10000
+              },
+              "leverage": {
+                "min": 1,
+                "max": 1
+              }
+            },
+            "contractSize": 1,
+            "isExpiring": true,
+            "isInverse": false,
+            "isSpot": false,
+            "isPerpetual": false,
+            "takerFee": 0.0003,
+            "makerFee": 0.0001,
+            "isReadOnly": true,
+            "option": {
+              "underlying": "ETH",
+              "strike": 1200,
+              "expiry": 1797580800000,
+              "right": "put",
+              "style": "european",
+              "settlement": "cash",
+              "premiumAsset": "USDC",
+              "settleAsset": "USDC",
+              "chain": "ETH-USD",
+              "index": "ETH-USD",
+              "settlementPrice": null
+            }
+          },
+          "ticker": {
+            "id": "ETH-20261218-1200-P",
+            "symbol": "ETH-20261218-1200-P",
+            "bid": 5.9,
+            "ask": 6.4,
+            "last": 6.5,
+            "mark": 6.5,
+            "index": 1315.6,
+            "percentage": 209.79999999999998,
+            "openInterest": 263.79,
+            "fundingRate": 0,
+            "fundingTime": 0,
+            "volume": 141.98,
+            "quoteVolume": 187573.626,
+            "option": {
+              "markIv": 1.21579,
+              "bidIv": 1.17771,
+              "askIv": 1.20686,
+              "bidSize": 167.53,
+              "askSize": 2,
+              "underlyingPrice": 1315.6,
+              "forwardPrice": 1315.2,
+              "minPrice": 2.1,
+              "maxPrice": 14.8,
+              "greeks": {
+                "delta": -0.12052,
+                "gamma": 0.00188224,
+                "theta": -6.59351,
+                "vega": 0.17593,
+                "rho": 0.02912,
+                "convention": "bsQuote",
+                "units": "Black-Scholes in USDC per underlying unit, using the venue forward: vega per vol point, theta per calendar day; rho as published (premium times years)"
+              }
+            }
+          }
+        }
+      ],
+      "ETH:20261217": [
+        {
+          "market": {
+            "reduceOnlyMarket": false,
+            "id": "ETH-20261217-1350-C",
+            "symbol": "ETH-20261217-1350-C",
+            "base": "ETH",
+            "quote": "USDC",
+            "active": true,
+            "precision": {
+              "amount": 0.01,
+              "price": 0.1
+            },
+            "limits": {
+              "amount": {
+                "min": 0.1,
+                "max": 10000
+              },
+              "leverage": {
+                "min": 1,
+                "max": 1
+              }
+            },
+            "contractSize": 1,
+            "isExpiring": true,
+            "isInverse": false,
+            "isSpot": false,
+            "isPerpetual": false,
+            "takerFee": 0.0003,
+            "makerFee": 0.0001,
+            "isReadOnly": true,
+            "option": {
+              "underlying": "ETH",
+              "strike": 1350,
+              "expiry": 1797494400000,
+              "right": "call",
+              "style": "european",
+              "settlement": "cash",
+              "premiumAsset": "USDC",
+              "settleAsset": "USDC",
+              "chain": "ETH-USD",
+              "index": "ETH-USD",
+              "settlementPrice": null
+            }
+          },
+          "ticker": {
+            "id": "ETH-20261217-1350-C",
+            "symbol": "ETH-20261217-1350-C",
+            "bid": 5.4,
+            "ask": 5.5,
+            "last": 5.3,
+            "mark": 5.3,
+            "index": 1315.3,
+            "percentage": -93.5,
+            "openInterest": 31,
+            "fundingRate": 0,
+            "fundingTime": 0,
+            "volume": 61.1,
+            "quoteVolume": 82780.989,
+            "option": {
+              "markIv": 0.80045,
+              "bidIv": 0.80108,
+              "askIv": 0.80728,
+              "bidSize": 60,
+              "askSize": 5.05,
+              "underlyingPrice": 1315.3,
+              "forwardPrice": 1315.2,
+              "minPrice": 1.1,
+              "maxPrice": 14.5,
+              "greeks": {
+                "delta": 0.2197,
+                "gamma": 0.00680753,
+                "theta": -10.33566,
+                "vega": 0.16064,
+                "rho": 0.00918,
+                "convention": "bsQuote",
+                "units": "Black-Scholes in USDC per underlying unit, using the venue forward: vega per vol point, theta per calendar day; rho as published (premium times years)"
+              }
+            }
+          }
+        }
+      ],
+      "ZEC:20261218": [
+        {
+          "market": {
+            "reduceOnlyMarket": false,
+            "id": "ZEC-20261218-700-C",
+            "symbol": "ZEC-20261218-700-C",
+            "base": "ZEC",
+            "quote": "USDC",
+            "active": true,
+            "precision": {
+              "amount": 0.1,
+              "price": 0.1
+            },
+            "limits": {
+              "amount": {
+                "min": 1,
+                "max": 100000
+              },
+              "leverage": {
+                "min": 1,
+                "max": 1
+              }
+            },
+            "contractSize": 1,
+            "isExpiring": true,
+            "isInverse": false,
+            "isSpot": false,
+            "isPerpetual": false,
+            "takerFee": 0.0003,
+            "makerFee": 0.0001,
+            "isReadOnly": true,
+            "option": {
+              "underlying": "ZEC",
+              "strike": 700,
+              "expiry": 1797580800000,
+              "right": "call",
+              "style": "european",
+              "settlement": "cash",
+              "premiumAsset": "USDC",
+              "settleAsset": "USDC",
+              "chain": "ZEC-USD@3",
+              "index": "ZEC-USD",
+              "settlementPrice": null
+            }
+          },
+          "ticker": {
+            "id": "ZEC-20261218-700-C",
+            "symbol": "ZEC-20261218-700-C",
+            "bid": 1.9,
+            "ask": 2.6,
+            "last": 2.1,
+            "mark": 2.1,
+            "index": 607.9,
+            "percentage": 0,
+            "openInterest": 0,
+            "fundingRate": 0,
+            "fundingTime": 0,
+            "volume": 0,
+            "quoteVolume": 0,
+            "option": {
+              "markIv": 1.46618,
+              "bidIv": 1.4229,
+              "askIv": 1.53423,
+              "bidSize": 9.2,
+              "askSize": 1.7,
+              "underlyingPrice": 607.9,
+              "forwardPrice": 608.3,
+              "minPrice": 0.3,
+              "maxPrice": 8.2,
+              "greeks": {
+                "delta": 0.0828,
+                "gamma": 0.00256593,
+                "theta": -2.79667,
+                "vega": 0.06188,
+                "rho": 0.0096,
+                "convention": "bsQuote",
+                "units": "Black-Scholes in USDC per underlying unit, using the venue forward: vega per vol point, theta per calendar day; rho as published (premium times years)"
+              }
+            }
+          }
+        }
+      ],
+      "BTC:20261218": [
+        {
+          "market": {
+            "reduceOnlyMarket": false,
+            "id": "BTC-20261218-68000-P",
+            "symbol": "BTC-20261218-68000-P",
+            "base": "BTC",
+            "quote": "USDC",
+            "active": true,
+            "precision": {
+              "amount": 0.00001,
+              "price": 1
+            },
+            "limits": {
+              "amount": {
+                "min": 0.01,
+                "max": 1000
+              },
+              "leverage": {
+                "min": 1,
+                "max": 1
+              }
+            },
+            "contractSize": 1,
+            "isExpiring": true,
+            "isInverse": false,
+            "isSpot": false,
+            "isPerpetual": false,
+            "takerFee": 0.0003,
+            "makerFee": 0.0001,
+            "isReadOnly": true,
+            "option": {
+              "underlying": "BTC",
+              "strike": 68000,
+              "expiry": 1797580800000,
+              "right": "put",
+              "style": "european",
+              "settlement": "cash",
+              "premiumAsset": "USDC",
+              "settleAsset": "USDC",
+              "chain": "BTC-USD",
+              "index": "BTC-USD",
+              "settlementPrice": null
+            }
+          },
+          "ticker": {
+            "id": "BTC-20261218-68000-P",
+            "symbol": "BTC-20261218-68000-P",
+            "bid": 0,
+            "ask": 0,
+            "last": 25040,
+            "mark": 25040,
+            "index": 42980,
+            "percentage": 0,
+            "openInterest": 0.013,
+            "fundingRate": 0,
+            "fundingTime": 0,
+            "volume": 0,
+            "quoteVolume": 0,
+            "option": {
+              "markIv": 1.14691,
+              "bidIv": null,
+              "askIv": null,
+              "bidSize": null,
+              "askSize": null,
+              "underlyingPrice": 42980,
+              "forwardPrice": 42954,
+              "minPrice": 24397,
+              "maxPrice": 25675,
+              "greeks": {
+                "delta": -0.99999,
+                "gamma": 0,
+                "theta": 0,
+                "vega": 0,
+                "rho": 111.28586,
+                "convention": "bsQuote",
+                "units": "Black-Scholes in USDC per underlying unit, using the venue forward: vega per vol point, theta per calendar day; rho as published (premium times years)"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ticker": {
+      "id": "ETH-20261218-1200-C",
+      "symbol": "ETH-20261218-1200-C",
+      "bid": 120.5,
+      "ask": 121.9,
+      "last": 120.9,
+      "mark": 120.9,
+      "index": 1314.5,
+      "percentage": -10.299999999999999,
+      "openInterest": 106,
+      "fundingRate": 0,
+      "fundingTime": 0,
+      "volume": 20.2,
+      "quoteVolume": 27800.343,
+      "option": {
+        "markIv": 1.21541,
+        "bidIv": 1.18643,
+        "askIv": 1.26447,
+        "bidSize": 19.56,
+        "askSize": 2,
+        "underlyingPrice": 1314.5,
+        "forwardPrice": 1314.3,
+        "minPrice": 100.4,
+        "maxPrice": 142.6,
+        "greeks": {
+          "delta": 0.87772,
+          "gamma": 0.00190364,
+          "theta": -6.65442,
+          "vega": 0.17759,
+          "rho": 0.53747,
+          "convention": "bsQuote",
+          "units": "Black-Scholes in USDC per underlying unit, using the venue forward: vega per vol point, theta per calendar day; rho as published (premium times years)"
+        }
+      }
+    }
+  }
+}

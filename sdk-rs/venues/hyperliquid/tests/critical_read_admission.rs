@@ -185,13 +185,30 @@ fn a_genuine_amend_sizing_read_uses_the_reserve_after_bulk_saturates() {
     );
 }
 
+// TEAL-797: the client-ID lookup settles a placement whose answer was lost. Queued as bulk
+// it could not be admitted while many accounts' reconciliation held the shared budget, so
+// it failed "HTTP admission deadline expired" beside an order that had filled.
 #[test]
-fn caller_order_status_lookup_is_bulk_even_though_amends_use_the_same_endpoint() {
+fn a_client_order_id_lookup_is_critical_and_goes_out_after_bulk_saturates() {
     let (mut e, _) = ready("disabled");
+    for command in 100..110 {
+        e.handle(
+            2000.,
+            Event::Command(Command::FetchCandles {
+                command,
+                symbol: "BTC-PERP".into(),
+                interval: Interval::M1,
+                limit: None,
+                from_ms: Some(0.),
+                to_ms: Some(MAXIMAL_SPAN_MS),
+            }),
+        );
+    }
+    prepared_now(&mut e);
     e.handle(
         2000.,
         Event::Command(Command::Query {
-            command: 100,
+            command: 120,
             query: Query::OrderByClientId {
                 symbol: "BTC-PERP".into(),
                 client_order_id: "0x00000000000000000000000000000001".into(),
@@ -205,10 +222,10 @@ fn caller_order_status_lookup_is_bulk_even_though_amends_use_the_same_endpoint()
             Action::Http(r) if kind(r) == "orderStatus" => Some(r),
             _ => None,
         })
-        .unwrap();
+        .expect("the lookup is not held behind bulk reads");
     assert_eq!(
         e.http_read_class(read.id),
-        safe_cex_engine::HttpReadClass::Bulk
+        safe_cex_engine::HttpReadClass::Critical
     );
     assert_eq!(
         e.http_read_class(safe_cex_engine::RequestId(u64::MAX)),

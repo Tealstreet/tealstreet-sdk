@@ -79,6 +79,7 @@ fn store(position: Option<engine::Position>) -> AlgoStore {
             positions: true,
             positions_complete: true,
             orders_stale: false,
+            positions_stale: false,
         }),
         positions: position.into_iter().collect(),
         ..AlgoStore::default()
@@ -141,6 +142,9 @@ fn auto_stop(policy: PolicyRecord) -> AutoStopRequest {
         in_progress_orders: Vec::new(),
         ownership_reader: None,
         owner_lifetime: None,
+        positions_requested_at: None,
+        positions_undated: 0,
+        private_live: false,
     }
 }
 
@@ -223,21 +227,20 @@ fn auto_sl_prices_an_opening_and_the_held_side_from_the_store() {
         "{wire}"
     );
 
-    // a held side whose stop is not placed yet refuses an add, naming why
-    let held = store(Some(long(0.1)));
-    let answer = decide_opening(
-        &mut RiskSession::default(),
-        &held,
-        &StoreExtras::default(),
-        &opening(enforced(true), 0.01),
-    );
-    let wire = serde_json::to_value(&answer).unwrap();
+    // a held side whose first stop is still to come takes an add (TEAL-1049)
+    let mut held = store(Some(long(0.1)));
+    let wire = opening_wire(&held, &opening(enforced(true), 0.01));
+    assert!(sends(&wire), "{wire}");
+    // Orderly places none by itself, so the add is refused, naming why
+    held.venue = "woofi".into();
+    let wire = opening_wire(&held, &opening(enforced(true), 0.01));
     assert_eq!(wire["outcome"]["send"], false, "{wire}");
     assert_eq!(
         wire["worded"]["key"], "trade.enforced-risk-runtime-auto-no-stop-yet",
         "{wire}"
     );
 
+    held.venue = "bybit".into();
     let AutoStopAnswer::Plan {
         result,
         open,
@@ -371,17 +374,23 @@ fn an_add_is_held_to_the_max_loss_frozen_when_the_side_opened() {
     let mut policy = enforced(true);
     policy.owned = owned;
     let mut request = opening(policy.clone(), 0.01);
-    assert!(
-        sends(&opening_wire(&held, &request)),
-        "the live 100 USDT budget admits the add"
-    );
+    let stop_of = |request: &OpeningRequest| {
+        let wire = opening_wire(&held, request);
+        wire["autoStop"]["price"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("the add has an auto stop: {wire}"))
+    };
+    let live = stop_of(&request);
 
     request.policy.frozen = json!({ "main": { SYMBOL: { "long": {
         "value": 50.0,
         "from": { "kind": "percentOfAdjustedBalance", "value": 1 },
     } } } });
-    let wire = opening_wire(&held, &request);
-    assert!(!sends(&wire), "{wire}");
+    let frozen = stop_of(&request);
+    assert!(
+        frozen > live,
+        "half the max loss sits nearer: {frozen} vs {live}"
+    );
 }
 
 #[test]
@@ -472,6 +481,18 @@ fn an_excluded_side_gets_no_auto_stop() {
             &held,
             &StoreExtras::default(),
             &auto_stop(policy)
+        ),
+        AutoStopAnswer::NotPlanned
+    );
+    // a side the turn-on left pending is not judged yet (TEAL-1039)
+    let mut pending = enforced(true);
+    pending.excluded = json!({ "main": { SYMBOL: { "long": "pending" } } });
+    assert_eq!(
+        plan_auto_stop(
+            &mut RiskSession::default(),
+            &held,
+            &StoreExtras::default(),
+            &auto_stop(pending)
         ),
         AutoStopAnswer::NotPlanned
     );
@@ -860,7 +881,7 @@ fn a_traders_entry_with_its_stop_on_a_child_row_keeps_its_stop_out_of_auto_sls_h
 }
 
 #[test]
-fn a_side_whose_venue_entry_is_mid_replace_is_flat_for_its_frozen_record() {
+fn a_side_whose_venue_entry_is_mid_replace_keeps_its_frozen_record() {
     let mut flat = store(None);
     flat.venue = "hyperliquid".into();
     let mut entry = engine::CancelOrderRef {
@@ -876,18 +897,106 @@ fn a_side_whose_venue_entry_is_mid_replace_is_flat_for_its_frozen_record() {
     ghost.status = engine::OrderStatus::Updating;
     let mut request = auto_stop(enforced(true));
     request.in_progress_orders = vec![ghost];
-    // the venue row is gone mid cancel-replace; only the host's row holds the entry
-    let fresh = planned_price(&flat, &request);
-
-    request.policy.frozen = json!({ "main": { SYMBOL: { "long": {
+    let record = json!({
         "value": 200.0,
         "from": { "kind": "percentOfAdjustedBalance", "value": 1 },
         "resting": true,
-    } } } });
-    let held_record = planned_price(&flat, &request);
+    });
+    request.policy.frozen = json!({ "main": { SYMBOL: { "long": record.clone() } } });
+    // the venue row is gone mid cancel-replace; the host's row still holds the entry (TEAL-633)
     assert_eq!(
-        held_record, fresh,
-        "no venue entry rests, so the record clears"
+        planned_frozen(&mut RiskSession::default(), &flat, &request),
+        record
+    );
+
+    request.in_progress_orders.clear();
+    assert!(
+        planned_frozen(&mut RiskSession::default(), &flat, &request).is_null(),
+        "with no entry anywhere the record clears"
+    );
+}
+
+/// The long's frozen max loss after planning `request`.
+fn planned_frozen(
+    session: &mut RiskSession,
+    store: &AlgoStore,
+    request: &AutoStopRequest,
+) -> Value {
+    match plan_auto_stop(session, store, &StoreExtras::default(), request) {
+        AutoStopAnswer::Plan { frozen, .. } => frozen["main"][SYMBOL]["long"].clone(),
+        other => panic!("the side is planned: {other:?}"),
+    }
+}
+
+fn open_record() -> Value {
+    json!({ "main": { SYMBOL: { "long": {
+        "value": 50.0,
+        "from": { "kind": "percentOfAdjustedBalance", "value": 1 },
+        "currency": "USDT",
+    } } } })
+}
+
+#[test]
+fn a_trade_seen_to_close_ends_its_frozen_max_loss_while_the_settings_still_carry_it() {
+    let mut session = RiskSession::default();
+    let mut request = auto_stop(enforced(true));
+    request.policy.frozen = open_record();
+    let held = store(Some(long(0.1)));
+    assert!(planned_frozen(&mut session, &held, &request).is_object());
+    for at in [NOW + 1_000.0, NOW + 2_000.0] {
+        request.now = at;
+        assert!(planned_frozen(&mut session, &store(None), &request).is_null());
+    }
+}
+
+#[test]
+fn a_trade_never_seen_ends_only_on_a_later_complete_list() {
+    let flat = store(None);
+    let mut session = RiskSession::default();
+    let mut request = auto_stop(enforced(true));
+    request.policy.frozen = open_record();
+    request.private_live = true;
+    assert!(planned_frozen(&mut session, &flat, &request).is_object());
+    request.now = NOW + 3_000.0;
+    assert!(planned_frozen(&mut session, &flat, &request).is_object());
+    request.positions_requested_at = Some(NOW + 1_000.0);
+    assert!(planned_frozen(&mut session, &flat, &request).is_null());
+}
+
+#[test]
+fn an_out_of_date_positions_list_loosens_no_stop() {
+    let mut held = store(Some(long(0.1)));
+    let plan = |held: &AlgoStore| match plan_auto_stop(
+        &mut RiskSession::default(),
+        held,
+        &StoreExtras::default(),
+        &auto_stop(enforced(true)),
+    ) {
+        AutoStopAnswer::Plan {
+            open,
+            shown,
+            loosens_none,
+            ..
+        } => (open, shown, loosens_none),
+        other => panic!("the long is planned: {other:?}"),
+    };
+    assert_eq!(plan(&held), (Some(true), true, false));
+    held.loaded.as_mut().unwrap().positions_stale = true;
+    assert_eq!(plan(&held), (None, true, true));
+}
+
+#[test]
+fn a_side_whose_balance_is_unread_is_not_planned() {
+    let mut held = store(Some(long(0.1)));
+    held.loaded.as_mut().unwrap().balance = false;
+    assert_eq!(
+        plan_auto_stop(
+            &mut RiskSession::default(),
+            &held,
+            &StoreExtras::default(),
+            &auto_stop(enforced(true))
+        ),
+        AutoStopAnswer::NotPlanned
     );
 }
 

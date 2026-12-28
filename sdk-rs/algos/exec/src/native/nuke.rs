@@ -1,5 +1,7 @@
 use super::{Adapter, CancelAllScope, serialize_error, translate};
 use crate::{Host, protection, rows};
+#[cfg(not(target_arch = "wasm32"))]
+use safe_cex_algos::cleanup::{LeftOpen, NukeCleanup};
 use safe_cex_engine::command::decode_command;
 use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc};
@@ -17,6 +19,7 @@ impl Adapter {
         let mut failures = Vec::new();
         let mut ids = Vec::new();
         let mut completed = 0;
+        let mut cancelled_by_id = 0;
         let mut closed = 0;
         let mut cancelled = 0;
         let mut swept = 0;
@@ -24,15 +27,28 @@ impl Adapter {
         #[cfg(feature = "options")]
         let mut uncancelled = Vec::new();
         let mut close_failures = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        let cleanup = Rc::new(NukeCleanup::new(self.cx.port.clone()));
         // Running chasers and TWAPs would place again after the cancels below, so a
         // close-all would not close all: stop them first, waiting for their cancels.
         let stopped_twaps = self
             .twap
             .as_ref()
-            .map(|twap| twap.stop_for_nuke())
+            .map(|twap| {
+                #[cfg(not(target_arch = "wasm32"))]
+                return twap.stop_for_hosted_nuke(cleanup.clone());
+                #[cfg(target_arch = "wasm32")]
+                twap.stop_for_nuke()
+            })
             .unwrap_or_default();
         let stopped_chasers = match &self.chasers {
-            Some(book) => book.stop_for_nuke(NUKE_STOP_REASON).await,
+            Some(book) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let stopping = book.stop_for_hosted_nuke(NUKE_STOP_REASON, &cleanup);
+                #[cfg(target_arch = "wasm32")]
+                let stopping = book.stop_for_nuke(NUKE_STOP_REASON);
+                stopping.await
+            }
             None => Vec::new(),
         };
         if let Some(twap) = &self.twap {
@@ -47,6 +63,10 @@ impl Adapter {
             };
             let mut stopped = stopped;
             stopped["placedSymbols"] = json!(placed);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(left) = self.algo_orders_left_open(&cleanup, &[]).await {
+                stopped["warning"] = json!(left);
+            }
             return Ok(stopped);
         }
         // Before any close: a market close otherwise fills against a resting order.
@@ -65,6 +85,19 @@ impl Adapter {
                         cancelled_symbols.push(target);
                     }
                     Err(error) => {
+                        // A cancel refused unsent (OKX while its order list is stale) still lets
+                        // the orders the store shows be cancelled by id before any close.
+                        // Counted apart from `completed`; an accepted cancel still drops the
+                        // refusal's whole-action `notSent`, since the nuke took effect.
+                        if error["outcome"] == "notSent" {
+                            match self.cancel_known_orders(&target).await {
+                                Ok(count) => cancelled_by_id += count,
+                                Err(fallback) => {
+                                    cancelled_by_id += applied_elements(&fallback);
+                                    failures.push(named(fallback, "cancel by id", &target))
+                                }
+                            }
+                        }
                         failures.push(named(error, "cancel", &target));
                         #[cfg(feature = "options")]
                         uncancelled.push(target);
@@ -248,17 +281,29 @@ impl Adapter {
         }
         // The venue's cancel-all reaches orders the store does not track, as in the browser.
         if !matches!(mode, "positions" | "pos") {
-            for (target, command) in self.sweep_commands(&cancelled_symbols) {
+            let sweeps = self.sweep_commands(&cancelled_symbols);
+            for (target, command) in sweeps {
                 if self.cx.scope.is_disposed() {
                     return Err(
                         json!({"message":"Nuke was interrupted when the account closed. Check your orders and positions before trying again.","outcome":"unknown","partialOrderIds":ids}),
                     );
                 }
                 match self.run_command(command).await {
-                    Ok(_) => swept += 1,
+                    Ok(_) => {
+                        swept += 1;
+                        cancelled_symbols.push(target);
+                    }
                     Err(error) => failures.push(named(error, "cancel-all", &target)),
                 }
             }
+        }
+        // First, so a shortened message still names them.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(left) = self
+            .algo_orders_left_open(&cleanup, &cancelled_symbols)
+            .await
+        {
+            failures.insert(0, json!({"message":left,"outcome":"unknown"}));
         }
         let stopped_count = stopped_chasers.len() + stopped_twaps.len();
         let warning = (!matches!(mode, "positions" | "pos"))
@@ -283,6 +328,14 @@ impl Adapter {
                 .find(|e| e["outcome"] == "unknown")
                 .unwrap_or(&failures[0])
                 .clone();
+            // The list below must not name an order the nuke has just cancelled.
+            #[cfg(not(target_arch = "wasm32"))]
+            for _ in 0..NUKE_FLAT_SETTLE_MS / NUKE_CLOSE_RETRY_MS {
+                if !cleanup.awaits_rows() {
+                    break;
+                }
+                safe_cex_algos::executor::sleep_ms(NUKE_CLOSE_RETRY_MS).await;
+            }
             let store = self.snapshot();
             let open = rows(&store, "orders")
                 .iter()
@@ -296,7 +349,12 @@ impl Adapter {
                 .collect::<Vec<_>>()
                 .join(", ");
             error["message"] = json!(warned(format!(
-                "Nuke completed {completed} operation(s), {} failed: {}. Open orders: {}",
+                "Nuke completed {completed} operation(s){}, {} failed: {}. Open orders: {}",
+                if cancelled_by_id > 0 {
+                    format!(" and {cancelled_by_id} order cancel(s) by id")
+                } else {
+                    String::new()
+                },
                 failures.len(),
                 failures
                     .iter()
@@ -310,17 +368,76 @@ impl Adapter {
             error["failedLegs"] = json!(failures);
             error["acceptedCloseCount"] = json!(closed);
             error["cancelledSymbolCount"] = json!(cancelled);
+            error["cancelledByIdCount"] = json!(cancelled_by_id);
             error["stoppedChasers"] = stopped["stoppedChasers"].clone();
             error["stoppedTwaps"] = stopped["stoppedTwaps"].clone();
             if unknown {
                 error["outcome"] = json!("unknown");
-            } else if completed > 0
+            } else if (completed > 0 || cancelled_by_id > 0)
                 && let Some(object) = error.as_object_mut()
             {
                 object.remove("outcome");
             }
             Err(error)
         }
+    }
+    /// The stopped algos' orders not proven ended, in words. `cancelled` holds the symbol
+    /// cancels the exchange accepted since, which prove it once no row shows the order open.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn algo_orders_left_open(
+        &self,
+        cleanup: &NukeCleanup,
+        cancelled: &[String],
+    ) -> Option<String> {
+        use safe_cex_engine::model::OrderStatus;
+        let mut left = cleanup.left_open();
+        let covers_all = !self.cx.port.capabilities().symbol_cancel_misses_unseen;
+        let covered = |order: &LeftOpen| {
+            covers_all
+                && cancelled
+                    .iter()
+                    .any(|target| *target == order.symbol || target == ALL_SYMBOLS)
+        };
+        for waited in 0..=NUKE_FLAT_SETTLE_MS / NUKE_CLOSE_RETRY_MS {
+            if waited > 0 {
+                safe_cex_algos::executor::sleep_ms(NUKE_CLOSE_RETRY_MS).await;
+            }
+            let store = self.cx.port.store();
+            left.retain(|order| {
+                let row = order.id.as_deref().and_then(|id| store.order(id));
+                match row.map(|row| row.status) {
+                    Some(OrderStatus::Closed | OrderStatus::Canceled) => false,
+                    Some(_) => true,
+                    None => !covered(order),
+                }
+            });
+            // Only a row the exchange's accepted cancel has yet to update is worth waiting for.
+            if !left.iter().any(covered) {
+                break;
+            }
+        }
+        let mut names: Vec<String> = Vec::new();
+        for order in &left {
+            let name = match &order.id {
+                Some(id) => format!("{} order {id}", order.symbol),
+                None => format!("an unconfirmed {} order", order.symbol),
+            };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if names.is_empty() {
+            return None;
+        }
+        let more = names.len().saturating_sub(NAMED_LEFT_OPEN);
+        names.truncate(NAMED_LEFT_OPEN);
+        if more > 0 {
+            names.push(format!("{more} more"));
+        }
+        Some(format!(
+            "These automated orders may still be open: {}. Check your open orders",
+            names.join(", ")
+        ))
     }
     /// The open positions the close rounds close and retry. Options are closed
     /// once, apart, and never retried (TEAL-426).
@@ -377,7 +494,7 @@ impl Adapter {
             .filter_map(|symbol| {
                 let command = json!({"op":"cancelSymbolOrders","command":self.cx.port.next_command_id(),"symbol":symbol});
                 let command = decode_command(&command.to_string()).ok()?;
-                let target = if symbol.is_empty() { "all symbols".into() } else { symbol };
+                let target = if symbol.is_empty() { ALL_SYMBOLS.into() } else { symbol };
                 Some((target, command))
             })
             .collect();
@@ -390,6 +507,30 @@ impl Adapter {
             }
         }
         cancels
+    }
+    /// Cancels by id the open orders the store shows for `target` (every symbol for an
+    /// account-wide target) and answers how many were accepted; nothing to cancel is no failure.
+    async fn cancel_known_orders(&self, target: &str) -> Result<usize, Value> {
+        let every = target == ACCOUNT_TARGET || target == "all symbols";
+        let store = self.snapshot();
+        let orders: Vec<Value> = rows(&store, "orders")
+            .iter()
+            .filter(|order| every || order["symbol"] == target)
+            .filter(|order| {
+                matches!(
+                    order["status"].as_str(),
+                    Some("open" | "creating" | "updating")
+                )
+            })
+            .map(|order| json!({"id": order["id"], "symbol": order["symbol"]}))
+            .collect();
+        if orders.is_empty() {
+            return Ok(0);
+        }
+        let count = orders.len();
+        self.nuke_command("cancelOrders", json!([orders]))
+            .await
+            .map(|_| count)
     }
     async fn nuke_command(&self, method: &str, args: Value) -> Result<Value, Value> {
         let capabilities = self.cx.port.capabilities();
@@ -415,6 +556,11 @@ impl Adapter {
     }
 }
 
+/// The target a venue-wide symbol cancel is named by.
+const ALL_SYMBOLS: &str = "all symbols";
+/// The orders a nuke's own answer names; each algo's notice names its own as well.
+#[cfg(not(target_arch = "wasm32"))]
+const NAMED_LEFT_OPEN: usize = 5;
 const NUKE_STOP_REASON: &str = "Stopped by nuke";
 const NUKE_CLOSE_RETRIES: u32 = 3;
 const NUKE_CLOSE_RETRY_MS: u64 = 100;
@@ -434,19 +580,20 @@ fn unseen_orders_warning(capabilities: &safe_cex_engine::Capabilities) -> Option
         .then_some(NUKE_UNSEEN_ORDERS)
 }
 
-struct FreshRead {
-    skipped: Vec<String>,
-    open: Vec<OpenRow>,
+/// The account's positions as a read issued now answered. `skipped`: symbols whose rows it could not map.
+pub struct FreshRead {
+    pub skipped: Vec<String>,
+    pub open: Vec<OpenRow>,
 }
 
-struct OpenRow {
-    symbol: String,
-    side: String,
-    contracts: f64,
+pub struct OpenRow {
+    pub symbol: String,
+    pub side: String,
+    pub contracts: f64,
 }
 
 /// The `readPositions` answer; `None` for anything but its exact object shape.
-fn parse_fresh_read(answer: &Value) -> Option<FreshRead> {
+pub fn parse_fresh_read(answer: &Value) -> Option<FreshRead> {
     let skipped = answer["skipped"]
         .as_array()?
         .iter()
@@ -514,4 +661,11 @@ fn named(mut error: Value, phase: &str, symbol: &str) -> Value {
     error["symbol"] = json!(symbol);
     error["operation"] = json!(phase);
     error
+}
+
+/// How many of a partly failed batch's orders the venue proved accepted.
+fn applied_elements(error: &Value) -> usize {
+    error["elements"].as_array().map_or(0, |elements| {
+        elements.iter().filter(|e| e["status"] == "applied").count()
+    })
 }

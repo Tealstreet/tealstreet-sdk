@@ -2,6 +2,8 @@
 //! the changes with [`Store::take_pending`] and writes them into the flush
 //! frame with [`Store::write`].
 use crate::fence::{Epoch, Stamp};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::model::FilledStopGroup;
 use crate::model::{
     Balance, CoinBalance, CurrencyBalance, Loaded, MarginType, Market, Order, OrderStatus,
     Position, StopTriggerType, Ticker,
@@ -15,6 +17,8 @@ use crate::order_read_cover::{Covers, OrderReadMark, OrderReadScope};
 use crate::wire::market_flag;
 use crate::wire::{self, FrameWriter, loaded_flag, section};
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 
 /// Captured provider rows retain receive time, so snapshots do not freshen their age.
 type PublicMessageStats = std::collections::BTreeMap<(u8, String), (bool, bool, Option<f64>)>;
@@ -49,6 +53,87 @@ impl PositionNativeExtras {
     }
 }
 
+/// When the reads behind the positions list were asked for. A venue may build one list from several reads and commit
+/// it as another lands, so a proof is as old as the oldest request that landed since the last one.
+#[derive(Debug)]
+struct PositionsAsked {
+    /// The request whose response is being handled. A proof outside one, from a stream, has no date.
+    landing: Option<f64>,
+    oldest: f64,
+    /// The oldest since each part of the account was last listed; gaps in the stream do not reset it.
+    parts: Vec<(Box<str>, f64)>,
+    /// The same for a part never listed.
+    first: f64,
+    #[cfg(not(target_arch = "wasm32"))]
+    proven: Option<f64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    undated: u64,
+}
+
+impl Default for PositionsAsked {
+    fn default() -> Self {
+        Self {
+            landing: None,
+            oldest: f64::INFINITY,
+            parts: Vec::new(),
+            first: f64::INFINITY,
+            #[cfg(not(target_arch = "wasm32"))]
+            proven: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            undated: 0,
+        }
+    }
+}
+
+impl PositionsAsked {
+    /// When the list landing now was asked for, or earlier; None for a stream's.
+    fn asked(&self) -> Option<f64> {
+        self.landing.map(|sent| self.oldest.min(sent))
+    }
+
+    fn landed(&mut self, sent: Option<f64>) {
+        self.landing = sent;
+        let sent = sent.unwrap_or(f64::INFINITY);
+        self.oldest = self.oldest.min(sent);
+        self.first = self.first.min(sent);
+        for (_, oldest) in &mut self.parts {
+            *oldest = oldest.min(sent);
+        }
+    }
+
+    /// `part` is listed now: whether every read behind it was asked for at or after `at`, or it was streamed.
+    fn listed_since(&mut self, part: &str, at: f64) -> bool {
+        let oldest = match self.parts.iter_mut().find(|(known, _)| **known == *part) {
+            Some((_, oldest)) => std::mem::replace(oldest, f64::INFINITY),
+            None => {
+                self.parts.push((part.into(), f64::INFINITY));
+                self.first
+            }
+        };
+        self.landing.is_none() || oldest >= at
+    }
+
+    fn proved(&mut self) {
+        let asked = self.asked();
+        #[cfg(not(target_arch = "wasm32"))]
+        match asked {
+            Some(_) => self.proven = asked,
+            None => self.undated += 1,
+        }
+        if asked.is_some() {
+            self.oldest = f64::INFINITY;
+        }
+    }
+}
+
+/// The last gap in the private stream, as the positions list knows it.
+struct PositionsGap {
+    /// When the stream closed or reopened.
+    at: f64,
+    /// The parts of the account whose last list was asked for after the gap, or streamed.
+    listed: Vec<Box<str>>,
+}
+
 #[derive(Default)]
 pub struct Store {
     markets: Vec<Market>,
@@ -68,9 +153,18 @@ pub struct Store {
     market_by_symbol: HashMap<Box<str>, u32>,
     market_by_id: HashMap<Box<str>, u32>,
     tickers: Vec<Ticker>,
+    #[cfg(feature = "option-ticker-stream")]
+    option_tickers: std::collections::BTreeMap<u32, crate::option_chains::TickerOption>,
     ticker_revision: u64,
+    /// `ticker_revision` when each row last changed, and when the table was last replaced.
+    ticker_row_revisions: Vec<u64>,
+    ticker_table_revision: u64,
+    /// Advances with every change to the markets or their metadata.
+    catalogue_revision: u64,
     ticker_by_symbol: HashMap<Box<str>, u32>,
     orders: Vec<Order>,
+    #[cfg(not(target_arch = "wasm32"))]
+    filled_stop_groups: Option<Arc<VecDeque<FilledStopGroup>>>,
     /// Broad late-ACK fence: every row change advances it. Kept separate from
     /// the snapshot fence by docs/plans/RUST_ORDER_FENCE_DOMAINS.md.
     orders_revision: u64,
@@ -91,6 +185,8 @@ pub struct Store {
     /// While `loaded.orders_stale`: when the stream closed or reopened, and the parts of the
     /// account listed by reads sent since.
     orders_gap: (f64, Vec<Box<str>>),
+    /// Advances on every loss of order freshness, which moves no row and so no `orders_revision`.
+    orders_freshness: u64,
     #[cfg(feature = "repair-mutations")]
     snapshot_begins: u64,
     positions: Vec<Position>,
@@ -98,6 +194,10 @@ pub struct Store {
     /// absent values; venue-owned rows compute their metadata at output time.
     position_native_extras: Vec<PositionNativeExtras>,
     position_ids: bool,
+    positions_asked: PositionsAsked,
+    positions_gap: Option<PositionsGap>,
+    /// `set_no_positions`: a gap hides nothing.
+    no_positions: bool,
     balance: Balance,
     request_stats: [u32; 5],
     public_message_stats: Option<PublicMessageStats>,
@@ -109,6 +209,7 @@ pub struct Store {
     #[cfg(feature = "metadata-freshness")]
     metadata: Option<Box<crate::metadata::State>>,
     hedged: bool,
+    unified_account: bool,
     loaded: Loaded,
     latency: Option<f64>,
     changes: Changes,
@@ -159,6 +260,9 @@ pub const TICKER_FIELDS: [&str; 12] = [
     "quoteVolume",
     "midPrice",
 ];
+
+#[cfg(feature = "option-ticker-stream")]
+const OPTION_TICKER_DIRTY: u16 = 1 << 15;
 
 fn ticker_values(t: &Ticker) -> [f64; 12] {
     [
@@ -216,7 +320,62 @@ pub struct Pending {
     ticker_deltas: Vec<(u32, u16)>,
 }
 
+/// How far a consumer that keeps its own copy of a [`Store`] has read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadMark {
+    catalogue: u64,
+    tickers: u64,
+    ticker_rows: usize,
+}
+
 impl Store {
+    pub fn read_mark(&self) -> ReadMark {
+        ReadMark {
+            catalogue: self.catalogue_revision,
+            tickers: self.ticker_revision,
+            ticker_rows: self.tickers.len(),
+        }
+    }
+
+    /// Whether the markets or their metadata changed since `mark`.
+    pub fn catalogue_changed_since(&self, mark: ReadMark) -> bool {
+        self.catalogue_revision != mark.catalogue
+    }
+
+    /// The rows changed or added since `mark`, and whether they are the whole
+    /// table: nothing was read before, or it was replaced since.
+    pub fn tickers_since(&self, mark: Option<ReadMark>) -> (bool, Vec<Ticker>) {
+        let (since, read) = match mark {
+            Some(mark) if self.ticker_table_revision <= mark.tickers => {
+                (Some(mark.tickers), mark.ticker_rows)
+            }
+            _ => (None, 0),
+        };
+        let mut rows = Vec::new();
+        if since != Some(self.ticker_revision) || read != self.tickers.len() {
+            for (index, ticker) in self.tickers.iter().enumerate() {
+                if (index >= read || Some(self.ticker_row_revisions[index]) > since)
+                    // Of duplicate symbols only the last row is the symbol's ticker.
+                    && self.ticker_index(&ticker.symbol) == Some(index as u32)
+                {
+                    rows.push(ticker.clone());
+                }
+            }
+        }
+        (since.is_none(), rows)
+    }
+
+    fn catalogue_changed(&mut self) {
+        self.catalogue_revision += 1;
+        self.changes.markets = true;
+    }
+
+    /// A venue rule read by `Venue::order_minimum` changed while the markets did not.
+    /// Readers of `catalogue_changed_since` read again; no MARKETS frame is due.
+    pub fn order_minimums_changed(&mut self) {
+        self.catalogue_revision += 1;
+    }
+
     /// Every market's quantity convention, written into its MARKETS flags.
     pub fn set_quantity_units(&mut self, units: crate::QuantityUnits) {
         self.quantity_units = units as u32;
@@ -294,7 +453,7 @@ impl Store {
                 self.changes.positions = true;
             }
         }
-        self.changes.markets = true;
+        self.catalogue_changed();
         if reindexed {
             self.changes.tickers_replaced |= !self.tickers.is_empty();
             self.changes.orders |= !self.orders.is_empty();
@@ -329,7 +488,7 @@ impl Store {
     ) {
         if self.instrument_classifications.as_ref() != Some(&classifications) {
             self.instrument_classifications = Some(classifications);
-            self.changes.markets = true;
+            self.catalogue_changed();
         }
     }
 
@@ -343,7 +502,7 @@ impl Store {
     pub fn set_underlying_tokens(&mut self, tokens: Vec<crate::model::UnderlyingToken>) {
         if self.underlying_tokens.as_ref() != Some(&tokens) {
             self.underlying_tokens = Some(tokens);
-            self.changes.markets = true;
+            self.catalogue_changed();
         }
     }
 
@@ -373,7 +532,7 @@ impl Store {
     pub fn set_derivative_products(&mut self, products: Vec<DerivativeProduct>) {
         if self.derivative_products.as_ref() != Some(&products) {
             self.derivative_products = Some(products);
-            self.changes.markets = true;
+            self.catalogue_changed();
         }
     }
 
@@ -420,7 +579,7 @@ impl Store {
     pub fn set_prediction_markets(&mut self, markets: Vec<PredictionMarket>) {
         if self.prediction_markets.as_ref() != Some(&markets) {
             self.prediction_markets = Some(markets);
-            self.changes.markets = true;
+            self.catalogue_changed();
             // Existing holdings derive condition identity from their market metadata.
             if !self.positions.is_empty() {
                 self.changes.positions = true;
@@ -455,6 +614,8 @@ impl Store {
     /// its seen and observed times while its value is unchanged (AGT-55): rediscovery
     /// carries old rows, and re-dating them would pass a stale price as fresh.
     pub fn set_tickers(&mut self, mut tickers: Vec<Ticker>) {
+        #[cfg(feature = "option-ticker-stream")]
+        self.option_tickers.clear();
         tickers.shrink_to_fit();
         self.ticker_revision = self.ticker_revision.wrapping_add(1);
         let previous = std::mem::replace(&mut self.tickers, tickers);
@@ -504,6 +665,8 @@ impl Store {
         self.ticker_observed_at = observed;
         self.changes.tickers_replaced = true;
         self.ticker_masks = vec![0; self.tickers.len()];
+        self.ticker_table_revision = self.ticker_revision;
+        self.ticker_row_revisions = vec![self.ticker_revision; self.tickers.len()];
         self.dirty_tickers.clear();
         self.set_loaded(|loaded| loaded.tickers = true);
     }
@@ -627,11 +790,32 @@ impl Store {
         let index = self.tickers.len() as u32;
         self.tickers.push(ticker);
         self.ticker_masks.push(0);
+        self.ticker_row_revisions.push(self.ticker_revision);
         self.ticker_seen_at.push([f64::NEG_INFINITY; 3]);
         self.ticker_observed_at.push([f64::NEG_INFINITY; 3]);
         self.ticker_by_symbol.insert(symbol.into(), index);
         self.changes.tickers_replaced = true;
         Some(index)
+    }
+
+    #[cfg(feature = "option-ticker-stream")]
+    pub fn option_ticker(&self, symbol: &str) -> Option<&crate::option_chains::TickerOption> {
+        self.option_tickers.get(&self.ticker_index(symbol)?)
+    }
+
+    #[cfg(feature = "option-ticker-stream")]
+    pub fn set_option_ticker(&mut self, row: u32, quote: crate::option_chains::TickerOption) {
+        let Some(mask) = self.ticker_masks.get_mut(row as usize) else {
+            return;
+        };
+        if self.option_tickers.get(&row) == Some(&quote) {
+            return;
+        }
+        self.option_tickers.insert(row, quote);
+        if *mask == 0 {
+            self.dirty_tickers.push(row);
+        }
+        *mask |= OPTION_TICKER_DIRTY;
     }
 
     /// Let live data add tickers for markets on this base after the seed, so a
@@ -663,6 +847,30 @@ impl Store {
             }
         };
         self.update_ticker_at(index, update);
+    }
+
+    /// The host time rows are dated by, for ages against `reference_seen_at`.
+    pub fn clock(&self) -> f64 {
+        self.clock
+    }
+
+    /// Replace a row with a price just read, which counts as seen now even when unchanged.
+    pub fn read_ticker(&mut self, ticker: Ticker) {
+        const REFERENCES: u16 = 0b11100;
+        if let Some(index) = self.ticker_index(&ticker.symbol) {
+            self.update_ticker_at_observed(index, REFERENCES, |row| *row = ticker);
+        }
+    }
+
+    /// Replace a row with a price to show, not to trade on: unlike a live update it never
+    /// counts as a fresh reference (`protective_amend::fresh_reference`).
+    pub fn show_ticker(&mut self, ticker: Ticker) {
+        let symbol = ticker.symbol.clone();
+        self.update_ticker(&symbol, |row| *row = ticker);
+        if let Some(index) = self.ticker_index(&symbol) {
+            self.ticker_seen_at[index as usize] = [f64::NEG_INFINITY; 3];
+            self.set_observation_times(index, [f64::NEG_INFINITY; 3]);
+        }
     }
 
     /// Mutate a row of the current ticker table; rebuild cached indexes on replacement.
@@ -707,6 +915,7 @@ impl Store {
             return;
         }
         self.ticker_revision = self.ticker_revision.wrapping_add(1);
+        self.ticker_row_revisions[index as usize] = self.ticker_revision;
         let slot = &mut self.ticker_masks[index as usize];
         if *slot == 0 {
             self.dirty_tickers.push(index);
@@ -718,8 +927,35 @@ impl Store {
         &self.orders
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn filled_stop_groups(&self) -> Option<Arc<VecDeque<FilledStopGroup>>> {
+        self.filled_stop_groups.clone()
+    }
+
+    /// Publish venue-validated stop closures to native algo hosts.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_filled_stop_groups(&mut self, groups: VecDeque<FilledStopGroup>) {
+        if self.filled_stop_groups.as_deref() == Some(&groups)
+            || (groups.is_empty() && self.filled_stop_groups.is_none())
+        {
+            return;
+        }
+        self.filled_stop_groups = (!groups.is_empty()).then(|| Arc::new(groups));
+        self.changes.orders = true;
+    }
+
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
+    }
+
+    /// The one open row carrying this client ID. A venue need not keep client IDs
+    /// unique, so two rows sharing it name neither.
+    pub fn order_by_client_id(&self, client_id: &str) -> Option<&Order> {
+        let mut rows = self
+            .orders
+            .iter()
+            .filter(|order| order.client_order_id.as_deref() == Some(client_id));
+        rows.next().filter(|_| rows.next().is_none())
     }
 
     /// Last open row: the latest 64 confirmed losses or pending reset candidates for at
@@ -850,6 +1086,11 @@ impl Store {
         self.orders_revision
     }
 
+    /// A view confirmed under one generation says nothing after a gap opened since (TEAL-935).
+    pub fn orders_freshness(&self) -> u64 {
+        self.orders_freshness
+    }
+
     /// Capture once before issuing a logical order read. Exhaustion is permanent.
     pub fn begin_orders_snapshot(&mut self) -> Option<OrderSnapshotToken> {
         #[cfg(feature = "repair-mutations")]
@@ -921,9 +1162,26 @@ impl Store {
         true
     }
 
-    #[cfg(all(test, feature = "order-locks"))]
-    pub(crate) fn account_read_cover(&self) -> Option<f64> {
+    /// Earliest request release time covered by the last complete account order read.
+    pub fn account_read_cover(&self) -> Option<f64> {
         self.read_covers.account()
+    }
+
+    /// The causal covers the rows hold now, as `ORDERS_READ_TOKEN` carries them to a page: each
+    /// token of a `RefreshOrdersWithToken` a later read answered, until a row change withdraws it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn orders_read_covers(&self) -> Vec<crate::model::OrdersReadCover> {
+        self.read_covers
+            .causal_covers(self.clock)
+            .map(|(token, account, symbols)| {
+                let mut symbols: Vec<String> = symbols.map(str::to_owned).collect();
+                symbols.sort_unstable();
+                crate::model::OrdersReadCover {
+                    token: token.to_owned(),
+                    symbols: (!account).then_some(symbols),
+                }
+            })
+            .collect()
     }
 
     /// Every required order read has answered: orders are loaded, rows as they are. Startup may
@@ -936,6 +1194,7 @@ impl Store {
     /// the account has been listed again.
     pub(crate) fn mark_orders_stale(&mut self, now: f64) {
         self.orders_gap = (now, Vec::new());
+        self.orders_freshness = self.orders_freshness.wrapping_add(1);
         self.set_loaded(|loaded| loaded.orders_stale = loaded.orders);
     }
 
@@ -1121,6 +1380,10 @@ impl Store {
     /// Frame ingest: a data source's snapshot replaces every account section,
     /// so they start empty and unloaded (markets and tickers stay).
     pub fn reset_account(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.filled_stop_groups = None;
+        }
         let before = std::mem::take(&mut self.orders);
         // Failed snapshots may leave candidates from an earlier reset. Bound
         // their combined list by the larger batch, never by the number of resets.
@@ -1143,6 +1406,7 @@ impl Store {
             }
         }
         self.orders_revision = self.orders_revision.saturating_add(1);
+        self.orders_freshness = self.orders_freshness.wrapping_add(1);
         self.read_covers.reset();
         self.positions.clear();
         self.position_native_extras.clear();
@@ -1156,6 +1420,12 @@ impl Store {
         self.loaded.orders_stale = false;
         self.loaded.positions = false;
         self.loaded.positions_complete = false;
+        self.loaded.positions_stale = false;
+        self.positions_gap = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.positions_asked.proven = None;
+        }
         self.changes.orders = true;
         self.changes.positions = true;
         self.changes.balance = true;
@@ -1290,6 +1560,24 @@ impl Store {
         &self.positions
     }
 
+    /// When the last read that proved the positions complete was asked for, on the engine's clock, or earlier:
+    /// what a list says holds only from then. None while no read has proved them since the account was reset.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn positions_requested_at(&self) -> Option<f64> {
+        self.positions_asked.proven
+    }
+
+    /// How many lists proved the positions complete with no request to date them by, as a stream's do.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn positions_undated(&self) -> u64 {
+        self.positions_asked.undated
+    }
+
+    /// The response being handled answers a request sent at `sent`; None once it is handled.
+    pub(crate) fn note_read_landing(&mut self, sent: Option<f64>) {
+        self.positions_asked.landed(sent);
+    }
+
     /// Absence is meaningful only after a clean account-wide reconciliation.
     pub fn positions_complete(&self) -> bool {
         self.loaded.positions && self.loaded.positions_complete
@@ -1303,9 +1591,38 @@ impl Store {
         }
     }
 
+    /// The private stream has a gap: the position list may miss changes until the whole account
+    /// has been listed again.
+    pub(crate) fn mark_positions_stale(&mut self, now: f64) {
+        if self.no_positions {
+            return;
+        }
+        self.positions_gap = Some(PositionsGap {
+            at: now,
+            listed: Vec::new(),
+        });
+        self.set_loaded(|loaded| loaded.positions_stale = loaded.positions);
+    }
+
+    /// A private spot account holds no positions: its empty table is complete, and no gap makes it
+    /// stale.
+    pub fn set_no_positions(&mut self) {
+        self.no_positions = true;
+        self.positions_gap = None;
+        self.set_positions(Vec::new());
+        self.reconcile_positions(true);
+        self.set_loaded(|loaded| loaded.positions_stale = false);
+    }
+
     /// Call only after reconciling every account scope without rejected rows.
     /// Incremental updates and retained/recovery tables cannot establish this.
     pub fn reconcile_positions(&mut self, complete: bool) {
+        self.reconcile_positions_part(complete, "", &[""]);
+    }
+
+    /// `reconcile_positions` for a list read in parts: the whole of `part` landed now, `account`
+    /// names every part, and `complete` is true while each one's last list was clean, however old.
+    pub fn reconcile_positions_part(&mut self, complete: bool, part: &str, account: &[&str]) {
         let complete = complete
             && self.loaded.positions
             && self.positions.iter().all(|p| {
@@ -1316,6 +1633,24 @@ impl Store {
         if self.loaded.positions_complete != complete {
             self.loaded.positions_complete = complete;
             self.changes.status = true;
+        }
+        let gap_at = self
+            .positions_gap
+            .as_ref()
+            .map_or(f64::INFINITY, |gap| gap.at);
+        let since = self.positions_asked.listed_since(part, gap_at);
+        if let Some(gap) = &mut self.positions_gap {
+            gap.listed.retain(|known| **known != *part);
+            if since {
+                gap.listed.push(part.into());
+            }
+            let stale = account
+                .iter()
+                .any(|part| !gap.listed.iter().any(|known| **known == **part));
+            self.set_loaded(|loaded| loaded.positions_stale = loaded.positions && stale);
+        }
+        if complete {
+            self.positions_asked.proved();
         }
     }
 
@@ -1328,7 +1663,11 @@ impl Store {
         #[cfg(feature = "prediction")]
         self.prune_prediction_holdings();
         self.changes.positions = true;
-        self.set_loaded(|loaded| loaded.positions = true);
+        let gap = self.positions_gap.is_some();
+        self.set_loaded(|loaded| {
+            loaded.positions_stale |= gap && !loaded.positions;
+            loaded.positions = true;
+        });
     }
 
     /// Keep the producer's native values and presence bits instead of deriving
@@ -1721,12 +2060,21 @@ impl Store {
         }
     }
 
+    /// The venue knows this is a unified account (Bitget UTA); false while unknown.
+    pub fn unified_account(&self) -> bool {
+        self.unified_account
+    }
+
+    pub fn set_unified_account(&mut self, unified: bool) {
+        self.unified_account = unified;
+    }
+
     /// Change market rows in place (indexes and symbols must not change).
     pub fn update_markets(&mut self, mut update: impl FnMut(&mut Market)) {
         for market in &mut self.markets {
             update(market);
         }
-        self.changes.markets = true;
+        self.catalogue_changed();
     }
 
     /// Preserve venue-defined position identity when symbol/mode cannot derive it.
@@ -1936,6 +2284,8 @@ impl Store {
             }
             w.end();
         }
+        #[cfg(feature = "option-ticker-stream")]
+        self.write_option_tickers(pending, w);
         if self.export_ticker_observations
             && (changes.tickers_replaced
                 || pending
@@ -2009,6 +2359,10 @@ impl Store {
                 (l.positions, loaded_flag::POSITIONS),
                 (self.positions_complete(), loaded_flag::POSITIONS_COMPLETE),
                 (l.orders && l.orders_stale, loaded_flag::ORDERS_STALE),
+                (
+                    l.positions && l.positions_stale,
+                    loaded_flag::POSITIONS_STALE,
+                ),
             ]
             .iter()
             .filter(|(set, _)| *set)
@@ -2253,6 +2607,36 @@ impl Store {
             for ticker in tickers {
                 let id = w.string(&ticker.id);
                 w.u32(id);
+            }
+        }
+        w.end();
+    }
+
+    #[cfg(feature = "option-ticker-stream")]
+    fn write_option_tickers<'a>(&'a self, pending: &Pending, w: &mut FrameWriter<'a>) {
+        if pending.changes.tickers_replaced {
+            if self.option_tickers.is_empty() {
+                return;
+            }
+            w.begin(section::OPTION_TICKERS);
+            for (&row, quote) in &self.option_tickers {
+                quote.write(row, w);
+            }
+        } else {
+            if !pending
+                .ticker_deltas
+                .iter()
+                .any(|&(_, mask)| mask & OPTION_TICKER_DIRTY != 0)
+            {
+                return;
+            }
+            w.begin(section::OPTION_TICKERS);
+            for &(row, mask) in &pending.ticker_deltas {
+                if mask & OPTION_TICKER_DIRTY != 0
+                    && let Some(quote) = self.option_tickers.get(&row)
+                {
+                    quote.write(row, w);
+                }
             }
         }
         w.end();
@@ -2905,7 +3289,18 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert!(drained_sections(&mut store).contains(&section::ORDERS_READ_TOKEN));
+            // a native host's algos read the same cover beside the same rows (TEAL-1002)
+            let covers = store.orders_read_covers();
+            assert_eq!(
+                covers.iter().map(|c| c.token.as_str()).collect::<Vec<_>>(),
+                ["01234567-89ab-4def-8123-456789abcdef-000000000002"]
+            );
+            assert!(covers[0].covers("BTC") && covers[0].covers("ETH"));
             store.remove_orders(&["stop"]);
+            assert!(
+                store.orders_read_covers().is_empty(),
+                "any symbol's row change withdraws an account read's cover, ETH's too"
+            );
             let delta = drained_sections(&mut store);
             assert!(store.orders().is_empty());
             assert!(delta.contains(&section::ORDERS));
@@ -2941,6 +3336,9 @@ mod tests {
                 &[],
             );
             assert!(!store.set_orders_read_token(2, ETH.into(), None));
+            let covers = store.orders_read_covers();
+            assert_eq!(covers.len(), 1, "ETH's read has not landed");
+            assert!(covers[0].covers("BTC") && !covers[0].covers("ETH"));
             let later_btc = OrderReadMark {
                 epoch: 2,
                 ..release(&store, 2.)
@@ -4423,6 +4821,30 @@ mod tests {
         assert!(!read(31., "stop", &[]));
     }
 
+    /// TEAL-935: a gap read over with the same rows moves no `orders_revision`, so only the
+    /// freshness generation tells a view confirmed before the gap from one after it.
+    #[test]
+    fn a_gap_read_over_with_identical_rows_still_moves_the_freshness_generation() {
+        const ACCOUNT: &[&str] = &["all"];
+        let mut store = Store::default();
+        store.set_orders(Vec::new());
+        let (revision, freshness) = (store.orders_revision(), store.orders_freshness());
+        store.mark_orders_stale(10.);
+        let mark = OrderReadMark {
+            seq: store.order_read_sequence(),
+            sent: 11.,
+            epoch: 0,
+        };
+        let scope = OrderReadScope::Account {
+            key: "all",
+            account: ACCOUNT,
+        };
+        store.commit_orders_read(mark, scope, |_| true, Vec::new(), &[]);
+        assert!(!store.loaded().orders_stale);
+        assert_eq!(store.orders_revision(), revision);
+        assert_ne!(store.orders_freshness(), freshness);
+    }
+
     /// A market that changed while the list was out keeps its old rows, so a stop only the list
     /// showed is still missing.
     #[test]
@@ -4454,6 +4876,106 @@ mod tests {
         let sent = store.order_read_sequence();
         assert_eq!(read(&mut store, sent).as_deref(), Some(&[][..]));
         assert!(store.order("stop").is_some() && !store.loaded().orders_stale);
+    }
+
+    /// Lands a positions list asked for at `sent`, or a stream's.
+    fn list_positions(store: &mut Store, sent: Option<f64>, complete: bool) -> bool {
+        store.note_read_landing(sent);
+        store.set_positions(Vec::new());
+        store.reconcile_positions(complete);
+        store.note_read_landing(None);
+        store.loaded().positions_stale
+    }
+
+    /// TEAL-1099: only a list asked for after the gap, or streamed since, ends it.
+    #[test]
+    fn stale_positions_clear_only_on_a_list_asked_for_after_the_gap() {
+        let mut store = Store::default();
+        store.mark_positions_stale(10.);
+        assert!(!store.loaded().positions_stale, "nothing to be stale");
+        assert!(list_positions(&mut store, Some(9.), true), "asked before");
+        assert!(store.loaded().positions && store.positions_complete());
+        store.set_positions(Vec::new());
+        assert!(store.loaded().positions_stale, "rows alone prove nothing");
+        assert!(!list_positions(&mut store, Some(11.), false));
+        assert!(
+            !store.positions_complete(),
+            "a row it could not read is `positions_complete`'s to tell"
+        );
+        assert!(
+            list_positions(&mut store, Some(9.), true),
+            "an older one that lands later replaces it"
+        );
+
+        store.mark_positions_stale(20.);
+        assert!(store.loaded().positions_stale && !store.loaded().orders_stale);
+        assert!(!list_positions(&mut store, None, true), "from the stream");
+
+        // one built from several reads is as old as the first of them, landed before the gap or since
+        store.note_read_landing(Some(29.));
+        store.mark_positions_stale(30.);
+        assert!(list_positions(&mut store, Some(31.), true));
+        assert!(!list_positions(&mut store, Some(32.), true));
+        store.mark_positions_stale(35.);
+        store.note_read_landing(Some(34.));
+        assert!(list_positions(&mut store, Some(36.), true));
+        assert!(!list_positions(&mut store, Some(37.), true));
+
+        store.mark_positions_stale(40.);
+        store.reset_account();
+        assert!(!store.loaded().positions_stale);
+    }
+
+    /// A part's clean read from before the gap still counts as complete, never as listed since.
+    #[test]
+    fn stale_positions_clear_only_once_every_part_is_listed_after_the_gap() {
+        const ACCOUNT: &[&str] = &["core", "dex"];
+        let mut store = Store::default();
+        store.set_positions(Vec::new());
+        store.mark_positions_stale(10.);
+        let mut land = |sent: f64, part: &str| {
+            store.note_read_landing(Some(sent));
+            store.reconcile_positions_part(true, part, ACCOUNT);
+            store.note_read_landing(None);
+            store.loaded().positions_stale
+        };
+        assert!(land(11., "core"));
+        assert!(land(12., "core"));
+        assert!(land(9., "dex"), "sent before the gap");
+        assert!(!land(13., "dex"));
+        assert!(land(9., "core"), "sent before the gap");
+    }
+
+    /// Another part's list says nothing of this one's first page, which landed before the gap.
+    #[test]
+    fn a_part_listed_across_the_gap_stays_stale_whatever_part_lands_between() {
+        const ACCOUNT: &[&str] = &["linear", "inverse"];
+        let mut store = Store::default();
+        store.set_positions(Vec::new());
+        let list = |store: &mut Store, sent: f64, part: &str| {
+            store.note_read_landing(Some(sent));
+            store.reconcile_positions_part(true, part, ACCOUNT);
+            store.note_read_landing(None);
+            store.loaded().positions_stale
+        };
+        list(&mut store, 1., "linear");
+        list(&mut store, 1., "inverse");
+        store.note_read_landing(Some(8.));
+        store.mark_positions_stale(10.);
+        assert!(list(&mut store, 11., "inverse"));
+        assert!(list(&mut store, 12., "inverse"));
+        assert!(list(&mut store, 13., "linear"), "its first page is older");
+        assert!(!list(&mut store, 14., "linear"));
+    }
+
+    #[test]
+    fn a_spot_account_holds_no_positions_for_a_gap_to_hide() {
+        let mut store = Store::default();
+        store.mark_positions_stale(5.);
+        store.set_no_positions();
+        assert!(store.positions_complete() && !store.loaded().positions_stale);
+        store.mark_positions_stale(10.);
+        assert!(!store.loaded().positions_stale);
     }
 
     #[test]
@@ -4501,6 +5023,35 @@ mod tests {
         store.reconcile_positions(true);
         store.reset_account();
         assert!(!store.positions_complete());
+    }
+
+    /// TEAL-1071: a list built from several reads is as old as the first of them that was asked for.
+    #[cfg(all(feature = "order-locks", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_list_built_from_several_reads_is_dated_by_the_oldest() {
+        let mut store = Store::default();
+        let land = |store: &mut Store, sent: f64, proves: bool| {
+            store.note_read_landing(Some(sent));
+            if proves {
+                store.set_positions(Vec::new());
+                store.reconcile_positions(true);
+            }
+            store.note_read_landing(None);
+            store.positions_requested_at()
+        };
+        assert_eq!(land(&mut store, 10., false), None);
+        assert_eq!(land(&mut store, 40., true), Some(10.));
+        assert_eq!(land(&mut store, 50., true), Some(50.));
+        // a list from a stream keeps the date of the last read that proved one, and is counted
+        assert_eq!(store.positions_undated(), 0);
+        store.set_positions(Vec::new());
+        store.reconcile_positions(false);
+        assert_eq!(store.positions_undated(), 0);
+        store.reconcile_positions(true);
+        assert_eq!(store.positions_requested_at(), Some(50.));
+        assert_eq!(store.positions_undated(), 1);
+        store.reset_account();
+        assert_eq!(store.positions_requested_at(), None);
     }
 
     #[test]

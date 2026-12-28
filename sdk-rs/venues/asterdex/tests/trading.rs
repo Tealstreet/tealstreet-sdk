@@ -1914,3 +1914,14 @@ fn v3_place_404_keeps_its_existing_classification() {
 
 #[path = "trading/entry_cancel_cascade.rs"]
 mod entry_cancel_cascade;
+
+#[test]
+fn the_minimum_order_value_reaches_the_order_minimum() {
+    let mut h = Harness::new();
+    h.load(BTC_INFO);
+    let market = h.engine.store().market("BTCUSDT").unwrap();
+    let minimum = h
+        .engine
+        .order_minimum(market, safe_cex_engine::model::OrderType::Market);
+    assert_eq!(minimum.value, 5.0);
+}

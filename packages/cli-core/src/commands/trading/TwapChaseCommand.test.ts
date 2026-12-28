@@ -14,8 +14,8 @@ function makeExchange(): ExchangeLike {
     name: 'binance',
     store: {
       markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-        { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+        { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+        { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
       ],
       tickers: [
         { symbol: 'BTCUSDT', last: 50000 },
@@ -84,8 +84,12 @@ describe('TwapCommand — twap chase parsing', () => {
     expect(r).toMatchObject({
       success: true,
       taskAction: {
-        action: 'start', type: 'twap', params: {
-          symbol: 'BTCUSDT', side, progress: { filled: 0, total: 0.02, percentage: 0 },
+        action: 'start',
+        type: 'twap',
+        params: {
+          symbol: 'BTCUSDT',
+          side,
+          progress: { filled: 0, total: 0.02, percentage: 0 },
           params: { totalSize: 0.02, duration: 3_600_000, slices: 10, ordersExecuted: 0, useChaserOrders: chase },
         },
       },
@@ -100,6 +104,29 @@ describe('TwapCommand — twap chase parsing', () => {
       expect(params).not.toHaveProperty('timeoutAction');
       expect(params).not.toHaveProperty('failAction');
     }
+  });
+
+  it.each([
+    ['okx', { contractSize: 1000 }],
+    ['binance', {}],
+    ['binanceinverse', { contractSize: 100, isInverse: true, precision: { amount: 1, price: 0.01 } }],
+  ])('shows the size in dollars on %s', async (name, market) => {
+    const ex = makeExchange();
+    ex.name = name;
+    Object.assign(ex.store!.markets![0], { precision: { amount: 0.00001, price: 0.01 } }, market);
+    const c = ctx(['twap', 'buy', '$1000', 'into', '2', 'over', '10'], ex);
+    expect((await cmd.execute(c)).success).toBe(true);
+    expect(c.adapter.printInfo).toHaveBeenCalledWith(
+      expect.stringMatching(/Starting TWAP buy \$1,?000\.00 of BTCUSDT/),
+    );
+  });
+
+  it('refuses without a price, so it never shows $0.00', async () => {
+    const ex = makeExchange();
+    ex.store!.tickers = [];
+    const c = ctx(['twap', 'buy', '$1000', 'into', '2', 'over', '10'], ex);
+    expect(await cmd.execute(c)).toMatchObject({ success: false, error: expect.stringContaining('Price data') });
+    expect(c.adapter.printInfo).not.toHaveBeenCalled();
   });
 
   describe('argument validation', () => {
@@ -344,7 +371,7 @@ describe('TwapCommand — twap chase parsing', () => {
       const ex = makeExchange();
       ex.store!.markets = [
         ...(ex.store!.markets ?? []),
-        { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
+        { id: '1000USDT', symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
       ];
       ex.store!.tickers = [...(ex.store!.tickers ?? []), { symbol: '1000USDT', last: 0.5 } as never];
       const r = await cmd.execute(ctx(['twap', 'buy', '1000$', 'into', '5', 'over', '10'], ex));
@@ -360,7 +387,7 @@ describe('TwapCommand — twap chase parsing', () => {
       const ex = makeExchange();
       ex.store!.markets = [
         ...(ex.store!.markets ?? []),
-        { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
+        { id: '1000USDT', symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
       ];
       ex.store!.tickers = [...(ex.store!.tickers ?? []), { symbol: '1000USDT', last: 0.5 } as never];
       const r = await cmd.execute(ctx(['twap', 'chase', 'buy', '1000$', 'into', '5', 'over', '10'], ex));
@@ -433,4 +460,42 @@ describe('TwapCommand — options (TEAL-426)', () => {
       expect(r.taskAction).toBeUndefined();
     },
   );
+});
+
+describe('TwapCommand — slices the venue would refuse (TEAL-121)', () => {
+  // $5 minimum order value at $50,000: 0.0001 BTC.
+  const limited = (minimum = 0.0001) => {
+    const sliceMinimum = vi.fn().mockReturnValue({ step: 0.00001, minimum, contracts: false });
+    return { exchange: { ...makeExchange(), sliceMinimum } as ExchangeLike, sliceMinimum };
+  };
+
+  it('refuses the plan before it starts and says what to change', async () => {
+    const { exchange, sliceMinimum } = limited(0.001);
+    const result = await new TwapCommand().execute(
+      ctx(['twap', 'buy', '$1000', 'into', '100', 'over', '10'], exchange),
+    );
+    expect(result.success).toBe(false);
+    expect(result.error).toBe(
+      'TWAP BTCUSDT rejected: each slice would be 0.0002, below the minimum 0.001; use at most 20 slices or a larger size. ' +
+        'Slices average about $10.00; the minimum is about $50.00',
+    );
+    expect(result.taskAction).toBeUndefined();
+    expect(sliceMinimum).toHaveBeenCalledWith('BTCUSDT', { market: true, reduceOnly: false, slices: 100 });
+  });
+
+  it('checks a chase and passes reduce through to the venue rule', async () => {
+    const { exchange, sliceMinimum } = limited(0.001);
+    const chase = ['twap', 'chase', 'buy', '$1000', 'into', '100', 'over', '10'];
+    expect((await new TwapCommand().execute(ctx(chase, exchange))).success).toBe(false);
+    await new TwapCommand().execute(ctx([...chase, 'reduce'], exchange));
+    expect(sliceMinimum).toHaveBeenLastCalledWith('BTCUSDT', { market: false, reduceOnly: true, slices: 100 });
+  });
+
+  it('starts a plan the venue accepts, and one whose limits are unknown', async () => {
+    const plan = ['twap', 'buy', '$1000', 'into', '20', 'over', '10'];
+    for (const exchange of [limited(0.001).exchange, makeExchange()]) {
+      const result = await new TwapCommand().execute(ctx(plan, exchange));
+      expect(result.taskAction).toMatchObject({ action: 'start', type: 'twap' });
+    }
+  });
 });

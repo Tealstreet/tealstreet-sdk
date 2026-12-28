@@ -79,7 +79,9 @@ impl Job {
         cx.event(event.level, event.code, event.message, event.fields);
     }
 
-    fn gone_note(&self, unknown: bool) -> Option<String> {
+    fn gone_note(&self, error: &VenueError) -> Option<String> {
+        // A lost reply reaches here with no outcome yet; only a stated one proves nothing rests.
+        let unknown = !matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent));
         self.replacing
             .as_deref()
             .filter(|_| self.native_ids.is_empty())
@@ -95,6 +97,12 @@ pub(crate) struct Request {
     context: Context,
     elements: std::ops::Range<usize>,
     released_request: Option<safe_cex_engine::RequestId>,
+}
+/// A fill, or another change, came with an edit's cancel: what is left of the order is not known.
+fn unreplaced_text(symbol: &str) -> String {
+    format!(
+        "Your {symbol} order changed while it was being cancelled for this edit, so its replacement was not placed. Check your open orders and position before trying again."
+    )
 }
 struct ReplacementGuard {
     id: String,
@@ -1025,6 +1033,7 @@ impl WeexFutures {
                             bybit_slippage_tolerance_ticks: None,
                             implied_volatility: None,
                             attached_stop_scope: None,
+                            replaces_order_id: None,
                         };
                         // WEEX has no regular-order modify: a replacement it refuses after the
                         // cancel has landed loses the order, so a band breach never cancels (TEAL-244).
@@ -1306,12 +1315,15 @@ impl WeexFutures {
                 })
             {
                 job.emit_native_unknown(cx, command);
-                let _ = cx.fail_plan(&job.plan, "WEEX order changed while canceling; replacement not submitted; reconcile before retrying");
+                let _ = cx.fail_plan(&job.plan, unreplaced_text(&guard.symbol));
                 self.refresh_account(cx);
                 return;
             }
             if let Some(guard) = &step.replacement {
                 job.replacing = Some(guard.symbol.clone());
+                // The engine ends an unproven reply itself, with these words.
+                let gone = safe_cex_engine::error::order_gone_text(&guard.symbol, true);
+                let _ = cx.present_plan_failure(&job.plan, gone);
             }
             let plan = job.plan.clone();
             let slot = match cx.plan_slots(&plan).and_then(|slots| {
@@ -1523,7 +1535,7 @@ impl WeexFutures {
             .trading
             .jobs
             .get(&request.command)
-            .and_then(|job| job.gone_note(error.outcome == Some(Outcome::Unknown)));
+            .and_then(|job| job.gone_note(&error));
         let _ = match &gone {
             Some(gone) => cx.fail_plan_noted(&request.plan, error, gone),
             None => cx.fail_plan(&request.plan, error),
@@ -1565,13 +1577,11 @@ impl WeexFutures {
         let owned = request.revision == self.account.order_revision();
         // A fill frame can revoke ownership before the cumulative order frame
         // changes cached quantities. Never replace from that stale amount.
-        let replacement_lost = !owned
-            && request.call.cancels()
-            && self.trading.jobs.get(&request.command).is_some_and(|job| {
-                job.steps
-                    .front()
-                    .is_some_and(|step| step.replacement.is_some())
-            });
+        let replacement_lost = (!owned && request.call.cancels())
+            .then(|| self.trading.jobs.get(&request.command))
+            .flatten()
+            .and_then(|job| job.steps.front()?.replacement.as_ref())
+            .map(|guard| unreplaced_text(&guard.symbol));
         let result = if assessment.publish {
             self.apply_trade_response(cx, &request.call, response.body, owned)
         } else {
@@ -1579,7 +1589,7 @@ impl WeexFutures {
             assessed.clone()
         };
         self.account.invalidate_orders();
-        if result.is_err() || replacement_lost {
+        if result.is_err() || replacement_lost.is_some() {
             self.refresh_account(cx);
         }
         if request.call.changes_settings() {
@@ -1597,7 +1607,7 @@ impl WeexFutures {
                 self.account.terminal(id, cx.now);
             }
         }
-        if replacement_lost {
+        if let Some(message) = replacement_lost {
             // The guard's terminal still reports a native Unknown answer, once.
             if let Some(job) = self.trading.jobs.get_mut(&request.command) {
                 if native_unknown {
@@ -1605,7 +1615,7 @@ impl WeexFutures {
                 }
                 job.emit_native_unknown(cx, request.command);
             }
-            let _ = cx.fail_plan(&request.plan, "WEEX order changed while canceling; replacement not submitted; reconcile before retrying");
+            let _ = cx.fail_plan(&request.plan, message);
             return;
         }
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
@@ -1622,6 +1632,9 @@ impl WeexFutures {
             && let Err(error) = &mut assessed
         {
             error.message = context::unknown_message(&error.message);
+            if let Some(gone) = job.gone_note(error) {
+                error.message = safe_cex_engine::error::with_detail(&gone, &error.message);
+            }
             error.presents = true;
             // The venue path already composed a batch-unknown summary over
             // `error.message`. Replace the projected text on any outcome
@@ -1639,7 +1652,7 @@ impl WeexFutures {
             Ok(ids) => job.native_ids.extend(ids),
             Err(error) if !job.continue_on_error => {
                 let error = job.journal.attach(error);
-                let gone = job.gone_note(error.outcome == Some(Outcome::Unknown));
+                let gone = job.gone_note(&error);
                 let _ = match &gone {
                     Some(gone) => cx.fail_plan_noted(&request.plan, error, gone),
                     None => cx.fail_plan(&request.plan, error),
@@ -2076,6 +2089,11 @@ enum LateTargets {
 impl Request {
     pub(crate) fn observe_release(&mut self, request: safe_cex_engine::RequestId) {
         self.released_request = Some(request);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn withdraw_release(&mut self) {
+        self.released_request = None;
     }
 
     pub(crate) fn unproven_evidence(

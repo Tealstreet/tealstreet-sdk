@@ -86,11 +86,11 @@ fn census_out(h: &Harness) -> bool {
 fn census(h: &mut Harness, orders: &str) {
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
+    h.reply("advanced/get-open-orders", EMPTY);
     h.reply(
         "private/get-open-orders",
         &format!(r#"{{"code":0,"result":{{"data":[{orders}]}}}}"#),
     );
-    h.reply("advanced/get-open-orders", EMPTY);
 }
 
 fn done(h: &Harness, command: u32) -> bool {
@@ -173,6 +173,7 @@ fn a_census_running_at_the_timer_owes_one_after_it() {
     h.reply("user-balance", BALANCE);
     // The open-order leg is out when the confirming census falls due.
     fire(&mut h, confirm);
+    h.reply("advanced/get-open-orders", EMPTY);
     h.reply(
         "private/get-open-orders",
         &format!(
@@ -180,7 +181,6 @@ fn a_census_running_at_the_timer_owes_one_after_it() {
             order("90", 1_000)
         ),
     );
-    h.reply("advanced/get-open-orders", EMPTY);
     assert!(census_out(&h), "a census follows the running one");
     census(&mut h, &order("95", 2_000));
     assert_eq!(price(&h), 95.0);

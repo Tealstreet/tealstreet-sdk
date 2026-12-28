@@ -4,6 +4,7 @@ use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::SnapshotBuilder;
 use safe_cex_engine::credential_selection::CredentialUnavailable;
+use safe_cex_engine::error::{ErrorKind, Outcome};
 use safe_cex_engine::fresh_positions::FreshPositions;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
@@ -11,6 +12,7 @@ use safe_cex_engine::model::{
     Balance, MarginType, Order, OrderExtra, OrderSide, OrderStatus, OrderType, Position,
     PositionMode, PositionSide, StopTriggerType, TimeInForce,
 };
+use safe_cex_engine::order_read_cover::{OrderReadMark, OrderReadScope};
 use safe_cex_engine::request_context::{CommandEntryError, Context, Operation, RetryPolicy};
 use safe_cex_engine::selected_read::{
     BackgroundReadError, CommandReadError, LocalRefusal, ReadPolicy, ReadRole, SelectedRead,
@@ -167,6 +169,18 @@ pub(crate) struct Execution {
     synthetic: bool,
 }
 
+/// `/v3/open-orders` lists the whole account in one answer, `UNTRIGGERED` stops included.
+const ORDERS_READ: OrderReadScope<'static> = OrderReadScope::Account {
+    key: "open-orders",
+    account: &["open-orders"],
+};
+
+/// When an orders reply was released, and the markets it could not list in full.
+struct OrdersRead {
+    mark: OrderReadMark,
+    unproven: Vec<String>,
+}
+
 struct Snapshot {
     generation: u64,
     revision: u64,
@@ -174,7 +188,7 @@ struct Snapshot {
     read: u32,
     rejected: bool,
     positions: Option<Vec<Position>>,
-    orders: Option<Vec<Order>>,
+    orders: Option<(Vec<Order>, OrdersRead)>,
     metadata: Option<(String, String, String)>,
 }
 
@@ -215,6 +229,8 @@ pub struct Account {
     reconcile_owed: bool,
     /// The orders read in flight started after every such ask, so it may release the fence.
     order_read_fresh: bool,
+    /// An order was accepted, or may have been, while the orders read in flight was out, so it may lack it.
+    placed_during_read: bool,
     snapshot: Option<Snapshot>,
     pub(super) generation: u64,
     revision: u64,
@@ -243,6 +259,14 @@ impl Account {
         self.leverage_versions
             .insert(symbol.to_owned(), (self.revision, now, leverage));
     }
+    /// An accepted or uncertain order's row comes later, so no orders list released before now covers it.
+    pub(crate) fn note_placed(&mut self) {
+        self.placed_during_read = self.orders_pending;
+        if let Some((_, read)) = self.snapshot.as_mut().and_then(|s| s.orders.as_mut()) {
+            read.unproven.push(String::new());
+        }
+    }
+
     /// An accepted cancel fences older reads and hides the order briefly; only
     /// a venue terminal event tombstones it, so an order the venue kept reappears.
     pub(crate) fn note_trigger_type(&mut self, raw: &wire::OrderRow<'_>) {
@@ -804,6 +828,7 @@ impl ApexOmni {
     /// write turned uncertain since) joins the read in flight, or starts one when none is.
     pub(crate) fn reconcile_uncertain_placement(&mut self, cx: &mut Cx<'_, Pending>) {
         if !cx.reconcile_reask() {
+            self.account.note_placed();
             self.account.order_read_fresh = false;
             self.account.reconcile_owed = true;
         } else if !self.account.orders_pending {
@@ -836,6 +861,7 @@ impl ApexOmni {
 
     fn request_orders(&mut self, cx: &mut Cx<'_, Pending>, generation: Option<u64>) {
         self.account.orders_pending = true;
+        self.account.placed_during_read = false;
         self.account.order_read_fresh = std::mem::take(&mut self.account.reconcile_owed);
         let pending = Request::Orders {
             read_epoch: cx.order_read_epoch(),
@@ -1097,31 +1123,46 @@ impl ApexOmni {
                     self.snapshot_failed(cx, generation, "invalid orders snapshot");
                     return;
                 }
+                let Some(mark) = cx.order_read_mark() else {
+                    self.snapshot_failed(cx, generation, "orders snapshot has no release");
+                    return;
+                };
                 // A clean read started after the mark releases the fence once published.
                 let release = std::mem::take(&mut self.account.order_read_fresh);
                 let unproven = rows.unproven().to_vec();
+                let mut read = OrdersRead {
+                    mark,
+                    unproven: unproven.clone(),
+                };
+                // The cover never speaks for a market this client does not carry.
+                read.unproven
+                    .retain(|symbol| symbol.is_empty() || cx.store.market(symbol).is_some());
+                if std::mem::take(&mut self.account.placed_during_read) {
+                    read.unproven.push(String::new());
+                }
                 // Bracket children share their parent's identity.
                 let rows = rows.commit(cx.store.orders().iter().cloned(), |o| {
                     base_id(&o.id).to_owned()
                 });
-                if let Some(generation) = generation {
+                let refused = if let Some(generation) = generation {
                     if let Some(snapshot) = self
                         .account
                         .snapshot
                         .as_mut()
                         .filter(|s| s.generation == generation)
                     {
-                        snapshot.orders = Some(rows);
+                        snapshot.orders = Some((rows, read));
                     }
                     // Released here only: this response's token certifies the orders read.
-                    if self.commit_snapshot(cx) && release {
-                        cx.orders_reconciled_except(&unproven, read_epoch);
-                    }
+                    self.commit_snapshot(cx)
                 } else {
-                    self.commit_orders(cx, rows, revision);
-                    if release {
-                        cx.orders_reconciled_except(&unproven, read_epoch);
-                    }
+                    self.commit_orders(cx, rows, revision, read)
+                };
+                // A refused market kept its old rows, so its fence waits for the next read.
+                if release && let Some(refused) = refused {
+                    let mut unproven = unproven;
+                    unproven.extend(refused);
+                    cx.orders_reconciled_except(&unproven, read_epoch);
                 }
                 if self.account.reconcile_owed {
                     self.heal_orders(cx);
@@ -1250,15 +1291,16 @@ impl ApexOmni {
         self.snapshot_failed(cx, generation, &error.message);
     }
 
-    /// Publishes a complete snapshot; true when this call published it.
-    fn commit_snapshot(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
+    /// Publishes a complete snapshot, answering `commit_orders`' refused markets;
+    /// `None` when this call published no orders.
+    fn commit_snapshot(&mut self, cx: &mut Cx<'_, Pending>) -> Option<Vec<String>> {
         if !self
             .account
             .snapshot
             .as_ref()
             .is_some_and(|s| s.positions.is_some() && s.orders.is_some())
         {
-            return false;
+            return None;
         }
         let snapshot = self.account.snapshot.take().expect("complete snapshot");
         if snapshot.revision < self.account.snapshot_floor {
@@ -1267,7 +1309,7 @@ impl ApexOmni {
                 code::SNAPSHOT_DISCARDED,
                 "ApeX snapshot predates retired terminal guards; retaining last state",
             );
-            return false;
+            return None;
         }
         let held = self.commit_positions(
             cx,
@@ -1278,7 +1320,8 @@ impl ApexOmni {
             !snapshot.rejected && !held && snapshot.revision == self.account.revision,
         );
         self.settle_fresh_positions(cx, snapshot.read, snapshot.rejected, held);
-        self.commit_orders(cx, snapshot.orders.expect("orders"), snapshot.revision);
+        let (orders, read) = snapshot.orders.expect("orders");
+        let refused = self.commit_orders(cx, orders, snapshot.revision, read);
         if let Some((id, maker, taker)) = snapshot.metadata {
             self.account.account_id = id;
             self.account.maker_fee = maker;
@@ -1287,7 +1330,7 @@ impl ApexOmni {
         self.account.initialized = true;
         // Queued only after the completing snapshot leg retires.
         self.follow_ups.push(crate::read::FollowUp::Balance);
-        true
+        refused
     }
 
     /// `readPositions`: wait on the next read. One already out may predate the
@@ -1397,9 +1440,27 @@ impl ApexOmni {
         );
     }
 
-    fn commit_orders(&mut self, cx: &mut Cx<'_, Pending>, mut rows: Vec<Order>, revision: u64) {
+    fn commit_orders(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut rows: Vec<Order>,
+        revision: u64,
+        mut read: OrdersRead,
+    ) -> Option<Vec<String>> {
         let versions = &self.account.order_versions;
         let newer = |id: &str| versions.get(base_id(id)).is_some_and(|v| *v > revision);
+        // ApeX still lists an order this client holds as ended or changed since, so the list
+        // proves nothing about that market's absences.
+        read.unproven.extend(
+            rows.iter()
+                .filter(|row| {
+                    let id = base_id(&row.id);
+                    newer(id)
+                        || self.account.terminal.contains_key(id)
+                        || self.account.cancelling.contains_key(id)
+                })
+                .map(|row| row.symbol.clone()),
+        );
         // Rows read before a later local change never win, even if the store dropped the id.
         rows.retain(|row| !newer(&row.id));
         for current in cx.store.orders() {
@@ -1428,7 +1489,13 @@ impl ApexOmni {
             let id = base_id(&row.id);
             !self.account.terminal.contains_key(id) && !self.account.cancelling.contains_key(id)
         });
-        cx.store.set_orders(rows);
+        // The snapshot can publish from its positions reply, so the orders reply's own release
+        // decides what these rows may replace. A market changed since keeps its rows, and is
+        // answered as refused, until the next account poll.
+        let refused =
+            cx.commit_orders_read_from(read.mark, ORDERS_READ, |_| true, rows, &read.unproven);
+        cx.store.set_orders_loaded();
+        refused
     }
 
     pub(crate) fn note_cancel(&mut self, cx: &mut Cx<'_, Pending>, ids: &[String]) {
@@ -1552,6 +1619,9 @@ impl ApexOmni {
             return true;
         }
         let snapshot = message.kind == "snapshot";
+        if snapshot {
+            cx.order_stream_live();
+        }
         for (kind, skipped) in [
             ("fill", contents.fills.as_ref().map(|rows| &rows.skipped)),
             ("order", contents.orders.as_ref().map(|rows| &rows.skipped)),
@@ -1860,6 +1930,10 @@ impl ApexOmni {
         if self.account.terminal.contains_key(&raw.id) {
             return;
         }
+        // `PENDING` is the answer again; the next status is the decision.
+        if order.filled > 0.0 || order.status != OrderStatus::Canceled && raw.status != "PENDING" {
+            cx.order_accepted(&raw.id);
+        }
         self.account.record_order(
             &raw.id,
             matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
@@ -1923,19 +1997,29 @@ impl ApexOmni {
                 ];
                 cx.store
                     .remove_orders(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+                // A socket that just opened may replay earlier orders; one created since is new.
+                let created = raw.created_at.map_or(0.0, execution_milliseconds);
                 if !snapshot
-                    && cx.now - self.account.opened_at > 5000.0
+                    && (cx.now - self.account.opened_at > 5000.0
+                        || created + 1000.0 >= self.account.opened_at)
                     && raw.updated_at.is_some_and(|at| cx.now - at <= 5000.0)
                     && !matches!(
                         raw.cancel_reason.as_ref(),
                         "" | "UNKNOWN_ORDER_CANCEL_REASON" | "INTERNAL_FAILED" | "USER_CANCELED"
                     )
                 {
-                    cx.notice(
-                        Level::Error,
-                        code::ORDER_REJECTED,
-                        raw.cancel_reason.as_ref(),
-                    );
+                    let reason = raw.cancel_reason.as_ref();
+                    // ApeX gives a post-only order that would trade the reason of any unfillable one.
+                    let error = if reason == "COULD_NOT_FILL"
+                        && order.time_in_force == Some(TimeInForce::PostOnly)
+                    {
+                        VenueError::post_only_refused(reason, reason)
+                    } else {
+                        VenueError::new(reason)
+                            .kind(ErrorKind::Rejected)
+                            .outcome(Outcome::Rejected)
+                    };
+                    cx.order_rejected(order, &error);
                 }
             }
             OrderStatus::Closed => {

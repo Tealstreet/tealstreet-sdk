@@ -1,4 +1,54 @@
-# HyroTrader v1 on the Bybit family
+# Bybit family
+
+## Tealstreet Demo (Paper)
+
+`Variant::Paper` is the `paper` venue, displayed as **Tealstreet Demo**
+(TEAL-590). It uses the ordinary Bybit linear engine, with fixed origins:
+
+- REST: `https://paper-tyo.tealstreet.io`; public market reads are proxied by
+  the service to Bybit mainnet.
+- Private WebSocket: `wss://paper-tyo.tealstreet.io/v5/private`, authenticated
+  with the demo key and subscribed to `order`, `execution`, `position`, `wallet`.
+- Public WebSocket: `wss://stream.bybit.com/v5/public/linear`.
+
+`testnet` does not change these origins, and custom endpoints are refused.
+Paper sends no broker header and uses single create/cancel routes. Its catalogue
+contains only trading USDT perpetuals. It has no identity, income or closed-PnL
+reads. It runs in LOCAL, COSIGNED and DELEGATED; the hosted rules are in
+`sdk-rs/hosts/server/DESIGN.md` under Hosted method scope (TEAL-594). Chase is offered on it (TEAL-593); additional order features belong
+to TEAL-596 and the other algos to TEAL-592.
+
+`tests/paper_variant.rs` drives private authentication, subscriptions, signed
+create/cancel requests, public startup and catalogue refresh through the engine.
+These are offline protocol tests, not a live service or fill simulation proof.
+
+### Import, wasm pin and NX follow-through
+
+The venue landed in [SDK #4300](https://github.com/Tealstreet/tealstreet-sdk/pull/4300).
+The service and initial web consumer landed in
+[NX #11519](https://github.com/Tealstreet/tealstreet-next/pull/11519).
+[NX #11544](https://github.com/Tealstreet/tealstreet-next/pull/11544) admitted
+the Copybara batch with `rust-beta-wasm-0e69970db46`; that SDK source contains
+#4300. These implementation steps do not need repeating.
+
+For a subsequent runtime change:
+
+1. Merge the reviewed SDK PR with successful public CI. If it changes a shared
+   contract, satisfy the NX companion rule in `mirrors/README.md` first.
+2. Let Copybara stage the import on `copybara/sdk-import` and publish the
+   guarded `copybara/sdk-import-ready` ref. Verify the `SdkMirror-RevId`;
+   never copy the SDK slice into NX by hand.
+3. Wait for exact-source `Rust / required coverage` and the published
+   `rust-beta-wasm` release. NX's pin PR admits the guarded import and matching
+   artifact together, including fingerprint/asset verification and any required
+   reviewed ModuleAPI version update. Follow NX's
+   `docs/runbooks/rust-release-v1.md` and this repo's
+   `docs/plans/callers/beta-wasm-auto-release.md`.
+4. After import, make any further web-only consumer changes in a separate NX PR.
+   This test/documentation follow-up changes no runtime contract or NX wiring.
+   Live service checks, lane promotion and box rolls are separate work.
+
+## HyroTrader v1
 
 The `Hyrotrader` variant supports Hyro-issued, per-challenge Bybit-style HMAC
 simulator keys and linear USDT perpetuals. OAuth/session tokens, mobile and a
@@ -173,6 +223,28 @@ restart of the account or the shared public feed:
   options but no other rows still lists options. A
   `refreshMarkets` arriving mid-walk supersedes it and lists every category.
 
+## Market list on a slow link (TEAL-119)
+
+Startup keeps every finished Trading page of the instrument list. A page with no answer
+(timeout, cut connection, 5xx, rate limit) is asked for again from the last good cursor by
+the same engine; other product types and account reads are unaffected. A full 1000-row
+page times out at 45 s and is asked for with a quarter of the rows, down to 50; those
+smaller pages get 65 s each. The two fit, with the retry pause, in the 120 s without a
+finished read after which the worker starts over (a new engine asks for 1000 rows again), so
+keep their sum below that. Spot sends no `limit` or cursor: its one read has nothing to
+shrink and keeps the 90 s discovery window.
+
+This differs from the TypeScript reference on purpose: `fetchTradingMarketsResponse` reads
+Trading as one 1000-row page, follows no cursor, keeps nothing and retries once.
+
+Pages read at different times are published only if the paging proves one list: each page
+has rows, its cursor moves on, and it repeats no symbol already held. A resumed page that
+fails this, or a refused cursor, drops every page and starts the list over. Until the last
+page arrives nothing is published, so a partial list is never reported as complete.
+
+Bybit's docs do not say whether a cursor survives a change of `limit`; that is unverified
+live, and the check above is what makes it safe.
+
 ## Balance between wallet events
 
 Bybit's `wallet` and `position` topics push on fills, fees and transfers, never on
@@ -211,6 +283,24 @@ are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconci
 - A wallet push drops any wallet read still in flight, so an older read never
   overwrites it.
 
+## Spot free balance per coin (TEAL-1293)
+
+`bybitspot` publishes each coin of the unified wallet at `balance.currencies` (`total`, `used`,
+`free`), from the wallet read and every wallet push. Other Bybit engines publish none, so perp
+sizing never reads a coin row as margin. `free` follows
+[Bybit's wallet docs](https://bybit-exchange.github.io/docs/v5/account/wallet-balance):
+
+- `walletBalance - locked`, where `locked` is what resting Spot orders hold.
+- Isolated margin also subtracts `totalPositionIM`, `totalOrderIM` and `bonus`.
+- Cross and portfolio margin with margin in use (`totalInitialMargin` not 0): no more than
+  `totalAvailableBalance` in that coin, at the wallet's own `usdValue / equity`. This can offer
+  less than Bybit would take. A coin that backs no margin is not limited this way.
+
+A figure Bybit did not send makes `free` and `used` NaN, which hosts read as unknown. It is never
+0. Nothing is published before a whole wallet read, because a push may name only the changed
+coins and a coin missing from the list reads as not held; a push that overtakes that first read
+asks for it again. A classic account's contract wallet holds no Spot coins, so it publishes none.
+
 ## Amend acknowledgements (TEAL-226)
 
 Before a Partial TP/SL edit, the guard still requires the captured order (apart
@@ -236,6 +326,26 @@ existing census ordering: the fresh-row merge and the engine's per-symbol refusa
 keep anything written after the census went out. Frames keep master's rule: they add or
 update rows and never remove a leg, since a delayed frame could otherwise remove a
 newer one. A cleared leg goes when the census lands.
+
+Those times are when the ask goes out. An engine that owns its rows, which HyroTrader's
+always does (it has no frame-fed page), reads then. A HyroTrader source asked from
+outside (`RefreshOrders`) also reads at once, but starts such a snapshot no sooner than
+1 s after its previous one: HyroTrader publishes no rate limit, and a snapshot is three
+reads. Asks waiting together share one snapshot, always one started after them
+(TEAL-1061; it used to answer without reading, leaving the change to the 5 s poll).
+
+The census belongs to the engine that owns the rows. A frame-fed page engine makes no
+census itself: it emits `orders.refresh`, and its data source (the LOCAL worker or the
+hosted server) makes the read. A page-side read removed a cleared stop only until the
+source's next frame, such as the parent's own amend, put it back (TEAL-1054).
+
+Clearing a leg its parent no longer has answers `10001` "order not modified". A clean
+2xx answer of exactly that is not yet a cancel: the command waits for one read of the
+parent by id (`/v5/order/realtime`). It is done only if that shows the open parent
+without the leg. A leg still shown, a parent not open or not returned, or a failed read
+ends it `unknown`, never done (TEAL-1061). That read moves no row, on a page or a source: the same
+censuses then remove the leg, or keep it if Bybit still lists it. A clear refused because the parent is
+gone stays an error and asks for the censuses too.
 
 On Linear the amended price usually shows from its private frame. Demo,
 HyroTrader and Brazil have no reliable private order stream, so they show it one
@@ -319,6 +429,23 @@ the SDK, and the worker posts `{ op: 'ws-diagnostic', data: [event] }`.
 Account UX, consuming that event in the web Requests Log, and the beta user
 document belong to the NX web workstream. Production promotion requires separate
 approval after reachability and that smoke pass are accepted.
+
+## Closed-history lifecycle evidence
+
+Transaction-log rows with an execution reference retain optional native decimal
+strings `positionAfter` and `executionQuantity` beside `tradeId`. They preserve
+signed post-event position size and exact execution quantity. Missing, empty or
+invalid evidence is omitted, never converted to flat. A source event whose
+explicit cash flow and fee are zero (an opening maker fill with no fee, for
+example) retains one balance-neutral `other` record, income 0 and `tranId`
+suffix `:position`, so its position evidence is not lost. Existing financial components, signs
+and identities are unchanged.
+
+The SDK joins these facts to executions, validates their quantities using decimal
+arithmetic, and independently establishes the initial position size. This keeps
+an add and partial close of a pre-window position from becoming a round trip.
+Income history retains its existing read-only cursor, owner and pacing path.
+The source contract is [Bybit's transaction log](https://bybit-exchange.github.io/docs/v5/account/transaction-log).
 
 ## Order-history terminal retention
 
@@ -464,6 +591,9 @@ Partial retains its sized quantity. `closeOnTrigger` supplies reduce-only intent
 not whole-position size; only Full mode or zero-quantity protection normalizes as `close`.
 Native standalone conditional stops are
 `standalone`. Virtual attached legs retain their parent's position lifetime.
+HyroTrader's private `order` push has no `tpslMode` or `createType`, though its REST rows do (live
+2026-12-23, TEAL-972). There `stopOrderType` names the mode: `StopLoss`/`TakeProfit` are Full and
+`PartialStopLoss`/`PartialTakeProfit` are Partial, so a whole stop stays at amount 0 on every push.
 A TP/SL row with a missing or unrecognized mode, or a HyroTrader row, leaves
 the scope unknown. The order frame preserves this field for the enforced-risk
 walk, so a position stop cannot protect an entry that fills after a sized stop
@@ -478,6 +608,28 @@ became, a Partial stop set through trading-stop and the Full `StopLoss`. A stand
 reduce-only `Stop` survived, as did both resting limit buys, one of them still carrying its
 attached Partial stop: an unfilled entry's stop is an order attribute until it fills.
 
+## Partial position-mode switch
+
+The switch request always names linear USDT. `/v5/position/switch-mode`
+answers retCode 0 with "Partial symbols switched successfully, excluding
+symbols with open orders or positions." when some of those symbols kept their
+old mode. The reply names none, so the engine treats the linear USDT symbols
+it sees with a working order or a non-zero position as kept.
+
+- A frame-fed engine (LOCAL page, COSIGNED, DELEGATED) sets and holds the new
+  mode only on the symbols that moved. A kept symbol keeps the mode it had,
+  and its data source keeps speaking for it, so a later order or stop edit
+  there sends that symbol's own `positionIdx`. In TEALSTREET-NEXT-ETK a stop
+  amend sent `positionIdx` 1 to a one-way symbol and was refused with 10001.
+  An already-set reply (110025) leaves out the same symbols, because it proves
+  nothing about the ones Bybit would skip.
+- A keyed engine re-reads positions, and reads each flat symbol's mode before
+  its next write, as it does after any switch.
+- The command succeeds. Its command error names the kept symbols (the first
+  five, then a count) and why, in place of Bybit's own text
+  (TEALSTREET-NEXT-E5Z). A Warn notice would only reach the app's log, not a
+  toast.
+
 ## No stop-loss on an order (TEAL-963)
 
 Bybit sends an order's `stopLoss` as `""` or `"0"` when it has none. The mapper marks
@@ -489,3 +641,10 @@ The writer never sends the bit beside a stop price or a working `__stop_loss` le
 clearing frame may be an older one, and only a census removes the leg. It covers Bybit linear, inverse, spot, Demo and
 the `paper` venue, which share this mapper. Web's `orderWithStopEvidence` read the same
 fact from `info.stopLoss`, which Rust rows do not carry.
+
+## HyroTrader: no causal open-orders read (TEAL-1006)
+
+`refreshes_orders` stays false for HyroTrader. It publishes no API documentation, so nothing says
+its `/v5/order/realtime` lists every conditional and position stop, or how far a read may lag a
+write. Bybit's own documentation does not speak for Hyro's simulator, which already differs from it
+in the rows above. Its snapshots keep publishing rows as before.

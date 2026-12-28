@@ -947,6 +947,23 @@ pub(crate) fn success(response: Response<'_>) -> Result<(), String> {
 }
 
 impl Venue for Bingx {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    /// `tradeMinUSDT`, as `trading.rs` refuses a manual order below it.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: self.trading.min_order_value(&market.id),
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(trading::engine_unknown_telemetry)
     }
@@ -1081,8 +1098,15 @@ impl Venue for Bingx {
     fn export_restart_state(&mut self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
         Some(self.trading.export_restart_links(store))
     }
-    fn restore_restart_state(&mut self, _store: &safe_cex_engine::Store, state: &[u8]) -> bool {
+    fn restore_restart_state(
+        &mut self,
+        _store: &safe_cex_engine::Store,
+        state: &[u8],
+    ) -> Result<(), safe_cex_engine::restart_state::Refusal> {
         self.trading.restore_restart_links(state)
+    }
+    fn restart_link_count(&self) -> Option<u32> {
+        Some(self.trading.restart_link_count())
     }
     fn on_frame_ingested(&mut self, cx: &mut Cx<'_, Pending>) {
         self.trading.refresh_observed(cx.store);

@@ -445,10 +445,11 @@ impl BingxSpot {
                     .map(|r| (wire::symbol(&r.symbol), r))
                     .collect();
                 cx.store.set_markets(rows);
-                cx.store.set_positions(vec![]);
-                // A private spot account holds no positions: its empty table is complete.
-                cx.store
-                    .reconcile_positions(self.credentials().is_some() && !cx.frame_fed());
+                if self.credentials().is_some() && !cx.frame_fed() {
+                    cx.store.set_no_positions();
+                } else {
+                    cx.store.set_positions(vec![]);
+                }
                 cx.store.set_hedged(false);
                 if !cx.frame_fed() {
                     self.public_read(
@@ -711,6 +712,11 @@ impl BingxSpot {
     }
 }
 impl Venue for BingxSpot {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("BingX")
     }

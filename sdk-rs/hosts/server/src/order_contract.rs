@@ -6,6 +6,7 @@ pub const SUBMIT_MAX: usize = 64 * 1024;
 pub const ACK_MAX: usize = 4 * 1024;
 pub const OUTCOME_MAX: usize = 8 * 1024;
 pub const KEY_MAX: usize = 128;
+const VENUE_CODE_MAX: usize = 32;
 
 /// Only the router's closed diagnostic vocabulary travels in receipts.
 pub(crate) fn unknown_cause(error: &Value) -> Option<&str> {
@@ -24,11 +25,42 @@ pub(crate) fn unknown_cause(error: &Value) -> Option<&str> {
     }
 }
 
-pub(crate) fn copy_unknown_cause(error: &Value, receipt_error: &mut Value) {
-    if receipt_error["outcome"] == "unknown"
+pub(crate) fn copy_error_classification(error: &Value, receipt_error: &mut Value) {
+    if receipt_error["outcome"] == "notSent"
+        && error["outcome"] == "notSent"
+        && error["kind"] == "rateLimited"
+        && error["causeCode"] == "PHEMEX_TRADING_CAPACITY"
+    {
+        receipt_error["kind"] = "rateLimited".into();
+        receipt_error["causeCode"] = "PHEMEX_TRADING_CAPACITY".into();
+    } else if receipt_error["outcome"] == "unknown"
         && let Some(code) = unknown_cause(error)
     {
         receipt_error["causeCode"] = code.into();
+    }
+}
+
+/// Names the exchange's own code on a refused receipt, for grouping only: it never decides the
+/// outcome. Beside `error`, not in it: routers and pages from before TEAL-1273 read an unknown
+/// `error` key as a malformed action receipt, and ignore one here.
+pub(crate) fn copy_refusal_code(error: &Value, receipt: &mut Value) {
+    if receipt["outcome"] != "refused" {
+        return;
+    }
+    let code = error["venueCode"].as_str().or_else(|| {
+        // A refused batch may name the code on its rows alone.
+        error["elements"]
+            .as_array()?
+            .iter()
+            .find_map(|row| row["error"]["venueCode"].as_str())
+    });
+    if let Some(code) = code.filter(|code| {
+        (1..=VENUE_CODE_MAX).contains(&code.len())
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_:-.".contains(&b))
+    }) {
+        receipt["venueCode"] = code.into();
     }
 }
 
@@ -189,7 +221,7 @@ pub(crate) fn client_order_id(venue: &str, intent: &str) -> Option<String> {
     match venue {
         "hyperliquid" | "hyperliquidspot" => Some(format!("0x{}", hex())),
         "bitget" | "bitgetusdc" | "bitgetinverse" | "okx" | "okxdemo" | "okxeu" | "okxeudemo"
-        | "blofin" | "binancepm" => Some(hex()),
+        | "okxspot" | "okxdemospot" | "blofin" | "binancepm" => Some(hex()),
         "lighter" | "lighter-robinhood" | "binanceinverse" | "asterdex" | "kraken" | "mexc" => None,
         // WOO refuses the UUID, and router/outbox accept only lossless forms, so it
         // omits the ID exactly as the action path's WOO limits already do.
@@ -253,7 +285,10 @@ fn trigger_shape(order: &serde_json::Map<String, Value>) -> bool {
 
 // 116aeae12: protected Session controls pin Bybit's no-caller-ID protection path.
 pub(crate) fn bybit_protection(venue: &str, order: &serde_json::Map<String, Value>) -> bool {
-    matches!(venue, "bybit" | "bybitdemo" | "bybitinverse" | "bybitspot") && trigger_shape(order)
+    matches!(
+        venue,
+        "bybit" | "bybitdemo" | "bybitinverse" | "bybitspot" | "paper"
+    ) && trigger_shape(order)
 }
 
 /// Venues whose native adapter refuses a caller ID by order shape, so those submits
@@ -266,9 +301,11 @@ pub(crate) fn trigger_refuses_caller_id(
 ) -> bool {
     let close = order.get("close").and_then(Value::as_bool) == Some(true);
     match venue {
-        "blofin" | "phemex" | "okx" | "okxdemo" | "okxeu" | "okxeudemo" | "bitget"
-        | "bitgetusdc" | "bitgetinverse" | "kucoin" | "bitunix" | "apexomni" | "cryptocom"
-        | "binance" | "binancespot" | "binancepm" => trigger_shape(order),
+        "blofin" | "phemex" | "okx" | "okxdemo" | "okxeu" | "okxeudemo" | "okxspot"
+        | "okxdemospot" | "bitget" | "bitgetusdc" | "bitgetinverse" | "kucoin" | "bitunix"
+        | "apexomni" | "cryptocom" | "binance" | "binancespot" | "binancepm" => {
+            trigger_shape(order)
+        }
         "bingx" | "paradex" => trigger_shape(order) || close,
         // Coinbase's adapter (futures and spot) refuses only a stop-market or close-only caller ID.
         "coinbase" | "coinbasespot" => {
@@ -382,7 +419,11 @@ pub(crate) fn action_wire_fingerprint(
         .collect())
 }
 
-fn canonical_value(value: &Value, out: &mut String, depth: usize) -> Result<(), &'static str> {
+pub(crate) fn canonical_value(
+    value: &Value,
+    out: &mut String,
+    depth: usize,
+) -> Result<(), &'static str> {
     if depth > 32 || out.len() > SUBMIT_MAX {
         return Err("not sent: parameters too large");
     }
@@ -447,7 +488,7 @@ mod activation_tests {
     #[test]
     fn bybit_protection_omission_is_exact_and_keeps_plain_and_other_venues() {
         let plain = json!({"type":"limit","amount":0.01,"price":55000});
-        for venue in ["bybit", "bybitdemo", "bybitinverse", "bybitspot"] {
+        for venue in ["bybit", "bybitdemo", "bybitinverse", "bybitspot", "paper"] {
             assert!(!super::bybit_protection(venue, plain.as_object().unwrap()));
             for field in ["triggerPrice", "stopLoss", "takeProfit"] {
                 let mut order = plain.clone();
@@ -510,6 +551,8 @@ mod activation_tests {
             "okxdemo",
             "okxeu",
             "okxeudemo",
+            "okxspot",
+            "okxdemospot",
             "bitget",
             "bitgetusdc",
             "bitgetinverse",

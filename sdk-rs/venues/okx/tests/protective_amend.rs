@@ -371,6 +371,76 @@ fn trailing_replacement_refusal_restores_exact_native_parameters_once() {
     );
 }
 
+/// The old stop is cancelled first, so an unconfirmed answer after that may leave none. A 5xx is
+/// ended by the engine itself, which used to say only that the change wasn't confirmed.
+#[test]
+fn an_unconfirmed_trailing_replacement_or_put_back_says_the_stop_may_be_gone() {
+    for put_back in [false, true] {
+        for lost in [false, true] {
+            let mut e = native_engine(TRAILING, "move_order_stop");
+            amend(&mut e, "91_tsl", Some(39940.), Some(5.));
+            let cancel = post(&prepared(&mut e, 5.), "/cancel-algos");
+            reply(
+                &mut e,
+                &cancel,
+                &envelope(r#"{"algoId":"91","sCode":"0"}"#),
+                6.,
+            );
+            let mut sent = post(&prepared(&mut e, 6.), "/order-algo");
+            if put_back {
+                reply(
+                    &mut e,
+                    &sent,
+                    r#"{"code":"1","data":[{"sCode":"51280","sMsg":"replacement refused"}]}"#,
+                    7.,
+                );
+                sent = post(&prepared(&mut e, 7.), "/order-algo");
+            }
+            let Action::Http(request) = &sent else {
+                panic!("not HTTP")
+            };
+            e.handle(
+                8.,
+                if lost {
+                    Event::HttpFailed {
+                        request: request.id,
+                        error: "connection closed",
+                    }
+                } else {
+                    Event::HttpResponse {
+                        request: request.id,
+                        response: safe_cex_engine::Response {
+                            status: 502,
+                            headers: "",
+                            body: "bad gateway",
+                        },
+                    }
+                },
+            );
+            let out = prepared(&mut e, 8.);
+            assert!(
+                !out.iter().any(
+                    |a| matches!(a, Action::Http(r) if r.method != safe_cex_engine::Method::Get)
+                ),
+                "nothing more is sent: {out:?}"
+            );
+            let error = out
+                .iter()
+                .find_map(|a| match a {
+                    Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+                    _ => None,
+                })
+                .expect("the edit reports a failure");
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+            assert_eq!(
+                error.message,
+                "Your old trailing stop was cancelled, but its replacement wasn’t confirmed, so this position may have no stop. Check your open orders before adding another stop.",
+                "put back {put_back}, lost {lost}"
+            );
+        }
+    }
+}
+
 fn held_cancel(e: &mut Engine<Okx>) -> safe_cex_engine::request_context::Permit {
     held_cancel_at(e, 5.)
 }
@@ -1104,4 +1174,71 @@ fn lost_source_read_ends_not_sent_without_an_unknown_event() {
         .count();
     assert_eq!(outcome, Some(Some(safe_cex_engine::Outcome::NotSent)));
     assert_eq!(events, 0, "{out:?}");
+}
+
+/// TEALSTREET-NEXT-FAH (2026-12-16): the stored stop changed while its native parameters
+/// were read. Nothing was sent, so the guard is the expected protective-amend refusal; a
+/// failed, foreign or terminal source read keeps its plain error.
+#[test]
+fn a_stop_changed_during_its_source_read_is_an_expected_unsent_refusal() {
+    for case in ["repriced", "canceled", "foreign", "terminal"] {
+        let mut o = stored("91_sl", OrderType::StopLoss);
+        o.trigger_type = Some(StopTriggerType::LastPrice);
+        let mut e = frame_writer(o);
+        amend(&mut e, "91_sl", Some(36500.), None);
+        let read = source_read(&mut e);
+        let row = r#"{"instId":"BTC-USDT-SWAP","algoId":"91","ordType":"trigger","state":"live","side":"sell","sz":"2","reduceOnly":"true","triggerPx":"36000","triggerPxType":"last"}"#;
+        let response = match case {
+            "foreign" => envelope(&row.replace("\"algoId\":\"91\"", "\"algoId\":\"99\"")),
+            "terminal" => envelope(&row.replace("\"state\":\"live\"", "\"state\":\"canceled\"")),
+            _ => envelope(row),
+        };
+        match case {
+            "repriced" => {
+                let mut changed = e.store().order("91_sl").unwrap().clone();
+                changed.price = 35800.;
+                e.store_mut().upsert_order(changed);
+            }
+            "canceled" => {
+                e.store_mut()
+                    .set_order_status("91_sl", OrderStatus::Canceled);
+            }
+            _ => {}
+        }
+        reply(&mut e, &read, &response, 6.);
+        let out = prepared(&mut e, 6.);
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::Http(r) if r.method != safe_cex_engine::Method::Get)),
+            "{case}"
+        );
+        let error = out
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 20, error }) => Some(error),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{case}: {out:?}"));
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::NotSent),
+            "{case}"
+        );
+        let changed = matches!(case, "repriced" | "canceled");
+        if changed {
+            assert_eq!(
+                error.message,
+                "OKX order changed while its native parameters were read; the order is unchanged"
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["causeCode"],
+            if changed {
+                serde_json::json!("PROTECTIVE_AMEND_REFUSED")
+            } else {
+                serde_json::Value::Null
+            },
+            "{case}"
+        );
+    }
 }

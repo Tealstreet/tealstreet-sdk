@@ -2386,6 +2386,11 @@ fn cumulative_quote_prices_and_equal_endpoint_corrections_preserve_native_units(
         } else {
             "BTC-CDE"
         };
+        // Only CFM futures are ordered in contracts (TEAL-1113).
+        assert_eq!(
+            s.e.store().market(product).unwrap().contract_size,
+            Some(1.0 / native_scale as f64)
+        );
         let row = |filled: usize, average: &str| {
             let mut row = user_order(
                 "quote-progress",

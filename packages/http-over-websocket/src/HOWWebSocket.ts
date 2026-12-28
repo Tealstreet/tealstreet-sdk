@@ -3,13 +3,13 @@ import Emitter from 'tiny-emitter';
 
 import { ReconnectingWebSocket } from '@tealstreet/reconnecting-websocket/src/ReconnectingWebsocket';
 
-import { getUniqueLatencyDomains, syncServerTime } from './config';
+import { getUniqueLatencyDomains, isTokenExpired, syncServerTime } from './config';
 import { diagnosticUrl, stripDiagnosticUrlQueries } from './diagnosticUrl';
 import { decodeTradeTunnelMessage } from './tradeTunnelBinaryFrame';
 import { noteTunnelDialFailed, noteTunnelDialOpened, tunnelDialUrl } from './tunnelEndpoints';
 import { ConnectionDiagnostics, HiddenTimerLateness } from './connectionDiagnostics';
 
-import { HOWWebSocketAuthState, LatencyEntry } from './types';
+import { type HOWConnectionState, HOWWebSocketAuthState, LatencyEntry } from './types';
 
 // Import ws package for Node.js/Bun - needed because Bun's native WebSocket
 // doesn't support ALPNProtocols which is required to force HTTP/1.1
@@ -41,7 +41,13 @@ const extractDomainFromUrl = (url: string): string | null => {
 };
 
 const WAITING_REDIAL_INTERVAL_MS = 5_000;
+// The tunnel asks this long before a token ends, so a token asked about sooner lasts no longer than this.
+const RENEWAL_LEAD_MS = 30_000;
 const CONNECT_TIMEOUT_MS = 4_000;
+/** How long a slept socket is kept for the answers to requests it already took. */
+// Shorter than the grace in `answerWait.ts`: new orders and cancels wait for the new socket meanwhile.
+const OLD_SOCKET_GRACE_MS = 2_000;
+const SILENCE_LIMIT_MS = 25_000;
 const CONNECT_AUDIT_MARGIN_MS = 2_000;
 const CONNECT_CHECK_TICK_MS = 1_000;
 
@@ -70,6 +76,16 @@ export class HOWWebSocket {
   isTokenSent = false;
   tokenSentAt = 0;
   authState = HOWWebSocketAuthState.Unknown;
+  /** The token this session was accepted with; empty when the tunnel admitted it without one. */
+  acceptedToken = '';
+  private sentToken = '';
+  /** The tunnel asked for a new token before the accepted one ends: not tried yet, or tried and failed. */
+  renewal?: 'due' | 'failed';
+  /** Renews with the token lookup that signed this session in. */
+  renew?: () => void;
+  private lastPromptedRenewalAt = 0;
+  onState?: (state: HOWConnectionState) => void;
+  private reportedState: HOWConnectionState = 'closed';
 
   lastGoodPong = +new Date();
   lastMessageTimeout?: NodeJS.Timeout;
@@ -200,10 +216,42 @@ export class HOWWebSocket {
     return false;
   };
 
+  /** Whether the tunnel still waits for a new token. Once the accepted one ends, the ordinary Bad state renews instead. */
+  isRenewalDue(): boolean {
+    if (this.renewal && this.authState === HOWWebSocketAuthState.Good && isTokenExpired(this.acceptedToken)) {
+      this.renewal = undefined;
+      this.reportAuthFailure('ExpiredSignature');
+    }
+    return this.renewal === 'due';
+  }
+
+  /** A renewal leaves the session `ready` for as long as the token it replaces still works. */
+  private get state(): HOWConnectionState {
+    if (!this.isOpen) return 'closed';
+    const renewing = this.renewal === 'due' && this.acceptedToken !== '' && !isTokenExpired(this.acceptedToken);
+    if (this.authState === HOWWebSocketAuthState.Good || renewing) return this.isTimeSynced ? 'ready' : 'open';
+    return this.authState === HOWWebSocketAuthState.Bad ? 'refused' : 'open';
+  }
+
+  reportState() {
+    const { state } = this;
+    if (this.isDisposed || (state === this.reportedState && state !== 'closed')) return;
+    this.reportedState = state;
+    this.onState?.(state);
+  }
+
+  private clearAcceptedToken() {
+    this.acceptedToken = '';
+    this.sentToken = '';
+    this.renewal = undefined;
+    this.renew = undefined;
+  }
+
   private reportAuthFailure(error: string) {
     this.epoch++;
     this.authState = HOWWebSocketAuthState.Bad;
     console.error(`[HOW] Tunnel auth failed: ${error}`);
+    this.reportState();
   }
 
   private reportReconnectFailures() {
@@ -286,6 +334,28 @@ export class HOWWebSocket {
     this.lastWaitingRedialAt = Date.now();
     this.ws.reconnect();
     return true;
+  };
+
+  /**
+   * For a page that slept: this socket may be dead, so nothing new is sent on it. An answer that came
+   * back before the page could read it still counts, so requests already sent get a moment first.
+   */
+  replaceSocket = (): void => {
+    const socket = this.ws;
+    if (this.isDisposed || !socket || socket.loopState.phase !== 'connected') {
+      if (!this.isDisposed) socket?.reconnect();
+      return;
+    }
+    const until = Date.now() + OLD_SOCKET_GRACE_MS;
+    this.epoch++;
+    this.isOpen = false;
+    this.reportState();
+    const replace = () => {
+      if (this.isDisposed || this.ws !== socket || this.isOpen || socket.loopState.phase !== 'connected') return;
+      if (this._activeEventHandlers.size && Date.now() < until) setTimeout(replace, 25);
+      else socket.reconnect();
+    };
+    replace();
   };
 
   /** Timer delivery is not a deadline: check elapsed wall time whenever JS runs. */
@@ -371,6 +441,7 @@ export class HOWWebSocket {
       this.isTokenSent = false;
       this.tokenSentAt = 0;
       this.authState = HOWWebSocketAuthState.Unknown;
+      this.clearAcceptedToken();
       clearTimeout(this.connectCheckTimeout);
       this.connectCheckTimeout = undefined;
 
@@ -380,6 +451,9 @@ export class HOWWebSocket {
 
       // Start latency checks after a short delay to let connection stabilize
       this.startLatencyChecks();
+      // A frozen page can open a new connection without having heard the old one close.
+      this.reportedState = 'closed';
+      this.reportState();
     }
   };
 
@@ -394,10 +468,12 @@ export class HOWWebSocket {
   private armSilenceReconnect = () => {
     clearTimeout(this.lastMessageTimeout);
     this.lastMessageTimeout = this.observedTimeout(() => {
-      if (!this.isDisposed) {
-        this.ws?.retryConnection();
-      }
-    }, 25_000);
+      if (this.isDisposed) return;
+      // After a sleep this runs before an answer that already arrived is read, so requests still waiting
+      // get a moment. It reconnects either way.
+      if (this._activeEventHandlers.size && this.ws?.loopState.phase === 'connected') this.replaceSocket();
+      else this.ws?.retryConnection();
+    }, SILENCE_LIMIT_MS);
   };
 
   ping = () => {
@@ -416,6 +492,7 @@ export class HOWWebSocket {
     this.epoch++;
     this.isTokenSent = true;
     this.tokenSentAt = Date.now();
+    this.sentToken = data.token;
     this.authState = HOWWebSocketAuthState.Unknown;
     const message = JSON.stringify(data);
     this.validateAndSend(message, data, true);
@@ -427,10 +504,21 @@ export class HOWWebSocket {
         const json = await decodeTradeTunnelMessage(msgData);
         if (json?.type === 'rpc.auth') {
           //{"type":"rpc.auth","error":"ExpiredSignature"}
-          if (Boolean(json?.error)) {
+          const accepted = this.authState === HOWWebSocketAuthState.Good ? this.acceptedToken : '';
+          if (json?.error === 'ExpiredSignature' && accepted && !isTokenExpired(accepted)) {
+            // Unprompted on a signed-in socket: the token ends soon and still works until then.
+            this.renewal = 'due';
+            // Tokens too short-lived to stop the asking are not chased: the next request renews instead.
+            if (Date.now() - this.lastPromptedRenewalAt >= RENEWAL_LEAD_MS) {
+              this.lastPromptedRenewalAt = Date.now();
+              this.renew?.();
+            }
+          } else if (Boolean(json?.error)) {
             this.reportAuthFailure(String(json.error));
           } else {
             this.epoch++;
+            this.acceptedToken = this.sentToken;
+            this.renewal = undefined;
             this.authState = HOWWebSocketAuthState.Good;
           }
         }
@@ -464,6 +552,7 @@ export class HOWWebSocket {
         if (json?.type === 'rpc.latency') {
           this.handleLatencyResponse(json);
         }
+        this.reportState();
       } catch {}
     }
   };
@@ -482,6 +571,7 @@ export class HOWWebSocket {
     this.isTimeSynced = false;
     this.isTokenSent = false;
     this.authState = HOWWebSocketAuthState.Unknown;
+    this.clearAcceptedToken();
     clearTimeout(this.lastMessageTimeout);
     if (!this.isDisposed) {
       if (event?.code === 4000 && this.ws?.loopState.phase === 'stopped') {
@@ -505,6 +595,7 @@ export class HOWWebSocket {
     // Stop latency checks
     this.stopLatencyChecks();
     if (!this.isDisposed) this.scheduleConnectCheck();
+    this.reportState();
   };
 
   // ==================== Latency Tracking ====================
@@ -673,6 +764,7 @@ export class HOWWebSocket {
     this.isTimeSynced = false;
     this.isTokenSent = false;
     this.authState = HOWWebSocketAuthState.Unknown;
+    this.clearAcceptedToken();
 
     if (this.pingTimeoutId) {
       clearTimeout(this.pingTimeoutId);

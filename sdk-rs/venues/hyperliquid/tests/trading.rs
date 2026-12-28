@@ -568,9 +568,10 @@ fn queued_leverage_uses_margin_mode_from_preceding_command() {
 }
 // TEAL-950: the (50, approved 30) row used to place without a builder; every
 // configured pair now rides the order and Hyperliquid enforces the approved rate.
+// An explicit 0 is a rate too, never the 1 bp default (TEAL-927).
 #[test]
 fn configured_builder_pair_rides_every_order_whatever_the_approved_rate() {
-    for fee in [30, 50] {
+    for fee in [0, 30, 50] {
         let (mut e, _) = ready_custom(
             "disabled",
             false,
@@ -661,6 +662,33 @@ fn a_builder_fee_exempt_account_places_without_a_builder_or_an_approval_read() {
     let b = body(&r);
     assert_eq!(b["action"]["grouping"], "normalTpsl");
     assert!(b["action"].get("builder").is_none(), "{b}");
+}
+
+#[test]
+fn builder_fee_exemption_omits_the_builder_on_taker_orders_and_restores_it_when_off() {
+    for exempt in [false, true] {
+        let (mut e, _) = if exempt {
+            ready_builder_fee_exempt()
+        } else {
+            ready("disabled")
+        };
+        e.handle(
+            2000.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts(
+                    r#"{"symbol":"BTC-PERP","type":"market","side":"buy","amount":1}"#,
+                )],
+            }),
+        );
+        let request = write(&mut e);
+        let action = &body(&request)["action"];
+        assert_eq!(
+            action["orders"][0]["p"], "105",
+            "marketable buy above the 100 mid"
+        );
+        assert_eq!(action.get("builder").is_none(), exempt, "{action}");
+    }
 }
 
 #[test]
@@ -892,6 +920,7 @@ fn missing_installed_signer_refuses_cancel_without_changing_order_status() {
                 "frontendOpenOrders" => {
                     r#"[{"coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc"}]"#
                 }
+                "referral" => r#"{"referredBy":null}"#,
                 other => panic!("unexpected read {other}"),
             };
             reply(&mut e, &request, 200, fixture);
@@ -1352,8 +1381,19 @@ fn terminal_cancel_miss_allows_amend_and_regular_cancel_as_ts() {
     }
 }
 
+fn find_final(e: &mut Engine<Hyperliquid>) -> safe_cex_engine::HttpRequest {
+    prepared_now(e)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if kind(&r) == "orderStatus" => Some(r),
+            _ => None,
+        })
+        .expect("the ended order's final status is read")
+}
+
 #[test]
 fn filled_source_aborts_inflight_amend_but_own_cancel_frame_allows_replacement() {
+    support::answer_final_by_hand();
     for terminal in ["filled", "canceled"] {
         let (mut e, socket) = ready("disabled");
         open_order(&mut e, socket, 1900.0);
@@ -1381,6 +1421,9 @@ fn filled_source_aborts_inflight_amend_but_own_cancel_frame_allows_replacement()
             2002.0,
             r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
         );
+        let read = find_final(&mut e);
+        let open = if terminal == "filled" { 0. } else { 1. };
+        support::answer_final(&mut e, &read, terminal, 1., open);
         let actions = fire_timers(&mut e);
         if terminal == "filled" {
             assert!(
@@ -1390,7 +1433,7 @@ fn filled_source_aborts_inflight_amend_but_own_cancel_frame_allows_replacement()
             );
             assert!(actions.iter().any(|a| matches!(a,
                 Action::Notice(Notice::CommandFailed { command: 1, error })
-                if error.legacy_text().contains("source was filled"))));
+                if error.legacy_text().contains("had already filled before it could be changed"))));
         } else {
             let replacement = action_write(&actions);
             assert_eq!(body(replacement)["action"]["orders"][0]["p"], "105");
@@ -1776,7 +1819,7 @@ fn market_entry_attaches_its_legs_under_normal_tpsl() {
         assert_eq!(wires.len(), 3, "{side}");
         assert_eq!(wires[0]["c"], CLOID);
         assert_eq!(wires[0]["p"], parent_p);
-        assert_eq!(wires[0]["t"]["limit"]["tif"], "Gtc");
+        assert_eq!(wires[0]["t"]["limit"]["tif"], "Ioc");
         assert_eq!(wires[0]["r"], false);
         for (wire, (kind, trigger)) in wires[1..].iter().zip([("sl", "80"), ("tp", "120")]) {
             assert_eq!(wire["a"], wires[0]["a"]);

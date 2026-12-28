@@ -28,6 +28,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
   const noHistory = is('hyperliquidspot', 'krakenspot', 'binancespot', 'binanceinverse');
   const noOrdersOrIncome = noHistory || is('apexomni', 'bitrue', 'kucoinspot');
   const record: EngineCapabilities = {
+    refusesRestingEntryLegs: is('paradex'),
     reduceOnlyMarket: is(
       'bingx',
       'weex',
@@ -112,7 +113,8 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
     marketRefresh: is('bybit', 'bybitdemo', 'bybitinverse', 'bybitspot', 'hyrotrader'),
     positionHistory: is('kraken', 'bitget', 'bitgetusdc', 'bitgetinverse') ? 'fillsAccount'
       : is('binance', 'hyperliquid', 'paradex') ? 'fillsSymbol'
-      : is('bybit', 'bybitdemo', 'hyrotrader') ? 'bybit'
+      : is('bybit') ? 'bybitLifecycles'
+      : is('bybitdemo', 'hyrotrader') ? 'bybit'
       : is(...OKX) ? 'okx' : is('blofin') ? 'blofin' : is('woo') ? 'wooOrders' : is('bitunix') ? 'bitunix' : 'unsupported',
     closedPositionFormat: is('bybit', 'bybitdemo', 'hyrotrader', 'bybitinverse') ? 'bybit'
       : is(...OKX) ? 'okx' : is('blofin') ? 'blofin' : is('bitunix') ? 'bitunix' : 'unsupported',
@@ -141,19 +143,26 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
       'lighter-robinhood', ...OKX, 'blofin', 'hyrotrader', 'paradex', 'phemex',
     ),
     orderReadCovers: is(
+      'apexomni',
+      'asterdex',
+      'backpack',
       'binance',
       'binancepm',
       'binanceinverse',
       'binancespot',
+      'binanceoptions',
       'bingx',
       'bitget',
       'bitgetinverse',
       'bitgetusdc',
+      'bitrue',
       'blofin',
       'bybit',
       'bybitdemo',
       'bybitinverse',
       'bybitspot',
+      'cryptocom',
+      'derive',
       'hyperliquid',
       'hyperliquidspot',
       'lighter',
@@ -166,6 +175,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
       'bybit', 'bybitdemo', 'bybitinverse', 'cryptocom', 'grvt', 'hyperliquid', 'kraken', 'lighter',
       'lighter-robinhood', 'paradex', 'woo',
     ),
+    referrer: is('hyperliquid'),
     ...overrides,
   };
   // The engine reports a record exactly when `options` is on; an override may name its own.

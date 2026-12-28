@@ -82,6 +82,8 @@ export function commandTimeoutEvidenceOf(value: unknown): CommandTimeoutEvidence
 export function commandTimeoutEvidenceFromError(value: unknown): CommandTimeoutEvidence | undefined;
 
 export const DEFAULT_COMMAND_TIMEOUT_MS: 120000;
+/** The wait for a command placing `orders` orders: `baseMs`, plus 2 s for each order past 32. */
+export function commandWaitMs(baseMs: number, orders?: number): number;
 /** Closed caller write names only; never a payload, URL or native endpoint inference. */
 export function writeCommandOf(value: unknown): string | undefined;
 
@@ -120,6 +122,8 @@ export interface HttpPacket {
   /** Native admission hint; never sent as an HTTP header or payload field. */
   readClass?: 'normal' | 'critical' | 'reconciliation' | 'bulk';
   signal?: AbortSignal;
+  /** Once sent, only `signal` ends the request: its owner keeps the time limit. */
+  endsBySignal?: boolean;
   /** Host-only observation; never serialized or used for admission authority. */
   onPreparationStage?(stage: HttpPreparationStage, route?: 'direct' | 'proxy' | 'tunnel'): void;
   /** Diagnostic-only observation after invoking fetch; never grants admission. */
@@ -161,6 +165,8 @@ export interface Transport {
   /** Upgrade headers must be supported without dropping authentication. */
   webSocketHeaders?: boolean;
   now(): number;
+  /** A write is going out: until the returned call, `now` leaves out any time the page does not run. */
+  awaitAnswer?(): () => void;
   connect(
     url: string,
     handlers: { binary?: boolean; onBinary?(data: Uint8Array): void; context?: { feed: string; recover: boolean; rejectRoute?: boolean }; channel?: 'public' | 'private' | 'business'; publicTopics?: boolean; headers?: Record<string, string>; onOpen(): void; onMessage(text: string): void; onClose(code?: number): void; onRouteExhausted?(): void },
@@ -488,6 +494,7 @@ export interface EngineHostOptions {
    * Deterministic signing requires this explicit override, intended for fixtures. */
   signingEntropy?: EntropyProvider;
   /** Whole-command waiting deadline, including pagination; default 120000 ms.
+   * A placement of more than 32 orders waits longer (`commandWaitMs`).
    * Positive safe integer <= 2147483647. Long history queries may need a larger value.
    * Expiry does not cancel venue work or retry it. */
   commandTimeoutMs?: number;
@@ -502,6 +509,11 @@ export interface CommandOptions {
    * Checked at command-owned managed HTTP continuations/handoffs until native terminal, even after caller timeout.
    * Requires native httpCommandOwner metadata. */
   assertCurrent?(): void;
+  /** Synchronously return undefined, or throw to keep a request of this command from being sent; the
+   * command then fails NotSent with that error's message and kind. Asked before each request until the
+   * command's first write has gone out, and never of an answer: a command that has begun must finish.
+   * Requires native httpCommandOwner metadata. */
+  beforeSend?(): void;
   /** Override the host deadline for this call only; same bounds as commandTimeoutMs.
    * The effective wait also enters the engine as receipt metadata; never the venue. */
   timeoutMs?: number;
@@ -561,6 +573,7 @@ export interface EngineHealth {
 export interface EngineHelperCapabilities {
   resolveLeverageContext?: boolean;
   fetchAlgoOrders?: boolean;
+  tickerInterest?: boolean;
 }
 
 /** The subset of the wasm-bindgen engine the host drives. */
@@ -629,8 +642,12 @@ export interface WasmEngineLike {
   setSourceClockOffset?(offsetMs: number | undefined): void;
   /** Venue state kept across an engine restart for one account scope. */
   exportRestartState?(scope: string): Uint8Array | undefined;
-  /** Restore an earlier engine's export for the same scope; false applies nothing. */
-  restoreRestartState?(scope: string, record: Uint8Array): boolean;
+  /** Restore an earlier engine's export for the same scope: 0 applied, a negated refusal applies nothing. */
+  restoreRestartState?(scope: string, record: Uint8Array): number;
+  /** How many restart links the engine holds now. */
+  restartLinkCount?(): number | undefined;
+  /** `[step, minimum, contracts]` for each slice now, in order units; absent on older builds. */
+  sliceMinimum?(symbol: string, marketOrder: boolean, reduceOnly: boolean, slices: number): Float64Array | undefined;
   takeFrame(now: number, marketOnly: boolean): Uint8Array | undefined;
   snapshotFrame(now: number): Uint8Array;
   /** Full private sections and unflushed catalog; absence is unsupported. */
@@ -684,6 +701,9 @@ export interface WasmEngineLike {
   timer(timer: number, now: number): string;
 }
 
+/** Why an engine refused a restart record. */
+export type RestartRefusal = 'account' | 'version' | 'malformed' | 'tooLarge' | 'lostEvidence';
+
 export class EngineHost {
   readonly dead: boolean;
   readonly deadError?: EngineDeadError;
@@ -715,6 +735,14 @@ export class EngineHost {
   exportRestartState(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */
   restoreRestartState(scope: string, record: ArrayBuffer | Uint8Array): boolean;
+  /** Diagnostics: links held now, and why the last record given was refused. */
+  restartLinks(): { held: number; refusal?: RestartRefusal } | undefined;
+  /** The step and smallest order the venue takes now, as a TWAP start is gated on them, and
+   * whether they count contracts (`Market.contractSize` coin each) rather than coin. */
+  sliceMinimum(
+    symbol: string,
+    order?: { market?: boolean; reduceOnly?: boolean; slices?: number },
+  ): { step: number; minimum: number; contracts: boolean } | undefined;
   snapshot(): ArrayBuffer;
   accountSnapshot(): ArrayBuffer;
   socketHealth(): Record<EngineSocketChannel, EngineSocketStats>;
@@ -799,7 +827,7 @@ export type EnforcedRiskRuntimeMessage = { key: string; params: Record<string, u
 export type EnforcedRiskOutcomeWire =
   | { send: true; nativeSize: number; capped: boolean; decision: Record<string, unknown>; sends: Record<string, unknown>[] }
   | { send: false; decision: Record<string, unknown>; message: string; messageInfo?: Record<string, unknown> };
-export type EnforcedRiskAutoStopReason = 'notEnforced' | 'flat' | 'unknown' | 'pastMaxLoss' | 'noFit' | 'liquidation';
+export type EnforcedRiskAutoStopReason = 'notEnforced' | 'flat' | 'unknown' | 'pastMaxLoss' | 'noFit' | 'liquidation' | 'stopLimit';
 /** script-api-core's `EnforcedRiskReservations`: the host's ledger for the account. */
 export type EnforcedRiskReservationsWire = { sends: unknown[]; journals: unknown[] };
 /** A stop row's terms while an amend of it is unsettled (`resolveUncertainStops`), keyed by the row's id. */
@@ -813,8 +841,10 @@ export type EnforcedRiskStopTermsWire = {
 /**
  * The web gate's `planOpening` decision on the store book, for an order that is not an algo: it prices the side's
  * planned stop and the order's own stop, which an algo never carries. The caller keeps what only it runs: the
- * unconfirmed-stop latch, algo admission (an algo's plan and `algoRefused`), the market-minimum refusal of a
- * sized-down send, and the preview's Full-stop check.
+ * unconfirmed-stop latch, algo admission (an algo's plan and `algoRefused`), the wait for unread data, the wording of
+ * a trader's stop on the wrong side, the market-minimum refusal of a sized-down send, and the preview's Full-stop check.
+ * A send and a preview are decided alike: Auto SL's stops count where they go once the order is sent (TEAL-1049), so
+ * the host must move them, and retry a move that fails.
  */
 export type EnforcedRiskOpeningRequest = {
   account: string;
@@ -822,7 +852,6 @@ export type EnforcedRiskOpeningRequest = {
   policy: EnforcedRiskPolicyRecord;
   candidate: EnforcedRiskCandidateWire;
   gateMode: 'cap' | 'refuse';
-  preview?: boolean;
   /** An order that only opens (a program's): no part of it is credited as closing. */
   opening?: boolean;
   /** Epoch ms. */
@@ -852,7 +881,8 @@ export type EnforcedRiskOpeningAnswer =
   | { kind: 'noMarket' }
   | {
     kind: 'refuse';
-    reason: EnforcedRiskAutoStopReason | 'stopLimit';
+    /** The last two: a resting entry's attached stop would have to move and cannot (TEAL-1004). */
+    reason: EnforcedRiskAutoStopReason | 'attachedStop' | 'attachedStopUnread';
     message: EnforcedRiskRuntimeMessage;
     /** Present when the request carried a ledger: keep it. */
     reservations?: EnforcedRiskReservationsWire;
@@ -891,6 +921,14 @@ export type EnforcedRiskAutoStopRequest = {
    * even back to the same user: a change forgets Auto SL's memory, as the web's does. Pass it on every call.
    */
   ownerLifetime?: number;
+  /**
+   * As in the CLI maintainer's `view` (`engine.d.mts`): when the last complete positions list was asked for, how many
+   * complete lists came with no such date, and whether the private connection is up. The wasm store carries none of
+   * them. Left out, only a position seen to leave the list ends its trade's frozen max loss.
+   */
+  positionsRequestedAt?: number;
+  positionsUndated?: number;
+  privateLive?: boolean;
 };
 /**
  * The page's one reader of the server's `trade.enforcedRiskAutoStopOwned` (the web's `readServerRecord`), which the
@@ -907,16 +945,21 @@ export type EnforcedRiskOwnershipReader = {
 };
 export type EnforcedRiskAutoStopResult =
   | { kind: 'price'; price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean }
-  | { kind: 'none'; reason: EnforcedRiskAutoStopReason; minStopDistancePct?: number }
+  | { kind: 'none'; reason: EnforcedRiskAutoStopReason; blockedBy?: { kind: 'market' | 'entry'; price: number }; minStopDistancePct?: number }
   | { kind: 'refused'; price: number; reason: string; minStopDistancePct?: number };
 export type EnforcedRiskAutoStopAnswer =
   | { kind: 'noMarket' }
+  /** Not enforced, not Auto SL's side, not judged yet (`pending`), or its balance is unread. */
   | { kind: 'notPlanned' }
   | {
     kind: 'plan';
     result: EnforcedRiskAutoStopResult;
-    /** Whether the side holds a position; null while positions are not loaded. */
+    /** Whether the side holds a position; null while the list cannot say. */
     open: boolean | null;
+    /** The list shows a position there, though an out-of-date one leaves `open` null. */
+    shown: boolean;
+    /** Place, tighten or grow a stop at `result`, never loosen one. */
+    loosensNone: boolean;
     wholeStopId: string | null;
     /** The frozen max loss record after this plan, for `trade.enforcedRiskAutoStopFrozen`. */
     frozen: unknown;

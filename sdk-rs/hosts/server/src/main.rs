@@ -1,7 +1,7 @@
 use safe_cex_exchange_server::accounts::Registry;
+use safe_cex_exchange_server::accounts::partner_accounts::{PartnerAccounts, hyperliquid_roles};
 use safe_cex_exchange_server::auth::{PROXY_PUBLIC_KEY, Verifier};
-use safe_cex_exchange_server::config::{Config, ResidentLimits};
-use safe_cex_exchange_server::host_notify::HostNotifier;
+use safe_cex_exchange_server::config::{Config, FlowstackLimits, ResidentLimits};
 use safe_cex_exchange_server::http::{App, drain, router};
 use safe_cex_exchange_server::state::{Log, Metrics};
 use safe_cex_exchange_server::threads::EngineThreads;
@@ -13,6 +13,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _sentry = safe_cex_exchange_server::telemetry::init_from_env();
     let config = Config::from_env()?;
     let resident_limits = ResidentLimits::from_env()?;
+    let flowstack_limits = FlowstackLimits::from_env()?;
+    let flowstack_jwks = std::env::var("FLOWSTACK_JWKS").ok();
+    let verifier = Verifier::new(PROXY_PUBLIC_KEY)?.with_flowstack(flowstack_jwks.as_deref())?;
+    if flowstack_jwks.is_some_and(|jwks| !jwks.trim().is_empty()) {
+        Log::info(&format!("Flowstack tokens accepted: {flowstack_limits:?}"));
+    }
     let host_notify = safe_cex_exchange_server::host_notify::Config::from_env()?;
     let event_link = safe_cex_exchange_server::event_link::Config::from_env(host_notify.as_ref())?;
     // A malformed proxy or tunnel override refuses here, not on the first account.
@@ -22,27 +28,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     runtime.block_on(async move {
         let threads = EngineThreads::start(config.engine_threads)?;
-        let host_notifier = match &host_notify {
-            Some(host_notify) => {
-                Log::info(&format!("host notifications on: {host_notify:?}"));
-                Some(HostNotifier::start(host_notify)?)
-            }
-            None => None,
-        };
+        // Transitions travel only on the event link; without it the box sends none.
+        let outbox = event_link.as_ref().map(|event_link| {
+            Log::info(&format!("event link on: {event_link:?}"));
+            safe_cex_exchange_server::event_link::Outbox::new(event_link.box_id())
+        });
         let registry = Arc::new(
             Registry::new(threads, config.account_flush, config.resume_grace)
                 .with_resident_limits(resident_limits)
+                .with_flowstack_limits(flowstack_limits)
                 .with_router_lease(config.router_lease.clone())
-                .with_host_notify(host_notifier),
+                .with_partner_accounts(PartnerAccounts::new(hyperliquid_roles()?))
+                .with_events(outbox.clone()),
         );
-        let _event_link = event_link.map(|event_link| {
-            Log::info(&format!("event link on: {event_link:?}"));
-            safe_cex_exchange_server::event_link::EventLink::start(event_link, registry.clone())
+        let _event_link = event_link.zip(outbox).map(|(event_link, outbox)| {
+            safe_cex_exchange_server::event_link::EventLink::start(
+                event_link,
+                registry.clone(),
+                outbox,
+            )
         });
         let app = Arc::new(App {
             registry,
             metrics: Arc::new(Metrics::default()),
-            verifier: Arc::new(Verifier::new(PROXY_PUBLIC_KEY)?),
+            verifier: Arc::new(verifier),
             config: config.clone(),
             started: std::time::Instant::now(),
             public_per_ip: Default::default(),

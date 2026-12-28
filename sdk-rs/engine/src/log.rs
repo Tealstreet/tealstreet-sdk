@@ -170,7 +170,8 @@ pub mod code {
     /// account) wait for the data source's orders read; ask for one
     /// (`refreshAccountOrders`) once `liftAfterMs` has passed.
     pub const ORDERS_HELD: &str = "orders.held";
-    /// Frame-fed: ask `refreshAccountOrders` once for an Unknown cancel;
+    /// Frame-fed: ask `refreshAccountOrders` once, for an Unknown cancel or a venue whose
+    /// write changed rows only a read can show;
     /// `symbols` is comma-separated, empty for the account. This is no fence.
     pub const ORDERS_REFRESH: &str = "orders.refresh";
     /// Frame-fed: the data source never agreed with a held setting; its value now applies.
@@ -206,14 +207,27 @@ pub mod code {
     pub const SUBSCRIPTION_REPAIRED: &str = "subscription.repaired";
     /// The subscriptions one account's socket holds, against a venue's per-IP cap.
     pub const SUBSCRIPTION_COUNT: &str = "subscription.count";
+    /// A working order the SDK cannot read holds the account's order list stale, so
+    /// order-based protection (Auto SL) waits; once per order, with `orderId` and `symbol`.
+    pub const ORDERS_UNREADABLE: &str = "orders.unreadable";
+    /// An `orders.unreadable` order has ended or become readable; same fields.
+    pub const ORDERS_READABLE: &str = "orders.readable";
     /// A REST read failed; the venue retries on its own schedule.
     pub const REQUEST_FAILED: &str = "request.failed";
     /// Reads are paused after the venue limited them.
     pub const REQUEST_PAUSED: &str = "request.paused";
     /// A price needed for valuation is missing; the previous value is kept.
     pub const VALUATION_UNAVAILABLE: &str = "valuation.unavailable";
-    /// The venue rejected an order write.
+    /// The venue rejected an order write. With an `orderId` field it is the venue's decision
+    /// on that acknowledged order (`Cx::order_rejected`).
     pub const ORDER_REJECTED: &str = "order.rejected";
+    /// The venue's decision to take the acknowledged order named by `orderId`. Only a venue
+    /// that decides after its placement answer sends it (`Cx::order_accepted`).
+    pub const ORDER_ACCEPTED: &str = "order.accepted";
+    /// The account's order stream is subscribed (`Cx::order_stream_live`).
+    pub const ORDER_STREAM_LIVE: &str = "orders.stream_live";
+    /// A market order filled in part and the venue cancelled the rest. Hosts show it to the user.
+    pub const ORDER_PARTIALLY_FILLED: &str = "order.partially_filled";
     /// One leg of a multi-order command (bracket, close, replace) failed.
     pub const CHILD_LEG_FAILED: &str = "child_leg.failed";
     /// Existing orders were cancelled or replaced as part of a command.
@@ -230,6 +244,12 @@ pub mod code {
     pub const STARTUP_PROGRESS: &str = "startup.progress";
     /// A routine account summary, logged at Debug.
     pub const BALANCE_SUMMARY: &str = "balance.summary";
+    /// Hyperliquid refused this start's referral code, logged at Info.
+    pub const REFERRER_UNSET: &str = "referrer.unset";
+    /// An account's referral code was set, logged at Info.
+    pub const REFERRER_SET: &str = "referrer.set";
+    /// This start's referral write has no proven outcome, logged at Info.
+    pub const REFERRER_UNCONFIRMED: &str = "referrer.unconfirmed";
 
     /// The code for a startup refusal, from the error's kind: only a
     /// credential rejection is `auth.rejected`.

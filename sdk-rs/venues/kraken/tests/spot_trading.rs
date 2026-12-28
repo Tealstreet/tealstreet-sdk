@@ -83,6 +83,42 @@ fn every_spot_bracket_leg_receipts_its_exact_native_cl_ord_id_before_dispatch() 
     }
 }
 #[test]
+fn a_reduce_only_or_close_buy_is_refused_and_the_sell_goes_out_plain() {
+    for kind in ["limit", "market", "stop_market", "take_profit_market"] {
+        for close in [false, true] {
+            let flagged = |side| {
+                let mut order = opts(kind, 98.);
+                order.side = side;
+                order.reduce_only = Some(!close);
+                order.close = Some(close);
+                Event::Command(Command::PlaceOrders {
+                    command: 1,
+                    orders: vec![order],
+                })
+            };
+            let (mut e, _, _) = ready(false);
+            e.handle(NOW, flagged(safe_cex_engine::model::OrderSide::Buy));
+            let actions = e.drain_plain().collect::<Vec<_>>();
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("AddOrder")))
+            );
+            assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 1, error })
+                if error.outcome == Some(safe_cex_engine::Outcome::NotSent) && error.message.contains("on a Spot buy"))));
+
+            let (mut e, _, _) = ready(false);
+            e.handle(NOW, flagged(safe_cex_engine::model::OrderSide::Sell));
+            let request = requests(&mut e).pop().unwrap();
+            let body = request.body.as_ref().unwrap();
+            assert!(
+                body.contains("type=sell") && !body.contains("reduce"),
+                "{body}"
+            );
+        }
+    }
+}
+#[test]
 fn native_place_types_exact_client_id_and_trailing_distance() {
     for (kind, raw, expected) in [
         ("limit", "limit", "price=98"),
@@ -2083,4 +2119,33 @@ fn unknown_or_partial_write_refuses_queued_mutations_but_keeps_cancels() {
         assert!(!after_cancel.iter().any(|a| matches!(a, Action::Http(r)
             if r.url.ends_with("AddOrder") || r.url.ends_with("AmendOrder"))));
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_sent() {
+    let (mut e, _, _) = ready(false);
+    e.handle(
+        NOW,
+        Event::Command(Command::PlaceOrders {
+            command: 61,
+            orders: vec![opts("limit", 99.)],
+        }),
+    );
+    let write = requests(&mut e).pop().unwrap();
+    assert_eq!(e.http_write_commands(write.id), [61]);
+    e.legacy_http_not_sent(
+        NOW,
+        write.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    let out: Vec<_> = e.drain_plain().collect();
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("AddOrder")))
+    );
+    assert!(out.iter().any(|a| matches!(a,
+        Action::Notice(Notice::CommandFailed { command: 61, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
 }

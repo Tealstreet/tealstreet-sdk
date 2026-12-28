@@ -1,5 +1,5 @@
 import type { DelegatedAlgoAction } from './delegatedAlgoActions';
-import type { DelegatedOrderBinding } from './delegatedOrderFrames';
+import type { DelegatedCapacityRefusal, DelegatedOrderBinding } from './delegatedOrderFrames';
 import type { DelegatedOrderParams } from './delegatedWriteParams';
 
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -42,7 +42,7 @@ export const isDelegatedFullWriteAction = (action: DelegatedAction): boolean =>
 export type DelegatedActionOutcome =
   | { outcome: 'applied'; result: DelegatedActionResult; error: null }
   | { outcome: 'unsupported'; result: null; error: { message: string; outcome: 'unsupported' } }
-  | { outcome: 'refused'; result: null; error: { message: string; outcome: 'notSent' } }
+  | { outcome: 'refused'; result: null; error: { message: string; outcome: 'notSent' } & Partial<DelegatedCapacityRefusal> }
   | { outcome: 'unknown'; result: null; error: { message: string; outcome: 'unknown' } };
 
 const record = (value: unknown): value is Record<string, unknown> =>

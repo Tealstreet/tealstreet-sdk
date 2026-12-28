@@ -48,8 +48,9 @@ const ORDERS_SCOPE: &str = "orders";
 /// The least wait before the census owed after one the stream outran, so a
 /// busy symbol cannot drive back-to-back census reads.
 const CENSUS_FOLLOW_UP_MS: f64 = 2_000.0;
-/// BloFin cancels a reduce-only order with nothing to reduce seconds after accepting it.
-const REDUCE_ONLY_NOTICE_WINDOW_MS: f64 = 5_000.0;
+/// BloFin refuses an order by cancelling it within seconds of taking it, such as a reduce-only
+/// order with nothing to reduce.
+const CANCEL_NOTICE_WINDOW_MS: f64 = 5_000.0;
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -2250,6 +2251,10 @@ impl Blofin {
         let Ok(message) = serde_json::from_str::<Message<'_>>(text) else {
             return;
         };
+        if message.event == "subscribe" && message.arg.channel == "orders-algo" {
+            // Subscribed last, after `orders`.
+            cx.order_stream_live();
+        }
         if !message.event.is_empty() || !self.account.authenticated {
             return;
         }
@@ -2301,6 +2306,17 @@ impl Blofin {
                             row.filled_size = qty;
                         }
                         let mut orders = self.map_orders(cx, &row);
+                        // One TP/SL order is stored as one row per leg; hosts know it by its own id.
+                        let placed_id = match orders.first() {
+                            Some(order) if order.id.contains("__") => row.tpsl_id.to_string(),
+                            Some(order) => order.id.clone(),
+                            None => String::new(),
+                        };
+                        if orders.first().is_some_and(|order| {
+                            order.status != OrderStatus::Canceled || order.filled > 0.0
+                        }) {
+                            cx.order_accepted(&placed_id);
+                        }
                         if filled.is_some_and(|qty| qty.0 == 0.0)
                             && let Some(order) = orders.first()
                             && matches!(order.kind, OrderType::Limit | OrderType::Market)
@@ -2354,7 +2370,7 @@ impl Blofin {
                             }
                             continue;
                         }
-                        for order in orders {
+                        for mut order in orders {
                             if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
                                 self.account.amend_fences.remove(&order.id);
                                 let first_terminal = !self.account.terminal.contains(&order.id);
@@ -2367,9 +2383,10 @@ impl Blofin {
                                 // Only a stored live order qualifies, so a frame replayed after the
                                 // terminal set forgot its id finds it already cancelled and stays quiet.
                                 let notice = first_terminal
-                                    && order.reduce_only
                                     && row.state == "canceled"
                                     && row.cancel_source != "user_canceled"
+                                    // Without a source, only a reduce-only cancel is BloFin's own.
+                                    && (order.reduce_only || !row.cancel_source.is_empty())
                                     && filled.is_some_and(|qty| qty.0 == 0.0)
                                     && self.filled_native(&order.id) == 0.0
                                     && cx.store.order(&order.id).is_some_and(|existing| {
@@ -2381,30 +2398,74 @@ impl Blofin {
                                     })
                                     && created.0 > 0.0
                                     && updated.0 >= created.0
-                                    && updated.0 - created.0 <= REDUCE_ONLY_NOTICE_WINDOW_MS;
+                                    && updated.0 - created.0 <= CANCEL_NOTICE_WINDOW_MS;
                                 if !cx
                                     .store
                                     .order(&order.id)
                                     .is_some_and(|existing| existing.status == OrderStatus::Closed)
                                 {
-                                    cx.store.set_order_status(&order.id, order.status);
+                                    let timed_whole_stop_cancel = first_terminal
+                                        && matches!(
+                                            row.state.as_ref(),
+                                            "canceled" | "partially_canceled"
+                                        )
+                                        && matches!(row.size.0, 0.0 | -1.0)
+                                        && matches!(row.side.as_ref(), "buy" | "sell")
+                                        && order.kind == OrderType::StopLoss
+                                        && row.order_id.is_empty()
+                                        && !matches!(row.tpsl_id.as_ref(), "" | "0")
+                                        && updated.0.is_finite()
+                                        && updated.0 > 0.0;
+                                    if timed_whole_stop_cancel {
+                                        // Keep the venue time so replayed cancellations cannot clear a newer hold.
+                                        if !cx.store.update_order(&order.id, |stored| {
+                                            stored.status = order.status;
+                                            stored.last_update = updated.0;
+                                        }) {
+                                            order.last_update = updated.0;
+                                            cx.store.upsert_order(order);
+                                            continue;
+                                        }
+                                    } else {
+                                        cx.store.set_order_status(&order.id, order.status);
+                                    }
                                 }
                                 if notice {
-                                    let side = match order.side {
+                                    let refused = order;
+                                    let side = match refused.side {
                                         OrderSide::Buy => "buy",
                                         OrderSide::Sell => "sell",
                                     };
                                     // The id keeps two such cancels from reading as one repeated message.
-                                    let message = format!(
-                                        "BloFin cancelled the reduce-only {side} {} order (ID {}) seconds \
-                                         after accepting it. Reduce-only orders are cancelled when there is \
-                                         no position to reduce.",
-                                        order.symbol, order.id
-                                    );
-                                    cx.notice_error(
-                                        Level::Error,
-                                        code::ORDER_REJECTED,
-                                        &VenueError::new(message).venue_message(row.state.as_ref()),
+                                    let cancelled = |kind: &str| {
+                                        format!(
+                                            "BloFin cancelled the {kind}{side} {} order (ID {placed_id})",
+                                            refused.symbol
+                                        )
+                                    };
+                                    let error = if refused.reduce_only {
+                                        VenueError::new(format!(
+                                            "{} seconds after accepting it. Reduce-only orders are \
+                                             cancelled when there is no position to reduce.",
+                                            cancelled("reduce-only ")
+                                        ))
+                                    } else if refused.time_in_force == Some(TimeInForce::PostOnly) {
+                                        VenueError::post_only_refused(
+                                            cancelled("post-only "),
+                                            row.state.as_ref(),
+                                        )
+                                    } else {
+                                        VenueError::new(format!(
+                                            "{} without filling it.",
+                                            cancelled("")
+                                        ))
+                                    };
+                                    cx.order_rejected(
+                                        &Order {
+                                            id: placed_id.clone(),
+                                            ..refused
+                                        },
+                                        &error.venue_message(row.state.as_ref()),
                                     );
                                 }
                                 continue;
@@ -2504,8 +2565,12 @@ impl Blofin {
                             .cloned(),
                     );
 
-                    self.account.balance_revision += 1;
                     self.commit_positions(cx, positions);
+                    // No wallet balance here: a first read still out must load it (TEAL-1133).
+                    if !cx.store.loaded().balance {
+                        return;
+                    }
+                    self.account.balance_revision += 1;
                     if malformed.is_empty() {
                         let mut balance = cx.store.balance().clone();
                         balance.used = round_usd(used);
@@ -2514,7 +2579,8 @@ impl Blofin {
                     }
                 }
             }
-            "account" => {
+            // Equity alone, without the margin in use: the first balance is the read's (TEAL-1133).
+            "account" if cx.store.loaded().balance => {
                 if let Ok(Data { data: row }) = serde_json::from_str::<Data<AccountRow>>(text) {
                     self.account.balance_revision += 1;
                     let mut balance = cx.store.balance().clone();

@@ -27,12 +27,16 @@ fn options(variant: Variant) -> Options {
 }
 
 fn startup(variant: Variant) -> Harness {
+    startup_as(variant, support::ACCOUNT_INFO)
+}
+
+fn startup_as(variant: Variant, account_info: &str) -> Harness {
     let mut h = Harness::started(options(variant));
     if h.has_request("/v5/account/fee-rate") {
         h.respond("/v5/account/fee-rate", 200, support::FEE_RATES);
     }
     if h.has_request("/v5/account/info") {
-        h.respond("/v5/account/info", 200, support::ACCOUNT_INFO);
+        h.respond("/v5/account/info", 200, account_info);
     }
     if h.has_request("status=PreLaunch") {
         h.respond("status=PreLaunch", 200, EMPTY);
@@ -217,6 +221,32 @@ fn hyro_stream_during_snapshot_requires_fresh_snapshot() {
     assert!(h.has_request("/v5/position/list"));
     hyro_snapshot(&mut h);
     assert!(h.engine.store().loaded().positions);
+}
+
+/// Captured live on 2026-12-23 (TEAL-972), ids, symbol, amounts and times replaced: HyroTrader lists a
+/// position's own stop with `tpslMode`, and pushes every change of it without.
+#[test]
+fn hyro_live_push_keeps_a_whole_position_stop_whole() {
+    const LISTED: &str = r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[{"activePrice":"","avgPrice":"","createType":"CreateByStopLoss","createdTime":"1700000071566","cumExecFee":"0","cumExecQty":"0","feeRateBps":0,"leavesQty":"2","liquidityType":"None","ocoGroupId":"","orderId":"whole","orderLinkId":"","orderStatus":"Untriggered","orderType":"Market","positionIdx":0,"price":"","qty":"2","reduceOnly":true,"rejectReason":"EC_NoError","side":"Sell","statusReason":"","stopLoss":"","stopOrderType":"StopLoss","symbol":"BTCUSDT","takeProfit":"","timeInForce":"GTC","tpslMode":"Full","trailingActive":false,"trailingPeakPrice":"","trailingStop":"","triggerBy":"MarkPrice","triggerPrice":"60000","updatedTime":"1700000071566"}],"nextPageCursor":""}}"#;
+    // After a partial close: the same stop at the position's new size.
+    const PUSHED: &str = r#"{"topic":"order","data":[{"activePrice":"","avgPrice":"","createdTime":"1700000071566","cumExecFee":"0","cumExecQty":"0","feeRateBps":0,"leavesQty":"1.5","liquidityType":"None","ocoGroupId":"","orderId":"whole","orderLinkId":"","orderStatus":"Untriggered","orderType":"Market","positionIdx":0,"price":"","qty":"1.5","reduceOnly":true,"rejectReason":"EC_NoError","side":"Sell","statusReason":"","stopOrderType":"StopLoss","symbol":"BTCUSDT","timeInForce":"GTC","trailingActive":false,"trailingPeakPrice":"","trailingStop":"","triggerBy":"MarkPrice","triggerPrice":"60000","updatedTime":"1700000076759"}]}"#;
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    h.respond("/v5/order/realtime", 200, LISTED);
+    h.respond("/v5/position/list", 200, POSITIONS);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    let amount = |h: &Harness, id: &str| h.engine.store().order(id).unwrap().amount;
+    assert_eq!(amount(&h, "whole"), 0.0, "listed");
+    h.message("/v5/private", PUSHED);
+    assert_eq!(amount(&h, "whole"), 0.0, "pushed");
+    // First seen live: a new whole stop, and a sized one beside it.
+    h.message("/v5/private", &PUSHED.replace("\"whole\"", "\"new\""));
+    assert_eq!(amount(&h, "new"), 0.0);
+    let sized = PUSHED
+        .replace("\"whole\"", "\"sized\"")
+        .replace("\"StopLoss\"", "\"PartialStopLoss\"");
+    h.message("/v5/private", &sized);
+    assert_eq!(amount(&h, "sized"), 1.5);
 }
 
 #[test]
@@ -2075,4 +2105,163 @@ fn unlisted_explicit_spot_row_withholds_proof_without_blocking_listed_orders() {
         !sections(h.engine.snapshot_frame(h.now))
             .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
     );
+}
+
+fn spot_wallet(account: &str, coins: &str) -> String {
+    format!(
+        r#"{{"retCode":0,"retMsg":"OK","result":{{"list":[{{"accountType":"UNIFIED","totalEquity":"2000","totalWalletBalance":"2000",{account},"coin":[{coins}]}}]}}}}"#
+    )
+}
+fn spot_push(account: &str, coins: &str) -> String {
+    format!(
+        r#"{{"topic":"wallet","creationTime":1,"data":[{{"accountType":"UNIFIED","totalEquity":"2000","totalWalletBalance":"2000",{account},"coin":[{coins}]}}]}}"#
+    )
+}
+/// A published coin's (total, used, free).
+fn spot_coin(h: &Harness, currency: &str) -> Option<(f64, f64, f64)> {
+    let rows = h.engine.store().currency_balances()?;
+    let row = rows.iter().find(|row| row.currency == currency)?;
+    Some((row.balance.total, row.balance.used, row.balance.free))
+}
+const NO_MARGIN: &str = r#""totalInitialMargin":"0","totalAvailableBalance":"1900""#;
+const MARGIN_USED: &str = r#""totalInitialMargin":"500","totalAvailableBalance":"300""#;
+const USDT: &str = r#"{"coin":"USDT","equity":"1000","usdValue":"1000","walletBalance":"1000","totalPositionIM":"0","totalOrderIM":"0","locked":"200","bonus":"0"}"#;
+const BTC: &str = r#"{"coin":"BTC","equity":"0.5","usdValue":"1000","walletBalance":"0.5","totalPositionIM":"0","totalOrderIM":"0","locked":"0.125","bonus":"0"}"#;
+
+#[test]
+fn spot_publishes_each_coin_less_what_resting_orders_lock() {
+    let mut h = startup(Variant::Spot);
+    authenticate(&mut h);
+    assert_eq!(h.engine.store().currency_balances(), None, "not read yet");
+    let coins = format!("{USDT},{BTC}");
+    h.respond(
+        "/v5/account/wallet-balance",
+        200,
+        &spot_wallet(NO_MARGIN, &coins),
+    );
+    assert_eq!(spot_coin(&h, "USDT"), Some((1000., 200., 800.)));
+    assert_eq!(spot_coin(&h, "BTC"), Some((0.5, 0.125, 0.375)));
+    // A resting buy locks more; the push names only the coin that changed.
+    let locked = USDT.replace(r#""locked":"200""#, r#""locked":"700""#);
+    h.message("/v5/private", &spot_push(NO_MARGIN, &locked));
+    assert_eq!(spot_coin(&h, "USDT"), Some((1000., 700., 300.)));
+    assert_eq!(spot_coin(&h, "BTC"), Some((0.5, 0.125, 0.375)));
+    // A coin sold out is a known zero.
+    let sold = BTC.replace(r#""walletBalance":"0.5""#, r#""walletBalance":"0""#);
+    let sold = sold.replace(r#""locked":"0.125""#, r#""locked":"0""#);
+    h.message("/v5/private", &spot_push(NO_MARGIN, &sold));
+    assert_eq!(spot_coin(&h, "BTC"), Some((0., 0., 0.)));
+}
+
+#[test]
+fn a_spot_push_before_the_first_wallet_read_publishes_no_partial_list() {
+    let mut h = startup(Variant::Spot);
+    authenticate(&mut h);
+    let overtaken = h.take("/v5/account/wallet-balance");
+    h.message("/v5/private", &spot_push(NO_MARGIN, USDT));
+    assert_eq!(h.engine.store().currency_balances(), None);
+    h.reply(overtaken.id, 200, &spot_wallet(NO_MARGIN, USDT));
+    assert_eq!(h.engine.store().currency_balances(), None);
+    // The read is asked for again at once, not at the next safety reconcile.
+    let coins = format!("{USDT},{BTC}");
+    h.respond(
+        "/v5/account/wallet-balance",
+        200,
+        &spot_wallet(NO_MARGIN, &coins),
+    );
+    assert_eq!(spot_coin(&h, "BTC"), Some((0.5, 0.125, 0.375)));
+}
+
+#[test]
+fn a_spot_figure_bybit_did_not_send_is_unknown_and_never_zero() {
+    for (account, coin) in [
+        (NO_MARGIN, USDT.replace(r#""locked":"200","#, "")),
+        (
+            NO_MARGIN,
+            USDT.replace(r#""locked":"200""#, r#""locked":"""#),
+        ),
+        (NO_MARGIN, USDT.replace(r#""walletBalance":"1000","#, "")),
+        // Margin is in use, or may be, and the account's available balance is not known.
+        (r#""totalInitialMargin":"500""#, USDT.into()),
+        (
+            r#""totalInitialMargin":"","totalAvailableBalance":"""#,
+            USDT.into(),
+        ),
+        (MARGIN_USED, USDT.replace(r#""usdValue":"1000","#, "")),
+    ] {
+        let mut h = startup(Variant::Spot);
+        authenticate(&mut h);
+        let coins = format!("{coin},{BTC}");
+        h.respond(
+            "/v5/account/wallet-balance",
+            200,
+            &spot_wallet(account, &coins),
+        );
+        let (_, used, free) = spot_coin(&h, "USDT").expect("a held coin stays listed");
+        assert!(free.is_nan() && used.is_nan(), "{account} {coin}");
+    }
+}
+
+#[test]
+fn spot_free_is_held_to_the_margin_available_while_positions_use_it() {
+    let mut h = startup(Variant::Spot);
+    authenticate(&mut h);
+    let other = BTC.replace(
+        r#""bonus":"0""#,
+        r#""bonus":"0","marginCollateral":true,"collateralSwitch":false"#,
+    );
+    let coins = format!("{USDT},{other}");
+    h.respond(
+        "/v5/account/wallet-balance",
+        200,
+        &spot_wallet(MARGIN_USED, &coins),
+    );
+    assert_eq!(spot_coin(&h, "USDT"), Some((1000., 700., 300.)));
+    assert_eq!(
+        spot_coin(&h, "BTC"),
+        Some((0.5, 0.125, 0.375)),
+        "backs no margin"
+    );
+    // A push for one coin moves the account's available balance for the rest too.
+    h.message(
+        "/v5/private",
+        &spot_push(
+            r#""totalInitialMargin":"600","totalAvailableBalance":"100""#,
+            &other,
+        ),
+    );
+    assert_eq!(spot_coin(&h, "USDT"), Some((1000., 900., 100.)));
+}
+
+#[test]
+fn isolated_spot_free_leaves_out_margin_and_bonus() {
+    let info = support::ACCOUNT_INFO.replace("REGULAR_MARGIN", "ISOLATED_MARGIN");
+    let mut h = startup_as(Variant::Spot, &info);
+    authenticate(&mut h);
+    let coin = USDT
+        .replace(r#""totalPositionIM":"0""#, r#""totalPositionIM":"100""#)
+        .replace(r#""totalOrderIM":"0""#, r#""totalOrderIM":"50""#)
+        .replace(r#""bonus":"0""#, r#""bonus":"10""#);
+    let blank = r#""totalInitialMargin":"","totalAvailableBalance":"""#;
+    while h.has_request("/v5/account/wallet-balance") {
+        h.respond(
+            "/v5/account/wallet-balance",
+            200,
+            &spot_wallet(blank, &coin),
+        );
+    }
+    assert_eq!(spot_coin(&h, "USDT"), Some((1000., 360., 640.)));
+}
+
+#[test]
+fn a_derivatives_engine_lists_no_spot_coins() {
+    let mut h = startup(Variant::Inverse);
+    authenticate(&mut h);
+    h.respond(
+        "/v5/account/wallet-balance",
+        200,
+        &spot_wallet(NO_MARGIN, USDT),
+    );
+    assert!(h.engine.store().loaded().balance);
+    assert_eq!(h.engine.store().currency_balances(), None);
 }

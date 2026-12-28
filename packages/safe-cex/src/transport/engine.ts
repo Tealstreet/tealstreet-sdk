@@ -26,6 +26,7 @@ import {
   HiddenTimerLateness,
   maximumTimerLateness,
 } from '@tealstreet/http-over-websocket/src/connectionDiagnostics';
+import { startAnswerWait } from '@tealstreet/http-over-websocket/src/answerWait';
 import { budgetDiagnostic, requestBudgetMs, requestClass } from '@tealstreet/http-over-websocket/src/requestBudget';
 import { stripDiagnosticUrlQueries } from '@tealstreet/http-over-websocket/src/diagnosticUrl';
 import {
@@ -60,7 +61,7 @@ import { HyperliquidStartupFacts } from './hyperliquidStartupFacts';
 import { payloadSignedViaPublicProxy, refuseSignedPublicProxy } from './publicProxyGuard';
 import { getTransport } from './registry';
 import { proxyFleetForwards } from './tealstreet/proxyFleetAllowlist';
-import { PUBLIC_PROXY_READ_HOSTS, readsViaPublicProxy } from './tealstreet/publicCorsAllowlist';
+import { PUBLIC_CORS_HOSTS, PUBLIC_PROXY_READ_HOSTS, readsViaPublicProxy } from './tealstreet/publicCorsAllowlist';
 import {
   isTealstreetProxyAuthFailureBody,
   proxyAuthorizationHeader,
@@ -155,6 +156,8 @@ const secondaryReadHeaders: Partial<Record<ExchangeName, string>> = {
   paper: 'X-BAPI-API-KEY',
   okx: 'OK-ACCESS-KEY',
   okxeu: 'OK-ACCESS-KEY',
+  okxspot: 'OK-ACCESS-KEY',
+  okxdemospot: 'OK-ACCESS-KEY',
   okxdemo: 'OK-ACCESS-KEY',
   okxeudemo: 'OK-ACCESS-KEY',
   phemex: 'X-PHEMEX-ACCESS-TOKEN',
@@ -220,6 +223,8 @@ export const assertEngineAccountRouting = (options: ExchangeOptions, exchange?: 
     [
       'okx',
       'okxeu',
+      'okxspot',
+      'okxdemospot',
       'okxdemo',
       'okxeudemo',
       'bitget',
@@ -633,6 +638,8 @@ const httpTransport = (
         variant: { region: routing.howEgress === 'jp' ? 'JA' : 'SG', raw: true, WebSocket: transport.WebSocket },
       })
     : undefined;
+  const carries = (request: Pick<Request, 'method' | 'url'>): boolean =>
+    adapter !== undefined && (adapter.carries?.(request) ?? true);
   let disposed = false;
   const infoBudget =
     exchange === 'hyperliquid' || exchange === 'hyperliquidspot'
@@ -659,7 +666,7 @@ const httpTransport = (
     failing = false,
   ): RestTransport | undefined => {
     const outage = tunnelOutage();
-    if (!adapter || (!outage && !failing)) return undefined;
+    if (!carries(request) || (!outage && !failing)) return undefined;
     proxyRouting ??= resolved(exchange, proxyOptions, provider).restRouting;
     const route = restRoute(provider, exchange, proxyOptions, proxyRouting, request, transport.serverHeaders, intent);
     const skipped =
@@ -696,7 +703,7 @@ const httpTransport = (
   let committedProxyTokenProbe = 0;
   let directProxyRouting: ResolvedRouting | undefined;
   const directFailoverEligible = (request: Request, intent?: CredentialIntent): boolean =>
-    !adapter && publicPrefix === undefined && intent === 'public' && isGet(request.method);
+    !carries(request) && publicPrefix === undefined && intent === 'public' && isGet(request.method);
   const exchangeProxyRoute = (request: Request, intent?: CredentialIntent): RestTransport | undefined => {
     directProxyRouting ??= resolved(exchange, proxyOptions, provider).restRouting;
     const route = restRoute(provider, exchange, proxyOptions, directProxyRouting, request, transport.serverHeaders, intent);
@@ -707,7 +714,11 @@ const httpTransport = (
     // The public proxy needs no proxy token, which a signed-out visitor cannot get (EH5),
     // and keeps public weight off the trading fleet's IPs; other hosts keep the exchange proxy.
     const publicProxy = provider.publicCorsProxy();
-    if (!publicProxy || !readsViaPublicProxy(exchange, request.url)) return exchangeProxyRoute(request, intent);
+    // Binance public reads bypass account routing, so the exchange proxy never carries them (EM9/EPW).
+    const binancePublic =
+      isPublicBinanceRead(exchange, request, intent) && PUBLIC_CORS_HOSTS.includes(new URL(request.url).host);
+    if (!publicProxy || !(binancePublic || readsViaPublicProxy(exchange, request.url)))
+      return exchangeProxyRoute(request, intent);
     return (
       (publicProxyFailed && exchangeProxyToken ? exchangeProxyRoute(request, intent) : undefined) ?? {
         baseURL: `${publicProxy}/${request.url}`,
@@ -769,14 +780,20 @@ const httpTransport = (
     } catch {
       proxyRoute = undefined;
     }
-    const tunnelAdapter = proxyRoute ? undefined : adapter;
+    const tunnelAdapter = proxyRoute || !carries(request) ? undefined : adapter;
     // A read the tunnel never readied may leave only for the trading fleet's own proxy endpoint:
     // never direct (Binance Futures public reads) or the public CORS proxy (Binance Spot's).
     const fleetProxyRoute = (): RestTransport | undefined => {
       if (!isGet(request.method) || requestClass(request.method, request.url, request.requestClass) === 'orderWrite')
         return undefined;
       try {
-        const route = tunnelProxyRoute(request, intent, true);
+        // Binance public reads otherwise resolve direct (Futures) or to the public CORS proxy (Spot);
+        // ask for the fleet route the account's own reads take, the tunnel's egress too (TEAL-982).
+        const fleetIntent =
+          intent === 'public' && ['binance', 'binancepm', 'binanceinverse', 'binancespot'].includes(exchange)
+            ? 'primary'
+            : intent;
+        const route = tunnelProxyRoute(request, fleetIntent, true);
         const fleet = proxyRouting?.restProxyHost;
         return route?.proxied &&
           fleet &&
@@ -802,6 +819,8 @@ const httpTransport = (
     );
     const started = reroute.rerouted?.startedAt ?? Date.now();
     const kind = requestClass(request.method, request.url, request.requestClass);
+    // A venue's posted reads carry their own class; an old read's answer must not outlive its limit.
+    const isWrite = (request.requestClass ?? kind) === 'orderWrite';
     const deadlineMs = requestBudgetMs(kind, request.timeoutMs);
     const timeoutError = () => Object.assign(new HttpPreparationError('timedOut'), {
       message: `HTTP request timed out (${budgetDiagnostic(kind, deadlineMs, Date.now() - started)})`,
@@ -834,7 +853,7 @@ const httpTransport = (
     const cleanup = () => {
       catalogueRead?.cancel();
       infoRead?.close();
-      clearTimeout(timer);
+      cancelTimeout();
       pending.delete(controller);
       signal.removeEventListener('abort', onAbort);
     };
@@ -864,10 +883,14 @@ const httpTransport = (
       releaseResources();
       cleanup();
     };
-    const timer = setTimeout(() => {
-      settleDeadline(true);
-      controller.abort(timeoutError());
-    }, remaining());
+    const cancelTimeout = startAnswerWait(
+      remaining(),
+      () => {
+        settleDeadline(true);
+        controller.abort(timeoutError());
+      },
+      () => isWrite && physicalRequest,
+    );
     signal.addEventListener('abort', onAbort, { once: true });
     const cancel = () => {
       settleDeadline();
@@ -968,9 +991,10 @@ const httpTransport = (
       if (intent !== undefined && prefix === undefined) throw new HttpPreparationError('unsupported');
       const aliases = httpHeaderAliases(exchange, route.proxied, Boolean(tunnelAdapter));
       const hostHeaders = AxiosHeaders.from(venueHeaders(exchange, options));
-      const config: InternalAxiosRequestConfig & { requestClass: typeof kind } = {
+      const config: InternalAxiosRequestConfig & { requestClass: typeof kind; isWrite: boolean } = {
         method: request.method,
         requestClass: kind,
+        isWrite,
         url: target,
         baseURL: request.url,
         headers: AxiosHeaders.from({ ...request.headers, ...venueHeaders(exchange, options) }),
@@ -1213,6 +1237,7 @@ const httpTransport = (
             headers: wireHeaders(headers),
             timeoutMs: remaining(),
             signal,
+            ...(isWrite ? { endsBySignal: true } : {}),
             ...(admission ? { onHttpHandoff: () => { httpHandedOffAt = Date.now(); } } : {}),
           };
           if (intent === undefined) delete network.timeoutMs;
@@ -1504,7 +1529,7 @@ const httpTransport = (
   // Not async: off the tunnel path the preparation resolves exactly as an
   // unwrapped prepare, so the engine's dispatch order stays its own.
   const preparePublic = (request: Request): Promise<PreparedHttp> => {
-    if (!adapter || publicPrefix !== undefined) return prepare(request, 'public');
+    if (!carries(request) || publicPrefix !== undefined) return prepare(request, 'public');
     const startedAt = Date.now();
     if (tunnelFailing()) return prepare(request, 'public', { rerouted: { startedAt } });
     const abandon = new AbortController();
@@ -1528,6 +1553,7 @@ const httpTransport = (
     backgroundReadAdmission: async (url, weight, core, signal) => {
       if (!infoBudget) throw new HttpPreparationError('unsupported');
       const request = { url, method: 'POST', headers: {}, body: undefined };
+      const tunnelled = carries(request);
       const route =
         publicPrefix === undefined
           ? restRoute(provider, exchange, restOptions, restRouting, request, transport.serverHeaders, 'public')
@@ -1535,8 +1561,8 @@ const httpTransport = (
       const target = route.baseURL ?? url;
       const key = hyperliquidInfoBudgetKey(
         new URL(url).origin,
-        adapter ? tunnelEgressUrl(routing.howEgress) : target === url ? undefined : target.slice(0, -url.length),
-        Boolean(adapter),
+        tunnelled ? tunnelEgressUrl(routing.howEgress) : target === url ? undefined : target.slice(0, -url.length),
+        tunnelled,
       );
       return infoBudget.backgroundIssuance(key, weight, core, signal);
     },
@@ -1777,6 +1803,7 @@ export const createEngineTransport = (
     },
     webSocketHeaders: transport.webSocketHeaders,
     now: () => transport.now(),
+    ...(transport.awaitAnswer ? { awaitAnswer: () => transport.awaitAnswer!() } : {}),
     setTimeout: (fn, ms) => {
       const dueAt = Date.now() + Math.max(0, ms);
       return transport.setTimeout(() => {

@@ -49,6 +49,43 @@ ingestion re-asks the same window every hour, so a strict check against a field 
 loses the account's order history for good. Unknown values (other directions, statuses, peg types) still
 fail closed.
 
+**A multi-leg placement is paced to Phemex's minute limit (TEAL-1219).** Phemex has no batch
+place call, so each leg is one `/g-orders/create`. Creates, cancels, `activeList` and
+`accountPositions` share one budget of 500 requests a minute per user. Live (2026-12-26) it is a
+fixed window that refills whole at the minute, not a rolling one, and a create past it answers HTTP
+429 / `39995`. The browser proxy does not expose the `x-ratelimit-*` headers, so pace without them:
+61 legs go at once, later ones 200 ms apart across all ladders (`legs_paced_to`), at most 361 a minute
+beside the 2 s account poll. Where the header is readable and shows 100 or fewer left, legs go 3 s
+apart until it refills. Do not read the account after each leg: two reads a leg is what spent the
+budget (341 legs: 313 creates and 388 reads, then a 429 at 76 s). It is read after the last leg.
+A leg due during a 429 pause waits for it. No leg starts that could not be answered 5 s before the
+caller's deadline; the command then ends with every leg's own result, the rest never sent.
+The TS reference paces the same way (`waitForLegTurn`).
+
+A 429 on a leg stays Unknown and is never resent, but it is an answer: its symbol is read back when
+the pause ends. An unanswered leg waits for its signed expiry plus 5 s, unless its clOrdID is already
+in view, which makes that read due at once (`Reconcile::landed`). `activeList` returned 312 rows in
+one answer, so its 20-row cut (`RESTING_LIST_MAX_ROWS`) is more careful than Phemex needs.
+
+An error code outside the documented refusals (`listed` in `trade_response_inner`, and `REFUSALS`) stays
+Unknown, but its number is kept as `venueCode`: the shown text replaces Phemex's, and without the code
+nobody could tell which answer ended a ladder (TEALSTREET-NEXT-FGQ). 11031 and 11032, the account's
+conditional and active order limits, are refusals.
+
+The 32-job trading cap refuses new writes before any position-mode read or mutation is admitted.
+It returns `rateLimited` / `notSent` with `PHEMEX_TRADING_CAPACITY`. A chaser stops on this
+placement refusal. Once a slot frees, a new explicit request can proceed.
+If a repricing cancel hits the cap, the chaser stops and warns that the refused
+orders may still be open. Each leg records its refusal as soon as it answers.
+Cleanup waits for an in-flight Phemex cancel before checking which IDs to send.
+After a capacity refusal, a sibling whose cancel answered is reported possibly open only if its
+row has not ended within `ROW_CLOSE_WAIT_MS`: the answer outruns the frame that ends it.
+A TWAP halt after capacity refusal keeps chaser cleanup responsible for sibling
+orders. Chaser completion waits for shutdown's outstanding cancels and reports
+the orders whose cancellation is still unconfirmed.
+DELEGATED receipts preserve the classification on a proven whole-command refusal.
+The Rust chaser's capacity handling links into the Phemex WASM family.
+
 A refused private `user.auth` (id 999) keeps Phemex's numeric error code as `venueCode` and claims no
 auth kind, so it stays an unclassified `error` (TEAL-806, TEALSTREET-NEXT-ETN). Phemex documents no auth
 failure, and live (2026-12-16) `6012 invalid login token` answered a wrong key, a wrong secret AND an
@@ -60,6 +97,20 @@ An IP-whitelisted key authenticated from an unlisted IP: WS auth does not enforc
 **The first private order list is judged from the login, not the dial (TEAL-933).** It answers the
 subscription sent right after the login, so only an order change after that makes it unsafe. It is
 never trusted while a write is unfinished (`trading.settled()`): it may show either side of that write,
-and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out, so
-`loaded.ordersStale` stays set until the next reconnect. Do not reopen the stream to get a clean list:
-a stop being moved waits on that stream for its cancel.
+and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out and
+`loaded.ordersStale` stays set. Skipped working orders and replacements without a successor row
+also leave the list incomplete. A list taken as current holds only rows the snapshot itself maps:
+a cached copy never survives it. A row with a finished status ends its order and legs even when its
+order type is unreadable, in a snapshot or an incremental frame. A working row it cannot read leaves
+the list incomplete on the live stream too, as in a snapshot.
+A frame refused before its orders land still holds coverage while replacement evidence is pending.
+Reconnect with backoff for a new account snapshot once trading is settled, except while the list
+is stale only because unreadable working orders still rest: a new snapshot would list them again, so
+the stream is kept until they end or read, then refreshed once; a 15-minute backstop also
+refreshes it once in case their end is never delivered. Each such order is told once through
+the engine's `orders.unreadable` notice and cleared by `orders.readable` (TEAL-935; per-symbol
+coverage is TEAL-992).
+Keep the stream open while a stop replacement still needs it for the cancel.
+
+An untriggered trigger order's `leavesQtyRq` is `0`, not its size; `OrderRow::orders` ignores it
+until the order fires, so `remaining` comes from the order size.

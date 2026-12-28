@@ -16,7 +16,7 @@ import { preprocessCommand } from '../preprocess/preprocess';
 import { add } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { prepareCliOrder } from './prepareCliOrder';
 import { BUY_SELL_MODIFIERS, CLOSE_SELECTOR_WORDS } from './orderTokens';
-import { resolveCompleteMarketSymbol } from '../utils/resolveMarketSymbol';
+import { resolveMarketSymbol } from '../utils/resolveMarketSymbol';
 import type { ExchangeLike } from '../types';
 import {
   classifyOrderCommand,
@@ -35,6 +35,12 @@ import {
  * the anchors and commands it does not carry, a lowercase modifier word read as
  * the leading market) are stricter than the CLI.
  */
+
+// This compares the orders sent; the mock's positions never move, so do not wait for them to close.
+vi.mock('./confirmClosed', async (original) => ({
+  ...(await original<typeof import('./confirmClosed')>()),
+  confirmClosed: vi.fn(async () => undefined),
+}));
 
 const TICKERS: Record<string, { symbol: string; last: number; bid: number; ask: number; mark: number; index: number }> =
   {
@@ -69,22 +75,26 @@ function position(side: PositionSide, contracts: number, positionMode = Position
 }
 
 const MARKETS = [
-  { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-  { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
-  { symbol: 'REDUCEUSDT', base: 'REDUCE', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
-  { symbol: 'POUSDT', base: 'PO', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
+  { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+  { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+  { id: 'REDUCEUSDT', symbol: 'REDUCEUSDT', base: 'REDUCE', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
+  { id: 'POUSDT', symbol: 'POUSDT', base: 'PO', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
   ...['LONG', 'SHORT', 'ALL', 'LONGS'].map((base) => ({
+    id: `${base}USDT`,
     symbol: `${base}USDT`,
     base,
     quote: 'USDT',
     precision: { amount: 1, price: 0.0001 },
   })),
-  { symbol: 'TICKUSDT', base: 'TICK', quote: 'USDT', precision: { amount: 1, price: 0.01 } },
+  { id: 'TICKUSDT', symbol: 'TICKUSDT', base: 'TICK', quote: 'USDT', precision: { amount: 1, price: 0.01 } },
 ] as unknown as Market[];
+
+/** The listing the CLI resolves written symbols against, through the shared resolver. */
+const CATALOG = { name: 'binance', store: { markets: MARKETS } } as unknown as ExchangeLike;
 
 /** The resident's resolver stands in as the CLI's: the symbol as written, matched to a listed market. */
 const resolveSymbol = (written: string): string => {
-  const symbol = resolveCompleteMarketSymbol(MARKETS, written);
+  const symbol = resolveMarketSymbol(CATALOG, written);
   if (symbol === undefined) throw new Error(`noMarket ${written}`);
   return symbol;
 };
@@ -97,6 +107,7 @@ function makeExchange(positions: Position[]): ExchangeLike {
       tickers: Object.values(TICKERS),
       orders: [],
       positions,
+      loaded: { positions: true, positionsComplete: true },
       balance: { free: 1000, used: 0, total: 1000, upnl: 0 },
     },
     emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
@@ -156,6 +167,9 @@ class SizeConverter extends TradingBaseCommand {
   async execute(_ctx: CommandContext): Promise<CommandResult> {
     return this.success();
   }
+  override sizingSide(...args: Parameters<TradingBaseCommand['sizingSide']>) {
+    return super.sizingSide(...args);
+  }
   convert(exchange: ExchangeLike, symbol: string, size: OrderSize, side: PositionSide | undefined, price?: number) {
     // A USD size goes straight to the notional conversion: `${usd}` turns exponential at 1e21.
     if (size.kind === 'usd') return this.notionalToSize(exchange, symbol, size.usd, price);
@@ -200,22 +214,18 @@ function expectedOrders(actions: ClassifiedOrderAction[], positions: Position[])
               ? TICKERS[symbol].bid
               : TICKERS[symbol].ask
             : undefined;
-      const reduceSide = action.reduceOnly
-        ? side === OrderSide.Buy
-          ? PositionSide.Short
-          : PositionSide.Long
-        : undefined;
+      const sizedOn = converter.sizingSide(exchange, symbol, side, action.reduceOnly);
       return [
         prepared({
           symbol,
           side,
           type: price === undefined ? 'market' : 'limit',
           reduceOnly: action.reduceOnly,
-          timeInForce: action.postOnly ? 'PostOnly' : 'GoodTillCancel',
+          timeInForce: price === undefined ? undefined : action.postOnly ? 'PostOnly' : 'GoodTillCancel',
           price,
           stopLoss: action.stopLoss && resolvePrice(action.stopLoss, symbol),
           takeProfit: action.takeProfit && resolvePrice(action.takeProfit, symbol),
-          amount: positive(converter.convert(exchange, symbol, action.size, reduceSide, price)),
+          amount: positive(converter.convert(exchange, symbol, action.size, sizedOn, price)),
         }),
       ];
     }
@@ -270,7 +280,7 @@ const focusOf = (actions: ClassifiedOrderAction[]): string => {
   for (const action of actions) {
     const written =
       action.kind === 'order' ? action.symbol : action.target.kind === 'symbol' ? action.target.symbol : '';
-    const symbol = written && resolveCompleteMarketSymbol(MARKETS, written);
+    const symbol = written && resolveMarketSymbol(CATALOG, written);
     if (symbol) return symbol;
   }
   return 'BTCUSDT';
@@ -282,7 +292,7 @@ const focusOf = (actions: ClassifiedOrderAction[]): string => {
  */
 function keywordAsMarket(line: string): boolean {
   const [verb, ...rest] = line.split(/[ \t]+/);
-  const listed = (token: string) => resolveCompleteMarketSymbol(MARKETS, token) !== undefined;
+  const listed = (token: string) => resolveMarketSymbol(CATALOG, token) !== undefined;
   if (['close', 'c'].includes(verb.toLowerCase())) {
     return rest.some((token, index) => index >= 1 && CLOSE_SELECTOR_WORDS.includes(token) && listed(token));
   }
@@ -299,7 +309,7 @@ async function compare(line: string, account: string): Promise<string | undefine
       expected = expectedOrders(classified.actions, positions);
     } catch (error) {
       // The account cannot place it (no such market, no position to size from, a zero size,
-      // a price at or below zero): the resident refuses, and so must the CLI.
+      // a price at or below zero): the CLI must refuse.
       return cli.success
         ? `${account}: CLI sized what the account cannot (${(error as Error).message}): ${line}`
         : undefined;
@@ -340,6 +350,13 @@ const BUY_SELL_TOKENS = [
   'ETHUSDT',
   '+5%bal',
   '+5%pos',
+  '$1,234.5',
+  '1,000,000$',
+  '$1,5',
+  '49,000',
+  '49,000.5',
+  '$last +1,234.5',
+  '$last +1,234',
   'PO',
   'AT',
   'Reduce',
@@ -388,6 +405,8 @@ const CLOSE_TOKENS = [
   '0%',
   '$0',
   '+5%bal',
+  '$1,234.5',
+  '$87,500',
   'LONG',
   'Longs',
   'BTCUSDT',

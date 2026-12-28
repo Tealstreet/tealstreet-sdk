@@ -502,6 +502,13 @@ impl Venue for KrakenSpot {
     }
 
     type Pending = Pending;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Private(request) if request.kind.is_trade() => self.trading.command(),
+            _ => None,
+        }
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {
@@ -868,10 +875,13 @@ impl Venue for KrakenSpot {
         _reason: safe_cex_engine::request_context::Error,
         error: VenueError,
     ) {
-        if matches!(&pending, Pending::Candles { .. }) {
-            self.candle_preparation_failed(cx, pending, error);
-        } else {
-            self.on_sign_error(cx, pending, error);
+        match pending {
+            Pending::Candles { .. } => self.candle_preparation_failed(cx, pending, error),
+            // The default signing path reads a lost write as unconfirmed.
+            Pending::Private(request) if request.kind.is_trade() => {
+                self.private_failed(cx, request, error)
+            }
+            pending => self.on_sign_error(cx, pending, error),
         }
     }
     fn on_http_failed(

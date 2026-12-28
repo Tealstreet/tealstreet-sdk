@@ -196,6 +196,9 @@ pub struct LotSizeFilter<'a> {
     pub max_order_qty: Opt<'a>,
     #[serde(borrow, default)]
     pub max_mkt_order_qty: Opt<'a>,
+    /// Quote value, named `minOrderAmt` on spot.
+    #[serde(borrow, default, alias = "minOrderAmt")]
+    pub min_notional_value: Opt<'a>,
 }
 
 #[derive(Deserialize)]
@@ -1131,6 +1134,11 @@ pub struct WalletCoin<'a> {
     pub locked: Opt<'a>,
     #[serde(borrow, default)]
     pub bonus: Opt<'a>,
+    /// Whether the coin backs margin: Bybit's rule for it, then the trader's own switch.
+    #[serde(default)]
+    pub margin_collateral: Option<bool>,
+    #[serde(default)]
+    pub collateral_switch: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1199,6 +1207,8 @@ pub struct TransactionRow<'a> {
     pub side: Opt<'a>,
     #[serde(borrow, default)]
     pub size: Opt<'a>,
+    #[serde(borrow, default)]
+    pub qty: Opt<'a>,
     #[serde(borrow, default)]
     pub symbol: Opt<'a>,
     #[serde(rename = "type", borrow, default)]

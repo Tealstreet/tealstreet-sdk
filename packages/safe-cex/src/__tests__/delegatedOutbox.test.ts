@@ -898,7 +898,7 @@ describe('DELEGATED host-neutral outbox', () => {
         delegatedOrderActionLedgerV1: true,
       },
     });
-    for (const causeCode of ['WRITE_TIMEOUT', 'unrecognized']) {
+    for (const causeCode of ['WRITE_TIMEOUT', 'PHEMEX_TRADING_CAPACITY', 'unrecognized']) {
       const id =
         kind === 'placement'
           ? await box.enqueue(params)
@@ -915,8 +915,35 @@ describe('DELEGATED host-neutral outbox', () => {
       expect(row?.state).toBe('unknown');
       expect(row?.error?.causeCode).toBe(causeCode === 'WRITE_TIMEOUT' ? causeCode : undefined);
     }
-    expect(f.writes).toHaveLength(2);
+    expect(f.writes).toHaveLength(3);
     box.close();
+  });
+  it.each(['placement', 'action'])('retains a proven Phemex capacity %s refusal through reload', async (kind) => {
+    const f = fixture();
+    f.options.venue = 'phemex';
+    const box = await DelegatedOutbox.open(f.options);
+    const c = box.connect({
+      ...f.connection(),
+      venue: 'phemex',
+      capabilities: {
+        delegatedOrderFramesV1: true,
+        delegatedOrderLedgerV1: true,
+        delegatedOrderActionsV1: true,
+        delegatedOrderActionLedgerV1: true,
+      },
+    });
+    const id = kind === 'placement'
+      ? await box.enqueue(params)
+      : await box.enqueueAction({ kind: 'cancel', order: { id: 'venue-1', symbol: 'BTCUSDT' } });
+    const error = { message: 'Trading is busy', outcome: 'notSent', kind: 'rateLimited', causeCode: 'PHEMEX_TRADING_CAPACITY' };
+    await box.receive(c, kind === 'placement'
+      ? response(id, 'order.outcome', { outcome: 'refused', venueOrderId: null, clientOrderId: id, error })
+      : response(id, 'order.actionOutcome', { version: 1, outcome: 'refused', result: null, error }));
+    expect(box.entries()[0]).toMatchObject({ state: 'notSent', error });
+    box.close();
+    const reopened = await DelegatedOutbox.open(f.options);
+    expect(reopened.entries()[0]).toMatchObject({ state: 'notSent', error });
+    reopened.close();
   });
   // AGT-125 (okx-t, 40-order burst): the router admits a key until it is 10 s old by its
   // own clock and ACKs it after that; four ACKs landed at 10.2-10.7 s and all four placed.

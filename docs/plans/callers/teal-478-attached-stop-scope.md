@@ -19,10 +19,9 @@ entry (the book's `attachedStopOnResting`). It replaces NX's local `ATTACHED_STO
 `apps/web/src/order/enforcedRiskGate.ts`, with the same entries. A venue is listed only when it is
 measured atomic **and** order-scoped below; anything else keeps refusing `restingNeedsStop`.
 Admitted for resting LIMIT entries (NX #11356, TEAL-478): hyperliquid, bitunix, blofin, kucoin,
-mexc, lighter. Bybit and bybitinverse join only once this change ships in all three engines that send
-Bybit orders: the NX wasm pin, the hosted box and mobile; until then one Full stop covers the position. No trigger (stop-entry) kind is
-admitted: Bitget, Bitunix, Hyperliquid, Lighter, MEXC and KuCoin refuse a stop on a stop entry
-(`stop_entry_legs_refusal`, KuCoin's own refusal), and no venue was measured with one.
+mexc, lighter, and bybit and bybitinverse since 2026-12-13, when every engine that sends Bybit orders carried this
+change. `attachedStopHeldBy` beside it lists where auto stop loss cannot move such a stop later (TEAL-1004). No trigger (stop-entry) kind is
+admitted; see "A stop on a trigger entry" below.
 
 Not admitted although order-scoped: Bitget (one venue name for UTA and classic accounts; classic
 `presetStopLossPrice` is untested), ApexOmni (`GET /v3/open-orders`, which the SDK reads, does not
@@ -61,6 +60,47 @@ Not live-tested:
 - Orderly and WOO send a `POSITIONAL_TP_SL` pair (`CLOSE_POSITION` children), which is
   whole-position and, on Orderly, rebuilds the existing pair. Not atomic, not order-scoped.
 - Crypto.com, Derive, Polymarket, TxFlow refuse attached stops.
+- Paradex refuses them on a limit that may rest (`refusesRestingEntryLegs`, TEAL-1181).
+
+## A stop on a trigger entry (TEAL-1286)
+
+A trigger entry waits for a price and then opens a position. Live on mainnet 2026-12-27 with team
+test keys on ADA perpetuals, cleaned up to no position and no orders. A venue is admitted only if the
+stop is atomic, order-scoped and covers a part fill; no venue is proven to do all three.
+
+| Venue | Live result | Why it is not admitted |
+| --- | --- | --- |
+| BloFin | stop listed on the first read after the fill; an entry of 0.2 on top of 0.1 got a stop of 0.2 | BloFin documents that attached TP/SL are not in effect while an order is partly filled, and are cancelled if the rest is cancelled |
+| OKX (isolated margin) | the same: an entry of 0.2 on top of 0.1 got a reduce-only stop of 0.2 | OKX documents that the stop is placed once the order is filled completely; our adapter also refuses the shape before sending |
+| Phemex | stop listed on the first read after the fill, quantity 0 | whole position, as with its limit entries; our adapter refuses opening triggers |
+| Bitget (UTA) | order accepted, `stopLoss` stored empty, position left without a stop | the venue drops the stop without an error, so the adapter's refusal must stay |
+| Hyperliquid | refused: "Main order cannot be trigger order." | the venue does not support it |
+
+On BloFin, OKX and Phemex, cancelling the entry before it fired removed its stop too. The BloFin run
+used our adapter; the others were direct API calls. No trigger entry was run through a part fill, so
+those two rows rest on the venues' documentation. BloFin's limit entries follow the same rule, measured
+below.
+
+### BloFin and OKX limit entries follow the same rule
+
+BloFin, mainnet 2026-12-27, thin USDT perpetuals, isolated margin, direct API calls with the fields our
+adapter sends for a limit entry with a stop. Each run was cleaned up to no position and no orders.
+
+- **While partly filled:** the entry's row still shows its stop price, but the venue's stop list is
+  empty: no stop is listed for the filled part. The price was not run through the stop.
+- **Rest cancelled:** the filled part keeps no stop.
+- **Rest filled:** one stop is listed, for the entry's whole size.
+
+So BloFin's `limit: true` in `attachesStopOnResting` holds for an entry that fills whole, not for the
+filled part of one that is still resting or was cancelled.
+
+OKX, from its documentation only, not tested: `attachAlgoOrds` on a limit entry is placed once the order
+is filled completely, the same rule. Our adapter does not send it for limits; it places separate
+reduce-only legs, which are not atomic, so OKX is not in the table either way.
+
+Not tested: Bybit (an entry with its stop was accepted on 2026-11-21 but cancelled before a fill),
+Bitget classic accounts, and every other venue. Bitunix, Lighter, MEXC and KuCoin are refused by our
+adapters (`stop_entry_legs_refusal`, KuCoin's own refusal).
 
 ## A resting entry after a take profit flattens the position (round 16)
 

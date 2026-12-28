@@ -13,15 +13,18 @@ use safe_cex_num::{math_max, math_min};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use super::maintainer::{CorePricing, StoreView, plan_side};
+use super::maintainer::{
+    AmountLimits, CorePricing, OrdersRead, StoreView, plan_side, waits_for_balance,
+};
 use super::messages::RuntimeMessage;
 use super::opening::{
     AutoStopRefusalReason, OpeningDecision, OpeningOptions, auto_stop_worded,
     decide_enforced_risk_opening,
 };
+use super::saved_max_loss::SavedMaxLoss;
 use super::state::{AutoStopState, HostPosition};
 use crate::cli_gate::{build_cli_enforced_risk_book, reserve_store_book};
-use crate::port::{StoreExtras, TradeRead, order_of, position_of, read_trade};
+use crate::port::{StoreExtras, TradeRead, lacks_margin_row, order_of, position_of, read_trade};
 use crate::reservations::{Reservations, no_reservations};
 use crate::settings::{
     AccountPolicy, PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
@@ -131,19 +134,18 @@ impl RiskSession {
         policy: &PolicyRecord,
         reader: Option<&OwnershipReader>,
     ) -> &mut AutoStopState {
-        let started = self.state.is_some();
-        let owner_changed = self.owner_lifetime != owner_lifetime;
+        // TS forgetAutoStopState: a new owner lifetime forgets the page's memory (account names
+        // repeat across logins, and a sign-out and back is a new lifetime)
+        if self.owner_lifetime != owner_lifetime {
+            self.state = None;
+        }
         self.owner_lifetime = owner_lifetime;
         let state = self.state.get_or_insert_with(|| {
-            let mut state = policy.state();
+            // the host saves a plan's records itself, so its next request may still carry the old
+            let mut state = policy.state().keeps_ended_trades();
             state.set_auto_stop_owned_reader(true);
             state
         });
-        // TS forgetAutoStopState: a new owner lifetime forgets the page's memory (account names
-        // repeat across logins, and a sign-out and back is a new lifetime)
-        if started && owner_changed {
-            state.forget_own_auto_stops();
-        }
         state.mode = with_enforced_risk_defaults(&policy.mode);
         state.set_stored_owned(&policy.owned);
         state.set_frozen_max_loss(&policy.frozen);
@@ -175,8 +177,6 @@ pub struct OpeningRequest {
     pub policy: PolicyRecord,
     pub candidate: Candidate,
     pub gate_mode: GateMode,
-    #[serde(default)]
-    pub preview: bool,
     /// An order that only opens (a program's): no part of it is credited as closing (TS
     /// planOpening's `opening`).
     #[serde(default)]
@@ -269,6 +269,15 @@ pub struct AutoStopRequest {
     /// As [`OpeningRequest::owner_lifetime`].
     #[serde(default)]
     pub owner_lifetime: Option<u64>,
+    /// [`StoreView::positions_requested_at`], [`StoreView::positions_undated`] and
+    /// [`StoreView::private_live`], which the wasm store does not carry. Left out, only a position
+    /// seen to leave the list ends its trade's frozen max loss.
+    #[serde(default)]
+    pub positions_requested_at: Option<f64>,
+    #[serde(default)]
+    pub positions_undated: u64,
+    #[serde(default)]
+    pub private_live: bool,
 }
 
 /// A stop row's terms while an amend of it may or may not have landed: the farthest trigger, the
@@ -293,12 +302,18 @@ pub struct StopTerms {
 pub enum AutoStopAnswer {
     /// The store lists no such market yet.
     NoMarket,
-    /// The account is not enforced, or the store cannot price the side yet.
+    /// The account is not enforced, the side is not judged yet, or the store cannot price it yet
+    /// (its balance is unread).
     NotPlanned,
     Plan {
         result: AutoStopOrRefused,
-        /// Whether the side holds a position; `None` while positions are not loaded.
+        /// Whether the side holds a position; `None` while the list cannot say.
         open: Option<bool>,
+        /// The list shows a position there, though an out-of-date one leaves `open` unknown.
+        shown: bool,
+        /// Place, tighten or grow a stop at `result`, never loosen one: the max loss may be another
+        /// trade's or unreadable, or the positions are out of date (TEAL-1071, 1099, 1135).
+        loosens_none: bool,
         /// The whole stop the maintainer would move.
         whole_stop_id: Option<String>,
         /// The frozen max loss record after this plan (`trade.enforcedRiskAutoStopFrozen`).
@@ -308,6 +323,15 @@ pub enum AutoStopAnswer {
         /// Start the page reader's read now, begun at this request's `now`.
         ownership_read_due: bool,
     },
+}
+
+/// [`read_trade`], with a coin the venue lists no row for read as no balance, as the resident does.
+fn trade_of(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Option<TradeRead> {
+    let mut trade = read_trade(store, extras, symbol)?;
+    if lacks_margin_row(extras, &trade.market) {
+        trade.adjusted_balance = f64::NAN;
+    }
+    Some(trade)
 }
 
 /// `symbol`'s position rows with their liquidation price, which the crate's `Position` does not
@@ -559,12 +583,12 @@ pub fn decide_opening(
     request: &OpeningRequest,
 ) -> OpeningAnswer {
     let store = &*with_host_rows(store, &request.stop_terms, &request.in_progress_orders);
-    let state = &*session.state(
+    let state = session.state(
         request.owner_lifetime,
         &request.policy,
         request.ownership_reader.as_ref(),
     );
-    let Some(trade) = read_trade(store, extras, &request.symbol) else {
+    let Some(trade) = trade_of(store, extras, &request.symbol) else {
         return OpeningAnswer::NoMarket;
     };
     let account = request.account.as_str();
@@ -574,9 +598,9 @@ pub fn decide_opening(
         OrderSide::Buy => PositionSide::Long,
         OrderSide::Sell => PositionSide::Short,
     };
-    // TS autoStopActiveForSide: an excluded side is the trader's own
-    let auto_stop_loss = state.auto_stop_active(account, Some(&trade.market), exchange)
-        && !state.is_auto_stop_excluded(account, &request.symbol, side);
+    // an excluded side is the trader's own
+    let auto_stop_loss =
+        state.auto_stop_active_for_side(account, Some(&trade.market), exchange, side);
     let (mut book, ledger) = store_book(
         &trade,
         state,
@@ -592,6 +616,8 @@ pub fn decide_opening(
         },
     );
     let reservations = request.reservations.is_some().then_some(ledger);
+    // TS withAutoStopWording
+    book.auto_stop_loss = auto_stop_loss;
     // without a reduce-only market the core credits no part of the order as closing
     if request.opening {
         book.reduce_only_market = false;
@@ -602,16 +628,22 @@ pub fn decide_opening(
     let mut candidate = candidate.clone();
     // the web never names a hedge leg: a placement cannot carry one, so it earns no closing credit
     candidate.position_side = None;
+    let positions = host_positions(store, extras, &request.symbol);
     let book = if auto_stop_loss {
-        state.with_frozen_max_loss(&book, account, &request.symbol, false)
+        let saved = SavedMaxLoss {
+            pricing: &CorePricing,
+            account,
+            symbol: &request.symbol,
+            positions: &positions,
+            now: request.now,
+        };
+        state.with_frozen_max_loss(&book, saved, false)
     } else {
         // TS withOrderStop: outside Auto SL the order's own stop is the side's plan, so it rides a
         // resting order only where the venue rests one
         with_order_stop(book, side, candidate.attached_stop.take())
     };
-    let positions = host_positions(store, extras, &request.symbol);
     let options = OpeningOptions {
-        preview: request.preview,
         account,
         exchange_name: Some(exchange),
     };
@@ -668,15 +700,13 @@ pub fn plan_auto_stop(
         &request.policy,
         request.ownership_reader.as_ref(),
     );
-    let Some(trade) = read_trade(store, extras, &request.symbol) else {
+    let Some(trade) = trade_of(store, extras, &request.symbol) else {
         return AutoStopAnswer::NoMarket;
     };
     let account = request.account.as_str();
     let exchange = store.venue.as_str();
     // the maintainer's own checks before it plans a side; an excluded side stays the trader's
-    if !state.auto_stop_active(account, Some(&trade.market), exchange)
-        || state.is_auto_stop_excluded(account, &request.symbol, request.side)
-    {
+    if !state.auto_stop_active_for_side(account, Some(&trade.market), exchange, request.side) {
         return AutoStopAnswer::NotPlanned;
     }
     let book = store_book(
@@ -712,12 +742,44 @@ pub fn plan_auto_stop(
         orders: &orders,
         positions: &positions,
         positions_loaded: loaded.positions,
+        balance_loaded: loaded.balance,
         positions_complete: loaded.positions_complete,
+        positions_requested_at: request.positions_requested_at,
+        positions_undated: request.positions_undated,
+        private_live: request.private_live,
         orders_loaded: loaded.orders,
+        orders_stale: loaded.orders_stale,
+        positions_stale: loaded.positions_stale,
+        account_orders_read_at: store.account_orders_read_at,
         market: Some(&trade.market),
+        amount_limits: store.markets.get(&request.symbol).map_or_else(
+            AmountLimits::default,
+            |market| AmountLimits {
+                min: market.limits.amount.min,
+                max: market.limits.amount.max,
+            },
+        ),
         live_book: Some(&book),
+        // waiting for a causal read and counting unproven fills are the maintainer's, around the plan
+        orders_read: &|_| OrdersRead::Unprovable,
         remaining_native: &remaining_native,
+        count_may_be_low: false,
     };
+    // TEAL-1039: nothing is priced or frozen on a side not judged yet, or while its balance is unread
+    if state.is_auto_stop_exclusion_pending(account, &request.symbol, request.side) {
+        return AutoStopAnswer::NotPlanned;
+    }
+    if waits_for_balance(
+        &CorePricing,
+        state,
+        account,
+        &view,
+        &request.symbol,
+        request.side,
+        request.now,
+    ) {
+        return AutoStopAnswer::NotPlanned;
+    }
     let plan = plan_side(
         &CorePricing,
         state,
@@ -737,6 +799,9 @@ pub fn plan_auto_stop(
     AutoStopAnswer::Plan {
         result: plan.result,
         open: plan.open,
+        shown: plan.shown,
+        loosens_none: plan.loosens_none
+            || state.may_be_next_trade(account, &request.symbol, request.side),
         whole_stop_id: plan.whole.map(|o| o.id.clone()),
         frozen,
         owned,

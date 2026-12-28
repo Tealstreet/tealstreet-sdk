@@ -678,6 +678,37 @@ fn hf_native_place_and_amend_keep_caller_identity_on_original() {
     );
 }
 #[test]
+fn a_reduce_only_or_close_buy_is_refused_and_the_sell_goes_out_plain() {
+    for close in [false, true] {
+        let mut order = place(None);
+        order.reduce_only = Some(!close);
+        order.close = Some(close);
+        let mut h = H::new(true);
+        h.command(Command::PlaceOrders {
+            command: 5,
+            orders: vec![order.clone()],
+        });
+        assert!(
+            !h.requests
+                .iter()
+                .any(|r| r.method == Method::Post && r.url.ends_with("/hf/orders"))
+        );
+        assert!(h.done(5).unwrap_err().contains("on a Spot buy"));
+
+        order.side = safe_cex_engine::model::OrderSide::Sell;
+        h.command(Command::PlaceOrders {
+            command: 6,
+            orders: vec![order],
+        });
+        let body = h.http("/hf/orders").body.unwrap();
+        assert!(body.contains(r#""side":"sell""#), "{body}");
+        assert!(
+            !body.contains("reduce") && !body.contains("close"),
+            "{body}"
+        );
+    }
+}
+#[test]
 fn whole_batch_preflight_rejects_duplicate_ids_and_unsupported_shapes() {
     assert!(
         KucoinSpot::new(safe_cex_venue_kucoin::Options::default())
@@ -3053,4 +3084,43 @@ fn alloc_ts_oversized_fractional_thousandth_step() {
 #[test]
 fn alloc_ts_at_maximum_control() {
     assert_ts_oversized_write(5.0, 5.0, 1.0, "5");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_sent() {
+    let mut h = H::new(true);
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 71,
+        orders: vec![
+            serde_json::from_value(json!({
+                "symbol":"BTC-USDT","type":"limit","side":"buy","amount":1,"price":90
+            }))
+            .unwrap(),
+        ],
+    }));
+    let at = h
+        .requests
+        .iter()
+        .position(|r| r.url.contains("/hf/orders") && r.method == Method::Post)
+        .unwrap();
+    let write = h.requests.remove(at);
+    assert_eq!(h.e.http_write_commands(write.id), [71]);
+    h.e.legacy_http_not_sent(
+        h.now,
+        write.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    h.collect();
+    assert_eq!(h.failures.len(), 1);
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::NotSent)
+    );
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.url.contains("/hf/orders") && r.method == Method::Post)
+    );
 }

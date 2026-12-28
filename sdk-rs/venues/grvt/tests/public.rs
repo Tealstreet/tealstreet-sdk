@@ -859,3 +859,13 @@ fn rest_queries_do_not_publish_or_repair_live_book_or_account_state() {
     );
     assert_eq!(e.venue().book(symbol).unwrap().bids(), [(98.0, 5.0)]);
 }
+
+#[test]
+fn the_minimum_order_value_reaches_the_order_minimum() {
+    let (e, _, _) = boot_with_catalog(
+        r#"{"r":[{"i":"BTC_USDT_Perp","ih":"0x030501","b":"BTC","q":"USDT","k":"PERPETUAL","ts":"0.1","ms":"0.001","mn":"100"}]}"#,
+    );
+    let market = e.store().market("BTC_USDT_PERP").unwrap();
+    let minimum = e.order_minimum(market, safe_cex_engine::model::OrderType::Market);
+    assert_eq!(minimum.value, 100.0);
+}

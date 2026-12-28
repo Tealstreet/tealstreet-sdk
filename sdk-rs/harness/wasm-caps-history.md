@@ -7,315 +7,327 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-21 — #4421 raises WEEX after the owner-lifetime reset
+## 2026-12-27 — #4728 raises the combined ceiling
 
-`e692afd` resets Auto SL's session on a change of the owner's lifetime. Run
-[50925418237](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50925418237) at `e692afd`
-passed every other family and both combined consumers jobs. WEEX failed its byte ceiling by 75 B;
-the size is the web module its `Rust / wasm family` job reported. Rule 17 adds the 10,240 B reserve
-and rounds up to a KiB. Other caps are unchanged.
+SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [23012403](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52175441413/job/161342068858) | 23003136 | 23023616 |
+
+## 2026-12-27 — combined ceiling for #4789 from CI's measurement on master
+
+CI measured the combined module at 22992259 B at `514e976c74`, this PR merged with master `774cb20944` (which
+includes #4715, #4803, #4779, #4782 and #4588). It replaces the earlier estimate of 22987829 B. Rule 17 adds the
+10240 B reserve and rounds up to a KiB. No family cap changes.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| weex | 2946123 | 2946048 | 2957312 |
+| combined | 22992259 | 22986752 | 23003136 |
 
-## 2026-12-21 — #4421 raises Bybit and Bitget after the module-wide session
+## 2026-12-27 — #4789 combined ceiling from CI's measurement
 
-`06e1dda` keeps Auto SL's session once per wasm module and `22eca85` resets it on a change of
-signed-in owner. Run
-[50920608884](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50920608884) at `76eb053`
-passed every other family and both combined consumers jobs. Bybit and Bitget failed their byte
-ceilings; the sizes are the web modules their `Rust / wasm family` jobs reported. Rule 17 adds the
-10,240 B reserve and rounds up to a KiB. Other caps are unchanged.
+CI measured 22978138 B at 8eb1c254. Master `7aebf06472` was already 22966033 B, over its own cap (#4790 raises it to
+22976512), and the Spot buy refusal adds 12105 B, 1626 B more than that raise leaves room for. The cap is rule 17:
+plus the 10240 B reserve, rounded up to a KiB.
 
-| module | measured B | cap before | cap after |
+| module | PR B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| bitget | 3874833 | 3873792 | 3886080 |
-| bybit | 3626150 | 3625984 | 3637248 |
+| combined | [22978138](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52140450119/job/161228529856) | 22942720 | 22988800 |
 
-## 2026-12-21 — #4421 raises WOO and KuCoin Spot after the review fixes
+## 2026-12-27 — #4789 Bitunix ceiling from CI's measurement
 
-`9d78895` through `0b50f98` fix the exports' review findings: stop rows match by market, a
-repeated or closed row counts as the web counts it, a candidate names no hedge leg, and the host
-runs the page's one ownership reader for every engine. Run
-[50907107345](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50907107345) at `0b50f98`
-passed every other family and both combined consumers jobs. WOO and KuCoin Spot failed their
-byte ceilings; the sizes are the web modules their `Rust / wasm family` jobs reported. Rule 17
-adds the 10,240 B reserve and rounds up to a KiB. Other caps are unchanged.
+The engine's Spot buy refusal (TEAL-1255) is compiled into every venue; only Bitunix had less room left than it needs.
+CI measured 2382384 B at 8eb1c254, 560 B over. The cap is rule 17: plus the 10240 B reserve, rounded up to a KiB.
 
-| module | measured B | cap before | cap after |
+| module | PR B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| kucoinspot | 3789408 | 3787776 | 3800064 |
-| woo | 4057673 | 4057088 | 4068352 |
+| bitunix | [2382384](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52140450119/job/161228530606) | 2381824 | 2393088 |
 
-## 2026-12-21 — #4421 remeasures every module after the Auto SL session
+## 2026-12-27 — combined module for #4715 on master with #4489
 
-`c9e714c` returns the ownership record from a plan, `d67644f` merges master, and `245f722`
-keeps one `RiskSession` (Auto SL's memory) between export calls. Run
-[50878284255](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50878284255) measured the
-sealed merge ref `499c4dc448290a3ca6027bb27389c3c8053c0bf7`: each family in its
-`Rust / wasm family (<family>)` job, the combined package in `Rust / replay combined consumers`.
-`update-wasm-caps.mjs` applied Rule 17; KuCoin Spot and WOO had gone over by about 300 B.
+CI measured `112218919192` on master `7aebf06472` (#4361, #4489) at 22975724 B. Web and Node modules are
+byte-identical. Master's own raise to 22976512 (#4790) landed first and changed no Rust, so this measurement stands; it
+leaves only 788 B under that cap, less than the reserve. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. No
+family cap changes.
 
-| module | measured B | cap before | cap after |
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | [22975724](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52138197858/job/161221182404) | 22976512 | 22986752 | 11028 | `63abbad1886661479df80f27b1461d1618cdeb88ed18626c7c2712125542470f` |
+
+## 2026-12-27 — master `7aebf06472`: combined ceiling from CI's measurement
+
+Master went over its own combined cap once #4667 and #4489 merged side by side, each within its own raise. CI measured
+`7aebf06472` at 22966033 B for both targets, SHA-256 `1b882eb08c920ac65ba818b4c408595b84cdcd393f9bd6800f6107983c64e220`,
+23313 B over the cap. `b21cff8a73` (#4784) changes no Rust. The cap is rule 17 on CI's figure: plus the 10240 B
+reserve, rounded up to a KiB. Every family cap is unchanged.
+
+| module | master B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | 20776147 | 20777984 | 20787200 |
-| apexomni | 2999948 | 3007488 | 3010560 |
-| asterdex | 3241031 | 3248128 | 3252224 |
-| backpack | 3064935 | 3072000 | 3076096 |
-| binance | 3403962 | 3410944 | 3415040 |
-| bingx | 3260254 | 3267584 | 3270656 |
-| bitget | 3862565 | 3865600 | 3873792 |
-| bitrue | 2834892 | 2842624 | 2845696 |
-| bitunix | 2998649 | 3006464 | 3009536 |
-| blofin | 3078475 | 3086336 | 3089408 |
-| bybit | 3615230 | 3621888 | 3625984 |
-| coinbase | 3268046 | 3275776 | 3278848 |
-| cryptocom | 2734950 | 2742272 | 2745344 |
-| derive | 2850318 | 2857984 | 2861056 |
-| grvt | 3060156 | 3067904 | 3070976 |
-| hyperliquid | 3310439 | 3317760 | 3320832 |
-| kraken | 3217273 | 3224576 | 3227648 |
-| kucoin | 2805439 | 2812928 | 2816000 |
-| kucoinspot | 3776820 | 3776512 | 3787776 |
-| lighter | 3221805 | 3229696 | 3232768 |
-| mexc | 2883914 | 2891776 | 2894848 |
-| okx | 3065515 | 3073024 | 3076096 |
-| orderly | 2690093 | 2697216 | 2701312 |
-| paradex | 3209784 | 3217408 | 3220480 |
-| phemex | 3100841 | 3107840 | 3111936 |
-| polymarket | 2575349 | 2582528 | 2585600 |
-| txflow | 3080674 | 3088384 | 3091456 |
-| weex | 2935757 | 2942976 | 2946048 |
-| woo | 4046211 | 4045824 | 4057088 |
+| combined | [22966033](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52136952161/job/161217067298) | 22942720 | 22976512 |
 
-## 2026-12-21 — #4421 remeasures every module after merging master `c73be7fa`
+## 2026-12-27 — #4361 combined ceiling from CI's measurement
 
-`2f878eb` and `ce259d6` ask Auto SL ownership of the stop the core prices and keep a host
-row's stop scope, and `e6fcf8c` merges master `c73be7fa` (TEAL-959's Full slot ownership among
-it). Run [50772625108](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50772625108)
-measured the sealed merge ref `61e90c4fb71b2a0648baf40aac8f2610f2da7cf1`: each family in its
-`Rust / wasm family (<family>)` job, the combined package in `Rust / replay combined consumers`
-(job 156680266576). `update-wasm-caps.mjs` applied Rule 17.
+After merging master into #4361 (3eba0edc), CI measured the combined wasm at 22932278 B, 2870 B over the projected
+22929408. The cap is rule 17 on CI's number: plus the 10240 B reserve, rounded up to a KiB. Master's combined cap is still
+22906880, so no other change shares this raise.
 
-| module | measured B | cap before | cap after |
+| module | PR B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | 20767618 | 20770816 | 20777984 |
-| apexomni | 2996631 | 2984960 | 3007488 |
-| asterdex | 3237667 | 3225600 | 3248128 |
-| backpack | 3061582 | 3050496 | 3072000 |
-| binance | 3400639 | 3388416 | 3410944 |
-| bingx | 3256937 | 3244032 | 3267584 |
-| bitget | 3854448 | 3852288 | 3865600 |
-| bitrue | 2831569 | 2819072 | 2842624 |
-| bitunix | 2995340 | 2982912 | 3006464 |
-| blofin | 3075149 | 3062784 | 3086336 |
-| bybit | 3611556 | 3599360 | 3621888 |
-| coinbase | 3264707 | 3254272 | 3275776 |
-| cryptocom | 2731619 | 2719744 | 2742272 |
-| derive | 2846953 | 2834432 | 2857984 |
-| grvt | 3056841 | 3045376 | 3067904 |
-| hyperliquid | 3307098 | 3295232 | 3317760 |
-| kraken | 3213969 | 3202048 | 3224576 |
-| kucoin | 2802109 | 2789376 | 2812928 |
-| kucoinspot | 3766003 | 3762176 | 3776512 |
-| lighter | 3218490 | 3207168 | 3229696 |
-| mexc | 2880592 | 2868224 | 2891776 |
-| okx | 3062178 | 3049472 | 3073024 |
-| orderly | 2686753 | 2674688 | 2697216 |
-| paradex | 3206421 | 3194880 | 3217408 |
-| phemex | 3097517 | 3085312 | 3107840 |
-| polymarket | 2572018 | 2560000 | 2582528 |
-| txflow | 3077312 | 3065856 | 3088384 |
-| weex | 2932429 | 2920448 | 2942976 |
-| woo | 4035396 | 4031488 | 4045824 |
+| combined | [22932278](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52125268304/job/161179992294) | 22929408 | 22942720 |
 
-## 2026-12-21 — #4421 remeasures every module after the host-row merge
+## 2026-12-27 — #4355 merged with master `fc71f36e73`: combined ceiling
 
-`d6c00c8` through `357f239` merge the host's in-progress rows as the web's open-order list
-does and price a protective stop from the venue's own row. Run
-[50756147188](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50756147188) measured the
-sealed merge ref `b611b165303fab31f6ef2d79b57f4d004177fbdd`; `update-wasm-caps.mjs` applied Rule 17
-to the 28 family artifacts. The combined module, over its cap, uploaded no package; both
-`combined consumers` jobs logged 20760007 B, raised with `nextWasmCap`.
+Base `1df925b677` combined cap 20242432; #4355 22871040 (+2628608, the enforced-risk crate); master 20278272 (+35840,
+#4482). Combined = master + this PR's growth = 22906880. Each family keeps the higher cap, which is master's. No local
+build: CI's combined measurement on the merged head supersedes this if it differs.
 
-| module | measured B | cap before | cap after |
-| --- | ---: | ---: | ---: |
-| combined | 20760007 | 20746240 | 20770816 |
-| apexomni | 2974641 | 2980864 | 2984960 |
-| asterdex | 3214541 | 3220480 | 3225600 |
-| backpack | 3039359 | 3045376 | 3050496 |
-| binance | 3377614 | 3383296 | 3388416 |
-| bingx | 3233632 | 3239936 | 3244032 |
-| bitget | 3841633 | 3823616 | 3852288 |
-| bitrue | 2808555 | 2814976 | 2819072 |
-| bitunix | 2972290 | 2977792 | 2982912 |
-| blofin | 3052145 | 3058688 | 3062784 |
-| bybit | 3588810 | 3595264 | 3599360 |
-| coinbase | 3243049 | 3249152 | 3254272 |
-| cryptocom | 2708576 | 2714624 | 2719744 |
-| derive | 2823712 | 2829312 | 2834432 |
-| grvt | 3034408 | 3040256 | 3045376 |
-| hyperliquid | 3284985 | 3291136 | 3295232 |
-| kraken | 3191645 | 3197952 | 3202048 |
-| kucoin | 2779113 | 2785280 | 2789376 |
-| kucoinspot | 3751178 | 3735552 | 3762176 |
-| lighter | 3196321 | 3202048 | 3207168 |
-| mexc | 2857523 | 2863104 | 2868224 |
-| okx | 3039124 | 3045376 | 3049472 |
-| orderly | 2663673 | 2669568 | 2674688 |
-| paradex | 3184273 | 3189760 | 3194880 |
-| phemex | 3074454 | 3080192 | 3085312 |
-| polymarket | 2548945 | 2554880 | 2560000 |
-| txflow | 3055246 | 3060736 | 3065856 |
-| weex | 2909563 | 2915328 | 2920448 |
-| woo | 4020867 | 4004864 | 4031488 |
-
-## 2026-12-21 — #4421 remeasures every module after the exports' review fixes
-
-`b6fc4e8`, `6e5f327` and `e21212a` bring the exports to the web gate's book: the frozen max
-loss, the host's bracket record, stop terms and reservation ledger, the opening-only flag and
-the resting-stop rule. Each family grew about 70 KB, KuCoin Spot and WOO, which keep speed
-defaults, about 95 KB. Run [50745326318](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50745326318)
-measured the sealed merge ref `11c9bebc6edfbea9b26fba22e1bc658bf486ed6c`. `update-wasm-caps.mjs`
-applied Rule 17 to the 28 family artifacts. The combined module, over its cap, uploaded no
-package, so its figure is the size both `Rust / combined consumers` (job 156590828452) and
-`Rust / replay combined consumers` (job 156590828325) logged, raised with `nextWasmCap`.
-
-| module | measured B | cap before | cap after |
-| --- | ---: | ---: | ---: |
-| combined | 20735659 | 20657152 | 20746240 |
-| apexomni | 2969900 | 2909184 | 2980864 |
-| asterdex | 3209826 | 3149824 | 3220480 |
-| backpack | 3034642 | 2974720 | 3045376 |
-| binance | 3372779 | 3313664 | 3383296 |
-| bingx | 3228901 | 3169280 | 3239936 |
-| bitget | 3812502 | 3736576 | 3823616 |
-| bitrue | 2803766 | 2744320 | 2814976 |
-| bitunix | 2967496 | 2906112 | 2977792 |
-| blofin | 3047680 | 2982912 | 3058688 |
-| bybit | 3584082 | 3524608 | 3595264 |
-| coinbase | 3238323 | 3178496 | 3249152 |
-| cryptocom | 2703787 | 2644992 | 2714624 |
-| derive | 2818933 | 2758656 | 2829312 |
-| grvt | 3029693 | 2968576 | 3040256 |
-| hyperliquid | 3280206 | 3220480 | 3291136 |
-| kraken | 3186872 | 3126272 | 3197952 |
-| kucoin | 2774324 | 2715648 | 2785280 |
-| kucoinspot | 3724728 | 3640320 | 3735552 |
-| lighter | 3191530 | 3130368 | 3202048 |
-| mexc | 2852735 | 2791424 | 2863104 |
-| okx | 3034393 | 2972672 | 3045376 |
-| orderly | 2658894 | 2598912 | 2669568 |
-| paradex | 3179481 | 3118080 | 3189760 |
-| phemex | 3069664 | 3005440 | 3080192 |
-| polymarket | 2544170 | 2483200 | 2554880 |
-| txflow | 3050471 | 2990080 | 3060736 |
-| weex | 2904773 | 2843648 | 2915328 |
-| woo | 3994037 | 3909632 | 4004864 |
-
-## 2026-12-21 — #4421 remeasures every module after merging master `371945bf`
-
-The merge at `0ac141e6de` adds master's changes since `988b9151` to this PR's enforced-risk link,
-and `4666695c43` adds the opening's `extraEntries`. Run
-[50735692018](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50735692018) measured the
-sealed merge ref `9093d07afde8184e6e9a0bc1720c658332ac2c70`: each family in its `Rust / wasm family
-(<family>)` job, the combined module in `Rust / replay combined consumers` (job 156560004446).
-`update-wasm-caps.mjs` applied Rule 17 (10240 B of reserve, rounded up to the next KiB) to those
-artifacts. The master cap column is master's cap at `371945bf`, before the crate is linked.
-
-| module | master cap | measured B | cap after |
-| --- | ---: | ---: | ---: |
-| combined | 19953664 | 20646841 | 20657152 |
-| apexomni | 2392064 | 2898599 | 2909184 |
-| asterdex | 2593792 | 3139248 | 3149824 |
-| backpack | 2421760 | 2963604 | 2974720 |
-| binance | 2754560 | 3302776 | 3313664 |
-| bingx | 2620416 | 3158523 | 3169280 |
-| bitget | 3170304 | 3726188 | 3736576 |
-| bitrue | 2188288 | 2734061 | 2744320 |
-| bitunix | 2334720 | 2895131 | 2906112 |
-| blofin | 2426880 | 2972250 | 2982912 |
-| bybit | 2967552 | 3513578 | 3524608 |
-| coinbase | 2619392 | 3167473 | 3178496 |
-| cryptocom | 2094080 | 2633903 | 2644992 |
-| derive | 2188288 | 2748267 | 2758656 |
-| grvt | 2407424 | 2957992 | 2968576 |
-| hyperliquid | 2668544 | 3209409 | 3220480 |
-| kraken | 2567168 | 3115487 | 3126272 |
-| kucoin | 2162688 | 2704623 | 2715648 |
-| kucoinspot | 2881536 | 3629286 | 3640320 |
-| lighter | 2603008 | 3119870 | 3130368 |
-| mexc | 2244608 | 2781022 | 2791424 |
-| okx | 2415616 | 2962118 | 2972672 |
-| orderly | 2034688 | 2587659 | 2598912 |
-| paradex | 2599936 | 3107321 | 3118080 |
-| phemex | 2438144 | 2994300 | 3005440 |
-| polymarket | 1910784 | 2472495 | 2483200 |
-| txflow | 2434048 | 2979469 | 2990080 |
-| weex | 2309120 | 2833339 | 2843648 |
-| woo | 3151872 | 3898587 | 3909632 |
-
-## 2026-12-19 — #4421 raises the combined and Bitunix ceilings after merging master `988b9151`
-
-The merge at `f5a410cd2edca76b1fb64031a04249dfabe94fe6` adds master's Bitunix growth (#4391) and the
-other master changes since `647c0b2` to this PR's enforced-risk link. Run
-[50418767635](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50418767635) measured the
-sealed merge ref `47583401babd1bffce28d6999347d5e92202a25a`: combined in `Rust / replay combined
-consumers` (job 155564164691) and `Rust / combined consumers` (job 155564164823), SHA-256
-`9f2468f7020cce8dc534be04fb6a5eba744f83594e5dbbf3baf1cf6901889802`; Bitunix web, Node and replay in
-`Rust / wasm family (bitunix)` (job 155564165494), SHA-256
-`5a30c7e9be3dbe21d993f5de01345ee553507f94b6e59c08ea1aa125e0a3d700`, raised by `update-wasm-caps.mjs`.
-Rule 17 adds 10240 B of reserve and rounds up to the next KiB.
-
-| module | measured B | cap before | cap after |
-| --- | ---: | ---: | ---: |
-| combined | 20576006 | 20542464 | 20586496 |
-| bitunix | 2871620 | 2841600 | 2882560 |
-
-## 2026-12-18 — #4421 raises every family cap and the combined cap
-
-Every venue family links `safe-cex-enforced-risk` with the algos (TEAL-836, TEAL-657 row 3b): the
-`algos` feature carries the crate, and the engine exports `enforcedRiskOpening` and
-`enforcedRiskAutoStop`, which decide on the algos' port store. The growth is the crate's policy core
-(gate, budgets, Auto SL search, the maintainer's `plan_side`) and the safe-cex-num sizing it calls;
-ICU collation stays unlinked. KuCoin Spot and WOO, which keep speed defaults, grow most. At head
-`398701745dd9046286f516a26c632a14aae29d0c`, run [50234195947](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50234195947)
-measured each module below: each family in its `Rust / wasm family (<family>)` job, the combined
-module in `Rust / replay combined consumers` (job 154931862403). Rule 17 adds 10240 B of reserve and
-rounds up to the next KiB.
-
-| module | job | measured B | cap before | cap after |
+| module | cap base | cap PR | cap master | cap after |
 | --- | ---: | ---: | ---: | ---: |
-| combined | 154931862403 | 20532067 | 19856384 | 20542464 |
-| apexomni | 154931862996 | 2879074 | 2381824 | 2889728 |
-| asterdex | 154931862999 | 3120035 | 2583552 | 3130368 |
-| backpack | 154931862932 | 2944624 | 2411520 | 2955264 |
-| binance | 154931863074 | 3283652 | 2743296 | 3294208 |
-| bingx | 154931863062 | 3139511 | 2609152 | 3149824 |
-| bitget | 154931862985 | 3704125 | 3160064 | 3715072 |
-| bitrue | 154931863007 | 2701413 | 2178048 | 2712576 |
-| bitunix | 154931863018 | 2830969 | 2283520 | 2841600 |
-| blofin | 154931863052 | 2910098 | 2375680 | 2920448 |
-| bybit | 154931863017 | 3485315 | 2955264 | 3495936 |
-| coinbase | 154931863031 | 3147887 | 2609152 | 3159040 |
-| cryptocom | 154931863077 | 2614927 | 2082816 | 2625536 |
-| derive | 154931863142 | 2729422 | 2188288 | 2740224 |
-| grvt | 154931863118 | 2939249 | 2393088 | 2950144 |
-| hyperliquid | 154931863101 | 3181026 | 2658304 | 3191808 |
-| kraken | 154931863127 | 3096629 | 2555904 | 3107840 |
-| kucoin | 154931863143 | 2677158 | 2152448 | 2688000 |
-| kucoinspot | 154931863240 | 3606101 | 2869248 | 3616768 |
-| lighter | 154931863105 | 3098156 | 2592768 | 3108864 |
-| mexc | 154931863254 | 2762611 | 2234368 | 2772992 |
-| okx | 154931863185 | 2933742 | 2403328 | 2944000 |
-| orderly | 154931863157 | 2567949 | 2034688 | 2578432 |
-| paradex | 154931863128 | 3079723 | 2588672 | 3090432 |
-| phemex | 154931863163 | 2975262 | 2423808 | 2985984 |
-| polymarket | 154931863229 | 2454232 | 1896448 | 2464768 |
-| txflow | 154931863262 | 2951088 | 2422784 | 2961408 |
-| weex | 154931863239 | 2805851 | 2298880 | 2817024 |
-| woo | 154931863098 | 3875746 | 3138560 | 3886080 |
+| combined | 20242432 | 22871040 | 20278272 | 22906880 |
+
+## 2026-12-27 — #4355 merged with master `1df925b677`: combined ceiling
+
+Base `8884c92fd9` combined cap 20234240; #4355 22862848 (+2628608, the enforced-risk crate); master 20242432 (+8192).
+Combined = max(master, PR, master + PR - base) = 22871040. Family caps are master's (#4355 changed none). No local
+build: CI's combined measurement on the merged head supersedes this if it differs.
+
+| module | cap base | cap PR | cap master | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 20234240 | 22862848 | 20242432 | 22871040 |
+
+## 2026-12-27 — #4355 merged with master: combined ceiling
+
+Merging master `fdfb5b6041` into #4355. Base `95883333c3` combined cap 20114432; #4355 22715392 (+2600960, the
+enforced-risk crate); master 20148224 (+33792). Combined = max(master, PR, master + PR - base) = 22749184. Family
+caps are master's (#4355 changed none). CI's combined measurement on the merged head supersedes this if it differs.
+
+| module | cap base | cap PR | cap master | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 20114432 | 22715392 | 20148224 | 22749184 |
+
+## 2026-12-26 — #4355 raises the combined ceiling
+
+The combined engine now carries the enforced-risk crate and its Auto SL maintainer, so the CLI runs the hosted
+engine's rules (TEAL-751). Family builds leave the feature out, so no family cap changes. CI measured `f1d3bd333d`
+at the size below, 314 B over the local estimate the first cap (22714368) came from. The cap is rule 17 on CI's
+number: plus the 10240 B reserve, rounded up to a KiB. The review fixes on top add about 4.1 KB (local build 22708939 B,
+against 22704818 B before them), which the reserve holds.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [22704289](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52018098681/job/160836509438) | 20114432 | 22715392 |
+
+## 2026-12-26 — #4652 raises the Bitget and combined ceilings
+
+Keeping the other leg of a whole-position stop right when it changes around a placement, and sizing one
+leg alone (TEAL-1189). CI measured `e6d48ad49b` at the sizes below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | [3251370](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52013187156/job/160820996785) | 3240960 | 3262464 |
+| combined | [20133932](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52013187156/job/160820995935) | 20123648 | 20145152 |
+
+## 2026-12-24 — #4652 raises the combined ceiling
+
+Bitget's whole-position stops (TEAL-1189), merged with master `256f56b292`, put the combined module over its cap.
+CI measured `436880d7ed` at the size below. The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a
+KiB. Bitget's own cap is unchanged.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [20086842](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51669531673/job/159719250064) | 20078592 | 20098048 |
+
+## 2026-12-26 — #4372 raises the Derive and combined ceilings
+
+Derive's read-only option catalogue, per-expiry snapshots and streaming quote fields (TEAL-432) link
+option commands, derivative metadata and option ticker frames into the Derive family. Both sizes are
+local release builds of this PR merged with master `fce64a645a`, with Rust 1.99.0, wasm-bindgen 0.2.129
+and Binaryen 132. Each cap is rule 17: plus the 10240 B reserve, rounded up to a KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| derive | 2368767 (local) | 2276352 | 2379776 |
+| combined | 20189225 (local) | 20114432 | 20200448 |
+
+## 2026-12-26 — #4682 raises the combined ceiling
+
+The long scaled order fix (TEAL-1219) on a master already 10847 B under the combined cap. CI measured
+`89b9a83c80` at the size below. The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a
+KiB. No family cap changes.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [20104162](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52001943180/job/160784652355) | 20101120 | 20114432 |
+
+## 2026-12-26 — #4682 raises the Phemex ceiling
+
+Long scaled orders finishing inside the minute limit (TEAL-1219) add the leg spacing, the two honest
+early stops and the single read after the last leg. CI measured `1bbc47dc85` at the size below. The cap
+is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB. The combined cap is unchanged.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| phemex | [2459495](https://github.com/Tealstreet/tealstreet-sdk/commit/1bbc47dc8540da7da1f484ff30e2e6102b4724ba) | 2457600 | 2469888 |
+
+## 2026-12-24 — #4567 raises the Bitunix ceiling
+
+Telling a whole-position TP/SL from a sized one after a reload (TEAL-972) adds a fills read and its
+proofs, on top of the 4.7 to 4.8 KB #4568 added to every family. CI measured `d714e2fef5` at the size
+below. The review fixes after it add 122 B (2350797 to 2350919 B, both built with one local toolchain),
+so about 2349519 B in CI. The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
+The combined cap is unchanged.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitunix | [2349397](https://github.com/Tealstreet/tealstreet-sdk/commit/d714e2fef55c9b2680d33067dba68116a4fa5fe4) | 2343936 | 2360320 |
+
+## 2026-12-24 — one-off combined ceiling for six named PRs
+
+Master `dd09eaa6e2` measures 19951785 B in [its run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136198750),
+1879 B under the cap, so several open PRs would each have to raise the same line. This one raise covers
+#4403, #4380, #4501, #4462, #4548 and #4507. Each was measured by its own CI merged with that master:
+
+| PR | combined B | growth B |
+| --- | ---: | ---: |
+| #4403 | [19964093](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51496735390/job/159146108852) | +12308 |
+| #4380 | [19953926](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51497123424/job/159147575212) | +2141 |
+| #4501 | [19963788](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492836437/job/159136147163) | +12003 |
+| #4462 | [19954401](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492930311/job/159136307360) | +2616 |
+| #4548 | [19951785](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51495045323/job/159140838127) | +0 |
+| #4507 | [19992316](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51493906829/job/159151666219) | +40531 |
+| all six | 20021384 (sum) | +69599 |
+
+The sum is a projection; the six were not built together. #4403's size is from its head `0e9e40a537`; the run
+for its newer head `81555e091f` had not finished. The cap leaves 57208 B above the projection. It is a
+decision, not rule 17, which would give 20032512 B. Whoever merges the last of the six
+measures again and trims the cap if more than about 32 KiB of slack remains.
+
+| module | master B | projected B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 19951785 | 20021384 | 19953664 | 20078592 |
+
+## 2026-12-24 — Phemex and WEEX ceilings after merges that fit alone but not together
+
+Master `dd09eaa6e2` is 770 B over on Phemex and 754 B over on WEEX in
+[its run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851). Both families have been over since `112be83ddf`. Growth since
+[`15788b04f9`](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51464994638), traced run by run:
+
+| merge | phemex B | weex B |
+| --- | ---: | ---: |
+| #4568 (swarm result) | +5123 | +5152 |
+| #4552 (TWAP refusal numbers) | -12 | -15 |
+| #4574 (late chase landings before a nuke) | +1367 | +1532 |
+
+The later merges (#4558, #4559, #4561, #4547) changed neither size. Each cap is rule 17 on master's size:
+plus the 10240 B reserve, rounded up to a KiB. Every other family passed.
+
+| module | `15788b04f9` B | master B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| phemex | 2432436 | [2438914](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200347) | 2438144 | 2449408 |
+| weex | 2303205 | [2309874](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200289) | 2309120 | 2320384 |
+
+The same run left ten more families under 2 KiB below their caps, so the next shared change would turn
+master red again. They are raised by the same rule. The remaining family caps and the combined cap are
+unchanged.
+
+| module | master B | room before | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| kraken | [2567112](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200130) | 56 | 2567168 | 2577408 |
+| blofin | [2437483](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136199948) | 661 | 2438144 | 2448384 |
+| woo | [3160005](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200269) | 1083 | 3161088 | 3170304 |
+| backpack | [2438918](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136199999) | 1274 | 2440192 | 2449408 |
+| kucoinspot | [2890395](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200160) | 1381 | 2891776 | 2900992 |
+| asterdex | [2613724](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136199985) | 1572 | 2615296 | 2624512 |
+| apexomni | [2408907](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200150) | 1589 | 2410496 | 2419712 |
+| bitrue | [2210011](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200003) | 1829 | 2211840 | 2221056 |
+| orderly | [2045031](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200315) | 1945 | 2046976 | 2056192 |
+| cryptocom | [2110529](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136199987) | 1983 | 2112512 | 2121728 |
+
+## 2026-12-24 — #4568 raises five family ceilings
+
+The swarm's combined result (TEAL-1082) first added about 7.4 KB to every family. Writing it with
+fewer inlined map operations left 4.7 to 4.8 KB (6.2 KB on WOO), which still passes the cap on the five
+families master had left with the least room. Sizes are from
+[the PR's run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151) at `dad9927f68`
+and [master's](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51437531246) at `a42e6305fc`.
+Each cap is rule 17 on the PR's size: plus the 10240 B reserve, rounded up to a KiB. The other caps
+are unchanged.
+
+| module | master B | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| binance | 2750824 | [2755581](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151/job/158956198114) | 2754560 | 2765824 |
+| kucoin | 2157987 | [2162745](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151/job/158956198264) | 2162688 | 2173952 |
+| lighter | 2598491 | [2603188](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151/job/158956198621) | 2603008 | 2614272 |
+| mexc | 2240154 | [2244915](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151/job/158956198333) | 2244608 | 2255872 |
+| txflow | 2429845 | [2434596](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151/job/158956198594) | 2434048 | 2445312 |
+
+## 2026-12-23 — thirteen family ceilings with under 4 KiB of room on master `95ec9b300`
+
+Master's own [Rust SDK run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541)
+at `95ec9b30053a` left these families under 4 KiB below their caps, so unrelated PRs failed the
+size check and each would have raised its own cap here. The room went to that day's merges:
+
+- #4530 (TWAP minimum order value): about 1.4 to 2.0 KB on each of the five families traced run by run
+  (Bitrue, Bybit, Coinbase, Hyperliquid, KuCoin spot).
+- #4528 (late cancels in a nuke): 673 B on KuCoin spot.
+- #4529 (Hyperliquid market orders): 1934 B on Hyperliquid.
+- #4525 and #4532 (Bybit attached-stop cancels): 824 B and 4159 B on Bybit.
+
+Each cap is rule 17 on master's measurement: plus the 10240 B reserve, rounded up to a KiB.
+Bybit's is rule 17 on #4507 (TEAL-943) instead, whose algo price reads and ticker interest
+exceed master's reserve. #4507's sizes are from
+[its run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268848102) at `434a35053ff8`
+merged with this master. The replay jobs read the same caps. The combined cap is unchanged:
+master measured 19906753 B and #4507 19948746 B, against 19953664 B.
+
+| module | master B | room before | #4507 B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bingx | [2617808](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525718) | 2608 |  | 2620416 | 2628608 |
+| bitget | [3168334](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525790) | 1970 |  | 3170304 | 3179520 |
+| bitrue | [2187590](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525825) | 698 | 2189207 | 2188288 | 2198528 |
+| bitunix | [2333023](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525723) | 1697 |  | 2334720 | 2343936 |
+| bybit | [2967359](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525735) | 193 | 3021860 | 2967552 | 3033088 |
+| coinbase | [2617120](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525777) | 2272 |  | 2619392 | 2627584 |
+| grvt | [2404714](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526094) | 2710 |  | 2407424 | 2415616 |
+| hyperliquid | [2667670](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526145) | 874 | 2669224 | 2668544 | 2678784 |
+| kucoinspot | [2880720](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525988) | 816 | 2882451 | 2881536 | 2891776 |
+| okx | [2412837](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526169) | 2779 |  | 2415616 | 2423808 |
+| paradex | [2596804](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526221) | 3132 |  | 2599936 | 2607104 |
+| polymarket | [1907406](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525978) | 3378 |  | 1910784 | 1917952 |
+| woo | [3150315](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526095) | 1557 | 3152084 | 3151872 | 3161088 |
+
+## 2026-12-21 — #4355 raises the combined cap after merging master `28195134`
+
+Merging master `28195134` (TEAL-755's resident mark trigger, TEAL-959/960) into #4355
+(TEAL-751), with the review fixes since (the crate's trader Full-stop check, the tighten's
+Full-slot recheck and the CLI's `slTriggerType`). Still the combined build alone: no family
+cap moves. At head `5689e3a252e11bb36c065cfde681c532f4d313c7`, the combined consumers job
+([run 50747014658, job 156596109160](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50747014658/job/156596109160))
+measured 22052775 B for both targets, SHA-256
+`6fd91c4ccfe030618fabfafbd0b2c9785051618bebd49dba3ad8d03eafbd3d65`. The commits after it change
+no Rust. Rule 17 adds 10240 B of reserve and rounds up to the next KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 22052775 | 21723136 | 22063104 |
+
+## 2026-12-21 — #4355 raises the combined cap after merging master `371945bf`
+
+Merging master `371945bf` into #4355 (TEAL-751) adds master's growth since the last #4355
+measurement (TEAL-828/844/858 floor work, TEAL-835's resident, TEAL-755) to this PR's
+enforced-risk build. Still the combined build alone: no family cap moves. At merge head
+`71a50e055d0eb7d1f0184a55d364259ff9590a5d`, the replay combined consumers job
+([run 50733961736, job 156554717358](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50733961736/job/156554717358))
+measured 21712676 B for both targets, SHA-256
+`740636cd9562f6e5b86587bc9566b0ae7439f62ea9fefed2d5049a324b850369`. Rule 17 adds 10240 B of
+reserve and rounds up to the next KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 21712676 | 21600256 | 21723136 |
 
 ## 2026-12-18 — #4391 raises the combined ceiling after merging master `b8a3960`
 
@@ -425,6 +437,35 @@ Binaryen 132. Rule 17 adds 10240 B of reserve and rounds up to KiB.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | bitunix | 2290500 (local review fixes) | 2271232 | 2300928 |
+## 2026-12-17 — #4355 raises the combined cap again, for its review fixes
+
+The review fixes on #4355 (TEAL-751) add to the same crate and binding: the Full-slot checks web's gate makes for an
+add, the tighten's re-plan, the entry, leg and trader Full-stop ownership hooks (`noteOwnEntry`, `noteTraderFullStop`,
+`restoreOwnAutoStops`), the algo start under a frozen side (`algoStart`) and the ownership deltas. Still the combined
+build alone: no family cap moves. At head `6c008f22178cf7476db96e8036aa5f3eabc7d413`, the replay combined consumers
+job ([run 50115321701, job 154524435163](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50115321701/job/154524435163))
+measured 21589584 B, 27216 B above the cap. Rule 17 adds 10240 B of reserve and rounds up to the next KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 21589584 | 21562368 | 21600256 |
+
+## 2026-12-17 — #4355 raises the combined cap
+
+The CLI runs enforced risk and Auto SL from the `safe-cex-enforced-risk` crate (TEAL-751):
+feature `enforced-risk`, on in the combined build's `default` only, adds the crate, its JSON
+boundary (`enforcedRiskCall`) and the `AutoStopMaintainer` export. No venue family links it, so
+no family cap moves, and the web, which loads family modules, does not download it. The
+combined module is embedded by the CLI and the MCP server only. At head
+`26978ce929b25acf82356da6f277ab144919d7d3`, the combined consumers job
+([run 50081066016, job 154402816546](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50081066016/job/154402816546))
+measured 21551607 B, 1695223 B above the cap (the replay combined consumers job, 154402816854,
+measured the same). Rule 17 adds 10240 B of reserve and rounds up to the next KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 21551607 | 19856384 | 21562368 |
+
 ## 2026-12-17 — #4387 raises the combined cap
 
 The closed trigger codes for Unknown writes (TEAL-808) link into the combined WASM module.
@@ -5913,3 +5954,544 @@ bitunix and blofin have 5,615 B, 6,097 B and 9,264 B left.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | combined | 19942674 | 19942400 | 19953664 | 10990 | `77d1f2e1a4fffd3f4903952fe103234e924b6fbbe06353be9c04812ec930d900` |
+
+## 2026-12-22 — TEAL-930 order outcomes after the command deadline (#4477)
+
+Commit `a7c33702532`, built by CI as merge `f88ba37f4332`, measured by its own CI family artifacts
+(run 51055635684). BloFin, Derive and Orderly are 1,502 B, 1,369 B and 1,656 B larger than on master.
+The growth is attributed to the nuke cleanup port plumbing every family links (`Chase::cleanup_port`,
+`ChaserBook::stop_for_nuke_with_port`, and TWAP's `stop_for_nuke_with_port`/`terminate_all_with_port`/
+`ShutdownWindow.port`, which `native/nuke.rs` now calls in wasm too), the `Pending::success_message`
+refactor and, for Orderly only, the new `Pending::Trade` arm in `on_sign_error`; it was not measured
+separately. The deadline-report code itself is native-only (`cfg(not(target_arch = "wasm32"))`). The later commits change only the native host. Rule 17 adds the
+10,240 B reserve and rounds up to a KiB. Other families passed their caps and are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| blofin | 2427870 | 2426880 | 2438144 | 10274 | `864256ad307a92d877a728d441fda49f22b0d96f28db0b8f2683be893d99c3c3` |
+| derive | 2188676 | 2188288 | 2199552 | 10876 | `00af2a22b2a0ffe8bf9af1e076ed3ccb63e983271a67f0e3c972c102a8c647ea` |
+| orderly | 2036123 | 2034688 | 2046976 | 10853 | `cefd1951424cf199a03054e3a2607858fb9cf160f365ba1475fbe7a79a8bdf9c` |
+
+## 2026-12-22 — TEAL-1006 causal open-orders read on ApeX Omni, AsterDEX and Binance options (#4515)
+
+Commit `fc6c6f5e648`, built by CI as merge `b66b538`, measured by its own CI family artifacts (run
+51217036400). ApeX Omni is 7,824 B and AsterDEX 10,614 B over its cap; both now commit their orders
+reads through the shared read covers. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other
+families passed their caps and are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| apexomni | 2399888 | 2392064 | 2410496 | 10608 | `fb25d0449d0f608c6125be6bc2f75ba7c1266c30d5d26c77aa38fe4b38be2876` |
+| asterdex | 2604406 | 2593792 | 2615296 | 10890 | `a5197d775827cdfcc9ceb4c7ae08438d56b466aa686f6915cfa29463785e0013` |
+
+## 2026-12-22 — TEAL-756 OKX Spot and OKX Demo Spot (#4361)
+
+Commit `c704c15308` measured by its own CI family artifacts (run 51078200838; okx job 157718126841,
+orderly job 157718126966). The okx growth is the cash Spot catalogue, balances, orders and history that
+both new venues share. Orderly passes a cap that was nearly full; this PR changes only shared registry
+and metadata code there. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families fit
+their caps, and so does the combined module: 19,891,716 B at `1987610124` (run 51074353480).
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| okx | 2427189 | 2415616 | 2438144 | 10955 | `614aa630992e38ad4702118fcedd3e6867025663b4ee6e06d5dc4454cf53cdb8` |
+| orderly | 2034861 | 2034688 | 2045952 | 11091 | `547877b2c012fa5806664134ef29cf3277da4a5493a54c77f1f48e818088d418` |
+
+Merged with #4477, whose Orderly cap of 2,046,976 B is higher and is the one kept.
+
+## 2026-12-23 — TEAL-756 Bybit after merging master (#4361)
+
+Commit `1d3ffedc04`, built by CI as merge `5b69d85` with master `95ec9b3005`, measured by its own CI family
+artifact (run 51273296171; bybit job 158384012587). Bybit is 201 B over its cap. Master alone measured
+2,967,359 B, 193 B under it; this PR adds 394 B. It changes no Bybit code, only the shared venue lists every
+family links (registry, metadata, symbols, chaser and enforced risk); the growth was not split between them.
+Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families passed their caps and are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bybit | 2967753 | 2967552 | 2978816 | 11063 | `7c53e28f129337d3f4e72a06fdd7ab020ec116714071edb0846916ef12ba7c19` |
+
+## 2026-12-23 — TEAL-1006 causal open-orders read on Crypto.com and Backpack (#4520)
+
+Commit `03d897217d1`, built by CI as merge `34254e6`, measured by its own CI family artifacts
+(run 51228050639). Backpack is 8,126 B and Crypto.com 7,422 B over its cap; both now commit their orders
+reads through the shared read covers. They grew 16,269 B and 15,911 B, close to what WEEX (17,240 B) and
+Bitrue (15,159 B) measured in run 51222360337, so most of it is attributed to the engine's shared cover
+code, which each family links on its first use; it was not measured separately. Trimming came first: it
+took 501 B off Backpack. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families passed
+their caps and are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| backpack | 2429886 | 2421760 | 2440192 | 10306 | `879bb08eb86b3c70900a9bbdce24b4ca1e27cde6049af4e4ae96865608e60faa` |
+| cryptocom | 2101502 | 2094080 | 2112512 | 11010 | `661675ddf98faf9a7b6c2f03f2f84696b39e48919db3d5a8c162480f3936906e` |
+
+## 2026-12-23 — TEAL-1006 causal open-orders read on Derive and Bitrue (#4522)
+
+Commit `b4da715612a`, built by CI as merge `9534f5b`, measured by its own CI family artifacts
+(run 51230750659). Derive is 39,422 B and Bitrue 13,016 B over its cap; both now commit their orders reads
+through the shared read covers. Against run 51217036400, Derive grew 50,285 B and Bitrue 15,159 B. Derive
+is larger because it now builds with the engine's `order-locks` feature, which the causal read needs and
+it did not have; that share is attributed, not measured separately. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. Other families passed their caps and are unchanged.
+
+This corrects the #4520 entry above, which attributes most of that growth to shared engine code. Comparing
+function sizes before and after shows at least 5,873 B of added functions common to Backpack, Crypto.com,
+WEEX and Bitrue; the builds carry no names, so the rest is not split between engine and venue code.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| derive | 2238974 | 2199552 | 2249728 | 10754 | `e14e72d80b876e8779d9d8cbe0608b302d7da24f9e67c48982bb73748ac393d2` |
+| bitrue | 2201304 | 2188288 | 2211840 | 10536 | `5a1987cd9d2cddcaa932f3e0fbeb26b5bdc6bcf462b88c555faa696e647be5d8` |
+
+## 2026-12-23 — TEAL-1006 Derive read order and rate-limit wait (#4522)
+
+Commit `b841d492a3b`, measured by its own CI family artifact (run 51281263311). Derive was 2262809 B at
+`a9a8fec7ed9` (run 51275488371), 13,081 B over its cap. Sharing the trading reply type instead of adding a
+second one brought it to 2241681 B, 2,707 B above `8de7143608a` (run 51240993343). That is under the old
+cap, but leaves less than the reserve. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other
+families are unchanged.
+
+The CI drop is 21,128 B; the same change measured 4,115 B on macOS, where this code links to 2260594 B. A
+local build is therefore no guide to this family's cap.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| derive | 2241681 | 2249728 | 2252800 | 11119 | `4dd4a5f941f3ce07717fef308722f2c6e2208c685243c151b50239c27e3f0f97` |
+
+## 2026-12-22 — TEAL-935 order freshness after a reconnect (#4482)
+
+Head `9ccc5481c6`, measured by its own CI family artifacts (run 51026690374, merge ref `1a6ce1cb11`, whose tree
+equals the head's). The growth is the shared engine's freshness generation and unreadable-order notices, the
+nuke's cancel-by-id fallback, and the OKX and Phemex coverage holds. Modules over their cap, or with under
+1 KiB left, are raised. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged
+and the master bot restores their reserves; combined keeps 53,580 B.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| blofin | 2429191 | 2426880 | 2440192 | 11001 | `cf929fc2783e0babc69fcb7eaeb498df7523f8ebbe934ad513e657cad1691b1c` |
+| derive | 2190081 | 2188288 | 2200576 | 10495 | `f845ba0a20266906b7c259f9011b03211c7fd8c9361d6b5292f4b9896fea8062` |
+| kucoinspot | 2881644 | 2881536 | 2892800 | 11156 | `5060994757696e19eba69f3b799b905ccfa8c3a525421ca7efbab8654fcb7dcd` |
+| okx | 2418587 | 2415616 | 2428928 | 10341 | `e45af4f4d4dbbf3a9267e14a5fa6598b81e1f37541a66b32d2d32c2595e65bd5` |
+| orderly | 2037212 | 2034688 | 2048000 | 10788 | `ab7822f6ceb5826f264f358b715decf7056127905007fbcfdd9e776c601b0a50` |
+| phemex | 2442689 | 2438144 | 2453504 | 10815 | `24b10a88e33022532f0c68827b7f4a745d06255e2774c5e37b0af60a21e594a4` |
+| woo | 3151315 | 3151872 | 3162112 | 10797 | `10361f01444dd4e4914ec4d35a277aed30484fefc9c5baee4d740d3d029f7e38` |
+
+## 2026-12-23 — TEAL-935 bitrue after the master merges (#4482)
+
+Head `1d2e717301`, measured by its own CI family artifacts (run 51232923616, merge ref `4aa92105ab`). Bitrue
+measures 2,189,164 B (web and Node), 876 B over its 2,188,288 B cap: it passes on master, so the growth is this
+PR's shared engine and resident changes. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Every other
+family in the same run fits its cap; the master bot restores their reserves.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitrue | 2189164 | 2188288 | 2199552 | 10388 | `2a828ee4626f58d0af6d76681505b434282c478e2505ac477dee592c7e3850a3` |
+
+## 2026-12-23 — TEAL-935 bitget after the TEAL-1034 master merge (#4482)
+
+Head `79a11dc264`, measured by its own CI family artifacts (run 51254380229, merge ref `301a6679d8`). Bitget
+measures 3,170,317 B (web and Node), 13 B over its 3,170,304 B cap; master at `424b233866` measures 3,167,144 B,
+so the growth is this PR's shared engine and resident changes on top of master's. Rule 17 adds the 10,240 B
+reserve and rounds up to a KiB. Every other family keeps its cap.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3170317 | 3170304 | 3181568 | 11251 | `494c0b23423c6e5c04706675bdeb2b1488b7f17782520d653e60993829eddb63` |
+
+## 2026-12-24 — TEAL-935 okx and paradex after the #4583/#4585 master merge (#4482)
+
+Head `790daa8359`, measured by its own CI family artifacts (run 51505165940, merge ref `235767eca7`). Both
+modules are this PR's engine and resident growth on top of master's limits; rule 17 adds the 10,240 B
+reserve and rounds up to a KiB. Every other family fits master's limits; combined is unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| okx | 2430918 | 2423808 | 2441216 | 10298 | `8584a72ee3e58ea65edc032a87b28e1caaf26f80fd14798ad0598c424578231a` |
+| paradex | 2607390 | 2607104 | 2618368 | 10978 | `097912a8d5c9dd3231f7a50789203d3ffc8fab0298fc25ec5d914d4c0ac3cef4` |
+
+## 2026-12-24 — TEAL-935 phemex after taking master's caps (#4482)
+
+Head `33a02eba59`, measured by its own CI family artifacts (run 51506676966, merge ref `49c187e3c4`). Phemex
+measures 2,453,460 B (web and Node), 4,052 B over master's 2,449,408 B cap, from this PR's Phemex coverage
+holds and shared engine growth. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Every other family
+in that run fits its cap; combined is unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| phemex | 2453460 | 2449408 | 2463744 | 10284 | `c97249267f418fdbe671fc99a5ced49e44d61700eccd3baa2078dd285f440990` |
+## 2026-12-23 — Paradex device join proof (#3583)
+
+Commit `aadd1c77f` links the `hosted-join-proof` device recipe into the Paradex family, as GRVT, Lighter,
+Hyperliquid and Backpack already do. Measured by CI at `7eff31594c4`: Rust SDK run 51527591625, job
+159246882697 (`Rust / wasm family (paradex)`); the web, Node and replay outputs are identical. Rule 17 adds
+the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| paradex | 2641155 | 2607104 | 2652160 | 11005 | `b4b20844188a1142648159db440e3161dcb50667e0c334186ed8096ec498ab63` |
+
+## 2026-12-24 — Bybit ticker interest with algo store reads (#4507)
+
+Bybit streams only the tickers a host names and reads a price again before an algo uses an old one
+(TEAL-943). Merged with the incremental algo store reads (TEAL-1021, #4513) it is 727 B over its cap.
+Measured by CI at `3764c6c6f4`: Rust SDK run 51589927113, job 159453630058 (`Rust / wasm family (bybit)`);
+the web, Node and replay outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bybit | 3033815 | 3033088 | 3044352 | 10537 | `b0a32747cd99289f211b404690c4df859ac5c5c18a77aed70694a34ab5475a5e` |
+
+## 2026-12-24 — Hyperliquid edits of partly filled orders (#4655)
+
+A limit edit now reads what is left of the order before sizing it, and cuts the new order for a fill that
+lands during the edit (TEAL-1185). That puts the family 6,046 B over its cap. Measured by CI at
+`719907d7528` merged into `b2f2826cf05`: Rust SDK run 51620671163, job 159556597085
+(`Rust / wasm family (hyperliquid)`); the web, Node and replay outputs are identical. Rule 17 adds the
+10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| hyperliquid | 2691998 | 2685952 | 2702336 | 10338 | `f70254eab5de11de5df9b9c65f823af0291ec72b814bbcdceb008fd85728e52a` |
+
+## 2026-12-24 — TEAL-1158 Bitget kept-size read-back (#4628)
+
+Commit `8438863a959` reads a stop back after an edit of both its price and size. Measured by CI in Rust SDK run
+51592636803, job 159462476484 (`Rust / wasm family (bitget)`), 2,251 B over the cap; the web, Node and replay
+outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3188939 | 3186688 | 3200000 | 11061 | `c34fcd6c235d5b6f49b74f8913070e796d9ea67cc62ac37120b2c775a8cf7761` |
+
+## 2026-12-24 — Bitget after #4507, #4639 and the rest of #4628
+
+Measured by CI on head `355b9dbfbbe` merged with master `6b6237106ff`, in Rust SDK run 51620194085, job 159555322456
+(`Rust / wasm family (bitget)`), 3,357 B over the cap; the web, Node and both replay jobs give the same size. Rule 17
+adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+This raise includes, from master `e0567c26253` at 3,178,415 B:
+
+| change | growth B |
+| --- | ---: |
+| #4507 (Bybit ticker interest; shared code), merged | +2029 |
+| #4639 (cancel the rest when one named order has to stay), merged | +4155 |
+| #4628 (read a stop back after an edit of its price and size, and accept wrapped lists) | +18758 |
+
+#4556, merged since, adds nothing. #4615, #4649 and #4652 are not included; their own CI shows +27 B, +47 B and
++13,152 B, so #4652 needs its own raise on top of this one.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3203357 | 3200000 | 3214336 | 10979 | `83f1f85455fbbb67b896a01903d353f1a32d4e8330e475d23607412f7e43029c` |
+
+## 2026-12-24 — Bitget ticker interest (#4620)
+
+Bitget streams only the tickers a host names and reads the other rows in bulk (TEAL-943). With #4628 merged in
+it is 30,153 B over its cap. Measured by CI at `96b2777ae72`: Rust SDK run 51654510183, job 159669457893
+(`Rust / wasm family (bitget)`); the replay outputs are identical. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. #4652 is not included. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3244489 | 3214336 | 3255296 | 10807 | `1c8e36f7988915e3697ca803650b8269c8873dc48381723c0a71b75cada22f81` |
+
+## 2026-12-24 — Bitget whole-position stops (#4652)
+
+A full stop on a unified account is sent as Bitget's whole-position type and keeps the other leg (TEAL-1189).
+With #4628 merged in it is 2,092 B over its cap. Measured by CI at `9528021a88d`: Rust SDK run 51655665386,
+job 159673094164 (`Rust / wasm family (bitget)`); the replay outputs are identical. Rule 17 adds the 10,240 B
+reserve and rounds up to a KiB. #4620 is not included. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3216428 | 3214336 | 3227648 | 11220 | `f2da58da65c2de3a2f9da4eaf94427c3ddc02b4a03afc8cc10bd80452b8fe2fe` |
+
+## 2026-12-24 — Exchange cancel events (#4659)
+
+The engine describes an order the exchange ended by itself, and Bitget raises it (TEAL-1190). The shared
+code takes four families over their caps, by 1,937 B (BloFin) to 8,659 B (Bitget).
+Measured by CI at `3db4f01c7f`: Rust SDK run 51629605623, `Rust / wasm family` jobs 159586184876 (`bitget`), 159586185229 (`blofin`), 159586185335 (`kucoinspot`), 159586185100 (`woo`).
+The web, Node and replay outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+Other families and the combined cap are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3195347 | 3186688 | 3206144 | 10797 | `873bf55117cb281648e49d941f49dbc42778a95ae6aa1da588f23e67d057a525` |
+| blofin | 2450321 | 2448384 | 2460672 | 10351 | `bad5ad306e267cc8c80984c5acaa0e996741e1d329654ff27f37125e3d0879c9` |
+| kucoinspot | 2905107 | 2900992 | 2916352 | 11245 | `60f5562cb38db5e79316e824928fe23ecec573609b319ddbc689ba119a951d14` |
+| woo | 3174756 | 3170304 | 3185664 | 10908 | `00f1b2d75f54e9b5ef5c94d212debcb58ebb6fc5828324fe561da4db28d9a88b` |
+
+## 2026-12-24 — Exchange cancel events merged with master (#4659)
+
+With master `824de05676` merged into #4659 (TEAL-1190), three families are over their caps: Bitget by 45 B,
+Coinbase by 219 B and Bitunix by 2,012 B.
+Measured by CI at `aa218db02d`: Rust SDK run 51659444463, `Rust / wasm family` jobs 159685653540 (`bitget`), 159685653626 (`bitunix`), 159685653607 (`coinbase`).
+The web, Node and replay outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+Other families and the combined cap are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3214381 | 3214336 | 3225600 | 11219 | `77b022a3c74e59ddf3aa159bc1ec01b709f86f8edd4b829708a8ba20c55fb274` |
+| bitunix | 2362332 | 2360320 | 2372608 | 10276 | `1fa836f9388eca632d07e86daa3473d5bfeb5b3eba5f7be5a3bad4c8939219bb` |
+| coinbase | 2634971 | 2634752 | 2646016 | 11045 | `e78a32e571cc9612b6ca0574b85eb1df67c4e1ab665423779abdc505459e9f8e` |
+
+## 2026-12-24 — Bitget ticker interest merged with master (#4620)
+
+With #4659's exchange cancel events merged in, Bitget is 235 B over the cap this PR set. Measured by CI at
+`dd2705603c`: Rust SDK run 51673225689, job 159731268206 (`Rust / wasm family (bitget)`); the replay outputs are
+identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. #4652 is not included.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3255531 | 3255296 | 3266560 | 11029 | `6b5bd76a6c81a8b5ec35d275a08763974793b873fc5e9241cf2c969ac069551e` |
+
+The combined module is 6,966 B over its cap in the same run (job 159731267496, `Rust / replay combined consumers`);
+job 159731267444 measures the same bytes.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 20085558 | 20078592 | 20096000 | 10442 | `cbbb6b0f175001f82dd6f8e75d54bf542b6091a9cae7a09848beabfa87dff077` |
+
+## 2026-12-24 — Bitget whole-position stops merged with master (#4652)
+
+With #4659's exchange cancel events merged in, Bitget is 2,681 B over the cap this PR set. Measured by CI at
+`ff898741a0`: Rust SDK run 51672983290, job 159730823996 (`Rust / wasm family (bitget)`); the replay outputs are
+identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. #4620 is not included.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3230329 | 3227648 | 3240960 | 10631 | `94b0481c22050112cb0cf3fd6151f3f524d15985080c6c1c38fb1146830d3798` |
+
+## 2026-12-24 — Combined cap with whole-position stops and newer master (#4652)
+
+With the master commits that landed after the last measurement, the combined build is 257 B over the cap this PR
+set. Measured by CI at `c2ebd4cc23`: Rust SDK run 51675338264, jobs 159738659256 (`Rust / combined consumers`) and
+159738659261 (`Rust / replay combined consumers`); all outputs are identical. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. #4620 is not included.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 20098305 | 20098048 | 20109312 | 11007 | `78be08d27867d576dad87121dd63c7ef4a2ea07bd92437bcd028f917ed82b8aa` |
+
+## 2026-12-24 — hosted break-even keeps the old stop (#4651)
+
+`be` waits for the exchange to list the new stop before the old one goes (TEAL-1179), which adds about 6 KB
+to each family built with EXEC. WOO is 501 B and KuCoin Spot 126 B over the cap. Phemex fits with 2431 B
+left and is raised too, because more Phemex changes are coming. Measured by CI at `21a482027d`, merged with
+master `e0567c2625`, in the `Rust / wasm family` jobs linked below. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| kucoinspot | [2901118](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51617873195/job/159547161021) | 2900992 | 2912256 | 11138 | `c228609b7526a28b54c4b5f65f8bd07bde24aa373afb66e958b0034fe50819e9` |
+| phemex | [2446977](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51617873195/job/159547160997) | 2449408 | 2457600 | 10623 | `bda5210aa7c06e472091de3cc92cbd21a2a1f66ea87700ce237924c296efdc71` |
+| woo | [3170805](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51617873195/job/159547161330) | 3170304 | 3181568 | 10763 | `afe00dd36fd6bfcc4b4886c46c3f2849460883b901f99642d6c59fed5e583971` |
+
+## 2026-12-24 — hosted break-even after #4507 (#4651)
+
+Merged with master `b1d5029370`, which includes #4507, Bitget is 3637 B, BloFin 2679 B and KuCoin 80 B over
+the cap. The other ten families still fit but have under 1 KiB left; master alone leaves each of them over
+3 KB, and `be` (TEAL-1179) takes the rest. Measured by CI at `97d37a6467` in the `Rust / wasm family` jobs
+linked below. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Bitget takes 3214336, the cap #4628
+also sets for its own growth, so the two PRs agree. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| asterdex | [2623766](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686242) | 2624512 | 2634752 | 10986 | `ce50f56efa45f664274c313f9865e1565962a29d3278a7b5e1f852cd52f08ad8` |
+| backpack | [2448697](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686293) | 2449408 | 2459648 | 10951 | `100a1fe5adee48a537ef7049862fa75f34b1b7d36746fdb61895edc6f2e3f81f` |
+| binance | [2766984](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686277) | 2767872 | 2778112 | 11128 | `314e22f638b5d6d5f3d0a8fc6274ebdc6035a55382f03d4e48d841439f3dcc19` |
+| bingx | [2635010](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686291) | 2635776 | 2646016 | 11006 | `71403b4d604974cc2b70c5dd52d53a6c1e9b4440635baacbcf1ef1fbec8f4942` |
+| bitget | [3190325](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686222) | 3186688 | 3214336 | 24011 | `356f40a90760e19623a265319a06bdb9710e54d4b976c0aa83feeab3bcf78745` |
+| bitunix | [2350621](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686332) | 2351104 | 2361344 | 10723 | `9f6f3f60f711fd7178fb06f5edd316be98fbce9855f5de5572b81227853427f0` |
+| blofin | [2451063](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686305) | 2448384 | 2461696 | 10633 | `af00f9bd31d6273803e69b440165c6e49e05066a364572021ec3ae3e258434d1` |
+| coinbase | [2634713](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686228) | 2634752 | 2644992 | 10279 | `90f16f59c87057f339b09ad261c2a4fe25fe88f57b567f83a223aa0ff23d5685` |
+| grvt | [2421825](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686317) | 2422784 | 2433024 | 11199 | `c527d1bcf21ec2c9d1abdea0887339ef969317a67952628d11ab8595978dea33` |
+| kraken | [2576702](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686431) | 2577408 | 2587648 | 10946 | `dd6f31fa9d11c3e9e288b4cc37a2e0c6786adbb03f8b99564fed47becc0dc630` |
+| kucoin | [2177104](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686389) | 2177024 | 2188288 | 11184 | `c46095c7519a09aa47c28c7d9952edf6bddf0e1bfb77823030e3874eae7282c9` |
+| lighter | [2614877](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686370) | 2615296 | 2625536 | 10659 | `ed8a95a2e2fc8fecde3e955b30f651f2c84a3a332441029927d7cfe54518c36b` |
+| okx | [2430277](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686452) | 2430976 | 2441216 | 10939 | `d940b43c3d3b52552f5dd58dd8cee523711242ce41da39ef76e64017463c7af2` |
+
+Merged with master `5efe90cc2d`: Bitunix keeps 2361344 above, the higher of this cap and the 2360320 from
+#4567, and Hyperliquid takes the cap from #4655.
+
+## 2026-12-24 — WEEX for hosted break-even (#4651)
+
+Merged with master `e0d52f1952`, WEEX is 36 B over the cap; the other 27 families fit. Measured by CI at
+`c902cb973f` in the `Rust / wasm family (weex)` job linked below. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| weex | [2320420](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51654515271/job/159669623438) | 2320384 | 2331648 | 11228 | `835f20538e9b66cc6d41f5d77218d799b26a0526f0dd2bf17da9ae6b923fe20f` |
+
+## 2026-12-24 — #4651 merged with master
+
+Master's #4659 raised Bitget, Bitunix, BloFin, Coinbase, KuCoin Spot and WOO on its own measurements. This merge
+takes the higher of master's cap and #4651's cap for each family: #4651's for BloFin, master's for the other five.
+Families only one side changed keep that side's cap. CI on this merge measures the combined sizes; a family that
+comes out over its cap is raised under rule 17.
+
+## 2026-12-24 — ten families and the combined module for hosted break-even (#4651)
+
+Merged with master `b33f0ae1e6`, ten families and the combined module are over their caps. Master alone was
+already over on the combined module, at 20082958 B, since #4659; #4651 adds 7315 B to it. Measured by CI at
+`f2cbf20a2b` in the jobs linked below. The two master merges after it change no wasm input. "Cap before" is
+master's cap. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. The other 18 families fit and are
+unchanged. CI kept no combined module, so that row has no hash.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| apexomni | [2425271](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859350) | 2419712 | 2436096 | 10825 | `a3c3be42f1f787ba886490b42d7263dc70920e5d29d4c09894225de5158d6128` |
+| bitrue | [2226316](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859310) | 2221056 | 2237440 | 11124 | `22b32350b574fb5576e0c81ea907c946c52e53449f9b305d165a0e79a3401bca` |
+| bybit | [3048803](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859345) | 3044352 | 3059712 | 10909 | `c817399612664de7fba2cb23b37cdf3e54022ece241fcec1e31b3b7c2ade0878` |
+| cryptocom | [2126853](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859655) | 2121728 | 2138112 | 11259 | `a69b5a571eb37287c860076a0f6777fbfafa338c61a23e8a40f66ac33c06b760` |
+| derive | [2265216](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859530) | 2259968 | 2276352 | 11136 | `f0cb006f8c4d802937bc7c08dbe1d03735d1f5d7dd66b730ff04ff504e0ca66f` |
+| hyperliquid | [2708190](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859483) | 2702336 | 2718720 | 10530 | `5560ed07f95f1fd8d9fe6061bb50925d95aeb3b2b89b9c449b551410045b29c6` |
+| mexc | [2263537](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859823) | 2257920 | 2274304 | 10767 | `945401fe0854924899c5525cd5e7629cb8f51534f4123098c15099d03e8fd8e7` |
+| orderly | [2060994](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859552) | 2056192 | 2071552 | 10558 | `fa07716d2b4c449c6e2ad237378593e4fc2c433ca1ba1556ca6dfe3d3c402d74` |
+| polymarket | [1930888](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859563) | 1926144 | 1941504 | 10616 | `3f068abb335a4a2bcc99000784961e6824af9cf488eb3f6d19dfad289c237478` |
+| txflow | [2450103](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859536) | 2447360 | 2460672 | 10569 | `c298d32316fcb5e661051b39cac67a710f2687ec522122247c8d57489d52f831` |
+| combined | [20090273](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859116) | 20078592 | 20101120 | 10847 | n/a |
+
+## 2026-12-24 — TEAL-1166 Bitunix part-filled entries (#4636)
+
+Measured by CI on head `29111941a9a` merged with master `824de056763`, in Rust SDK run 51661486765, job 159692363265
+(`Rust / wasm family (bitunix)`), 2,420 B over the cap; the web, Node and replay outputs are identical. Master alone
+measures 2,357,157 B, so #4636 adds 5,583 B. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families
+are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitunix | 2362740 | 2360320 | 2373632 | 10892 | `86db7200e70d0ce4104d694504604880b21e853e04509e0fcba39f2e56e8b4d2` |
+
+## 2026-12-24 — #4636 merged with master
+
+Master's #4659 raised the Bitunix cap to 2,372,608 B on its own measurement. This merge keeps #4636's higher cap,
+2,373,632 B. Master measures 2,362,332 B and #4636 adds about 5,583 B, so the two together should come to about
+2,367,915 B, under the cap. CI on this merge measures the real number. Other families take master's caps.
+
+## 2026-12-24 — combined cap for #4636 after its master merge
+
+With master `b33f0ae1e6` merged in at `263dcdd842`, the combined module is 3,523 B over its cap. Rust SDK run job
+159732582623 (`Rust / combined consumers`) measures 20,082,115 B; job 159732582700 measures the same bytes. Rule 17 adds
+the 10,240 B reserve and rounds up to a KiB. The per-family caps are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 20082115 | 20078592 | 20092928 | 10813 | `867b639ef13aad7eb389e7a36c9ff946f922dcda334cf334edbde7d4c1fc88dc` |
+
+## 2026-12-27 — #4683 raises the combined ceiling for `positionsStale` (TEAL-1099)
+
+Tracking when each family's positions list was asked for, and listing again after a stream gap, adds
+12137 B to the combined module: 20097763 B on
+[master](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992333518/job/160753998848), which left
+3357 B, to the size below at `9e1a37963f`. That is 8780 B over. Rule 17 adds the 10240 B reserve and rounds
+up to a KiB. Every family fits its own cap, and those are unchanged. CI kept no combined module, so the row has no hash.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | [20109900](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51994837103/job/160762058439) | 20101120 | 20120576 | 10676 | n/a |
+
+Master then took #4682 (20104162 B, cap 20114432). The cap here stays at the value above, which the two changes
+together should fit by about 4 KB; the caps bot restores the full reserve after the merge.
+
+Master then took #4652 (20133932 B, cap 20145152), and the merge keeps master's higher cap. The two together come to
+about 20146069 B by these measurements, some 0.9 KB over it, so the cap waits for CI's measurement of the merge.
+
+## 2026-12-26 — Combined cap for whole-position stops on current master (#4652)
+
+With #4651 and the other commits master gained since the last measurement, the combined build is 3,509 B over the cap
+this PR set. Measured by CI at `3fe2416b87`: Rust SDK run 51993041195, job 160756348942 (`Rust / replay combined
+consumers`); the web and node outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Every
+family is under its cap. #4620 is not included.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 20112821 | 20109312 | 20123648 | 10827 | `dacf94e6d5544acfa7b44ab3d35083d7e00cc904c134d135cf42d5e6c7e48dd1` |
+
+## 2026-12-26 — Paradex for the cancel-during-replacement fix (#4542)
+
+At `16f3ecf7` the Paradex family measures 2660490 B, 138 B over its 2660352 B cap; `e8865887` (cancel the order
+that replaces or puts back a stop cancelled meanwhile) adds the code. Rule 17 adds the 10,240 B reserve and rounds
+up to a KiB. Combined consumers passed at the same head, so the combined cap is unchanged. The family job keeps
+no hash.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| paradex | [2660490](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52001036129/job/160781809385) | 2660352 | 2671616 | 11126 | n/a |
+
+## 2026-12-27 — Bitget ticker interest on top of whole-position stops (#4620)
+
+First build with both #4620 and #4652: 28,771 B over the cap. Measured by CI at `2e7aa5d2d26`: Rust SDK run
+52045164474, job 160924297106 (`Rust / wasm family (bitget)`). Master with #4652 alone measures 3,254,025 B
+(run 52044618095, job 160921815802), so #4620 adds 41,306 B, about what it added before #4652 (41,132 B).
+The family now turns on `ticker-interest`, which compiles the shared engine and algo code Bybit already uses, plus
+Bitget's own reads. The combined build already had that shared code: it grows 3,284 B to 20,140,391 B, under its
+unchanged cap. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3295331 | 3266560 | 3306496 | 11165 | `d9598f44b9a7c4244223743bfa91907515fbcfac2a6b331610dbab28b4122488` |
+
+CI measured `a11a3c0bf2` (this PR on master `fdfb5b6041` and later) at a combined module of 22765952 B, over the merged cap
+22749184. Rule 17 on that size: combined 22749184 -> 22776832. No family cap changes.
+
+## 2026-12-26 — five families and the combined module after #4482's master merge
+
+Merged with master `ebec329525` (#4482 head `c8f9808275`), five families and the combined module are over
+their caps. Measured by CI at merge ref `c3a60a6ce0` in run 51996558738, in the jobs linked below; web and
+Node modules are byte-identical for each family. The later merge of master `10cb16068c` and #4482's
+server-only commits change no wasm input. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. The
+other families fit and are unchanged. CI kept no combined module, so that row has no hash.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| okx | [2454578](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767276405) | 2441216 | 2465792 | 11214 | `e17b8f0735038e39175150814a86e2e5c13652530aa34d04141aca765e2bb3ff` |
+| phemex | [2470400](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767276221) | 2463744 | 2481152 | 10752 | `bd536c7b00be77532fa8849efe293c2db80c4aea71891d68a1609a93339cdc13` |
+| kucoinspot | [2917319](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767276461) | 2916352 | 2927616 | 10297 | `fd09118cc2b32ec68587b174dc44ac4a7b5e511a97ce473ea13447fa3355d6d1` |
+| paradex | [2660631](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767276350) | 2660352 | 2671616 | 10985 | `ec991d2c1d276ad9f2d2e11f7f10822fb266a9e4af092cfb4f4991fcd67278a5` |
+| woo | [3186693](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767276359) | 3185664 | 3197952 | 11259 | `fa8bf1c8cb342c1f29350a970f15702737caf568c1bfafefd81c4c3b8f2406cf` |
+| combined | [20126391](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767275519) | 20101120 | 20136960 | 10569 | n/a |
+
+## 2026-12-27 — TEAL-756 OKX Spot after merging master (#4361)
+
+Merge commit `0cefe58f59`, built locally with the pinned toolchain, wasm-bindgen 0.2.129 and Binaryen 132
+(`build.sh --venue okx`). Master `fce64a645a` measured 2,437,090 B in its own CI, so OKX Spot adds about 19 KB:
+the cash catalogue, balances, orders and history both new venues share. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. Other families keep master's caps.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| okx | 2456029 | 2441216 | 2466816 | 10787 | `7b2a38590cdcb72dae33fedaeeb72689f3f63f8e61633d83f11d69c558cdd6bf` |
+
+The combined module at `44869d48e1` (merged with master `84a2b43de5`), measured by CI run 52035308630, job
+160891902970, is 3,501 B over its cap. Master alone measured 20,105,694 B; OKX Spot adds 12,239 B.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 20117933 | 20114432 | 20128768 | 10835 | `ab248115fe5ea4de90eb0496a6c22fed4b77d877b718274fee84221a473530bd` |
+
+Merged with master `4024647703` (#4683 and #4620), the combined module no longer fits 20,159,488 B. CI measured this
+branch at `a21c04a95a` at 20,152,736 B, 14,656 B over master `5a1c6c6fb3` (20,138,080 B). #4683's merge measured
+20,141,552 B and #4620 adds 3,284 B. The size below is their sum, not a measurement of the merge.
+
+| module | expected B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 20159492 | 20159488 | 20170752 | 11260 |
+
+## 2026-12-27 — TEAL-756 OKX Spot after merging #4482 (#4361)
+
+#4482 (order freshness) and OKX Spot both grow the okx family, so the higher of the two caps, 2,466,816 B, does not hold
+the merge. CI measured okx at 2,437,628 B without either (#4766 head `5d472df26a`), 2,455,212 B with #4482
+(`69175eb3b8`) and 2,458,549 B with OKX Spot (`50281d2e15`), all on master `1df925b6`. The size below is their sum, not
+a measurement of the merge. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Every other family fits master's cap.
+
+Combined is master's 20,278,272 B plus this PR's own raise of 22,528 B. The expected size, summed the same way, is
+20,274,242 B.
+
+| module | expected B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| okx | 2476133 | 2465792 | 2487296 | 11163 |
+| combined | 20274242 | 20278272 | 20300800 | 26558 |

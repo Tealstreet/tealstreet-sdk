@@ -4,6 +4,7 @@ pub(crate) mod protection;
 mod reference;
 use crate::{Lighter, Pending, sign};
 pub use placement::ProofRead;
+pub(crate) use placement::leg_decision;
 pub use reference::ReferenceRead;
 use safe_cex_engine::classify::{CodeTable, Key, Native, NativeCode, Row, Verdict, WriteFact};
 use safe_cex_engine::model::*;
@@ -92,8 +93,8 @@ struct Job {
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
     reference_checked: bool,
-    /// Every grouped-order leg this job prepared; held against cancel/amend.
-    group_legs: Vec<String>,
+    /// Every grouped-order leg this job prepared, entry included; held against cancel/amend.
+    group_legs: Vec<(String, placement::Shape)>,
     /// Legs of acknowledged groups that the stream or a snapshot must prove.
     group_accepted: Vec<String>,
     group_seen: HashSet<String>,
@@ -295,7 +296,8 @@ fn protection_unknown_text(message: &str) -> String {
 
 impl Lighter {
     /// An authoritative stream row. `client_index` is the row's own client order
-    /// index when present; only it can prove a grouped leg.
+    /// index when present; only it can prove a grouped leg, once `proves_leg` says its
+    /// status is a decision.
     pub(crate) fn trade_order_observed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -303,6 +305,7 @@ impl Lighter {
         client_index: Option<&str>,
         filled: f64,
         status: OrderStatus,
+        proves_leg: bool,
     ) {
         for job in self
             .trading
@@ -318,7 +321,9 @@ impl Lighter {
         }
         if let Some(client_index) = client_index {
             self.note_client_order(client_index, id);
-            self.trade_group_observed(cx, client_index);
+            if proves_leg {
+                self.trade_group_observed(cx, client_index);
+            }
         }
     }
 
@@ -331,7 +336,7 @@ impl Lighter {
             .iter_mut()
             .chain(self.trading.queue.iter_mut())
         {
-            if job.group_legs.iter().any(|own| own == client_index) {
+            if job.group_legs.iter().any(|(own, _)| own == client_index) {
                 job.group_seen.insert(client_index.to_string());
             }
         }
@@ -576,11 +581,21 @@ impl Lighter {
                 price,
                 amount,
             } => {
-                // The ID a placement returned is its client index.
-                let id = if cx.store.order(&id).is_some() {
-                    id
-                } else {
-                    self.account.client_orders.get(&id).cloned().unwrap_or(id)
+                // The ID a placement returned is its client index. Once the stream names the
+                // native row, that row holds the original, not our optimistic copy (TEAL-942).
+                let named = self.account.client_orders.get(&id).filter(|native| {
+                    **native != id
+                        && cx.store.order(native).is_some()
+                        && self.account.records.contains_key(&id)
+                        && cx
+                            .store
+                            .order(&id)
+                            .is_none_or(|o| o.client_order_id.is_none())
+                });
+                let id = match named {
+                    Some(native) => native.clone(),
+                    None if cx.store.order(&id).is_some() => id,
+                    None => self.account.client_orders.get(&id).cloned().unwrap_or(id),
                 };
                 if self
                     .trading
@@ -642,7 +657,23 @@ impl Lighter {
                     );
                     return;
                 }
+                let original = self
+                    .protection
+                    .originals
+                    .get(&old.id)
+                    .filter(|original| original.observed == old);
+                let tied = original.is_some_and(protection::Original::position_tied);
+                if tied && amount.is_some_and(|total| total != old.amount) {
+                    refuse(
+                        cx,
+                        not_sent(
+                            "Lighter stop not changed: it closes the whole position, so only its price can change",
+                        ),
+                    );
+                    return;
+                }
                 let left = match amount
+                    .filter(|_| !tied)
                     .map(|total| safe_cex_engine::num::left_of_total(total, old.filled))
                     .transpose()
                 {
@@ -653,11 +684,6 @@ impl Lighter {
                     }
                 };
                 let kind = old.kind;
-                let original = self
-                    .protection
-                    .originals
-                    .get(&old.id)
-                    .filter(|original| original.observed == old);
                 let max_slippage_pct = original.and_then(protection::Original::market_slippage_pct);
                 if original.is_some_and(|original| matches!(original.native.order_type, 2 | 4))
                     && max_slippage_pct.is_none()
@@ -692,8 +718,14 @@ impl Lighter {
                     bybit_slippage_tolerance_ticks: None,
                     implied_volatility: None,
                     attached_stop_scope: None,
+                    replaces_order_id: None,
                 };
-                let mut steps = match self.prepare_orders(cx, vec![opts]) {
+                let prepared = if tied {
+                    self.prepare_tied(cx, opts, &old)
+                } else {
+                    self.prepare_orders(cx, vec![opts])
+                };
+                let mut steps = match prepared {
                     Ok(steps) => steps,
                     Err(error) => {
                         refuse(cx, not_sent(error));
@@ -783,6 +815,15 @@ impl Lighter {
                         },
                         trigger_price: orders[0].native.trigger_price,
                     })]);
+                } else if tied {
+                    // A replacement could not be put back whole-position; only a modify keeps it.
+                    refuse(
+                        cx,
+                        not_sent(
+                            "Lighter stop not changed: a whole-position stop can only be moved while it waits on the mark price; re-place it",
+                        ),
+                    );
+                    return;
                 } else if protection.is_some() {
                     steps.push_front(Step::Cancel(Box::new(old.clone())));
                 } else {
@@ -885,10 +926,14 @@ impl Lighter {
             }
             _ => return,
         };
-        let group_legs: Vec<String> = steps
+        let group_legs = steps
             .iter()
             .filter_map(|step| match step {
-                Step::Group { orders, .. } => Some(orders.iter().map(|p| p.order.id.clone())),
+                Step::Group { orders, .. } => Some(
+                    orders
+                        .iter()
+                        .map(|p| (p.order.id.clone(), placement::Shape::of(&p.native))),
+                ),
                 _ => None,
             })
             .flatten()
@@ -951,11 +996,17 @@ impl Lighter {
 
     /// A leg of a grouped placement whose job has not finished.
     fn group_pending(&self, id: &str) -> bool {
+        self.group_leg(id).is_some()
+    }
+
+    /// How a pending group's order `id` executes.
+    pub(crate) fn group_leg(&self, id: &str) -> Option<placement::Shape> {
         self.trading
             .active
             .iter()
             .chain(self.trading.queue.iter())
-            .any(|job| job.group_legs.iter().any(|leg| leg == id))
+            .flat_map(|job| &job.group_legs)
+            .find_map(|(leg, shape)| (leg == id).then_some(*shape))
     }
 
     /// None for a builder-fee exempt account: no integrator attributes, and the
@@ -2530,6 +2581,30 @@ impl Lighter {
             grouping: if orders.len() == 3 { 3 } else { 1 },
             orders,
         })
+    }
+
+    /// The edit of a whole-position stop: one leg priced as placement prices it, sent with
+    /// native amount 0 so it keeps closing the whole position, like a bracket's legs.
+    fn prepare_tied(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        mut opts: PlaceOrderOpts,
+        old: &Order,
+    ) -> Result<VecDeque<Step>, String> {
+        let market = cx
+            .store
+            .market(&opts.symbol)
+            .ok_or_else(|| format!("Market {} not found", opts.symbol))?;
+        // Sizes only the pricing; the amount sent is 0.
+        opts.amount = market.precision.amount;
+        let mut legs = self.prepare_native(cx, &opts, true)?;
+        let (Some(mut leg), true) = (legs.pop(), legs.is_empty()) else {
+            return Err("Lighter stop not changed: split edit unsupported".into());
+        };
+        leg.native.amount = 0;
+        leg.order.amount = old.amount;
+        leg.order.remaining = old.remaining;
+        Ok(VecDeque::from([Step::Place(vec![leg])]))
     }
 
     fn prepare_one(

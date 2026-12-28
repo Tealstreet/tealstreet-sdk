@@ -598,6 +598,26 @@ describe('Rust native current-account reads', () => {
     expect(r.exchange.isNuking).toBe(false);
   });
 
+  it('finishes a close-all that has begun when the page sleeps after its first close', async () => {
+    const r = fixture('mexc');
+    Object.assign(r.native, { httpCommandOwner: () => undefined });
+    await r.start();
+    r.update({
+      positions: [
+        { ...position(), id: 'BTCUSDT-long' },
+        { ...position(), id: 'BTCUSDT-short', side: PositionSide.Short, contracts: 3 },
+      ],
+      options: { isHedged: true },
+    });
+    const sides = () => r.commands.filter((c) => c.op === 'placeOrders').map((c) => c.orders?.[0].side);
+    r.exchange.setAccountDataSource(() => (sides().length ? undefined : 1));
+    await r.exchange.nukePositions(3);
+    expect(sides()).toEqual([OrderSide.Sell, OrderSide.Buy]);
+    await expect(
+      r.exchange.placeOrder({ symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 }),
+    ).rejects.toMatchObject({ outcome: 'notSent' });
+  });
+
   it('uses inverse notional even when the published base quantity is zero', async () => {
     const r = fixture('binanceinverse');
     await r.start();
@@ -860,6 +880,25 @@ describe('Rust native current-account reads', () => {
     const opts = { symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 };
     await expect(r.exchange.placeOrders([opts])).rejects.toBe(blocked);
     expect(error).not.toHaveBeenCalled();
+  });
+
+  it('warns once and rejects a placement refused by the Phemex trading cap', async () => {
+    const r = fixture('phemex', loaded, false);
+    await r.start();
+    const message = 'Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.';
+    const detail = { message, kind: 'rateLimited', outcome: 'notSent', causeCode: 'PHEMEX_TRADING_CAPACITY' };
+    const command = vi.spyOn(r.native, 'command').mockImplementation((json) =>
+      JSON.stringify([{ op: 'done', command: JSON.parse(json).command, error: message, detail }]),
+    );
+    const error = vi.fn();
+    const warning = vi.fn();
+    r.exchange.on('error', error);
+    r.exchange.on('warning', warning);
+    const opts = { symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 };
+    await expect(r.exchange.placeOrders([opts])).rejects.toMatchObject(detail);
+    expect(command).toHaveBeenCalledTimes(1);
+    expect(error).not.toHaveBeenCalled();
+    expect(warning).toHaveBeenCalledExactlyOnceWith(message);
   });
 
   it('forces an algo error past the gates that drop errors on a down stream', async () => {
