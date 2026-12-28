@@ -534,7 +534,11 @@ impl BybitLinear {
 
     /// The native job for one trade command once its preconditions hold;
     /// `None` for commands Bybit trading does not plan.
-    fn plan_job(&self, cx: &Cx<'_, Pending>, command: &Command) -> Option<Result<Job, VenueError>> {
+    fn plan_job(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        command: &Command,
+    ) -> Option<Result<Job, VenueError>> {
         Some(match command {
             Command::PlaceOrders { orders, .. } => self.plan_place(cx, orders).map_err(not_sent),
             // A row a snapshot dropped may still rest: its kept copy names its symbol
