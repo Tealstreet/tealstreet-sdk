@@ -243,13 +243,17 @@ struct TxReply {
 const REDUCE_ONLY_STATUS: &str = "canceled-reduce-only";
 /// Keeps its words below, which then end with the engine's post-only reason.
 const POST_ONLY_STATUS: &str = "canceled-post-only";
+const MARGIN_STATUS: &str = "canceled-margin-not-allowed";
+/// Lighter's codes for a failed transaction: no margin for the order, and a nonce out of order.
+const NO_MARGIN_CODE: u64 = 21739;
+const NONCE_CODE: u64 = 21104;
 /// A group's child that ended because its entry did.
 const CHILD_STATUS: &str = "canceled-child";
 /// Native order statuses that refuse an order before it ever rests or fills.
 /// Plain `canceled`, expiry and OCO/child/liquidation cancels follow acceptance.
 fn refusal_text(status: &str) -> Option<&'static str> {
     Some(match status {
-        "canceled-margin-not-allowed" => "not enough margin",
+        MARGIN_STATUS => "not enough margin",
         POST_ONLY_STATUS => "the post-only order would have crossed the book",
         REDUCE_ONLY_STATUS => safe_cex_engine::error::REDUCE_ONLY_REFUSED,
         "canceled-position-not-allowed" => "the position is not allowed",
@@ -349,8 +353,13 @@ fn refused(native: &str) -> VenueError {
 }
 /// A known partial result of one batch, always a whole ladder: how many orders are placed,
 /// and why Lighter refused the rest. A refused order's nonce fails the ones signed after
-/// it, so every different reason is given.
-fn orders_partly_refused(live: &[String], refused: &[(String, String)]) -> VenueError {
+/// it, so every different reason is given. The kind is `InsufficientBalance` only when missing
+/// margin is why every refused order failed.
+fn orders_partly_refused(
+    live: &[String],
+    refused: &[(String, String)],
+    codes: &HashMap<String, u64>,
+) -> VenueError {
     let mut reasons: Vec<&str> = Vec::new();
     for (_, native) in refused {
         let reason = reason_text(native).unwrap_or(native);
@@ -365,9 +374,32 @@ fn orders_partly_refused(live: &[String], refused: &[(String, String)]) -> Venue
         refused.len(),
         reasons.join("; ")
     ))
-    .kind(ErrorKind::Rejected)
+    .kind(if only_margin(refused, codes) {
+        ErrorKind::InsufficientBalance
+    } else {
+        ErrorKind::Rejected
+    })
     .venue_message(refused[0].1.clone())
     .partial_ids(live)
+}
+/// Whether missing margin explains every refusal, in transaction order. A failed transaction
+/// does not take its nonce, so one refused for margin fails the later ones on theirs; an order
+/// cancelled for margin did take it, and explains no nonce failure.
+fn only_margin(refused: &[(String, String)], codes: &HashMap<String, u64>) -> bool {
+    let mut nonce_left = false;
+    refused.iter().all(|(id, native)| {
+        if native == MARGIN_STATUS {
+            return true;
+        }
+        let code = codes.get(id).copied();
+        if code.map_or(native.starts_with("not enough margin"), |code| {
+            code == NO_MARGIN_CODE
+        }) {
+            nonce_left = true;
+            return true;
+        }
+        nonce_left && code.map_or(native == "invalid nonce", |code| code == NONCE_CODE)
+    })
 }
 /// Why a transaction failed: Lighter's code, when it gives one, and its words.
 type TxRefusal = (Option<u64>, String);
@@ -923,6 +955,7 @@ impl Lighter {
             Some(code) => error.venue_code(code.to_string()),
             None => error,
         };
+        let codes = proof.codes.clone();
         let ids = proof.ids.clone();
         let live = proof.live();
         let group = proof.group;
@@ -957,7 +990,7 @@ impl Lighter {
         } else {
             match receipt.map(|r| cx.resolve_placement_identity(r, live.clone())) {
                 Some(Ok(())) if group => Err(with_code(self.group_partly_refused(&live, &refused))),
-                Some(Ok(())) => Err(with_code(orders_partly_refused(&live, &refused))),
+                Some(Ok(())) => Err(with_code(orders_partly_refused(&live, &refused, &codes))),
                 _ => Err(uncertain("Invalid Lighter placement evidence")),
             }
         };

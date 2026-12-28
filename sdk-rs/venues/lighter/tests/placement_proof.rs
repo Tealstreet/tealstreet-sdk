@@ -2,7 +2,9 @@
 //! Placement results follow the venue's own order state or failed transaction.
 mod support;
 use safe_cex_engine::model::*;
-use safe_cex_engine::{Action, Command, Engine, Event, HttpRequest, Notice, Outcome, VenueError};
+use safe_cex_engine::{
+    Action, Command, Engine, ErrorKind, Event, HttpRequest, Notice, Outcome, VenueError,
+};
 use safe_cex_venue_lighter::Lighter;
 use serde_json::json;
 use support::*;
@@ -257,12 +259,124 @@ fn a_partly_refused_ladder_is_a_known_partial_result() {
     );
     assert!(!error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
     assert_eq!(error.outcome, None, "known, but not effects-free");
+    assert_eq!(error.kind, Some(ErrorKind::InsufficientBalance));
     assert_eq!(error.partial.as_ref().unwrap().order_ids, [ids[0].as_str()]);
     assert!(e.store().order(&ids[0]).is_some(), "the placed row stays");
     for id in &ids[1..] {
         assert!(e.store().order(id).is_none(), "the refused rows go");
     }
     assert!(find(&out, "sendTx").is_none(), "nothing is resent");
+}
+
+/// A ladder whose first order rests; each later one is refused by its row's status, or by its
+/// failed transaction's `event_info`.
+fn ladder_refused_by(second: Refusal, third: Refusal) -> VenueError {
+    let (mut e, mut timers) = ready_testnet();
+    let (proof, ids) = acknowledged_ladder(&mut e, &mut timers);
+    let refusals = [("0xb", second), ("0xc", third)];
+    let mut listed = vec![(&ids[0], "open")];
+    for (id, (_, refusal)) in ids[1..].iter().zip(&refusals) {
+        if let Refusal::Row(status) = refusal {
+            listed.push((id, *status));
+        }
+    }
+    let listed = ladder_rows(&listed);
+    let (mut reads, mut at) = (vec![proof], NOW);
+    loop {
+        for read in &reads {
+            if read.url.contains("/api/v1/accountOrders?") {
+                reply_at(&mut e, at, read, 200, &listed);
+                continue;
+            }
+            if !read.url.contains("/api/v1/tx?") {
+                continue;
+            }
+            let info = refusals.iter().find_map(|(hash, refusal)| match refusal {
+                Refusal::Tx(info) if read.url.ends_with(hash) => Some(*info),
+                _ => None,
+            });
+            let info = info.unwrap_or_else(|| panic!("unexpected read: {}", read.url));
+            let failed = json!({"code":200,"status":0,"event_info":info}).to_string();
+            reply_at(&mut e, at, read, 200, &failed);
+        }
+        let out = drain_at(&mut e, &mut timers, at);
+        if let Some(result) = terminal(&out) {
+            return result.expect_err("a partly refused ladder fails");
+        }
+        reads = out
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Http(read) => Some(read),
+                _ => None,
+            })
+            .collect();
+        if reads.is_empty() {
+            let (timer, when) = timers
+                .iter()
+                .copied()
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .expect("a pending proof keeps a timer");
+            assert!(when < NOW + 10_000.0, "the ladder was never decided");
+            timers.retain(|(t, _)| *t != timer);
+            at = when;
+            e.handle(at, Event::TimerFired { timer });
+            for action in drain_at(&mut e, &mut timers, at) {
+                if let Action::Http(read) = action {
+                    reads.push(read);
+                }
+            }
+        }
+    }
+}
+enum Refusal {
+    Row(&'static str),
+    Tx(&'static str),
+}
+
+/// The kind says margin only when it explains every refused order, a later nonce failure included.
+#[test]
+fn a_partly_refused_ladder_is_short_of_margin_only_when_every_refusal_is() {
+    use Refusal::{Row, Tx};
+    const MARGIN: &str = r#"{"code":21739,"message":"not enough margin to create the order"}"#;
+    const NONCE: &str = r#"{"code":21104,"message":"invalid nonce"}"#;
+    let status = "canceled-margin-not-allowed";
+    for (second, third, short) in [
+        (Tx(MARGIN), Tx(NONCE), true),
+        (
+            Tx("not enough margin to create the order"),
+            Tx("invalid nonce"),
+            true,
+        ),
+        (Tx(MARGIN), Row(status), true),
+        // Nothing shows the nonce failure came from margin.
+        (Tx(NONCE), Tx(MARGIN), false),
+        (Row(status), Tx(NONCE), false),
+        (Tx(NONCE), Tx(NONCE), false),
+        (Tx(MARGIN), Row("canceled-too-much-slippage"), false),
+        (
+            Tx(MARGIN),
+            Tx(r#"{"code":21000,"message":"not enough margin tier"}"#),
+            false,
+        ),
+    ] {
+        let case = format!("{} then {}", second.words(), third.words());
+        let error = ladder_refused_by(second, third);
+        let kind = if short {
+            ErrorKind::InsufficientBalance
+        } else {
+            ErrorKind::Rejected
+        };
+        assert_eq!(error.kind, Some(kind), "{case}: {error:?}");
+        assert_eq!(error.outcome, None, "{case}");
+        assert_eq!(error.partial.as_ref().unwrap().order_ids.len(), 1, "{case}");
+    }
+}
+impl Refusal {
+    fn words(&self) -> &'static str {
+        match self {
+            Self::Row(words) | Self::Tx(words) => words,
+        }
+    }
 }
 
 #[test]

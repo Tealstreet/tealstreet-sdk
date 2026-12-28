@@ -106,7 +106,9 @@ optimistic row. A `status` 0 that gives no code or text proves nothing. Only exa
 statuses resolve: `in-progress`, an unlisted spelling and a non-trigger `pending`
 keep polling. When every order of a batch is decided but only some are live, that is a known
 partial result: it carries the live IDs and every different refusal reason, and the refused
-rows go. No proof by the bound is Unknown; nothing is resent.
+rows go. Its kind is `InsufficientBalance` only when margin explains every refusal, counting a
+nonce failure after a transaction that failed for margin; otherwise it is `Rejected`. No proof
+by the bound is Unknown; nothing is resent.
 Reads back off 250 ms to 2 s. A proven placement keeps the legacy 100 ms pace
 before the command's next write, which continues from the settled call. Grouped
 TP/SL keep their stream proof and a guarded put-back keeps its `RestoreProof`.
