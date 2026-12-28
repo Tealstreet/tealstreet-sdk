@@ -213,17 +213,36 @@ TP/SL) go through `src/trading/cancel.rs`. Each order that may still exist gets 
 cancel transaction. An id nothing here knows, a refused cancel or one left without an
 answer stops none of the others, and no cancel is ever sent twice after an unclear answer.
 
+A rate limit (HTTP 405/429 or code 23000) and a refusal of the account, API key, signature
+or permission do stop the rest: the next cancel would get the same answer. Orders not sent
+yet are NotSent, and the accepted ones keep waiting for their proof. After a rate limit,
+the proof reads run at most every two seconds. The refused cancel itself is Unknown on an HTTP
+429, which the engine never takes as proof that a write was refused.
+
+After an unanswered cancel the next one reads `nextNonce`, which may not count that cancel
+yet: Lighter's own Python SDK advises waiting 350 ms before it reads one for the same key. While
+the nonce read is not above the unanswered one's, it is read again, twice at most, 750 ms
+apart. If it still has not moved, the next cancel takes the same nonce, so at most one of
+the two runs and neither order is reported cancelled without proof.
+
+Only Lighter's codes 21600, 21709 and 21715 say that the order is not active. Any other
+refusal, "account not found" included, is a plain refusal that names the order.
+
 The `sendTx` ACK only queues the transaction, so each order's outcome comes from Lighter's
 own rows (`accountOrders` by client index, else `accountInactiveOrders`) or the private
 stream, for up to 10 seconds after the last send:
 
-- cancelled or expired: a success, even when part of it filled first.
+- cancelled or expired: a success, even when part of it filled first. The stream's
+  `expired` is told apart from `filled`, which share `OrderStatus::Closed`.
 - filled: `ORDER_GONE`, "had already filled before the cancel".
 - not shown either way: Unknown, check your open orders and fills.
+- refused as not active but still listed open: Rejected, and it says so.
 - nothing known about any named order: nothing is sent, NotSent.
 
 The command succeeds only when every order is proven cancelled. Otherwise it fails with one
-element per order, and is Unknown while any order is. Over 100 cancels in one command run as
+element per order. It is Unknown only while one of them is; a mix of proven endings is a
+partial result without an outcome of its own. The one exception: after an unanswered cancel the
+engine keeps the whole command Unknown, even once its order is proven cancelled. Over 100 cancels in one command run as
 one plain sequence, because the engine lends at most 120 independent writes: there a lost
 answer still leaves the rest unsent, each reported as such.
 

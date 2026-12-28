@@ -12,6 +12,8 @@ use support::*;
 
 const OWNER: u32 = 8;
 const SENT: &str = r#"{"code":200,"tx_hash":"cancel-hash"}"#;
+const LIMITED: &str = r#"{"code":23000,"message":"Too Many Requests!"}"#;
+const INACTIVE: &str = r#"{"code":21600,"message":"given order is not an active limit order"}"#;
 
 /// Scripted venue: what each cancel answers and how Lighter lists each order after it.
 struct Venue {
@@ -25,8 +27,20 @@ struct Venue {
     /// `(status, filled, size)` by order index, once its cancel was sent.
     rows: HashMap<u64, (&'static str, &'static str, &'static str)>,
     sent: Vec<u64>,
-    proofs: usize,
+    /// When each proof read went out.
+    proofs: Vec<f64>,
+    /// How many of the first proof reads Lighter's rate limit refuses.
+    limited_proofs: usize,
     nonce: u64,
+    /// The nonce each cancel took.
+    nonces: Vec<u64>,
+    /// An unanswered cancel is counted by `nextNonce` only this long after it was sent.
+    counted_after: f64,
+    counted: Option<(f64, u64)>,
+    /// When each cancel went out.
+    sent_at: Vec<f64>,
+    /// A stream row that arrives right after this order's cancel is accepted.
+    stream_after: Option<(u64, Value)>,
 }
 
 fn param(r: &HttpRequest, key: &str) -> String {
@@ -62,8 +76,14 @@ impl Venue {
             lost: HashSet::new(),
             rows: HashMap::new(),
             sent: Vec::new(),
-            proofs: 0,
+            proofs: Vec::new(),
+            limited_proofs: 0,
             nonce: 10,
+            nonces: Vec::new(),
+            counted_after: 0.0,
+            counted: None,
+            sent_at: Vec::new(),
+            stream_after: None,
         };
         let base = venue.engine.store().order("42").unwrap().clone();
         let mut rows = vec![base.clone()];
@@ -126,6 +146,9 @@ impl Venue {
         panic!("the command never ended");
     }
     fn answer(&mut self, now: f64, r: &HttpRequest) {
+        if let Some((_, nonce)) = self.counted.take_if(|(at, _)| now >= *at) {
+            self.nonce = self.nonce.max(nonce);
+        }
         if r.url.contains("nextNonce") {
             let body = json!({"code":200,"nonce":self.nonce}).to_string();
             reply_at(&mut self.engine, now, r, 200, &body);
@@ -134,8 +157,11 @@ impl Venue {
             let tx: Value = serde_json::from_str(&param(r, "tx_info")).unwrap();
             let id = tx["Index"].as_u64().unwrap();
             self.sent.push(id);
-            self.nonce = tx["Nonce"].as_u64().unwrap() + 1;
+            let nonce = tx["Nonce"].as_u64().unwrap();
+            self.nonces.push(nonce);
+            self.sent_at.push(now);
             if self.lost.contains(&id) {
+                self.counted = Some((now + self.counted_after, nonce + 1));
                 self.engine.handle(
                     now,
                     Event::HttpFailed {
@@ -147,9 +173,19 @@ impl Venue {
             }
             let script = self.answers.get_mut(&id).filter(|v| !v.is_empty());
             let (status, body) = script.map_or((200, SENT), |script| script.remove(0));
+            if body == SENT {
+                self.nonce = nonce + 1;
+            }
             reply_at(&mut self.engine, now, r, status, body);
+            if let Some((_, row)) = self.stream_after.take_if(|(own, _)| *own == id) {
+                self.stream(now, row);
+            }
         } else if r.url.contains("accountOrders?") || r.url.contains("accountInactiveOrders?") {
-            self.proofs += 1;
+            self.proofs.push(now);
+            if self.proofs.len() <= self.limited_proofs {
+                reply_at(&mut self.engine, now, r, 429, LIMITED);
+                return;
+            }
             // At most 100 rows a page, newest first; a client-index read has no match here.
             let mut ids: Vec<u64> = self.rows.keys().copied().collect();
             ids.sort_unstable_by(|a, b| b.cmp(a));
@@ -239,7 +275,7 @@ fn a_gone_order_lighter_lists_as_filled_is_already_filled() {
         .ends(777, "filled", "2");
     let error = v.cancel(&[777, 42]).unwrap_err();
     assert_eq!(v.sent, [42]);
-    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(error.outcome, None, "both endings are proven: {error:?}");
     assert_eq!(statuses(&error), ["notSent", "applied"]);
     assert!(error.message.contains("already filled"), "{error:?}");
 }
@@ -309,7 +345,159 @@ fn a_refused_cancel_never_stops_the_ones_after_it() {
     let error = v.cancel(&[42, 43, 44]).unwrap_err();
     assert_eq!(v.sent, [42, 43, 44]);
     assert_eq!(statuses(&error), ["notSent", "applied", "applied"]);
-    assert!(error.message.contains("refused"), "{error:?}");
+    assert_eq!(error.outcome, None, "{error:?}");
+    assert_eq!(
+        error.message,
+        "Lighter refused the cancel of your ETH order, so it may still be open: refused."
+    );
+}
+
+/// One batch with every ending: cancelled, gone, filled and unknown.
+#[test]
+fn a_batch_with_every_ending_reports_each_one() {
+    let mut v = Venue::new(&[43, 44, 45])
+        .ends(42, "canceled", "0")
+        .ends(43, "canceled", "0")
+        .ends(44, "filled", "2");
+    v.answers.insert(43, vec![(200, INACTIVE)]);
+    let error = v.cancel(&[42, 43, 44, 45]).unwrap_err();
+    assert_eq!(v.sent, [42, 43, 44, 45]);
+    assert_eq!(
+        statuses(&error),
+        ["applied", "applied", "notSent", "unknown"]
+    );
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert_eq!(error.cause_code, None);
+    assert!(error.message.contains("already filled"), "{error:?}");
+    assert!(
+        error.message.contains("Check your open orders"),
+        "{error:?}"
+    );
+}
+
+/// A rate limit partway stops the rest; the accepted ones still get their proof, read slowly.
+/// The engine never takes an HTTP 429 as proof that the write was refused.
+#[test]
+fn a_rate_limit_stops_the_rest_and_the_accepted_ones_keep_their_proof() {
+    for (status, body, middle) in [
+        (429, LIMITED, "unknown"),
+        (
+            405,
+            r#"{"code":405,"message":"Too Many Requests!"}"#,
+            "notSent",
+        ),
+        (429, "<html>slow down</html>", "unknown"),
+    ] {
+        let mut v = Venue::new(&[43, 44, 45, 46])
+            .ends(42, "canceled", "0")
+            .ends(43, "canceled", "0");
+        v.limited_proofs = 1;
+        v.answers.insert(44, vec![(status, body)]);
+        let error = v.cancel(&[42, 43, 44, 45, 46]).unwrap_err();
+        assert_eq!(
+            v.sent,
+            [42, 43, 44],
+            "{body}: nothing is sent into the limit"
+        );
+        assert_eq!(
+            elements(&error)[3..],
+            [
+                ("notSent".to_owned(), Some(Outcome::NotSent)),
+                ("notSent".to_owned(), Some(Outcome::NotSent))
+            ]
+        );
+        assert_eq!(
+            statuses(&error),
+            ["applied", "applied", middle, "notSent", "notSent"],
+            "{body}: {}",
+            serde_json::to_string(&error.elements).unwrap()
+        );
+        assert!(
+            error.message.contains(
+                "The cancel of your ETH order was not sent, so it may still be open: Lighter rate limit is active"
+            ),
+            "{error:?}"
+        );
+        assert!(!error.message.contains("html"), "{error:?}");
+        let last = *v.sent_at.last().unwrap();
+        assert!(v.proofs[0] >= last + 2_000.0, "{body}: {:?}", v.proofs);
+        assert!(
+            v.proofs[1] >= v.proofs[0] + 2_000.0,
+            "{body}: {:?}",
+            v.proofs
+        );
+    }
+}
+
+/// A refusal of the account or key is no word about the order, and the next would get it too.
+#[test]
+fn an_account_not_found_refusal_is_a_plain_refusal_and_stops_the_rest() {
+    for body in [
+        r#"{"code":21100,"message":"account not found"}"#,
+        r#"{"code":21109,"message":"api key not found"}"#,
+    ] {
+        let mut v = Venue::new(&[43]);
+        v.answers.insert(42, vec![(200, body)]);
+        let error = v.cancel(&[42, 43]).unwrap_err();
+        assert_eq!(v.sent, [42]);
+        assert!(v.proofs.is_empty(), "nothing to prove");
+        assert_eq!(statuses(&error), ["notSent", "notSent"]);
+        assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+        assert!(!error.message.contains("already closed"), "{error:?}");
+        assert!(
+            error.message.starts_with(
+                "Lighter refused the cancel of your ETH order, so it may still be open: a"
+            ),
+            "{error:?}"
+        );
+        assert!(v.engine.store().order("42").is_some());
+    }
+}
+
+/// Lighter calls the order inactive but keeps listing it open: never "already closed".
+#[test]
+fn an_order_still_listed_open_is_never_called_closed() {
+    let mut v = Venue::new(&[]).ends(42, "open", "0");
+    v.answers.insert(42, vec![(200, INACTIVE)]);
+    let error = v.cancel(&[42]).unwrap_err();
+    assert_eq!(v.sent, [42]);
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+    assert_eq!(
+        error.message,
+        "Lighter refused the cancel of your ETH order, so it may still be open: Lighter still lists it as open"
+    );
+
+    let mut v = Venue::new(&[]);
+    v.answers.insert(42, vec![(200, INACTIVE)]);
+    let error = v.cancel(&[42]).unwrap_err();
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert!(error.message.contains("already closed"), "{error:?}");
+    assert!(!error.message.contains("limit order"), "{error:?}");
+}
+
+/// `nextNonce` may lag an unanswered cancel: the next one waits, never sharing its nonce.
+#[test]
+fn a_cancel_after_a_lost_one_waits_until_its_nonce_is_counted() {
+    let mut v = Venue::new(&[43])
+        .ends(42, "canceled", "0")
+        .ends(43, "canceled", "0");
+    v.lost.insert(42);
+    v.counted_after = 700.0;
+    // Proven cancelled, but the engine keeps an unanswered write's command Unknown.
+    let error = v.cancel(&[42, 43]).unwrap_err();
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert_eq!(v.sent, [42, 43]);
+    assert_eq!(v.nonces, [10, 11]);
+    assert!(v.sent_at[1] >= v.sent_at[0] + 700.0);
+
+    // Never counted: Lighter did not get it, so its nonce is the next one after the wait.
+    let mut v = Venue::new(&[43]).ends(43, "canceled", "0");
+    v.lost.insert(42);
+    v.counted_after = 60_000.0;
+    let error = v.cancel(&[42, 43]).unwrap_err();
+    assert_eq!(v.nonces, [10, 10]);
+    assert!(v.sent_at[1] >= v.sent_at[0] + 1_500.0);
+    assert_eq!(statuses(&error), ["unknown", "applied"]);
 }
 
 #[test]
@@ -378,7 +566,7 @@ fn a_cancel_by_symbol_reports_each_order() {
         })
         .unwrap_err();
     assert_eq!(v.sent, [42, 43, 44]);
-    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(error.outcome, None, "every ending is proven: {error:?}");
     assert_eq!(statuses(&error), ["applied", "notSent", "applied"]);
 }
 
@@ -402,6 +590,49 @@ fn an_order_the_stream_showed_ended_is_not_sent_again() {
     assert!(error.message.contains("already filled"), "{error:?}");
     let error = v.cancel(&[43]).unwrap_err();
     assert!(error.message.contains("already filled"), "{error:?}");
+}
+
+/// An order that expired part filled was not "already filled", in flight or before.
+#[test]
+fn a_part_filled_order_that_expired_is_not_already_filled() {
+    let row = json!({"order_index":"43","market_id":1,"status":"expired","type":"limit",
+        "time_in_force":1,"is_ask":false,"initial_base_amount":"2","filled_base_amount":"1",
+        "remaining_base_amount":"0","price":"90"});
+    let mut v = Venue::new(&[43]).ends(42, "canceled", "0");
+    v.stream(NOW + 1.0, row.clone());
+    v.cancel(&[43, 42]).unwrap();
+    assert_eq!(v.sent, [42]);
+
+    let mut v = Venue::new(&[43]).ends(42, "canceled", "0");
+    v.stream_after = Some((43, row));
+    v.cancel(&[42, 43]).unwrap();
+    assert_eq!(v.sent, [42, 43]);
+}
+
+/// A kept copy a stale list dropped is still tried; "not active" is settled by the read.
+#[test]
+fn a_cancel_by_symbol_settles_a_kept_copy_that_is_gone() {
+    for (status, filled, expected) in [
+        ("canceled", "0", None),
+        ("filled", "2", Some("notSent")),
+        ("unlisted", "0", Some("unknown")),
+    ] {
+        let mut v = Venue::new(&[43])
+            .ends(42, "canceled", "0")
+            .ends(43, status, filled);
+        v.answers.insert(43, vec![(200, INACTIVE)]);
+        let kept = v.engine.store().order("42").unwrap().clone();
+        v.engine.store_mut().set_orders(vec![kept]);
+        let result = v.run(Command::CancelSymbolOrders {
+            command: OWNER,
+            symbol: "ETH".into(),
+        });
+        assert_eq!(v.sent, [42, 43]);
+        match expected {
+            None => result.unwrap(),
+            Some(own) => assert_eq!(statuses(&result.unwrap_err()), ["applied", own]),
+        }
+    }
 }
 
 /// The same order named twice, by either of its ids, is one cancel.

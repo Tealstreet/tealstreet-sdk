@@ -1307,6 +1307,14 @@ impl Lighter {
                 return;
             };
             reserved.push((tx, nonce));
+            if let Some(sweep) = self
+                .trading
+                .active
+                .as_mut()
+                .and_then(|job| job.sweep.as_mut())
+            {
+                sweep.sent_nonce = Some(nonce);
+            }
         }
         let recipe = (|| {
             let account = sign::Account::new(
@@ -1540,9 +1548,6 @@ impl Lighter {
         self.trading.inflight = false;
         let kind = &request;
         if matches!(response.status, 405 | 429) && !matches!(kind, Request::Submit(_)) {
-            if matches!(kind, Request::Nonce) && self.sweep_retry_nonce(cx) {
-                return;
-            }
             if matches!(kind, Request::CancelProof | Request::RestoreProof) {
                 self.trade_finish(cx, uncertain("Lighter’s rate limit prevented confirmation of your protection. Check your open orders before adding protection.").kind(ErrorKind::RateLimited));
                 return;
@@ -1557,6 +1562,9 @@ impl Lighter {
                     error.message = format!("{}; {RATE_MESSAGE}", reply.message);
                     error = error.venue_message(reply.message);
                 }
+            }
+            if matches!(kind, Request::Nonce) && self.sweep_rate_limited(cx, &error) {
+                return;
             }
             self.trade_finish(cx, error);
             return;
@@ -1607,11 +1615,8 @@ impl Lighter {
                         if response.status < 300
                             && reply.code.as_ref().and_then(Number::integer) == Some(200) =>
                     {
-                        let seeded = reply
-                            .nonce
-                            .as_ref()
-                            .and_then(Number::integer)
-                            .is_some_and(|n| self.trading.next_nonce.seed(ticket, n));
+                        let nonce = reply.nonce.as_ref().and_then(Number::integer);
+                        let seeded = nonce.is_some_and(|n| self.trading.next_nonce.seed(ticket, n));
                         if !seeded && self.sweep_retry_nonce(cx) {
                             return;
                         }
@@ -1622,6 +1627,7 @@ impl Lighter {
                             );
                         } else {
                             self.sweep_nonce_read(cx, &context);
+                            self.sweep_waits_for_lost(nonce.unwrap_or_default());
                             self.trade_read_finished(cx, &context);
                             self.trade_kick(cx);
                         }

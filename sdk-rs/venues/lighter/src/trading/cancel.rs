@@ -3,6 +3,7 @@
 //! `already_filled` and `closed_unconfirmed` move to TEAL-1262's shared words once merged.
 use super::*;
 use safe_cex_engine::ErrorCause;
+use safe_cex_engine::diagnostic::scrub_text;
 use safe_cex_engine::request_context::PendingCancel;
 use safe_cex_engine::write_plan::{
     AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult,
@@ -25,6 +26,10 @@ const REFUSED_READS: usize = 3;
 const NONCE_RETRIES: u8 = 3;
 /// The pace between two transactions of one command.
 const PACE_MS: u32 = 100;
+/// `nextNonce` may not count an unanswered cancel yet (Lighter's own SDK waits 350 ms), so
+/// its nonce is read again before another cancel may take it.
+const LOST_WAIT_MS: u32 = 750;
+const LOST_WAITS: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum End {
@@ -60,13 +65,15 @@ struct Row {
     by_client: bool,
     /// Reads answered without it ended.
     reads: usize,
+    /// Lighter's list last showed it still open.
+    open: bool,
 }
 impl Row {
     fn undecided(&self) -> bool {
         self.end.is_none()
             && match &self.state {
                 State::Acked(_) | State::Lost(_) => true,
-                State::Refused(error) => says_gone(error) && self.reads < REFUSED_READS,
+                State::Refused(error) => order_gone(error) && self.reads < REFUSED_READS,
                 State::Untraced => self.reads == 0,
                 State::Waiting | State::Local(_) => false,
             }
@@ -82,10 +89,7 @@ impl Row {
                 if !several {
                     return cause;
                 }
-                not_sent(format!(
-                    "The cancel of {theirs} was not sent, so it may still be open: {}",
-                    cause.message
-                ))
+                self.unsent(&cause)
             }
             (_, State::Acked(_)) => {
                 let mut error = uncertain(format!(
@@ -94,13 +98,31 @@ impl Row {
                 error.presents = true;
                 error
             }
-            (_, State::Refused(error)) if says_gone(error) => {
-                let mut unconfirmed = closed_unconfirmed(&self.symbol, &error.message);
-                unconfirmed.venue_code = error.venue_code.clone();
-                unconfirmed.venue_message = error.venue_message.clone();
-                unconfirmed
+            (_, State::Refused(error)) if error.outcome == Some(Outcome::NotSent) => {
+                self.unsent(error)
             }
-            (_, State::Refused(error) | State::Local(error)) => error.clone(),
+            (_, State::Refused(error)) => {
+                let gone = order_gone(error);
+                let mut refused = if gone && !self.open {
+                    closed_unconfirmed(&self.symbol)
+                } else {
+                    let why = if gone {
+                        "Lighter still lists it as open".into()
+                    } else {
+                        reason(error)
+                    };
+                    let mut refused = error.clone();
+                    refused.message = format!(
+                        "Lighter refused the cancel of {theirs}, so it may still be open: {why}"
+                    );
+                    refused
+                };
+                refused.presents = true;
+                refused.venue_code = error.venue_code.clone();
+                refused.venue_message = error.venue_message.clone();
+                refused
+            }
+            (_, State::Local(error)) => error.clone(),
             (_, State::Lost(error)) => {
                 let mut error = error.clone();
                 error
@@ -127,6 +149,15 @@ impl Row {
             (_, State::Untraced) => not_sent(format!("Lighter order {} not found", self.id)),
         }
     }
+    fn unsent(&self, cause: &VenueError) -> VenueError {
+        let mut error = not_sent(format!(
+            "The cancel of {} was not sent, so it may still be open: {}",
+            their_order(&self.symbol),
+            reason(cause)
+        ));
+        error.kind = cause.kind;
+        error
+    }
 }
 
 /// One plain cancel command's orders, beside the transactions its `Job` still has to send.
@@ -138,7 +169,13 @@ pub(super) struct Sweep {
     independent: bool,
     /// The last call failed: only a fresh read keeps the Plan for the others' proof.
     pub(super) broken: bool,
+    /// Why no further cancel goes out: a rate limit, or a refusal of the whole account.
+    stopped: Option<VenueError>,
     nonce_retries: u8,
+    /// The nonce of the last cancel sent, and that of an unanswered one not counted yet.
+    pub(super) sent_nonce: Option<u64>,
+    lost_nonce: Option<u64>,
+    lost_waits: u8,
     token: u64,
     polls: usize,
     pages: usize,
@@ -158,7 +195,11 @@ impl Sweep {
             unlent: (2..=INDEPENDENT_CANCELS).contains(&sends),
             independent: false,
             broken: false,
+            stopped: None,
             nonce_retries: 0,
+            sent_nonce: None,
+            lost_nonce: None,
+            lost_waits: 0,
             token: 0,
             polls: 0,
             pages: 0,
@@ -175,6 +216,7 @@ impl Sweep {
     /// The whole command's result, each order's own beside it. `unsent` is why the orders
     /// still waiting were not sent.
     fn verdict(&self, unsent: Option<&VenueError>) -> Result<(), VenueError> {
+        let unsent = self.stopped.as_ref().or(unsent);
         let several = self.rows.len() > 1;
         let errors: Vec<Option<VenueError>> = self
             .rows
@@ -202,15 +244,13 @@ impl Sweep {
         }
         whole.message = format!("{}.", messages.join(". "));
         whole.presents = true;
-        let filled = |row: &&Row| matches!(row.end, Some(End::Filled(_)));
-        let all_filled = self.rows.iter().all(|row| filled(&row));
-        if !all_filled {
+        let filled = |row: &Row| matches!(row.end, Some(End::Filled(_)));
+        if !self.rows.iter().all(filled) {
             whole.cause_code = None;
-            if self.rows.iter().any(|row| filled(&row)) {
-                whole.outcome = Some(Outcome::Unknown);
-            } else if failed.len() < self.rows.len() && whole.outcome != Some(Outcome::Unknown) {
-                whole.outcome = None;
-            }
+        }
+        // Unknown only while one order is; some cancelled and some not is a partial result.
+        if failed.len() < self.rows.len() && whole.outcome != Some(Outcome::Unknown) {
+            whole.outcome = None;
         }
         let mut elements: Vec<ElementOutcome> = Vec::new();
         for (row, error) in self.rows.iter().zip(&errors) {
@@ -267,32 +307,45 @@ fn already_filled(symbol: &str, amount: Option<(f64, f64)>) -> VenueError {
     error.presents = true;
     error
 }
-fn closed_unconfirmed(symbol: &str, said: &str) -> VenueError {
+fn closed_unconfirmed(symbol: &str) -> VenueError {
     let order = their_order(symbol).replacen('y', "Y", 1);
     let mut error = VenueError::new(format!(
-        "{order} was already closed when the cancel arrived ({said}), and whether it filled is not confirmed yet. Check your fills before placing it again."
+        "{order} was already closed when the cancel arrived, and whether it filled is not confirmed yet. Check your fills before placing it again."
     ))
     .kind(ErrorKind::Rejected)
     .outcome(Outcome::Unknown);
     error.presents = true;
     error
 }
-/// A refusal that says the order is no longer open, not that the cancel was wrong.
-fn says_gone(error: &VenueError) -> bool {
-    let said = error
-        .venue_message
-        .as_deref()
-        .unwrap_or(&error.message)
-        .to_ascii_lowercase();
-    [
-        "not found",
-        "not an active",
-        "not active",
-        "inactive",
-        "already",
-    ]
-    .iter()
-    .any(|word| said.contains(word))
+fn code(error: &VenueError) -> Option<u64> {
+    error.venue_code.as_deref()?.parse().ok()
+}
+/// Lighter's own codes for an order that is not active; no other refusal is about its end.
+/// https://docs.lighter.xyz/developers/reference/data-structures-constants-and-errors
+fn order_gone(error: &VenueError) -> bool {
+    matches!(code(error), Some(21600 | 21709 | 21715))
+}
+fn rate_limited(error: &VenueError) -> bool {
+    error.kind == Some(ErrorKind::RateLimited) || code(error) == Some(23000)
+}
+/// The next cancel would be refused too: a rate limit, or an account, API key, signature or
+/// permission Lighter does not accept.
+fn stops_the_rest(error: &VenueError) -> bool {
+    rate_limited(error)
+        || matches!(
+            code(error),
+            Some(20013 | 20558 | 21100..=21103 | 21107..=21110 | 21120 | 21136 | 23100)
+        )
+}
+/// Why, in words fit for the user: Lighter's own text only cleaned, never alone.
+fn reason(error: &VenueError) -> String {
+    if rate_limited(error) {
+        RATE_MESSAGE.into()
+    } else if error.cause_code == Some(ErrorCause::StaleNonce) {
+        NONCE_REASON.into()
+    } else {
+        scrub_text(error.venue_message.as_deref().unwrap_or(&error.message))
+    }
 }
 
 #[derive(Deserialize)]
@@ -341,6 +394,9 @@ impl ListedRow {
             _ => None,
         }
     }
+    fn open(&self) -> bool {
+        matches!(self.status.as_str(), "open" | "pending" | "in-progress")
+    }
 }
 /// Filled, naming the amounts only when they show the whole order filled.
 fn filled(filled: f64, size: f64) -> End {
@@ -379,7 +435,12 @@ impl Lighter {
             let end = match &order {
                 _ if self.account.cancelled.contains(&id) => Some(End::Cancelled),
                 Some(o) if o.status == OrderStatus::Canceled => Some(End::Cancelled),
-                Some(o) if o.status == OrderStatus::Closed && o.filled > 0.0 => {
+                // One that ended part filled may have expired: only Lighter's rows can say.
+                Some(o)
+                    if o.status == OrderStatus::Closed
+                        && o.filled > 0.0
+                        && o.filled >= o.amount =>
+                {
                     Some(filled(o.filled, o.amount))
                 }
                 _ => None,
@@ -430,6 +491,7 @@ impl Lighter {
                 id: id.clone(),
                 end,
                 reads: 0,
+                open: false,
                 state,
             });
             if let (Some(order), Some(State::Waiting)) = (order, rows.last().map(|r| &r.state)) {
@@ -531,6 +593,14 @@ impl Lighter {
         // Journalled as unproven, or its call failed: only a call at once may follow.
         let broken = !definite || !delivered;
         sweep.broken = broken;
+        if broken {
+            sweep.lost_nonce = sweep.sent_nonce;
+            sweep.lost_waits = 0;
+        }
+        let stops = stops_the_rest(error);
+        if stops {
+            sweep.stopped = Some(error.clone());
+        }
         self.sweep_settle_head(if definite {
             State::Refused(error.clone())
         } else {
@@ -545,9 +615,35 @@ impl Lighter {
             return true;
         }
         let job = self.trading.active.as_mut().unwrap();
+        if stops {
+            job.steps.clear();
+        }
         if !broken && !job.steps.is_empty() {
             job.delay_ms = PACE_MS;
         }
+        self.trade_kick(cx);
+        true
+    }
+
+    /// Lighter's rate limit answered a nonce read: nothing more is sent, and the cancels it
+    /// accepted keep waiting for their proof. False when none was sent.
+    pub(super) fn sweep_rate_limited(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        error: &VenueError,
+    ) -> bool {
+        let Some(job) = self.trading.active.as_mut() else {
+            return false;
+        };
+        let Some(sweep) = job.sweep.as_mut().filter(|sweep| sweep.undecided()) else {
+            return false;
+        };
+        if job.plan.is_none() || sweep.sent_nonce.is_none() {
+            return false;
+        }
+        sweep.stopped.get_or_insert_with(|| error.clone());
+        sweep.broken = false;
+        job.steps.clear();
         self.trade_kick(cx);
         true
     }
@@ -566,6 +662,25 @@ impl Lighter {
         }
     }
 
+    /// `nonce` was read, but Lighter may not have counted the unanswered cancel yet: wait and
+    /// read again. Past that, sharing its nonce lets only one of the two run.
+    pub(super) fn sweep_waits_for_lost(&mut self, nonce: u64) {
+        let Some(job) = self.trading.active.as_mut() else {
+            return;
+        };
+        let Some(sweep) = job.sweep.as_mut() else {
+            return;
+        };
+        let uncounted = sweep.lost_nonce.is_some_and(|lost| nonce <= lost);
+        if !uncounted || job.steps.is_empty() || sweep.lost_waits >= LOST_WAITS {
+            sweep.lost_nonce = None;
+            return;
+        }
+        sweep.lost_waits += 1;
+        job.delay_ms = LOST_WAIT_MS;
+        self.trading.next_nonce.invalidate();
+    }
+
     /// A failed nonce read once cancels are out: read again, a few times.
     pub(super) fn sweep_retry_nonce(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
         let Some(job) = self.trading.active.as_mut() else {
@@ -574,7 +689,7 @@ impl Lighter {
         let Some(sweep) = job.sweep.as_mut().filter(|_| job.plan.is_some()) else {
             return false;
         };
-        if sweep.nonce_retries >= NONCE_RETRIES {
+        if sweep.stopped.is_some() || sweep.nonce_retries >= NONCE_RETRIES {
             return false;
         }
         sweep.nonce_retries += 1;
@@ -608,6 +723,12 @@ impl Lighter {
         job.waiting_plan = true;
         job.slot = None;
         job.live = None;
+        if sweep.stopped.as_ref().is_some_and(rate_limited) {
+            // The reads share Lighter's limit: the first one waits too.
+            sweep.polls = POLL_MS.len();
+            self.sweep_schedule(cx);
+            return;
+        }
         self.sweep_poll(cx);
     }
 
@@ -707,6 +828,12 @@ impl Lighter {
             return;
         };
         sweep.reading = false;
+        if response
+            .as_ref()
+            .is_some_and(|r| matches!(r.status, 405 | 429))
+        {
+            sweep.polls = sweep.polls.max(POLL_MS.len());
+        }
         let listed = response
             .filter(|r| (200..300).contains(&r.status))
             .and_then(|r| serde_json::from_str::<Listed>(r.body).ok())
@@ -720,6 +847,7 @@ impl Lighter {
             let row = &mut sweep.rows[*at];
             let seen = listed.orders.iter().find(|listed| listed.is(row));
             row.end = row.end.or(seen.and_then(ListedRow::end));
+            row.open = seen.map_or(row.open, ListedRow::open);
             found |= row.end.is_some();
         }
         if !sweep.undecided() {
@@ -785,6 +913,8 @@ impl Lighter {
         if status == OrderStatus::Canceled {
             self.note_cancelled(id);
         }
+        // An expired order is noted too: `Closed` alone does not say it filled.
+        let cancelled = self.account.cancelled.contains(id);
         let queued = self.trading.queue.iter_mut();
         for row in self
             .trading
@@ -796,7 +926,7 @@ impl Lighter {
             .filter(|row| row.id == id || row.client.is_some() && client == Some(row.id.as_str()))
         {
             let end = match status {
-                OrderStatus::Canceled => Some(End::Cancelled),
+                _ if cancelled => Some(End::Cancelled),
                 OrderStatus::Closed if fill > 0.0 => Some(filled(fill, row.amount)),
                 _ => None,
             };
@@ -902,6 +1032,8 @@ impl Lighter {
                     }
                     let _ = cx.fail_plan(plan, error);
                 } else if cx.done_plan(plan, result()).is_err() {
+                    // The engine never lets a command with an unanswered write succeed, even
+                    // with its order proven cancelled.
                     let _ = cx.fail_plan(plan, uncertain(UNKNOWN_TEXT));
                 }
             }

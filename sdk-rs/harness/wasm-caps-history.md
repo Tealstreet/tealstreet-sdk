@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — TEAL-1303 gives every Lighter cancel its own outcome (#4839)
+
+CI measured `36049b62b2` at 2,662,775 B for lighter and 23,031,546 B combined, 30,131 B more than master
+`4a25df80e5` (23,001,415 B). The review fixes add 5,621 B: lighter is 2,668,396 B, built locally with the pinned
+toolchain and Binaryen 132. Combined is the sum of master `5b3024dc21` in CI (23,019,195 B), the 30,131 B and those
+5,621 B, not a measurement. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+
+| module | expected B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| lighter | 2668396 | 2633728 | 2678784 | 10388 |
+| combined | 23054947 | 23023616 | 23065600 | 10653 |
+
 ## 2026-12-27 — #4728 raises the combined ceiling
 
 SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
