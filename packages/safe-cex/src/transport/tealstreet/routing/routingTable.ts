@@ -93,6 +93,8 @@ const REST_JP: ExchangeName[] = [
   'binancepm',
   'binancespot',
   'okx',
+  'okxspot',
+  'okxdemospot',
   'okxdemo',
   'okxeu',
   'okxeudemo',
@@ -190,6 +192,7 @@ const buildRoutingTable = (WS: WsHosts): RoutingTable => {
       business: { kind: 'fallbackOnly', fallback: WS.bitunixFutures },
     },
     okx: okxWs,
+    okxspot: okxWs,
     okxeu: okxeuWs, // OKXEUExchange extends OKXExchange {} but tunnels to wseea.okx.com
     // OKX EU Demo intentionally stays direct: testnet endpoints are wseeapap.okx.com
     // and authenticate with a normal OKX login frame after connect.

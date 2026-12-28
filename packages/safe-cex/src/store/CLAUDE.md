@@ -29,12 +29,18 @@ receipts are what a fresh read gives. **Order rows are shared across frames: rep
 never write into them.** A caller that reorders the returned array gets a fresh copy on
 the next read. `yarn bench:orders` measures it (`NODE_OPTIONS=--jitless` for Hermes).
 
+Sparse `OPTION_TICKERS` rows carry `Ticker.option` on the ticker baseline.
+A greeks-only update changes just the indexed row. A replacement ticker table
+requires its own option rows.
+
 `reset()` releases stream baselines and restores generated unloaded defaults.
 Defaults never establish decoded readiness. Generated `updateIds` advance only
 for actual order/position changes. Equal and empty stream sections retain IDs,
 versions, row identities and UI subscription silence. Separate `observationIds`
 track stream receipts, including complete empty censuses; ACCOUNT_READ and
 recovery snapshots never advance those receipt counters.
+`subscribeTickerReceipts` hears each delivery of a ticker named by `setTickerReceipts`, also without UI
+notifications (`docs/plans/callers/ticker-interest.md`).
 `subscribeAccountObservations` serves equal-census receipts to account logic
 without UI subscription notifications; chaser loss confirmation uses that path.
 Observation callbacks cannot suppress accepted UI updates: snapshots queue before
@@ -202,6 +208,12 @@ Packed delta indexes stay aligned with that table. Midpoint omission preserves
 an existing value, a numeric value replaces it and explicit packed absence
 clears it. TICKER_OBSERVATIONS retains independent last/mark/index receipt times;
 processing or snapshot receipt does not make a cached quote fresh.
+
+TICKER_REFERENCES (section 40) is for a frame-fed engine only, so FrameStore skips it.
+That engine dates a price by the change it receives, and refuses to edit a stop against a
+price older than five seconds. The section tells it, at most once a second and only for
+symbols with an order or a position, that the venue sent the same price again and how long
+ago. A shared price feed is not the venue: its repeats never count. It rides ordinary frames; a stopped stream sends none, so its price still turns stale.
 
 Balance frames merge published fields while retaining omitted coins,
 currencies and info. Explicit empty maps replace them; native balance.info null

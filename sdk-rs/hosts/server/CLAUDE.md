@@ -1,5 +1,26 @@
 # Hosted exchange server
 
+Resident Auto SL waits for a loaded, current order list before planning, writing or
+releasing an unresolved stop hold based on order evidence, but only on a venue that declares
+`Venue::reports_unreadable_orders` (OKX, Phemex): every order keeping its list stale is told
+there. Elsewhere the resident keeps its pre-TEAL-935 gate (a loaded list), since a stale list
+could hold it silently, until per-symbol coverage (TEAL-992). A wait's start and end (with
+its duration) are journal lines, at most one start a minute; a wait begun within that minute is
+logged once it is over. A wait lasting a minute while the resident writes sends `risk.autoStop.paused`
+(`ordersUnconfirmed`) once per maintained side, marked on that side's held-record entry, and the
+first resident (it or a successor) writing on a current list sends each marked side
+`risk.autoStop.resumed`; Auto SL off or another final exit ends the pause without one. Contract: `DESIGN.md` "Resident Auto SL". A frame that restores order
+freshness wakes a waiting resident even when the orders table has identical rows (TEAL-935).
+Native admission checks the resident's projected order view (`OrderView`: order revision plus
+the store's freshness generation, which every gap advances) and live freshness in the same actor
+turn as dispatch. A hold release needs that view unchanged on the port after the native read. When freshness drops during an await, the resident records the
+write's outcome and stops planning until the next covering frame.
+A matching native order read confirms each hold that was ready to release before that read.
+Outstanding `orders.unreadable` notices are engine state (`Engine::unreadable_order_events`): the
+native host replays them to every client that joins after they were told, right after its
+snapshot, so a client that was away still learns which orders hold Auto SL. `orders.readable`
+clears one; a client rebuilds its set from a join's replay.
+
 Read the repository root `AGENTS.md` and this directory's `DESIGN.md` before
 changing server behavior. Validate scoped Rust changes with
 `cargo test -p safe-cex-exchange-server` and
@@ -45,8 +66,8 @@ ownership, retry or resend authority; it is not forwarded to Sentry.
 ## Order audit stage timings
 
 Session command audit lines carry `stages_us` (µs offsets for received, admitted,
-queued, sent, responded, replied); `/health` `typedOutcomes` counts settled and
-unknown typed receipts. Contract and the `scripts/audit-latency.sh` report are in
+queued, sent, responded, decided, replied); `/health` `typedOutcomes` counts settled and
+unknown typed receipts, and algo dispatches apart from unknown (TEAL-1265). Contract and the `scripts/audit-latency.sh` report are in
 `DESIGN.md` under "Order audit stage timings". The audit line is written after the
 reply is handed to the socket, so `replied` is real; keep that order. Add only
 numeric stages here, never identifiers, and never estimate a stage not observed.
@@ -87,6 +108,10 @@ The optional `activeTickerSymbols` init field and `set-active-ticker-symbols` op
 (AGT-107) select this connection's ticker rows the same way; see DESIGN.md under
 Connection-local ticker selection. A selected table renumbers rows, so every
 selection change must re-send a full `TICKERS`, never deltas against old rows.
+
+`builderFeeBps` and `set-builder-fee` (TEAL-758) are account-wide, not connection-local: keep
+them out of `engine_options`, or two devices that read the rate at different times would
+rebuild each other's account. See DESIGN.md under The trader's own builder rate.
 
 Selections also retain every non-flat position and nonterminal order on the
 server, independently of the client's list. A changed live financial reference set
@@ -443,7 +468,7 @@ ready records name their actual probe and Session test sources. The server build
 validates all declarations and derives runtime readiness and shared fixture
 cohorts. There is no shared list to edit when a venue proof lands. Follow
 `src/delegated/cosigned-proof-catalog.md` for the record schema and migration.
-The helper/production census is 41 / 40 / 33; disabled metadata remains visible
+The declared/helper/production census is 45 / 41 / 36; disabled metadata remains visible
 in accounting. Cargo signing features are only a family cross-check. The catalog
 changes no DELEGATED eligibility, client fallback or signing/origin policy.
 Partially-ready `asterdex.json` requires the closed `excludedShapes: ["v3"]` field;
@@ -673,13 +698,19 @@ Access is not enough: verify the Ed25519 envelope first. The envelope and the ac
 carry `venue`; an account on another exchange is `accountNotFound` before anything runs. Markets
 come from `named_account_market` with the store's instrument labels (they tell a stock from the coin with
 its ticker), which refuses a tie, another contract multiple or a near miss with the `choices` it names; never `resolve_account_market`, which picks one by volume. Market,
-allowlist, size, cap, then the enforced-risk interim, in that order; placements use the socket's translator and its receipt
+allowlist, size, cap, then the enforced-risk interim, in that order. Only what the venue holds to reducing, a close
+from a current position list and a spot sell of held coins may exceed the cap (`Sizing::capped`, `check_close`);
+never let a plain opposite order, a stale list or a stale coin balance through. A spot venue calls
+`Store::currency_balances_read` where a whole REST balance lands, never where it revalues old rows, or its
+account stays `balancesStale` after a gap. Every exemption is in the audit (`capExempt`, `capped`). Placements use the socket's translator and its receipt
 builder (`intent_receipt`). Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
 One dispatch runs at a time per account, in arrival order (`src/automation_lanes.rs`). Keep the
 `Turn` with the work in `automation::Run`, not only with the route: the work outlives the route.
 Match repeats before checking expiry, by intent and never by `triggerId`: "expired" is proof of
 not sent to the router. No other order path may take a turn.
-Check and hand off each leg under one `User::admit`, which a drain waits for. `AutomationSent` counts a sent leg as pending until it is answered.
+Check and hand off each leg under one `User::admit`, which a drain waits for. `OrderSent` counts a sent leg, and every hand-placed
+write on a server-run account, as pending until it is answered. A leg holds the resident key
+(`AccountSigner::hold_resident`) from its hand-off until its answer.
 The route skips the shared `/proof/*` limiter: each signed owner has its own rate there, and a refusal
 is a remembered `busy` receipt, never a 429. `Action` and its nested types are closed; write a kind
 without fields as `{}`, since serde lets a unit variant carry unknown fields.
@@ -926,6 +957,20 @@ off, and no host notify means no link.
   whose algo host is gone sends an empty end itself; `return_delegated` sends its own
   `Returned`, empty. A failed algo feed sends `algo.stopped {error}` per listed job
   (`Tap::feed_failed`) and then the emptied list; the epoch runs on.
+- **Fill replay (§10.4).** The hub's `replay {owner, account, fromMs, toMs}` is queued
+  on the outbox (`replay::Requests`, deduped, at most 256) and routed to the algo host of
+  the DELEGATED resident it names under the owner's current lease (`AlgoInput::ReplayFills`),
+  else dropped. The host reads the window once through the typed fills read
+  `fetchHistoricalFills` uses (`Query::Fills`, no symbol, ms bounds, the account's venue
+  budget), only on `replay::REPLAY_VENUES`, whose no-symbol read covers the whole account.
+  The Tap sends each execution as a `fill` with `replayed: true`, no `clientPresent` and
+  no push section, `occurredAt` the venue time, keyed `replayed_fill_key` (order and
+  execution), with the live fill's AGT-196 `fillKey` and `placedHere`; `partiallyFilled`,
+  since one execution never proves the order done. A window sends at most 100 fills, the
+  oldest of each read. A read that covers only part of the window (`history.incomplete`,
+  which `Port::settle` keeps for the replay's own command) sends what it read and warns with
+  the reason and row count; a failed page or a budget refusal is read once more after 60 s,
+  sending only the fills still missing.
 
 ## DELEGATED reconnect resume
 
@@ -1048,16 +1093,13 @@ DELEGATED account, behind `TEALSTREET_RESIDENT_AUTO_STOP` (on by default since S
 ship decision; `0` off), a delivered policy and no live holder. Contract and what is still missing:
 `DESIGN.md` "Resident Auto SL". Held placements outlive a box restart or move only through the
 ownership record's `holds` map, which clients are to save from `auto-stop-owned` (TEAL-875; TEAL-918).
+That frame's `ids` name the resident's live stops (TEAL-656), so call `keep_confirmed` before publishing.
 A failed stop placement sends `risk.autoStop.failed` once per side through the event link's
 outbox (TEAL-984; DESIGN "Resident Auto SL" -> Risk events); build risk events only
 through `host_notify::risk_event`, never a second envelope.
 A first stop waits about 3 s for a causal orders read that shows the side empty, then goes without
 one (a break in the watch stretches that, never for good; TEAL-1002, TEAL-1006): never make that wait unbounded, a position must not sit with no stop.
 Its decisions are the crate's; change policy in the crate (TS
-parity), never here. It is inert until TEAL-656 delivers a risk policy. **Do not ship TEAL-656**
-before the auto stop caller-id tag on every venue (it is sent only where the adapter keeps it on
-a stop; TEAL-871 stays open for the rest), TEAL-648 recording of resident stops and clients saving
-`auto-stop-owned` (TEAL-918) land; the box's fences for TEAL-872..875 and TEAL-898 and the TEAL-838
-stand-down are in place. #4425, which delivers it, is
-gated on them. Until then the resident and a page can both act on one side (DESIGN lists what
-each fences).
+parity), never here. A client starts it by reporting its whole risk policy (`risk.policy`, DESIGN
+"Hosted risk policy delivery"): a report without the exclusion, ownership, frozen and planned
+records never does. The settings route raises no revision for those records, so never drop an equal one.

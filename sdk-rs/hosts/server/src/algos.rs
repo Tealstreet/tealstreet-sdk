@@ -1,12 +1,13 @@
 //! Server-side algos (chaser, TWAP, exec) for one private account: an
 //! `AccountPort` over `AccountHandle`, run on an engine thread's `LocalSet`.
+use safe_cex_algos::decisions::{Legs, decides_after_answer};
 use safe_cex_algos::projection::{self, Snapshot};
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoStore, Change, CommandFuture, Registry, Scope};
 use safe_cex_chaser::ActiveChaser;
 use safe_cex_engine::engine::{Command, CommandId, Fill, VenueAction};
 use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, Protection, VenueError};
 use safe_cex_engine::model::{OrderStatus, OrderType};
-use safe_cex_native::{AccountHandle, Outgoing};
+use safe_cex_native::{AccountHandle, OrderView, Outgoing};
 use serde_json::Value;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -54,8 +55,15 @@ pub enum AlgoInput {
     /// A router-signed automation dispatch (TEAL-656): placements on this port, or a chase
     /// start reported with its job.
     Automation(Box<crate::automation::Run>),
+    /// One fresh read of the account's positions; the reply says why it failed. A fence drops it.
+    ReadPositions {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Revoke local scheduling without canceling exchange orders or replaying work.
     RouterFence { stopped: StopNotice },
+    /// The hub's `replay` (§10.4): re-read the venue's fills for a window an
+    /// abnormal end lost, venue time in ms, and send each as a replayed fill.
+    ReplayFills { from_ms: u64, to_ms: u64 },
     /// A client delivered the account's risk policy (TEAL-835, §14), for the resident's Auto SL.
     RiskPolicy(Box<crate::resident_auto_stop::Delivery>),
     /// A registration was held (TEAL-838): the resident re-reads its writer and re-advertises it.
@@ -184,8 +192,8 @@ pub struct Running {
     ended: Arc<tokio::sync::watch::Sender<u64>>,
     user: OnceLock<Arc<crate::user_drain::User>>,
     work: Mutex<(Vec<crate::user_drain::Job>, usize)>,
-    /// Automations with an order handed off and no answer to their route yet (`AutomationSent`).
-    automations: AtomicUsize,
+    /// Server-run orders, edits and cancels handed off and not yet answered (`OrderSent`).
+    orders_sent: AtomicUsize,
     lease: OnceLock<crate::router_lease::Permit>,
     lease_parked: AtomicBool,
     restores: OnceLock<crate::interruption::RestoreGuard>,
@@ -198,6 +206,9 @@ pub struct Running {
     /// The newest risk policy revision delivered to the account (TEAL-835), published before
     /// the algo host reads it, so a resident round on an older one yields before its next write.
     risk_revision: std::sync::atomic::AtomicU64,
+    automation_risk_policy: Mutex<Option<(u64, bool)>>,
+    /// Cloned into each delivery on its way to the resident, which drops it once applied.
+    risk_transit: Arc<()>,
     /// Holds the resident (DELEGATED) signer for one background write; None while the
     /// browser signs, so a COSIGNED browser is never asked to sign the referral code.
     resident_signer: OnceLock<ResidentSigner>,
@@ -224,7 +235,7 @@ impl Running {
             ended,
             user: OnceLock::new(),
             work: Mutex::default(),
-            automations: AtomicUsize::new(0),
+            orders_sent: AtomicUsize::new(0),
             lease: OnceLock::new(),
             lease_parked: AtomicBool::new(false),
             restores: OnceLock::new(),
@@ -233,11 +244,37 @@ impl Running {
             release_marked: Mutex::new(None),
             unheard_budget: &UNHEARD,
             risk_revision: std::sync::atomic::AtomicU64::new(0),
+            automation_risk_policy: Mutex::new(None),
+            risk_transit: Arc::new(()),
             resident_signer: OnceLock::new(),
             resident_authority: OnceLock::new(),
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
         }
+    }
+
+    /// Keeps the highest report for dispatch; an older one is still forwarded to the algo host,
+    /// whose resident restores each delivery's ownership record (TEAL-873).
+    pub(crate) fn report_risk_policy(&self, revision: u64, enforced: bool) {
+        self.note_risk_revision(revision);
+        let mut stored = self.automation_risk_policy.lock().unwrap();
+        if stored.is_none_or(|(previous, _)| previous < revision) {
+            *stored = Some((revision, enforced));
+        }
+    }
+
+    /// Latest report for dispatch admission: revision and whether enforced risk governs this account.
+    pub fn automation_risk_policy(&self) -> Option<(u64, bool)> {
+        *self.automation_risk_policy.lock().unwrap()
+    }
+
+    pub(crate) fn risk_transit(&self) -> Arc<()> {
+        self.risk_transit.clone()
+    }
+
+    /// Whether a delivery waits for the resident, which writes nothing until it has applied it.
+    pub(crate) fn risk_policy_in_transit(&self) -> bool {
+        Arc::strong_count(&self.risk_transit) > 1
     }
 
     pub(crate) fn set_resident_signer(&self, hold: ResidentSigner, authority: ResidentAuthority) {
@@ -381,7 +418,7 @@ impl Running {
 
     pub(crate) fn jobs(&self) -> (Vec<crate::user_drain::Job>, usize) {
         let (jobs, pending) = self.work.lock().unwrap().clone();
-        (jobs, pending + self.automations.load(Ordering::Acquire))
+        (jobs, pending + self.orders_sent.load(Ordering::Acquire))
     }
 
     /// Whether this user or the box is draining, so no new order or job may start.
@@ -389,10 +426,22 @@ impl Running {
         self.user.get().is_some_and(|user| user.admit().is_err())
     }
 
-    /// Waits until every automation order already handed off is answered.
-    async fn automations_settled(&self) {
+    /// Whether a server-run order, edit or cancel is out and not yet answered.
+    pub(crate) fn has_sent_orders(&self) -> bool {
+        self.orders_sent.load(Ordering::Acquire) > 0
+    }
+
+    #[cfg(all(test, feature = "delegated-order-frames"))]
+    pub(crate) fn hold_jobs_for_test(
+        &self,
+    ) -> std::sync::MutexGuard<'_, (Vec<crate::user_drain::Job>, usize)> {
+        self.work.lock().unwrap()
+    }
+
+    /// Waits until every server-run order already handed off is answered.
+    async fn sent_orders_settled(&self) {
         let mut ended = self.ended.subscribe();
-        while self.automations.load(Ordering::Acquire) > 0 {
+        while self.has_sent_orders() {
             if ended.changed().await.is_err() {
                 return;
             }
@@ -960,12 +1009,16 @@ pub(crate) struct Port {
     /// Changes when the feed rejoins after the account dropped it.
     client: Cell<u64>,
     store: RefCell<AlgoStore>,
+    /// The native order view the store was last projected from.
+    order_view: Cell<OrderView>,
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
     next: Cell<CommandId>,
     pending: RefCell<HashMap<CommandId, PendingAlgoCommand>>,
     /// Commands whose pre-dispatch refusal settles them `NotSent`: Resident Auto SL writes (which
     /// also retain native write evidence) and the host's own venue reads (`venue_answer`).
     resident_commands: RefCell<std::collections::HashSet<CommandId>>,
+    /// The history reads awaiting an answer, each with the gap its answer has, if any.
+    history_gaps: RefCell<HashMap<CommandId, Option<crate::event_link::replay::Gap>>>,
     /// The resident Auto SL's inputs, where the account runs one.
     resident: std::cell::OnceCell<mpsc::UnboundedSender<crate::resident_auto_stop::Input>>,
     name: String,
@@ -988,6 +1041,8 @@ pub(crate) struct Port {
     dispatched_authorities: RefCell<Vec<safe_cex_engine::CommandAuthority>>,
     /// The algos' own orders a stop has yet to see cancelled.
     own_orders: stop::OwnOrders,
+    /// What the venue has decided on recent orders, for a placement that waits for it.
+    decisions: Rc<safe_cex_algos::decisions::Decisions>,
 }
 
 #[path = "algo_stop.rs"]
@@ -1011,7 +1066,9 @@ struct GuardedActionPort {
 /// an order that can only reduce a position does not, until that position is confirmed closed.
 fn cancel_removes_risk(store: &AlgoStore, command: &Command, reduces: Option<&str>) -> bool {
     let ids: Vec<&str> = match command {
-        Command::CancelOrders { ids, .. } => ids.iter().map(String::as_str).collect(),
+        Command::CancelOrders { ids, .. } | Command::CancelOrdersWithoutStop { ids, .. } => {
+            ids.iter().map(String::as_str).collect()
+        }
         Command::CancelOrdersWithSymbols { orders, .. } => {
             orders.iter().map(|order| order.id.as_str()).collect()
         }
@@ -1156,20 +1213,20 @@ impl AccountPort for Port {
     }
 }
 
-/// Counts an automation as pending work from its first order's hand-off until its route is
-/// answered, so a drain waits for it.
-struct AutomationSent(Arc<Running>);
+/// Counts a server-run order, edit or cancel as pending work from its hand-off until its caller
+/// is answered, so a drain waits for it.
+pub(crate) struct OrderSent(Arc<Running>);
 
-impl AutomationSent {
-    fn new(running: &Arc<Running>) -> Self {
-        running.automations.fetch_add(1, Ordering::AcqRel);
+impl OrderSent {
+    pub(crate) fn new(running: &Arc<Running>) -> Self {
+        running.orders_sent.fetch_add(1, Ordering::AcqRel);
         Self(running.clone())
     }
 }
 
-impl Drop for AutomationSent {
+impl Drop for OrderSent {
     fn drop(&mut self) {
-        self.0.automations.fetch_sub(1, Ordering::AcqRel);
+        self.0.orders_sent.fetch_sub(1, Ordering::AcqRel);
         self.0
             .ended
             .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -1188,7 +1245,7 @@ fn not_started(deadline_ms: u64) -> crate::automation::Reason {
 /// `automation::Run`'s send gates, carried to its order legs.
 struct AutomationGates {
     deadline_ms: u64,
-    may_start: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    may_start: crate::automation::MayStart,
     authority: Option<safe_cex_engine::CommandAuthority>,
     started: Arc<AtomicBool>,
     running: Arc<Running>,
@@ -1199,6 +1256,10 @@ struct AutomationGates {
 /// An automation's placements (TEAL-656), each through the socket's own translator, typed
 /// command and receipt builder. A `close longs` runs every leg under the one intent, so only a
 /// single order carries the intent as its caller ID.
+///
+/// The orders do not depend on each other (a bracket's legs travel inside its one order), so each
+/// goes out after the last one's answer and all wait for the venue's decisions together. An order
+/// that needs an earlier one accepted must wait for that one's decision first; none does today.
 async fn run_automation_orders(
     port: Rc<Port>,
     venue: String,
@@ -1219,17 +1280,19 @@ async fn run_automation_orders(
     let mut pending = None;
     let single = orders.len() == 1;
     let intent = Value::String(intent_id.clone());
-    let mut receipts = Vec::with_capacity(orders.len());
+    // One per order: what was handed off, or the receipt of an order that was not.
+    let mut outcomes: Vec<Result<SentOrder, Value>> = Vec::with_capacity(orders.len());
+    let mut answers = Vec::with_capacity(orders.len());
     for mut order in orders {
         let not_sent =
             |message: &str| Err(serde_json::json!({"message": message, "outcome": "notSent"}));
         let Some(params) = order.as_object_mut() else {
-            receipts.push(crate::session::delegated_intent_receipt(
+            outcomes.push(Err(crate::session::delegated_intent_receipt(
                 &intent,
                 None,
                 0,
                 not_sent("not sent: invalid order"),
-            ));
+            )));
             continue;
         };
         let client_id = (single
@@ -1266,12 +1329,12 @@ async fn run_automation_orders(
         let mut command = match command {
             Ok(command) => command,
             Err(message) => {
-                receipts.push(crate::session::delegated_intent_receipt(
+                outcomes.push(Err(crate::session::delegated_intent_receipt(
                     &intent,
                     None,
                     0,
                     not_sent(&message),
-                ));
+                )));
                 continue;
             }
         };
@@ -1282,44 +1345,46 @@ async fn run_automation_orders(
         port.resident_commands.borrow_mut().insert(id);
         let _unmark = Unmark(Rc::downgrade(&port), id);
         let Ok(typed) = safe_cex_engine::command::decode_command(&command.to_string()) else {
-            receipts.push(crate::session::delegated_intent_receipt(
+            outcomes.push(Err(crate::session::delegated_intent_receipt(
                 &intent,
                 None,
                 0,
                 not_sent("not sent: invalid order"),
-            ));
+            )));
             continue;
         };
+        let placed = Legs::of(&typed);
         // Every check and the hand-off run under one admission.
         // A leg starting past the envelope's life, or once the resident key stopped signing,
-        // is not sent; earlier legs keep their outcome.
+        // is not sent; earlier legs keep their outcome. The key is held until the answer.
         let sent = {
             let admission = running.user.get().map(|user| user.admit());
             if matches!(admission, Some(Err(_))) {
                 Err(crate::automation::Reason::Draining)
-            } else if !may_start() {
-                Err(not_started(deadline_ms))
-            } else {
+            } else if let Some(key) = may_start() {
                 started.store(true, Ordering::Release);
-                pending.get_or_insert_with(|| AutomationSent::new(&running));
-                Ok(port.dispatch(
+                pending.get_or_insert_with(|| OrderSent::new(&running));
+                let sent = port.hand_off(
                     typed,
                     false,
                     authority.clone(),
                     None,
                     AUTOMATION_ORIGIN,
                     audit.clone(),
-                ))
+                );
+                Ok((sent, key))
+            } else {
+                Err(not_started(deadline_ms))
             }
         };
-        let sent = match sent {
+        let ((sent, audit), key) = match sent {
             Ok(sent) => sent,
             Err(reason) => {
-                if receipts.is_empty() {
+                if outcomes.is_empty() {
                     let _ = reply.send(crate::automation::RunResult::Refused(reason));
                     return;
                 }
-                receipts.push(crate::session::delegated_intent_receipt(
+                outcomes.push(Err(crate::session::delegated_intent_receipt(
                     &intent,
                     None,
                     0,
@@ -1330,11 +1395,33 @@ async fn run_automation_orders(
                         crate::automation::Reason::Expired => "not sent: the automation expired",
                         _ => "not sent: the account is no longer Delegated",
                     }),
-                ));
+                )));
                 continue;
             }
         };
-        let answer = match sent.await {
+        answers.push((sent.await, placed));
+        drop(key);
+        outcomes.push(Ok(SentOrder {
+            client_id,
+            legs,
+            audit,
+        }));
+    }
+    let mut answers = port.all_decided(answers).await.into_iter();
+    let mut receipts = Vec::with_capacity(outcomes.len());
+    for outcome in outcomes {
+        let order = match outcome {
+            Ok(order) => order,
+            Err(receipt) => {
+                receipts.push(receipt);
+                continue;
+            }
+        };
+        let result = answers.next().expect("one answer for each order sent");
+        if let Some(audit) = order.audit {
+            audit.settled(crate::audit::venue_result(&result));
+        }
+        let answer = match result {
             Ok(text) => serde_json::from_str(&text).map_err(|_| {
                 serde_json::json!({"message": "We couldn’t confirm this order. It may still be open. Check your open orders before trying again.", "outcome": "unknown"})
             }),
@@ -1343,12 +1430,19 @@ async fn run_automation_orders(
         };
         receipts.push(crate::session::delegated_intent_receipt(
             &intent,
-            client_id.as_deref(),
-            legs,
+            order.client_id.as_deref(),
+            order.legs,
             answer,
         ));
     }
     let _ = reply.send(crate::automation::RunResult::Orders(receipts));
+}
+
+/// An automation's order handed to the account, for its receipt and audit line.
+struct SentOrder {
+    client_id: Option<String>,
+    legs: usize,
+    audit: Option<AuditLine>,
 }
 
 #[cfg(test)]
@@ -1359,10 +1453,12 @@ impl Port {
             handle: account.handle.clone(),
             client: Cell::new(5),
             store: RefCell::default(),
+            order_view: Cell::default(),
             subscribers: RefCell::default(),
             next: Cell::new(0),
             pending: RefCell::default(),
             resident_commands: RefCell::default(),
+            history_gaps: RefCell::default(),
             resident: Default::default(),
             name: "main".into(),
             who: crate::audit::Who {
@@ -1381,6 +1477,7 @@ impl Port {
             tap: None,
             dispatched_authorities: RefCell::default(),
             own_orders: stop::OwnOrders::default(),
+            decisions: Default::default(),
         }
     }
 
@@ -1417,19 +1514,21 @@ impl Port {
         fence: Option<safe_cex_native::CommandFence>,
     ) -> CommandFuture {
         let extra = serde_json::Map::new();
-        self.dispatch(
+        let (answer, audit) = self.hand_off(
             command,
             keep_partial_effects,
             authority,
             fence,
             ALGO_ORIGIN,
             extra,
-        )
+        );
+        audited(answer, audit)
     }
 
-    /// `dispatch_command` whose audit line names `origin` and carries `extra` beside the
-    /// command's own fields (an automation's trigger, input and market, TEAL-656).
-    fn dispatch(
+    /// Hands `command` to the account. Its audit line names `origin` and carries `extra` beside
+    /// the command's own fields (an automation's trigger, input and market, TEAL-656); the caller
+    /// writes it with the final result, which on some venues comes after the answer.
+    fn hand_off(
         &self,
         command: Command,
         keep_partial_effects: bool,
@@ -1437,15 +1536,16 @@ impl Port {
         fence: Option<safe_cex_native::CommandFence>,
         origin: &'static str,
         extra: serde_json::Map<String, Value>,
-    ) -> CommandFuture {
+    ) -> (CommandFuture, Option<AuditLine>) {
         if !self.running.io_allowed() {
-            return Box::pin(async {
+            let refused: CommandFuture = Box::pin(async {
                 Err(
                     VenueError::new("The server connection expired; no new orders were sent")
                         .kind(ErrorKind::VenueUnavailable)
                         .outcome(Outcome::NotSent),
                 )
             });
+            return (refused, None);
         }
         if let Command::PlaceOrders { orders, .. } = &command {
             self.placed
@@ -1457,7 +1557,7 @@ impl Port {
                 who: self.who.clone(),
                 origin,
                 fields,
-                write: |line| println!("{line}"),
+                write: crate::audit::write,
             }
         });
         // the resident's own writes carry an authority and are its own; an automation's are not
@@ -1483,6 +1583,10 @@ impl Port {
                 .push(authority.clone());
         }
         let id = command.completion_id();
+        // TEAL-935: on a venue that tells its unreadable orders, a resident write is sent only on
+        // the order view it was planned from
+        let resident = id.is_some_and(|id| self.resident_commands.borrow().contains(&id))
+            && self.handle.reports_unreadable_orders();
         let (tx, rx) = oneshot::channel();
         if let Some(id) = id {
             self.pending.borrow_mut().insert(
@@ -1493,13 +1597,22 @@ impl Port {
                 },
             );
         }
-        let sent = self
-            .handle
-            .command_guarded(self.client.get(), command, authority, fence);
+        let sent = if resident {
+            self.handle.command_from_order_view(
+                self.client.get(),
+                command,
+                self.order_view.get(),
+                authority,
+                fence,
+            )
+        } else {
+            self.handle
+                .command_guarded(self.client.get(), command, authority, fence)
+        };
         if !sent && let Some(id) = id {
             self.pending.borrow_mut().remove(&id);
         }
-        Box::pin(async move {
+        let answer: CommandFuture = Box::pin(async move {
             let result = if !sent {
                 let mut error = VenueError::new("account is busy; command not sent");
                 error.outcome = Some(Outcome::NotSent);
@@ -1522,12 +1635,21 @@ impl Port {
                     Err(_) => {}
                 }
             }
-            if let Some(audit) = audit {
-                audit.settled(crate::audit::venue_result(&result));
-            }
             result
-        })
+        });
+        (answer, audit)
     }
+}
+
+/// `sent`, whose audit line records what it came to.
+fn audited(sent: CommandFuture, audit: Option<AuditLine>) -> CommandFuture {
+    Box::pin(async move {
+        let result = sent.await;
+        if let Some(audit) = audit {
+            audit.settled(crate::audit::venue_result(&result));
+        }
+        result
+    })
 }
 
 /// Removes restore rows the release stopped; returns their ids.
@@ -1829,15 +1951,26 @@ impl Port {
         replay
     }
 
-    /// What changed in the engine store since this port's last applied read.
-    async fn read_engine(&self, handle: &AccountHandle) -> Option<Snapshot> {
+    /// What changed in the engine store since this port's last applied read, with the order view
+    /// it was read from (TEAL-935).
+    async fn read_engine(&self, handle: &AccountHandle) -> Option<(Snapshot, OrderView)> {
         let since = self.store.borrow().engine_read;
         handle
-            .read_with_minimum(move |store, minimum| projection::project(store, minimum, since))
+            .read_with_minimum(move |store, minimum| {
+                (
+                    projection::project(store, minimum, since),
+                    OrderView::of(store),
+                )
+            })
             .await
     }
 
-    fn apply(&self, snapshot: Snapshot, fills: Vec<Fill>, rejoined: bool) -> Change {
+    fn apply(
+        &self,
+        (snapshot, order_view): (Snapshot, OrderView),
+        fills: Vec<Fill>,
+        rejoined: bool,
+    ) -> Change {
         // A rejoin's batch can carry fresh executions; a replayed one overwrites its own key.
         self.running
             .algo_snapshots
@@ -1846,13 +1979,66 @@ impl Port {
             .note_fills(&fills);
         let catalogue = snapshot.catalogue.is_some();
         let change = projection::apply(&mut self.store.borrow_mut(), snapshot, fills, rejoined);
+        self.order_view.set(order_view);
         if catalogue {
             self.placed.sync_markets(self.store.borrow().markets.keys());
         }
         change
     }
 
+    /// `sent`, a placement, once this venue has taken or refused its orders (TEAL-1287).
+    fn once_decided(&self, sent: CommandFuture, legs: Legs) -> CommandFuture {
+        if !decides_after_answer(&self.who.venue) {
+            return sent;
+        }
+        let decisions = self.decisions.clone();
+        Box::pin(async move { decisions.decided(sent, legs).await })
+    }
+
+    /// `answers` in order, once this venue has decided the orders of each. They share one wait.
+    async fn all_decided(
+        &self,
+        answers: Vec<(Result<String, VenueError>, Legs)>,
+    ) -> Vec<Result<String, VenueError>> {
+        if !decides_after_answer(&self.who.venue) {
+            return answers.into_iter().map(|(answer, _)| answer).collect();
+        }
+        let waits = answers
+            .into_iter()
+            .map(|(answer, legs)| self.decisions.confirm(answer, legs));
+        futures_util::future::join_all(waits).await
+    }
+
+    /// Notes a batch's fills before its notices, so a refusal in it knows that part had filled.
+    fn hear_fills(&self, fills: &[Fill]) {
+        if decides_after_answer(&self.who.venue) {
+            self.decisions
+                .note_fills(fills.iter().map(|fill| fill.order_id.as_str()));
+        }
+    }
+
     fn settle(&self, notice: &Value) {
+        // The engine tells a partial history read's gap just before the `done` with its rows.
+        if notice["type"] == "event" && notice["code"] == "history.incomplete" {
+            let owner =
+                crate::session::history_completeness::command_owner(&notice["fields"]["command"]);
+            if let Some(id) = owner
+                && let Some(gap) = self.history_gaps.borrow_mut().get_mut(&id)
+            {
+                *gap = Some(crate::event_link::replay::Gap::from_fields(
+                    &notice["fields"],
+                ));
+            }
+            return;
+        }
+        if notice["type"] == "event" && decides_after_answer(&self.who.venue) {
+            self.decisions.note(
+                notice["code"].as_str().unwrap_or(""),
+                notice["message"].as_str().unwrap_or(""),
+                |field| event_field(notice, field),
+            );
+            return;
+        }
         let Some(id) = notice["command"]
             .as_u64()
             .and_then(|id| u32::try_from(id).ok())
@@ -1881,6 +2067,15 @@ impl Port {
         };
         self.resident_commands.borrow_mut().remove(&id);
         let _ = waiter.sender.send(settled);
+    }
+}
+
+/// An engine event's field as text.
+pub(crate) fn event_field(notice: &Value, field: &str) -> Option<String> {
+    match notice["fields"].get(field)? {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
     }
 }
 
@@ -2115,20 +2310,32 @@ async fn venue_read(port: &Port, action: VenueAction) -> Option<Value> {
     venue_answer(port, action, None).await.ok().flatten()
 }
 
-/// Marked so a refusal before dispatch settles it `NotSent` at once, and bounded past the
-/// engine's own command wait, so a lost answer cannot hold the caller (or its signer hold) forever.
 async fn venue_answer(
     port: &Port,
     action: VenueAction,
     authority: Option<safe_cex_engine::CommandAuthority>,
 ) -> Result<Option<Value>, VenueError> {
     let id = port.next_command_id();
-    port.resident_commands.borrow_mut().insert(id);
-    let _mark = ReadMark(port, id);
     let command = Command::Venue {
         command: id,
         action,
     };
+    let reply = bounded_read(port, id, command, authority).await?;
+    Ok(serde_json::from_str::<Value>(&reply)
+        .ok()
+        .filter(|value| !value.is_null()))
+}
+
+/// Marked so a refusal before dispatch settles it `NotSent` at once, and bounded past the
+/// engine's own command wait, so a lost answer cannot hold the caller (or its signer hold) forever.
+async fn bounded_read(
+    port: &Port,
+    id: CommandId,
+    command: Command,
+    authority: Option<safe_cex_engine::CommandAuthority>,
+) -> Result<String, VenueError> {
+    port.resident_commands.borrow_mut().insert(id);
+    let _mark = ReadMark(port, id);
     let command = match authority {
         Some(authority) => port.command_with_authority(command, authority),
         None => port.command(command),
@@ -2138,16 +2345,14 @@ async fn venue_answer(
         port.pending.borrow_mut().remove(&id);
         return Err(VenueError::new("the venue read was not answered").outcome(Outcome::Unknown));
     };
-    Ok(serde_json::from_str::<Value>(&reply?)
-        .ok()
-        .filter(|value| !value.is_null()))
+    reply
 }
 
 /// The engine answers every command it accepted within its own wait; this is only the backstop.
 const VENUE_READ_LIMIT: Duration =
     Duration::from_millis(safe_cex_engine::DEFAULT_COMMAND_WAIT_MS as u64 + 10_000);
 
-/// Unmarks a venue read once it is over, so its id never stays marked for a later command.
+/// Unmarks a read once it is over, so its id never stays marked for a later command.
 struct ReadMark<'a>(&'a Port, CommandId);
 
 impl Drop for ReadMark<'_> {
@@ -2220,6 +2425,85 @@ async fn ensure_referrer(port: Rc<Port>) {
 /// Logged once when every ask answered `pending`; names no account, address or key.
 const REFERRER_GAVE_UP: &str =
     "Hyperliquid referral code not set: the account was never quiet long enough to send it";
+
+/// How long after a partial read its gap is read again, once.
+const REPLAY_AGAIN_AFTER: Duration = Duration::from_secs(60);
+
+/// §10.4: the window's fills, through the same typed read as `fetchHistoricalFills` and under
+/// the account's venue budget. A gap a later read may fill is read once more; what a read
+/// could not cover is always logged, never replayed as if it were the whole window.
+async fn replay_fills(port: Rc<Port>, tap: Rc<crate::algo_notify::Tap>, from_ms: u64, to_ms: u64) {
+    use crate::event_link::replay::{MAX_REPLAYED_FILLS, Sent};
+    let mut sent = Sent::default();
+    let Some(gap) = replay_window(&port, &tap, &mut sent, from_ms, to_ms).await else {
+        return;
+    };
+    if !gap.may_fill || sent.len() >= MAX_REPLAYED_FILLS {
+        return;
+    }
+    tokio::time::sleep(REPLAY_AGAIN_AFTER).await;
+    replay_window(&port, &tap, &mut sent, from_ms, to_ms).await;
+}
+
+/// One read of the window: sends the fills not in `sent` yet and returns the gap it left.
+async fn replay_window(
+    port: &Port,
+    tap: &crate::algo_notify::Tap,
+    sent: &mut crate::event_link::replay::Sent,
+    from_ms: u64,
+    to_ms: u64,
+) -> Option<crate::event_link::replay::Gap> {
+    use crate::event_link::replay;
+    let (result, gap) = match history_answer(port, |id| replay::query(id, from_ms, to_ms)).await {
+        Ok(answer) => answer,
+        Err(error) => {
+            crate::state::Log::warn(&format!("fill replay read failed: {}", error.message));
+            return None;
+        }
+    };
+    let Ok(fills) = replay::parse(&result, from_ms, to_ms) else {
+        crate::state::Log::warn("fill replay: unreadable fills result");
+        return None;
+    };
+    if let Some(gap) = &gap {
+        crate::state::Log::warn(&format!(
+            "fill replay read only part of its window ({}): {} fills read",
+            gap.reason,
+            fills.len()
+        ));
+    }
+    let (fills, dropped) = sent.admit(fills);
+    if dropped > 0 {
+        crate::state::Log::warn(&format!(
+            "fill replay kept the first {} fills, dropped {dropped}",
+            sent.len()
+        ));
+    }
+    tap.replay_fills(fills);
+    gap
+}
+
+/// A history read's rows and, where they are not the whole range, the gap the engine told.
+async fn history_answer(
+    port: &Port,
+    query: impl FnOnce(CommandId) -> Command,
+) -> Result<(String, Option<crate::event_link::replay::Gap>), VenueError> {
+    let id = port.next_command_id();
+    port.history_gaps.borrow_mut().insert(id, None);
+    let _watch = GapWatch(port, id);
+    let result = bounded_read(port, id, query(id), None).await?;
+    let gap = port.history_gaps.borrow_mut().remove(&id).flatten();
+    Ok((result, gap))
+}
+
+/// Stops recording a history read's gap once the read is over, however it ended.
+struct GapWatch<'a>(&'a Port, CommandId);
+
+impl Drop for GapWatch<'_> {
+    fn drop(&mut self) {
+        self.0.history_gaps.borrow_mut().remove(&self.1);
+    }
+}
 
 /// Engine cache reads (Bybit's last wallet poll, Lighter's last limits read): no
 /// venue request, so no egress weight. Still skipped while no live socket holds
@@ -2337,10 +2621,12 @@ pub(crate) async fn run_with_identity(
             venue: who.venue.clone(),
             ..AlgoStore::default()
         }),
+        order_view: Cell::default(),
         subscribers: RefCell::default(),
         next: Cell::new(0),
         pending: RefCell::default(),
         resident_commands: RefCell::default(),
+        history_gaps: RefCell::default(),
         resident: Default::default(),
         name: name.clone(),
         who: who.clone(),
@@ -2356,6 +2642,7 @@ pub(crate) async fn run_with_identity(
         #[cfg(test)]
         dispatched_authorities: RefCell::default(),
         own_orders: stop::OwnOrders::default(),
+        decisions: Default::default(),
     });
     let scope = Scope::new();
     let cx = AlgoCx::new(port.clone(), scope.clone());
@@ -2465,6 +2752,9 @@ pub(crate) async fn run_with_identity(
         let (tx, rx) = mpsc::unbounded_channel();
         let (held, reach, last_word) = (port.clone(), port.clone(), port.clone());
         let sockets = handle.clone();
+        let cover = risk_events
+            .as_ref()
+            .map(|notify| notify.cover_teller(&who.user));
         let resident = crate::resident_auto_stop::Resident::new(
             port.clone(),
             &name,
@@ -2488,6 +2778,9 @@ pub(crate) async fn run_with_identity(
             }),
             resident_stopped.clone(),
             resident_marker(&port),
+            port.handle
+                .reports_unreadable_orders()
+                .then(|| resident_order_check(&port)),
             Box::new(move |body| {
                 if let Some(notify) = &risk_events {
                     notify.push_risk(tealstreet_events::v1::Source::AutoStop, body);
@@ -2505,7 +2798,8 @@ pub(crate) async fn run_with_identity(
                     }
                 })
             },
-        );
+        )
+        .telling(cover);
         let _ = port.resident.set(tx.clone());
         let account = name.clone();
         cx.spawn(async move {
@@ -2594,6 +2888,7 @@ pub(crate) async fn run_with_identity(
         tokio::select! {
             batch = feed.next() => {
                 let Some(batch) = batch else { break None };
+                port.hear_fills(&batch.fills);
                 for notice in &batch.notices {
                     port.settle(notice);
                 }
@@ -2628,6 +2923,17 @@ pub(crate) async fn run_with_identity(
                         })
                     } else { None };
                     let _ = reply.send(answer);
+                }
+                Some(AlgoInput::ReplayFills { from_ms, to_ms }) => {
+                    let readable = crate::event_link::replay::replays(&who.venue)
+                        && port.capabilities().fill_history;
+                    match &tap {
+                        // A draining account still reads: a replay starts no order or job.
+                        Some(tap) if readable && running.io_allowed() => {
+                            cx.spawn(replay_fills(port.clone(), tap.clone(), from_ms, to_ms));
+                        }
+                        _ => crate::state::Log::info(&format!("{name}: fill replay skipped: venue history unreadable or account stopping")),
+                    }
                 }
                 Some(AlgoInput::RouterFence { stopped }) => {
                     // What the fence stops or pauses, read before it acts (§7).
@@ -2800,6 +3106,8 @@ pub(crate) async fn run_with_identity(
                             || is_option_start_refusal(&op, &data, error) => Some(error.clone()),
                         _ => None,
                     };
+                    // Only a job actually handed off counts as dispatched; a refusal or unhandled op stays unknown.
+                    let handed_off = matches!(dispatched, Some(Ok(())));
                     crate::audit::log(&who, &origin, &crate::audit::algo_op(&op, &data), result);
                     if let Some(Err(error)) = dispatched {
                         port.emit("error", Value::String(error).to_string());
@@ -2813,7 +3121,19 @@ pub(crate) async fn run_with_identity(
                         }
                         // Dispatch admission is not proof that an asynchronous job or
                         // its venue writes completed. Ordinary algo events reconcile it.
-                        receipt.finish(Err(serde_json::json!({"message":"Your automated-order request was sent. Check its status before trying again.","outcome":"unknown"})));
+                        // `dispatched` stays internal: /health counts this apart from real unknowns (TEAL-1265).
+                        let mut reply = serde_json::json!({"message":"Your automated-order request was sent. Check its status before trying again.","outcome":"unknown"});
+                        if handed_off { reply["dispatched"] = Value::Bool(true); }
+                        receipt.finish(Err(reply));
+                    }
+                }
+                Some(AlgoInput::ReadPositions { reply }) => {
+                    if running.io_allowed() {
+                        let port = port.clone();
+                        cx.spawn(async move {
+                            let read = venue_answer(&port, VenueAction::ReadPositions, None).await;
+                            let _ = reply.send(read.map(drop).map_err(|error| error.message.to_string()));
+                        });
                     }
                 }
                 Some(AlgoInput::Automation(run)) => {
@@ -2838,7 +3158,8 @@ pub(crate) async fn run_with_identity(
                             };
                             // Admission can wait: re-check the resident and its owner after it.
                             let changed = owner != twap_owner.snapshot();
-                            if changed || !may_start() {
+                            let key = may_start();
+                            if changed || key.is_none() {
                                 let reason = if changed { Reason::NoSession } else { not_started(deadline_ms) };
                                 let _ = reply.send(RunResult::Refused(reason));
                                 continue;
@@ -2847,8 +3168,9 @@ pub(crate) async fn run_with_identity(
                             let started = serde_json::from_value::<safe_cex_chaser::ChaserOptions>(options)
                                 .map_err(|_| "The chase wasn't started".to_owned())
                                 .and_then(|options| book.start(options));
-                            drop(admission);
+                            // Listed as running under the same admission.
                             running.refresh(&book.active_chasers(), &twap.active_twaps(&name), exec.pending_operations() + twap.pending_placements());
+                            drop((key, admission));
                             let mut fields = audit;
                             fields.insert("op".into(), "chaser:start".into());
                             let result = match &started {
@@ -2887,9 +3209,9 @@ pub(crate) async fn run_with_identity(
                     }
                     // The engine may have loaded ahead of this store's frames: read it
                     // now, so the nuke never acts on rows older than what was checked.
-                    let seen = port.read_engine(&handle).await.map(|snapshot| {
+                    let seen = port.read_engine(&handle).await.map(|(snapshot, view)| {
                         let loaded = (snapshot.loaded.markets, snapshot.loaded.positions, snapshot.loaded.orders);
-                        let change = port.apply(snapshot, Vec::new(), false);
+                        let change = port.apply((snapshot, view), Vec::new(), false);
                         port.subscribers.borrow_mut().retain(|tx| tx.send(change.clone()).is_ok());
                         loaded
                     });
@@ -3102,7 +3424,7 @@ pub(crate) async fn run_with_identity(
         twap.placements_settled().await;
         book.shutdown(reason).await;
         if running.draining() {
-            running.automations_settled().await;
+            running.sent_orders_settled().await;
         }
         if leaving.is_some() {
             port.own_orders.cancels_answered().await;
@@ -3122,6 +3444,7 @@ pub(crate) async fn run_with_identity(
                         feed_open = false;
                         continue;
                     };
+                    port.hear_fills(&batch.fills);
                     for notice in &batch.notices {
                         port.settle(notice);
                     }
@@ -3237,7 +3560,7 @@ impl Drop for NukeReply {
 
 /// A command's completion as the chaser sees it. The Phemex capacity cause
 /// distinguishes local saturation from venue throttling for retry decisions.
-fn completion(notice: &Value) -> Result<String, VenueError> {
+pub(crate) fn completion(notice: &Value) -> Result<String, VenueError> {
     match (notice["result"].as_str(), notice["error"].as_str()) {
         (Some(result), _) => Ok(result.to_owned()),
         (None, Some(message)) => {
@@ -3306,6 +3629,17 @@ impl Drop for Unmark {
             port.resident_commands.borrow_mut().remove(&self.1);
         }
     }
+}
+
+fn resident_order_check(port: &Rc<Port>) -> crate::resident_auto_stop::OrderViewCheck {
+    let port = port.clone();
+    Box::new(move || {
+        let port = port.clone();
+        let view = port.order_view.get();
+        Box::pin(async move {
+            port.handle.confirms_order_view(view).await && port.order_view.get() == view
+        })
+    })
 }
 
 /// What a nuke's audit line records: `ok`, or the scrubbed text of what went wrong.
@@ -3378,6 +3712,177 @@ mod tests {
         Port::on(account)
     }
 
+    /// TEAL-1287: a placement waits for Paradex's decision, heard on the algo feed before or after
+    /// its answer; another venue's answer stands at once.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_placement_waits_for_the_venues_decision_heard_on_the_feed() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = test_account();
+                let answered =
+                    || -> CommandFuture { Box::pin(async { Ok(r#"["o1"]"#.to_owned()) }) };
+                let refusal = json!({"type": "event", "level": "error", "code": "order.rejected",
+            "message": "Paradex order rejected: X",
+            "fields": {"orderId": "o1", "orderType": "limit"}});
+                for (venue, refused_first) in
+                    [("paradex", true), ("paradex", false), ("bybit", true)]
+                {
+                    let mut port = test_port(&account);
+                    port.who.venue = venue.into();
+                    if refused_first {
+                        port.settle(&refusal);
+                    }
+                    let placed = port.once_decided(answered(), Legs::default());
+                    tokio::pin!(placed);
+                    if !refused_first {
+                        let early = tokio::time::timeout(Duration::from_secs(1), &mut placed).await;
+                        assert!(early.is_err(), "no decision yet");
+                        port.settle(&refusal);
+                    }
+                    let result = placed.await;
+                    if venue == "bybit" {
+                        assert_eq!(result.unwrap(), r#"["o1"]"#);
+                    } else {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.message, "Paradex order rejected: X");
+                        assert_eq!(error.outcome, Some(Outcome::Rejected));
+                    }
+                }
+            })
+            .await;
+    }
+
+    /// The account stays with the port: dropping it would stop the port's commands.
+    fn paradex_port() -> (Rc<Port>, Arc<crate::accounts::Account>) {
+        crate::audit::CAPTURED.with(|lines| *lines.borrow_mut() = Some(Vec::new()));
+        let (account, _inbox) = test_account();
+        let mut port = test_port(&account);
+        port.who.venue = "paradex".into();
+        (Rc::new(port), account)
+    }
+
+    /// Answers command `id` as placed with one order, once it was handed to the account.
+    async fn answer_placed(port: &Port, id: CommandId, order: &str) {
+        for _ in 0..10_000 {
+            if port.pending.borrow().contains_key(&id) {
+                let result = json!([order]).to_string();
+                return port.settle(&json!({"type": "done", "command": id, "result": result}));
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("command {id} was never sent");
+    }
+
+    fn decide(port: &Port, code: &str, order: &str, message: &str) {
+        port.settle(
+            &json!({"type": "event", "level": "info", "code": code, "message": message,
+            "fields": {"orderId": order, "orderType": "market"}}),
+        );
+    }
+
+    /// The results of the placement audit lines since `paradex_port`, with their origin.
+    fn audited_placements() -> Vec<(String, Value)> {
+        let lines = crate::audit::CAPTURED.with(|lines| lines.borrow_mut().take().unwrap());
+        lines
+            .iter()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|line| line["op"] == "placeOrders")
+            .map(|line| {
+                let origin = line["origin"].as_str().unwrap().to_owned();
+                (origin, line["result"].clone())
+            })
+            .collect()
+    }
+
+    /// TEAL-1287: an automation's orders go out one after another's answer without waiting for a
+    /// decision, share one wait at the end, and each receipt and audit line tells its own result.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn independent_orders_are_all_sent_before_one_shared_wait_for_their_decisions() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (port, _account) = paradex_port();
+                let close = json!({"symbol": "BTCUSDT", "type": "market", "side": "sell",
+                    "amount": 0.001, "reduceOnly": true});
+                let gates = AutomationGates {
+                    deadline_ms: crate::accounts::now_ms() + 1_000,
+                    may_start: Arc::new(|| Some(Box::new(()))),
+                    authority: None,
+                    started: Arc::default(),
+                    running: port.running.clone(),
+                    _turn: crate::automation_lanes::Turn::unshared(),
+                };
+                let (reply, answer) = oneshot::channel();
+                tokio::task::spawn_local(run_automation_orders(
+                    port.clone(),
+                    "bybit".into(),
+                    vec![close; 3],
+                    "intent".into(),
+                    gates,
+                    serde_json::Map::new(),
+                    reply,
+                ));
+                let start = tokio::time::Instant::now();
+                for (id, order) in [(1, "o1"), (2, "o2"), (3, "o3")] {
+                    answer_placed(&port, id, order).await;
+                }
+                assert_eq!(start.elapsed(), Duration::ZERO, "no order waited");
+                decide(&port, "order.accepted", "o1", "Order accepted");
+                decide(&port, "order.rejected", "o2", "Paradex order rejected: X");
+
+                let Ok(crate::automation::RunResult::Orders(receipts)) = answer.await else {
+                    panic!("every order is reported");
+                };
+                let waited = start.elapsed();
+                assert!(
+                    (Duration::from_secs(5)..Duration::from_secs(6)).contains(&waited),
+                    "one wait for all: {waited:?}"
+                );
+                let outcomes: Vec<_> = receipts.iter().map(|leg| &leg["outcome"]).collect();
+                assert_eq!(outcomes, ["placed", "refused", "unknown"], "{receipts:?}");
+                assert_eq!(receipts[1]["error"]["message"], "Paradex order rejected: X");
+
+                let audited = audited_placements();
+                assert!(
+                    audited
+                        .iter()
+                        .all(|(origin, _)| origin == AUTOMATION_ORIGIN)
+                );
+                assert_eq!(audited.len(), 3);
+                assert_eq!(audited[0].1, "ok");
+                assert_eq!(audited[1].1["outcome"], "rejected");
+                assert_eq!(audited[2].1["outcome"], "unknown");
+            })
+            .await;
+    }
+
+    /// TEAL-1287: a TWAP's or chase's audit line records a refusal that came after the answer.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_algo_placement_is_audited_with_its_late_refusal() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (port, _account) = paradex_port();
+                let order = json!({"symbol": "BTCUSDT", "type": "market", "side": "buy",
+                    "amount": 0.001});
+                let placed = stop::OwnOrdersPort(port.clone()).place(Command::PlaceOrders {
+                    command: 1,
+                    orders: vec![serde_json::from_value(order).unwrap()],
+                });
+                let placed = tokio::task::spawn_local(placed);
+                answer_placed(&port, 1, "o1").await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(!placed.is_finished(), "not decided yet");
+                decide(&port, "order.rejected", "o1", "Paradex order rejected: X");
+                let error = placed.await.unwrap().unwrap_err();
+                assert_eq!(error.message, "Paradex order rejected: X");
+
+                let audited = audited_placements();
+                assert_eq!(audited.len(), 1, "{audited:?}");
+                assert_eq!(audited[0].0, ALGO_ORIGIN);
+                assert_eq!(audited[0].1["outcome"], "rejected", "{audited:?}");
+            })
+            .await;
+    }
+
     /// Codex r5 5, Claude r5 (#4417): a resident write goes through the marker the algo host
     /// gives the resident, so the real port reads the account's answer as the resident's. A
     /// pre-dispatch refusal (its pending limit) settles it `notSent` and its side is free at once;
@@ -3421,6 +3926,7 @@ mod tests {
                         Box::new(|_| {}),
                         Rc::new(Cell::new(false)),
                         resident_marker(&port),
+                        Some(resident_order_check(&port)),
                         Box::new(|_| {}),
                         Box::new(|| safe_cex_enforced_risk::host::maintainer::Connection {
                             connected: true,
@@ -3548,6 +4054,141 @@ mod tests {
                 assert!(!marked.contains(&6), "{marked:?}");
                 drop(held);
                 assert!(port.resident_commands.borrow().is_empty());
+            })
+            .await;
+    }
+
+    /// Loads an empty order list; every venue action opens a native order gap.
+    struct OrderGap;
+    impl safe_cex_engine::Venue for OrderGap {
+        type Pending = ();
+        fn start(&mut self, cx: &mut safe_cex_engine::Cx<'_, ()>) {
+            cx.store.set_orders(Vec::new());
+        }
+        fn on_open(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: safe_cex_engine::SocketId) {}
+        fn on_message(
+            &mut self,
+            _: &mut safe_cex_engine::Cx<'_, ()>,
+            _: safe_cex_engine::SocketId,
+            _: &str,
+        ) {
+        }
+        fn on_close(
+            &mut self,
+            _: &mut safe_cex_engine::Cx<'_, ()>,
+            _: safe_cex_engine::SocketId,
+            _: u16,
+        ) {
+        }
+        fn on_response(
+            &mut self,
+            _: &mut safe_cex_engine::Cx<'_, ()>,
+            _: (),
+            _: safe_cex_engine::Response<'_>,
+        ) {
+        }
+        fn on_request_failed(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: (), _: &str) {}
+        fn on_command(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: Command) {}
+        fn on_venue_action(
+            &mut self,
+            cx: &mut safe_cex_engine::Cx<'_, ()>,
+            _: CommandId,
+            _: safe_cex_engine::VenueAction,
+        ) {
+            cx.hold_order_coverage();
+        }
+        fn on_timer(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: safe_cex_engine::TimerId) {}
+        fn book(&self, _: &str) -> Option<&safe_cex_engine::book::Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &safe_cex_engine::book::Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    /// TEAL-935: the native read confirms the resident's view, then the actor opens an order gap
+    /// and the port applies it before the resident resumes. The gap moves no order revision, so
+    /// only a freshness generation can tell the confirmed view from the stale one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gap_after_the_native_confirmation_spoils_the_hold_release() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = crate::accounts::testing::account_on(
+                    OrderGap,
+                    ("A", "main", "bybit"),
+                    None,
+                    "fingerprint".into(),
+                    Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0))),
+                );
+                let port = Rc::new(test_port(&account));
+                let _client = account.handle.join(5, false).await.unwrap();
+                let current = port.read_engine(&account.handle).await.unwrap();
+                assert!(current.0.loaded.orders && !current.0.loaded.orders_stale);
+                port.apply(current, Vec::new(), false);
+                let mut check = resident_order_check(&port)();
+                assert!(
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(check.as_mut().poll(cx)))
+                        .await
+                        .is_pending(),
+                    "the native read is out"
+                );
+                assert!(account.handle.command(
+                    5,
+                    Command::Venue {
+                        command: 1,
+                        action: safe_cex_engine::VenueAction::CancelAccountOrders,
+                    },
+                ));
+                let gap = port.read_engine(&account.handle).await.unwrap();
+                assert!(gap.0.loaded.orders_stale);
+                port.apply(gap, Vec::new(), false);
+                assert!(
+                    !check.await,
+                    "a confirmation from before the gap cannot release a hold after it"
+                );
+            })
+            .await;
+    }
+
+    /// Review D2 (PR #4482): the native gap opens BEFORE the resident's confirmation read
+    /// starts, and the port has not yet projected it (it still shows a current list). The check
+    /// must fail, and a resident write planned on that projection must be refused unsent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn review_a_gap_the_projection_has_not_seen_blocks_release_and_writes() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = crate::accounts::testing::account_on(
+                    OrderGap,
+                    ("A", "main", "bybit"),
+                    None,
+                    "fingerprint".into(),
+                    Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0))),
+                );
+                let port = Rc::new(test_port(&account));
+                let _client = account.handle.join(5, false).await.unwrap();
+                let current = port.read_engine(&account.handle).await.unwrap();
+                assert!(current.0.loaded.orders && !current.0.loaded.orders_stale);
+                port.apply(current, Vec::new(), false);
+                assert!(account.handle.command(
+                    5,
+                    Command::Venue {
+                        command: 1,
+                        action: safe_cex_engine::VenueAction::CancelAccountOrders,
+                    },
+                ));
+                // The port still projects the pre-gap current list.
+                assert!(
+                    port.store
+                        .borrow()
+                        .loaded
+                        .is_some_and(|l| l.orders && !l.orders_stale)
+                );
+                assert!(
+                    !resident_order_check(&port)().await,
+                    "a hold was confirmed on a projection that predates the native gap"
+                );
+                let view = port.order_view.get();
+                assert!(!account.handle.confirms_order_view(view).await);
             })
             .await;
     }
@@ -3784,6 +4425,8 @@ mod tests {
                     next: Cell::new(0),
                     pending: RefCell::default(),
                     resident_commands: RefCell::default(),
+                    history_gaps: RefCell::default(),
+                    order_view: Cell::default(),
                     resident: Default::default(),
                     name: "main".into(),
                     who: crate::audit::Who {
@@ -3802,6 +4445,7 @@ mod tests {
                     tap: None,
                     dispatched_authorities: RefCell::default(),
                     own_orders: stop::OwnOrders::default(),
+                    decisions: Default::default(),
                 };
                 let place = |command| Command::PlaceOrders {
                     command,

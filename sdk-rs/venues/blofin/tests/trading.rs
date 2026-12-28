@@ -42,7 +42,7 @@ fn seed_attached_entry(h: &mut Harness, filled: u32) {
     } else {
         "partially_filled"
     };
-    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}","tpTriggerPrice":"65000","slTriggerPrice":"55000"}}]}}"#));
+    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}","tpTriggerPrice":"65000","slTriggerPrice":"55000","attachAlgoOrders":[{{"attachTpslId":"level-1","tpTriggerPrice":"65000","slTriggerPrice":"55000"}}]}}]}}"#));
     for path in [
         "orders-pending",
         "orders-tpsl-pending",
@@ -523,7 +523,7 @@ fn assert_dispatched_ambiguity_for<'a>(
                         "protective-create" => "stop_market",
                         _ => "conditional",
                     };
-                    let orders = serde_json::from_value(serde_json::json!([{"symbol":"BTCUSDT","type":kind,"side":"sell","amount":1,"price":55000,"triggerPrice":61000,"reduceOnly":operation != "algo-create"}])).unwrap();
+                    let orders = serde_json::from_value(serde_json::json!([{"symbol":"BTCUSDT","type":kind,"side":"sell","amount":1,"price":if kind == "stop_market" { 61000 } else { 55000 },"triggerPrice":61000,"reduceOnly":operation != "algo-create"}])).unwrap();
                     (
                         Command::PlaceOrders { command: 7, orders },
                         match operation {
@@ -940,8 +940,13 @@ fn already_gone_cancel_only_removes_correlated_identity() {
     h.collect();
     h.reply("cancel-batch-orders",r#"{"code":"1","data":[{"orderId":"12","code":"1000","msg":"Cancel failed as the order has been filled, triggered, canceled or does not exist"}]}"#);
     assert!(!done(&h));
-    assert!(h.e.store().order("12").is_none());
-    assert!(h.e.store().order("123").is_some());
+    // An order that opens stays until the read; its near-namesake is never touched.
+    use safe_cex_engine::model::OrderStatus;
+    assert_eq!(
+        h.e.store().order("12").unwrap().status,
+        OrderStatus::Canceling
+    );
+    assert_eq!(h.e.store().order("123").unwrap().status, OrderStatus::Open);
 }
 #[test]
 fn rejected_cancel_prevents_amend_replacement() {
@@ -982,9 +987,10 @@ fn a_refused_take_profit_edit_leaves_it_in_place() {
     h.collect();
     let r = h.take("amend-tpsl");
     let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    // The type is sent too since TEAL-1252: without it BloFin resets the leg to last.
     assert_eq!(
         body,
-        serde_json::json!({"instId":"BTC-USDT","tpslId":"91","newTpTriggerPrice":"66000"})
+        serde_json::json!({"instId":"BTC-USDT","tpslId":"91","newTpTriggerPrice":"66000","newTpTriggerPriceType":"index"})
     );
     h.respond(
         r,
@@ -3114,11 +3120,53 @@ fn a_partly_succeeded_cancel_envelope_stops_but_retains_applied_facts() {
             .as_ref()
             .is_none_or(|partial| partial.order_ids.is_empty())
     );
-    assert!(error.elements.as_ref().unwrap().iter().all(|row| matches!(
-        row.result,
-        safe_cex_engine::write_plan::ElementResult::Applied { .. }
-    )));
-    assert!(h.e.store().order("1000171264712").is_none());
+    // The gone one is not proven cancelled: it may have filled (TEAL-1262).
+    let applied: Vec<_> = error
+        .elements
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            matches!(
+                row.result,
+                safe_cex_engine::write_plan::ElementResult::Applied { .. }
+            )
+        })
+        .collect();
+    assert_eq!(applied, [false, true]);
+    // It stays listed until the order read answers (TEAL-1279).
+    assert_eq!(
+        h.e.store().order("1000171264712").unwrap().status,
+        safe_cex_engine::model::OrderStatus::Canceling
+    );
+}
+
+/// BloFin documents 1000 as an order already cancelled: without the ambiguous text it is
+/// the proof, and nothing is read (TEAL-1262).
+#[test]
+fn a_cancel_answered_already_cancelled_reads_nothing() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    seed_order(&mut h, "12", "");
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["12".into()],
+        }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-batch-orders",
+        r#"{"code":"1","data":[{"orderId":"12","code":"1000"}]}"#,
+    );
+    assert!(
+        h.actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. })))
+    );
+    assert!(!h.pending.iter().any(|r| r.url.contains("order-detail")));
 }
 
 /// AGT-46: reduce-only stop-market and stop-limit triggers were refused as an

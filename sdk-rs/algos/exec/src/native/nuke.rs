@@ -19,6 +19,7 @@ impl Adapter {
         let mut failures = Vec::new();
         let mut ids = Vec::new();
         let mut completed = 0;
+        let mut cancelled_by_id = 0;
         let mut closed = 0;
         let mut cancelled = 0;
         let mut swept = 0;
@@ -84,6 +85,19 @@ impl Adapter {
                         cancelled_symbols.push(target);
                     }
                     Err(error) => {
+                        // A cancel refused unsent (OKX while its order list is stale) still lets
+                        // the orders the store shows be cancelled by id before any close.
+                        // Counted apart from `completed`; an accepted cancel still drops the
+                        // refusal's whole-action `notSent`, since the nuke took effect.
+                        if error["outcome"] == "notSent" {
+                            match self.cancel_known_orders(&target).await {
+                                Ok(count) => cancelled_by_id += count,
+                                Err(fallback) => {
+                                    cancelled_by_id += applied_elements(&fallback);
+                                    failures.push(named(fallback, "cancel by id", &target))
+                                }
+                            }
+                        }
                         failures.push(named(error, "cancel", &target));
                         #[cfg(feature = "options")]
                         uncancelled.push(target);
@@ -113,6 +127,10 @@ impl Adapter {
             let fresh_read = self.cx.port.capabilities().fresh_positions;
             let mut skipped = Vec::new();
             let mut positions = self.open_closable();
+            // Closed from the answer of the read below, never from an out-of-date list.
+            let waiting: Vec<Value> = positions
+                .extract_if(.., |position| self.needs_list(position))
+                .collect();
             for attempt in 0..=NUKE_CLOSE_RETRIES {
                 let mut failed = Vec::new();
                 let close_attempted = !positions.is_empty();
@@ -126,7 +144,7 @@ impl Adapter {
                     let result = match protection::prepare_close(&position, None, &self.snapshot())
                     {
                         Err(message) => Err(json!({"message":message,"outcome":"notSent"})),
-                        Ok(order) => self.nuke_command("placeOrder", json!([order])).await,
+                        Ok(leg) => self.nuke_command("placeOrder", json!([leg.order])).await,
                     };
                     let failure = match result {
                         Ok(value) => {
@@ -166,7 +184,12 @@ impl Adapter {
                             json!({"message":"Nuke was interrupted when the account closed. Check your orders and positions before trying again.","outcome":"unknown","partialOrderIds":ids}),
                         );
                     }
-                    let read = self.read_fresh_positions().await;
+                    let unread = attempt == 0 && !waiting.is_empty();
+                    let read = if unread {
+                        self.fresh_read(super::close::READ_LIMIT_MS).await
+                    } else {
+                        self.read_fresh_positions().await
+                    };
                     let store_open = self.open_closable();
                     let open = match read {
                         Ok(answer) => {
@@ -181,6 +204,11 @@ impl Adapter {
                         Err(error) => {
                             close_failures = still_open_failures(failed, &store_open);
                             let cause = error["message"].as_str().unwrap_or("read failed");
+                            for position in waiting.iter().filter(|_| unread) {
+                                let symbol = position["symbol"].as_str().unwrap_or("unknown");
+                                let error = json!({"message":format!("not sent, {cause}"),"outcome":"notSent"});
+                                close_failures.push(named(error, "close", symbol));
+                            }
                             let named = describe_open(&store_open);
                             let left = if named.is_empty() {
                                 String::new()
@@ -248,7 +276,7 @@ impl Adapter {
                     break;
                 }
             }
-            if !fresh_read && self.snapshot()["loaded"]["positionsComplete"] != true {
+            if !fresh_read && !self.list_complete() {
                 failures.push(json!({"message": NUKE_NOT_CONFIRMED}));
             }
             failures.append(&mut close_failures);
@@ -335,7 +363,12 @@ impl Adapter {
                 .collect::<Vec<_>>()
                 .join(", ");
             error["message"] = json!(warned(format!(
-                "Nuke completed {completed} operation(s), {} failed: {}. Open orders: {}",
+                "Nuke completed {completed} operation(s){}, {} failed: {}. Open orders: {}",
+                if cancelled_by_id > 0 {
+                    format!(" and {cancelled_by_id} order cancel(s) by id")
+                } else {
+                    String::new()
+                },
                 failures.len(),
                 failures
                     .iter()
@@ -349,11 +382,12 @@ impl Adapter {
             error["failedLegs"] = json!(failures);
             error["acceptedCloseCount"] = json!(closed);
             error["cancelledSymbolCount"] = json!(cancelled);
+            error["cancelledByIdCount"] = json!(cancelled_by_id);
             error["stoppedChasers"] = stopped["stoppedChasers"].clone();
             error["stoppedTwaps"] = stopped["stoppedTwaps"].clone();
             if unknown {
                 error["outcome"] = json!("unknown");
-            } else if completed > 0
+            } else if (completed > 0 || cancelled_by_id > 0)
                 && let Some(object) = error.as_object_mut()
             {
                 object.remove("outcome");
@@ -488,14 +522,38 @@ impl Adapter {
         }
         cancels
     }
-    async fn nuke_command(&self, method: &str, args: Value) -> Result<Value, Value> {
+    /// Cancels by id the open orders the store shows for `target` (every symbol for an
+    /// account-wide target) and answers how many were accepted; nothing to cancel is no failure.
+    async fn cancel_known_orders(&self, target: &str) -> Result<usize, Value> {
+        let every = target == ACCOUNT_TARGET || target == "all symbols";
+        let store = self.snapshot();
+        let orders: Vec<Value> = rows(&store, "orders")
+            .iter()
+            .filter(|order| every || order["symbol"] == target)
+            .filter(|order| {
+                matches!(
+                    order["status"].as_str(),
+                    Some("open" | "creating" | "updating")
+                )
+            })
+            .map(|order| json!({"id": order["id"], "symbol": order["symbol"]}))
+            .collect();
+        if orders.is_empty() {
+            return Ok(0);
+        }
+        let count = orders.len();
+        self.nuke_command("cancelOrders", json!([orders]))
+            .await
+            .map(|_| count)
+    }
+    pub(super) async fn nuke_command(&self, method: &str, args: Value) -> Result<Value, Value> {
         let capabilities = self.cx.port.capabilities();
         let command = translate(method, &args, self.cx.port.next_command_id(), &capabilities)
             .map_err(|message| json!({"message":message,"outcome":"notSent"}))?;
         self.run_command(command).await
     }
     /// A read issued now. Malformed or old answers are errors: never confirmed flat.
-    async fn read_fresh_positions(&self) -> Result<FreshRead, Value> {
+    pub(super) async fn read_fresh_positions(&self) -> Result<FreshRead, Value> {
         let command = json!({"op":"readPositions","command":self.cx.port.next_command_id()});
         let command = decode_command(&command.to_string())
             .map_err(|error| json!({"message":error.to_string()}))?;
@@ -617,4 +675,11 @@ fn named(mut error: Value, phase: &str, symbol: &str) -> Value {
     error["symbol"] = json!(symbol);
     error["operation"] = json!(phase);
     error
+}
+
+/// How many of a partly failed batch's orders the venue proved accepted.
+fn applied_elements(error: &Value) -> usize {
+    error["elements"].as_array().map_or(0, |elements| {
+        elements.iter().filter(|e| e["status"] == "applied").count()
+    })
 }

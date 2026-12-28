@@ -236,7 +236,8 @@ fn a_dropped_row_the_venue_no_longer_has_ends_its_copy() {
         NOT_FOUND,
         6.0,
     );
-    let expected = terminals(&prepared(&mut control, 6.0), 7);
+    let out = prepared(&mut control, 6.0);
+    let expected = terminals(&support::gone_reads(&mut control, out, 6.0, "canceled"), 7);
     assert_eq!(expected, [Ok("[]".to_owned())]);
 
     let mut e = dropped(vec![limit("1")]);
@@ -247,7 +248,9 @@ fn a_dropped_row_the_venue_no_longer_has_ends_its_copy() {
         NOT_FOUND,
         6.0,
     );
-    assert_eq!(terminals(&prepared(&mut e, 6.0), 7), expected);
+    let out = prepared(&mut e, 6.0);
+    let out = support::gone_reads(&mut e, out, 6.0, "canceled");
+    assert_eq!(terminals(&out, 7), expected);
     assert!(e.store().lost_order("1").is_none());
     assert!(e.store().order("1").is_none());
 }

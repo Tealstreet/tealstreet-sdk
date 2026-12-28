@@ -57,7 +57,9 @@ const MULTI: &str = r#"{"positionMode":"long_short_mode","multiPosition":"true"}
 
 /// Logged in, every read answered with `rows`.
 fn started(mode: &str, rows: &[String]) -> Harness {
-    let mut h = Harness::new();
+    started_on(Harness::new(), mode, rows)
+}
+fn started_on(mut h: Harness, mode: &str, rows: &[String]) -> Harness {
     settings(&mut h, mode);
     h.open_private();
     for _ in 0..4 {
@@ -248,4 +250,106 @@ fn tick(h: &mut Harness) {
     h.handle(10_000.0, Event::TimerFired { timer });
     h.collect();
     assert!(h.pending.iter().any(|r| r.url.contains(POSITIONS)));
+}
+
+fn unlisted(id: &str, size: &str) -> String {
+    leg("long", size).replace("BTC-USDT", id)
+}
+fn names(h: &Harness) -> String {
+    h.e.store().positions_complete_except().join(",")
+}
+
+/// A position on a market the SDK does not list never completes the list, but the list says so by
+/// name and still speaks for every other market (TEAL-1258).
+#[test]
+fn a_push_repeating_a_named_position_keeps_the_rest_of_the_list_proven() {
+    let mut h = started(HEDGE, &[unlisted("NEW-USDT", "3")]);
+    assert_eq!(names(&h), "NEW-USDT");
+    assert!(h.e.store().positions_complete_for("BTCUSDT"), "flat");
+    // The first entry on a listed market, and a changed size on the one that is not.
+    for size in ["3", "5"] {
+        h.ws(&push(&[unlisted("NEW-USDT", size), leg("long", "1")]));
+        assert_eq!(names(&h), "NEW-USDT");
+        assert!(!complete(&h) && !asked(&h));
+        assert_eq!(sides(&h), ["BTCUSDT:long"]);
+    }
+    // A routine read of the same list never drops the proof on its way in.
+    tick(&mut h);
+    let rows = [unlisted("NEW-USDT", "5"), leg("long", "1")];
+    h.reply(POSITIONS, &list(&rows));
+    assert_eq!(names(&h), "NEW-USDT", "its balance half is still out");
+    h.reply(BALANCES, WALLET);
+    assert_eq!(names(&h), "NEW-USDT");
+}
+
+#[test]
+fn a_named_position_that_ends_or_a_new_one_waits_for_a_read() {
+    let held = [unlisted("NEW-USDT", "3")];
+    for (rows, after) in [
+        (vec![], ""),
+        (vec![unlisted("NEW-USDT", "0")], ""),
+        (
+            vec![unlisted("NEW-USDT", "3"), unlisted("ODD-USDT", "1")],
+            "NEW-USDT,ODD-USDT",
+        ),
+    ] {
+        let mut h = started(HEDGE, &held);
+        h.ws(&push(&rows));
+        assert!(!complete(&h), "a push never completes the list");
+        assert_eq!(names(&h), "", "nor renames what it misses");
+        assert!(asked(&h), "a read is asked at once");
+        answer(&mut h, &rows);
+        assert_eq!(names(&h), after);
+        assert_eq!(complete(&h), after.is_empty());
+    }
+}
+
+/// The push advances the balance too, so the read it asks for must be the newer of the two.
+#[test]
+fn the_read_a_push_asks_for_also_sets_the_balance() {
+    let mut h = started(HEDGE, &[leg("long", "2")]);
+    h.ws(&push(&[]));
+    h.reply(POSITIONS, &list(&[]));
+    h.reply(BALANCES, &WALLET.replace("1000", "900"));
+    assert!(complete(&h));
+    assert_eq!(h.e.store().balance().total, 900.0);
+}
+
+/// A market listed after the list was read is unknown until a newer list covers it (TEAL-1258).
+/// BloFin reads its catalogue again only while a row of it could not be read.
+#[test]
+fn a_push_after_its_market_is_listed_proves_nothing() {
+    let catalogue = |id: &str, size: &str| {
+        let mut both: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
+        let mut row = both["data"][0].clone();
+        row["instId"] = id.into();
+        row["contractValue"] = size.into();
+        both["data"].as_array_mut().unwrap().push(row);
+        both.to_string()
+    };
+    let h = Harness::with_instruments(&catalogue("BAD-USDT", "bad"));
+    let (retry, at) = h
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if (750.0..=1000.0).contains(at_ms) => {
+                Some((*timer, *at_ms))
+            }
+            _ => None,
+        })
+        .expect("a partial catalogue is read again");
+    let mut h = started_on(h, HEDGE, &[unlisted("NEW-USDT", "3")]);
+    assert_eq!(names(&h), "NEW-USDT");
+    h.handle(at, Event::TimerFired { timer: retry });
+    h.collect();
+    h.reply("instruments", &catalogue("NEW-USDT", "0.001"));
+    let new = h.e.store().market_by_id("NEW-USDT").expect("listed");
+    let new = new.symbol.clone();
+    let flat = |h: &Harness| h.e.store().positions_complete_for(&new);
+    assert!(!flat(&h));
+    h.ws(&push(&[]));
+    assert!(!flat(&h), "a push leaving it out");
+    tick(&mut h);
+    answer(&mut h, &[]);
+    assert!(flat(&h), "a newer read");
 }

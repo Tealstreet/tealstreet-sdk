@@ -15,6 +15,24 @@ numbers refuse the command before a write. For entry brackets, use
 `stop PRICE` and `tp PRICE` use the price forms below; `sl=PRICE` and
 `tp=PRICE` are refused with a hint.
 
+## Numbers
+
+Every number you type, whether a size, price, offset, percentage, trigger, leverage,
+slice count or other setting, is read **in full or refused**. Nothing is sent from a
+number the CLI could only partly read.
+
+| You type                                | Result                                                                |
+| --------------------------------------- | --------------------------------------------------------------------- |
+| `1000`, `0.5`                           | Read as typed. A dot is the only decimal mark                         |
+| `1,000,000`, `1,234.56`                 | Read as 1000000 and 1234.56: the commas can only be grouping          |
+| `87,500`                                | Refused: `87,500 is unclear: type 87500 or 87.500`                    |
+| `1,5`, `0,5`                            | Refused: `Type 1.5 instead of 1,5`                                    |
+| `1.234,5`                               | Refused: `Type 1234.5 instead of 1.234,5`                             |
+| `0.5abc`, `1.2.3`, `1e5`, `0x10`        | Refused: not a plain number                                           |
+
+The same rules apply in the terminal, in the web app's CLI tab, and to numbers held in
+[variables](./aliases-and-vars.md).
+
 ## Size
 
 | Form     | Meaning                                                |
@@ -79,11 +97,14 @@ A `reduce`-only market close is the one exception to the last row: a residual
 position smaller than one lot step keeps its raw size, so dust can still be
 closed rather than becoming uncloseable.
 
-Two rules follow from the venue rather than from your input:
+Three rules follow from the venue rather than from your input:
 
 - **Hyperliquid spot sizes round DOWN**, not to nearest, so a buy can never ask
   for more base than the wallet holds. Perps on the same connection still round
   to nearest.
+- **On MEXC, an order that closes rounds DOWN to whole contracts.** This covers
+  `close`, `reduce` and a stop with a size, in dollars or percent. Opening orders
+  still round to nearest.
 - **On nine venues a `reduce`-only order is shrunk** against the reduce-only
   orders already resting ahead of it, which they would otherwise reject:
   bitunix, weex, mexc, bitget, bitrue, woo, hyperliquid, grvt and coinbase.
@@ -115,7 +136,7 @@ Source: `TradingBaseCommand.ts`, `BaseBuySellCommand.ts`.
 ### `tokenLooksLikeNonSymbol` filter
 
 Tokens that already parse as size or percent (`$100`, `100$`, `50%`) are
-**filtered out** of fuzzy symbol matching before the parser ever tries to
+**filtered out** of symbol resolution before the parser ever tries to
 resolve a market. This stops `1000$` from being absorbed when an exchange
 happens to have a base symbol of `"1000"` (some Binance memecoin pairs).
 

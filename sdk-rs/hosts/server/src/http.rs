@@ -1113,6 +1113,39 @@ async fn trusted_interruption(
 /// Flowstack's sockets may take one in this many of the box's connections.
 const FLOWSTACK_CONNECTION_SHARE: usize = 8;
 
+fn flowstack_share_full() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Too many Flowstack connections",
+    )
+        .into_response()
+}
+
+/// A browser cannot read a 401 on an upgrade, so this opens the socket only to close it with the
+/// reason. It never becomes a session, and while it lasts it counts as a Flowstack connection.
+fn refuse_flowstack(app: Arc<App>, upgrade: WebSocketUpgrade) -> Response {
+    let Ok(share) = app.registry.open_flowstack_socket(
+        crate::auth::FLOWSTACK_USER_PREFIX,
+        app.config.max_connections / FLOWSTACK_CONNECTION_SHARE,
+    ) else {
+        return flowstack_share_full();
+    };
+    upgrade.on_upgrade(move |mut socket| async move {
+        app.metrics.connections.fetch_add(1, Ordering::Relaxed);
+        let _ = tokio::time::timeout(
+            SEND_TIMEOUT,
+            socket.send(Message::Close(Some(CloseFrame {
+                code: 1008,
+                reason: crate::auth::TOKEN_REFUSED.into(),
+            }))),
+        )
+        .await;
+        drop(socket);
+        app.metrics.connections.fetch_sub(1, Ordering::Relaxed);
+        drop(share);
+    })
+}
+
 async fn upgrade(
     State(app): State<Arc<App>>,
     axum::Extension(access): axum::Extension<Arc<crate::access::Verifier>>,
@@ -1135,6 +1168,10 @@ async fn upgrade(
         Some(token) => {
             // A resume re-verifies here too: an expired token never takes a session back.
             let Some(verified) = app.verifier.verify(&token, now_ms()) else {
+                // Tealstreet's own clients read an open socket as signed in, so theirs stays a 401.
+                if crate::auth::names_flowstack(&token) {
+                    return refuse_flowstack(app, upgrade);
+                }
                 return (
                     StatusCode::UNAUTHORIZED,
                     "Valid Tealstreet proxy token required",
@@ -1165,11 +1202,7 @@ async fn upgrade(
         identity.user.as_deref().unwrap_or_default(),
         app.config.max_connections / FLOWSTACK_CONNECTION_SHARE,
     ) else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Too many Flowstack connections",
-        )
-            .into_response();
+        return flowstack_share_full();
     };
     let pending_socket = match identity
         .user
@@ -1281,7 +1314,7 @@ async fn serve(
     let mut loaded = session.take_loaded();
     let mut dropped = session.take_dropped();
     let mut verified = session.take_verified();
-    session.open().await;
+    let mut refused = session.open().await;
     let taken_over = session.taken_over();
     let mut closing = app.closing.subscribe();
     let mut drain = app.registry.watch_drain();
@@ -1315,6 +1348,10 @@ async fn serve(
             && let Some(moved) = session.drain_close()
         {
             move_away(&mut sink, &mut outgoing, moved).await;
+            break;
+        }
+        if let Some(refusal) = refused.take() {
+            send(&mut sink, close(refusal.code(), refusal.reason())).await;
             break;
         }
         tokio::select! {
@@ -1405,7 +1442,11 @@ mod tests {
 
     /// Serves `registry` through `router()` with unsigned tokens; call in a `LocalSet`.
     async fn serve_unsigned(registry: Arc<crate::accounts::Registry>) -> SocketAddr {
-        let app = Arc::new(App {
+        listen(router(unsigned_app(registry))).await
+    }
+
+    fn unsigned_app(registry: Arc<crate::accounts::Registry>) -> Arc<App> {
+        Arc::new(App {
             registry,
             metrics: Arc::default(),
             verifier: Arc::new(Verifier::unsigned()),
@@ -1428,10 +1469,12 @@ mod tests {
             started: Instant::now(),
             public_per_ip: Default::default(),
             closing: tokio::sync::watch::channel(false).0,
-        });
+        })
+    }
+
+    async fn listen(router: Router) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let router = router(app);
         tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -1441,6 +1484,40 @@ mod tests {
             .unwrap();
         });
         address
+    }
+
+    /// The upgrade accepted the token, which ended before the socket was served.
+    #[tokio::test]
+    async fn a_token_that_ended_while_opening_closes_the_socket_at_once() {
+        use tokio_tungstenite::tungstenite::Message as ClientMessage;
+        let app = unsigned_app(crate::accounts::tests::registry());
+        let address = listen(Router::new().route(
+            "/account",
+            get(move |upgrade: WebSocketUpgrade| async move {
+                let identity = Identity {
+                    user: Some("u".into()),
+                    chat_handle: None,
+                    token: Some(("ended".into(), now_ms())),
+                    resume_from: Some("r1".into()),
+                    resumable: true,
+                    builder_fee_exempt: false,
+                    blofin_broker_id: None,
+                };
+                upgrade.on_upgrade(move |socket| serve(app, identity, socket, None))
+            }),
+        ))
+        .await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/account"))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("closed at once, not after the token's grace");
+        let Some(Ok(ClientMessage::Close(Some(frame)))) = first else {
+            panic!("no session frame goes first: {first:?}");
+        };
+        assert_eq!(u16::from(frame.code), 1008);
+        assert_eq!(frame.reason.as_str(), crate::auth::TOKEN_EXPIRED);
     }
 
     /// A registered device's socket hears an algo error live and answers the

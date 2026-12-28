@@ -152,6 +152,33 @@ fn side_flip_zero_and_old_event_cannot_resurrect_a_closed_position() {
     assert!(e.store().positions().is_empty());
 }
 #[test]
+fn streamed_position_leverage_keeps_two_decimals() {
+    // PARITY-EXCEPTION: TS backpack.ws-private.ts:316-318 rounds to a whole number (TEAL-1251).
+    let (mut e, socket) = ready();
+    e.handle(1000.0, Event::WsOpened { socket });
+    seed_requests(&mut e, 1000.0);
+    for (at, (fraction, leverage)) in [
+        ("0.4", 2.5),
+        ("0.08", 12.5),
+        ("0.3333", 3.0),
+        ("0.1", 10.0),
+        ("1", 1.0),
+        ("0", 1.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let event = LONG
+            .replace(r#""f":"0.1""#, &format!(r#""f":"{fraction}""#))
+            .replace("2000000", &(2_000_000 + at).to_string());
+        ws(&mut e, socket, "account.positionUpdate", &event);
+        let position = &e.store().positions()[0];
+        assert_eq!(position.leverage, leverage, "position at {fraction}");
+        let setting = e.store().setting("SOL_USDC_PERP").unwrap();
+        assert_eq!(setting.leverage, leverage, "setting at {fraction}");
+    }
+}
+#[test]
 fn late_and_failed_snapshots_preserve_stream_state() {
     let (mut e, socket) = ready();
     e.handle(1000.0, Event::WsOpened { socket });
@@ -605,6 +632,7 @@ fn rows_on_hidden_or_unlisted_markets_are_skipped_and_the_snapshot_commits() {
         );
         assert_eq!(e.store().positions().len(), 1);
         assert_eq!(e.store().positions()[0].symbol, SYMBOL);
+        assert_eq!(e.store().positions_complete_except().join(","), symbol);
         assert_eq!(e.store().orders().len(), 1);
         assert_eq!(e.store().orders()[0].id, "123");
         assert_eq!(e.store().balance().total, 1005.0);
@@ -1402,44 +1430,58 @@ fn snapshot_exhaustion_keeps_writes_and_recurring_account_continuation() {
 #[test]
 fn a_refused_key_ends_the_start_with_the_reason() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let mut e = configured_account(safe_cex_venue_backpack::Options {
-        identity: None,
-        read_identity: None,
-        read_credentials_status: None,
-        read_credentials: None,
-        public_data_only: false,
-        key: Some("test-public-key".into()),
-        secret: Some(STANDARD.encode([7u8; 32])),
-        recv_window: None,
-    });
-    e.start(1000.0);
-    let r = seed_requests(&mut e, 1000.0).pop().unwrap();
-    reply(&mut e, &r, 200, MARKETS);
-    let mut failed = 0;
-    for action in safe_cex_engine::test_support::prepared_actions(&mut e, 1000.0) {
-        if let safe_cex_engine::Action::Http(r) = action
-            && r.url.ends_with("/account")
-        {
-            reply(
-                &mut e,
-                &r,
-                401,
-                r#"{"code":"UNAUTHORIZED","message":"bad key"}"#,
-            );
-            failed += safe_cex_engine::test_support::prepared_actions(&mut e, 1000.0)
-                .into_iter()
-                .filter(|a| {
-                    matches!(
-                        a,
-                        safe_cex_engine::Action::Notice(
-                            safe_cex_engine::Notice::StartupFailed { .. }
-                        )
-                    )
-                })
-                .count();
+    for (body, reason) in [
+        (
+            r#"{"code":"UNAUTHORIZED","message":"bad key"}"#,
+            "bad key, code UNAUTHORIZED",
+        ),
+        (
+            r#"{"code":"UNAUTHORIZED","message":"bad key","detail":"made-up detail"}"#,
+            "bad key, code UNAUTHORIZED",
+        ),
+        (
+            "Access denied for https://example.test/account?made=up",
+            "Access denied for https://example.test/account?[redacted]",
+        ),
+    ] {
+        let mut e = configured_account(safe_cex_venue_backpack::Options {
+            identity: None,
+            read_identity: None,
+            read_credentials_status: None,
+            read_credentials: None,
+            public_data_only: false,
+            key: Some("test-public-key".into()),
+            secret: Some(STANDARD.encode([7u8; 32])),
+            recv_window: None,
+        });
+        e.start(1000.0);
+        let r = seed_requests(&mut e, 1000.0).pop().unwrap();
+        reply(&mut e, &r, 200, MARKETS);
+        let mut failed = Vec::new();
+        for action in safe_cex_engine::test_support::prepared_actions(&mut e, 1000.0) {
+            if let safe_cex_engine::Action::Http(r) = action
+                && r.url.ends_with("/account")
+            {
+                reply(&mut e, &r, 401, body);
+                failed.extend(
+                    safe_cex_engine::test_support::prepared_actions(&mut e, 1000.0)
+                        .into_iter()
+                        .filter_map(|a| match a {
+                            safe_cex_engine::Action::Notice(
+                                safe_cex_engine::Notice::StartupFailed { error, .. },
+                            ) => Some(error),
+                            _ => None,
+                        }),
+                );
+            }
         }
+        assert_eq!(failed.len(), 1, "{body}");
+        assert_eq!(
+            failed[0].message,
+            format!("Backpack refused the API key ({reason})")
+        );
+        assert_eq!(failed[0].venue_message.as_deref(), Some(reason));
     }
-    assert_eq!(failed, 1);
 }
 
 #[test]
@@ -1494,6 +1536,7 @@ fn native_expiry_reasons_reach_the_host_as_closed_refusal_causes() {
         if let Some(cause) = cause {
             assert_eq!(causes.len(), 1);
             assert!(causes[0].contains(&("causeCode", cause.into())));
+            assert!(causes[0].contains(&("orderId", "123".into())));
         } else {
             assert!(causes.is_empty());
         }
@@ -1673,4 +1716,13 @@ fn a_repair_that_only_waits_leaves_a_causal_ask_answered() {
     reply(&mut e, &read, 200, &rows);
     assert!(e.store().order("124").is_some());
     assert!(covered(&mut e));
+}
+
+/// TEAL-1258: the list says which symbol it misses, and that nothing else is missing.
+#[test]
+fn an_unreadable_row_of_a_listed_market_leaves_the_list_plainly_incomplete() {
+    let positions = POSITIONS.replace("\"netQuantity\":\"5\"", "\"netQuantity\":\"bad\"");
+    let (e, _, _, _) = ready_catalogue(MARKETS, &positions, "[]");
+    assert!(e.store().loaded().positions && !e.store().positions_complete());
+    assert_eq!(e.store().positions_complete_except().join(","), "");
 }

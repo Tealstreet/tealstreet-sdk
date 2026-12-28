@@ -137,7 +137,10 @@ on any re-sign. It uses the release time and current receipts, with no I/O, so a
 reference that moved or aged after admission still refuses `notSent`.
 
 A reply with a successful `cancelResult` and no accepted replacement says the
-order was cancelled, and is Unknown. Every other non-gateway refusal of the whole
+order was cancelled, and is Unknown. That statement stays when the order's TP/SL also
+became unconfirmed, as when the stream drops its row before the reply; the TP/SL warning
+is added to it (FG0/FFZ). `cancelMsg`/`replaceMsg` are kept as the venue's reason. BingX's
+limit on open orders is not checked first, so it can still cost the original. Every other non-gateway refusal of the whole
 request says the order may have been cancelled. It is also Unknown, so the orders
 are re-read, even when the code table lists the code as a definite refusal.
 Gateway codes (100xxx), stale timestamps and missing-order replies precede the
@@ -164,6 +167,50 @@ of the entry lots (`bingx.exchange.ts:1567-1595`). Failure text counts accepted
 entry lots from the journal: accepted children never confirm a refused entry,
 and an accepted subset is described as a partially placed entry.
 
+## Position mode (TEAL-1164)
+
+`Store::hedged` is false until the mode is read, so it alone never means one-way.
+`Trading::needs_mode` is the one test before a write picks a side or `reduceOnly`:
+orders, leverage and price moves with an unread or refused mode first sign one
+`GET /openApi/swap/v1/positionSide/dual` in their own preflight. A failed answer refuses
+the command `notSent`. Commands share that read: those that need the mode while it is in
+flight wait on it, then all run in order or are all refused `notSent`. If the reading
+command ends without an answer, the next waiting one reads. The account's own reads and a
+leverage re-read are separate requests.
+
+A blank answer names no mode and never changes the stored one. With no trusted mode it is
+read once more; a second blank settles on the stored mode, one-way if there is none, and
+logs `setting.caution` once. BingX refuses a write whose side doesn't fit its mode, so a wrong
+one opens nothing. The account's own read does the same and loads positions meanwhile.
+
+A read that a completed `SetPositionMode` overtook is ignored: the write's mode is newer.
+One that a refusal overtook proves nothing, so its commands are refused `notSent`.
+
+A price move also reads it when its order's `positionSide` contradicts the stored mode,
+and is refused if they still disagree, since a wrong side would lose a stop after its
+cancel. Cancels, size changes and margin type never wait.
+
+BingX takes API orders on a non-crypto contract (`<NAME>USD-USDT`) only in hedge mode, and
+the user may have just switched on BingX's site. An order, close or price move there with a
+saved one-way mode therefore reads the mode once and is refused only on that fresh answer,
+before anything is cancelled: `amend` runs placement's own market check
+(`position_mode::takes_orders`) ahead of every price move.
+Leverage has no such local refusal: BingX's own refusal re-reads the mode, as below.
+
+A 109400 starting "In the Hedge mode," or "In the One-way mode," or any refusal saying a
+"non-crypto symbol with one-way mode" isn't supported, proves the stored mode
+wrong, so it is unknown until read again; in a frame-fed engine that outlasts source
+frames repeating it. The refused write set nothing. Leverage sent as `BOTH` then
+re-reads the mode in the same Plan and repeats once if it is hedged; otherwise BingX's
+refusal stands. An order is never resent: the next one reads the mode first. The account
+also reads the mode again at once and keeps refreshing positions meanwhile, so a close can
+still read its position fresh.
+
+A private reconnect does not re-read the mode, because its answer always starts another
+positions read as well. As in the TypeScript exchange, a mode changed elsewhere while the
+socket was down stays stored until a position row, a position update or a refused write
+contradicts it. A write sent before then is refused by BingX, never put on the wrong side.
+
 ## Entry-cancel TP/SL cascade (TEAL-179)
 
 Attached SL and TP are standalone TRIGGER_MARKET orders, so cancelling only the
@@ -175,8 +222,10 @@ cascade").
 **The link.** A single-lot bracket shares one client ID stem: `tslk` and 32
 lowercase hex characters. The entry's `clientOrderId` adds `e` and a mark naming
 the legs it was placed with (`b` both, `s` stop-loss, `t` take-profit); each leg's
-adds `s` or `t`. Generated plain IDs are 24 characters, so none has this shape,
-and a caller client ID starting with `tslk` is refused before any write.
+adds `s` or `t`. A caller client ID starting with `tslk` and 32 hex digits is
+refused before any write, whatever follows. The prefix alone reserves nothing: a
+plain `ts` ID starts with `tslk` by chance once in 961 mints (TEAL-1272), and it is
+at most 23 characters, so none has the full shape.
 
 BingX documents `clientOrderId` for LIMIT and MARKET orders only (Place Order),
 so a TRIGGER_MARKET leg never answers to its link. TEALSTREET-NEXT-ET2: reading
@@ -361,25 +410,37 @@ a re-registration or a reload starts a new engine with none, so cancelling an
 entry placed before it could only name its legs (TEALSTREET-NEXT-F5X).
 The engine now also exports its links as restart state
 (`Engine::export_restart_state`, `safe_cex_engine::restart_state`) sealed for an
-account scope the host chooses. The web page engine keeps it in the tab's
-sessionStorage under `bingx:` and a SHA-256 of the environment and API key (never the key) and
-gives it to the next page engine for that account
-(`packages/safe-cex/src/exchanges/rust/restartState.ts`). It is saved after
-every order write and every source frame the page engine applies, since a
-reload runs no dispose, and an engine that exports nothing removes it. Restored links go
+account scope the host chooses. The web page engine keeps it in the browser's
+localStorage under `bingx:` and a SHA-256 of the environment and API key (never the key)
+(`packages/safe-cex/src/exchanges/rust/restartState.ts`), so it outlives a reload, a
+closed tab and a closed browser. It is saved before, as and after every order write goes
+out and with every source frame the page engine applies, since a reload runs no dispose.
+An engine that died exports nothing and leaves the last record. Restored links go
 through the handoff import above, so a leg is still cancelled only by the exact
 order ID it was placed with, after the checks of step 3. The ruling stands:
 legs are never matched by price, size or order-ID adjacency.
 
+- **One record, several tabs** (`src/trading/cascade/shared_links.rs`). A tab merges the
+  stored record in before it writes, per bracket. Output is sorted, so tabs that know the
+  same links write the same bytes and stop. A leg that settles, or becomes pending, wins by
+  its revision; a tie stays pending.
 - **One account.** A record sealed for another scope is refused before any of
-  it is read; the host drops a record the engine refuses.
+  it is read; the host drops a record it or the engine cannot read, says so once and starts a fresh one,
+  but leaves a newer build's.
 - **Fail closed.** Another version, malformed JSON, links outside the 768-row
   bounds or an invalid link applies nothing, and the account behaves as before.
-- **Bounded.** Besides those bounds, once the store's orders are loaded an
-  order this engine saw open and the store now shows closed or cancelled (or no
-  longer holds even a lost copy of) leaves the record, and a closed linked entry
-  takes its whole bracket (legs, pending placements, scopes, proofs). An entry
-  not yet seen open, omitted from a snapshot, or mid-create, -amend or -cancel stays.
+- **Removed only when closed.** A bracket leaves once its entry and every leg the entry
+  names are known filled or cancelled, with no leg placement pending. An order is known
+  closed by its own terminal status, or by its absence from a complete, current account
+  order list requested after a frame that found this engine knowing the order. No timer
+  removes one.
+- **Removed stays removed.** A removal is kept as a mark (the 1,024 newest), so an older
+  tab writing later cannot bring the bracket back.
+- **Full.** Past 768 rows (256 full brackets) closed brackets go first, then the oldest.
+  Dropping one not known closed is counted in `droppedOpen` below.
+- **Account removed.** `forgetRestartState(exchange, key, testnet)` empties the record and
+  leaves a dated marker, so an engine still running for the account cannot write it back.
+  Records of accounts not used for 30 days are dropped when any account's is next read.
 - **Pending legs stay pending.** A leg placement never confirmed still names its
   leg "may still be open" after the restart instead of settling on an empty read.
 - **Lost pending evidence keeps nothing.** A session whose pending-placement
@@ -389,13 +450,19 @@ legs are never matched by price, size or order-ID adjacency.
   engine starts without it, as every restarted engine did before.
 
 Each new page engine logs `bingx bracket links on restart: restored | none | refused |
-unavailable`, so an "order IDs aren’t known here" warning shows whether this tab had a
-record (TEALSTREET-NEXT-F5X recurred on 2026-12-16 with `none`: its ladder was placed
-before restart links shipped). Residuals: the tab's sessionStorage does not reach a new tab or another device,
+unavailable`, and a failed order cancel carries the same on its error and Sentry report,
+since the log scrolls out of a busy page's breadcrumbs: tags `bracket_links_restore` and
+`bracket_links_refusal` (`account`, `version`, `malformed`, `tooLarge` or `lostEvidence`),
+and extra `bracketLinks` with the legs `restored`, the legs `held` now, the brackets
+`droppedOpen` for room and `engineAgeSeconds`. Leg counts are of known exact order IDs; no IDs. So an "order IDs
+aren’t known here" warning shows whether this browser had a record (TEALSTREET-NEXT-F5X
+recurred on 2026-12-16 with `none`: its ladder was placed before restart links shipped).
+Residuals: localStorage has no lock, so of two tabs writing at the same instant one is
+overwritten until its next frame or order write; links do not reach another browser or device,
 which still name their legs; a hosted (DELEGATED) engine keeps its own links in
 memory and is unaffected. Live check: not yet run, for want of a team BingX key;
 `tests/trading/entry_cancel_cascade.rs` covers a bracket placed before a restart,
-a closed entry, a stale restored leg, a pending leg, lost pending evidence,
+closed brackets, two tabs, a late old tab, a stale restored leg, a pending leg, lost pending evidence,
 another account's record and corrupt records.
 
 ## Attachment omissions during amendment (EYJ, F06, DZG)
@@ -433,8 +500,8 @@ never cancelled.
 A second residual (accepted, maintainer ruling 5): an unfilled entry whose rows have
 never carried its client ID, which another client already cancelled at BingX
 without cascading (the BingX UI or a pre-change build). Cancelling the stale row
-gets 80016/109421 with no row to read the link from, so the command succeeds and
-does not name the legs. The other client's cancel left them open, as it would
+gets 80016/109421 with no row to read the link from, so a command whose entry proves
+cancelled succeeds and does not name the legs. The other client's cancel left them open, as it would
 without this change. Warning on every already-gone ID-less cancel, or reading
 each one back serially, was tried and dropped: both change ordinary cancels.
 
@@ -475,8 +542,10 @@ is a decimal ID, and an optional numeric status is restricted to 100–599. No
 other fields, request URLs, bodies or native error text enter this event.
 
 An ordinary cancel answered `109400` with exactly `order not exist`, or `109421`,
-uses the same satisfied-cancel path as `80016`: the command completes, but its
-symbols remain fenced until a fresh primary-key order snapshot reconciles them.
+is handled as `80016`: the order is not open, and its own status
+(`GET /openApi/swap/v2/trade/order`) decides how the command ends (TEAL-1262, "A cancel that finds its order already gone" in `sdk-rs/README.md`). A linked entry's
+read-back above serves as that read. Its symbols remain fenced until a fresh primary-key
+order snapshot reconciles them.
 Edits and protective cancels require their existing cancellation proof; a missing
 order reply never authorizes a replacement. Generic `109400`
 parameter and timestamp refusals keep their existing classifications.
@@ -579,3 +648,10 @@ See [protective edits](../../../../docs/plans/callers/bingx-protective-edits.md)
 for the native classes, proof requirements and frame-state version contract.
 The genuine <=5 s per-source proof is intentionally stricter than legacy TS,
 which optionally checked Store Mark without a receipt-age gate.
+
+## Hedge leg on order rows (TEAL-487)
+
+BingX takes no `reduceOnly` in hedge mode. Every swap order row therefore carries BingX's own
+`positionSide` / `ps` as `Order.positionSide`: `LONG` or `SHORT` only, else unset. A stream row
+that omits the field keeps the leg an earlier row of the same order named. Contract and
+frame bits: `sdk-rs/venues/binance/README.md` "Hedge leg on order rows".

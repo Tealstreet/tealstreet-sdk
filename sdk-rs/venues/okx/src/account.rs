@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 pub const PRIVATE: usize = 1;
 const CONFIG_POLL_MS: f64 = 30_000.0;
-const ORDER_KINDS: [&str; 5] = ["", "oco", "conditional", "trigger", "move_order_stop"];
+pub(crate) const ORDER_KINDS: [&str; 5] = ["", "oco", "conditional", "trigger", "move_order_stop"];
 const SKIP_LOG_LIMIT: usize = 4_096;
 /// Store-id suffixes one native order row may expand into.
 const ORDER_SUFFIXES: [&str; 4] = ["", "_sl", "_tp", "_tsl"];
@@ -64,17 +64,21 @@ fn reserve_leverage(value: &str) -> f64 {
 /// What a list row that failed to decode still says about its identity.
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
-struct RowIdentity {
+pub(crate) struct RowIdentity {
     #[serde(deserialize_with = "lenient")]
-    inst_id: String,
+    pub(crate) inst_id: String,
     #[serde(deserialize_with = "lenient")]
     inst_type: String,
     #[serde(deserialize_with = "lenient")]
-    ord_id: String,
+    pub(crate) ord_id: String,
     #[serde(deserialize_with = "lenient")]
-    algo_id: String,
+    pub(crate) algo_id: String,
     #[serde(deserialize_with = "lenient")]
-    state: String,
+    pub(crate) state: String,
+    #[serde(deserialize_with = "lenient")]
+    pub(crate) ord_type: String,
+    #[serde(deserialize_with = "lenient")]
+    pub(crate) td_mode: String,
 }
 
 /// A string field, or empty when it holds anything else; one bad field keeps the rest.
@@ -94,7 +98,7 @@ fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 
 /// `after` pages by the id its endpoint lists: a triggered order on orders-pending
 /// also carries its parent algoId, which is not a position in that list.
-fn page_cursor<'a>(kind: usize, ord_id: &'a str, algo_id: &'a str) -> &'a str {
+pub(crate) fn page_cursor<'a>(kind: usize, ord_id: &'a str, algo_id: &'a str) -> &'a str {
     if kind == 0 || algo_id.is_empty() {
         ord_id
     } else {
@@ -102,7 +106,7 @@ fn page_cursor<'a>(kind: usize, ord_id: &'a str, algo_id: &'a str) -> &'a str {
     }
 }
 
-fn terminal_state(state: &str) -> bool {
+pub(crate) fn terminal_state(state: &str) -> bool {
     matches!(
         state,
         "filled" | "canceled" | "mmp_canceled" | "order_failed" | "partially_failed" | "effective"
@@ -133,6 +137,11 @@ pub enum Request {
         symbol: String,
         inst_id: String,
         version: u64,
+    },
+    SpotBalance {
+        context: Option<Context>,
+        rows: Option<crate::spot::BalanceRows>,
+        invalid: bool,
     },
     Balance {
         /// This physical page's Background Read, set once admitted.
@@ -180,6 +189,7 @@ impl Request {
     pub(crate) fn page_context(&self) -> Option<&Context> {
         match self {
             Self::Balance { context, .. }
+            | Self::SpotBalance { context, .. }
             | Self::Positions { context, .. }
             | Self::Orders { context, .. } => context.as_ref(),
             Self::Config { .. } | Self::Leverage { .. } | Self::LeverageRefresh { .. } => None,
@@ -191,6 +201,7 @@ impl Request {
     fn delivered(&self, cx: &Cx<'_, Pending>) -> bool {
         match self {
             Self::Balance { context, .. }
+            | Self::SpotBalance { context, .. }
             | Self::Positions { context, .. }
             | Self::Orders { context, .. } => context
                 .as_ref()
@@ -201,6 +212,7 @@ impl Request {
 
     fn with_context(mut self, admitted: Context) -> Self {
         if let Self::Balance { context, .. }
+        | Self::SpotBalance { context, .. }
         | Self::Positions { context, .. }
         | Self::Orders { context, .. } = &mut self
         {
@@ -225,8 +237,16 @@ pub struct RiskValues {
     native_imr: f64,
     native_upl: f64,
 }
+/// The pages so far of one push that lists every position of an instrument type.
+struct PositionPages {
+    inst_type: String,
+    next: u64,
+    named: HashSet<String>,
+}
 struct Join {
     generation: u64,
+    /// `positions_heard` when the read was asked for.
+    positions_heard: u64,
     /// Owned rows on a market the catalogue does not list.
     unlisted: Vec<String>,
     positions: Option<SnapshotBuilder<String, (Position, RiskValues)>>,
@@ -290,10 +310,23 @@ pub struct AccountState {
     /// Symbols of this census's rejected rows that could be an uncertain write:
     /// no stored copy proves them older. Empty text: the row names no market.
     census_unproven: Vec<String>,
+    /// Working orders this census listed but could not read: their notices stay up.
+    census_unreadable: Vec<String>,
+    /// Working orders the stream reported unreadable, with their observation number: a census
+    /// started before it cannot prove them gone.
+    stream_unreadable: HashMap<String, u64>,
+    /// Counts stream observations of unreadable orders; a census covers those up to its start.
+    unreadable_observations: u64,
+    census_observed_through: u64,
     /// OKX acctLv (1 spot, 2 spot and futures, 3 multi-currency, 4 portfolio); 0 until read.
     pub account_level: u8,
     pub revision: u64,
     position_versions: HashMap<String, u64>,
+    /// Counts position pushes and stream losses. A read asked for before the latest cannot
+    /// prove the list by itself.
+    pub(crate) positions_heard: u64,
+    positions_live: bool,
+    positions_pages: Option<PositionPages>,
     order_versions: HashMap<String, (u64, f64, bool)>,
     balance_version: u64,
     join: Option<Join>,
@@ -324,7 +357,10 @@ pub struct AccountState {
     pub startup_rejected: bool,
     pub(crate) fresh_positions: safe_cex_engine::fresh_positions::FreshPositions,
     fresh_positions_timer: Option<TimerId>,
+    /// A stream frame left the position list unproven, so it is read again.
+    positions_reread: Option<TimerId>,
     census_follow_up: Option<TimerId>,
+    unproven_census_streak: u8,
     /// The census an amend burst asks for 250 ms after its last ack (TEAL-226).
     amend_census: Option<TimerId>,
     /// One confirming census 2 s after the burst's last ack, past a lagging replica.
@@ -340,6 +376,14 @@ impl AccountState {
 
 /// How soon `readPositions` tries again after a read a stream frame overrode.
 const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
+/// How soon the list is read again once a stream frame left it unproven: nothing polls it.
+const POSITIONS_REREAD_MS: f64 = 500.0;
+
+fn stable(coin: &str) -> bool {
+    ["USD", "USDT", "USDC"]
+        .iter()
+        .any(|stable| coin.eq_ignore_ascii_case(stable))
+}
 
 impl Okx {
     pub(crate) fn account_after_uncertain_write(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -510,12 +554,28 @@ impl Okx {
     }
 
     fn reconcile(&mut self, cx: &mut Cx<'_, Pending>, include_orders: bool) {
-        if self.account.join.is_none() {
+        if let Some(spot) = &mut self.spot {
+            if spot.in_flight {
+                spot.reread = true;
+            } else {
+                spot.begin_read();
+                self.account_read(
+                    cx,
+                    "/api/v5/account/balance",
+                    Request::SpotBalance {
+                        context: None,
+                        rows: None,
+                        invalid: false,
+                    },
+                );
+            }
+        } else if self.account.join.is_none() {
             let version = self.account.revision;
             self.account.generation += 1;
             let generation = self.account.generation;
             self.account.join = Some(Join {
                 generation,
+                positions_heard: self.account.positions_heard,
                 unlisted: Vec::new(),
                 positions: None,
                 equity: None,
@@ -561,6 +621,8 @@ impl Okx {
         self.account.orders_in_flight = true;
         self.account.orders_generation += 1;
         self.account.census_unproven.clear();
+        self.account.census_unreadable.clear();
+        self.account.census_observed_through = self.account.unreadable_observations;
         let generation = self.account.orders_generation;
         self.orders_page(
             cx,
@@ -603,13 +665,12 @@ impl Okx {
         self.account.amend_confirm = Some(cx.set_timer(AMEND_CONFIRM_MS));
     }
 
-    /// Owe a census after one the stream outran, `CENSUS_FOLLOW_UP_MS` after
-    /// that one started at the earliest.
-    fn census_follow_up(&mut self, cx: &mut Cx<'_, Pending>, started: f64) {
+    /// Coalesce follow-up reads for a census that could not cover the account.
+    fn census_follow_up(&mut self, cx: &mut Cx<'_, Pending>, not_before: f64) {
         if self.account.census_follow_up.is_some() {
             return;
         }
-        let wait = (started + CENSUS_FOLLOW_UP_MS - cx.now).max(0.0);
+        let wait = (not_before - cx.now).max(0.0);
         self.account.census_follow_up = Some(cx.set_timer(wait));
     }
 
@@ -714,6 +775,7 @@ impl Okx {
 
     fn account_request_current(&self, request: &Request) -> bool {
         match request {
+            Request::SpotBalance { .. } => self.spot.as_ref().is_some_and(|spot| spot.in_flight),
             Request::Balance { generation, .. } | Request::Positions { generation, .. } => self
                 .account
                 .join
@@ -735,6 +797,11 @@ impl Okx {
                 .is_none_or(|instrument| instrument.kind.as_str() == expected)
     }
 
+    /// Whether a streamed order row is this account's to hold: Spot holds only cash orders.
+    fn streamed_order_in_scope(&self, td_mode: &str, inst_id: &str, inst_type: &str) -> bool {
+        !self.is_spot() || (self.cash_order(td_mode) && self.account_scope(0, inst_id, inst_type))
+    }
+
     fn order_margin_currency(&self, row: &OrderRow<'_>) -> String {
         if row.ccy.is_empty() {
             self.products
@@ -752,15 +819,20 @@ impl Okx {
         request: &mut Request,
         item: &str,
     ) {
-        if matches!(request, Request::Positions { .. }) {
-            cx.store.invalidate_positions();
-        }
         if !self.account_delivery_current(cx, request) {
             return;
         }
         let (mut readable_position, mut readable_order) = (None, None);
         match request {
             Request::Config { .. } | Request::Leverage { .. } | Request::LeverageRefresh { .. } => {
+            }
+            Request::SpotBalance { rows, invalid, .. } => {
+                if rows.is_some() {
+                    *invalid = true;
+                } else {
+                    *rows = crate::spot::balance_rows(item);
+                    *invalid |= rows.is_none();
+                }
             }
             Request::Balance {
                 equity,
@@ -879,6 +951,9 @@ impl Okx {
                 Ok(o) => {
                     *page_count += 1;
                     *cursor = page_cursor(*kind, o.ord_id, o.algo_id).into();
+                    if !self.cash_order(o.td_mode) {
+                        return;
+                    }
                     if !self.account_scope(*product, o.inst_id, o.inst_type) {
                         *invalid = true;
                         return;
@@ -886,7 +961,8 @@ impl Okx {
                     if o.inst_id.is_empty()
                         || (cx.store.market_by_id(o.inst_id).is_some() && !valid_order(&o))
                     {
-                        self.reject_order(cx, rows, o.inst_id, o.ord_id, o.algo_id);
+                        let working = !terminal_state(o.state);
+                        self.reject_order(cx, rows, o.inst_id, o.ord_id, o.algo_id, working);
                         return;
                     }
                     if cx.store.market_by_id(o.inst_id).is_none() && !terminal_state(o.state) {
@@ -897,7 +973,7 @@ impl Okx {
                     // A working row that decodes but maps to no order (an OCO with
                     // no trigger) keeps its stored legs and proves nothing.
                     if orders.is_empty() && !terminal_state(o.state) {
-                        self.reject_order(cx, rows, o.inst_id, o.ord_id, o.algo_id);
+                        self.reject_order(cx, rows, o.inst_id, o.ord_id, o.algo_id, true);
                         return;
                     }
                     for order in orders {
@@ -919,6 +995,9 @@ impl Okx {
                     if !id.is_empty() {
                         *cursor = id.to_owned();
                     }
+                    if !self.cash_order(&row.td_mode) {
+                        return;
+                    }
                     if !self.account_scope(*product, &row.inst_id, &row.inst_type) {
                         *invalid = true;
                         return;
@@ -930,7 +1009,8 @@ impl Okx {
                         }
                         return;
                     }
-                    self.reject_order(cx, rows, &row.inst_id, &row.ord_id, &row.algo_id);
+                    let working = !terminal_state(&row.state);
+                    self.reject_order(cx, rows, &row.inst_id, &row.ord_id, &row.algo_id, working);
                 }
             },
         }
@@ -981,7 +1061,19 @@ impl Okx {
         inst_id: &str,
         ord_id: &str,
         algo_id: &str,
+        working: bool,
     ) {
+        // A later page may fail before the census can publish its coverage.
+        cx.hold_order_coverage();
+        if working && let Some(id) = [algo_id, ord_id].into_iter().find(|id| !id.is_empty()) {
+            let symbol = cx
+                .store
+                .market_by_id(inst_id)
+                .map(|m| m.symbol.clone())
+                .unwrap_or_default();
+            cx.order_unreadable(id, &symbol);
+            self.account.census_unreadable.push(id.to_owned());
+        }
         let ids: Vec<&str> = [ord_id, algo_id]
             .into_iter()
             .filter(|id| !id.is_empty())
@@ -1101,7 +1193,8 @@ impl Okx {
                     self.config_unusable(cx, "OKX account config answered with no readable account".into());
                     return;
                 };
-                let config = match config.pos_mode {
+                let config = match if self.is_spot() { "net_mode" } else { config.pos_mode } {
+                    "net_mode" | "long_short_mode" if self.is_spot() => Config { pos_mode: "net_mode", ..config },
                     "net_mode" | "long_short_mode" => config,
                     // Simple (spot) mode accounts report no position mode: they trade one-way.
                     "" => {
@@ -1137,6 +1230,21 @@ impl Okx {
                 }
                 let _ = cx.finish_http_context(&context);
                 self.apply_config(cx, mode_version, hedged, level);
+            }
+            Request::SpotBalance { rows: Some(rows), invalid: false, .. } => {
+                if let Some(spot) = &mut self.spot {
+                    spot.in_flight = false;
+                    spot.replace(rows);
+                    spot.publish(cx.store);
+                    cx.store.currency_balances_read();
+                    if !cx.store.loaded().positions {
+                        cx.store.set_no_positions();
+                    }
+                    self.account.ready = cx.store.loaded().orders && cx.store.loaded().balance;
+                    if std::mem::take(&mut spot.reread) {
+                        self.reconcile(cx, false);
+                    }
+                }
             }
             Request::Balance {
                 generation,
@@ -1325,11 +1433,11 @@ impl Okx {
                 let Some((earliest, refused)) = refused else {
                     // Refused whole, or unprovable: newer rows already stand, and
                     // another census follows to prove what they cannot (absences).
-                    self.census_follow_up(cx, started);
+                    self.census_follow_up(cx, started + CENSUS_FOLLOW_UP_MS);
                     return;
                 };
                 if !refused.is_empty() {
-                    self.census_follow_up(cx, started);
+                    self.census_follow_up(cx, started + CENSUS_FOLLOW_UP_MS);
                 }
                 let admitted = |id: &str| {
                     rows.iter()
@@ -1347,23 +1455,43 @@ impl Okx {
                         self.account.order_leverage.insert(id, leverage);
                     }
                 }
-                // A rejected row may be an uncertain placement only if nothing stored proves
-                // it older; that symbol stays fenced, and the rest of the census still counts.
+                // Keep the fences and cancel routes the census cannot resolve.
                 let mut unproven = std::mem::take(&mut self.account.census_unproven);
-                // Any rejected row proves the account nothing.
-                let mut cover_unproven = unproven.clone();
-                if !clean {
-                    cover_unproven.push(String::new());
-                }
+                let stream_gap = self.connections.iter().any(|connection| connection.order_gap);
+                let whole_account = [String::new()];
+                let uncovered = if !clean || stream_gap { &whole_account[..] } else { &unproven };
                 if cx
-                    .commit_orders_read_from(earliest, scope, |_| true, rows, &cover_unproven)
+                    .commit_orders_read_from(earliest, scope, |_| true, rows, uncovered)
                     .is_none()
                 {
-                    self.census_follow_up(cx, started);
+                    self.census_follow_up(cx, started + CENSUS_FOLLOW_UP_MS);
                     return;
                 }
+                // A committed census lists every working order: an unreadable one it no longer lists is gone.
+                let account = &mut self.account;
+                let through = account.census_observed_through;
+                account.stream_unreadable.retain(|_, seen| *seen > through);
+                let still: Vec<&str> = account
+                    .census_unreadable
+                    .iter()
+                    .chain(account.stream_unreadable.keys())
+                    .map(String::as_str)
+                    .collect();
+                cx.unreadable_orders_listed(&still);
+                let incomplete_first_list = !cx.store.loaded().orders && !refused.is_empty();
                 cx.store.set_orders_loaded();
+                if !uncovered.is_empty() || incomplete_first_list {
+                    cx.hold_order_coverage();
+                }
+                if !stream_gap && !uncovered.is_empty() {
+                    let delay = CENSUS_FOLLOW_UP_MS * f64::from(1 << self.account.unproven_census_streak.min(4));
+                    self.account.unproven_census_streak = self.account.unproven_census_streak.saturating_add(1);
+                    self.census_follow_up(cx, cx.now + delay);
+                } else if !stream_gap {
+                    self.account.unproven_census_streak = 0;
+                }
                 unproven.extend(refused.iter().cloned());
+                // A census sent after a write settles it whatever the stream missed since.
                 cx.orders_reconciled_except(&unproven, epoch);
                 for (id, observed) in algos {
                     if cx.store.order(&id) == Some(&observed.order)
@@ -1376,7 +1504,12 @@ impl Okx {
                     .is_some_and(|o| matches!(o.status, OrderStatus::Open | OrderStatus::Updating | OrderStatus::Canceling)));
                 self.trading
                     .acknowledged
-                    .retain(|_, order| order.version > version || refused.contains(&order.symbol));
+                    .retain(|_, order| {
+                        order.version > version
+                            || !clean
+                            || stream_gap
+                            || unproven.iter().any(|symbol| symbol.is_empty() || symbol == &order.symbol)
+                    });
                 self.account.ready = cx.store.loaded().positions && cx.store.loaded().balance;
                 let ids: HashSet<_> = cx.store.orders().iter().map(|o| o.id.as_str()).collect();
                 self.account
@@ -1425,7 +1558,19 @@ impl Okx {
                 (p.clone(), risk)
             })
             .collect();
-        let rows = builder.commit(current, |(p, _)| p.id.clone());
+        // Another mode's flat row must not stand in for a stored position whose own row was rejected.
+        let rows = builder.commit(current, |(p, _)| {
+            if closes_another(cx.store, p) {
+                String::new()
+            } else {
+                p.id.clone()
+            }
+        });
+        let live: HashSet<_> = rows
+            .iter()
+            .filter(|(p, _)| !flat(p))
+            .map(|(p, _)| p.id.clone())
+            .collect();
         let changed: HashSet<_> = self
             .account
             .position_versions
@@ -1435,12 +1580,12 @@ impl Okx {
             .collect();
         self.account.risk.retain(|id, _| changed.contains(id));
         for (position, risk) in rows {
-            if changed.contains(&position.id) {
+            if changed.contains(&position.id) || (flat(&position) && live.contains(&position.id)) {
                 continue;
             }
             Self::setting(cx, &position);
             self.account.risk.insert(position.id.clone(), risk);
-            if position.contracts != 0.0 || position.notional != 0.0 {
+            if !flat(&position) {
                 positions.push(position);
             }
         }
@@ -1451,13 +1596,15 @@ impl Okx {
                 .filter(|p| changed.contains(&p.id))
                 .cloned(),
         );
+        // Clean pushes that overtook this read are merged above, so a proven list stays proven.
+        let kept = !self.positions_prove_nothing(cx);
+        let proven = kept || self.account.positions_heard == join.positions_heard;
         cx.store.set_positions(positions);
-        cx.store.reconcile_positions(
-            !rejected
-                && changed.is_empty()
-                && join.unlisted.is_empty()
-                && self.account.revision == join.position_version,
-        );
+        cx.store
+            .reconcile_positions_except(!rejected && proven, &join.unlisted);
+        if !proven || cx.store.positions_outlisted() {
+            self.reread_positions(cx);
+        }
         if self.account.balance_version <= join.balance_version {
             let equity = join.equity.expect("equity ready");
             let mapped: Vec<String> = equity
@@ -1479,6 +1626,10 @@ impl Okx {
         self.account.equity_loaded = true;
         self.recalculate(cx);
         self.account.ready = cx.store.loaded().orders && cx.store.loaded().balance;
+        // Nothing else lists positions after a stream gap.
+        if cx.store.loaded().positions_stale && self.account.retry.is_none() {
+            self.account.retry = Some(cx.set_timer(5_000.0));
+        }
         let read = join.generation as u32;
         if rejected {
             let error = VenueError::new("OKX positions: a row could not be mapped");
@@ -1504,6 +1655,18 @@ impl Okx {
         }
     }
 
+    /// The list says nothing of absence, not even for the listed markets.
+    fn positions_prove_nothing(&self, cx: &Cx<'_, Pending>) -> bool {
+        !cx.store.positions_complete() && cx.store.positions_complete_except().is_empty()
+    }
+
+    /// Until a list lands with no position frame meanwhile, a missing row proves nothing (TEAL-1258).
+    pub(crate) fn reread_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.positions_reread.is_none() && !cx.frame_fed() {
+            self.account.positions_reread = Some(cx.set_timer(POSITIONS_REREAD_MS));
+        }
+    }
+
     /// At once for a waiter the last read predates, else once a stream frame that
     /// held the read can have passed. Called with the read's page already retired.
     fn read_fresh_positions_again(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -1518,6 +1681,64 @@ impl Okx {
         }
     }
 
+    /// The list may be missing or misstating a position: a full read must prove it again.
+    pub(crate) fn positions_unproven(&mut self, cx: &mut Cx<'_, Pending>) {
+        cx.store.invalidate_positions();
+        self.reread_positions(cx);
+    }
+
+    /// What changed while the private stream was down was never pushed.
+    pub(crate) fn positions_stream_lost(&mut self, cx: &mut Cx<'_, Pending>) {
+        if std::mem::take(&mut self.account.positions_live) {
+            self.positions_gap(cx);
+        }
+    }
+
+    fn positions_gap(&mut self, cx: &mut Cx<'_, Pending>) {
+        // Spot proves its empty table once and streams no positions: nothing would prove it again.
+        if self.is_spot() {
+            return;
+        }
+        cx.store.invalidate_positions();
+        self.account.positions_heard += 1;
+        self.account.positions_pages = None;
+    }
+
+    /// Whether a push that lists every position, now read to its last page, leaves out one the
+    /// store holds. Any other push names only what changed.
+    fn position_left_out(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        message: &Message<'_>,
+        named: HashSet<String>,
+    ) -> bool {
+        let Some((page, last)) = message.snapshot_page() else {
+            return false;
+        };
+        let mut pages = match self.account.positions_pages.take() {
+            _ if page == 1 => PositionPages {
+                inst_type: message.arg.inst_type.to_owned(),
+                next: 1,
+                named: HashSet::new(),
+            },
+            Some(pages) if pages.next == page && pages.inst_type == message.arg.inst_type => pages,
+            _ => return false,
+        };
+        pages.next += 1;
+        pages.named.extend(named);
+        if !last {
+            self.account.positions_pages = Some(pages);
+            return false;
+        }
+        cx.store.positions().iter().any(|held| {
+            !pages.named.contains(&held.id)
+                && cx
+                    .store
+                    .market(&held.symbol)
+                    .is_some_and(|market| self.instrument_type(&market.id) == pages.inst_type)
+        })
+    }
+
     pub(crate) fn account_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1529,8 +1750,10 @@ impl Okx {
             return;
         }
         // A key the config read passed can still be refused the risk or position read.
-        if matches!(request, Request::Balance { .. } | Request::Positions { .. })
-            && !cx.store.loaded().balance
+        if matches!(
+            request,
+            Request::SpotBalance { .. } | Request::Balance { .. } | Request::Positions { .. }
+        ) && !cx.store.loaded().balance
             && let Some(code) = error.venue_code.clone()
             && code != "50113"
             && let Some(kind) = rest_key_rejection(&code)
@@ -1546,6 +1769,13 @@ impl Okx {
             return;
         }
         match request {
+            Request::SpotBalance { .. } => {
+                // The retry below reads again for any refresh this one held.
+                if let Some(spot) = &mut self.spot {
+                    spot.in_flight = false;
+                    spot.reread = false;
+                }
+            }
             Request::Balance { generation, .. } | Request::Positions { generation, .. } => {
                 if self
                     .account
@@ -1578,7 +1808,9 @@ impl Okx {
         if self.account.retry.is_none() {
             self.account.retry = Some(cx.set_timer(5_000.0));
         }
-        self.read_fresh_positions_again(cx);
+        if !self.is_spot() {
+            self.read_fresh_positions_again(cx);
+        }
     }
 
     /// A config answer no retry will fix: before the account is configured the start
@@ -1756,8 +1988,9 @@ impl Okx {
 
     pub(crate) fn socket_account_ready(&mut self, cx: &mut Cx<'_, Pending>, reopened: bool) {
         if self.account.configured {
+            self.positions_gap(cx);
+            self.account.positions_live = true;
             if reopened {
-                cx.orders_stream_resumed();
                 self.account.join = None;
                 self.account.generation += 1;
                 self.account.orders_generation += 1;
@@ -1791,6 +2024,7 @@ impl Okx {
         self.account.fresh_positions.failed(cx, 0, u32::MAX, &error);
         for timer in [
             self.account.retry.take(),
+            self.account.positions_reread.take(),
             self.account.amend_census.take(),
             self.account.amend_confirm.take(),
         ]
@@ -1813,6 +2047,13 @@ impl Okx {
     }
 
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
+        if self.account.positions_reread == Some(timer) {
+            self.account.positions_reread = None;
+            if cx.store.loaded().positions && self.positions_prove_nothing(cx) {
+                self.reconcile(cx, false);
+            }
+            return true;
+        }
         if self.account.fresh_positions_timer == Some(timer) {
             self.account.fresh_positions_timer = None;
             if self.account.fresh_positions.owed(0) {
@@ -1852,7 +2093,10 @@ impl Okx {
         }
         if self.account.census_follow_up == Some(timer) {
             self.account.census_follow_up = None;
-            if self.account.configured {
+            // A census already running may predate what asked for this one: owe one after it.
+            if self.account.orders_in_flight {
+                self.account.source_orders_owed = true;
+            } else if self.account.configured {
                 self.census(cx);
             }
             return true;
@@ -1946,6 +2190,7 @@ impl Okx {
     fn unlisted_order(&mut self, cx: &mut Cx<'_, Pending>, inst_id: &str, invalid: &mut bool) {
         if self.unlisted_exposure(cx, inst_id) {
             *invalid = true;
+            cx.hold_order_coverage();
             cx.notice(
                 Level::Warn,
                 code::SNAPSHOT_DISCARDED,
@@ -1976,6 +2221,14 @@ impl Okx {
     }
 
     pub(crate) fn account_prices(&mut self, cx: &mut Cx<'_, Pending>) {
+        if let Some(spot) = &mut self.spot {
+            let loaded = cx.store.loaded();
+            if spot.unvalued && loaded.positions {
+                spot.publish_aggregate(cx.store);
+                self.account.ready = loaded.orders && cx.store.loaded().balance;
+            }
+            return;
+        }
         if self.account.valuation_pending {
             let mut positions = cx.store.positions().to_vec();
             let mut risk_updates = Vec::new();
@@ -1988,7 +2241,7 @@ impl Okx {
                 };
                 if market.is_inverse == Some(true)
                     && risk.currency.eq_ignore_ascii_case(&market.base)
-                    && let Some(rate) = self.public_currency_rate(cx, &risk.currency)
+                    && let Some(rate) = Self::public_currency_rate(cx.store, &risk.currency)
                 {
                     let contracts = position.notional / rate;
                     let imr = risk.native_imr * rate;
@@ -2013,7 +2266,12 @@ impl Okx {
                         risk.upl = upl;
                     }
                 }
-                cx.store.set_positions(positions);
+                // In place: a price says nothing about which positions are open.
+                cx.store.update_positions(|held| {
+                    if let Some(valued) = positions.iter().find(|p| p.id == held.id) {
+                        held.clone_from(valued);
+                    }
+                });
             }
             self.recalculate(cx);
             self.account.ready = cx.store.loaded().positions
@@ -2022,17 +2280,23 @@ impl Okx {
         }
     }
 
-    fn public_currency_rate(&self, cx: &Cx<'_, Pending>, currency: &str) -> Option<f64> {
-        let stable = |coin: &str| {
-            ["USD", "USDT", "USDC"]
-                .iter()
-                .any(|stable| coin.eq_ignore_ascii_case(stable))
-        };
+    /// Whether a listed market could still give this currency a public USD rate.
+    pub(super) fn has_usd_market(store: &safe_cex_engine::Store, currency: &str) -> bool {
+        store
+            .markets()
+            .iter()
+            .any(|market| market.base.eq_ignore_ascii_case(currency) && stable(&market.quote))
+    }
+
+    pub(super) fn public_currency_rate(
+        store: &safe_cex_engine::Store,
+        currency: &str,
+    ) -> Option<f64> {
         if stable(currency) {
             return Some(1.0);
         }
         for preference in 0..3 {
-            for market in cx.store.markets().iter().filter(|market| {
+            for market in store.markets().iter().filter(|market| {
                 let priority = if market.id.ends_with("-SWAP") {
                     if market.quote.eq_ignore_ascii_case("USDT") {
                         0
@@ -2046,7 +2310,7 @@ impl Okx {
                     && stable(&market.quote)
                     && preference == priority
             }) {
-                if let Some(rate) = cx.store.ticker(&market.symbol).and_then(|ticker| {
+                if let Some(rate) = store.ticker(&market.symbol).and_then(|ticker| {
                     [ticker.mark, ticker.last]
                         .into_iter()
                         .find(|price| price.is_finite() && *price > 0.0)
@@ -2059,7 +2323,7 @@ impl Okx {
     }
 
     fn currency_rate(&self, cx: &Cx<'_, Pending>, currency: &str) -> Option<f64> {
-        self.public_currency_rate(cx, currency).or_else(|| {
+        Self::public_currency_rate(cx.store, currency).or_else(|| {
             // Position notional below uses only a validated native/public mark.
             cx.store.positions().iter().find_map(|position| {
                 let market = cx.store.market(&position.symbol)?;
@@ -2171,7 +2435,7 @@ impl Okx {
         // must supersede them without waiting for another account poll.
         self.account.valuation_pending = self.account.total_equity.is_none()
             && self.account.equity.iter().any(|(currency, equity)| {
-                *equity != 0.0 && self.public_currency_rate(cx, currency).is_none()
+                *equity != 0.0 && Self::public_currency_rate(cx.store, currency).is_none()
             });
         let collateral = usd(collateral);
         let used = usd(self.account.risk.values().map(|risk| risk.imr).sum());
@@ -2263,6 +2527,45 @@ impl Okx {
         }
     }
 
+    /// A working order on a market the catalogue lacks, held as a census holds it: one this
+    /// account may hold exposure on leaves the list stale until a census covers it.
+    fn unlisted_stream_order(&mut self, cx: &mut Cx<'_, Pending>, inst_id: &str, state: &str) {
+        if terminal_state(state) || !self.unlisted_exposure(cx, inst_id) {
+            return;
+        }
+        cx.hold_order_coverage();
+        self.census_follow_up(cx, cx.now + CENSUS_FOLLOW_UP_MS);
+    }
+
+    /// A working order the stream reported but the SDK cannot read may still rest: the list
+    /// no longer covers it, so a census must, and the user is told once (TEAL-935).
+    fn unreadable_stream_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        inst_id: &str,
+        ord_id: &str,
+        algo_id: &str,
+        state: &str,
+    ) {
+        if terminal_state(state) {
+            return;
+        }
+        let id = if algo_id.is_empty() { ord_id } else { algo_id };
+        let symbol = cx
+            .store
+            .market_by_id(inst_id)
+            .map(|m| m.symbol.clone())
+            .unwrap_or_default();
+        cx.hold_order_coverage();
+        if !id.is_empty() {
+            cx.order_unreadable(id, &symbol);
+            self.account.unreadable_observations += 1;
+            let seen = self.account.unreadable_observations;
+            self.account.stream_unreadable.insert(id.to_owned(), seen);
+        }
+        self.census_follow_up(cx, cx.now + CENSUS_FOLLOW_UP_MS);
+    }
+
     pub(crate) fn private_message(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -2286,18 +2589,73 @@ impl Okx {
                     .flatten();
                 let rows = readable.as_deref().unwrap_or(data.get());
                 let mut applied = false;
-                let _ = json::each::<OrderRow<'_>>(rows, |row| {
+                // Row by row: one the SDK cannot decode must not hide the rows after it.
+                let _ = json::each::<&serde_json::value::RawValue>(rows, |item| {
+                    let Ok(row) = serde_json::from_str::<OrderRow<'_>>(item.get()) else {
+                        let row =
+                            serde_json::from_str::<RowIdentity>(item.get()).unwrap_or_default();
+                        if unmodelled_algo(&row.ord_type)
+                            || !self.streamed_order_in_scope(
+                                &row.td_mode,
+                                &row.inst_id,
+                                &row.inst_type,
+                            )
+                        {
+                            return;
+                        }
+                        // No readable instrument is unreadable, as the census rejects it.
+                        if row.inst_id.is_empty() || cx.store.market_by_id(&row.inst_id).is_some() {
+                            self.unreadable_stream_order(
+                                cx,
+                                &row.inst_id,
+                                &row.ord_id,
+                                &row.algo_id,
+                                &row.state,
+                            );
+                        } else {
+                            self.unlisted_stream_order(cx, &row.inst_id, &row.state);
+                        }
+                        return;
+                    };
+                    if unmodelled_algo(row.ord_type)
+                        || !self.streamed_order_in_scope(row.td_mode, row.inst_id, row.inst_type)
+                    {
+                        return;
+                    }
+                    if row.inst_id.is_empty() {
+                        self.unreadable_stream_order(cx, "", row.ord_id, row.algo_id, row.state);
+                        return;
+                    }
                     if cx.store.market_by_id(row.inst_id).is_none() {
                         cx.notice(
                             Level::Warn,
                             code::SNAPSHOT_DISCARDED,
                             "OKX order update market unavailable; preserving previous orders",
                         );
+                        self.unlisted_stream_order(cx, row.inst_id, row.state);
                         return;
                     }
-                    if !valid_order(&row) {
+                    // A working row that decodes but maps to no order (an OCO with no trigger)
+                    // proves nothing, as in a census: no version or leg moves for it.
+                    if !valid_order(&row)
+                        || (!terminal_state(row.state) && self.orders(cx, &row).is_empty())
+                    {
+                        self.unreadable_stream_order(
+                            cx,
+                            row.inst_id,
+                            row.ord_id,
+                            row.algo_id,
+                            row.state,
+                        );
                         return;
                     }
+                    let id = if row.algo_id.is_empty() {
+                        row.ord_id
+                    } else {
+                        row.algo_id
+                    };
+                    self.account.stream_unreadable.remove(id);
+                    cx.order_readable(id);
                     // Finality protects order state, not execution delivery order.
                     self.execution(cx, &row);
                     let failed = matches!(row.state, "order_failed" | "partially_failed");
@@ -2326,17 +2684,19 @@ impl Okx {
                             "The post-only order will take liquidity in taker orders",
                         )
                         .venue_code("31");
-                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                        let orders = self.orders(cx, &row);
+                        cx.exchange_cancelled_row(orders.first(), &error);
                     }
                     if failed && !self.account.order_final(native_id) {
-                        cx.notice(
-                            Level::Error,
-                            code::ORDER_REJECTED,
-                            format!(
-                                "OKX {} order {native_id} on {} failed (state {}, code {})",
-                                row.ord_type, row.inst_id, row.state, row.fail_code
-                            ),
-                        );
+                        let error = safe_cex_engine::VenueError::new(format!(
+                            "OKX {} order {native_id} on {} failed (state {}, code {})",
+                            row.ord_type, row.inst_id, row.state, row.fail_code
+                        ))
+                        .venue_message(format!("{}, code {}", row.state, row.fail_code));
+                        // A stop and target pair fails as one; neither leg's facts describe both.
+                        let orders = self.orders(cx, &row);
+                        let one = orders.first().filter(|_| orders.len() == 1);
+                        cx.exchange_cancelled_row(one, &error);
                     }
                     if !terminal
                         && !triggered
@@ -2410,17 +2770,24 @@ impl Okx {
                     self.recalculate(cx);
                 }
             }
-            "positions" => {
+            "positions" if !self.is_spot() => {
                 let mut valid = false;
+                let mut unread = false;
+                let mut named = HashSet::new();
+                let missing = cx.store.positions_complete_except().to_vec();
                 let readable = serde_json::from_str::<Vec<PositionRow<'_>>>(data.get())
                     .is_err()
                     .then(|| readable_rows(data.get()))
                     .flatten();
                 let rows = readable.as_deref().unwrap_or(data.get());
-                let _ =
+                let decoded =
                     json::each::<PositionRow<'_>>(rows, |row| {
                         if let Some((p, risk)) = self.position(cx, &row) {
+                            if closes_another(cx.store, &p) {
+                                return;
+                            }
                             valid = true;
+                            named.insert(p.id.clone());
                             self.account.revision += 1;
                             self.account
                                 .position_versions
@@ -2432,18 +2799,46 @@ impl Okx {
                                 self.account.risk.insert(p.id.clone(), risk);
                             }
                             cx.store.upsert_position(p);
-                        } else if cx.store.market_by_id(row.inst_id).is_none()
-                            && row.pos.parse::<f64>().ok() != Some(0.0)
-                        {
+                        } else if cx.store.market_by_id(row.inst_id).is_some() {
+                            unread = true;
+                        } else if missing.iter().any(|name| **name == *row.inst_id) {
+                            // The list already misses it: only its end needs a new one.
+                            let size = row.pos.parse::<f64>();
+                            unread |= !size.is_ok_and(|size| size.is_finite() && size != 0.0);
+                        } else if row.pos.parse::<f64>().ok() != Some(0.0) {
+                            unread = true;
                             cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED,
                             "OKX owned position market unavailable; preserving previous positions",
                         );
                         }
                     });
+                if self.position_left_out(cx, &message, named) || unread || decoded.is_err() {
+                    self.positions_unproven(cx);
+                }
                 if !valid {
                     return;
                 }
                 self.recalculate(cx);
+            }
+            "account" if self.is_spot() => {
+                let Some(spot) = &mut self.spot else { return };
+                let Ok(items) =
+                    serde_json::from_str::<Vec<&serde_json::value::RawValue>>(data.get())
+                else {
+                    return;
+                };
+                if let [item] = items.as_slice()
+                    && let Some(rows) = crate::spot::balance_rows(item.get())
+                {
+                    spot.update(rows);
+                    // OKX may split its first push, so only a full read can start the total.
+                    if !spot.seeded {
+                        return;
+                    }
+                    spot.publish(cx.store);
+                    let loaded = cx.store.loaded();
+                    self.account.ready = loaded.orders && loaded.balance && loaded.positions;
+                }
             }
             "account" => {
                 let mut equity = 0.0;
@@ -2612,10 +3007,11 @@ impl Okx {
                     pos.abs() * mark * m.contract_size.unwrap_or(1.0)
                 },
                 leverage,
-                margin_type: Some(if p.mgn_mode == "cross" {
-                    MarginType::Cross
-                } else {
+                // It decides a closing order's `tdMode`, so a row that names no mode stays cross.
+                margin_type: Some(if p.mgn_mode == "isolated" {
                     MarginType::Isolated
+                } else {
+                    MarginType::Cross
                 }),
                 position_mode: Some(if cx.store.hedged() {
                     PositionMode::Hedged
@@ -2666,7 +3062,6 @@ impl Okx {
         let Some(m) = cx.store.market_by_id(o.inst_id) else {
             return Vec::new();
         };
-        let native = num::parse(o.sz).abs();
         let filled = num::parse(o.acc_fill_sz);
         let reference = if matches!(
             o.ord_type,
@@ -2692,25 +3087,20 @@ impl Okx {
                 .ticker(&m.symbol)
                 .map_or(0.0, |t| if t.mark > 0.0 { t.mark } else { t.last })
         });
+        let native = num::parse(o.sz).abs();
+        let native = if self.is_spot() {
+            crate::spot::order_size(native, filled, o.tgt_ccy, reference)
+        } else {
+            native
+        };
         let mut legs = Vec::new();
         match o.ord_type {
             "trigger" => {
                 let trigger = trigger(o.trigger_px_type);
                 let reference = cx.store.ticker(&m.symbol).map_or(0.0, |t| match trigger {
-                    StopTriggerType::MarkPrice => {
-                        if self.marks.contains(&m.id) {
-                            t.mark
-                        } else {
-                            0.0
-                        }
-                    }
-                    StopTriggerType::IndexPrice => {
-                        if self.indexes.contains(&m.id) {
-                            t.index
-                        } else {
-                            0.0
-                        }
-                    }
+                    _ if !self.price_delivered(&m.id, trigger) => 0.0,
+                    StopTriggerType::MarkPrice => t.mark,
+                    StopTriggerType::IndexPrice => t.index,
                     StopTriggerType::LastPrice => t.last,
                 });
                 let price = num::parse(o.trigger_px);
@@ -2819,7 +3209,7 @@ impl Okx {
                         self.contracts_to_base(cx, m, filled, reference)
                     },
                     remaining: self.contracts_to_base(cx, m, remaining_native, reference),
-                    reduce_only: trailing || o.reduce_only,
+                    reduce_only: !self.is_spot() && (trailing || o.reduce_only),
                     close: None,
                     client_order_id: if algo {
                         (!o.algo_cl_ord_id.is_empty()).then(|| o.algo_cl_ord_id.into())
@@ -2855,6 +3245,13 @@ impl Okx {
                         } else {
                             None
                         },
+                        // Hedge mode ignores `reduceOnly`, so only the row's own leg says what
+                        // it closes (TEAL-487). Net-mode rows name `net`.
+                        position_side: match o.pos_side {
+                            "long" => Some(PositionSide::Long),
+                            "short" => Some(PositionSide::Short),
+                            _ => None,
+                        },
                         ..OrderExtra::default()
                     }),
                 }
@@ -2876,6 +3273,20 @@ pub(crate) fn trigger(value: &str) -> StopTriggerType {
         "index" => StopTriggerType::IndexPrice,
         _ => StopTriggerType::LastPrice,
     }
+}
+
+fn flat(position: &Position) -> bool {
+    position.contracts == 0.0 && position.notional == 0.0
+}
+
+/// OKX sends a size-0 row for the cross position when an entry is placed or cancelled beside an
+/// isolated one. Both share our position id, so only a row in the held mode closes it (TEAL-1313).
+fn closes_another(store: &safe_cex_engine::Store, row: &Position) -> bool {
+    flat(row)
+        && store
+            .positions()
+            .iter()
+            .any(|held| held.id == row.id && held.margin_type != row.margin_type)
 }
 
 /// An open position row on a listed market whose only missing input is a price.
@@ -2903,6 +3314,14 @@ fn keep_client_order_id(store: &safe_cex_engine::Store, order: &mut Order) {
             .and_then(|known| known.client_order_id.clone())
             .filter(|id| !id.is_empty());
     }
+}
+
+/// OKX algo types the SDK deliberately does not model (iceberg, TWAP and chase algos, pushed
+/// on `algo-advance` and `orders-algo`): their rows are skipped, never unreadable, and no census
+/// lists them (`ORDER_KINDS`), so they leave the list current (TEAL-935 review B). An algo
+/// type not named here or in `valid_order` is still unreadable.
+pub(crate) fn unmodelled_algo(ord_type: &str) -> bool {
+    matches!(ord_type, "iceberg" | "twap" | "chase")
 }
 
 fn valid_order(o: &OrderRow<'_>) -> bool {
@@ -2994,6 +3413,7 @@ impl Request {
         match self {
             Self::Config { .. } => S::ACCOUNT,
             Self::Balance { .. } => S::BALANCE,
+            Self::SpotBalance { .. } => S::BALANCE.union(S::POSITIONS),
             Self::Positions { .. } => S::POSITIONS,
             Self::Orders { .. } => S::ORDERS,
             _ => S::NONE,

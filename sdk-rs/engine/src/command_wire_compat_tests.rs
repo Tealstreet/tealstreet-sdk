@@ -40,9 +40,18 @@ mod legacy {
         SetTickerSymbols {
             symbols: Vec<String>,
         },
+        SetTickerReceipts {
+            symbols: Vec<String>,
+        },
         #[cfg(feature = "command-ticker-interest")]
         SetTickerInterest {
             symbols: Option<Vec<String>>,
+            #[serde(default)]
+            all: bool,
+        },
+        #[cfg(feature = "command-builder-fee")]
+        SetBuilderFee {
+            bps: crate::builder_fee::BuilderFee,
         },
         SubscribeOrderBook {
             symbol: String,
@@ -68,6 +77,8 @@ mod legacy {
         CancelOrders {
             command: u32,
             ids: Vec<String>,
+            #[serde(default, rename = "withoutStop")]
+            without_stop: bool,
         },
         CancelVisibleOrder {
             command: u32,
@@ -296,13 +307,20 @@ mod legacy {
                     },
                 },
                 CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
+                CommandIn::SetTickerReceipts { symbols } => Self::SetTickerReceipts { symbols },
                 #[cfg(feature = "command-ticker-interest")]
-                CommandIn::SetTickerInterest { symbols } => Self::SetTickerInterest {
-                    interest: symbols.map_or(
-                        crate::ticker_interest::TickerInterest::All,
-                        crate::ticker_interest::TickerInterest::Symbols,
-                    ),
+                CommandIn::SetTickerInterest { symbols, all } => Self::SetTickerInterest {
+                    interest: match symbols {
+                        Some(symbols) if !all => {
+                            crate::ticker_interest::TickerInterest::Symbols(symbols)
+                        }
+                        symbols => {
+                            crate::ticker_interest::TickerInterest::All(symbols.unwrap_or_default())
+                        }
+                    },
                 },
+                #[cfg(feature = "command-builder-fee")]
+                CommandIn::SetBuilderFee { bps } => Self::SetBuilderFee { fee: bps },
                 CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
                 CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
                 CommandIn::SubscribeCandles { symbol, interval } => {
@@ -313,7 +331,14 @@ mod legacy {
                 }
                 CommandIn::RepairSubscription { topic } => Self::RepairSubscription(topic),
                 CommandIn::PlaceOrders { command, orders } => Self::PlaceOrders { command, orders },
-                CommandIn::CancelOrders { command, ids } => Self::CancelOrders { command, ids },
+                CommandIn::CancelOrders {
+                    command,
+                    ids,
+                    without_stop,
+                } => match without_stop {
+                    true => Self::CancelOrdersWithoutStop { command, ids },
+                    false => Self::CancelOrders { command, ids },
+                },
                 CommandIn::CancelVisibleOrder { command, order } => {
                     Self::CancelVisibleOrder { command, order }
                 }
@@ -723,6 +748,10 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("clientOrderId", r#""c""#),
         ],
         vec![
+            ("op", r#""setTickerReceipts""#),
+            ("symbols", r#"["BTCUSDT"]"#),
+        ],
+        vec![
             ("op", r#""fetchPublicTrades""#),
             ("command", "20"),
             ("symbol", r#""BTCUSDT""#),
@@ -745,6 +774,16 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("op", r#""setTickerInterest""#),
             ("symbols", r#"["BTCUSDT"]"#),
         ],
+        vec![
+            ("op", r#""setTickerInterest""#),
+            ("symbols", r#"["BTCUSDT"]"#),
+            ("all", "true"),
+        ],
+    ]);
+    #[cfg(feature = "command-builder-fee")]
+    all.extend([
+        vec![("op", r#""setBuilderFee""#), ("bps", "null")],
+        vec![("op", r#""setBuilderFee""#), ("bps", "1.5")],
     ]);
     #[cfg(feature = "command-options")]
     all.extend([
@@ -1224,4 +1263,49 @@ fn refresh_orders_keeps_positional_symbols_and_accepts_a_named_read_token() {
         Command::Venue { command: 12, action: crate::VenueAction::RefreshOrdersWithToken { symbols: Some(symbols), token } }
             if symbols == ["BTCUSDT"] && token == "page-token"
     ));
+}
+
+/// TEALSTREET-NEXT-FGD: the host waited two minutes for an answer to `setTickerInterest`,
+/// which carries no id to answer. Its list must name every such command.
+#[test]
+fn the_host_waits_only_for_commands_the_engine_can_answer() {
+    let host = include_str!("../../hosts/wasm/js/host.mjs");
+    let list = host
+        .split_once("const UNANSWERED_OPS = new Set([")
+        .and_then(|(_, rest)| rest.split_once("]);"))
+        .expect("host.mjs names its unanswered commands")
+        .0;
+    let listed: Vec<&str> = list.split('\'').skip(1).step_by(2).collect();
+
+    // The decoder's own refusal names every command this build knows.
+    let known = decode_command(r#"{"op":"?"}"#).unwrap_err().to_string();
+    let known = known.split_once("expected one of ").unwrap().1;
+    let (answered, mut unanswered): (Vec<&str>, Vec<&str>) =
+        known.split('`').skip(1).step_by(2).partition(|op| {
+            let bare = decode_command(&format!(r#"{{"op":"{op}"}}"#));
+            bare.is_err_and(|error| error.to_string().contains("missing field `command`"))
+        });
+    assert!(answered.contains(&"placeOrders") && unanswered.contains(&"setTickerSymbols"));
+    // A new kind of host input fails to compile here until it is named.
+    let control = |input: &HostInput| match input {
+        HostInput::Command { .. } => unreachable!(),
+        HostInput::PublicFeedUpdate(_) => "publicFeedUpdate",
+        HostInput::PollScaleChanged { .. } => "setPollScale",
+        HostInput::NetworkRestored => "networkRestored",
+    };
+    unanswered.extend([
+        control(&HostInput::PublicFeedUpdate(Default::default())),
+        control(&HostInput::PollScaleChanged {
+            scale: 1.0,
+            ceiling_ms: None,
+        }),
+        control(&HostInput::NetworkRestored),
+    ]);
+
+    for op in unanswered {
+        assert!(listed.contains(&op), "host.mjs waits for {op} forever");
+    }
+    for op in listed {
+        assert!(!answered.contains(&op), "host.mjs drops the answer to {op}");
+    }
 }

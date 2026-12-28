@@ -1,7 +1,11 @@
 import type { ExchangeLike } from '../../../../packages/cli-core/src/types';
-import type { CliAlgoStartInput } from '../../../../packages/cli-core/src/order/enforcedRisk/gate';
-import type { CliEnforcedRiskSettingsRead } from '../../../../packages/cli-core/src/order/enforcedRisk/host';
-import type { Market, Order, Position } from '@tealstreet/safe-cex/src/types';
+import type { CliAlgoStartInput } from './cli/gate';
+import type { CliEnforcedRiskSettingsRead } from './cli/host';
+import type { Market, Order, PlaceOrderOpts, Position } from '@tealstreet/safe-cex/src/types';
+import type {
+  EnforcedRiskReservations,
+  ReservationLeg,
+} from '../../../../packages/script-api-core/src/order/enforcedRiskReservations';
 import type { EnforcedRiskPlannedStops } from '../../../../packages/script-api-core/src/order/enforcedRiskSettings';
 import type { Family } from './families';
 import type { Rng } from './generate';
@@ -9,19 +13,18 @@ import type { Rng } from './generate';
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
-import {
-  EnforcedRiskRefusalError,
-  gateCliAlgoStart,
-  resetCliEnforcedRiskLedgers,
-} from '../../../../packages/cli-core/src/order/enforcedRisk/gate';
-import { setCliEnforcedRiskHost } from '../../../../packages/cli-core/src/order/enforcedRisk/host';
+import { NO_RESERVATIONS, reserveSend } from '../../../../packages/script-api-core/src/order/enforcedRiskReservations';
 import { withEnforcedRiskDefaults } from '../../../../packages/script-api-core/src/order/enforcedRiskSettings';
+import { EnforcedRiskRefusalError, gateCliAlgoStart, gateCliOrder, resetCliEnforcedRiskLedgers } from './cli/gate';
+import { setCliEnforcedRiskHost } from './cli/host';
+import { cliLedgerOf, noteSentBracket, sentBracketsOf, writeCliLedger } from './cli/ledger';
 import { genBook, genPolicy } from './generate';
 
 /**
- * `cli-core`'s `gateCliAlgoStart`, the REAL one, over a fake CLI exchange built as `gate.test.ts` builds it: a
- * store the Rust engine's frames can produce, the chases and TWAPs its managers run, and the host's settings read.
- * Every case starts from a fresh ledger, so the start decision is the only state it reads.
+ * The CLI gate as it shipped in TS (`parity/cli/`, cli-core's `gate.ts` before TEAL-751), over a fake CLI exchange
+ * built as its `gate.test.ts` built it: a store the Rust engine's frames can produce, the chases and TWAPs its
+ * managers run, and the host's settings read. `gateCliAlgoStart` cases start from a fresh ledger; `gateCliOrder`
+ * cases from the account's ledger and sent brackets as the case draws them, and print both as the gate left them.
  */
 
 const ACCOUNT = 'main';
@@ -29,6 +32,8 @@ const OTHER = 'OTHER';
 /** Venues whose fill events count, so a send is never stuck uncountable. */
 const COUNTED_VENUES = ['binance', 'bybit', 'okx', 'hyperliquid'];
 const VENUES = ['binance', 'bybit', 'bybitinverse', 'okx', 'mexc', 'hyperliquid', 'phemex', 'bitget', 'blofin'];
+/** Venues whose engine refuses an entry carrying a stop: every one, a market one, or one past its largest order. */
+const STOP_REFUSING_VENUES = ['cryptocom', 'coinbase', 'kraken', 'apexomni'];
 
 interface ChaseSpec {
   readonly id: string;
@@ -51,13 +56,22 @@ interface TwapSpec {
 }
 
 interface StoreSpec {
-  readonly markets: Market[];
+  readonly markets: ListedMarket[];
   readonly tickers: { symbol: string; last: number; bid: number; ask: number }[];
   readonly positions: Position[];
   readonly orders: Order[];
   readonly balance?: Record<string, unknown>;
-  readonly loaded: { readonly positions: boolean };
+  readonly loaded: {
+    readonly positions: boolean;
+    readonly positionsComplete: boolean;
+    readonly positionsStale: boolean;
+  };
+  /** The account's reported mode; the algo family leaves it out (its answer shows no leg). */
+  readonly options?: { readonly isHedged: boolean };
 }
+
+/** A market with the smallest order its venue's engine states, in order units. */
+type ListedMarket = Market & { readonly orderMinimum: number };
 
 interface AlgoStartCase {
   readonly exchange: { readonly name: string; readonly store: StoreSpec; readonly freshPositionsRead: boolean };
@@ -118,9 +132,14 @@ const genStore = (rng: Rng, kept: boolean) => {
   // the Rust engine lists no quanto market, so a quanto scene is listed without its `info`
   const market = {
     ...listed,
-    limits: { ...listed.limits, amount: { ...listed.limits.amount, min: rng.pick([lot, lot, lot * 5, lot * 40, 0]) } },
+    limits: {
+      ...listed.limits,
+      amount: { ...listed.limits.amount, max: rng.pick([1e7, lot * 10, lot * 40]) },
+    },
+    // what the venue publishes, beside what its engine says an order must be (in contracts on OKX, BloFin and MEXC)
+    orderMinimum: rng.pick([lot, lot, lot * 5, lot * 40, 0]),
     ...(rng.chance(0.03) ? { option: { strike: center } } : {}),
-  } as Market;
+  } as ListedMarket;
   const orders = spec.orders.map((order) => {
     const conditional = order.type !== OrderType.Limit && order.type !== OrderType.Market;
     const extra = {
@@ -197,7 +216,11 @@ const genStore = (rng: Rng, kept: boolean) => {
     positions,
     orders,
     ...(balance ? { balance } : {}),
-    loaded: { positions: kept || !rng.chance(0.05) },
+    loaded: {
+      positions: kept || !rng.chance(0.05),
+      positionsComplete: rng.chance(0.8),
+      positionsStale: rng.chance(0.15),
+    },
   };
   return { store, market, center, lot };
 };
@@ -224,7 +247,7 @@ const genTwaps = (rng: Rng, symbol: string, lot: number): TwapSpec[] =>
     ...(rng.chance(0.3) ? { inFlight: { size: rng.int(1, 5) * lot } } : {}),
   }));
 
-const runAlgoStart = (c: AlgoStartCase) => {
+const fakeExchange = (c: Pick<AlgoStartCase, 'exchange' | 'chases' | 'twaps'>) => {
   resetCliEnforcedRiskLedgers();
   twapManager.runningTwaps.clear();
   chaserOrderManagerInstance.instances.length = 0;
@@ -232,6 +255,9 @@ const runAlgoStart = (c: AlgoStartCase) => {
     name: c.exchange.name,
     store: c.exchange.store,
     placeOrder: async () => [],
+    sliceMinimum: (symbol: string) => ({
+      minimum: c.exchange.store.markets.find((market) => market.symbol === symbol)?.orderMinimum ?? 0,
+    }),
     ...(c.exchange.freshPositionsRead
       ? { readPositions: async () => undefined, capabilities: { freshPositions: true } }
       : {}),
@@ -256,6 +282,11 @@ const runAlgoStart = (c: AlgoStartCase) => {
       options: { activeMarket: { symbol: twap.symbol }, side: twap.side, reduceOnly: twap.reduceOnly },
       state: { status: twap.status, ordersSizes: twap.ordersSizes, inFlight: twap.inFlight },
     } as never);
+  return exchange;
+};
+
+const runAlgoStart = (c: AlgoStartCase) => {
+  const exchange = fakeExchange(c);
   const reports: string[] = [];
   const { host } = c;
   setCliEnforcedRiskHost(
@@ -269,6 +300,115 @@ const runAlgoStart = (c: AlgoStartCase) => {
     return { size: gateCliAlgoStart(exchange, c.input), reports };
   } catch (error) {
     if (error instanceof EnforcedRiskRefusalError) return { refused: error.message };
+    throw error;
+  } finally {
+    Date.now = now;
+    setCliEnforcedRiskHost(undefined);
+    resetCliEnforcedRiskLedgers();
+    twapManager.runningTwaps.clear();
+    chaserOrderManagerInstance.instances.length = 0;
+  }
+};
+
+interface OrderCase extends Omit<AlgoStartCase, 'input'> {
+  readonly ledger: EnforcedRiskReservations | null;
+  readonly sentBrackets: { readonly long?: number; readonly short?: number };
+  readonly order: PlaceOrderOpts;
+  readonly sendId: string;
+}
+
+/** Sends this process already holds on the trade, written by the real ledger. */
+const genLedger = (rng: Rng, symbol: string, center: number, lot: number, hedged: boolean) => {
+  let ledger = NO_RESERVATIONS;
+  for (let i = 0; i < rng.int(0, 2); i += 1) {
+    const side = sideOf(rng);
+    const sign = side === OrderSide.Buy ? -1 : 1;
+    const leg: ReservationLeg = !hedged ? 'net' : side === OrderSide.Buy ? 'long' : 'short';
+    try {
+      ledger = reserveSend(ledger, {
+        sendId: `prior-${i}`,
+        clientIds: [],
+        account: ACCOUNT,
+        symbol,
+        side,
+        leg,
+        price: center * (1 + (-sign * rng.range(0, 0.5)) / 100),
+        nativeSize: rng.int(1, 20) * lot,
+        marketFilled: rng.chance(0.6),
+        ...(rng.chance(0.5)
+          ? { bracketStop: rng.chance(0.3) ? null : center * (1 + (sign * rng.range(0.5, 4)) / 100) }
+          : {}),
+      });
+    } catch {
+      // a send the ledger refuses (a hedge closer) is not held
+    }
+  }
+  return ledger;
+};
+
+const genOrder = (rng: Rng, symbol: string, side: OrderSide, center: number, lot: number, kept: boolean) => {
+  const sign = side === OrderSide.Buy ? -1 : 1;
+  // the CLI attaches no stop to a resting opening, so a kept trade mostly adds at market
+  const type =
+    kept && rng.chance(0.7)
+      ? OrderType.Market
+      : rng.pick([OrderType.Market, OrderType.Market, OrderType.Limit, OrderType.Limit, OrderType.Conditional]);
+  const rest = center * (1 + (sign * rng.range(0, 1.5)) / 100);
+  const trigger = center * (1 - (sign * rng.range(0.2, 2)) / 100);
+  const stop = center * (1 + (sign * rng.range(0.3, 6)) / 100);
+  return {
+    symbol,
+    side,
+    type,
+    amount: rng.int(1, kept && rng.chance(0.5) ? 2_000 : 80) * lot,
+    ...(type === OrderType.Limit || rng.chance(0.2) ? { price: rest } : {}),
+    ...(type === OrderType.Conditional || (type === OrderType.Limit && rng.chance(0.15))
+      ? { triggerPrice: trigger }
+      : {}),
+    ...(rng.chance(0.4) ? { stopLoss: rng.pick([stop, stop, stop, 0, center * (1 - (sign * 2) / 100)]) } : {}),
+    ...(!kept && rng.chance(0.05) ? { reduceOnly: true } : {}),
+    ...(!kept && rng.chance(0.03) ? { close: true } : {}),
+  } as PlaceOrderOpts;
+};
+
+/** The gate mints `cli-send:<n>` from a module counter; the case names the id instead. */
+const withSendId = (value: unknown, minted: string | undefined, sendId: string): unknown => {
+  if (value === minted && minted !== undefined) return sendId;
+  if (Array.isArray(value)) return value.map((item) => withSendId(item, minted, sendId));
+  if (typeof value !== 'object' || value === null) return value;
+  // walked, not passed through JSON, which turns a NaN price into null
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, withSendId(item, minted, sendId)]));
+};
+
+const runOrder = (c: OrderCase) => {
+  const exchange = fakeExchange(c);
+  const reports: string[] = [];
+  const { host, order } = c;
+  if (c.ledger) writeCliLedger(ACCOUNT, c.ledger);
+  if (c.sentBrackets.long !== undefined) noteSentBracket(ACCOUNT, order.symbol, OrderSide.Buy, c.sentBrackets.long);
+  if (c.sentBrackets.short !== undefined) noteSentBracket(ACCOUNT, order.symbol, OrderSide.Sell, c.sentBrackets.short);
+  setCliEnforcedRiskHost(
+    host
+      ? { readSettings: () => host.settings, accountOf: () => host.account, report: (m) => reports.push(m) }
+      : undefined,
+  );
+  const market = c.exchange.store.markets[0];
+  const now = Date.now;
+  Date.now = () => c.at;
+  const held = () => {
+    const ledger = cliLedgerOf(ACCOUNT);
+    const minted = ledger.sends.find((r) => /^cli-send:\d+$/.test(r.sendId))?.sendId;
+    return {
+      ledger: withSendId(ledger, minted, c.sendId),
+      sentBrackets: sentBracketsOf(ACCOUNT, order.symbol),
+    };
+  };
+  try {
+    const sent = gateCliOrder(exchange, market, order);
+    if (sent === order) return { kind: 'ungoverned' };
+    return { kind: 'admitted', sent, reports, ...held() };
+  } catch (error) {
+    if (error instanceof EnforcedRiskRefusalError) return { kind: 'refused', message: error.message, ...held() };
     throw error;
   } finally {
     Date.now = now;
@@ -311,5 +451,42 @@ export const CLI_FAMILIES: Record<string, Family> = {
       };
     },
     run: (c: AlgoStartCase) => runAlgoStart(c),
+  },
+  gateCliOrder: {
+    cases: 2500,
+    input: (rng): OrderCase => {
+      const kept = rng.chance(0.4);
+      const name = rng.pick(rng.chance(0.2) ? STOP_REFUSING_VENUES : kept ? COUNTED_VENUES : VENUES);
+      const { store, market, center, lot } = genStore(rng, kept);
+      const held = store.positions.find((p) => p.symbol === market.symbol);
+      const adds = held && (kept || rng.chance(0.6));
+      const side = adds ? (held.side === PositionSide.Long ? OrderSide.Buy : OrderSide.Sell) : sideOf(rng);
+      const rows = store.positions.filter((p) => p.symbol === market.symbol);
+      // sent while flat, an order may be held on the leg of the reported mode, whatever the row shows since (TEAL-1266)
+      const hedged = rows.length > 0 && rng.chance(0.85) ? rows[0].positionMode === 'hedged' : rng.chance(0.5);
+      const options = { isHedged: rng.chance(0.5) };
+      const bracket = (sign: number) => center * (1 + (sign * rng.range(0.3, 6)) / 100);
+      return {
+        exchange: { name, store: { ...store, options }, freshPositionsRead: rng.chance(0.5) },
+        chases: genChases(rng, market.symbol, lot),
+        twaps: genTwaps(rng, market.symbol, lot),
+        host:
+          !kept && rng.chance(0.03)
+            ? null
+            : {
+                settings: genSettings(rng, market.symbol, center, kept),
+                ...(kept || rng.chance(0.98) ? { account: ACCOUNT } : {}),
+              },
+        ledger: rng.chance(0.3) ? null : genLedger(rng, market.symbol, center, lot, hedged),
+        sentBrackets: {
+          ...(rng.chance(0.2) ? { long: bracket(-1) } : {}),
+          ...(rng.chance(0.2) ? { short: bracket(1) } : {}),
+        },
+        order: genOrder(rng, market.symbol, side, center, lot, kept),
+        sendId: 'send-under-test',
+        at: 1_765_000_000_000 + rng.int(0, 1_000_000),
+      };
+    },
+    run: (c: OrderCase) => runOrder(c),
   },
 };
