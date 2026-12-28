@@ -779,6 +779,116 @@ async fn a_refused_placement_drops_the_cover_and_is_tried_until_a_page_places() 
     assert_eq!(outbox.said_covers().len(), 1, "it places them again");
 }
 
+// A rate limit, the venue's or the engine's own, passes by itself: a burst never flips the maintainer.
+#[tokio::test]
+async fn rate_limited_placements_keep_the_cover_for_its_eight_seconds() {
+    for outcome in [Outcome::Rejected, Outcome::NotSent] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let outbox = crate::event_link::Outbox::new("box-1");
+        let mut world = telling(world(), &outbox);
+        *world.venue.answer.borrow_mut() = Some(Box::new(move |_| {
+            Err(refusal(Some(outcome), &[]).kind(ErrorKind::RateLimited))
+        }));
+        world
+            .resident
+            .deliver(&delivery_known_as("asl:one", 1, true));
+        world.round(true).await;
+        for step in 0..8 {
+            clock.set(1_002_100.0 + 1_000.0 * f64::from(step));
+            world.round(true).await;
+            world.round(false).await;
+            assert!(!world.placed().is_empty());
+            assert_eq!(outbox.said_covers().len(), 1, "{outcome:?} {step}");
+            assert!(outbox.asked_pages().is_empty());
+        }
+        clock.set(1_002_100.0 + COVER_KEPT_MS);
+        world.round(false).await;
+        assert!(outbox.said_covers().is_empty(), "{outcome:?}");
+        assert_eq!(outbox.asked_pages(), ["asl:one"]);
+    }
+}
+
+fn set_positions_stale(world: &World, stale: bool) {
+    let mut store = world.venue.store.borrow_mut();
+    store.loaded.as_mut().unwrap().positions_stale = stale;
+}
+
+// The stream is down: any list out of date counts, also where the resident still plans on it.
+#[tokio::test]
+async fn any_list_out_of_date_for_eight_seconds_drops_the_cover() {
+    for (coverage, positions) in [
+        (OrderCoverage::Current, true),
+        (OrderCoverage::Loaded, true),
+        (OrderCoverage::Loaded, false),
+    ] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let outbox = crate::event_link::Outbox::new("box-1");
+        let mut world = telling(world(), &outbox);
+        world.resident.coverage = coverage;
+        if coverage == OrderCoverage::Loaded {
+            world.resident.check_order_view = None;
+        }
+        world.venue.store.borrow_mut().positions.clear();
+        world
+            .resident
+            .deliver(&delivery_known_as("asl:one", 1, true));
+        world.round(true).await;
+        clock.set(1_010_000.0);
+        world.round(false).await;
+        assert_eq!(outbox.said_covers().len(), 1, "control: lists are current");
+        if positions {
+            set_positions_stale(&world, true);
+        } else {
+            set_orders_stale(&world, true);
+        }
+        world.round(false).await;
+        clock.set(1_010_000.0 + COVER_KEPT_MS - 100.0);
+        world.round(false).await;
+        assert_eq!(outbox.said_covers().len(), 1);
+        clock.set(1_010_000.0 + COVER_KEPT_MS);
+        world.round(false).await;
+        assert!(outbox.said_covers().is_empty());
+        assert_eq!(outbox.asked_pages(), ["asl:one"]);
+    }
+}
+
+// Only a page can see a position opened while the stream is down. The control has no page.
+#[tokio::test]
+async fn a_position_opened_elsewhere_while_blind_gets_its_stop_from_the_page() {
+    for page_open in [true, false] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let outbox = crate::event_link::Outbox::new("box-1");
+        let mut world = telling(world(), &outbox);
+        let position = world.venue.store.borrow_mut().positions.remove(0);
+        set_positions_stale(&world, true);
+        world
+            .resident
+            .deliver(&delivery_known_as("asl:one", 1, true));
+        world.round(true).await;
+        clock.set(1_000_000.0 + COVER_KEPT_MS);
+        world.round(false).await;
+        assert_eq!(outbox.asked_pages(), ["asl:one"]);
+        if page_open {
+            hear_page(&outbox, &[StopCover::AutoStop], 8_000);
+            world.round(false).await;
+            assert!(world.resident.yielding);
+            let stop = full_stop_at("page-1", 59_000.0);
+            world.venue.store.borrow_mut().orders.push(stop);
+        }
+        world.venue.store.borrow_mut().positions.push(position);
+        set_positions_stale(&world, false);
+        for step in 2..6 {
+            clock.set(1_000_000.0 + 5_000.0 * f64::from(step));
+            world.round(true).await;
+        }
+        assert_eq!(outbox.said_covers().len(), 1);
+        let writes = world.writes();
+        let places = writes.iter().filter(|write| **write == "place").count();
+        assert_eq!(places, usize::from(!page_open), "{writes:?}");
+        assert!(!writes.contains(&"cancel"), "{writes:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_unknown_placement_keeps_the_cover_until_a_read_settles_it() {
     use engine::OrderStatus::Open;

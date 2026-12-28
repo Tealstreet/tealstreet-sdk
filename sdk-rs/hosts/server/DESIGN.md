@@ -1879,8 +1879,9 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   added in `say_cover`. Any end (a client takes over, Auto SL off, a stop, a drop or a panic) goes at once; a dead box or
   link lapses in 8 s and the page places again. With no key nothing is said. Two stops for a while beat none.
 - **Says nothing it cannot do (TEAL-1248).** The resident drops the cover when a placement was refused or failed, and when
-  it has waited `COVER_KEPT_MS` (8 s) for a current list, for a placement's answer or for an unknown one's outcome; a
-  shorter wait never flips the maintainer. It keeps trying, and its `writers` entry says `asks`: the hub answers `pages`
+  it has waited `COVER_KEPT_MS` (8 s) for current lists, for a placement's answer or for an unknown one's outcome; a
+  shorter wait never flips the maintainer. Either list out of date counts on every venue, also where the resident still
+  plans on it: a position opened meanwhile does not show there. A rate-limited placement counts as an unknown one. It keeps trying, and its `writers` entry says `asks`: the hub answers `pages`
   with what the page holding the lease says it places. The resident stops writing only while such a page says `autoStop`
   (`page_places`), so with no page, an older page or an older hub it writes as before. The cover comes back once the lists
   are current and the failed side holds its stop, is flat or is excluded, with the takeover below. The settle is skipped

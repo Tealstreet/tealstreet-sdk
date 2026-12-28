@@ -1884,17 +1884,18 @@ impl Resident {
     /// Whether the resident is to say it places no stop: a placement was refused, or its outcome or
     /// a current list has been waited for too long. Once so, until each of them is settled.
     fn cannot_place(&mut self, now: f64) -> bool {
-        let blind = {
-            let store = self.port.store();
-            self.waiting_for_orders.is_some()
-                || !self.coverage.covers(&store)
-                || !store.loaded.is_some_and(|loaded| loaded.positions)
-        };
-        self.blind_since = blind.then(|| self.waits_since().unwrap_or(now));
+        self.note_blind(now);
         if self.withheld {
-            return blind || !self.unplaced.is_empty();
+            return self.blind_since.is_some() || !self.unplaced.is_empty();
         }
         self.cover_ends().is_some_and(|at| at <= now)
+    }
+
+    /// Notes since when a list is out of date, on every venue: also where the resident still plans on
+    /// one, since a position opened meanwhile does not show there. It decides the cover alone.
+    fn note_blind(&mut self, now: f64) {
+        let blind = self.waiting_for_orders.is_some() || !store_lists_current(&self.port.store());
+        self.blind_since = blind.then(|| self.waits_since().unwrap_or(now));
     }
 
     fn waits_since(&self) -> Option<f64> {
@@ -3244,6 +3245,7 @@ impl Resident {
         let waited = tokio::time::timeout(WRITE_ANSWER, async {
             tokio::pin!(answer);
             loop {
+                self.note_blind(executor::now_ms());
                 let cover_left = self
                     .cover
                     .as_ref()
@@ -3849,9 +3851,16 @@ impl Resident {
         if let Some(side) = side {
             let ends = match &result {
                 SendResult::Done { .. } => None,
-                SendResult::Failed { .. } if uncertain => self.unplaced.get(&side).copied(),
-                SendResult::Failed { .. } if !fenced => Some(executor::now_ms()),
-                _ => unplaced_before,
+                _ if fenced => unplaced_before,
+                // a rate limit passes: like an unknown outcome it has its 8 s from the send
+                SendResult::Failed { fields, .. }
+                    if uncertain
+                        || fields.kind.as_deref() == Some(ErrorKind::RateLimited.as_str()) =>
+                {
+                    self.unplaced.get(&side).copied()
+                }
+                SendResult::Failed { .. } => Some(executor::now_ms()),
+                SendResult::AccountChanged => unplaced_before,
             };
             match ends {
                 Some(ends) => self.unplaced.insert(side, ends),
