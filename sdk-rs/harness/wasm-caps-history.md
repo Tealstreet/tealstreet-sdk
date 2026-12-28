@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4616 combined ceiling on master with #4728
+
+#4728 raised the combined cap to 23023616 B while #4616 was open. This adds #4616's own raise of 9216 B (23003136 to
+23012352) to it. CI measured #4616 at 23007797 B at `f4587f6d67`, on master `ca78efd16e` without #4728, so this is a
+sum of the two raises, not a measurement of both together. The BingX cap does not change.
+
+| module | cap before | cap after |
+| --- | ---: | ---: |
+| combined | 23023616 | 23032832 |
+
 ## 2026-12-27 — #4616 BingX and combined ceilings
 
 BingX now reads the account's position mode before it places, closes or amends (TEAL-1164). CI measured the venue
@@ -19,6 +29,15 @@ rounded up to a KiB.
 | --- | ---: | ---: | ---: |
 | bingx | [2658571](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180721185/job/161360094180) | 2656256 | 2669568 |
 | combined | 23002018 (projected) | 23003136 | 23012352 |
+
+## 2026-12-27 — #4728 raises the combined ceiling
+
+SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [23012403](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52175441413/job/161342068858) | 23003136 | 23023616 |
 
 ## 2026-12-27 — combined ceiling for #4789 from CI's measurement on master
 

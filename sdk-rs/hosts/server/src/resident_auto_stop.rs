@@ -663,6 +663,7 @@ fn follow_closed_trades(
         positions: &positions_of(store),
         positions_loaded: loaded.positions,
         positions_complete: loaded.positions_complete,
+        positions_stale: loaded.positions_stale,
         balance_loaded: loaded.balance,
         live: lists_live(private_live, loaded.orders_stale, loaded.positions_stale),
         positions_requested_at: store.positions_requested_at,
@@ -672,21 +673,20 @@ fn follow_closed_trades(
     state.follow_closed_trades(account, None, &view, executor::now_ms())
 }
 
-/// TS readSidePosition: one side of a `readPositions` answer. None where the venue has no such read, it
-/// failed, or the answer is malformed: none of those says anything about the side.
-fn side_position(read: Option<&FreshRead>, ask: &SideAsk) -> Option<SidePosition> {
-    let read = read?;
-    if read.skipped.contains(&ask.symbol) {
-        return Some(SidePosition::Unlisted);
+/// TS readSidePosition: one side of a `readPositions` answer.
+fn side_position(read: &FreshRead, symbol: &str, side: PositionSide) -> SidePosition {
+    if read.skipped.iter().any(|skipped| skipped == symbol) {
+        return SidePosition::Unlisted;
     }
-    let open = read.open.iter().any(|row| {
-        row.symbol == ask.symbol && row.side == side_name(ask.side) && row.contracts != 0.0
-    });
-    Some(if open {
+    let open = read
+        .open
+        .iter()
+        .any(|row| row.symbol == symbol && row.side == side_name(side) && row.contracts != 0.0);
+    if open {
         SidePosition::Open
     } else {
         SidePosition::Flat
-    })
+    }
 }
 
 /// The positions tables and row changes counted, what the store had loaded, and whether the private
@@ -699,8 +699,8 @@ type Followed = (
     bool,
 );
 
-/// A positions read on its way, with the sides it was asked for.
-type SideRead = std::pin::Pin<Box<dyn Future<Output = (Vec<SideAsk>, Option<FreshRead>)>>>;
+/// A positions read on its way, with the sides it was asked for and when.
+type SideRead = std::pin::Pin<Box<dyn Future<Output = (Vec<SideAsk>, f64, Option<FreshRead>)>>>;
 
 impl Snapshot {
     fn read(
@@ -927,6 +927,8 @@ pub(crate) struct Resident {
     margin_rows: BTreeMap<String, bool>,
     /// The last round ran without `both_lists_current`, so what waits for them needs another.
     awaits_lists: bool,
+    /// The same for the positions alone: what waits on them does not also wait for the orders (TEAL-1099).
+    awaits_positions: bool,
     writer: Writer,
     /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
     acting: Writer,
@@ -1385,6 +1387,12 @@ fn store_lists_current(store: &AlgoStore) -> bool {
     })
 }
 
+fn store_positions_current(store: &AlgoStore) -> bool {
+    store
+        .loaded
+        .is_some_and(|loaded| loaded.positions && !loaded.positions_stale)
+}
+
 /// A positions read proves `side` of `symbol` flat, by the risk crate's `side_open`: an unloaded
 /// read, an out-of-date one, an incomplete one with no row of it, or a row of zero contracts with
 /// notional left, proves nothing.
@@ -1667,6 +1675,7 @@ impl Resident {
             },
             margin_rows: BTreeMap::new(),
             awaits_lists: false,
+            awaits_positions: false,
             writer: Writer::Client,
             acting: Writer::Client,
             client_may_write: false,
@@ -1846,8 +1855,11 @@ impl Resident {
             };
             // the maintainer runs as the web's does: on rows, a delivery or a due recheck
             let mut woken = tokio::select! {
-                Some((asked, read)) = self.side_reads.next(), if !self.side_reads.is_empty() => {
+                Some((asked, asked_at, read)) = self.side_reads.next(), if !self.side_reads.is_empty() => {
                     let answered = self.note_side_answers(&asked, read.as_ref());
+                    if let Some(read) = &read {
+                        self.landed.note_read(asked_at, &|symbol, side| side_position(read, symbol, side));
+                    }
                     let landed = self
                         .landed
                         .observe(&self.port.store(), &[], executor::now_ms());
@@ -1985,10 +1997,9 @@ impl Resident {
         let Some(policy) = &mut self.policy else {
             return;
         };
-        let asks = policy
-            .state
-            .take_side_asks(&self.account, executor::now_ms());
-        let counts = self.landed.take_ask(executor::now_ms());
+        let asked_at = executor::now_ms();
+        let asks = policy.state.take_side_asks(&self.account, asked_at);
+        let counts = self.landed.take_ask(asked_at);
         if asks.is_empty() && !counts {
             return;
         }
@@ -2011,7 +2022,7 @@ impl Resident {
                     "{account}: resident auto stop: positions read failed: {cause}"
                 ));
             }
-            (asks, read.ok())
+            (asks, asked_at, read.ok())
         }));
     }
 
@@ -2021,7 +2032,9 @@ impl Resident {
         };
         let mut dropped = false;
         for ask in asked {
-            if let Some(answer) = side_position(read, ask) {
+            // no such read, a failed one or a malformed answer says nothing about the side
+            if let Some(read) = read {
+                let answer = side_position(read, &ask.symbol, ask.side);
                 dropped |= policy.state.note_side_answer(&self.account, ask, answer);
             }
         }
@@ -2212,6 +2225,7 @@ impl Resident {
         }
         // a list coming back up to date may change no row
         if (self.awaits_lists && store_lists_current(&self.port.store()))
+            || (self.awaits_positions && store_positions_current(&self.port.store()))
             || (self.waiting_for_orders.is_some() && self.coverage.covers(&self.port.store()))
         {
             return true;
@@ -2239,6 +2253,7 @@ impl Resident {
     async fn round(&mut self, woken: bool) {
         // also when not the writer: a side can be proven flat with no row changed (TEAL-1099)
         self.awaits_lists = !store_lists_current(&self.port.store());
+        self.awaits_positions = !store_positions_current(&self.port.store());
         if self.waiting_for_orders.is_some() && self.coverage.covers(&self.port.store()) {
             self.orders_current();
         }
@@ -2259,6 +2274,7 @@ impl Resident {
             }
             // a list may have gone out of date while the native account was asked
             self.awaits_lists |= !store_lists_current(&self.port.store());
+            self.awaits_positions |= !store_positions_current(&self.port.store());
             // also when not the writer: a predecessor not yet disposed may end a shared hold
             self.take_on_confirmed(&mut policy.state);
             self.note_whole_orders(&mut policy.state);
@@ -2488,7 +2504,9 @@ impl Resident {
             self.landed.missed_fills();
         }
         let moved = change.orders || change.positions || change.orders_read || change.resync;
-        (moved || !change.fills.is_empty())
+        let loaded = self.port.store().loaded.unwrap_or_default();
+        let dated = loaded.positions_stale != self.landed.out_of_date();
+        (moved || dated || !change.fills.is_empty())
             && self
                 .landed
                 .observe(&self.port.store(), &change.fills, executor::now_ms())
