@@ -304,6 +304,11 @@ const HYRO_TPSL_MODE_FROM_STOP_TYPE: Record<string, string | undefined> = {
 
 const isBybitPositionTpslMode = (mode: unknown) => typeof mode === 'string' && BYBIT_POSITION_TPSL_MODES.has(mode);
 
+/** A trigger entry carrying its own stop has a `tpslMode` too: the leg's, not a position stop's (TEAL-1286). */
+export const isBybitTriggerEntry = (o: Record<string, any>) =>
+  v(o, 'stopOrderType') === 'Stop' &&
+  ![v(o, 'reduceOnly'), v(o, 'closeOnTrigger')].some((flag) => flag === true || flag === 'true');
+
 /**
  * A stop's lifetime, as Rust `map_order` normalizes it (TEAL-528): Full and Partial TP/SL cancel when the position
  * goes flat, a mode-less native stop is standalone, and HyroTrader or an unrecognized mode stays unknown. `leg` is
@@ -3875,7 +3880,7 @@ export class BybitExchange extends BaseExchange {
     const closeOnTrigger = v(o, 'closeOnTrigger') === true || v(o, 'closeOnTrigger') === 'true';
     // HyroTrader's live push has no `tpslMode`; its stop type still tells whole from sized (TEAL-972).
     const tpslMode = v(o, 'tpslMode') || (isHyro ? HYRO_TPSL_MODE_FROM_STOP_TYPE[stopOrderType] : undefined);
-    const isPositionTpslMode = isBybitPositionTpslMode(tpslMode);
+    const isPositionTpslMode = isBybitPositionTpslMode(tpslMode) && (isHyro || !isBybitTriggerEntry(o));
     const createTypeOrderType = isPositionTpslMode
       ? POSITION_TPSL_ORDER_TYPE_FROM_CREATE_TYPE[v(o, 'createType')]
       : undefined;

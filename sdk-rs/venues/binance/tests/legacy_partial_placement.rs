@@ -146,14 +146,19 @@ fn spot_split_lots_keep_the_legacy_partial_write_sequence() {
 // Each logical row names its leg, so the app can say which one was not sent.
 fn a_split_bracket_names_each_leg_when_its_take_profit_is_refused() {
     use safe_cex_engine::write_plan::{ElementResult, LegRole};
-    for (variant, entry, leg) in [
-        (Variant::UsdM, "/fapi/v1/order", "/fapi/v1/algoOrder"),
-        (Variant::Spot, "/api/v3/order", "/api/v3/order"),
+    for (variant, kind, entry, leg) in [
+        (
+            Variant::UsdM,
+            "limit",
+            "/fapi/v1/order",
+            "/fapi/v1/algoOrder",
+        ),
+        (Variant::Spot, "market", "/api/v3/order", "/api/v3/order"),
     ] {
         let mut h = ready(variant);
         h.event(Event::Command(Command::PlaceOrders {
             command: 77,
-            orders: serde_json::from_str(r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":5,"price":100,"stopLoss":90,"takeProfit":110}]"#).unwrap(),
+            orders: serde_json::from_str(&format!(r#"[{{"symbol":"BTCUSDT","type":"{kind}","side":"buy","amount":5,"price":100,"stopLoss":90,"takeProfit":110}}]"#)).unwrap(),
         }));
         let first = h.take(entry);
         h.reply(first.id, 200, "", r#"{"orderId":1}"#);

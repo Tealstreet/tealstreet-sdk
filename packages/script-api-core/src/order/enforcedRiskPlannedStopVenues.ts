@@ -11,13 +11,14 @@ type RestingKinds = { readonly limit: boolean; readonly trigger: boolean };
 
 /**
  * Venue and resting kind where the stop the gate names rides the entry: atomic with it and scoped to it, measured live
- * on single entries (TEAL-478). Only Hyperliquid was also run through a partial fill and a flatten. No trigger kind is
- * listed (TEAL-1286, measured 2026-12-27): none is proven to cover a part fill. The doc above has each venue's reason.
+ * on single entries (TEAL-478). Only Hyperliquid and Bybit linear were also run through a partial fill. A trigger kind is
+ * listed only where its stop also covers a part fill (TEAL-1286): Hyperliquid refuses such an order, Bitget's unified
+ * account drops the stop unsaid, Phemex's covers the whole position, BloFin and OKX start it on a full fill.
  */
 const ATTACHED_STOP_ON_RESTING: Readonly<Partial<Record<ExchangeName, RestingKinds>>> = {
   // 2026-12-09: DOGE 260@0.043846 + 240@0.045721 (`normalTpsl`) left two Stop Market children, `isPositionTpsl`
-  // false. 2026-12-11: MEGA partly filled, the position closed reduce-only, and the entry's child stayed live
-  // and linked to the resting remainder.
+  // false. The stop stays with the entry but works only once the entry has filled whole, and is cancelled with a
+  // part-filled one (2026-12-27, TEAL-1267): the engine then gives the filled part a stop of its own first.
   hyperliquid: { limit: true, trigger: false },
   // 2026-12-09: DOGEUSDT 120@0.0438 + 130@0.0457 left two TP/SL rows, slQty 120 and 130.
   bitunix: { limit: true, trigger: false },
@@ -32,7 +33,9 @@ const ATTACHED_STOP_ON_RESTING: Readonly<Partial<Record<ExchangeName, RestingKin
   lighter: { limit: true, trigger: false },
   // 2026-12-09, with SDK #4178 (`tpslMode: Partial`): DOGEUSDT 150@0.044 + 150@0.046 left two `PartialStopLoss`,
   // 150 each; BTCUSD 5+5 alike. Every engine that sends Bybit orders carries #4178 since 2026-12-13.
-  bybit: { limit: true, trigger: false },
+  // 2026-12-27 (TEAL-1286), linear only: a trigger entry kept its stop through edits of its trigger and size, and its fill
+  // created a `PartialStopLoss` for the filled size at once. A part-filled limit entry had one for the filled part.
+  bybit: { limit: true, trigger: true },
   bybitinverse: { limit: true, trigger: false },
   // Not listed: phemex, hyrotrader, woo, orderly (position-scoped); backpack limits and the split-bracket venues
   // (not atomic); bitget (classic accounts untested); apexomni (the SDK's open-orders read misses its attached

@@ -23,11 +23,14 @@ pub mod execution_group;
 mod execution_rows;
 pub mod fence;
 pub mod fresh_positions;
+#[cfg(feature = "gone-orders")]
+pub mod gone_order;
 pub mod history;
 pub mod history_output;
 mod id_map;
 pub(crate) use id_map::IdMap;
 mod balance_output;
+pub mod builder_fee;
 mod fill_output;
 pub mod json;
 pub mod log;

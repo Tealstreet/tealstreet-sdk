@@ -125,8 +125,8 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   resting (terminal, Triggered, PendingCancel) are never edited and need
   neither; one with no price keeps the stored order's price, or zero. Before this, one such row made the whole orders snapshot malformed and
   froze every write (TEAL-21).
-- A native `110001` cancel answer satisfies the cancellation intent without a
-  resend. Existing fresh-read, fill-retention and unknown-outcome protections
+- A native `110001`/`170213` cancel answer is never resent, and does not say whether the
+  order filled: a plain cancel ends as the order's own status says (TEAL-1262, "A cancel that finds its order already gone" in `sdk-rs/README.md`). Existing fresh-read, fill-retention and unknown-outcome protections
   remain authoritative; it does not invent a cancellation or fill event.
 - `CancelOrdersWithSymbols` cancels an id the store holds no row for only when
   the command carries `own_orders`: the chaser or a TWAP naming an order it placed,
@@ -573,6 +573,12 @@ the add moved the first entry's stop. With `Partial` the same pair left two `Par
 orders, 150 at 0.044 and 150 at 0.046 (BTCUSD inverse alike). A resting entry gets its leg
 only on fill, and a fill's leg is a Partial position stop, so later edits take the Partial
 stop path (`plan_partial_stop_amend`; TEAL-159).
+
+A trigger entry carrying a stop is listed with `stopOrderType: Stop` and the leg's own `tpslMode`
+(live 2026-12-27, TEAL-1286). `map_order` keeps it an opening `Conditional` with the stop as its
+leg; only a closing row's `tpslMode` marks a position TP/SL. Its fill creates a `PartialStopLoss`
+for the filled size, and a part-filled limit entry has one for the filled part. The position's own
+`stopLoss` stays empty. HyroTrader's rows were not measured and keep their earlier reading.
 
 Spot keeps its own attached-leg fields, and HyroTrader keeps first-and-remainder Full legs:
 the Hyro simulator ignores `tpslMode` and still replaced the first stop with a 300 one at 0.046.

@@ -665,6 +665,14 @@ fn mixed_native_cancel_batch_with_proven_effects_is_known_partial_not_rejected()
         h.engine.store().order("13").unwrap().status,
         OrderStatus::Canceled
     );
+    assert!(h.result(715).is_none(), "held for order 13's status");
+    h.answer_gone(
+        "/fapi/v1/order?",
+        "orderId=13",
+        "BTCUSDT",
+        ("13", "client13"),
+        "CANCELED",
+    );
     assert!(h.failures.iter().all(|(id, _)| *id != 715));
 }
 

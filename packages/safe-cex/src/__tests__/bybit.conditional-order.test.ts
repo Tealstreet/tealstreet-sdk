@@ -171,6 +171,29 @@ describe('Bybit conditional orders', () => {
     },
   );
 
+  it.each(['bybit', 'bybitinverse'] as const)(
+    '%s reads a trigger entry with its own stop as an opening order, and the stop as its leg (TEAL-1286)',
+    (name) => {
+      const Exchange = name === 'bybitinverse' ? BybitInverseExchange : BybitExchange;
+      const exchange = new Exchange(name, { key: 'key', secret: 'secret', testnet: false } as any, createStore());
+      const row = { symbol: name === 'bybitinverse' ? 'BTCUSD' : 'BTCUSDT', createType: 'CreateByStopOrder' };
+      for (const tpslMode of ['Partial', 'Full']) {
+        const [entry, stop] = exchange.mapOrder(rawOrder({ ...row, stopLoss: '29000', tpslMode }));
+        expect(entry).toMatchObject({
+          type: OrderType.Conditional,
+          side: OrderSide.Buy,
+          amount: 0.5,
+          reduceOnly: false,
+        });
+        expect(entry.extra?.stopScope).toBeUndefined();
+        expect(stop).toMatchObject({ type: OrderType.StopLoss, side: OrderSide.Sell, price: 29000 });
+        expect(stop.extra?.stopScope).toBe(POSITION);
+      }
+      const [closing] = exchange.mapOrder(rawOrder({ ...row, reduceOnly: true, tpslMode: 'Partial' }));
+      expect(closing.type).not.toBe(OrderType.Conditional);
+    },
+  );
+
   it('keeps a HyroTrader stop sized on a live push only when its type says so (TEAL-972)', () => {
     const exchange = new HyrotraderExchange('hyrotrader', { key: 'key', secret: 'secret' } as any, createStore());
     const amountOf = (stopOrderType: string) =>
