@@ -4222,9 +4222,10 @@ impl BitgetFutures {
                 .iter()
                 .filter(|item| item.code.0 == Some(24056.0))
                 .filter_map(|item| match &item.order_id {
-                    Some(FailureId::Text(id)) if !job.settled_if_absent.contains(id) => Some(id),
+                    Some(FailureId::Text(id)) => Some(id),
                     _ => None,
                 })
+                .filter(|id| !job.settled_if_absent.contains(*id))
                 .collect();
             for id in swept {
                 let target = Target {
