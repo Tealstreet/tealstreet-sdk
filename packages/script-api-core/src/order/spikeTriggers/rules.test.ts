@@ -91,6 +91,10 @@ it('allows one action, and no more, where the exchange cannot prove a fill', () 
   const armedAs = (...actions: SpikeActionSpec[]) => spikeArmProblem(withAction(...actions), none);
   expect(spikeSaveProblem(spikeRule(), none)).toEqual({ kind: 'oneActionOnly' });
   expect(armedAs(close, close)).toEqual({ kind: 'oneActionOnly' });
+  // not loaded yet is not the same as able to
+  const loading = { ...facts, provesFills: undefined };
+  expect(spikeSaveProblem(spikeRule(), loading)).toEqual({ kind: 'exchangeLoading' });
+  expect(spikeArmProblem(withAction(close), loading)).toBeUndefined();
   expect(armedAs(close)).toBeUndefined();
 });
 

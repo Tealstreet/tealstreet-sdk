@@ -87,6 +87,10 @@ pub struct Capabilities {
     /// (TEAL-1181); market entries still carry legs, and so do IOC and FOK where the venue
     /// `enforces_reduce_only`. Unknown venues read `false`.
     pub refuses_resting_entry_legs: bool,
+    /// An entry's attached stop works only once the entry has filled whole, and goes when a
+    /// part-filled entry is cancelled, though the venue lists it from the start (TEAL-1267). A
+    /// cancel through the engine gives the filled part its own stop first. Unknown reads `false`.
+    pub attached_stop_starts_when_whole: bool,
     /// The `EnsureReferrer` venue action (Hyperliquid). Not in frames: only the
     /// engine that reads and signs for the account sends it, never a mirror.
     pub referrer: bool,
@@ -351,6 +355,7 @@ impl Capabilities {
         enforces_reduce_only: false,
         reduce_only_market: false,
         refuses_resting_entry_legs: false,
+        attached_stop_starts_when_whole: false,
         referrer: false,
     };
 
@@ -439,8 +444,9 @@ impl Capabilities {
             | (self.fill_history_time as u32) << 28;
         let options = self.options.as_ref().map_or(0, OptionCapabilities::word);
         w.begin(section::CAPABILITIES);
-        let extra =
-            u32::from(self.reduce_only_market) | u32::from(self.refuses_resting_entry_legs) << 1;
+        let extra = u32::from(self.reduce_only_market)
+            | u32::from(self.refuses_resting_entry_legs) << 1
+            | u32::from(self.attached_stop_starts_when_whole) << 2;
         w.u32s([flags, enums, options, extra]);
         w.end();
     }
@@ -739,6 +745,24 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 2);
         assert_eq!(
             serde_json::to_value(record).unwrap()["refusesRestingEntryLegs"],
+            true
+        );
+    }
+
+    #[test]
+    fn attached_stop_starts_when_whole_defaults_false_and_takes_extension_bit_two() {
+        assert!(!Capabilities::default().attached_stop_starts_when_whole);
+        let record = Capabilities {
+            attached_stop_starts_when_whole: true,
+            ..Capabilities::BASE
+        };
+        let mut writer = FrameWriter::new(vec![], 0.0);
+        record.write(&mut writer);
+        let frame = writer.finish();
+        let (_, bytes) = sections(&frame).next().unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 4);
+        assert_eq!(
+            serde_json::to_value(record).unwrap()["attachedStopStartsWhenWhole"],
             true
         );
     }

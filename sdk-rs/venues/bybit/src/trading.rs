@@ -13,6 +13,7 @@ mod partial;
 use crate::sign::Body;
 use crate::wire::*;
 use crate::{BybitLinear, Category, Pending};
+use safe_cex_engine::cancel_split::CancelGroup;
 use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::model::{
     AttachedStopScope, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus,
@@ -430,6 +431,13 @@ fn is_virtual(id: &str) -> bool {
     id.ends_with(STOP_LOSS_SUFFIX) || id.ends_with(TAKE_PROFIT_SUFFIX)
 }
 
+/// Bybit's own ID behind a row: an attached leg is part of its entry.
+pub(crate) fn native_id(id: &str) -> &str {
+    id.strip_suffix(STOP_LOSS_SUFFIX)
+        .or_else(|| id.strip_suffix(TAKE_PROFIT_SUFFIX))
+        .unwrap_or(id)
+}
+
 fn single(path: &'static str, body: String, call: Call) -> Job {
     Job {
         steps: VecDeque::from([Step {
@@ -526,7 +534,11 @@ impl BybitLinear {
 
     /// The native job for one trade command once its preconditions hold;
     /// `None` for commands Bybit trading does not plan.
-    fn plan_job(&self, cx: &Cx<'_, Pending>, command: &Command) -> Option<Result<Job, VenueError>> {
+    fn plan_job(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        command: &Command,
+    ) -> Option<Result<Job, VenueError>> {
         Some(match command {
             Command::PlaceOrders { orders, .. } => self.plan_place(cx, orders).map_err(not_sent),
             // A row a snapshot dropped may still rest: its kept copy names its symbol
@@ -535,8 +547,7 @@ impl BybitLinear {
                 .iter()
                 .map(|id| {
                     cx.store
-                        .order(id)
-                        .or_else(|| cx.store.lost_order(id))
+                        .last_known_order(id)
                         .cloned()
                         .ok_or_else(|| unreconciled_cancel(cx.store, id))
                 })
@@ -550,16 +561,10 @@ impl BybitLinear {
                 orders, own_orders, ..
             } => orders
                 .iter()
-                .map(|named| {
-                    match cx
-                        .store
-                        .order(&named.id)
-                        .or_else(|| cx.store.lost_order(&named.id))
-                    {
-                        Some(order) => Ok(order.clone()),
-                        None if *own_orders => Ok(named.limit_stand_in()),
-                        None => Err(unreconciled_cancel(cx.store, &named.id)),
-                    }
+                .map(|named| match cx.store.last_known_order(&named.id) {
+                    Some(order) => Ok(order.clone()),
+                    None if *own_orders => Ok(named.limit_stand_in()),
+                    None => Err(unreconciled_cancel(cx.store, &named.id)),
                 })
                 .collect::<Result<Vec<Order>, String>>()
                 .map(|orders| self.plan_cancel(&orders))
@@ -569,7 +574,7 @@ impl BybitLinear {
             } => self
                 .plan_amend(cx, id, *price, *amount)
                 .map_err(|error| error.outcome(Outcome::NotSent)),
-            Command::CancelSymbolOrders { symbol, .. } => {
+            Command::CancelSymbolOrders { command, symbol } => {
                 if self.variant.is_hyro() {
                     let orders: Vec<Order> = cx
                         .store
@@ -578,6 +583,8 @@ impl BybitLinear {
                         .filter(|o| o.symbol == *symbol)
                         .cloned()
                         .collect();
+                    let ids = orders.iter().map(|order| order.id.clone()).collect();
+                    cx.cancel_targets(*command, ids);
                     return Some(Ok(self.plan_cancel(&orders)));
                 }
                 if self.variant.is_spot() {
@@ -1784,6 +1791,18 @@ fn spot_order_filter(kind: OrderType) -> &'static str {
 /// Cancel by id, ten per batch; attached TP/SL rows are not venue orders
 /// and go with their parent.
 impl BybitLinear {
+    /// Which cancels one Bybit request can hold: a batch of one category, else one order.
+    pub(crate) fn shared_cancel(&self, order: &Order) -> CancelGroup {
+        // An attached leg is cancelled by amending its parent.
+        if !self.paths.batch_orders || is_virtual(&order.id) {
+            return CancelGroup::ALONE;
+        }
+        CancelGroup {
+            key: self.category_for(&order.symbol) as u8 + 1,
+            max: CANCEL_BATCH_LIMIT,
+        }
+    }
+
     fn plan_cancel(&self, orders: &[Order]) -> Job {
         let mut job = Job::default();
         let real: Vec<&Order> = orders.iter().filter(|o| !is_virtual(&o.id)).collect();
@@ -1883,13 +1902,14 @@ impl BybitLinear {
     }
 }
 
-/// How the order in this one-order read ended; `None` while it is open or not listed.
+/// How `id` ended, from its one-order read; `None` while it is open or not listed. An
+/// attached leg is read by its entry, whose fill leaves a stop of its own (live 2026-12-28).
 pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
     let page = serde_json::from_str::<crate::hyro::Page>(body).ok()?;
     let ([row], Some(0)) = (page.result.list.as_slice(), page.ret_code) else {
         return None;
     };
-    if row.order_id != id {
+    if row.order_id != native_id(id) {
         return None;
     }
     let size = |value: &Option<_>| {
@@ -1898,13 +1918,32 @@ pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
             .and_then(|value| value.parse().ok())
             .unwrap_or(f64::NAN)
     };
-    match &*row.order_status {
+    let end = match &*row.order_status {
         "Filled" => Some(OrderEnd::filled(size(&row.cum_exec_qty), size(&row.qty))),
         "Cancelled" | "PartiallyFilledCanceled" | "Deactivated" | "Rejected" => {
             Some(OrderEnd::Cancelled)
         }
         "Triggered" => Some(OrderEnd::Triggered),
         _ => None,
+    }?;
+    if is_virtual(id) {
+        end.of_attached(Some(size(&row.cum_exec_qty)))
+    } else {
+        Some(end)
+    }
+}
+
+/// Bybit answered `ids` absent, so each ends as its own status says, and so does a leg the
+/// caller named with its entry (TEAL-1354).
+fn cancels_found_gone(cx: &mut Cx<'_, Pending>, command: CommandId, ids: &[&str]) {
+    for id in ids {
+        cx.cancel_found_gone(command, id, None);
+        for suffix in [STOP_LOSS_SUFFIX, TAKE_PROFIT_SUFFIX] {
+            let leg = format!("{id}{suffix}");
+            if cx.cancel_asked_for(command, &leg) {
+                cx.cancel_found_gone(command, &leg, None);
+            }
+        }
     }
 }
 

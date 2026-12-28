@@ -53,6 +53,12 @@ pub trait AccountPort {
     fn subscribe(&self) -> mpsc::UnboundedReceiver<Change>;
     fn next_command_id(&self) -> CommandId;
     fn command(&self, command: Command) -> CommandFuture;
+    /// A placement whose result says whether the orders were placed, also on a venue that takes or
+    /// refuses them after its answer ([`crate::decisions`], TEAL-1287).
+    #[cfg(feature = "late-decisions")]
+    fn place(&self, command: Command) -> CommandFuture {
+        self.command(command)
+    }
     /// `command`, about to be sent, places or amends orders the algo watches itself, so the
     /// user is not told when the exchange cancels one (TEAL-1190).
     fn manages(&self, command: &Command) {

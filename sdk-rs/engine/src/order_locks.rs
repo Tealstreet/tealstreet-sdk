@@ -59,7 +59,7 @@ fn seal(marks: &mut HashMap<String, Mark>, symbol: &str, epoch: u64, blocks: boo
     mark.blocks |= blocks;
 }
 
-fn native(id: &str) -> &str {
+pub(crate) fn native(id: &str) -> &str {
     [
         "__stop_loss",
         "__take_profit",
@@ -116,7 +116,8 @@ fn scope_of(command: &Command, store: &Store) -> Option<(CommandId, Scope)> {
             scope.ids.push(id.clone());
             *command
         }
-        Command::CancelOrders { command, ids } => {
+        Command::CancelOrders { command, ids }
+        | Command::CancelOrdersWithoutStop { command, ids } => {
             scope.cancel_only = true;
             scope.ids.clone_from(ids);
             *command

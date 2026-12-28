@@ -84,7 +84,7 @@ pub(super) fn mark_whole(store: &Store, orders: &mut [PlaceOrderOpts]) {
         }
         let step = market.precision.amount;
         // With no position seen, only a trusted list says that the entry is all of it.
-        if closable(store, &[], &order.symbol, order.side, step) <= 0. && !is_known(store) {
+        if !holds_closable(store, order, step) && !is_known(store) {
             continue;
         }
         let whole = closable(store, orders, &order.symbol, order.side, step);
@@ -106,6 +106,16 @@ fn is_known(store: &Store) -> bool {
     store.positions_complete() && !store.loaded().positions_stale
 }
 
+fn holds_closable(store: &Store, order: &PlaceOrderOpts, step: f64) -> bool {
+    closable(store, &[], &order.symbol, order.side, step) > 0.
+}
+
+/// Whether `order` could close a position, seen or not: Hyperliquid lets one under $10 close a
+/// whole one.
+pub(super) fn may_close(store: &Store, order: &PlaceOrderOpts, step: f64) -> bool {
+    !is_known(store) || holds_closable(store, order, step)
+}
+
 fn is_auto_stop(order: &PlaceOrderOpts) -> bool {
     (order.client_order_id.as_deref()).is_some_and(|id| id.starts_with(AUTO_STOP_PREFIX))
 }
@@ -125,13 +135,18 @@ pub(super) fn small_move(
         return None;
     }
     let step = store.market(&order.symbol)?.precision.amount;
-    let price: f64 = price_wire(order.price?, step, false).ok()?.parse().ok()?;
-    let worth = num::adjust(order.amount, step) * price;
-    (worth > 0. && worth < MIN_ORDER_VALUE).then_some(SmallStop {
+    worth_too_little(order.amount, order.price?, step).map(|worth| SmallStop {
         kind: order.kind,
         worth,
         is_part: false,
     })
+}
+
+/// What a sized stop is worth at its trigger price, both as sent, when that is under the minimum.
+pub(super) fn worth_too_little(amount: f64, trigger: f64, step: f64) -> Option<f64> {
+    let price: f64 = price_wire(trigger, step, false).ok()?.parse().ok()?;
+    let worth = num::adjust(amount, step) * price;
+    (worth > 0. && worth < MIN_ORDER_VALUE).then_some(worth)
 }
 
 fn keeps_cover(order: &PlaceOrderOpts, (old_price, old_size): (f64, f64)) -> bool {
@@ -160,14 +175,13 @@ pub(super) fn small_stop(store: &Store, orders: &[PlaceOrderOpts]) -> Option<Sma
         let step = market.precision.amount;
         let size = num::adjust(order.amount, step);
         let small = |kind: OrderType, side: OrderSide, price: Option<f64>| {
-            let price: f64 = price_wire(price?, step, false).ok()?.parse().ok()?;
-            let worth = size * price;
+            let worth = worth_too_little(order.amount, price?, step)?;
             // A limit that closes may rest, so it never makes a stop whole; one that adds can make
             // it a part.
             let whole = closable(store, orders, &order.symbol, side, step)
                 + resting_adds(orders, &order.symbol, side, step);
             let is_part = whole > 0. && !closes_whole(order, size, whole);
-            (worth > 0. && worth < MIN_ORDER_VALUE && is_part).then_some(SmallStop {
+            is_part.then_some(SmallStop {
                 kind,
                 worth,
                 is_part,

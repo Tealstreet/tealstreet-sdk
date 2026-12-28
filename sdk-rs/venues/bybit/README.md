@@ -122,6 +122,17 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
 - A native `110001`/`170213` cancel answer is never resent, and does not say whether the
   order filled: a plain cancel ends as the order's own status says (TEAL-1262, "A cancel that finds its order already gone" in `sdk-rs/README.md`). Existing fresh-read, fill-retention and unknown-outcome protections
   remain authoritative; it does not invent a cancellation or fill event.
+  That answer for a whole batch, without naming its orders, has each of them read
+  (TEAL-1306).
+- An attached leg cancelled together with its entry, when Bybit answers that the entry is
+  gone, ends with the entry only if the entry was cancelled without any fill. A partly
+  filled entry reads `Cancelled` with a non-zero `cumExecQty` while a separate
+  `PartialStopLoss` for the filled part stays `Untriggered` (inverse, live 2026-12-28), so
+  the leg is reported unknown and "may still be open" (TEAL-1354). HyroTrader shares the
+  rule; its rows were not measured.
+- A cancel of several orders goes out in parts of up to ten orders of one category, or one
+  order each without a batch endpoint, and a refused part or row stops no other; see
+  [Cancelling several orders at once](../../README.md#cancelling-several-orders-at-once-teal-1306).
 - `CancelOrdersWithSymbols` cancels an id the store holds no row for only when
   the command carries `own_orders`: the chaser or a TWAP naming an order it placed,
   so the symbol is proven. Any other caller's rowless id is refused NotSent before

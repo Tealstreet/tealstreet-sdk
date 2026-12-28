@@ -546,11 +546,18 @@ pub fn translate(
                     Ok(json!({"id":id,"symbol":symbol}))
                 })
                 .collect();
-            return Ok(safe_cex_algos::cancel_command(
+            let command = safe_cex_algos::cancel_command(
                 capabilities,
                 id,
                 serde_json::from_value(Value::Array(orders?)).map_err(|e| e.to_string())?,
-            ));
+            );
+            let anyway = args.get(2).is_some_and(|o| o["withoutStop"] == true);
+            return Ok(match command {
+                Command::CancelOrders { command, ids } if anyway => {
+                    Command::CancelOrdersWithoutStop { command, ids }
+                }
+                command => command,
+            });
         }
         "placeOrders" => {
             json!({"op":"placeOrders","command":id,"orders":args.first().filter(|v|v.is_array()).ok_or("Missing orders")?})

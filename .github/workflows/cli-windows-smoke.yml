@@ -1,0 +1,222 @@
+name: CLI Windows smoke
+
+# The only automated execution of the released CLI on real Windows. It installs the public npm
+# package and the public Tealstreet/cli release files, so it needs no secret. It lives in this
+# public repository because GitHub-hosted Windows runners are free here.
+#
+# It verifies the install paths, not the REPL. The REPL paints a pinned top bar
+# and bottom footer through DECSTBM escape sequences, which needs an
+# interactive ConPTY host; a non-interactive runner cannot judge it. Rendering
+# is still a human check: see apps/cli/CLAUDE.md, Runtime.
+
+on:
+  # Once a day: npm's latest version, unless that version already passed.
+  schedule:
+    - cron: '41 9 * * *'
+  # Always runs, for the given version.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to smoke test, e.g. 0.10.9 (defaults to npm latest)'
+        required: false
+        type: string
+  pull_request:
+    paths:
+      - '.github/workflows/cli-windows-smoke.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  version:
+    name: Choose the version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      passed: ${{ steps.v.outputs.passed }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          version=$REQUESTED
+          if [ -z "$version" ]; then
+            version=$(curl -fsS --retry 3 https://registry.npmjs.org/@tealstreet/cli/latest | jq -r .version)
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::Not a version: $version"; exit 1; }
+          passed=false
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            # A pass on master leaves this artifact. One uploaded by a fork's pull request does not count.
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100&name=cli-windows-smoke-passed-$version" \
+              --jq 'any(.artifacts[]; (.expired | not) and .workflow_run.head_branch == "master" and .workflow_run.head_repository_id == .workflow_run.repository_id)')
+          fi
+          echo "version $version, already passed: $passed"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "passed=$passed" >> "$GITHUB_OUTPUT"
+
+  smoke:
+    name: Install and run on Windows
+    needs: version
+    if: needs.version.outputs.passed != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      # The path a Windows user actually takes. This exercises
+      # install-binary.cjs end to end: resolvePlatform() mapping win32,
+      # assetName() appending .exe to the download URL, the SHA256SUMS lookup,
+      # the checksum comparison, and the cached path the launcher spawns.
+      # The version endpoint can serve a fresh release before npm's package
+      # metadata does (0.10.22 passed that preflight, then failed with ETARGET).
+      # Retry the actual install, still pinned to the chosen version, and
+      # only for ETARGET so real installer failures remain visible immediately.
+      - name: Install from npm (wait for release propagation)
+        shell: pwsh
+        run: |
+          $v = "${{ needs.version.outputs.version }}"
+          $deadline = (Get-Date).AddMinutes(6)
+          do {
+            $output = npm install -g --prefer-online "@tealstreet/cli@$v" 2>&1
+            $installExit = $LASTEXITCODE
+            $output | ForEach-Object { Write-Host $_ }
+            if ($installExit -eq 0) { exit 0 }
+            $remainingMs = ($deadline - (Get-Date)).TotalMilliseconds
+            if (($output -join "`n") -notmatch '\bETARGET\b' -or $remainingMs -le 0) {
+              exit $installExit
+            }
+            Write-Host "waiting for npm install to resolve @tealstreet/cli@$v..."
+            # A late failure must not sleep past the budget or start another install.
+            Start-Sleep -Milliseconds ([int][Math]::Min(20000, [Math]::Ceiling($remainingMs)))
+          } while ((Get-Date) -lt $deadline)
+          exit $installExit
+
+      - name: tealstreet --version
+        shell: pwsh
+        run: |
+          $out = tealstreet --version 2>&1 | Out-String
+          Write-Host $out
+          if ($out -notmatch [regex]::Escape("${{ needs.version.outputs.version }}")) {
+            Write-Error "Expected version ${{ needs.version.outputs.version }} in output"
+            exit 1
+          }
+
+      # Commander exits 0 on --help. A non-zero here means the compiled binary
+      # failed to start at all, which is the failure this job exists to catch.
+      - name: tealstreet --help
+        shell: pwsh
+        run: tealstreet --help
+
+      # A one-shot subcommand that touches the config layer and must terminate
+      # on its own. Non-REPL mode had never been tested before the torture
+      # harness, and `account list` exercises the ~/.tealstreet path handling
+      # that differs most between Windows and POSIX.
+      - name: tealstreet account list
+        shell: pwsh
+        run: tealstreet account list
+
+      # Direct download is the other documented channel, and the one that
+      # self-updates by renaming the running .exe aside.
+      - name: Direct .exe download runs
+        shell: pwsh
+        run: |
+          $v = "${{ needs.version.outputs.version }}"
+          $url = "https://github.com/Tealstreet/cli/releases/download/v$v/tealstreet-windows-x64.exe"
+          Invoke-WebRequest -Uri $url -OutFile tealstreet-direct.exe
+          $out = .\tealstreet-direct.exe --version 2>&1 | Out-String
+          Write-Host $out
+          if ($out -notmatch [regex]::Escape($v)) {
+            Write-Error "Directly downloaded .exe did not report $v"
+            exit 1
+          }
+
+      # The rename-aside swap. This is the ONLY place it ever executes, so it
+      # has to be set up deliberately: uninstall the npm copy first, or
+      # detectInstallMethod() correctly prefers `npm update -g` and the swap
+      # never runs (it silently didn't, the first time this step existed), and
+      # start from the PREVIOUS release so there is really something to apply.
+      - name: Self-update a direct .exe (rename-aside swap)
+        shell: pwsh
+        run: |
+          npm uninstall -g "@tealstreet/cli"
+
+          $rels = Invoke-RestMethod "https://api.github.com/repos/Tealstreet/cli/releases?per_page=10" `
+            -Headers @{ 'User-Agent' = 'tealstreet-smoke' }
+          # `update` always moves to the newest release, so an older version cannot be the target.
+          if ($rels[0].tag_name -ne "v${{ needs.version.outputs.version }}") {
+            Write-Host "::notice::Skipping swap check: the newest release is $($rels[0].tag_name)."
+            exit 0
+          }
+          $prev = ($rels | Where-Object { $_.tag_name -ne "v${{ needs.version.outputs.version }}" } |
+                   Select-Object -First 1).tag_name
+          if (-not $prev) { Write-Error "Could not find a previous release to upgrade from"; exit 1 }
+
+          # The update code that RUNS is the OLD binary's, not the new one's.
+          # The rename-aside swap landed in 0.10.10, so any release before that
+          # still carries the refusal and cannot upgrade itself however correct
+          # the new build is. Skip rather than fail — it resolves itself one
+          # release after the floor.
+          $SWAP_FLOOR = [version]'0.10.10'
+          $prevVersion = [version]($prev -replace '^v','')
+          if ($prevVersion -lt $SWAP_FLOOR) {
+            Write-Host "::notice::Skipping swap check: $prev predates the Windows self-update (floor v$SWAP_FLOOR); its own updater refuses."
+            exit 0
+          }
+
+          Write-Host "Upgrading from $prev to v${{ needs.version.outputs.version }}"
+
+          New-Item -ItemType Directory -Force -Path swap | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/Tealstreet/cli/releases/download/$prev/tealstreet-windows-x64.exe" `
+            -OutFile swap\tealstreet.exe
+
+          $out = .\swap\tealstreet.exe update 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { Write-Error "update exited $LASTEXITCODE"; exit 1 }
+          if ($out -match "Unsupported platform") { Write-Error "platform still refused"; exit 1 }
+          if ($out -match "Updating via npm") { Write-Error "took the npm path; the swap was not exercised"; exit 1 }
+
+          # ORDER MATTERS. cleanupStaleUpdate() runs on the next LAUNCH, so the
+          # .old check has to happen before we start the new binary — asserting
+          # it afterwards failed against a working swap, because the --version
+          # run below is precisely what clears it.
+          if (-not (Test-Path swap\tealstreet.exe.old)) {
+            Write-Error "previous binary was not parked as .old"
+            exit 1
+          }
+
+          $after = .\swap\tealstreet.exe --version 2>&1 | Out-String
+          Write-Host "after swap: $after"
+          if ($after -notmatch [regex]::Escape("${{ needs.version.outputs.version }}")) {
+            Write-Error "binary still reports $after after the swap"
+            exit 1
+          }
+
+      # cleanupStaleUpdate() runs at startup and must clear the parked binary.
+      - name: Stale .old is cleared on next launch
+        shell: pwsh
+        run: |
+          if (-not (Test-Path swap\tealstreet.exe)) {
+            Write-Host "::notice::Swap step was skipped; nothing to clean up."
+            exit 0
+          }
+          # The previous step already launched the new binary once, which is
+          # when cleanupStaleUpdate() fires. Launch again to be explicit, then
+          # assert the parked image is gone.
+          .\swap\tealstreet.exe --version | Out-Null
+          if (Test-Path swap\tealstreet.exe.old) {
+            Write-Error ".old survived the next launch"
+            exit 1
+          }
+
+      # The daily run skips a version that has this. It is kept for 90 days, then tested once more.
+      - name: Write down that this version passed
+        if: github.ref == 'refs/heads/master'
+        shell: pwsh
+        run: '"passed" > cli-windows-smoke-passed.txt'
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/master'
+        with:
+          name: cli-windows-smoke-passed-${{ needs.version.outputs.version }}
+          path: cli-windows-smoke-passed.txt
+          retention-days: 90

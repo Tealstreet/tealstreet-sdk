@@ -63,9 +63,9 @@ fn closing_limit(amount: f64) -> Value {
     json!({"symbol":"BTC-PERP","type":"limit","side":"sell","amount":amount,"price":110,"reduceOnly":true})
 }
 
-/// An add of 0.04 whose stop Auto SL set: the entry's client ID says so.
+/// An add worth $10.45 whose stop, worth $8.80, Auto SL set: the entry's client ID says so.
 fn auto_entry(take_profit: Value) -> Value {
-    let mut order = entry("BTC-PERP", 0.04, 95., 80.);
+    let mut order = entry("BTC-PERP", 0.11, 95., 80.);
     order["clientOrderId"] = json!(AUTO_STOP_ID);
     order["takeProfit"] = take_profit;
     order
@@ -111,9 +111,10 @@ fn a_partial_stop_under_ten_dollars_is_refused_before_sending() {
         (
             "trader's target on an entry with Auto SL's stop",
             2.,
-            json!([auto_entry(json!(120))]),
+            // Below the entry, since only its worth matters here.
+            json!([auto_entry(json!(85))]),
             "take profit",
-            "$4.80",
+            "$9.35",
         ),
     ] {
         let sent = place(&mut holding(held), orders);
