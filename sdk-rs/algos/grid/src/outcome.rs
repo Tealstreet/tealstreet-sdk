@@ -18,6 +18,8 @@ pub enum StopReason {
     Duration,
     UnknownOutcome,
     VenueRejected,
+    /// Refused before it reached the venue, and a retry cannot help.
+    NotSent,
     RefusedRepeatedly,
     BelowMinimum,
     PositionMismatch,
@@ -36,6 +38,7 @@ impl StopReason {
             Self::Duration => "duration",
             Self::UnknownOutcome => "unknownOutcome",
             Self::VenueRejected => "venueRejected",
+            Self::NotSent => "notSent",
             Self::RefusedRepeatedly => "refusedRepeatedly",
             Self::BelowMinimum => "belowMinimum",
             Self::PositionMismatch => "positionMismatch",
@@ -84,8 +87,7 @@ pub fn level_placement(placement: Placement, refusals: u32) -> LevelAction {
             }
         }
         Placement::NotSent { retryable: true } => LevelAction::Pause(StopReason::RefusedRepeatedly),
-        // The closed list has no reason of its own for this; the message names it.
-        Placement::NotSent { retryable: false } => LevelAction::Pause(StopReason::VenueRejected),
+        Placement::NotSent { retryable: false } => LevelAction::Pause(StopReason::NotSent),
         Placement::PostOnlyCross => LevelAction::WaitForMarket,
         Placement::Rejected => LevelAction::Stop(StopReason::VenueRejected),
     }
@@ -202,17 +204,27 @@ pub enum StopAction {
         look_up: bool,
         warn: bool,
     },
+    /// The stop is proven refused and nothing else protects the filled part: close that
+    /// part at market, reduce-only, then pause with `stopUnconfirmed` and tell the user
+    /// (lead, 2026-12-28). A stop is often refused because price is already past it, so
+    /// waiting only grows the loss. [`market_close`] answers a close that fails.
+    CloseThenPause,
 }
 
-/// A separate stop that was not placed. `retries` counts those already made.
+/// A separate stop that was not placed. `retries` counts those already made. An unknown
+/// outcome is looked up, never resent, and never leads to a close.
 pub fn separate_stop(placement: Placement, retries: u32, other_stop: bool) -> StopAction {
-    let unknown = placement == Placement::Unknown;
-    if !unknown && retries < CLOSE_RETRIES {
-        return StopAction::Retry;
-    }
-    StopAction::PauseUnconfirmed {
-        look_up: unknown,
-        warn: !other_stop,
+    match placement {
+        Placement::Unknown => StopAction::PauseUnconfirmed {
+            look_up: true,
+            warn: !other_stop,
+        },
+        _ if retries < CLOSE_RETRIES => StopAction::Retry,
+        _ if other_stop => StopAction::PauseUnconfirmed {
+            look_up: false,
+            warn: false,
+        },
+        _ => StopAction::CloseThenPause,
     }
 }
 
@@ -278,7 +290,7 @@ mod tests {
         );
         assert_eq!(
             level_placement(Placement::NotSent { retryable: false }, 1),
-            LevelAction::Pause(StopReason::VenueRejected)
+            LevelAction::Pause(StopReason::NotSent)
         );
         assert_eq!(
             level_placement(Placement::PostOnlyCross, 9),
@@ -347,6 +359,28 @@ mod tests {
     }
 
     #[test]
+    fn only_a_proven_refusal_with_no_other_stop_closes_the_fill() {
+        for refused in [Placement::Rejected, Placement::NotSent { retryable: true }] {
+            assert_eq!(separate_stop(refused, 2, false), StopAction::Retry);
+            assert_eq!(separate_stop(refused, 3, false), StopAction::CloseThenPause);
+            assert_eq!(
+                separate_stop(refused, 3, true),
+                StopAction::PauseUnconfirmed {
+                    look_up: false,
+                    warn: false
+                }
+            );
+        }
+        assert_eq!(
+            separate_stop(Placement::Unknown, 3, false),
+            StopAction::PauseUnconfirmed {
+                look_up: true,
+                warn: true
+            }
+        );
+    }
+
+    #[test]
     fn proven_failures_of_protection_retry_three_times() {
         let refused = Placement::NotSent { retryable: false };
         for retries in 0..3 {
@@ -357,13 +391,6 @@ mod tests {
                 CloseAction::CancelClosingLevelsThenRetry
             );
         }
-        assert_eq!(
-            separate_stop(refused, 3, false),
-            StopAction::PauseUnconfirmed {
-                look_up: false,
-                warn: true
-            }
-        );
         assert_eq!(
             market_close(Placement::Rejected, 3, true),
             CloseAction::KeepStopsAndTellUser

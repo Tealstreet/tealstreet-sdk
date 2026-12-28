@@ -14,7 +14,8 @@ What the code settles where the contract leaves room:
   current price, so `price_digits` also limits significant digits.
 - **The stop price rounds towards the market**, so rounding never takes the loss at the
   stop past `max_loss`. Fees assume maker entries and a taker stop.
-- **The fee check assumes maker on both sides** of a round trip. `Fees` must carry
+- **The fee check assumes maker on both sides** of a round trip. A close that ends up as
+  taker costs more, a known cost. `Fees` must carry
   everything the user pays, a builder fee included.
 - **Compare plans with `GridPlan::same_orders`, not `==`.** The liquidation estimate moves
   with live equity, so equality would refuse almost every cross-margin start.
@@ -22,6 +23,9 @@ What the code settles where the contract leaves room:
   rounded range, and capped by the start plan. Repeated moves cannot drift or grow.
 - **A new range that fails a start check other than the minimum is not used**, and the old
   range stays. Below the minimum the grid pauses.
+- **A separate stop refused 3 times over with nothing else covering the fill closes that
+  fill** at market, then pauses (`separate_stop`; lead, 2026-12-28). An unknown one is
+  looked up and never leads to a close.
 - **A removed stop is a normal cancel only when its level has ended** (`stop_gone`; lead,
   2026-12-22). Flat is not enough, and an unknown level counts as resting.
 
