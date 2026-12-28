@@ -176,11 +176,11 @@ export class SpikeEngineHost {
  * - `tagAutoStopClientOrderId` — `{minted}` (the venue's `mintClientOrderId`) → the auto stop
  *   tagged id, or null where the venue's format cannot carry the tag (send none).
  *
- * `TradeSpec`: one trade as the host's store shows it: `{exchangeName, market, minimumAmount,
+ * `TradeSpec`: one trade as the host's store shows it: `{exchangeName, market, minimumAmount, maximumAmount?,
  * reduceOnlyMarket, balanceInQuote, adjustedBalance, positions, positionsLoaded,
  * positionsComplete (`=== true`), positionsStale (`=== true`: no size proves anything), accountHedged (`store.options.isHedged === true`), orders, nativeRemaining: {[orderId]: number}, referencePrice?, lotStep?, bid?, ask?, btcPrice?}`, where
  * `adjustedBalance` is the margin-currency slice plus its uPnL (NaN unloaded), `referencePrice` the
- * ticker's positive last, `lotStep` `cliNativeLotStep`, and `bid`/`ask` the raw ticker touch.
+ * ticker's positive last, `minimumAmount` the smallest order in the units orders are sized in (`sliceMinimum`; never `limits.amount.min`, which OKX, BloFin and MEXC publish in coins), `lotStep` `cliNativeLotStep`, and `bid`/`ask` the raw ticker touch.
  * `RunningChase`: `{id, symbol, side, reduceOnly, twapId?, isStopped, remainingSize}`;
  * `RunningTwap`: `{id, symbol, side, reduceOnly, completed, ordersSizes, inFlight?: number}`.
  */

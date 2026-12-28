@@ -589,6 +589,8 @@ struct Episode {
     started_at: f64,
     reason: UnprotectedReason,
     reported: bool,
+    /// The latest look could not tell: its order list was incomplete, so the window is not reported.
+    unread: bool,
 }
 
 /// The telemetry's own memory, keyed by venue key `k`. Pure: callers pass `now`.
@@ -701,12 +703,7 @@ impl AutoStopTelemetry {
             WriteAnswer::Acked { ids } => {
                 self.last_error.remove(k);
                 if matches!(action, WriteAction::Place | WriteAction::Replace) {
-                    for id in &ids {
-                        self.own_placed.push_back(entry(k, id));
-                    }
-                    while self.own_placed.len() > MAX_OWN_PLACED {
-                        self.own_placed.pop_front();
-                    }
+                    self.note_own_placed(k, ids.iter().cloned());
                     if !ids.is_empty() {
                         details.order_ids = Some(ids);
                     }
@@ -819,7 +816,7 @@ impl AutoStopTelemetry {
 
     /// TS: observeAutoStopStops. A stop seen before and gone now without our cancel (the venue
     /// cancelled it, it triggered or filled) is `stopGone`; one not placed by the maintainer and
-    /// not tagged as its own is `adopted`, once. A list not loaded or stale (`orders_complete`
+    /// not known as its own (`stops`' flag) is `adopted`, once. A list not loaded or stale (`orders_complete`
     /// false) is no observation: it would call every stop it misses gone.
     #[allow(clippy::too_many_arguments)] // TS's own parameters
     pub fn observe_stops(
@@ -853,9 +850,9 @@ impl AutoStopTelemetry {
                 );
             }
         }
-        for (id, tagged, price) in stops {
+        for (id, own, price) in stops {
             let key = entry(k, id);
-            if *tagged || self.own_placed.contains(&key) || self.adopted.contains(&key) {
+            if *own || self.own_placed.contains(&key) || self.adopted.contains(&key) {
                 continue;
             }
             let returned = self.adopted_gone.get_mut(k).and_then(|gone| {
@@ -916,6 +913,7 @@ impl AutoStopTelemetry {
     ) {
         if let Some(episode) = self.episodes.get_mut(k) {
             episode.reason = reason;
+            episode.unread = false;
             return;
         }
         self.episodes.insert(
@@ -925,6 +923,7 @@ impl AutoStopTelemetry {
                 started_at: now,
                 reason,
                 reported: false,
+                unread: false,
             },
         );
         let body = RecordBody::Unprotected {
@@ -937,6 +936,40 @@ impl AutoStopTelemetry {
             last_error: None,
         };
         self.emit(k, side, now, body, out);
+    }
+
+    /// The side's stops could not be read: an open window stays, unreported until they can (TEAL-1036).
+    pub fn protection_unread(&mut self, k: &str) {
+        if let Some(episode) = self.episodes.get_mut(k) {
+            episode.unread = true;
+        }
+    }
+
+    /// The venue answered an amend of `old` with the orders it placed instead (Bitget UTA): `old` is not
+    /// gone from the side, nor is any of `ids` taken over (TEAL-1036).
+    pub fn stop_replaced(&mut self, k: &str, old: &str, ids: impl IntoIterator<Item = String>) {
+        self.cancelled.insert(entry(k, old));
+        self.note_own_placed(k, ids);
+    }
+
+    /// The venue put `new` in the place of `old` itself (an Orderly rebuild): neither gone nor taken over.
+    pub fn stop_rebuilt(&mut self, k: &str, old: &str, new: &str) {
+        if self
+            .seen_stops
+            .get(k)
+            .is_some_and(|seen| seen.contains(old))
+        {
+            self.stop_replaced(k, old, [new.to_owned()]);
+        }
+    }
+
+    fn note_own_placed(&mut self, k: &str, ids: impl IntoIterator<Item = String>) {
+        for id in ids {
+            self.own_placed.push_back(entry(k, &id));
+        }
+        while self.own_placed.len() > MAX_OWN_PLACED {
+            self.own_placed.pop_front();
+        }
     }
 
     /// TS endEpisode: the side's window, if one is open, ends.
@@ -987,7 +1020,9 @@ impl AutoStopTelemetry {
             .episodes
             .iter()
             .filter(|(_, episode)| {
-                !episode.reported && now - episode.started_at >= UNPROTECTED_REPORT_AFTER_MS
+                !episode.reported
+                    && !episode.unread
+                    && now - episode.started_at >= UNPROTECTED_REPORT_AFTER_MS
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -1015,7 +1050,7 @@ impl AutoStopTelemetry {
     pub fn next_overdue_at(&self) -> Option<f64> {
         self.episodes
             .values()
-            .filter(|episode| !episode.reported)
+            .filter(|episode| !episode.reported && !episode.unread)
             .map(|episode| episode.started_at + UNPROTECTED_REPORT_AFTER_MS)
             .reduce(f64::min)
     }
@@ -1045,7 +1080,16 @@ impl AutoStopTelemetry {
 
     /// Forgets `account`'s sides on symbols outside `held` once nothing is left there, so a
     /// long-lived host keeps no memory of every side it ever saw. Open windows are ended first.
-    pub fn forget_sides_beyond(&mut self, account: &str, held: &BTreeSet<String>) {
+    /// With `orders_read`, a complete order list, a stop such a side still had is `stopGone`: it closed
+    /// the position before the next round saw it flat (TEAL-1036). Without one they are kept for it.
+    pub fn forget_sides_beyond(
+        &mut self,
+        account: &str,
+        held: &BTreeSet<String>,
+        orders_read: bool,
+        now: f64,
+        out: &mut Vec<Event>,
+    ) {
         let gone = |k: &str| {
             let parts: Vec<&str> = k.split('\u{0}').collect();
             parts.get(1) == Some(&account)
@@ -1054,6 +1098,18 @@ impl AutoStopTelemetry {
         let side_of_entry = |key: &str| key.rsplit_once('\u{0}').map_or("", |(k, _)| k).to_owned();
         self.last_decision.retain(|k, _| !gone(k));
         self.last_error.retain(|k, _| !gone(k));
+        if !orders_read {
+            return;
+        }
+        let left: Vec<(String, AutoStopWhere)> = self
+            .seen_stops
+            .keys()
+            .filter(|k| gone(k))
+            .filter_map(|k| Some((k.clone(), self.sides.get(k)?.clone())))
+            .collect();
+        for (k, side) in left {
+            self.observe_stops(&k, &side, &[], true, Some(false), now, out);
+        }
         self.seen_stops.retain(|k, _| !gone(k));
         self.sides
             .retain(|k, _| !gone(k) || self.episodes.contains_key(k));

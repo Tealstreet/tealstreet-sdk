@@ -64,6 +64,12 @@ alike, `cutText` words it, and `placeOrder`/`placeOrders` results carry it as `c
 The Rust `close` shows its cuts in the same words (TEAL-1180); a reduce-only `buy`/`sell`
 there is still cut without saying so (`clamp` in `sdk-rs/algos/exec/src/placement.rs`).
 
+**Spike triggers' host side is `src/order/spikeTriggers/`** (TEAL-1316). The rules run only in the Rust engine
+(`SpikeEngineHost`); this folder feeds it one account's prices, orders and settings and carries out its steps.
+A host supplies `SpikeOrders` (its own gated order path), a `SpikeElection`, the claim and firing calls and a
+translator. Never decide here whether a rule fires: `execute.ts` only reports what the venue proved, and an order
+with an unknown answer is reported `unknown`, never sent again.
+
 **Enforced risk mode's policy is here** (TEAL-452,
 `docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):
 `enforcedRisk.ts` (classify, the forward function, the gate decision, the
@@ -1051,7 +1057,11 @@ entries } }` names every entry the trader can cancel (working rows and
   it says where auto stop loss cannot move such a stop afterwards, and why
   (TEAL-1004): a host whose stop follows the order refuses an add that needs one
   moved there. A venue admitted to the first list goes on the second until its
-  rows are proven to move; the test beside them enforces it. Its
+  rows are proven to move; the test beside them enforces it.
+  `entryStopRefusedOn` (TEAL-1038) says which entries the engine refuses when
+  they carry a stop: hosts pass it as the book's `entryStopRefused`, and a
+  resting one refuses `restingNeedsStop` even with its own `attachedStop`.
+  `marketEntryStopLimit` bounds a market entry's; the host refuses past it. Its
   `placesRealStopWhileFlat` (design Q8) is false everywhere: no venue was
   shown to keep a real full-position stop while flat, so a stop placed while
   flat stays a planned stop. Each entry cites its mainnet evidence; an unknown

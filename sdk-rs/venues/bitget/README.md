@@ -377,8 +377,8 @@ whole command now refuses in `preflight` before any I/O with the engine's shared
 
 A sized stop whose `price` differs from its `triggerPrice` runs at a limit: Classic sends
 `executePrice` on `place-tpsl-order`, UTA sends `slOrderType`/`tpOrderType` `limit` with
-`slLimitPrice`/`tpLimitPrice`. Without a seen position the plan would become a whole-position
-stop, so a stop-limit is refused unsent there.
+`slLimitPrice`/`tpLimitPrice`. Without a seen position it is still sent, at the typed size
+(TEAL-1165). With size 0 it is refused unsent, because a whole-position stop only runs at market.
 
 ## Refused native modifies (TEAL-31)
 

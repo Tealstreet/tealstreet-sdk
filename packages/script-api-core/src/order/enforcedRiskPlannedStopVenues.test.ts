@@ -4,7 +4,14 @@ import { describe, expect, it } from 'vitest';
 
 import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { autoStopPlacesBeforeCancel } from './enforcedRiskAutoStopVenues';
-import { attachedStopHeldBy, attachesStopOnResting, placesRealStopWhileFlat } from './enforcedRiskPlannedStopVenues';
+import {
+  attachedStopHeldBy,
+  attachesStopOnResting,
+  entryStopRefusedOn,
+  isCoinbaseDrbPerp,
+  marketEntryStopLimit,
+  placesRealStopWhileFlat,
+} from './enforcedRiskPlannedStopVenues';
 
 const VENUES = Object.keys(exchangeMetadata) as ExchangeName[];
 
@@ -79,5 +86,51 @@ describe('a stop placed while flat stays planned until a venue is proven to hold
 
   it.each(['', 'notavenue', '__proto__', 'constructor'])('an unknown name (%j) holds it as planned', (venue) => {
     expect(placesRealStopWhileFlat(venue)).toBe(false);
+  });
+});
+
+describe('entries the engine refuses when they carry a stop (TEAL-1038)', () => {
+  const market = (id: string, symbol = id) => ({
+    id,
+    symbol,
+    limits: { amount: { min: 1, max: 100 }, leverage: { min: 1, max: 10 } },
+  });
+  const BTC = market('BTCUSDT');
+
+  it('names exactly the venues whose builder refuses one', () => {
+    const refused = VENUES.flatMap((venue) => {
+      const { resting, market: atMarket } = entryStopRefusedOn(venue, BTC);
+      return resting || atMarket ? [[venue, [resting && 'resting', atMarket && 'market'].filter(Boolean)]] : [];
+    });
+    expect(Object.fromEntries(refused)).toEqual({
+      cryptocom: ['resting', 'market'],
+      derive: ['resting', 'market'],
+      txflow: ['resting', 'market'],
+      polymarket: ['resting', 'market'],
+      coinbase: ['resting', 'market'],
+      kraken: ['market'],
+    });
+  });
+
+  it("takes the stop on Coinbase's DRB perps only, by either name", () => {
+    for (const drb of [market('BTC-PERP-INTX'), market('x', 'BTC_USDC-PERPETUAL')]) {
+      expect(isCoinbaseDrbPerp(drb)).toBe(true);
+      expect(entryStopRefusedOn('coinbase', drb)).toEqual({ resting: false, market: false });
+      expect(marketEntryStopLimit('coinbase', drb)).toBe(Infinity);
+    }
+    expect(isCoinbaseDrbPerp(market('BIT-29JAN27-CDE'))).toBe(false);
+    expect(marketEntryStopLimit('coinbase', market('BIT-29JAN27-CDE'))).toBe(0);
+  });
+
+  it('bounds a market entry at 0 where none is taken, and at the largest order on ApeX', () => {
+    for (const venue of ['kraken', 'cryptocom', 'derive', 'txflow', 'polymarket'])
+      expect(marketEntryStopLimit(venue, BTC)).toBe(0);
+    expect(marketEntryStopLimit('apexomni', BTC)).toBe(100);
+    expect(marketEntryStopLimit('bybit', BTC)).toBe(Infinity);
+  });
+
+  it.each([undefined, '', 'notavenue', '__proto__', 'constructor'])('an unknown name (%j) refuses none', (venue) => {
+    expect(entryStopRefusedOn(venue, BTC)).toEqual({ resting: false, market: false });
+    expect(marketEntryStopLimit(venue, BTC)).toBe(Infinity);
   });
 });

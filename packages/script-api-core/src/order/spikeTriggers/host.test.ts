@@ -1,0 +1,335 @@
+import type { SpikeAccountView, SpikeEngine, SpikeStep } from './engine';
+import type { SpikeAnswer } from './execute';
+import type { SpikeHostDeps, SpikeSettings } from './host';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { createSpikeHost, SPIKE_LEFT_BEHIND_WAIT_MS, SPIKE_TICK_MAX_MS } from './host';
+import { armSpikeRule, disarmSpikeRule } from './rules';
+import { spikeRule } from './testRule';
+
+const view = {
+  venue: 'bybit',
+  markets: [],
+  positions: [],
+  locked: [],
+  hedged: false,
+  autoStopLabels: [],
+} as SpikeAccountView;
+const armed = armSpikeRule(spikeRule(), 1_000);
+const record: SpikeStep = {
+  step: 'record',
+  id: 'f1',
+  ruleId: 'r1',
+  armedAt: 1_000,
+  ruleUpdatedAt: 1_001,
+  host: 'web-1',
+  criticalRevision: 7,
+};
+const send: SpikeStep = {
+  step: 'send',
+  id: 1,
+  ruleId: 'r1',
+  firingId: 'f1',
+  account: 'Main',
+  action: { kind: 'open', symbol: 'BTCUSDT', side: 'buy', size: 1, execution: { style: 'market' } },
+};
+
+const flush = async () => {
+  for (let i = 0; i < 10; i += 1) await Promise.resolve();
+};
+
+const setup = async (over: Partial<SpikeHostDeps> = {}) => {
+  const engine = {
+    configure: vi.fn(() => []),
+    setSettingsCurrent: vi.fn(() => []),
+    setStanding: vi.fn(() => []),
+    observe: vi.fn(() => []),
+    resetSymbol: vi.fn(() => []),
+    recordResult: vi.fn(() => []),
+    resolve: vi.fn(() => []),
+    onAccount: vi.fn(() => []),
+    tick: vi.fn(() => []),
+    nextWake: vi.fn(() => undefined),
+    watchedSymbols: vi.fn(() => ['BTCUSDT']),
+    unfinished: vi.fn((): readonly unknown[] => []),
+    free: vi.fn(),
+  } as { [K in keyof SpikeEngine]: ReturnType<typeof vi.fn> };
+  const settings: SpikeSettings = { rules: [armed], current: true, revision: 7 };
+  const election = { standing: 'holder' as const, takeover: false };
+  const executor = { send: vi.fn(async () => undefined), cancel: vi.fn(async () => undefined), dispose: vi.fn() };
+  let answer!: SpikeAnswer;
+  const state = { settings, election, wallOffset: 1_000_000, leads: true };
+  const deps: SpikeHostDeps = {
+    engine: engine as unknown as SpikeEngine,
+    createExecutor: (say) => {
+      answer = say;
+      return executor;
+    },
+    election: { read: () => state.election, noteFrame: vi.fn(), release: vi.fn(), leadsBrowser: () => state.leads },
+    readSettings: () => state.settings,
+    positionsCurrent: () => true,
+    requestSettingsRead: vi.fn(),
+    readView: vi.fn(() => view),
+    claim: vi.fn(async () => 'landed' as const),
+    readFirings: vi.fn(async () => ({})),
+    onFirings: vi.fn(),
+    onEvent: vi.fn(),
+    saveUnfinished: vi.fn(),
+    reportLeftBehind: vi.fn(() => true),
+    watch: vi.fn(),
+    now: () => performance.now(),
+    wallNow: () => performance.now() + state.wallOffset,
+    onFailed: vi.fn(),
+    ...over,
+  };
+  const host = createSpikeHost(deps);
+  await flush();
+  return { host, engine, executor, deps, state, answer: ((...args) => answer(...args)) as SpikeAnswer };
+};
+
+const price = (last: number, over = {}) => ({
+  symbol: 'BTCUSDT',
+  last,
+  lastIsTrade: true,
+  lastReported: true,
+  ...over,
+});
+
+beforeEach(() => void vi.useFakeTimers());
+afterEach(() => void vi.useRealTimers());
+
+it('gives the engine nothing until the firings are read, so a spent rule never looks fresh', async () => {
+  let resolve!: (value: { r1: [] }) => void;
+  const { host, engine } = await setup({
+    readFirings: () => new Promise((done) => (resolve = done as typeof resolve)),
+  });
+  host.onPrices([price(100)]);
+  expect(engine.configure).not.toHaveBeenCalled();
+  expect(engine.observe).not.toHaveBeenCalled();
+  resolve({ r1: [] });
+  await flush();
+  expect(engine.configure).toHaveBeenCalledWith([armed], { r1: [] }, view, expect.any(Number));
+});
+
+describe('prices', () => {
+  it('passes a traded price, and only liveness for any other', async () => {
+    const { host, engine } = await setup();
+    host.onPrices([price(100)]);
+    host.onPrices([price(101, { lastReported: false })]);
+    expect(engine.observe.mock.calls.map((call) => call[1])).toEqual([100, 101]);
+    host.onPrices([price(102, { lastIsTrade: false })]);
+    expect(engine.observe.mock.lastCall?.[1]).toBeNull();
+    // the last fell back to a mark: the move between the two was never traded
+    expect(engine.resetSymbol).toHaveBeenCalledWith('BTCUSDT', expect.any(Number));
+  });
+
+  it('starts over after an interruption and waits for a last the venue sent since', async () => {
+    const { host, engine } = await setup();
+    host.onPrices([price(100)]);
+    host.onPricesInterrupted();
+    expect(engine.resetSymbol).toHaveBeenCalledTimes(1);
+    host.onPrices([price(100, { lastReported: false })]);
+    expect(engine.observe.mock.lastCall?.[1]).toBeNull();
+    host.onPrices([price(500)]);
+    expect(engine.observe.mock.lastCall?.[1]).toBe(500);
+  });
+
+  it('starts over after a sleep its own clock did not see', async () => {
+    const { host, engine, state } = await setup();
+    host.onPrices([price(100)]);
+    state.wallOffset += 60_000;
+    host.onPrices([price(500, { lastReported: false })]);
+    expect(engine.resetSymbol).toHaveBeenCalledTimes(1);
+    expect(engine.observe.mock.lastCall?.[1]).toBeNull();
+  });
+
+  it('asks for the watched symbols once', async () => {
+    const { host, deps } = await setup();
+    host.onPrices([price(100)]);
+    expect(deps.watch).toHaveBeenCalledTimes(1);
+    expect(deps.watch).toHaveBeenCalledWith(['BTCUSDT']);
+  });
+});
+
+describe('a firing', () => {
+  it('sends nothing until its claim is answered, then hands the answer to the engine', async () => {
+    let land!: (value: 'landed') => void;
+    const { host, engine, executor } = await setup({ claim: () => new Promise((done) => (land = done)) });
+    engine.observe.mockReturnValueOnce([record]);
+    engine.recordResult.mockReturnValueOnce([send]);
+    host.onPrices([price(100)]);
+    await flush();
+    expect(executor.send).not.toHaveBeenCalled();
+    land('landed');
+    await flush();
+    expect(engine.recordResult).toHaveBeenCalledWith('f1', 'landed', view, expect.any(Number));
+    expect(executor.send).toHaveBeenCalledWith(send);
+  });
+
+  it('answers nothing for a claim that may have landed', async () => {
+    const { host, engine, executor } = await setup({ claim: async () => undefined });
+    engine.observe.mockReturnValueOnce([record]);
+    host.onPrices([price(100)]);
+    await flush();
+    expect(engine.recordResult).not.toHaveBeenCalled();
+    expect(executor.send).not.toHaveBeenCalled();
+  });
+
+  it('reports what the engine says and returns each order outcome to it', async () => {
+    const { host, engine, deps, answer } = await setup();
+    const event = {
+      step: 'event',
+      kind: 'fired',
+      feed: true,
+      message: { key: 'k', params: {}, text: 'Fired' },
+    } as const;
+    engine.observe.mockReturnValueOnce([event]);
+    host.onPrices([price(100)]);
+    expect(deps.onEvent).toHaveBeenCalledWith(event);
+    answer(1, { kind: 'refused', reason: 'no' });
+    await flush();
+    expect(engine.resolve).toHaveBeenCalledWith(1, { kind: 'refused', reason: 'no' }, view, expect.any(Number));
+  });
+});
+
+describe('settings', () => {
+  it('holds a rule armed here until the server has it, but stops one disarmed here at once', async () => {
+    const { host, engine, state, deps } = await setup();
+    const added = armSpikeRule(spikeRule({ id: 'r2' }), 2_000);
+    state.settings = { rules: [armed, added], current: false, revision: 7 };
+    host.onSettingsChanged();
+    expect(engine.configure).toHaveBeenCalledTimes(1);
+    expect(engine.setSettingsCurrent.mock.lastCall?.slice(0, 2)).toEqual([false, 7]);
+    expect(deps.requestSettingsRead).toHaveBeenCalled();
+
+    state.settings = { rules: [disarmSpikeRule(armed, 3_000), added], current: false, revision: 7 };
+    host.onSettingsChanged();
+    expect(engine.configure.mock.lastCall?.[0]).toEqual([]);
+
+    state.settings = { ...state.settings, current: true, revision: 8 };
+    host.onSettingsChanged();
+    expect(engine.configure.mock.lastCall?.[0]).toEqual(state.settings.rules);
+  });
+
+  it('holds the engine while the position list is out of date, and says so rather than blame the settings', async () => {
+    let listed = false;
+    const { engine, host, deps } = await setup({ positionsCurrent: () => listed });
+    expect(engine.setSettingsCurrent.mock.lastCall?.[0]).toBe(false);
+    expect(deps.requestSettingsRead).not.toHaveBeenCalled();
+    const reason = { key: 'trade.spike-trigger-not-fired-stale-settings', params: {}, text: 'settings' };
+    const missed = {
+      step: 'event',
+      kind: 'notFired',
+      feed: true,
+      message: { key: 'k', params: { symbol: 'B', reason }, text: 't' },
+    };
+    engine.tick.mockReturnValueOnce([missed]);
+    host.onSettingsChanged();
+    expect(deps.onEvent).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        message: expect.objectContaining({
+          params: { symbol: 'B', reason: expect.objectContaining({ key: 'trade.spike-trigger-stop-position-late' }) },
+        }),
+      }),
+    );
+    listed = true;
+    engine.tick.mockReturnValueOnce([missed]);
+    host.onSettingsChanged();
+    expect(engine.setSettingsCurrent.mock.lastCall?.[0]).toBe(true);
+    expect(deps.onEvent).toHaveBeenLastCalledWith(missed);
+  });
+
+  it('is never current without a revision to claim against', async () => {
+    const { engine } = await setup({ readSettings: () => ({ rules: [armed], current: true, revision: null }) });
+    expect(engine.setSettingsCurrent.mock.lastCall?.[0]).toBe(false);
+  });
+});
+
+it('tells the engine its standing on a change, and ticks on a quiet account', async () => {
+  const { engine, state } = await setup();
+  expect(engine.setStanding).toHaveBeenCalledTimes(1);
+  state.election = { standing: 'standby' as never, takeover: false };
+  vi.advanceTimersByTime(SPIKE_TICK_MAX_MS);
+  expect(engine.setStanding).toHaveBeenLastCalledWith('standby', false, expect.any(Number));
+});
+
+it('cancels what it left working when it goes, then never acts again', async () => {
+  const { host, engine, executor, deps } = await setup();
+  const cancel = {
+    step: 'cancel',
+    id: 1,
+    ruleId: 'r1',
+    firingId: 'f1',
+    target: { kind: 'chase', action: 1, job: 'j' },
+  };
+  engine.setStanding.mockReturnValueOnce([cancel]);
+  host.dispose();
+  expect(executor.cancel).toHaveBeenCalledWith(cancel);
+  expect(executor.cancel.mock.invocationCallOrder[0]).toBeLessThan(executor.dispose.mock.invocationCallOrder[0]);
+  expect(deps.election.release).toHaveBeenCalled();
+  engine.tick.mockClear();
+  vi.advanceTimersByTime(10_000);
+  host.onPrices([price(100)]);
+  expect(engine.tick).not.toHaveBeenCalled();
+  expect(engine.observe).not.toHaveBeenCalled();
+});
+
+it('stops for good when the engine throws, and hands the error on', async () => {
+  const { host, engine, executor, deps } = await setup();
+  const error = new Error('unreachable');
+  engine.observe.mockImplementation(() => {
+    throw error;
+  });
+  host.onPrices([price(100), price(101)]);
+  expect(engine.observe).toHaveBeenCalledTimes(1);
+  expect(deps.onFailed).toHaveBeenCalledExactlyOnceWith(error);
+  expect(deps.election.release).toHaveBeenCalled();
+  expect(executor.dispose).toHaveBeenCalled();
+  host.dispose();
+  expect(engine.free).toHaveBeenCalledTimes(1);
+});
+
+describe('what a closing page leaves behind', () => {
+  const row = { firingId: 'f1', claimed: false, message: null, resting: [] };
+
+  it('is kept before the step is carried out, once per change, and cleared when the firing ends', async () => {
+    const order: string[] = [];
+    const { host, engine, deps } = await setup({
+      claim: vi.fn(async () => {
+        order.push('claim');
+        return 'landed' as const;
+      }),
+      saveUnfinished: vi.fn(() => void order.push('save')),
+    });
+    engine.unfinished.mockReturnValue([row]);
+    engine.observe.mockReturnValueOnce([record]);
+    host.onPrices([price(100)]);
+    expect(order).toEqual(['save', 'claim']);
+    host.onPrices([price(100)]);
+    expect(deps.saveUnfinished).toHaveBeenCalledTimes(1);
+    engine.unfinished.mockReturnValue([]);
+    host.onPrices([price(100)]);
+    expect(deps.saveUnfinished).toHaveBeenLastCalledWith([]);
+  });
+
+  it('is reported once, by the tab that leads the browser, after the orders had time to load', async () => {
+    const reportLeftBehind = vi.fn(() => false);
+    const { state } = await setup({ reportLeftBehind });
+    state.leads = false;
+    await vi.advanceTimersByTimeAsync(SPIKE_LEFT_BEHIND_WAIT_MS + SPIKE_TICK_MAX_MS);
+    expect(reportLeftBehind).not.toHaveBeenCalled();
+    state.leads = true;
+    await vi.advanceTimersByTimeAsync(SPIKE_TICK_MAX_MS);
+    expect(reportLeftBehind).toHaveBeenCalledTimes(1);
+    reportLeftBehind.mockReturnValue(true);
+    await vi.advanceTimersByTimeAsync(5 * SPIKE_TICK_MAX_MS);
+    expect(reportLeftBehind).toHaveBeenCalledTimes(2);
+  });
+
+  it('waits while the firings could not be read', async () => {
+    const { deps } = await setup({ readFirings: vi.fn(async () => undefined) });
+    await vi.advanceTimersByTimeAsync(2 * SPIKE_LEFT_BEHIND_WAIT_MS);
+    expect(deps.reportLeftBehind).not.toHaveBeenCalled();
+  });
+});

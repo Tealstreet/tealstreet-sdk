@@ -419,11 +419,18 @@ fn a_typed_stop_size_below_half_a_lot_is_refused_never_a_whole_position_stop() {
                         let Some(sent) = sent else {
                             assert!(h.requests.iter().all(|r| r.method == Method::Get), "{case}");
                             let error = h.failures.last().expect(&case);
-                            assert_eq!(
-                                error.message,
-                                "Order size 0.0004 BTC is below Bitget's smallest order step of 0.001 BTC.",
-                                "{case}"
-                            );
+                            let mut expected = "Order size 0.0004 BTC is below Bitget's smallest order step of 0.001 BTC.".to_owned();
+                            if with_entry {
+                                let leg = if kind == "stop_market" {
+                                    "stop loss"
+                                } else {
+                                    "take profit"
+                                };
+                                expected += &format!(
+                                    " That is the BTCUSDT {leg}, so none of the 2 orders were sent."
+                                );
+                            }
+                            assert_eq!(error.message, expected, "{case}");
                             assert_eq!(error.outcome, Some(Outcome::NotSent), "{case}");
                             assert_eq!(error.kind, Some(ErrorKind::InvalidInput), "{case}");
                             continue;

@@ -345,6 +345,7 @@ export const genBook = (rng: Rng, scene: Scene = genScene(rng)): BookSpec => {
     farthestBrackets: sideRecord(0.4, stopFor) ?? {},
     reduceOnlyMarket: rng.chance(0.6),
     attachedStopOnResting: rng.chance(0.5),
+    ...(rng.chance(0.15) ? { entryStopRefused: { resting: rng.chance(0.7), market: rng.chance(0.7) } } : {}),
     ...(extraEntries.length > 0 ? { extraEntries } : {}),
     ...(rng.chance(0.2) ? { frozenMaxLoss: sideRecord(1, () => rng.pick([5, 50, 200, -1])) } : {}),
     ...(rng.chance(0.15) ? { autoStopMaxAdverseMoveBps: sideRecord(1, () => rng.pick([100, 500, 2000, 0])) } : {}),

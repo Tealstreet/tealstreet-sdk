@@ -734,6 +734,74 @@ fn an_order_that_fills_past_its_own_stop_is_refused_beside_an_open_position_too(
     assert_eq!(plain["kind"], "admitted", "{plain}");
 }
 
+/// TEAL-1038: under auto stop loss too, an entry whose stop the venue's engine refuses is refused here, unreserved.
+#[test]
+fn an_entry_whose_stop_the_venue_refuses_is_refused_unreserved() {
+    let admit = |venue: &str, order: Value, maximum: f64| -> Value {
+        let mut input = admit_input(order, vec![]);
+        input["exchangeName"] = json!(venue);
+        input["trade"]["exchangeName"] = json!(venue);
+        input["trade"]["positions"] = json!([]);
+        input["trade"]["maximumAmount"] = json!(maximum);
+        let answer: Value =
+            serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap();
+        if answer["kind"] == "refused" {
+            assert_eq!(answer["ledger"]["sends"], json!([]), "{venue} {answer}");
+        }
+        answer
+    };
+    let market = json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.2 });
+    let limit = json!({
+        "symbol": "BTCUSDT", "side": "buy", "type": "limit", "amount": 0.2, "price": 59_900.0, "stopLoss": 59_000.0,
+    });
+    let mut bare_limit = limit.clone();
+    bare_limit.as_object_mut().unwrap().remove("stopLoss");
+    for venue in [
+        "cryptocom",
+        "derive",
+        "txflow",
+        "polymarket",
+        "coinbase",
+        "kraken",
+    ] {
+        let refused = admit(venue, market.clone(), 0.0);
+        assert_eq!(
+            refused["message"].as_str(),
+            Some(crate::cli_gate::messages::market_stop_unsupported().as_str()),
+            "{venue} {refused}"
+        );
+        // Kraken takes the stop on a limit entry; the others refuse it even as the trader's own
+        let resting = admit(venue, limit.clone(), 0.0);
+        let expected = if venue == "kraken" {
+            "admitted"
+        } else {
+            "refused"
+        };
+        assert_eq!(resting["kind"], expected, "{venue} {resting}");
+        if venue == "kraken" {
+            continue;
+        }
+        // the venue's reason, not Auto SL's: a market order or turning Auto SL off would be refused too
+        for refused in [resting, admit(venue, bare_limit.clone(), 0.0)] {
+            assert_eq!(
+                refused["message"],
+                "Not sent. This venue can't attach a stop loss to a resting order of this type.",
+                "{venue} {refused}"
+            );
+        }
+    }
+    assert_eq!(admit("okx", market.clone(), 0.1)["kind"], "admitted");
+    assert_eq!(admit("apexomni", market.clone(), 0.2)["kind"], "admitted");
+    let large = admit("apexomni", market, 0.1);
+    assert!(
+        large["message"]
+            .as_str()
+            .unwrap()
+            .contains("market order larger than 0.1,"),
+        "{large}"
+    );
+}
+
 /// A percentage max loss, and no balance read for the coin the market is margined in (TEAL-1136).
 fn unread_balance_input(order: Value) -> Value {
     let mut input = admit_input(order, vec![own_stop("own", 59_800.0, 0.0)]);

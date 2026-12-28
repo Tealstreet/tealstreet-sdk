@@ -37,6 +37,7 @@ use crate::types::{
     OrderStatus, OrderType, Outcome, PerSide, Position, PositionMode, PositionSide, Refusal,
     Send as SendPart, SendReserve, SentOutcome, WorkingEntry,
 };
+use crate::venues::{entry_stop_refused_on, market_entry_stop_limit};
 
 /// TS: CliEnforcedRiskSettingsRead. `known`: the signed-in user's synced setting as last read;
 /// `off`: not signed in, or never read for this user.
@@ -287,6 +288,17 @@ pub mod messages {
         "The CLI can't attach a stop loss to a resting order yet.".into()
     }
 
+    pub fn market_stop_unsupported() -> String {
+        "Not sent. This venue can't place a stop loss with a market order, and enforced risk mode needs one to open this position.".into()
+    }
+
+    pub fn market_stop_oversized(max: f64) -> String {
+        format!(
+            "Not sent. This venue can't place a stop loss with a market order larger than {}, and enforced risk mode needs one to open this position.",
+            display_size(max)
+        )
+    }
+
     pub fn algo_needs_stop(kind: AlgoKind) -> String {
         let kind = kind.text();
         format!(
@@ -306,8 +318,15 @@ const FLIP_REFUSED_PREFIX: &str =
     "Not sent: this order would flip the position, and its opening part is refused. ";
 const FLIP_REFUSED_SUFFIX: &str = " A reduce-only close of the existing position goes through.";
 
-/// TS: refusalText. The core's refusal as the CLI says it (`String.replace`: the first only).
-pub fn refusal_text(message: &str) -> String {
+/// TS: refusalText. The core's refusal as the CLI says it (`String.replace`: the first only). The venue's own limit
+/// (`entry_stop_refused`) is left as the core words it.
+pub fn refusal_text(message: &str, book: &Book) -> String {
+    if book
+        .entry_stop_refused
+        .is_some_and(|refused| refused.resting)
+    {
+        return message.to_owned();
+    }
     message.replacen(CORE_RESTING_NEEDS_STOP, &messages::resting_needs_stop(), 1)
 }
 
@@ -436,21 +455,6 @@ pub fn cli_governed_account(
     host: Option<&CliHost>,
 ) -> Result<Option<String>, String> {
     Ok(governed_policy(scene, host, None)?.map(|governed| governed.account.to_owned()))
-}
-
-/// TS: nativeMinimumOf. The market's minimum order size in native units, or 0 (MEXC publishes base).
-fn native_minimum_of(trade: &TradeRead, exchange_name: &str) -> f64 {
-    let min = trade.minimum_amount;
-    if !positive(min) {
-        return 0.0;
-    }
-    if exchange_name != "mexc" {
-        return min;
-    }
-    match trade.market.contract_size {
-        Some(size) if positive(size) => min / size,
-        _ => 0.0,
-    }
 }
 
 /// TS (web): isHedgedTrade. Whether the symbol trades in hedge mode: the one rule for the leg an order is held on and
@@ -604,6 +608,7 @@ pub fn build_cli_enforced_risk_book(
         },
         reduce_only_market: trade.reduce_only_market,
         attached_stop_on_resting: false,
+        entry_stop_refused: None,
         entry_stop_replacement_of: None,
         bracket_stop_of: None,
         known_stops_of: None,
@@ -831,7 +836,10 @@ pub fn sizing_of(book: &Book, candidate: &Candidate, outcome: &SentOutcome) -> O
             let reason = match enforce_opening_risk(book, candidate, GateMode::Refuse) {
                 Outcome::Sent(_) => String::new(),
                 Outcome::NotSent(refused) => {
-                    format!(" {}", refusal_text(&flip_refusal_reason(&refused.message)))
+                    format!(
+                        " {}",
+                        refusal_text(&flip_refusal_reason(&refused.message), book)
+                    )
                 }
             };
             messages::close_only(reducing, requested, &reason)
@@ -865,15 +873,11 @@ fn opening_sent(outcome: &SentOutcome) -> f64 {
 }
 
 /// TS: assertAboveMinimum.
-fn assert_above_minimum(
-    sizing: Option<&Sizing>,
-    trade: &TradeRead,
-    exchange_name: &str,
-) -> Result<(), String> {
+fn assert_above_minimum(sizing: Option<&Sizing>, trade: &TradeRead) -> Result<(), String> {
     let Some(sizing) = sizing.filter(|sizing| sizing.sent > 0.0) else {
         return Ok(());
     };
-    let minimum = native_minimum_of(trade, exchange_name);
+    let minimum = trade.minimum_amount;
     if sizing.sent < minimum * (1.0 - 1e-9) {
         let description = match sizing.max_loss {
             None => messages::mode(),
@@ -1198,7 +1202,7 @@ fn algo_decision(
             {
                 messages::algo_needs_stop(input.kind)
             }
-            _ => refusal_text(&refused.message),
+            _ => refusal_text(&refused.message, book),
         }
     };
     let mut decision_book = algo_book.clone();
@@ -1242,7 +1246,7 @@ fn algo_decision(
         return Err(messages::algo_needs_stop(input.kind));
     }
     let sizing = sizing_of(&decision_book, &candidate, &outcome);
-    assert_above_minimum(sizing.as_ref(), trade, scene.exchange_name)?;
+    assert_above_minimum(sizing.as_ref(), trade)?;
     Ok(AlgoDecision::Start {
         native_size: part.native_size,
         report: sizing.map(|sizing| messages::algo_sized_down(input.kind, &sizing.reason)),
@@ -1590,6 +1594,10 @@ fn decide_cli_order(
     if order.opening == Some(true) {
         read.book.reduce_only_market = false;
     }
+    read.book.entry_stop_refused = Some(entry_stop_refused_on(
+        scene.exchange_name,
+        &scene.trade.market.symbol,
+    ));
     let decided = order_decision(scene, &governed, &read, order, auto_stop);
     let mut state = read.ledger;
     let outcome = match decided {
@@ -1682,7 +1690,9 @@ fn order_decision(
         }
         let outcome = match outcome {
             Outcome::Sent(sent) => sent,
-            Outcome::NotSent(refused) => return Err(refusal_text(&refused.message)),
+            Outcome::NotSent(refused) => {
+                return Err(refusal_text(&refused.message, &decision_book));
+            }
         };
         // one order in, one order out: a flip the core would split into a close and a new order is refused, as on web
         if outcome.sends.len() != 1 {
@@ -1698,9 +1708,10 @@ fn order_decision(
                 return Err(messages::stop_slot());
             }
             stop_loss = Some(bracket);
+            market_stop_taken(scene, &leg, &part)?;
         }
         let sizing = sizing_of(&decision_book, &candidate, &outcome);
-        assert_above_minimum(sizing.as_ref(), trade, scene.exchange_name)?;
+        assert_above_minimum(sizing.as_ref(), trade)?;
         return Ok(OrderDecision {
             part,
             leg,
@@ -1713,6 +1724,26 @@ fn order_decision(
     auto_order_decision(scene, governed, book, order, own, leg, auto)
 }
 
+/// A market entry carrying a stop the venue's engine would refuse, before sending it: the gate says why and reserves
+/// nothing (TEAL-1038).
+fn market_stop_taken(scene: &CliScene, leg: &Leg, part: &SendPart) -> Result<(), String> {
+    if !leg.market_filled || leg.trigger.is_some() {
+        return Ok(());
+    }
+    let limit = market_entry_stop_limit(
+        scene.exchange_name,
+        &scene.trade.market.symbol,
+        scene.trade.maximum_amount,
+    );
+    if part.native_size <= limit {
+        Ok(())
+    } else if limit > 0.0 {
+        Err(messages::market_stop_oversized(limit))
+    } else {
+        Err(messages::market_stop_unsupported())
+    }
+}
+
 fn order_sizing(symbol: &str, sizing: Sizing) -> OrderSizing {
     OrderSizing {
         symbol: symbol.to_owned(),
@@ -1722,6 +1753,25 @@ fn order_sizing(symbol: &str, sizing: Sizing) -> OrderSizing {
         currency: sizing.currency,
         reason: sizing.reason,
     }
+}
+
+/// Auto SL's wording of a refusal, except where the venue's engine refuses any stop on a resting entry
+/// (`entry_stop_refused`): neither a market order nor turning Auto SL off helps there, so the core's own text stands.
+fn auto_worded(outcome: Outcome, book: &Book, admitted: &Candidate, mode: GateMode) -> Outcome {
+    let by_venue = book
+        .entry_stop_refused
+        .is_some_and(|refused| refused.resting)
+        && matches!(
+            &outcome,
+            Outcome::NotSent(refused) if matches!(
+                &refused.decision,
+                Decision::Refuse(refuse) if refuse.reason == Refusal::RestingNeedsStop
+            )
+        );
+    if !by_venue {
+        return auto_stop_worded(outcome);
+    }
+    enforce_opening_risk(book, admitted, mode)
 }
 
 /// Web's `planOpening` under Auto SL, as far as the CLI sends: the trader's own stop takes the auto
@@ -1788,14 +1838,9 @@ fn auto_order_decision(
     {
         return Err(messages::account_not_loaded());
     }
-    let outcome = if own_stop_under_auto {
-        auto_stop_worded(outcome)
-    } else {
-        outcome
-    };
-    let outcome = match outcome {
+    let outcome = match auto_worded(outcome, &frozen, &admitted, GateMode::Cap) {
         Outcome::Sent(sent) => sent,
-        Outcome::NotSent(refused) => return Err(refusal_text(&refused.message)),
+        Outcome::NotSent(refused) => return Err(refusal_text(&refused.message, &frozen)),
     };
     if outcome.sends.len() != 1 {
         return Err(messages::flip_refused());
@@ -1829,7 +1874,7 @@ fn auto_order_decision(
             _ if sent > 0.0 => messages::sized_down_mode(requested, sent),
             _ => {
                 let core = enforce_opening_risk(&frozen, &admitted, GateMode::Refuse);
-                let reason = match auto_stop_worded(core) {
+                let reason = match auto_worded(core, &frozen, &admitted, GateMode::Refuse) {
                     Outcome::Sent(_) => String::new(),
                     Outcome::NotSent(refused) => format!(" {}", refused.message),
                 };
@@ -1844,7 +1889,7 @@ fn auto_order_decision(
             currency,
         }
     });
-    assert_above_minimum(sizing.as_ref(), trade, scene.exchange_name)?;
+    assert_above_minimum(sizing.as_ref(), trade)?;
     // As web's gate (`applyBracketStop`): every entry carries the stop it was priced with, the trader's own or Auto
     // SL's, except where the side's Full stop already covers its fill. Beside the trader's Full stop farther out,
     // or over it on HyroTrader (whose entry stop takes the Full slot on fill), no stop of Auto SL's can go.
@@ -1874,6 +1919,9 @@ fn auto_order_decision(
     }
     let covered = covering == Some(FullStopCovering::Covered);
     let stop_loss = bracket.filter(|_| !covered);
+    if stop_loss.is_some() {
+        market_stop_taken(scene, &leg, &part)?;
+    }
     Ok(OrderDecision {
         part,
         leg: admitted.legs.first().cloned().unwrap_or(leg),
@@ -1924,7 +1972,7 @@ fn fits_with_stops_as_they_are(
         let max_loss = decision_sizes(decision).and_then(|(_, _, max_loss)| max_loss);
         messages::stops_must_move(max_loss, &risk_currency_of(&book.ctx))
     } else {
-        refusal_text(&refused.message)
+        refusal_text(&refused.message, book)
     })
 }
 
@@ -1980,13 +2028,18 @@ mod tests {
     #[test]
     fn the_cli_names_the_stop_it_cannot_attach() {
         let core = format!("Not sent. {CORE_RESTING_NEEDS_STOP} {CORE_RESTING_NEEDS_STOP}");
+        let mut book =
+            crate::host::fixtures::book(&[], crate::settings::MaxLoss::Amount { value: 1.0 });
         assert_eq!(
-            refusal_text(&core),
+            refusal_text(&core, &book),
             format!(
                 "Not sent. {} {CORE_RESTING_NEEDS_STOP}",
                 messages::resting_needs_stop()
             )
         );
+        // the venue's own limit stays as the core words it (TEAL-1038)
+        book.entry_stop_refused = Some(entry_stop_refused_on("derive", "BTCUSDT"));
+        assert_eq!(refusal_text(&core, &book), core);
     }
 
     #[test]
