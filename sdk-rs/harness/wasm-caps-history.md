@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4747 combined ceiling from CI's measurement
+
+CI measured `a09eebb11a`, this PR with master `5b3024dc21` (#4728 included), at the size below. The CLI's ledger rules
+for a lost connection (TEAL-1099) add 38172 B to #4728's 23012403 B. Rule 17 adds the 10240 B reserve and rounds up to a
+KiB. No family cap changes.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [23050575](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52202792085/job/161436569356) | 23023616 | 23061504 |
+
 ## 2026-12-27 — #4728 raises the combined ceiling
 
 SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
