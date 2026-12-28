@@ -69,6 +69,13 @@ whether the position holds a lot, it counts beside it: twice puts the stop too n
   filled when the host first saw it, and anything after a gap in the private feed. A venue `fill_event_units` does not
   list is followed by its rows alone. A move or fill still unmatched 15 s after the last change is dropped from the
   match, never credited; a fill of an order that has left the list stops counting then.
+  **An out-of-date positions list settles nothing (TEAL-1099)**, though it still reads complete and however long it
+  lasts: no 15 s, no credit, no known start. What an order filled keeps counting when it leaves the list, and
+  `count_may_be_low` holds every side. Its unfilled part counts too, on its last terms: it may have filled unheard,
+  and a row that reads cancelled does not say what filled. The first current list proves what showed before it was asked for.
+  Each leg ends its own wait: a row proves it, complete list or not; a missing row only on a complete list, or once the
+  exchange's own answer says flat (`ask_due`, `note_read`).
+  A list goes out of date with no row changed, and `observe` has to see that too (`out_of_date`).
   **While a lot stopped counting that the position has not moved by since it showed, the count may be low**
   (`count_may_be_low`): the side's stop may move nearer, never farther, until the position moves by it, the other
   order's fill comes, a read asked for after it lands, or the side closes. Time never ends that. The resident asks the
@@ -414,15 +421,38 @@ moves, the entry is resized and repriced, positions go incomplete and the order 
 **An out-of-date positions list proves no side flat** (`side_open` answers `None`, TEAL-1099), whether the side has no row
 there or one at zero, and however long it lasts. Until the next current list an exclusion or a pending one stays, a stop
 the exchange may put back is still waited for, the side's own legs stay ours, its unprotected window stays open, no
-leftover stop is cancelled, and the resident keeps a held write and a side's "already told" mark (`proven_flat`). A
-position such a list does show still counts as open.
+leftover stop is cancelled, and the resident keeps a held write and a side's "already told" mark (`proven_flat`).
+
+**Nor does it prove a side open**: a position it shows is `side_open` `None` and `side_shown` true, as in the web
+(NX #12522). That is enough to place a missing first stop, to move one nearer and to grow one, all at once. Nothing is
+loosened (`SidePlan::loosens_none`), a working entry's own leg included since it may already protect what filled. Nothing
+is sized down or cancelled as an extra. A replacement sent again is at least as large as the stop it replaces, and that
+stop is not cancelled for a smaller one.
+A pending exclusion is not judged, and the position freezes a max loss only on a side with no record. The first current
+list runs a round, which does what waited; the resident runs one too when only the positions come up to date.
+
+No unprotected window opens for such a position, as in the web. The log says once that it has no live stop
+(`LifecycleEvent::NoStopOnStaleList`) and once that the list is current again (`PositionsCurrent`); both are Rust only.
 
 The wait on an out-of-date order list, for everything but that record, is the web's (`staleOrdersWaited`): 15 s, counted apart while the
 private connection is up and down, and started over once by an outage that long or by a drop after a
 steady minute. The host tells the connection with `note_connection`; without it the wait runs on the
 clock alone. A host that runs no round on every frame runs one when the wait ends
 (`stale_orders_wait_ends`). It never holds BloFin's `102114` over to the next trade: that refusal ends with
-its position, once a complete positions list shows the side closed, however old the order list is (TEAL-1011).
+its position, once the positions prove the side closed, however old the order list is (TEAL-1011): a complete list
+without it, or a row for it at zero, complete or not. The next trade's own refusal then starts with no delay built up.
+Nor does a stop that was sent and never listed: its 10 s wait (`WHOLE_PENDING_MS`) ends with the position it was sent
+for, on the same proof (`end_closed_waits`; web: `endClosedWaits`). A stop sent for an entry is still waited for,
+because its side is flat all along. A side merely missing from an incomplete positions list ends neither hold; a web
+without tealstreet-next #12532 drops BloFin's there.
+
+**Two things have the orders read at once, whatever else reads them (TEAL-1011):** a trade that begins on an out-of-date
+order list, where the stop shown may be the last trade's, and BloFin's `102114`, which says a stop rests. A host that
+reads orders (`reading_before_first_stop`) gets an `Event::ReadOrders`: 3 at most, 3 s apart, under one `read`, until a
+list read since shows (`ask_wanted_orders`; web: `askWantedOrders`). The stop shown still counts until then.
+An entry price that keeps moving never starts the 3 asks over: only a current list or a proven close does.
+Each refusal may ask 3 times of its own; the refusal's backoff spaces them. A read that is covered, or that the venue
+cannot prove, ends the asking early.
 
 ### A closed trade's max loss
 
@@ -431,7 +461,10 @@ own balance (TEAL-1071), also on an account whose positions are never proven com
 it**: never time, what was sent from here, or a failed read. Dropping an open trade's record would freeze it again at
 another balance. The rule is the web's (`host/closed_trade.rs`, NX `autoStopClosedTrade.ts`). The proofs:
 
-- A position this host saw leaves a loaded list, whatever the order list says.
+- A position this host saw leaves a current positions list, whatever the order list says. If the list was out of date at
+  any point since the position last showed (`Watch::gap`), its leaving alone proves nothing: it takes a complete current
+  list, a row at zero on a current one, or the exchange's answer, which is asked for again at once when the list is
+  current (TEAL-1099).
 - The exchange answers that the side is flat (`take_side_asks`, `note_side_answer`). It counts for the record it was
   asked about, though a row shows by the time it arrives. `Open`, `Unlisted` and a failed read keep the record; the
   host asks again after 15 s, doubling to 5 min.
