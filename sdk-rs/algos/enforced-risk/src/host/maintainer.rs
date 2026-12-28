@@ -10,6 +10,7 @@ use std::rc::Rc;
 use safe_cex_num::{
     js_to_precision, math_max, math_max_of, math_min, math_min_of, number_from_string,
 };
+use serde::Serialize;
 
 use super::client_order_id::is_auto_stop_client_order_id;
 use super::messages;
@@ -911,6 +912,35 @@ pub fn side_shown(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> boo
         })
 }
 
+/// A standalone loss stop works on the side now: one on an entry that still rests protects no position.
+fn has_live_stop(
+    state: &AutoStopState,
+    account: &str,
+    view: &StoreView<'_>,
+    symbol: &str,
+    side: PositionSide,
+) -> bool {
+    view.orders.iter().any(|o| {
+        !state.is_resting_entry_stop(o, view.orders, account)
+            && is_working(o)
+            && is_loss_stop_for(o, symbol, side)
+    })
+}
+
+/// What auto stop loss waits for on a shown position, for a host to say. No refusal is one: those warn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WaitReason {
+    BalanceUnread,
+    /// Open when auto stop loss was turned on, and not judged yet.
+    TurnOnPending,
+    ListOutOfDate,
+    /// The price or another part of the side's data.
+    DataUnread,
+    StopNotShown,
+    Placing,
+}
+
 /// TS: waitsForBalance (TEAL-1035). The side's max loss is a share of a balance not read yet
 /// (or read as no finite number), which prices as 0. Only the open trade's own frozen max loss needs
 /// none; a flat side has nothing to price. TS `waitsForCoinRow` needs no counterpart: a host reads a coin
@@ -1599,11 +1629,7 @@ impl MaintainerState {
         let Some(side) = AutoStopWhere::of_key(k, view.exchange_name) else {
             return;
         };
-        let live = view.orders.iter().any(|o| {
-            !state.is_resting_entry_stop(o, view.orders, &side.account)
-                && is_working(o)
-                && is_loss_stop_for(o, &side.symbol, side.side)
-        });
+        let live = has_live_stop(state, &side.account, view, &side.symbol, side.side);
         match side_open(view, &side.symbol, side.side) {
             // unproven: neither starts nor ends a window. What an out-of-date list shows is only logged, once
             None => {
@@ -1657,6 +1683,57 @@ impl MaintainerState {
             now,
             &mut self.events,
         );
+    }
+
+    /// Why the side's shown position waits, and whether a stop rests on it meanwhile. Reads only what the
+    /// passes left and the store as it is now; it decides and records nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn side_wait(
+        &self,
+        pricing: &dyn Pricing,
+        state: &AutoStopState,
+        account: &str,
+        k: &str,
+        view: &StoreView<'_>,
+        symbol: &str,
+        side: PositionSide,
+        now: f64,
+    ) -> Option<(WaitReason, bool)> {
+        if !side_shown(view, symbol, side)
+            || !state.auto_stop_active(account, view.market, view.exchange_name)
+            || state.is_auto_stop_excluded(account, symbol, side)
+        {
+            return None;
+        }
+        let stopped = has_live_stop(state, account, view, symbol, side);
+        if waits_for_balance(pricing, state, account, view, symbol, side, now) {
+            return Some((WaitReason::BalanceUnread, stopped));
+        }
+        if stopped {
+            return None;
+        }
+        if state.is_auto_stop_exclusion_pending(account, symbol, side) {
+            return Some((WaitReason::TurnOnPending, false));
+        }
+        let reason = match self.telemetry.open_window(k).map(|window| window.reason) {
+            Some(UnprotectedReason::Unknown) => WaitReason::DataUnread,
+            Some(UnprotectedReason::AwaitingConfirmation) => WaitReason::StopNotShown,
+            Some(UnprotectedReason::Placing | UnprotectedReason::BalanceUnread) => {
+                WaitReason::Placing
+            }
+            Some(_) => return None,
+            None if view.positions_stale => WaitReason::ListOutOfDate,
+            None => return None,
+        };
+        let stale = view.positions_stale || view.orders_stale;
+        Some((
+            if stale {
+                WaitReason::ListOutOfDate
+            } else {
+                reason
+            },
+            false,
+        ))
     }
 
     fn record_window_end(&mut self, k: &str, end: WindowEnd, now: f64) {

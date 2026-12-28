@@ -25,6 +25,7 @@ import {
   type EnforcedRiskModeSettings,
   type EnforcedRiskPlannedStops,
 } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
+import { getMarginCurrency } from '@tealstreet/safe-cex/src/utils/sizing';
 import { answered, READ_LIMIT_MS } from '@tealstreet/cli-core/src/order/positionProof';
 import type { ExchangeAccountConfig, ExchangeLike } from '@tealstreet/cli-core';
 import type {
@@ -50,6 +51,7 @@ import type {
   AutoStopStoreView,
 } from './core';
 import { autoStopLeaseKey, type AutoStopLeases, type LeaseStanding, type PrivateSocketHealth } from './lease';
+import { createAutoStopWaits, type AutoStopWait, type DatedWait } from './waits';
 
 /** What `cliAdmitOrder` reads: the gate's base input and the order. */
 export type CliAdmitInput = CliGateBase & { readonly order: CliGateOrder };
@@ -306,6 +308,8 @@ interface WriteTarget {
 export interface AutoStopAccountStatus {
   readonly account: string;
   readonly standing: LeaseStanding;
+  /** What Auto SL waits for here, only while this process maintains the account. */
+  readonly waits: readonly DatedWait[];
   readonly lastAction?: { readonly text: string; readonly at: number };
 }
 
@@ -523,6 +527,37 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   let plannedStops: EnforcedRiskPlannedStops | undefined;
   /** Every grant and loss takes the next number, across instances: a replaced account never reuses an old grant's. */
   let grantSeq = 0;
+
+  /** What Auto SL waits for on the account in its store as it is now; undefined when the crate cannot say. */
+  const waitsOf = (name: string): AutoStopWait[] | undefined => {
+    const entry = tracked.get(name);
+    if (!entry || !core) return undefined;
+    const { exchange } = entry.account;
+    const store = exchange.store ?? {};
+    if (!bookLoaded(store)) return [{ reason: 'accountLoading', stopped: false }];
+    try {
+      const view = storeViewOf(name, exchange, plannedStops);
+      const sides = core.waits?.({ account: name, owner: env.owner(), lifetime: env.lifetime(), view, now: now() });
+      return (sides ?? []).map((wait) => {
+        const market = store.markets?.find((m) => m.symbol === wait.symbol);
+        const currency = wait.reason === 'balanceUnread' ? getMarginCurrency(market) : '';
+        return { ...wait, ...(currency ? { currency } : {}) };
+      });
+    } catch (error) {
+      env.warn(`Auto stop loss could not tell what it waits for on ${name}: ${errorMessage(error)}`);
+      return undefined;
+    }
+  };
+  const waits = createAutoStopWaits({
+    now,
+    warn: env.warn,
+    info: (text) => env.info?.(text),
+    look: waitsOf,
+  });
+  const noteWaits = (name: string): void => {
+    const waiting = waitsOf(name);
+    if (waiting) waits.update(name, waiting);
+  };
 
   /** Simulation mode is on (an unreadable flag counts as on): nothing may reach the venue. */
   const simulating = (): boolean => {
@@ -1317,6 +1352,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     }
     // a book still loading would read a working stop as missing
     if (!bookLoaded(entry.account.exchange.store ?? {})) {
+      noteWaits(name);
       scheduleRound(name, BOOK_WAIT_MS);
       return;
     }
@@ -1360,6 +1396,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     if (core) captureOwned();
     flushFrozen();
     flushForgets();
+    if (tracked.get(name) === entry && entry.grants === grant) noteWaits(name);
   };
 
   function scheduleRound(name: string, delay = DEBOUNCE_MS): void {
@@ -1467,6 +1504,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     clearTimeout(entry.debounce);
     clearTimeout(entry.dueTimer);
     endMaintenance(name, false);
+    waits.drop(name, false);
     entry.unsubscribe();
     env.leases.leave(name, release);
     for (const [key, { account }] of [...timers]) if (account === name) cancelTimer(key);
@@ -1534,6 +1572,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         tracking.grantReadSeq = undefined;
         dropStaleFrozen(account.name);
         endMaintenance(account.name, true);
+        waits.drop(account.name, true);
       },
     });
   };
@@ -1833,6 +1872,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       accounts: [...tracked.values()].map((entry) => ({
         account: entry.account.name,
         standing: env.leases.standing(entry.account.name),
+        waits: env.leases.standing(entry.account.name) === 'holder' ? waits.list(entry.account.name) : [],
         ...(entry.lastAction ? { lastAction: entry.lastAction } : {}),
       })),
     }),

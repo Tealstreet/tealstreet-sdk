@@ -258,6 +258,8 @@ let frozenCounter: number;
 let installedFrozenRevision: number;
 /** Sends an ownership change; by default the server takes it. */
 let persistOwned: (record: unknown) => Promise<void>;
+let warn: ReturnType<typeof vi.fn<(text: string) => void>>;
+let info: ReturnType<typeof vi.fn<(text: string) => void>>;
 let persistFrozen: (change: Record<string, unknown>, base: number) => Promise<FrozenWriteOutcome | 'refused'>;
 
 /** The sides a `{account: {symbol: {side: record}}}` change names, as `[account, symbol, side]`. */
@@ -371,6 +373,8 @@ beforeEach(() => {
   frozenCounter = 0;
   installedFrozenRevision = 0;
   persistFrozen = persistOnServer;
+  warn = vi.fn();
+  info = vi.fn();
   leases = createAutoStopLeases({ gateway: gateway.socket, deviceId: () => CLI });
   driver = createAutoStopDriver({
     leases,
@@ -405,7 +409,8 @@ beforeEach(() => {
     owner: () => 'user-1',
     lifetime: () => 1,
     sessionCurrent: () => true,
-    warn: vi.fn(),
+    warn,
+    info,
   });
 });
 
@@ -2654,6 +2659,70 @@ describe('Auto SL steps that send nothing (TEAL-1176, TEAL-1150)', () => {
     expect(crate.core.endMaintenance).toHaveBeenCalledWith(
       expect.objectContaining({ account: 'main', handedOver: true }),
     );
+  });
+});
+
+describe('Auto SL waits shown in the CLI', () => {
+  const unread = { symbol: 'BTCUSD', side: 'long', reason: 'balanceUnread', stopped: false } as const;
+  const waiting = () => {
+    crate.core.beginRound = vi.fn((): AutoStopStep => ({ finished: true }));
+    crate.core.waits = vi.fn(() => [unread]);
+    venue.exchange.store.markets = [{ symbol: 'BTCUSD', base: 'BTC', quote: 'USD', isInverse: true }] as never;
+  };
+  const waitsShown = () => driver.status().accounts.map(({ waits }) => waits);
+
+  it('names the position and its coin once while the wait lasts, sends nothing, and says when it ends', async () => {
+    waiting();
+    driver.start();
+    await run(6_000);
+    expect(waitsShown()).toEqual([[{ ...unread, currency: 'BTC', since: expect.any(Number) }]]);
+    expect(warn).not.toHaveBeenCalled();
+    await run(120_000);
+    expect(warn.mock.calls).toEqual([
+      [expect.stringContaining('No stop on BTCUSD long (main): the BTC balance has not loaded.')],
+    ]);
+    expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+    crate.core.waits = vi.fn(() => []);
+    await run(31_000);
+    expect(info.mock.calls).toEqual([['Auto SL is no longer waiting on BTCUSD long (main).']]);
+    expect(waitsShown()).toEqual([[]]);
+  });
+
+  it('runs no round of its own to look', async () => {
+    const waits = vi.fn((): (typeof unread)[] => []);
+    waiting();
+    crate.core.waits = waits;
+    driver.start();
+    await run(30_000);
+    const roundsIn = async (ms: number) => {
+      const before = vi.mocked(crate.core.beginRound).mock.calls.length;
+      await run(ms);
+      return vi.mocked(crate.core.beginRound).mock.calls.length - before;
+    };
+    const rounds = await roundsIn(120_000);
+    waits.mockReturnValue([unread]);
+    expect(await roundsIn(120_000)).toBe(rounds);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows no wait once a browser maintains the account, and says so once', async () => {
+    waiting();
+    driver.start();
+    await run(30_000);
+    expect(warn).toHaveBeenCalledTimes(1);
+    await runWhileBrowserRenews(60_000);
+    expect(waitsShown()).toEqual([[]]);
+    expect(info.mock.calls).toEqual([['This CLI no longer maintains Auto SL on main. BTCUSD long was still waiting.']]);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('says so when the positions and orders never load', async () => {
+    waiting();
+    venue.exchange.store.loaded.positions = false;
+    driver.start();
+    await run(60_000);
+    expect(warn.mock.calls).toEqual([[expect.stringContaining('No position is checked on main')]]);
+    expect(crate.core.beginRound).not.toHaveBeenCalled();
   });
 });
 

@@ -980,6 +980,45 @@ impl Maintainer {
         Ok(step_wire(step, &venue).to_text())
     }
 
+    /// `{account, owner?, lifetime?, view, now}`: `[{symbol, side, reason, stopped}]`, each shown position auto stop
+    /// loss waits on, by [`MaintainerState::side_wait`]. A read, for the host to show; ask at any time.
+    pub fn waits(&self, input: &str) -> Res<String> {
+        let input = Wire::parse(input)?;
+        let account = input.get("account").str()?;
+        let now = input.get("now").num()?;
+        let data = view_of(input.get("view"), &self.state, account, now)?;
+        let remaining = |order: &Order| data.native.get(&order.id).copied();
+        let mut seen = BTreeSet::new();
+        let mut waits = Vec::new();
+        for row in &data.positions {
+            let (symbol, side) = (row.position.symbol.as_str(), row.position.side);
+            let (k, _) = keys(&input, account, symbol, side)?;
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            let view = data.store(symbol, &remaining);
+            let wait = self.maintainer.side_wait(
+                &CorePricing,
+                &self.state,
+                account,
+                &k,
+                &view,
+                symbol,
+                side,
+                now,
+            );
+            if let Some((reason, stopped)) = wait {
+                waits.push(obj([
+                    ("symbol", Wire::Str(symbol.to_owned())),
+                    ("side", Wire::of(&side)),
+                    ("reason", Wire::of(&reason)),
+                    ("stopped", Wire::Bool(stopped)),
+                ]));
+            }
+        }
+        Ok(Wire::Arr(waits).to_text())
+    }
+
     fn round_step(pending: &VecDeque<Queued>) -> Step {
         match pending.front() {
             Some(queued) => Step::Send {

@@ -12,6 +12,7 @@ import {
 } from '../enforced-risk-settings';
 import { autoStopSessionStatus, syncAutoStop } from './index';
 import type { LeaseStanding } from './lease';
+import { waitCause, waitEffect, waitPosition, type DatedWait } from './waits';
 
 export interface AutoStopPrinter {
   printInfo(text: string): void;
@@ -41,6 +42,11 @@ const STANDING_TEXT: Record<LeaseStanding, string> = {
   holder: 'maintained by this CLI',
   standby: 'maintained by another device',
   pending: 'waiting for the lease (this CLI writes nothing until it holds it)',
+};
+
+const waitText = (account: string, wait: DatedWait): string => {
+  const effect = waitEffect(wait, wait.symbol === undefined ? account : waitPosition(wait));
+  return `    waiting since ${ago(wait.since)}: ${effect}: ${waitCause(wait)}`;
 };
 
 /** The settings as the crate parsed them, loading the engine first when no exchange has loaded it yet. */
@@ -113,12 +119,16 @@ export async function cmdAutoStopStatus(out: AutoStopPrinter): Promise<void> {
     out.printWarning('  This CLI cannot maintain Auto SL (its engine has no maintainer).');
   if (status.gateway !== 'authed')
     out.printWarning(`  Lease connection: ${status.gateway}; this CLI writes no stops until it is back.`);
+  if (on && modeOn && !enforcedRiskSettingsCurrent())
+    out.printWarning('  Your settings are not current; this CLI writes no stops until a newer read lands.');
   if (status.accounts.length === 0) {
     if (on && modeOn) out.printInfo('  No enabled account is maintained here.');
     return;
   }
   for (const account of status.accounts) {
     out.printInfo(`  ${account.account}: ${STANDING_TEXT[account.standing]}`);
+    for (const wait of account.waits)
+      (wait.stopped ? out.printInfo : out.printWarning).call(out, waitText(account.account, wait));
     if (account.lastAction) out.printInfo(`    last: ${account.lastAction.text} (${ago(account.lastAction.at)})`);
   }
 }

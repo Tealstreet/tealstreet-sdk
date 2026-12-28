@@ -641,6 +641,14 @@ impl AutoStopTelemetry {
         self.sides.get(k)
     }
 
+    /// The side's open unprotected window.
+    pub fn open_window(&self, k: &str) -> Option<OpenWindow> {
+        self.episodes.get(k).map(|episode| OpenWindow {
+            reason: episode.reason,
+            started_at: episode.started_at,
+        })
+    }
+
     /// TS: recordAutoStopDecision. Recorded only when it changes.
     pub fn decision(
         &mut self,
@@ -1031,10 +1039,7 @@ impl AutoStopTelemetry {
         let body = RecordBody::GateRefusal {
             message: scrubbed(message),
             decision: decision.or_else(|| self.last_decision.get(k).cloned()),
-            unprotected: self.episodes.get(k).map(|episode| OpenWindow {
-                reason: episode.reason,
-                started_at: episode.started_at,
-            }),
+            unprotected: self.open_window(k),
             last_error: self.last_error.get(k).cloned(),
         };
         self.emit(k, side, now, body, out);

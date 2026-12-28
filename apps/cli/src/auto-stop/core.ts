@@ -126,6 +126,15 @@ export interface AutoStopSideAsk {
   readonly id: number;
 }
 
+/** A shown position Auto SL waits on, as the crate reads it now. */
+export interface AutoStopSideWait {
+  readonly symbol: string;
+  readonly side: AutoStopSide;
+  readonly reason: 'balanceUnread' | 'turnOnPending' | 'listOutOfDate' | 'dataUnread' | 'stopNotShown' | 'placing';
+  /** A stop loss rests on it meanwhile. */
+  readonly stopped: boolean;
+}
+
 /** The raw stored records the maintainer reads: the mode, and what the server keeps per side. */
 export interface AutoStopCoreSettings {
   readonly mode: unknown;
@@ -229,6 +238,8 @@ export interface AutoStopCore {
   /** How the last step ended, and the store as it is now: the next step. */
   resolve(input: RunContext & { readonly result: AutoStopSendResult }): AutoStopStep;
   takeEvents(): AutoStopEvent[];
+  /** What Auto SL waits on in this view. A read for the host to show, allowed mid-run. */
+  waits?(input: RunOwner & { readonly view: AutoStopStoreView; readonly now: number }): AutoStopSideWait[];
   /** The frozen max loss record as held now: what this process's rounds froze, to send to the server. */
   frozen(): unknown;
   /** The exclusions as held now: a side seen flat is forgotten here before any read says so. */
@@ -255,6 +266,7 @@ export interface WasmAutoStopMaintainer {
   beginTighten(json: string): string;
   resolve(json: string): string;
   takeEvents(): string;
+  waits(json: string): string;
   frozen(): string;
   excluded(): string;
   takeOwnedRecord(): string;
@@ -294,6 +306,7 @@ export const wrapWasmMaintainer = (
     beginTighten: (input) => decodeWire(inner.beginTighten(encodeWire(input))),
     resolve: (input) => decodeWire(inner.resolve(encodeWire(input))),
     takeEvents: () => decodeWire(inner.takeEvents()),
+    waits: (input) => decodeWire(inner.waits(encodeWire(input))),
     frozen: () => JSON.parse(inner.frozen()) as unknown,
     excluded: () => JSON.parse(inner.excluded()) as unknown,
     takeOwnedRecord: () => {

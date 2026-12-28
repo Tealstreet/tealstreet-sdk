@@ -239,6 +239,12 @@ export class AutoStopMaintainer {
    * timer too) | `{kind:'cancelPastLossCheck', k}` | `{kind:'passAgain', k}` (a round right after this one).
    */
   takeEvents(): string;
+  /**
+   * `{account, owner?, lifetime?, view, now}`: the shown positions Auto SL waits on, for the host to show, as
+   * `[{symbol, side: 'long' | 'short', reason, stopped}]`. `stopped`: a loss stop rests there meanwhile. `reason`:
+   * `balanceUnread | turnOnPending | listOutOfDate | dataUnread | stopNotShown | placing`. Changes nothing.
+   */
+  waits(inputJson: string): string;
   /** The frozen max loss record as held now (`trade.enforcedRiskAutoStopFrozen`), JSON. */
   frozen(): string;
   excluded(): string;

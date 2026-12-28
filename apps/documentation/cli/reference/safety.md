@@ -391,6 +391,12 @@ so two devices never place a stop for the same position:
 - **It never loosens a stop on a guess.** After a fill, a stop moves farther
   from the market only once the position is seen to include that fill. It can
   still move closer at once.
+- **It says when it is waiting.** Sometimes Auto SL cannot place a stop yet, for
+  example because the exchange has not listed the balance of the coin your max
+  loss is worked out from. After 15 seconds the CLI prints one warning that
+  names each position without a stop and what Auto SL is waiting for, and one
+  line when the wait ends. If the wait does not end, place your own stop.
+  `autosl status` lists every wait and when it began.
 
 Leaving the CLI (`exit`, Ctrl+D), turning Auto SL off, removing the account or
 logging out releases the lease, so another device takes over at once. Auto SL
