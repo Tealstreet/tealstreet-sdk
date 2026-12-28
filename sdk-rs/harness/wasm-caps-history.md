@@ -7,6 +7,44 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4752 with #4847's 128 KiB reserve
+
+#4752 (with #4717) merged with #4747 and #4847. Each family cap is the larger of #4847's and rule 17 on the size CI measured at
+`f69413bf` (links in the #4752 entry below): plus the 131072 B reserve, rounded up to a KiB. Combined is expected, not
+measured: 23402202 B there, plus the 7250 B of #4671 and the 31380 B of #4747, both merged after it.
+
+| module | size B | cap before (#4847) | cap after |
+| --- | ---: | ---: | ---: |
+| apexomni | 2751564 | 2564096 | 2883584 |
+| asterdex | 2969930 | 2767872 | 3101696 |
+| backpack | 2801954 | 2599936 | 2933760 |
+| binance | 3116643 | 2911232 | 3248128 |
+| bingx | 2978360 | 2781184 | 3109888 |
+| bitget | 3658982 | 3435520 | 3790848 |
+| bitrue | 2567091 | 2364416 | 2698240 |
+| bitunix | 2729016 | 2513920 | 2861056 |
+| blofin | 2809847 | 2598912 | 2940928 |
+| bybit | 3390322 | 3192832 | 3521536 |
+| coinbase | 2982059 | 2780160 | 3113984 |
+| cryptocom | 2463878 | 2264064 | 2595840 |
+| derive | 2704958 | 2507776 | 2836480 |
+| grvt | 2782407 | 2566144 | 2914304 |
+| hyperliquid | 3067127 | 2853888 | 3198976 |
+| kraken | 2934202 | 2721792 | 3065856 |
+| kucoin | 2527446 | 2323456 | 2659328 |
+| kucoinspot | 3354371 | 3053568 | 3485696 |
+| lighter | 2958067 | 2762752 | 3089408 |
+| mexc | 2600708 | 2405376 | 2732032 |
+| okx | 2816161 | 2609152 | 2948096 |
+| orderly | 2407725 | 2201600 | 2539520 |
+| paradex | 2991272 | 2803712 | 3123200 |
+| phemex | 2820621 | 2610176 | 2952192 |
+| polymarket | 2290224 | 2068480 | 2421760 |
+| txflow | 2798911 | 2587648 | 2930688 |
+| weex | 2652316 | 2465792 | 2784256 |
+| woo | 3621554 | 3320832 | 3752960 |
+| combined (expected) | 23440832 | 23189504 | 23572480 |
+
 ## 2026-12-28 — #4752 links the spike rule engine into every build (TEAL-750)
 
 CI measured `f69413bf` (with #4717, on master `6a1c6fb6`) at the sizes below. Each cap is rule 17 on that: plus the 10240 B
@@ -113,6 +151,7 @@ feat(engine): report every delivery of a watched ticker and whether its last is 
 | kucoinspot | [2930639](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690794) | 2924544 | 2940928 |
 | bitget | [3314458](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690710) | 3306496 | 3324928 |
 | combined | [20254832](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690082) | 20234240 | 20265984 |
+
 ## 2026-12-28 — rule-17 reserve raised from 10 KiB to 128 KiB, every cap
 
 Under a 10 KiB reserve almost every engine change needed its own cap raise. Every cap is now the size
