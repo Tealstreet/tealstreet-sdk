@@ -5,6 +5,7 @@ mod reference;
 use crate::{Lighter, Pending, sign};
 pub use placement::ProofRead;
 pub(crate) use placement::leg_decision;
+pub(crate) use reference::PRICE_READ_PACING;
 pub use reference::ReferenceRead;
 use safe_cex_engine::builder_fee::BuilderFee;
 use safe_cex_engine::classify::{CodeTable, Key, Native, NativeCode, Row, Verdict, WriteFact};
@@ -59,6 +60,8 @@ pub struct Trading {
     uncertain_settings: HashMap<String, u64>,
     proof_timer: Option<TimerId>,
     proof_token: u64,
+    /// When the last price read could start: the next waits `PACING` after it.
+    price_read_at: Option<f64>,
 }
 struct PositionWait {
     command: CommandId,
@@ -2174,7 +2177,7 @@ impl Lighter {
 
     pub(crate) fn trade_failed(&mut self, cx: &mut Cx<'_, Pending>, request: Request, error: &str) {
         if let Request::Reference(read) = request {
-            self.trade_reference_rejected(cx, &read, not_sent(error));
+            self.trade_reference_rejected(cx, *read, not_sent(error));
             return;
         }
         if self.trading.active.is_none() {
@@ -3299,7 +3302,7 @@ impl Lighter {
         error: VenueError,
     ) {
         if let Request::Reference(read) = request {
-            self.trade_reference_rejected(cx, &read, error.outcome(Outcome::NotSent));
+            self.trade_reference_rejected(cx, *read, error.outcome(Outcome::NotSent));
             return;
         }
         if self.trading.active.is_none() {
