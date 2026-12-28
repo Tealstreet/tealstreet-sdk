@@ -1204,7 +1204,6 @@ impl Lifecycle {
 
     /// The host proved the released request never reached its transport: forget the release,
     /// leaving the attempt as if its claim had been refused. The pacing gap stays spent.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn withdraw_release(&mut self) {
         debug_assert!(self.accepts_response());
         self.state = State::Settled(None);
@@ -2000,7 +1999,6 @@ impl CommandWrites {
 
     /// Undo one release whose request provably never left the host. Refused once the
     /// journal is sealed or holds any result for it: those facts are already in use.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn withdraw_release(&mut self, id: RequestId) -> Result<(), Error> {
         if self.sealed {
             return Err(Error::State);

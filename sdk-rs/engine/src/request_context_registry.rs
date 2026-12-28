@@ -1431,7 +1431,6 @@ impl ContextRegistry {
     }
 
     /// Undo a release the host proved never left it. An error leaves the release standing.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn withdraw_release(
         &mut self,
         context: &Context,

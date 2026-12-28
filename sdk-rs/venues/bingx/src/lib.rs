@@ -1112,7 +1112,7 @@ impl Venue for Bingx {
         }
     }
     fn export_restart_state(&mut self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
-        Some(self.trading.export_restart_links(store))
+        self.trading.export_restart_links(store)
     }
     fn restore_restart_state(
         &mut self,
@@ -1124,8 +1124,16 @@ impl Venue for Bingx {
     fn restart_link_count(&self) -> Option<u32> {
         Some(self.trading.restart_link_count())
     }
+    fn restart_links_dropped(&self) -> Option<u32> {
+        Some(self.trading.restart_links_dropped())
+    }
     fn on_frame_ingested(&mut self, cx: &mut Cx<'_, Pending>) {
         self.trading.refresh_observed(cx.store);
+        let listed = cx
+            .source_orders_covers()
+            .filter(|covers| covers.from_reads)
+            .and_then(|covers| covers.account);
+        self.trading.observe_restart_links(cx.store, listed);
     }
     fn refresh_settings(&mut self, cx: &mut Cx<'_, Pending>, symbol: Option<&str>) {
         if let Some(keys) = self.credentials.as_ref() {

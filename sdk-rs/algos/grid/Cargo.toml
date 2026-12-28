@@ -1,0 +1,9 @@
+[package]
+name = "safe-cex-algo-grid"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Pure planning for the dynamic grid strategy: levels, sizes, stop price, re-anchor and order outcomes"
+
+[lints]
+workspace = true

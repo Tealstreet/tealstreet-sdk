@@ -263,6 +263,9 @@ pub struct Account {
     read_again: bool,
     native: HashMap<String, NativeOrder>,
     amend_fences: HashMap<String, AmendFence>,
+    /// Client ids of stops a running move placed, each with the refusal a row showed. The move
+    /// takes its entry when it finishes and tells the trader.
+    pub(crate) moved_stops: HashMap<String, Option<VenueError>>,
     order_versions: HashMap<String, OrderVersion>,
     order_version_ids: VecDeque<String>,
     terminals: HashSet<String>,
@@ -326,6 +329,7 @@ impl Account {
             read_again: false,
             native: HashMap::new(),
             amend_fences: HashMap::new(),
+            moved_stops: HashMap::new(),
             order_versions: HashMap::new(),
             order_version_ids: VecDeque::new(),
             terminals: HashSet::new(),
@@ -2294,14 +2298,43 @@ impl Account {
         }
         // POST_ONLY_WOULD_CROSS: a post-only order would match immediately.
         // https://docs.paradex.trade/api/prod/orders/new
+        // INVALID_TPSL_TRIGGER_PRICE: accepted, then closed at once; the caller holds a success.
         if refused {
-            let message = format!("Paradex order rejected: {}", row.cancel_reason);
+            let message = if row.cancel_reason == "INVALID_TPSL_TRIGGER_PRICE" {
+                let name = if order.kind == OrderType::TakeProfit {
+                    "take profit"
+                } else {
+                    "stop loss"
+                };
+                format!(
+                    "Paradex didn’t place your {} {name} at {}: that price is already past the market. Check the trigger price before trying again.",
+                    row.market, row.trigger_price
+                )
+            } else {
+                format!("Paradex order rejected: {}", row.cancel_reason)
+            };
             let error = if row.cancel_reason == "POST_ONLY_WOULD_CROSS" {
                 VenueError::post_only_refused(message, row.cancel_reason.as_str())
             } else {
                 VenueError::new(message)
             };
-            cx.order_rejected(&order, &error);
+            // The error notice is what a trader sees; a moved stop's refusal is told by its move.
+            if let Some(cause) = crate::trading::closed_unplaced(&row)
+                && let Some(refusal) = self.moved_stops.get_mut(&row.client_id)
+            {
+                *refusal = Some(cause);
+                cx.event(
+                    Level::Warn,
+                    code::ORDER_REJECTED,
+                    error.message,
+                    vec![
+                        ("orderId", order.id.as_str().into()),
+                        ("orderType", order.kind.as_str().into()),
+                    ],
+                );
+            } else {
+                cx.order_rejected(&order, &error);
+            }
         }
         cx.store.upsert_order(order);
         if self.repair_orders.is_none() {

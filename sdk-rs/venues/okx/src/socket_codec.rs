@@ -503,6 +503,9 @@ impl Okx {
                 if let Some(pending) = self.connections[channel].pending_order_topics.take() {
                     cx.clear_timer(pending.timer);
                 }
+                if channel == crate::account::PRIVATE {
+                    self.positions_stream_lost(cx);
+                }
                 if channel == PUBLIC {
                     for (symbol, state) in &mut self.books {
                         let published = state.sequence.is_some() || !state.book.is_empty();

@@ -363,6 +363,11 @@ fn a_closed_position_is_cleaned_up_only_on_a_fresh_read() {
                 _ => None,
             })
             .expect("a fresh position read");
+        // TEAL-797: the move waits on it, so background reads cannot hold it back.
+        assert_eq!(
+            m.e.http_read_class(read.id),
+            safe_cex_engine::HttpReadClass::Critical
+        );
         let body = state(3100., still_open).to_string();
         let actions = m.answer(&read, &body);
         m.clock.0.extend(actions);
@@ -479,4 +484,142 @@ fn a_sized_stop_still_cancels_first_and_keeps_its_tag() {
         assert_eq!(new.as_str().unwrap().starts_with("0x74736173"), tagged);
         assert_ne!(new, cloid);
     }
+}
+
+// TEAL-797, live 2026-12-27: a history backfill slowed the order list, so the new stop showed
+// about six seconds after the amend was sized. The cancel then inherited the amend's 5 s sizing
+// bound and was never released ("HTTP request was not released"), leaving both stops open.
+#[test]
+fn a_new_stop_listed_after_the_amend_bound_still_cancels_the_old_one() {
+    let mut m = moving(&json!(TRADERS));
+    m.accept();
+    assert!(writes(&m.until(8000.)).is_empty());
+    m.show();
+    let actions = m.until(9000.);
+    assert!(failure(&actions).is_none(), "{actions:?}");
+    let sent = writes(&actions);
+    assert_eq!(
+        sent.len(),
+        1,
+        "the old stop's cancel is released: {actions:?}"
+    );
+    assert_eq!(action(sent[0])["cancels"][0]["o"], 9);
+    let cancel = sent[0].clone();
+    assert!(done(&m.answer(&cancel, CANCELLED)));
+    assert!(m.e.store().order("9").is_none());
+}
+
+// TEAL-797: the order list the move waits on is a fence read, critical and unstaged, so a
+// history backfill or background reads holding the shared budget cannot hold it back.
+#[test]
+fn the_list_a_move_waits_on_is_a_critical_read() {
+    let mut m = moving(&json!(TRADERS));
+    let place = m.place.clone();
+    let mut actions = m.answer(&place, WAITING);
+    m.clock.0.extend(
+        actions
+            .iter()
+            .filter(|a| matches!(a, Action::SetTimer { .. }))
+            .cloned(),
+    );
+    actions.extend(m.until(5000.));
+    let reads: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Http(r) if kind(r) == "frontendOpenOrders" => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert!(!reads.is_empty(), "the move asks for a list: {actions:?}");
+    for read in reads {
+        assert_eq!(
+            m.e.http_read_class(read.id),
+            safe_cex_engine::HttpReadClass::Critical
+        );
+    }
+}
+
+/// Fires the timers due by `until`, refusing the next `refuse` cancels at their release, as the
+/// live "HTTP request was not released" was: prepared and bound, never sent.
+fn refusing_cancels(m: &mut Moving, until: f64, mut refuse: usize) -> Vec<Action> {
+    use safe_cex_engine::request_context::{Claim, Error, HttpAction, Prepared};
+    let mut seen = Vec::new();
+    loop {
+        let due = m
+            .clock
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| match a {
+                Action::SetTimer { timer, at_ms } if *at_ms <= until => Some((i, *timer, *at_ms)),
+                _ => None,
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2));
+        let Some((index, timer, at)) = due else {
+            return seen;
+        };
+        m.clock.0.remove(index);
+        let now = at.max(safe_cex_engine::test_support::dispatch_now(&m.e));
+        m.e.handle(now, Event::TimerFired { timer });
+        m.e.prepare_dispatch(now);
+        let mut queue: std::collections::VecDeque<_> = m.e.drain_actions().collect();
+        while let Some(next) = queue.pop_front() {
+            match next {
+                Action::ManagedHttp(http) => match *http {
+                    HttpAction::Prepare {
+                        preparation,
+                        request,
+                        ..
+                    } if m.e.http_preparation_pending(preparation) => m.e.http_prepared(
+                        now,
+                        preparation,
+                        Prepared {
+                            id: request.id.0,
+                            expires_at: None,
+                        },
+                    ),
+                    HttpAction::Bind {
+                        preparation,
+                        request,
+                        ..
+                    } if refuse > 0 && request.url.ends_with("/exchange") => {
+                        refuse -= 1;
+                        m.e.http_preparation_failed(
+                            now,
+                            preparation,
+                            Error::TimedOut,
+                            VenueError::new("HTTP request was not released"),
+                        );
+                    }
+                    HttpAction::Bind {
+                        permit, request, ..
+                    } => {
+                        if let Ok(Claim::Released(_)) = m.e.claim_http(now, permit) {
+                            seen.push(Action::Http(request));
+                        }
+                    }
+                    _ => {}
+                },
+                Action::SetTimer { .. } => m.clock.0.push(next),
+                other => seen.push(other),
+            }
+            queue.extend(m.e.drain_actions());
+        }
+    }
+}
+
+// TEAL-797: a cancel refused before it was sent was not cancelled: say so plainly. It is
+// not tried again: the engine seals a command with a failed write as failed.
+#[test]
+fn a_cancel_that_never_leaves_says_the_old_stop_is_still_open() {
+    let mut m = moving(&json!(TRADERS));
+    m.accept();
+    m.show();
+    let actions = refusing_cancels(&mut m, 5000., 1);
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+    let error = failure(&actions).expect("told");
+    // "may still be open" keeps NX's order-risk toast on screen.
+    let told = "The new BTC-PERP stop at 75 is open, and the old one at 80 was not cancelled, so it may still be open too";
+    assert!(error.message.contains(told), "{}", show_error(error));
+    assert_eq!(m.e.store().order("9").unwrap().status, OrderStatus::Open);
 }
