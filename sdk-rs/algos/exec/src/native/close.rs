@@ -11,7 +11,7 @@ const CONFIRM_MS: f64 = 5_000.;
 const POLL_MS: u64 = 100;
 const READ_AGAIN_MS: u64 = 500;
 /// When a fresh read still out is given up: Bitget holds one for up to 5 s after a fill.
-const READ_LIMIT_MS: f64 = 10_000.;
+pub(super) const READ_LIMIT_MS: f64 = 10_000.;
 
 /// A full close the exchange accepted.
 struct Sent {
@@ -94,16 +94,36 @@ impl Closes {
         let legs = ["long", "short"].into_iter();
         legs.filter(|side| self.tried(symbol, side)).count()
     }
-    /// Refuses each listed leg the exchange gave no size for: a part of an old size is wrong, and can
-    /// be the whole position.
-    fn hold_back(&mut self, answer: &Result<FreshRead, Value>, listed: &[Value]) {
-        for (symbol, side) in listed.iter().map(leg_of) {
+    /// Of the legs that needed the exchange's answer, refuses each one it gave no size for, and each
+    /// of the `plain` ones now on the other side.
+    fn hold_back(
+        &mut self,
+        answer: &Result<FreshRead, Value>,
+        listed: &[&Value],
+        plain: &[&Value],
+    ) {
+        for (symbol, side) in listed.iter().map(|position| leg_of(position)) {
             let cause = match answer {
                 Err(error) => message_of(error).trim_end_matches('.'),
                 Ok(read) if read.skipped.iter().any(|skipped| skipped == symbol) => {
                     "the exchange’s answer left it out"
                 }
-                Ok(_) => continue,
+                Ok(_) => {
+                    let was = || {
+                        plain
+                            .iter()
+                            .map(|p| leg_of(p))
+                            .filter(|leg| leg.0 == symbol)
+                    };
+                    let kept = was().any(|leg| listed.iter().any(|p| leg_of(p) == leg));
+                    if was().next().is_some() && !kept {
+                        let now = format!(
+                            "Your {symbol} position is now {side}, so the close wasn’t sent."
+                        );
+                        self.refuse(symbol, side, now);
+                    }
+                    continue;
+                }
             };
             let message =
                 format!("Couldn’t read your {symbol} position, so the close wasn’t sent: {cause}.");
@@ -138,6 +158,9 @@ impl Closes {
             }),
         }
     }
+}
+fn not_sent(error: &Value) -> bool {
+    call_outcome(error) == "notSent"
 }
 /// The symbol and side of a position row.
 fn leg_of(position: &Value) -> (&str, &str) {
@@ -181,25 +204,35 @@ impl Adapter {
             })
             .collect();
         let look = named.is_none() || !unsure.is_empty();
+        let waiting: Vec<_> = listed.iter().filter(|p| self.needs_list(p)).collect();
         let part = scope["size"]
             .as_str()
             .is_some_and(|size| !protection::whole_position(size));
         let mut read = None;
-        if look && sized && (named.is_some() || stale) {
+        if !waiting.is_empty() || look && sized && (named.is_some() || stale) {
             // A second leg makes a partial close ambiguous, and an old size makes it wrong, so those look first.
             let answer = self.current_list(complete).await;
             let listed = protection::close_targets(scope, &self.snapshot());
-            if part && stale {
-                closes.hold_back(&answer, &listed);
-                if !closes.failures.is_empty() && (named.is_some() || answer.is_err()) {
-                    return Err(closes.nothing_sent());
-                }
+            let plain = |p: &Value| waiting.iter().any(|w| w["symbol"] == p["symbol"]);
+            let asked = listed
+                .iter()
+                .filter(|p| part && stale || plain(p) || self.needs_list(p));
+            closes.hold_back(&answer, &asked.collect::<Vec<_>>(), &waiting);
+            let held = !closes.failures.is_empty();
+            if held && named.is_some() {
+                return Err(closes.nothing_sent());
             }
-            read = answer.ok();
             if let Some(message) = protection::ambiguous_close(scope, &listed) {
                 return Err(json!({"message":message,"outcome":"notSent"}));
             }
+            // Without an answer that leaves a symbol out, the refusals say all there is to say.
+            let told = !answer.as_ref().is_ok_and(|read| !read.skipped.is_empty());
+            read = answer.ok();
             self.close_listed(listed, scope, &mut closes).await;
+            if held && told && closes.placed == 0 && closes.failures.iter().all(|f| not_sent(&f.1))
+            {
+                return Err(closes.nothing_sent());
+            }
         } else {
             // The listed ones never wait for the read, which may show positions the store didn't have.
             self.close_listed(listed, scope, &mut closes).await;
@@ -473,11 +506,24 @@ impl Adapter {
     }
 
     /// The engine keeps `positions_complete` through a gap, so an out-of-date list needs its own check.
-    fn list_complete(&self) -> bool {
+    pub(super) fn list_complete(&self) -> bool {
         let store = self.cx.port.store();
         store
             .loaded
             .is_some_and(|loaded| loaded.positions_complete && !loaded.positions_stale)
+    }
+
+    /// This row's close must not be sized from an out-of-date list. Its market takes no reduce-only
+    /// order, so the close is a plain one: past the position's size it opens the other side.
+    pub(super) fn needs_list(&self, position: &Value) -> bool {
+        if !self.list_stale() || !self.cx.port.capabilities().fresh_positions {
+            return false;
+        }
+        let store = self.cx.port.store();
+        let market = position["symbol"]
+            .as_str()
+            .and_then(|s| store.markets.get(s));
+        market.is_none_or(|market| !market.reduce_only_market)
     }
 
     /// Proof of what is open now, or why there is none. Where the venue can be asked, only a read issued now
@@ -494,7 +540,7 @@ impl Adapter {
     }
 
     /// The exchange's answer, or an error when it failed or `ms` or the action's deadline came first.
-    async fn fresh_read(&self, ms: f64) -> Result<FreshRead, Value> {
+    pub(super) async fn fresh_read(&self, ms: f64) -> Result<FreshRead, Value> {
         let started = Instant::now();
         let mut read = pin!(self.read_fresh_positions());
         loop {

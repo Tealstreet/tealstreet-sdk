@@ -763,39 +763,53 @@ impl Okx {
             let Some(index) = index else {
                 return;
             };
-            cx.store.update_ticker_at(index, |t| match channel {
-                PriceChannel::Tickers => {
-                    t.bid = bid;
-                    t.ask = ask;
-                    if !p.last.is_empty() {
-                        t.last = last;
-                        if spot {
-                            t.mark = last;
-                            t.index = last;
+            // The price a message carries was seen now even when it did not change.
+            let seen = match channel {
+                PriceChannel::Tickers if last > 0.0 => {
+                    if spot {
+                        7 << 2
+                    } else {
+                        1 << 2
+                    }
+                }
+                PriceChannel::Mark if num::parse(p.mark_px) > 0.0 => 1 << 3,
+                PriceChannel::Index if num::parse(p.idx_px) > 0.0 => 1 << 4,
+                _ => 0,
+            };
+            cx.store
+                .update_ticker_at_observed(index, seen, |t| match channel {
+                    PriceChannel::Tickers => {
+                        t.bid = bid;
+                        t.ask = ask;
+                        if !p.last.is_empty() {
+                            t.last = last;
+                            if spot {
+                                t.mark = last;
+                                t.index = last;
+                            }
+                        }
+                        if !p.last.is_empty() && !p.open24h.is_empty() {
+                            t.percentage = change(last, open24h);
+                        }
+                        t.volume = volume;
+                        t.quote_volume = quote_volume;
+                    }
+                    // A blank or null live value keeps the last good one.
+                    PriceChannel::Mark if !p.mark_px.is_empty() => t.mark = num::parse(p.mark_px),
+                    PriceChannel::Index if !p.idx_px.is_empty() => t.index = num::parse(p.idx_px),
+                    PriceChannel::OpenInterest if !p.oi_ccy.is_empty() => {
+                        t.open_interest = num::parse(p.oi_ccy)
+                    }
+                    PriceChannel::Funding => {
+                        if !p.funding_rate.is_empty() {
+                            t.funding_rate = num::parse(p.funding_rate);
+                        }
+                        if !p.funding_time.is_empty() {
+                            t.funding_time = num::parse(p.funding_time);
                         }
                     }
-                    if !p.last.is_empty() && !p.open24h.is_empty() {
-                        t.percentage = change(last, open24h);
-                    }
-                    t.volume = volume;
-                    t.quote_volume = quote_volume;
-                }
-                // A blank or null live value keeps the last good one.
-                PriceChannel::Mark if !p.mark_px.is_empty() => t.mark = num::parse(p.mark_px),
-                PriceChannel::Index if !p.idx_px.is_empty() => t.index = num::parse(p.idx_px),
-                PriceChannel::OpenInterest if !p.oi_ccy.is_empty() => {
-                    t.open_interest = num::parse(p.oi_ccy)
-                }
-                PriceChannel::Funding => {
-                    if !p.funding_rate.is_empty() {
-                        t.funding_rate = num::parse(p.funding_rate);
-                    }
-                    if !p.funding_time.is_empty() {
-                        t.funding_time = num::parse(p.funding_time);
-                    }
-                }
-                _ => {}
-            });
+                    _ => {}
+                });
             let mask = match channel {
                 PriceChannel::Tickers => {
                     3 | (1 << 9)
@@ -2070,6 +2084,17 @@ impl Venue for Okx {
                     break 'settle;
                 }
                 let mut rows = rows;
+                // The read has no mark or index, only its last price in their place.
+                for row in &mut rows {
+                    if let Some(old) = cx.store.ticker(&row.symbol) {
+                        if self.marks.contains(&row.id) && old.mark > 0.0 {
+                            row.mark = old.mark;
+                        }
+                        if self.indexes.contains(&row.id) && old.index > 0.0 {
+                            row.index = old.index;
+                        }
+                    }
+                }
                 if incomplete || self.catalogue_incomplete || refresh {
                     for old in cx.store.tickers() {
                         if !rows.iter().any(|row| row.id == old.id) {
@@ -2461,6 +2486,19 @@ fn candle_policy() -> Policy {
         timeout_ms: 20_000,
         pacing: None,
         retry: RetryPolicy::Never,
+    }
+}
+
+impl Okx {
+    /// Whether the ticker row holds `source`'s own price. The REST seed fills mark and index
+    /// with the last price until their channels deliver.
+    fn price_delivered(&self, id: &str, source: safe_cex_engine::model::StopTriggerType) -> bool {
+        use safe_cex_engine::model::StopTriggerType;
+        match source {
+            StopTriggerType::MarkPrice => self.marks.contains(id),
+            StopTriggerType::IndexPrice => self.indexes.contains(id),
+            StopTriggerType::LastPrice => true,
+        }
     }
 }
 

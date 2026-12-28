@@ -126,12 +126,52 @@ beforeEach(() => void vi.useFakeTimers());
 afterEach(() => void vi.useRealTimers());
 const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 
+it('releases the watch of a chase’s start once, when the chase is unknown, over or left behind', async () => {
+  for (const how of ['unconfirmed', 'complete', 'dispose', 'refused'] as const) {
+    let events = { onUnconfirmed: () => undefined as void };
+    const releaseChase = vi.fn();
+    const startChase = vi.fn(async (_action: unknown, _job: string, given: typeof events) => {
+      events = given;
+      if (how === 'refused') throw refused();
+      return 'claimed';
+    });
+    const { send, complete, executor } = setup({ startChase, releaseChase });
+    void send(close({ execution: chase }));
+    await pass(0);
+    const job = startChase.mock.calls[0][1];
+    if (how !== 'refused') expect(releaseChase).not.toHaveBeenCalled();
+    if (how === 'unconfirmed') events.onUnconfirmed();
+    if (how === 'complete') complete({ clientId: job, filled: 1 });
+    executor.dispose();
+    expect(releaseChase).toHaveBeenCalledExactlyOnceWith(job);
+  }
+});
+
+it('holds a filled part’s stop and its confirmation as one write', async () => {
+  let writing = 0;
+  const seen: number[] = [];
+  const trackWrites = async (run: () => Promise<unknown>) => {
+    writing += 1;
+    try {
+      return await run();
+    } finally {
+      writing -= 1;
+    }
+  };
+  const { expire, answers } = hyperliquid({ trackWrites, stop: vi.fn(async () => (seen.push(writing), ['s1'])) });
+  await expire();
+  await pass(20_000);
+  expect(seen[0]).toBeGreaterThan(0);
+  expect(writing).toBe(0);
+  expect(answers.at(-1)).toMatchObject({ kind: 'ended', filled: 0.2 });
+});
+
 describe('a market order', () => {
   it('answers with its proven fill', async () => {
     const { send, deps, answers } = setup();
     void send(open());
     await pass(1_000);
-    expect(deps.market).toHaveBeenCalledExactlyOnceWith(open());
+    expect(deps.market).toHaveBeenCalledExactlyOnceWith(open(), 'r1');
     expect(answers).toEqual([{ kind: 'placed', orderIds: ['o1'], sent: 1, filled: 1 }]);
   });
 

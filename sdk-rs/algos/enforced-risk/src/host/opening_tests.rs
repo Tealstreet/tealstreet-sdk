@@ -1844,7 +1844,7 @@ fn an_add_with_the_traders_own_stop_is_priced_beside_a_resting_entry_with_one() 
     for stop in [60_000.0, 60_010.0] {
         assert_eq!(
             reason(add(true, 0.01, stop, true)),
-            Refusal::NeedsAttachedStop
+            Refusal::OwnStopWrongSide
         );
     }
 }
