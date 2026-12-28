@@ -9,15 +9,17 @@ measurement tables, so new rows here are only needed for a hand-approved ceiling
 
 ## 2026-12-28 — #4828 combined, BingX and WEEX ceilings
 
-CI measured the combined module at da8588ab, 523 B over its cap. BingX and WEEX now use the engine's text cleaner on a
-key refusal, with 6203 B and 3942 B left there. Their expected size is that measurement plus 7140 B: the 6116 B Phemex
-grew for the same cleaner, and 1 KiB for the helper around it. It is not a measurement. The caps are rule 17.
+CI measured the combined module at da8588ab, 523 B over its cap and 11400 B over #4789's measurement. #4728 has since
+raised that cap for its own growth; the expected size is #4728's 23012403 B plus those 11400 B. BingX and WEEX now use the engine's text cleaner on a
+key refusal, with 6203 B and 3942 B left there. The expected size of those two is their measurement plus 7140 B: the 6116 B Phemex
+grew for the same cleaner, and 1 KiB for the helper around it. None of the three is a
+measurement of the merge. The caps are rule 17.
 
 | module | measured at da8588ab | expected B | cap before | cap after |
 | --- | ---: | ---: | ---: | ---: |
 | bingx | [2650053](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52193530959/job/161403756668) | 2657193 | 2656256 | 2667520 |
 | weex | [2333850](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52193530959/job/161403756793) | 2340990 | 2337792 | 2352128 |
-| combined | [23003659](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52193530959/job/161403755902) | not estimated | 23003136 | 23014400 |
+| combined | [23003659](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52193530959/job/161403755902) | 23023803 | 23023616 | 23034880 |
 
 ## 2026-12-28 — #4828 Backpack and Phemex ceilings from CI's measurement
 
@@ -29,6 +31,15 @@ the master sizes are from 1206ec87. The caps are rule 17: plus the 10240 B reser
 | --- | ---: | ---: | ---: | ---: |
 | backpack | 2467997 | [2476706](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52188569994/job/161389203585) | 2468864 | 2487296 |
 | phemex | 2478087 | [2484203](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52188569994/job/161389203790) | 2481152 | 2494464 |
+
+## 2026-12-27 — #4728 raises the combined ceiling
+
+SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [23012403](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52175441413/job/161342068858) | 23003136 | 23023616 |
 
 ## 2026-12-27 — combined ceiling for #4789 from CI's measurement on master
 
