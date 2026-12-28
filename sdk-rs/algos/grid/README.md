@@ -16,9 +16,9 @@ What the code settles where the contract leaves room:
   stop past `max_loss`. Fees assume maker entries and a taker stop.
 - **The venue minimum is checked at the cheapest planned order**, closes and stops
   included. No reduce-only exemption is assumed.
-- **On isolated margin the stop is checked against the first level filled alone**, which is
-  liquidated sooner than the full grid. A later level cannot be counted on to fill: a pause
-  or a lost host cancels or strands it.
+- **On isolated margin the stop is checked against the outermost level filled alone**: a
+  long's highest open, a short's lowest. That is the worst of any set of fills. No other
+  level can be counted on to fill: a pause or a lost host cancels or strands it.
 - **The fee check assumes maker on both sides** of a round trip. A close that ends up as
   taker costs more, a known cost. `Fees` must carry
   everything the user pays, a builder fee included.
@@ -30,8 +30,11 @@ What the code settles where the contract leaves room:
   range stays. Below the minimum the grid pauses.
 - **Silence is not proof that a stop is gone.** Once the look-ups run out, the level is
   cancelled, no stop is placed and the grid pauses (`attached_stop_unconfirmed`).
-- **Every cancel of an unprotected level ends in `protect_after_cancel`**, because the level
-  can fill until the cancel settles.
+- **Every settled cancel of an unprotected level ends in `protect_after_cancel`**, because
+  the level can fill until then. If the cancel is never confirmed, the grid pauses and says
+  the level may be unprotected.
+- **A close counts as closed from the moment it is sent** until it is proven refused. While
+  a stop or close of a level is unanswered, that level gets no other.
 - **A separate stop proven not placed closes the part of the fill nothing else covers** at
   market, then pauses (`separate_stop`; lead, 2026-12-28). It is retried first, up to 3
   times, only where a retry could work. An unknown one is looked up and never leads to a

@@ -119,34 +119,46 @@ pub enum CancelAction {
     ReadOrder,
     /// Treat the level as live and do not replace it.
     Pause(StopReason),
+    /// Treat the level as live. It may fill with no stop, so pause with `stopUnconfirmed`
+    /// and tell the user this level may be unprotected.
+    PauseUnprotected,
     /// Treat the level as live, stay `stopping` and close whatever fills.
     KeepWatching,
 }
 
-pub fn level_cancel(outcome: CancelOutcome, closing_for_loss: bool) -> CancelAction {
+/// `has_stop` is false for a level whose own stop is gone, refused or unanswered.
+pub fn level_cancel(
+    outcome: CancelOutcome,
+    closing_for_loss: bool,
+    has_stop: bool,
+) -> CancelAction {
     match outcome {
         CancelOutcome::Confirmed => CancelAction::Ended,
         CancelOutcome::AlreadyEnded => CancelAction::ReadOrder,
         CancelOutcome::Unconfirmed if closing_for_loss => CancelAction::KeepWatching,
+        CancelOutcome::Unconfirmed if !has_stop => CancelAction::PauseUnprotected,
         CancelOutcome::Unconfirmed => CancelAction::Pause(StopReason::UnknownOutcome),
     }
 }
 
-/// How much of an open fill no stop covers, in whole lots, so float dust is zero. Pass the
-/// fill that is not closed yet. Every amount the functions below take comes from here.
-/// `None` when either amount is not known.
+/// How much of a level's fill has neither a stop nor a close, in whole lots, so float dust
+/// is zero. Every amount the functions below take comes from here.
+///
+/// `covered` is everything already stopped or closed. **A close counts from the moment it is
+/// sent until it is proven refused**, so the same fill is never closed twice. Rounding leans
+/// towards uncovered. `None` when either amount is not known.
 pub fn uncovered(filled: f64, covered: f64, amount_step: f64) -> Option<f64> {
     let known = |value: f64| value.is_finite() && value >= 0.0;
     if !(known(filled) && known(covered) && amount_step.is_finite() && amount_step > 0.0) {
         return None;
     }
-    let lots =
-        steps(filled, amount_step, Round::Nearest) - steps(covered, amount_step, Round::Nearest);
+    let lots = steps(filled, amount_step, Round::Up) - steps(covered, amount_step, Round::Down);
     Some(from_steps(lots.max(0.0), amount_step))
 }
 
-/// What an accepted level needs when its own stop is not there. Every cancel here is
-/// followed by [`protect_after_cancel`], because the level can fill until it settles.
+/// What an accepted level needs when its own stop is not there. Every cancel here goes
+/// through [`level_cancel`] with no stop, then [`protect_after_cancel`] once it settles,
+/// because the level can fill until then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttachedStop {
     LookUpAfter {
@@ -197,12 +209,13 @@ pub enum AfterCancel {
 }
 
 /// The cancel of an unprotected level has settled, so its fill is final. A fill that landed
-/// after the cancel was decided shows up here. `stop_unknown` when a stop of this level may
-/// still be live: a second one is then never placed.
-pub fn protect_after_cancel(uncovered: Option<f64>, stop_unknown: bool) -> AfterCancel {
+/// after the cancel was decided shows up here. `protection_unanswered` when a stop **or a
+/// close** of this level has no answer yet: another stop could then be refused and lead to a
+/// second close of the same fill, so none is placed.
+pub fn protect_after_cancel(uncovered: Option<f64>, protection_unanswered: bool) -> AfterCancel {
     match uncovered {
         Some(0.0) => AfterCancel::Covered,
-        Some(size) if !stop_unknown => AfterCancel::PlaceStop { size },
+        Some(size) if size > 0.0 && !protection_unanswered => AfterCancel::PlaceStop { size },
         _ => AfterCancel::PauseAndWarn,
     }
 }
@@ -231,8 +244,8 @@ pub enum MissingStop {
     PlaceStopThenCancelLevel,
 }
 
-/// `inventory` is the level's fill that no other stop covers. After either cancel,
-/// [`protect_after_cancel`] checks the final fill again.
+/// `inventory` is the level's [`uncovered`] fill. Either cancel goes through
+/// [`level_cancel`] with no stop, then [`protect_after_cancel`] once it settles.
 ///
 /// A removed stop is a normal cancel only once its level no longer rests (lead,
 /// 2026-12-22). A flat position does not prove that: a partly filled level's filled part
@@ -282,7 +295,7 @@ pub fn separate_stop(placement: Placement, retries: u32, uncovered: Option<f64>)
                 // An amount that is not known cannot be closed safely.
                 _ => StopAction::PauseUnconfirmed {
                     look_up: false,
-                    warn: uncovered.is_none(),
+                    warn: uncovered != Some(0.0),
                 },
             }
         }
@@ -445,9 +458,56 @@ mod tests {
     }
 
     #[test]
+    fn a_fill_is_never_closed_twice() {
+        // 0.5 of a level fills and its stop is refused, so 0.5 is closed. No answer comes.
+        assert_eq!(
+            separate_stop(Placement::Rejected, 0, uncovered(0.5, 0.0, 0.1)),
+            StopAction::CloseThenPause { size: 0.5 }
+        );
+        assert_eq!(
+            market_close(Placement::Unknown, 0, false),
+            CloseAction::KeepStopsAndTellUser
+        );
+        // The cancel settles with 0.7 filled. The close sent counts as closed, and while it
+        // is unanswered the other 0.2 gets no stop that could lead to a second close.
+        let late = uncovered(0.7, 0.5, 0.1);
+        assert_eq!(late, Some(0.2));
+        assert_eq!(protect_after_cancel(late, true), AfterCancel::PauseAndWarn);
+        // Even with the close wrongly left out of what is covered.
+        assert_eq!(
+            protect_after_cancel(uncovered(0.7, 0.0, 0.1), true),
+            AfterCancel::PauseAndWarn
+        );
+        // Answered, only the late part is still to protect.
+        assert_eq!(
+            protect_after_cancel(late, false),
+            AfterCancel::PlaceStop { size: 0.2 }
+        );
+    }
+
+    #[test]
+    fn an_unusable_amount_warns_and_sends_nothing() {
+        for amount in [Some(f64::NAN), Some(-1.0), None] {
+            assert_eq!(
+                protect_after_cancel(amount, false),
+                AfterCancel::PauseAndWarn
+            );
+            assert_eq!(
+                separate_stop(Placement::Rejected, 0, amount),
+                StopAction::PauseUnconfirmed {
+                    look_up: false,
+                    warn: true
+                }
+            );
+        }
+    }
+
+    #[test]
     fn dust_is_not_a_fill() {
         assert_eq!(uncovered(1e-17, 0.0, 0.001), Some(0.0));
         assert_eq!(uncovered(1_000.3, 1_000.2, 0.001), Some(0.1));
+        // A real fill finer than a lot is not dust.
+        assert_eq!(uncovered(0.0004, 0.0, 0.001), Some(0.001));
         assert_eq!(uncovered(0.1, 0.4, 0.1), Some(0.0));
         assert_eq!(uncovered(0.1, -0.1, 0.1), None);
         assert_eq!(uncovered(0.1, 0.0, 0.0), None);
@@ -456,19 +516,24 @@ mod tests {
     #[test]
     fn a_cancel_that_is_not_proven_keeps_the_level_live() {
         assert_eq!(
-            level_cancel(CancelOutcome::Unconfirmed, false),
+            level_cancel(CancelOutcome::Unconfirmed, false, true),
             CancelAction::Pause(StopReason::UnknownOutcome)
         );
         assert_eq!(
-            level_cancel(CancelOutcome::Unconfirmed, true),
+            level_cancel(CancelOutcome::Unconfirmed, true, false),
             CancelAction::KeepWatching
         );
         assert_eq!(
-            level_cancel(CancelOutcome::AlreadyEnded, true),
+            level_cancel(CancelOutcome::AlreadyEnded, true, true),
             CancelAction::ReadOrder
         );
         assert_eq!(
-            level_cancel(CancelOutcome::Confirmed, false),
+            level_cancel(CancelOutcome::Unconfirmed, false, false),
+            CancelAction::PauseUnprotected,
+            "the user is told this level has no stop"
+        );
+        assert_eq!(
+            level_cancel(CancelOutcome::Confirmed, false, false),
             CancelAction::Ended
         );
     }

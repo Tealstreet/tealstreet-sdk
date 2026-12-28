@@ -128,8 +128,8 @@ pub struct GridPlan {
     /// with every level filled.
     pub stop_price: f64,
     /// `None` when no price liquidates the grid. An estimate: from live equity on cross
-    /// margin with every level filled, and on isolated margin with only the first level
-    /// filled, which is liquidated soonest.
+    /// margin with every level filled. On isolated margin, with only the outermost level
+    /// filled (a long's highest, a short's lowest), the worst of any set of fills.
     pub liquidation_price: Option<f64>,
     /// Whole spacings the range has moved in the grid's favour since the start.
     pub shift: u32,
@@ -409,17 +409,17 @@ pub(crate) fn build(
     //   Cross: each filled level adds its own loss at the stop against one fixed equity,
     //   so the full grid is the worst case.
     //   Isolated: each level brings its own margin, so what counts is the average entry,
-    //   and the first level to fill alone has the one closest to liquidation.
+    //   and a long's highest open (a short's lowest) alone is the worst of any set.
     let (value, amount, collateral) = match margin {
         Margin::Cross { equity } => (notional, base, equity),
         Margin::Isolated { leverage } => {
-            let first = if long {
+            let outermost = if long {
                 levels[levels.len() - 1]
             } else {
                 levels[0]
             };
             let amount = level_size * market.contract_size;
-            let value = amount * first.open;
+            let value = amount * outermost.open;
             (value, amount, value / leverage)
         }
     };

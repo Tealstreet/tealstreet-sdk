@@ -430,7 +430,13 @@ fn unusable_numbers_are_refused() {
     no_digits.market.price_digits = Some(0);
     let mut too_many_digits = context();
     too_many_digits.market.price_digits = Some(u32::MAX);
+    let mut most_digits = context();
+    most_digits.market.price_digits = Some(17);
+    assert!(plan(&base, &most_digits).is_ok());
+    let mut over_digits = context();
+    over_digits.market.price_digits = Some(18);
     for context in [
+        over_digits,
         unknown_step,
         unknown_fee,
         no_equity,
@@ -632,7 +638,7 @@ fn a_new_range_below_the_minimum_pauses_and_any_other_failure_stays() {
 /// Many shapes at once: the promises the contract makes about any accepted plan.
 #[test]
 fn every_accepted_plan_keeps_the_contract() {
-    let mut accepted = 0;
+    let (mut accepted, mut near_minimum) = (0, 0);
     for side in [GridSide::Long, GridSide::Short] {
         for spacing in [Spacing::Arithmetic, Spacing::Geometric] {
             for levels in [2, 3, 7, 20, 50] {
@@ -649,8 +655,8 @@ fn every_accepted_plan_keeps_the_contract() {
                             levels,
                             lower,
                             upper,
-                            size: 3_000.0 / lower,
-                            max_loss: 3_000.0 * limit,
+                            size: 600.0 / lower,
+                            max_loss: 600.0 * limit,
                         };
                         let Ok(plan) = plan(&params, &context) else {
                             continue;
@@ -663,7 +669,9 @@ fn every_accepted_plan_keeps_the_contract() {
                             .iter()
                             .flat_map(|level| [level.open, level.close])
                             .fold(plan.stop_price, f64::min);
-                        assert!(plan.level_size * cheapest >= 10.0 - 1e-9);
+                        let least = plan.level_size * cheapest;
+                        assert!(least >= 10.0 - 1e-9);
+                        near_minimum += u32::from(least < 13.0);
                         assert!(
                             loss_at(&plan, plan.stop_price, &context) <= params.max_loss + 1e-6
                         );
@@ -683,7 +691,10 @@ fn every_accepted_plan_keeps_the_contract() {
             }
         }
     }
-    assert!(accepted > 60, "{accepted}");
+    assert!(
+        accepted > 60 && near_minimum > 5,
+        "{accepted} {near_minimum}"
+    );
 }
 
 #[test]
