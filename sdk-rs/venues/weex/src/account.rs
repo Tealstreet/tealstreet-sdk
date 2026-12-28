@@ -6,6 +6,7 @@ use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::backoff::Backoff;
 use safe_cex_engine::credential_selection::CredentialRole;
+use safe_cex_engine::fresh_positions::{self, FreshPositions};
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
@@ -16,7 +17,7 @@ use safe_cex_engine::selected_read::{
     BackgroundReadError, ReadPolicy, ReadRequest, ReadRole, SelectedRead,
 };
 use safe_cex_engine::store::{MarketSetting, Store};
-use safe_cex_engine::{Cx, Fill, FillFinancials, Method, Response, SocketId, TimerId};
+use safe_cex_engine::{Cx, Fill, FillFinancials, Method, Response, SocketId, TimerId, VenueError};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -33,6 +34,9 @@ pub enum Kind {
     Config,
     Metadata,
 }
+/// How soon `readPositions` tries again after a newer stream row overtook a read.
+const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
+
 pub struct Request {
     pub(crate) context: Option<Context>,
     cycle: u64,
@@ -185,6 +189,11 @@ impl StagedPosition {
 pub struct State {
     started: bool,
     cycle: u64,
+    /// Numbers every positions read, so `readPositions` can name one it may trust.
+    positions_read: u32,
+    pub(crate) fresh_positions: FreshPositions,
+    /// Why the current cycle failed, for a command waiting on it.
+    read_error: Option<String>,
     deadline: Option<TimerId>,
     pending: u32,
     failed: bool,
@@ -357,6 +366,68 @@ impl WeexFutures {
         }
         self.account_cycle(cx);
     }
+    fn positions_paused(&self, cx: &Cx<'_, Pending>) -> Option<VenueError> {
+        let wait = self.paused_until - cx.now;
+        (wait > 0.0)
+            .then(|| fresh_positions::rate_limited("WEEX account reads are rate limited", wait))
+    }
+    /// `readPositions`: wait on the next account read. One already out may predate the
+    /// close, so it is followed by a new read and never answers.
+    pub(crate) fn read_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !self.slots.has_primary() || !cx.store.loaded().positions {
+            let error = VenueError::new("WEEX account is not loaded")
+                .kind(safe_cex_engine::ErrorKind::InvalidInput);
+            fresh_positions::refuse(cx, error);
+            return;
+        }
+        if let Some(error) = self.positions_paused(cx) {
+            fresh_positions::refuse(cx, error);
+            return;
+        }
+        let need = self.account.positions_read + 1;
+        if self.account.fresh_positions.admit(cx, vec![(0, need)]) {
+            self.refresh_account(cx);
+        }
+    }
+    /// A finished cycle answers who waited on it, unless a newer stream row overtook its
+    /// positions. True once the next cycle or its timer is under way for whoever still waits.
+    fn settle_fresh_positions(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        committed: bool,
+        unreadable: bool,
+    ) -> bool {
+        let read = self.account.positions_read;
+        if self.account.failed || unreadable {
+            let error = self.positions_paused(cx).unwrap_or_else(|| {
+                VenueError::new(if self.account.failed {
+                    let cause = self.account.read_error.take();
+                    format!(
+                        "WEEX positions: {}",
+                        cause.as_deref().unwrap_or("read failed")
+                    )
+                } else {
+                    "WEEX positions: a row could not be read".into()
+                })
+            });
+            self.account.fresh_positions.failed(cx, 0, read, &error);
+        } else if committed {
+            self.account.fresh_positions.committed(cx, 0, read, &[]);
+        }
+        if !self.account.fresh_positions.owed(0) {
+            return false;
+        }
+        if let Some(error) = self.positions_paused(cx) {
+            self.account.fresh_positions.failed(cx, 0, u32::MAX, &error);
+            return false;
+        }
+        if self.account.fresh_positions.predates(0, read) {
+            self.account_cycle(cx);
+        } else {
+            self.account.refresh = Some(cx.set_timer(FRESH_POSITIONS_RETRY_MS));
+        }
+        true
+    }
     pub(crate) fn connect_account(&mut self, cx: &mut Cx<'_, Pending>) {
         if let (Ok((_, primary)), Some(feed)) = (
             self.slots.select(CredentialRole::SessionAuth),
@@ -383,6 +454,8 @@ impl WeexFutures {
             return;
         }
         self.account.cycle += 1;
+        self.account.positions_read += 1;
+        self.account.read_error = None;
         self.account.deadline =
             Some(cx.set_timer((self.paused_until - cx.now).max(0.0) + RECONCILIATION_DEADLINE_MS));
         // Settings reads back off on their own failures; account reads keep polling.
@@ -849,7 +922,9 @@ impl WeexFutures {
             self.account.order_stage.clear();
             self.account.order_skipped = Skipped::default();
         }
-        if matches!(request.kind, Kind::Config | Kind::Metadata) {
+        if !matches!(request.kind, Kind::Config | Kind::Metadata) {
+            self.account.read_error.get_or_insert_with(|| error.into());
+        } else {
             self.account.settings_failures += 1;
             let delay = Backoff::new(2_000.0, 5, 60_000.0).delay(self.account.settings_failures);
             self.account.settings_retry_at = cx.now + cx.jittered(delay);
@@ -865,9 +940,11 @@ impl WeexFutures {
             if let Some(deadline) = self.account.deadline.take() {
                 cx.clear_timer(deadline);
             }
+            let (mut committed, mut unreadable) = (false, false);
             if let Some((revision, rows, skipped)) = self.account.position_stage.take()
                 && revision == self.account.revision
             {
+                (committed, unreadable) = (true, !skipped.is_empty());
                 let mut positions: Vec<_> = rows
                     .into_iter()
                     .map(|p| p.resolve(&self.account, cx.store))
@@ -914,6 +991,9 @@ impl WeexFutures {
                 self.account.failures += 1;
             } else {
                 self.account.failures = 0;
+            }
+            if self.settle_fresh_positions(cx, committed, unreadable) {
+                return;
             }
             let not_before_ms = self.paused_until.max(if self.account.failed {
                 // Only a failed refresh retries with jitter; the pause floor is never shortened.
@@ -1127,6 +1207,7 @@ impl WeexFutures {
                 cx.clear_timer(timer);
             }
             cx.notice(Level::Warn, code::REQUEST_FAILED, "WEEX private reconciliation timed out; retaining last-known-good snapshots and retrying reads");
+            self.account.read_error = Some("the read timed out".into());
             self.account.pending = 1;
             self.account_finished(cx, true);
             return true;

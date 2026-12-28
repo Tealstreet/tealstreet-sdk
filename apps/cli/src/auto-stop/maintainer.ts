@@ -10,7 +10,6 @@ import { cliTradeSpec, runningCliChases, runningCliTwaps } from '@tealstreet/cli
 import { asAutoStopSend } from '@tealstreet/cli-core/src/order/enforcedRisk/gate';
 import {
   cliLedgerOf,
-  hasFreshPositionsRead,
   onCliCountsProven,
   sentBracketsOf,
   unprovenCliFills,
@@ -25,7 +24,11 @@ import {
   type EnforcedRiskModeSettings,
   type EnforcedRiskPlannedStops,
 } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
-import { answered, READ_LIMIT_MS } from '@tealstreet/cli-core/src/order/positionProof';
+import {
+  currentPositions,
+  hasFreshPositionsRead,
+  sideContracts,
+} from '@tealstreet/script-api-core/src/order/positionProof';
 import type { ExchangeAccountConfig, ExchangeLike } from '@tealstreet/cli-core';
 import type {
   CliAutoStopAdmitRequest,
@@ -1417,19 +1420,16 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       entry.dueTimer = unref(setTimeout(() => noteStore(entry), Math.max(noted.dueAt - now(), 0) + RECHECK_PAD_MS));
     if (noted.asks.length === 0) return;
     entry.asking = true;
-    void answered(exchange.readPositions!(), READ_LIMIT_MS)
+    void currentPositions(exchange, false)
       .then(
         (read) => {
           if (core !== asking || tracked.get(name) !== entry) return;
-          // no answer in time, or a malformed one, says nothing about any side
-          if (!Array.isArray(read?.open) || !Array.isArray(read.skipped)) return;
+          // no answer in time, a failed one or a malformed one says nothing about any side
+          if (!read) return;
           let ended = false;
           for (const ask of noted.asks) {
-            const position = read.skipped.includes(ask.symbol)
-              ? 'unlisted'
-              : read.open.some((p) => p.symbol === ask.symbol && p.side === ask.side && p.contracts !== 0)
-                ? 'open'
-                : 'flat';
+            const sizes = sideContracts(read, ask.symbol);
+            const position = !sizes ? 'unlisted' : sizes[ask.side] !== 0 ? 'open' : 'flat';
             if (core.noteSideAnswer({ account: name, ...ask, position })) ended = true;
           }
           if (ended) scheduleRound(name);

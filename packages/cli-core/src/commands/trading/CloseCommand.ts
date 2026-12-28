@@ -13,7 +13,7 @@ import {
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
 import { serializeCommandError, type SerializedCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import { closeSelectorOf, isSizeToken } from '../../order/orderTokens';
-import { provePositions } from '../../order/positionProof';
+import { provePositions } from '@tealstreet/script-api-core/src/order/positionProof';
 
 type Exchange = NonNullable<CommandContext['exchange']>;
 

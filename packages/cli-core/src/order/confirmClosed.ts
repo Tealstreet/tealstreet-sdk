@@ -1,12 +1,17 @@
 import type { Position, PositionSide } from '@tealstreet/safe-cex/src/types';
-import type { ExchangeLike, PositionList } from '../types';
+import type { ExchangeLike } from '../types';
 
 import {
   deserializeCommandError,
   serializeCommandError,
   type SerializedCommandError,
 } from '@tealstreet/safe-cex/src/commandOutcome';
-import { currentPositions, positionsComplete, READ_LIMIT_MS } from './positionProof';
+import {
+  currentPositions,
+  positionsComplete,
+  READ_LIMIT_MS,
+  sideContracts,
+} from '@tealstreet/script-api-core/src/order/positionProof';
 import { callOutcome } from './swarmOutcome';
 import { formatAmount } from '@tealstreet/script-api-core/src/order/downSizeReduceOrder';
 
@@ -29,11 +34,6 @@ export const sentClose = (position: Position, orderIds: readonly string[] | unde
   before: Math.abs(position.contracts),
   orderIds: orderIds ?? [],
 });
-
-const sizeOf = (rows: PositionList['open'], { symbol, side }: SentClose): number =>
-  rows
-    .filter((row) => row.symbol === symbol && row.side === side)
-    .reduce((sum, row) => sum + Math.abs(row.contracts), 0);
 
 /** One leg can be two rows, such as cross and isolated: they close as one. */
 const byLeg = (sent: readonly SentClose[]): SentClose[] => {
@@ -66,7 +66,8 @@ const syncStore = (exchange: Pick<ExchangeLike, 'syncAccountState'>) => {
 export const confirmClosed = async (exchange: ExchangeLike, sent: readonly SentClose[]): Promise<Error | undefined> => {
   const closes = byLeg(sent);
   const started = Date.now();
-  const stored = (close: SentClose) => sizeOf(exchange.store?.positions ?? [], close);
+  const stored = ({ symbol, side }: SentClose) =>
+    sideContracts({ open: exchange.store?.positions ?? [], skipped: [] }, symbol)![side];
   const proven = new Map<SentClose, number>();
   let left = closes;
   while (left.length > 0) {
@@ -81,9 +82,11 @@ export const confirmClosed = async (exchange: ExchangeLike, sent: readonly SentC
         started + READ_LIMIT_MS - Date.now(),
       );
       // Every leg, also one seen flat before: closed means one read shows them all flat.
-      for (const close of closes)
-        if (current && !current.skipped.includes(close.symbol)) proven.set(close, sizeOf(current.open, close));
-        else proven.delete(close);
+      for (const close of closes) {
+        const size = current && sideContracts(current, close.symbol)?.[close.side];
+        if (size === undefined) proven.delete(close);
+        else proven.set(close, size);
+      }
       left = closes.filter((close) => proven.get(close) !== 0);
     }
     if (last || left.length === 0) break;

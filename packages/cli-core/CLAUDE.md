@@ -751,8 +751,8 @@ stops stay. The new order is found only by its returned id (or `<id>_…`, as OK
 Bybit's whole-position stop returns none; then it must be the one row that is new since the send,
 has the new price and size, and is no open entry's leg (`isOpenEntrysLeg`). Reads are cut off at
 the 10 s limit, as the engine's own runs to 120 s. "Position closed" needs a fresh `readPositions`
-where the venue has one, else `loaded.positionsComplete` (`order/positionProof.ts`, shared with
-`close`); `loaded.positions` only means a table arrived. Derive never
+where the venue has one, else `loaded.positionsComplete` (`script-api-core`'s
+`order/positionProof.ts`, shared with `close`); `loaded.positions` only means a table arrived. Derive never
 sets that flag, so there a position that closes meanwhile ends `unknown`. OKX lists
 a market stop with `conditionalOrderPrice: -1`; only a positive one is a limit.
 
@@ -892,7 +892,7 @@ semantics; the outer executor cannot recover metadata it has discarded.
 A full `close` succeeds only when the position is proven gone (`order/confirmClosed.ts`,
 TEAL-1174): acceptance is not a close, and neither is a row missing from the store, which a
 resync also empties. One rule says what the current list is, `currentPositions` in
-`order/positionProof.ts`, for `close`, its confirmation and `be`. `confirmClosed` waits 5 s, up to
+`script-api-core`'s `order/positionProof.ts`, for `close`, its confirmation and `be`. `confirmClosed` waits 5 s, up to
 10 s for a read still out (Bitget holds one for up to 5 s after a fill), then fails naming what is
 still open or could not be confirmed, always `unknown`: an accepted close never reads as having had
 no effect. Derive never sets `positionsComplete`, so its full closes end unconfirmed.

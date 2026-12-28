@@ -2,6 +2,7 @@ use crate::wire::{Envelope, Number};
 use crate::{Kucoin, Pending};
 use safe_cex_engine::Level;
 use safe_cex_engine::error::{ErrorKind, Outcome};
+use safe_cex_engine::fresh_positions::{self, FreshPositions};
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
@@ -10,6 +11,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet, VecDeque};
 const SKIP_LOG_LIMIT: usize = 4_096;
+/// How soon `readPositions` tries again after a newer update overtook a read.
+const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
 
 enum ReadFailure<'a> {
     Http,
@@ -39,6 +42,10 @@ pub struct Request {
     skipped_symbols: HashSet<String>,
     /// A position row without a symbol: absence removes no stored position.
     unidentified: bool,
+    /// Markets outside the catalogue whose position rows this read could not keep.
+    unlisted: Vec<String>,
+    /// A position row that did not map: the list proves nothing for whoever asked.
+    malformed: bool,
     page: u32,
     pub(crate) retries: u8,
     invalid: bool,
@@ -56,6 +63,8 @@ impl Request {
             skipped_orders: HashSet::new(),
             skipped_symbols: HashSet::new(),
             unidentified: false,
+            unlisted: vec![],
+            malformed: false,
             page: 1,
             retries: 0,
             invalid: false,
@@ -97,6 +106,11 @@ pub(crate) struct Account {
     busy: usize,
     count: u32,
     revision: u64,
+    /// Numbers every positions read, so `readPositions` can name one it may trust.
+    positions_read: u32,
+    positions_in_flight: bool,
+    pub(crate) fresh_positions: FreshPositions,
+    fresh_positions_timer: Option<TimerId>,
     settings_revision: u64,
     pub(crate) mode_known: bool,
     metadata: HashSet<String>,
@@ -764,8 +778,66 @@ impl Kucoin {
         }
         self.account.count += 1;
         self.account.busy = reads.len();
+        // Only one positions read is out at a time; a `readPositions` may have sent it.
         for read in reads {
+            if matches!(read, Read::Positions) {
+                self.account.positions_read += 1;
+                self.account.positions_in_flight = true;
+            }
             self.account_issue(cx, Request::new(read, self.account.revision));
+        }
+    }
+    /// `readPositions`: wait on the next positions read. One already out may predate the
+    /// close, so it is followed by a new read and never answers.
+    pub(crate) fn read_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !cx.store.loaded().positions {
+            let error = VenueError::new("KuCoin account is not loaded")
+                .kind(safe_cex_engine::ErrorKind::InvalidInput);
+            fresh_positions::refuse(cx, error);
+            return;
+        }
+        let need = self.account.positions_read + 1;
+        if self.account.fresh_positions.admit(cx, vec![(0, need)]) {
+            self.read_owed_positions(cx);
+        }
+    }
+    fn read_owed_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !self.account.fresh_positions.owed(0) || self.account.positions_in_flight {
+            return;
+        }
+        self.account.positions_read += 1;
+        self.account.positions_in_flight = true;
+        self.account.busy += 1;
+        self.account_issue(cx, Request::new(Read::Positions, self.account.revision));
+    }
+    /// A positions read ended and answers who waited on it: `Some` names the unlisted markets
+    /// of a committed list, `None` is a list a newer update overtook.
+    fn positions_ended(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        result: Result<Option<Vec<String>>, VenueError>,
+    ) {
+        let read = self.account.positions_read;
+        self.account.positions_in_flight = false;
+        match result {
+            Ok(Some(unlisted)) => self
+                .account
+                .fresh_positions
+                .committed(cx, 0, read, &unlisted),
+            Ok(None) => {}
+            Err(error) => {
+                // A refused rate must not be answered by another request at once.
+                let limited = error.kind == Some(safe_cex_engine::ErrorKind::RateLimited);
+                let through = if limited { u32::MAX } else { read };
+                self.account.fresh_positions.failed(cx, 0, through, &error);
+            }
+        }
+        if self.account.fresh_positions.predates(0, read) {
+            self.read_owed_positions(cx);
+        } else if self.account.fresh_positions.owed(0)
+            && self.account.fresh_positions_timer.is_none()
+        {
+            self.account.fresh_positions_timer = Some(cx.set_timer(FRESH_POSITIONS_RETRY_MS));
         }
     }
     pub(crate) fn account_metadata_ready(&self, cx: &Cx<'_, Pending>, symbol: &str) -> bool {
@@ -811,6 +883,7 @@ impl Kucoin {
                         cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED, "KuCoin owned position market unavailable; preserving previous snapshot");
                     } else {
                         request.skipped_symbols.insert(unified.clone());
+                        request.unlisted.push(unified);
                         cx.notice(
                             Level::Warn,
                             code::ROW_SKIPPED,
@@ -821,22 +894,25 @@ impl Kucoin {
                         );
                     }
                 }
-                Err(_) => match row_identity(item, "symbol") {
-                    Some(symbol) => {
-                        // Stored positions carry the unified symbol, not the contract id.
-                        let unified = self::symbol(cx.store, &symbol);
-                        let stored = cx.store.positions().iter().any(|p| p.symbol == unified);
-                        let message = format!("KuCoin skipped unmappable position {symbol}");
-                        self.log_position_skip(cx, unified.clone(), stored, message);
-                        request.skipped_symbols.insert(unified);
+                Err(_) => {
+                    request.malformed = true;
+                    match row_identity(item, "symbol") {
+                        Some(symbol) => {
+                            // Stored positions carry the unified symbol, not the contract id.
+                            let unified = self::symbol(cx.store, &symbol);
+                            let stored = cx.store.positions().iter().any(|p| p.symbol == unified);
+                            let message = format!("KuCoin skipped unmappable position {symbol}");
+                            self.log_position_skip(cx, unified.clone(), stored, message);
+                            request.skipped_symbols.insert(unified);
+                        }
+                        None => {
+                            let stored = !cx.store.positions().is_empty();
+                            let message = "KuCoin skipped position row without a symbol";
+                            self.log_position_skip(cx, String::new(), stored, message);
+                            request.unidentified = true;
+                        }
                     }
-                    None => {
-                        let stored = !cx.store.positions().is_empty();
-                        let message = "KuCoin skipped position row without a symbol";
-                        self.log_position_skip(cx, String::new(), stored, message);
-                        request.unidentified = true;
-                    }
-                },
+                }
             },
             Read::Orders(_) => match serde_json::from_str::<&RawValue>(item)
                 .map_err(|e| e.to_string())
@@ -965,6 +1041,8 @@ impl Kucoin {
                 request.skipped_orders.clear();
                 request.skipped_symbols.clear();
                 request.unidentified = false;
+                request.unlisted.clear();
+                request.malformed = false;
                 if matches!(request.read, Read::Positions) {
                     request.positions.clear();
                 } else if matches!(request.read, Read::Orders(_)) {
@@ -1027,6 +1105,10 @@ impl Kucoin {
             // A failed read cannot keep proving absence.
             if matches!(request.read, Read::Positions) {
                 cx.store.invalidate_positions();
+                if status == 429 || error.venue_code.as_deref() == Some("429000") {
+                    error.kind = Some(safe_cex_engine::ErrorKind::RateLimited);
+                }
+                self.positions_ended(cx, Err(error));
             }
             self.account_finished(cx);
             return;
@@ -1133,6 +1215,12 @@ impl Kucoin {
                         && request.skipped_symbols.is_empty()
                         && request.revision == self.account.revision,
                 );
+                let fresh = if request.malformed {
+                    Err(VenueError::new("KuCoin positions: a row could not be read"))
+                } else {
+                    Ok((request.revision == self.account.revision).then_some(request.unlisted))
+                };
+                self.positions_ended(cx, fresh);
             }
             Read::Orders(stop) => {
                 let page = envelope
@@ -1390,6 +1478,11 @@ impl Kucoin {
             if self.account.busy == 0 {
                 self.account_start(cx);
             }
+            return true;
+        }
+        if self.account.fresh_positions_timer == Some(timer) {
+            self.account.fresh_positions_timer = None;
+            self.read_owed_positions(cx);
             return true;
         }
         false

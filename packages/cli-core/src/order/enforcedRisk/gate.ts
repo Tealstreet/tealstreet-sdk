@@ -20,12 +20,12 @@ import type {
 import { OrderSide, OrderStopTriggerType, OrderType } from '@tealstreet/safe-cex/src/types';
 import { getExchangeMetadata, resolveEnforcedRiskStopTrigger } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
+import { hasFreshPositionsRead } from '@tealstreet/script-api-core/src/order/positionProof';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
 import { cliTradeSpec, runningCliChases, runningCliTwaps } from './book';
 import { cliEnforcedRiskHost } from './host';
 import {
   answerCliSend,
-  hasFreshPositionsRead,
   heldCliLedger,
   noteCliFill,
   noteCliPositions,

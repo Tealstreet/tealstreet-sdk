@@ -93,7 +93,9 @@ describe('fills the position is not yet seen to hold (TEAL-1150)', () => {
 
   it('a fill heard while the read runs is not proven by it', async () => {
     let answer: (() => void) | undefined;
-    readPositions.mockImplementationOnce(() => new Promise<void>((resolve) => (answer = resolve)));
+    readPositions.mockImplementationOnce(
+      () => new Promise((resolve) => (answer = () => resolve({ open: [], skipped: [] }))),
+    );
     buyFills(1);
     await vi.advanceTimersByTimeAsync(1_600);
     buyFills(1);
@@ -101,6 +103,21 @@ describe('fills the position is not yet seen to hold (TEAL-1150)', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(unproven()).toEqual(['BTCUSDT']);
     await vi.advanceTimersByTimeAsync(5_000);
+    expect(unproven()).toEqual([]);
+  });
+
+  it.each([
+    ['could not keep the symbol', { open: [], skipped: ['BTCUSDT'] }],
+    ['was unreadable', { open: [] }],
+    ['has an unreadable row', { open: [{ symbol: 'BTCUSDT' }], skipped: [] }],
+  ])('a read that %s proves nothing', async (_, list) => {
+    readPositions.mockResolvedValue(list);
+    buyFills(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(readPositions.mock.calls.length).toBeGreaterThan(3);
+    expect(unproven()).toEqual(['BTCUSDT']);
+    readPositions.mockResolvedValue({ open: [], skipped: [] });
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(unproven()).toEqual([]);
   });
 

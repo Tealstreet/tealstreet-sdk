@@ -26,6 +26,12 @@ nothing about price/PnL freshness, whether the private stream dropped since the 
 (`loaded.positionsStale`, see `README.md`) or whether a read was issued after a write;
 `readPositions` retains its separate generation and settle-time requirements.
 
+`readPositions` (`freshPositions`) is the other proof: the exchange's own list, read after
+the question. `engine/src/fresh_positions.rs` numbers the reads for the venues that share
+it. TypeScript hosts use `script-api-core/src/order/positionProof.ts`: where a venue has the
+read only its answer counts, elsewhere a complete list that is not stale. A skipped symbol
+is unknown, never closed.
+
 STATUS loaded bit 5 carries the proof through native snapshots, frame-fed
 engines, WASM and FrameStore. Old sources without that bit are incomplete.
 FrameStore and frame-fed engines also require successfully decoded positions,

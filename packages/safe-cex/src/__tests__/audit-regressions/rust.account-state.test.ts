@@ -555,7 +555,7 @@ describe('Rust native current-account reads', () => {
     );
     expect(r.commands.filter((c) => c.op === 'setLeverage')).toEqual([]);
     // Without a fresh read, an empty table after the close is not proof of flat.
-    const read = fixture('mexc', { ...loaded, positionsComplete: false });
+    const read = fixture('derive', { ...loaded, positionsComplete: false });
     await read.start();
     read.update({ positions: [position()] });
     await expect(read.exchange.nukePositions()).rejects.toThrow('Nuke couldn’t confirm all positions were closed');
@@ -590,7 +590,9 @@ describe('Rust native current-account reads', () => {
       ],
       options: { isHedged: true },
     });
-    await r.exchange.nukePositions(3);
+    const nuking = r.exchange.nukePositions(3);
+    await vi.advanceTimersByTimeAsync(600);
+    await nuking;
     expect(r.commands.filter((c) => c.op === 'placeOrders').map((c) => c.orders)).toEqual([
       [{ symbol: 'BTCUSDT', side: OrderSide.Sell, type: OrderType.Market, amount: 20, reduceOnly: true }],
       [{ symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 30, reduceOnly: true }],
@@ -611,7 +613,9 @@ describe('Rust native current-account reads', () => {
     });
     const sides = () => r.commands.filter((c) => c.op === 'placeOrders').map((c) => c.orders?.[0].side);
     r.exchange.setAccountDataSource(() => (sides().length ? undefined : 1));
-    await r.exchange.nukePositions(3);
+    const nuking = r.exchange.nukePositions(3);
+    await vi.advanceTimersByTimeAsync(600);
+    await nuking;
     expect(sides()).toEqual([OrderSide.Sell, OrderSide.Buy]);
     await expect(
       r.exchange.placeOrder({ symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 }),

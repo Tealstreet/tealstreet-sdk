@@ -22,12 +22,6 @@ export type { ExchangeName, UpdateOrderOpts, ExchangeAccountConfig, PlaceOrderOp
 // Alias for backwards compatibility
 export type { ExchangeAccountConfig as ExchangeAccount } from '@tealstreet/safe-cex/src/types';
 
-/** What a positions read left open, and the symbols it leaves out. */
-export interface PositionList {
-  readonly open: readonly Pick<Position, 'symbol' | 'side' | 'contracts'>[];
-  readonly skipped: readonly string[];
-}
-
 /**
  * Types of message handlers for connection monitoring
  */
@@ -58,7 +52,7 @@ export interface ExchangeLike {
   /** Ask the exchange for these symbols' open orders; `store.hasOrdersReadCover` tells when the answer is in. */
   requestOrdersRead?: (symbols?: string[]) => Promise<string>;
   /** A positions read issued by this call, in the store when it resolves; only with `capabilities.freshPositions`. */
-  readPositions?: () => Promise<PositionList>;
+  readPositions?: () => Promise<unknown>;
   capabilities?: { freshPositions?: boolean };
   store?: {
     markets?: Market[];

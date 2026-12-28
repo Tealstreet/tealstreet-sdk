@@ -169,3 +169,13 @@ Sources:
 Stop and take-profit bodies (sized plan or whole-position stop) carry only their own
 trigger, so attached legs were dropped. `place_steps` now refuses the whole command before
 any write with the engine's shared `stop_entry_legs_refusal` copy.
+
+## Fresh positions read (TEAL-1214)
+
+`readPositions` asks `open_positions`, one unpaged list of every open position with both
+hedge sides. Unlisted contracts are named under `skipped`. The shared 429 pause applies.
+
+A read already out when the question arrives never answers it; everyone who asks
+meanwhile shares the one read that follows. An unreadable row or a failed read fails the
+question, a newer live update sends it to another read 500 ms later, and a rate limit
+ends it at once with no new request.

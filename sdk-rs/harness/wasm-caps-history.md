@@ -7,6 +7,29 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4709 merged with master `5b3024dc21`
+
+#4728 raised master's combined cap, so it is again master's plus this PR's own raise (35840). No other cap changed.
+No local build: CI's measurement on the merged head supersedes this if it differs.
+
+| module | cap base | cap PR | cap master | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 23003136 | 23038976 | 23023616 | 23059456 |
+
+## 2026-12-28 — #4709 merged with master `ca78efd16e`
+
+Base `1df925b677`. #4709 and master both raised the combined cap, so it is master's plus this PR's own raise (35840).
+Only this PR raised Backpack, GRVT, KuCoin and WEEX, so those keep its caps; every other family is master's. No local
+build: CI's measurement on the merged head supersedes these if it differs.
+
+| module | cap base | cap PR | cap master | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 20242432 | 20278272 | 23003136 | 23038976 |
+| backpack | 2468864 | 2479104 | 2468864 | 2479104 |
+| grvt | 2440192 | 2464768 | 2440192 | 2464768 |
+| kucoin | 2196480 | 2211840 | 2196480 | 2211840 |
+| weex | 2337792 | 2344960 | 2337792 | 2344960 |
+
 ## 2026-12-27 — #4728 raises the combined ceiling
 
 SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
@@ -118,6 +141,30 @@ against 22704818 B before them), which the reserve holds.
 | module | PR B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | [22704289](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52018098681/job/160836509438) | 20114432 | 22715392 |
+
+## 2026-12-27 — #4709 raises the combined ceiling
+
+#4709 CI measured `bce8a0ed3f` at the size below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [20267632](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52102058557/job/161106261864) | 20242432 | 20278272 |
+
+## 2026-12-26 — TEAL-1214 raises the Backpack, GRVT, KuCoin and WEEX ceilings
+
+`readPositions` on WEEX, Backpack, KuCoin, MEXC and GRVT adds each venue's numbered read, its waiters
+and its proof of a complete list. Measured locally at `a690b8c3ba3` with the pinned wasm-opt 132, web
+and Node equal; CI measures the pull request itself. The caps are rule 17 on that: plus the 10240 B
+reserve, rounded up to a KiB. MEXC measured 2267948 B and keeps its cap. The combined module measured
+20141985 B; its cap stays master's higher one until CI measures the two together.
+
+| module | PR B (local) | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | 2468023 | 2459648 | 2479104 |
+| grvt | 2453951 | 2433024 | 2464768 |
+| kucoin | 2201348 | 2188288 | 2211840 |
+| weex | 2334060 | 2331648 | 2344960 |
 
 ## 2026-12-26 — #4652 raises the Bitget and combined ceilings
 

@@ -30,6 +30,9 @@ impl std::ops::DerefMut for TestEngine {
     }
 }
 impl TestEngine {
+    pub fn into_engine(self) -> Engine<MexcFutures> {
+        self.engine
+    }
     pub fn start(&mut self, now: f64) {
         self.observation = now;
         self.engine.start(now);

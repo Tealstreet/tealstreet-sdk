@@ -8,6 +8,7 @@ use safe_cex_engine::Level;
 use safe_cex_engine::coverage::SnapshotBuilder;
 use safe_cex_engine::credential_selection::{SlotPolicy, Slots};
 use safe_cex_engine::fence::StaleGuard;
+use safe_cex_engine::fresh_positions::{self, FreshPositions};
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
@@ -15,7 +16,9 @@ use safe_cex_engine::request_context::{Error, RetryPolicy};
 use safe_cex_engine::selected_read::{
     AdmittedRead, BackgroundReadError, ReadPolicy, ReadRequest, ReadRole, SelectedRead,
 };
-use safe_cex_engine::{Cx, Fill, Method, OrderSnapshotToken, Response, SocketId, TimerId};
+use safe_cex_engine::{
+    Cx, Fill, Method, OrderSnapshotToken, Response, SocketId, TimerId, VenueError,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 fn expiry_refusal(reason: &str) -> Option<safe_cex_engine::VenueError> {
@@ -40,6 +43,8 @@ fn expiry_refusal(reason: &str) -> Option<safe_cex_engine::VenueError> {
 
 const STALE_SNAPSHOT_LIMIT: u8 = 2;
 const SKIP_LOG_LIMIT: usize = 4_096;
+/// How soon `readPositions` tries again after a newer stream row overtook a read.
+const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
 
 #[derive(Clone, Copy)]
 pub enum Next {
@@ -61,6 +66,11 @@ enum ReadData {
         rows: SnapshotBuilder<String, Position>,
         /// An owned row on a catalogue-malformed market keeps the last snapshot.
         hold: bool,
+        /// Markets outside the catalogue whose rows this read could not keep.
+        unlisted: Vec<String>,
+        /// A row that did not parse: the list proves nothing for whoever asked.
+        malformed: bool,
+        read: u32,
         revision: u64,
         next: Next,
     },
@@ -91,6 +101,12 @@ impl ReadData {
             | Self::Orders { next, .. } => *next,
         }
     }
+    fn positions_number(&self) -> Option<u32> {
+        match self {
+            Self::Positions { read, .. } => Some(*read),
+            _ => None,
+        }
+    }
 }
 
 /// `/api/v1/orders` without a symbol lists every open order in one answer, triggers included.
@@ -107,6 +123,12 @@ pub struct Account {
     pub leverage: f64,
     pub leverage_revision: u64,
     pub positions_revision: u64,
+    /// Numbers every positions read, so `readPositions` can name one it may trust.
+    positions_issued: u32,
+    /// The newest positions read has not ended yet.
+    positions_in_flight: bool,
+    pub(crate) fresh_positions: FreshPositions,
+    fresh_positions_timer: Option<TimerId>,
     pub balance_revision: u64,
     balance_guard: StaleGuard,
     tick: Option<TimerId>,
@@ -136,6 +158,10 @@ impl Default for Account {
             leverage: 1.0,
             leverage_revision: 0,
             positions_revision: 0,
+            positions_issued: 0,
+            positions_in_flight: false,
+            fresh_positions: FreshPositions::default(),
+            fresh_positions_timer: None,
             balance_revision: 0,
             balance_guard: StaleGuard::default(),
             tick: None,
@@ -438,6 +464,7 @@ impl Backpack {
         data: ReadData,
         stream: bool,
     ) {
+        let positions = data.positions_number();
         if self
             .options
             .read_credentials_status
@@ -445,6 +472,7 @@ impl Backpack {
             || (self.options.read_credentials_status.is_some()
                 && self.options.read_identity.is_none())
         {
+            self.positions_unsent(cx, positions);
             return;
         }
         let primary = self
@@ -470,9 +498,13 @@ impl Backpack {
             Ok(read) => read,
             Err(BackgroundReadError::Admission(Error::Capacity | Error::TimedOut)) => {
                 self.account_recover(cx);
+                self.positions_unsent(cx, positions);
                 return;
             }
-            Err(_) => return,
+            Err(_) => {
+                self.positions_unsent(cx, positions);
+                return;
+            }
         };
         let declaration = crate::sign::Request {
             method: Method::Get,
@@ -510,17 +542,78 @@ impl Backpack {
     }
     pub(crate) fn positions_read(&mut self, cx: &mut Cx<'_, Pending>, next: Next) {
         self.account.positions_revision += 1;
+        self.account.positions_issued += 1;
+        self.account.positions_in_flight = true;
         self.account_read(
             cx,
             "/api/v1/position",
             ReadData::Positions {
                 rows: SnapshotBuilder::default(),
                 hold: false,
+                unlisted: vec![],
+                malformed: false,
+                read: self.account.positions_issued,
                 revision: self.account.positions_revision,
                 next,
             },
             true,
         );
+    }
+    /// `readPositions`: wait on the next positions read. One already out may predate the
+    /// close, so it is followed by a new read and never answers.
+    pub(crate) fn read_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !self.account.active || !cx.store.loaded().positions {
+            let error = VenueError::new("Backpack account is not loaded")
+                .kind(safe_cex_engine::ErrorKind::InvalidInput);
+            fresh_positions::refuse(cx, error);
+            return;
+        }
+        let need = self.account.positions_issued + 1;
+        if self.account.fresh_positions.admit(cx, vec![(0, need)]) {
+            self.read_owed_positions(cx);
+        }
+    }
+    fn read_owed_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.fresh_positions.owed(0) && !self.account.positions_in_flight {
+            self.positions_read(cx, Next::None);
+        }
+    }
+    fn positions_unsent(&mut self, cx: &mut Cx<'_, Pending>, read: Option<u32>) {
+        let error = VenueError::new("Backpack positions could not be read");
+        self.positions_ended(cx, read, Err(error));
+    }
+    /// The newest read ended and answers who waited on it: `Some` names the unlisted markets
+    /// of a committed list, `None` is a list a newer update overtook. Older reads settle nothing.
+    fn positions_ended(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: Option<u32>,
+        result: Result<Option<Vec<String>>, VenueError>,
+    ) {
+        let Some(read) = read.filter(|read| *read == self.account.positions_issued) else {
+            return;
+        };
+        self.account.positions_in_flight = false;
+        match result {
+            Ok(Some(unlisted)) => self
+                .account
+                .fresh_positions
+                .committed(cx, 0, read, &unlisted),
+            Ok(None) => {}
+            Err(error) => {
+                // A refused rate must not be answered by another request at once.
+                let limited = error.kind == Some(safe_cex_engine::ErrorKind::RateLimited);
+                let through = if limited { u32::MAX } else { read };
+                self.account.fresh_positions.failed(cx, 0, through, &error);
+            }
+        }
+        if self.account.fresh_positions.predates(0, read) {
+            self.read_owed_positions(cx);
+        } else if self.account.fresh_positions.owed(0)
+            && self.account.fresh_positions_timer.is_none()
+        {
+            self.account.fresh_positions_timer = Some(cx.set_timer(FRESH_POSITIONS_RETRY_MS));
+        }
     }
     fn balance_read(&mut self, cx: &mut Cx<'_, Pending>, recalculate: bool, next: Next) {
         self.account.balance_revision += 1;
@@ -606,9 +699,16 @@ impl Backpack {
             return;
         }
         match &mut pending.data {
-            ReadData::Positions { rows, hold, .. } => {
+            ReadData::Positions {
+                rows,
+                hold,
+                unlisted,
+                malformed,
+                ..
+            } => {
                 cx.store.invalidate_positions();
                 let Ok(r) = serde_json::from_str::<PositionRow<'_>>(item) else {
+                    *malformed = true;
                     self.reject_position(cx, rows, hold, item);
                     return;
                 };
@@ -624,6 +724,7 @@ impl Backpack {
                         for side in ["long", "short"] {
                             rows.reject(Some(format!("{}-{side}", r.symbol)));
                         }
+                        unlisted.push(r.symbol.into_owned());
                     }
                 } else if r.net_quantity != 0.0 || r.net_exposure_notional != 0.0 {
                     rows.push(position(
@@ -783,15 +884,21 @@ impl Backpack {
             .is_err()
         {
             let _ = cx.finish_http_context(pending.read.context());
+            self.positions_unsent(cx, pending.data.positions_number());
             return;
         }
         let Request { read, data } = *pending;
         let next = data.next();
+        let positions = data.positions_number();
         if !(200..300).contains(&response.status) {
             cx.startup_read_refused(&crate::trading::http_failure(
                 response.status,
                 format!("Backpack refused the API key: {}", response.body),
             ));
+            let refused = crate::trading::http_failure(
+                response.status,
+                format!("Backpack positions HTTP {}", response.status),
+            );
             cx.retried_failure(
                 "backpack.account:613",
                 format!("Backpack HTTP {}: {}", response.status, response.body),
@@ -799,8 +906,10 @@ impl Backpack {
             if cx.finish_http_context(read.context()).is_ok() && cx.now.is_finite() {
                 self.next_account(cx, next);
             }
+            self.positions_ended(cx, positions, Err(refused));
             return;
         }
+        let mut fresh = Ok(None);
         let mut corrective_balance = None;
         let mut repairs = false;
         let result = (|| {
@@ -820,9 +929,17 @@ impl Backpack {
                 ReadData::Positions {
                     rows,
                     hold,
+                    unlisted,
+                    malformed,
+                    read: _,
                     revision,
                     next: _,
                 } => {
+                    if hold || malformed {
+                        fresh = Err(VenueError::new(
+                            "Backpack positions: a row could not be read",
+                        ));
+                    }
                     if hold {
                         return Err("Backpack invalid positions".into());
                     }
@@ -836,6 +953,9 @@ impl Backpack {
                             rows.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                         cx.store.set_positions(rows);
                         cx.store.reconcile_positions(complete);
+                        if !malformed {
+                            fresh = Ok(Some(unlisted));
+                        }
                     }
                 }
                 ReadData::Balance {
@@ -923,6 +1043,7 @@ impl Backpack {
             cx.notice(Level::Error, code::STREAM_MALFORMED, message);
         }
         if cx.finish_http_context(read.context()).is_err() || !cx.now.is_finite() {
+            self.positions_unsent(cx, positions);
             return;
         }
         if result.is_ok() {
@@ -937,6 +1058,7 @@ impl Backpack {
         if result.is_err() {
             self.account_recover(cx);
         }
+        self.positions_ended(cx, positions, fresh);
     }
     /// Publishes a whole orders list with the cover it proves; false when an order changed
     /// after the read went out, which leaves the stored rows as they are.
@@ -976,11 +1098,15 @@ impl Backpack {
         pending: Box<Request>,
         error: &str,
     ) {
+        let positions = pending.data.positions_number();
         if cx.finish_http_context(pending.read.context()).is_err() || !cx.now.is_finite() {
+            self.positions_unsent(cx, positions);
             return;
         }
         cx.retried_failure("backpack.account:613", error);
         self.next_account(cx, pending.data.next());
+        let error = VenueError::new(format!("Backpack positions: {error}"));
+        self.positions_ended(cx, positions, Err(error));
     }
     pub(crate) fn account_http_failed(
         &mut self,
@@ -992,6 +1118,7 @@ impl Backpack {
             if cx.finish_http_context(pending.read.context()).is_ok() {
                 self.account_recover(cx);
             }
+            self.positions_ended(cx, pending.data.positions_number(), Err(error));
         } else {
             self.account_failed(cx, pending, &error.message);
         }
@@ -1003,7 +1130,9 @@ impl Backpack {
         reason: Error,
         error: safe_cex_engine::VenueError,
     ) {
+        let positions = pending.data.positions_number();
         if cx.finish_http_context(pending.read.context()).is_err() {
+            self.positions_unsent(cx, positions);
             return;
         }
         let transient = matches!(reason, Error::Capacity | Error::TimedOut)
@@ -1019,6 +1148,7 @@ impl Backpack {
         if transient {
             self.account_recover(cx);
         }
+        self.positions_ended(cx, positions, Err(error));
     }
     pub(crate) fn private_open(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId) {
         if self.account.credentials.is_none()
@@ -1299,6 +1429,9 @@ impl Backpack {
         } else if self.account.fill_timer == Some(timer) {
             self.account.fill_timer = None;
             self.fill_refresh(cx);
+        } else if self.account.fresh_positions_timer == Some(timer) {
+            self.account.fresh_positions_timer = None;
+            self.read_owed_positions(cx);
         } else {
             return false;
         }

@@ -988,8 +988,27 @@ impl Venue for Grvt {
             // `placement_with_maximum_check` signs `ro`, legs included; "Order must reduce the position
             // size, or be cancelled" (gravity-technologies/api-spec schemas/order.md, TEAL-486).
             enforces_reduce_only: true,
+            fresh_positions: true,
             ..safe_cex_engine::Capabilities::BASE
         }
+    }
+    fn on_venue_action(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: safe_cex_engine::CommandId,
+        action: safe_cex_engine::VenueAction,
+    ) {
+        match action {
+            safe_cex_engine::VenueAction::ReadPositions => self.read_positions(cx),
+            _ => safe_cex_engine::unsupported_venue_action(cx, command),
+        }
+    }
+    fn read_root_retired(
+        &mut self,
+        owner: safe_cex_engine::request_context::Owner,
+        _pending: Vec<Pending>,
+    ) {
+        self.account.fresh_positions.retired(owner);
     }
     fn on_public_feed(&mut self, cx: &mut Cx<'_, Pending>) {
         // Public quotes cannot make an unseeded account appear loaded.
@@ -1253,6 +1272,12 @@ impl Venue for Grvt {
                 self.trade_refused(cx, request, &response, &error);
             } else if let Job::History(request) = pending.job {
                 self.history_failed(cx, *request, &error);
+            } else if let Job::Account(request) = pending.job {
+                let mut error = safe_cex_engine::VenueError::new(error);
+                if response.status == 429 || code == "1006" {
+                    error = error.kind(safe_cex_engine::ErrorKind::RateLimited);
+                }
+                self.account_failed(cx, request, error);
             } else {
                 self.fail_pending(cx, pending, &error);
             }
