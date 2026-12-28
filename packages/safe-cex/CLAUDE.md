@@ -1089,7 +1089,13 @@ report there once. `fetchHistoricalPositions` is NOT forwarded: the mirror
 loads the worker's capability record and folds the journal itself with the TS
 mappers, from forwarded raw reads (fills, orders, income, and the raw
 `fetchClosedPositions` rows), because the hosted Rust server has no TS mappers
-and serves only those reads. The hosted server answers `fetchOrders` and
+and serves only those reads. OKX, BloFin, Bitunix and WOO map in
+`buildVenuePositionRecords` (`src/journal/venueRecords.ts`), the one
+implementation for `RustEngineExchange` and for DELEGATED clients, which have
+the raw hosted reads but no engine; add a venue's mapping there, never in the
+engine class. It takes the live store, because markets are looked up after the
+rows arrive. Reported closes keep `provenance: 'reported'`. Bybit still maps in
+`bybitJournal`. The hosted server answers `fetchOrders` and
 `fetchPositions` with `{ accountFrame }`, its engine's base64 snapshot frame,
 which the mirror applies to a scratch store with `FrameApplier`, so hosted rows
 carry the same native-unit extras and NaN handling as a worker's. This holds even if a
