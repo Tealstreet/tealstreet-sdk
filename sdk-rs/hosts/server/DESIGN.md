@@ -2302,7 +2302,8 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
     stop may be listed before the old one leaves. Where the old one leaves first, no stop is placed for up to
     5 s (`rebuild_wait_left`, `PUT_BACK_MS`), since it would race the rebuild and the trader's new take
     profit; with none listed by then a first stop goes in as usual, so a stop the trader cancels is put back that
-    much later. The memory ends with the trade, also one whose stop filled and left nothing on the symbol
+    much later. As usual includes the 10 s a fresh placement has to show (`WHOLE_PENDING_MS`): a stop that leaves
+    within them is placed again only once they end. The memory ends with the trade, also one whose stop filled and left nothing on the symbol
     for a pass to look at (`forget_ended_slot_stops`). A trader's claim on the new id
     or on the one it replaced wins whenever it is heard, and a whole stop a client sends for the trader
     ends the memory at once. What is left: a trader who, on Orderly's own site, replaces the stop

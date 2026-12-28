@@ -9967,30 +9967,52 @@ async fn an_orderly_trade_that_ended_unseen_leaves_the_next_ones_stop_alone() {
 }
 
 // TEAL-1005: a frame with neither stop is the middle of a rebuild: the resident sends nothing, then moves
-// the rebuilt one. Where none shows, a fresh stop goes in once the bounded wait is over.
+// the rebuilt one. Where none shows, a fresh stop goes in once the 5 s wait is over. The placement's own
+// 10 s wait to show, from 1,000,600, has ended before the stop leaves, so only the 5 s wait holds it here.
 #[tokio::test]
 async fn an_orderly_side_waits_out_a_rebuild_but_never_stays_without_a_stop() {
     for rebuilt in [true, false] {
         let clock = ClockGuard::at(1_000_000.0);
         let (mut world, trigger) = orderly_with_own_stop(&clock).await;
+        clock.set(1_011_000.0);
+        world.round(true).await;
         rest(&world, Vec::new());
-        for at in [1_003_000.0, 1_005_000.0, 1_007_000.0] {
+        for at in [1_012_000.0, 1_014_000.0, 1_016_900.0] {
             clock.set(at);
             world.round(true).await;
             assert_eq!(world.writes(), ["place"], "{at}: may be rebuilt");
         }
         if rebuilt {
             rest(&world, orderly_new_pair(trigger));
-            clock.set(1_007_500.0);
+            clock.set(1_016_950.0);
             world.round(true).await;
             assert_eq!(world.writes(), ["place"]);
             assert!(moves_its_stop_on_an_add(&mut world, &clock).await);
             continue;
         }
-        for at in [1_008_100.0, 1_008_700.0, 1_009_300.0] {
+        for at in [1_017_100.0, 1_017_700.0] {
             clock.set(at);
             world.round(true).await;
         }
         assert_eq!(world.writes(), ["place", "place"]);
     }
+}
+
+// TEAL-1005: a stop that leaves just after it was placed also waits out that placement's own 10 s, which is
+// longer than the 5 s for a rebuild. The side still gets its stop then.
+#[tokio::test]
+async fn an_orderly_stop_gone_right_after_its_placement_is_placed_again_after_10_s() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let (mut world, _) = orderly_with_own_stop(&clock).await;
+    rest(&world, Vec::new());
+    for at in [1_003_000.0, 1_008_100.0, 1_010_500.0] {
+        clock.set(at);
+        world.round(true).await;
+        assert_eq!(world.writes(), ["place"], "{at}: still waited on");
+    }
+    for at in [1_010_700.0, 1_011_300.0] {
+        clock.set(at);
+        world.round(true).await;
+    }
+    assert_eq!(world.writes(), ["place", "place"]);
 }
