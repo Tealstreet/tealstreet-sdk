@@ -21,7 +21,7 @@ import { OrderSide, OrderStopTriggerType, OrderType } from '@tealstreet/safe-cex
 import { getExchangeMetadata, resolveEnforcedRiskStopTrigger } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
-import { cliTradeSpec, runningCliChases, runningCliTwaps } from './book';
+import { cliSmallestOrder, cliTradeSpec, runningCliChases, runningCliTwaps } from './book';
 import { cliEnforcedRiskHost } from './host';
 import {
   answerCliSend,
@@ -182,6 +182,12 @@ const baseOf = (exchange: ExchangeLike, market: Market, gate: Gate): CliGateBase
   };
 };
 
+/** As `baseOf`, for deciding a size: asks the engine for its smallest order, which no fill listener may do. */
+const decisionBaseOf = (exchange: ExchangeLike, market: Market, gate: Gate): CliGateBase => {
+  const base = baseOf(exchange, market, gate);
+  return { ...base, trade: { ...base.trade, minimumAmount: cliSmallestOrder(exchange, market.symbol) } };
+};
+
 const admitInputOf = (
   exchange: ExchangeLike,
   market: Market,
@@ -192,7 +198,7 @@ const admitInputOf = (
 ): CliAdmitInput => {
   feedEvidence(exchange, market, gate.account);
   return {
-    ...baseOf(exchange, market, gate),
+    ...decisionBaseOf(exchange, market, gate),
     sendId,
     order: {
       symbol: order.symbol,
@@ -982,7 +988,7 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
   const outcome = decide(
     (): CliAlgoStartOutcome => {
       feedEvidence(exchange, market, gate.account);
-      const gated = { ...baseOf(exchange, market, gate), input, sendId };
+      const gated = { ...decisionBaseOf(exchange, market, gate), input, sendId };
       return viaAutoStop ? autoStop!.algoStart!(exchange, gate.account!, gated) : cliAlgoStart(gated);
     },
     !input.reduceOnly,
