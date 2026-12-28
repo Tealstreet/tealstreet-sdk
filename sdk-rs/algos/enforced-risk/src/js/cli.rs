@@ -17,6 +17,7 @@ use crate::reservations::{Reservations, no_reservations};
 use crate::types::{Order, OrderSide, PerSide, Position};
 use safe_cex_algos::AlgoStore;
 use safe_cex_engine::model as engine;
+use safe_cex_engine::order_minimum::{OrderMinimum, OrderMinimums};
 
 /// Every family this runner answers: each must reach the suite with cases.
 pub const FAMILIES: &[&str] = &["gateCliAlgoStart", "gateCliOrder"];
@@ -238,6 +239,20 @@ fn store_of(name: &str, spec: &Wire) -> Res<(AlgoStore, StoreExtras)> {
         let listed: engine::Market = market.read()?;
         if market.opt("option").is_some() {
             extras.option_symbols.push(listed.symbol.clone());
+        }
+        if let Some(amount) = number_at(market, "orderMinimum")? {
+            let minimum = OrderMinimum {
+                amount,
+                ..OrderMinimum::of_market(&listed)
+            };
+            store.order_minimums.insert(
+                listed.symbol.clone(),
+                OrderMinimums {
+                    symbol: listed.symbol.clone(),
+                    limit: minimum,
+                    market: minimum,
+                },
+            );
         }
         store.markets.insert(listed.symbol.clone(), listed);
     }

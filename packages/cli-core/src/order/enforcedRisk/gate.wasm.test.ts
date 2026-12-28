@@ -221,6 +221,36 @@ describe('openings cap through the crate (Sam, 2026-12-11)', () => {
     expect(report).not.toHaveBeenCalled();
   });
 
+  // OKX, BloFin and MEXC publish the minimum in coins, KuCoin in contracts; the engine states all of them in order units
+  it.each([
+    { name: 'okx', contractSize: 0.01, published: 0.001, lot: 0.01, minimum: 0.1 },
+    { name: 'blofin', contractSize: 0.001, published: 0.0001, lot: 0.1, minimum: 0.1 },
+    { name: 'mexc', contractSize: 0.0001, published: 0.0001, lot: 0.0001, minimum: 1 },
+    { name: 'kucoin', contractSize: 0.001, published: 1, lot: 1, minimum: 1 },
+    { name: 'bitrue', contractSize: 1, published: 0.001, lot: 0.001, minimum: 0.001 },
+  ])(
+    'holds a sized-down order to the minimum in the units $name takes',
+    ({ name, contractSize, published, lot, minimum }) => {
+      const market = {
+        ...MARKET,
+        contractSize,
+        precision: { ...MARKET.precision, amount: lot },
+        limits: { ...MARKET.limits, amount: { min: published, max: 1_000_000 } },
+      };
+      const venue = (smallest: number) =>
+        Object.assign(exchangeWith({ market }), {
+          name,
+          sliceMinimum: () => ({ step: lot, minimum: smallest, contracts: true }),
+        }) as ExchangeLike;
+      const size = 1 / contractSize;
+      const { amount } = prepareCliOrder(venue(minimum), marketBuy(size));
+      expect(amount).toBeGreaterThanOrEqual(minimum);
+      expect(amount).toBeLessThan(size);
+      resetCliEnforcedRiskLedgers();
+      expect(() => prepareCliOrder(venue(amount * 2), marketBuy(size))).toThrow(/below the market's minimum of/);
+    },
+  );
+
   it('refuses with the crate message when the trade has no stop', () => {
     settings = { ...settings, plannedStops: {} } as typeof settings;
     expect(() => prepareCliOrder(exchangeWith(), marketBuy(0.01))).toThrow(EnforcedRiskRefusalError);

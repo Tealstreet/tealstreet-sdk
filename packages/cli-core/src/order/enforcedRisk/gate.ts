@@ -21,7 +21,7 @@ import { OrderSide, OrderStopTriggerType, OrderType } from '@tealstreet/safe-cex
 import { getExchangeMetadata, resolveEnforcedRiskStopTrigger } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
-import { cliTradeSpec, runningCliChases, runningCliTwaps } from './book';
+import { cliSmallestOrder, cliTradeSpec, runningCliChases, runningCliTwaps } from './book';
 import { cliEnforcedRiskHost } from './host';
 import {
   answerCliSend,
@@ -172,7 +172,7 @@ const baseOf = (exchange: ExchangeLike, market: Market, gate: Gate): CliGateBase
     settings: knownRead(gate.host.readSettings()),
     ...(account ? { account } : {}),
     freshPositionsRead: hasFreshPositionsRead(exchange),
-    trade: cliTradeSpec(exchange, market),
+    trade: { ...cliTradeSpec(exchange, market), minimumAmount: cliSmallestOrder(exchange, market.symbol) },
     chases: runningCliChases(exchange, market.symbol),
     twaps: runningCliTwaps(exchange, market.symbol),
     ledger: account ? heldCliLedger(account) : null,

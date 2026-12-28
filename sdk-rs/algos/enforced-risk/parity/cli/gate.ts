@@ -121,13 +121,9 @@ const plannedStopsOf = () => {
   return read?.status === 'known' ? read.plannedStops : {};
 };
 
-/** The market's minimum order size in native units, or 0 (web's `nativeMinimumOf`; MEXC publishes base coins). */
-const nativeMinimumOf = (market: Market, exchangeName: string): number => {
-  const min = market.limits?.amount?.min;
-  if (!positive(min)) return 0;
-  if (exchangeName !== 'mexc') return min;
-  return positive(market.contractSize) ? min / market.contractSize : 0;
-};
+/** The smallest order the venue takes, in order units, as its engine states it. */
+const nativeMinimumOf = (exchange: ExchangeLike, symbol: string): number =>
+  exchange.sliceMinimum?.(symbol, { reduceOnly: true })?.minimum ?? 0;
 
 interface ReadBook {
   readonly book: EnforcedRiskBook;
@@ -261,9 +257,9 @@ const sizingOf = (
   return { requested, sent, reason, currency, ...(maxLoss !== undefined ? { maxLoss } : {}) };
 };
 
-const assertAboveMinimum = (sizing: Sizing | undefined, market: Market, exchangeName: string): void => {
+const assertAboveMinimum = (sizing: Sizing | undefined, exchange: ExchangeLike, symbol: string): void => {
   if (!sizing || !(sizing.sent > 0)) return;
-  const minimum = nativeMinimumOf(market, exchangeName);
+  const minimum = nativeMinimumOf(exchange, symbol);
   if (sizing.sent < minimum * (1 - 1e-9))
     refuse(
       cliRiskMessages.belowMinimum(
@@ -344,7 +340,7 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
     stopLoss = part.bracketStop;
   }
   const sizing = sizingOf(decisionBook, candidate, outcome, outcome.sends);
-  assertAboveMinimum(sizing, market, exchange.name);
+  assertAboveMinimum(sizing, exchange, market.symbol);
 
   const sent: PlaceOrderOpts = {
     ...order,
@@ -595,7 +591,7 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
   const [part] = outcome.sends;
   if (typeof part.bracketStop === 'number') return refuse(cliRiskMessages.algoNeedsStop(input.kind));
   const sizing = sizingOf(decisionBook, candidate, outcome, outcome.sends);
-  assertAboveMinimum(sizing, market, exchange.name);
+  assertAboveMinimum(sizing, exchange, market.symbol);
   // a TWAP starts after the command returns; its reservation stands in for it until its manager shows it
   if (input.kind === 'TWAP') {
     const sendId = `cli-algo:${++sendSeq}`;
