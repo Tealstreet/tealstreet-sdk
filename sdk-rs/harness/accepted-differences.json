@@ -11755,7 +11755,7 @@
     {
       "venue": "woo",
       "tape": "sdk-rs/harness/tapes/woo-private.jsonl",
-      "tapeSha256": "8c7925df9c084d4f5f3859a774917491b8729f828ab8cb169a2efb927d06d6b2",
+      "tapeSha256": "1aeab98c6555f8d9889f03edb5c8d461255ed1f64f8129bc65d3a5ee692a46a5",
       "diagnostics": [
         {
           "failures": [
