@@ -605,3 +605,41 @@ fn a_page_engine_refuses_a_visible_algo_row_unsent() {
     assert_eq!(*command, 7);
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
 }
+
+#[test]
+fn a_refused_whole_stop_puts_the_old_one_back_on_the_algo_endpoint() {
+    let whole = ALGO_ROW
+        .replace(r#""quantity":"7""#, r#""quantity":"0""#)
+        .replace(r#""closePosition":false"#, r#""closePosition":true"#);
+    let mut h = ready_with_algo(&format!("[{whole}]"));
+    let mut stop = order(OrderType::StopLoss, OrderSide::Sell, 0.0, 9000.0);
+    stop.close = Some(true);
+    place(&mut h, 51, stop);
+    let cancel = h.take("/dapi/v1/algoOrder");
+    assert_eq!(cancel.method, Method::Delete);
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        r#"{"algoId":5550,"clientAlgoId":"algo","code":"200","msg":"success"}"#,
+    );
+    let new = h.take("/dapi/v1/algoOrder");
+    assert_eq!(param(&new.url, "triggerPrice").as_deref(), Some("9000"));
+    h.reply(
+        new.id,
+        400,
+        "",
+        r#"{"code":-2021,"msg":"Order would immediately trigger."}"#,
+    );
+    let back = h.take("/dapi/v1/algoOrder");
+    assert_eq!(back.method, Method::Post);
+    assert_eq!(param(&back.url, "triggerPrice").as_deref(), Some("8500"));
+    assert_eq!(param(&back.url, "closePosition").as_deref(), Some("true"));
+    h.reply(back.id, 200, "", r#"{"algoId":5599}"#);
+    let error = &h.failures.iter().find(|(id, _)| *id == 51).unwrap().1;
+    assert!(
+        error.message.contains("your old stop at 8500 was put back"),
+        "{}",
+        error.message
+    );
+}
