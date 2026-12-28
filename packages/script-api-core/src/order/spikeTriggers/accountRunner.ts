@@ -15,7 +15,7 @@ export const hasSpikeRulesFor = (rules: readonly unknown[], account: string, acc
     return key === accountKey || label === account;
   });
 
-type HostSpecificDeps = Omit<SpikeHostDeps, 'engine' | 'watch' | 'now' | 'wallNow' | 'onFailed'>;
+type HostSpecificDeps = Omit<SpikeHostDeps, 'engine' | 'provesFills' | 'watch' | 'now' | 'wallNow' | 'onFailed'>;
 
 export interface SpikeRunnerDeps {
   readonly exchange: Exchange;
@@ -118,6 +118,7 @@ export const runSpikeAccount = ({
       host = createSpikeHost({
         ...deps,
         engine,
+        provesFills: () => exchange.capabilities?.fillHistory !== false,
         watch,
         now: () => performance.now(),
         wallNow: () => Date.now(),

@@ -497,7 +497,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
             host.legacy_interest_observer = Some(observer.clone());
         }
     }
-    let capabilities = host.engine.capabilities();
+    let capabilities = crate::app_record::app_capabilities(host.engine.capabilities());
     let reports_unreadable_orders = host.engine.reports_unreadable_orders();
     let events = host.event_sender();
     let sockets = host.socket_health.cell();
@@ -656,7 +656,7 @@ impl AccountHandle {
         self.store_inputs.lock().unwrap().balance_info(info);
     }
 
-    /// The venue's engine capabilities, fixed at construction.
+    /// The venue's engine capabilities as apps are told them, fixed at construction.
     pub fn capabilities(&self) -> &safe_cex_engine::Capabilities {
         &self.capabilities
     }
@@ -1232,7 +1232,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         // Absolute values only: a one-off read leaves every stream baseline alone.
                         let frame = self
                             .host
-                            .turn(|host| host.engine.snapshot_frame((host.clock)()).to_vec());
+                            .turn(|host| crate::app_snapshot_frame(&mut host.engine, (host.clock)()));
                         if let Some(frame) = frame {
                             let frame = self.decorate_store_frame(frame, true);
                             let _ = reply.send(self.fit_snapshot(frame));
@@ -1285,7 +1285,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         self.flush();
         let snapshot = self
             .host
-            .turn(|host| host.engine.snapshot_frame((host.clock)()).to_vec());
+            .turn(|host| crate::app_snapshot_frame(&mut host.engine, (host.clock)()));
         let snapshot = snapshot.map(|frame| {
             let frame = self.decorate_store_frame(frame, true);
             Arc::<[u8]>::from(self.fit_snapshot(frame))

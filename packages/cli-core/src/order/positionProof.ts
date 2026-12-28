@@ -1,5 +1,6 @@
 import type { ExchangeLike, PositionList } from '../types';
 
+import { reduceOnlyMarket } from '@tealstreet/safe-cex/src/exchanges/base';
 import { hasFreshPositionsRead } from './enforcedRisk/ledger';
 
 /** When a read still out is given up: Bitget holds one for up to 5 s after a fill. */
@@ -28,6 +29,15 @@ export const readPositionsNow = async (exchange: ExchangeLike, waitMs = READ_LIM
   exchange.syncAccountState?.();
   return read;
 };
+
+/**
+ * A close on `symbol` must not be sized from this list: it is out of date, and the market takes no reduce-only order,
+ * so the close is a plain one. Past the position's size it opens the other side.
+ */
+export const closeNeedsRead = (exchange: ExchangeLike, symbol: string): boolean =>
+  positionsStale(exchange) &&
+  hasFreshPositionsRead(exchange) &&
+  !reduceOnlyMarket(exchange.store?.markets?.find((market) => market.symbol === symbol));
 
 /**
  * The positions the exchange has now, or undefined when nothing proves them: a store row can be missing for a moment,

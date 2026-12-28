@@ -177,7 +177,7 @@ fn each_order_in_one_answer_is_judged_on_its_own() {
 #[test]
 fn each_leg_of_a_bracket_answer_is_judged_on_its_own() {
     let bracket = json!({"symbol":"BTC-PERP","type":"limit","side":"buy","amount":3,
-        "price":90,"stopLoss":3,"takeProfit":120});
+        "price":90,"stopLoss":4,"takeProfit":120});
     for (take_profit, status, outcome) in [
         (json!("waitingForFill"), "applied", Value::Null),
         (json!({"error":"new words"}), "unknown", json!("unknown")),
@@ -197,7 +197,7 @@ fn each_leg_of_a_bracket_answer_is_judged_on_its_own() {
 #[test]
 fn one_error_for_the_whole_request_settles_a_bracket_but_not_separate_orders() {
     let bracket = json!({"symbol":"BTC-PERP","type":"limit","side":"buy","amount":3,
-        "price":90,"stopLoss":3,"takeProfit":120});
+        "price":90,"stopLoss":4,"takeProfit":120});
     let plain = json!({"symbol":"BTC-PERP","type":"limit","side":"buy","amount":3,"price":90});
     let lone = rows(&json!([{ "error": TOO_FAR }]));
 

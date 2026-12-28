@@ -507,6 +507,9 @@ const BybitSpotMetadata: ExchangeMetadata = {
   // Closed Positions tab, not a generic capability advertisement.
   supportsClosedPnLEndpoint: false,
   supportsOpeningTriggerOrders: false,
+  // Bybit's whole-position and trailing stops belong to a position, and Spot has none.
+  supportsInfinityStops: false,
+  supportsTrailingStopLoss: false,
   forbidCors: true,
   enabled: true,
   enabledInDev: true,
@@ -1664,6 +1667,8 @@ const HyperliquidSpotMetadata: ExchangeMetadata = {
   supportedCandleIntervals: hyperliquidCandleIntervals,
   supportsPublicOnly: true,
   exchangeName: 'hyperliquidspot' as ExchangeName,
+  // A size-0 stop is sent as `positionTpsl`, which Hyperliquid documents only for positions.
+  supportsInfinityStops: false,
   // Superseded by the `hyperliquid` connection's spot toggle. Kept enabled so
   // existing saved accounts keep loading; hidden from the picker so nobody
   // creates a new split account.
@@ -2021,6 +2026,8 @@ const KucoinSpotMetadata: ExchangeMetadata = {
   enabledInDev: true,
   enableInPreview: true,
   supportsTestnet: false,
+  // `closeOrder` closes a futures position; a Spot stop needs a size.
+  supportsInfinityStops: false,
   supportsTrailingStopLoss: false,
   supportedTPSLTriggerTypes: [OrderStopTriggerType.LastPrice],
   defaultTPTriggerType: OrderStopTriggerType.LastPrice,

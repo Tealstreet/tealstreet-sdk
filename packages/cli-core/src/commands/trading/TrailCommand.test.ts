@@ -87,6 +87,24 @@ describe('TrailCommand', () => {
     expect(placed(ex)).toMatchObject({ side: OrderSide.Buy, price: 72_000 });
   });
 
+  // Spot holds no short, so a full-position buy there would spend cash (TEAL-1255).
+  it('refuses a trailing buy on a spot market and still trails a spot sell', async () => {
+    const spot = (side: PositionSide) => {
+      const ex = makeExchange([pos({ side })], 'binance');
+      Object.assign(ex.store!.markets![0], { isSpot: true });
+      return ex;
+    };
+    const short = spot(PositionSide.Short);
+    const r = await cmd.execute(ctx(['trail', '20%'], short));
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/BTCUSDT is a spot market/);
+    expect(short.placeOrder).not.toHaveBeenCalled();
+
+    const long = spot(PositionSide.Long);
+    await cmd.execute(ctx(['trail', '20%'], long));
+    expect(placed(long)).toMatchObject({ side: OrderSide.Sell, reduceOnly: true });
+  });
+
   /**
    * Only bybit and woo implement placeTrailingStopLoss. Naming the venue beats
    * letting it reject an order for an endpoint it does not have.

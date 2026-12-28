@@ -541,6 +541,267 @@ fn an_order_is_admitted_through_the_op_and_under_auto_stop_loss_through_the_main
     assert_eq!(auto["ledger"]["sends"][0]["sendId"], "send-1");
 }
 
+/// Flat at a 60,000 market, an order of 5 with a typed stop, admitted with Auto SL on or off.
+fn admit_typed(auto: bool, side: &str, limit: Option<f64>, stop: f64) -> Value {
+    let mut order = json!({
+        "symbol": "BTCUSDT", "side": side, "type": "market", "amount": 5, "stopLoss": stop,
+    });
+    if let Some(price) = limit {
+        order["type"] = json!("limit");
+        order["price"] = json!(price);
+    }
+    let mut input = admit_input(order, vec![]);
+    input["trade"]["positions"] = json!([]);
+    if auto {
+        return serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap())
+            .unwrap();
+    }
+    input["settings"]["settings"]["autoStopLoss"] = json!(false);
+    ok("cliAdmitOrder", input)
+}
+
+const WRONG_SIDE_STOP: &str = "Not sent. Your stop loss is on the wrong side of the entry price, so it doesn't protect this trade.";
+
+/// Auto SL reads a typed stop as the order's own; with it off the stop is a plan the trade does not have yet.
+fn wrong_side_text(auto: bool) -> &'static str {
+    if auto {
+        WRONG_SIDE_STOP
+    } else {
+        "Not sent. The trade has no stop loss."
+    }
+}
+
+#[test]
+fn a_typed_stop_beside_a_position_auto_stop_loss_has_not_stopped_yet_keeps_its_own_words() {
+    let admit = |stops: Vec<Value>, stop: f64| -> Value {
+        let mut input = admit_input(
+            json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.01, "stopLoss": stop }),
+            stops,
+        );
+        input["trade"]["positions"] = json!([position(0.01)]);
+        serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap()
+    };
+    let waiting = admit(vec![], 59_000.0);
+    assert_eq!(waiting["kind"], "refused", "{waiting}");
+    assert_eq!(
+        waiting["message"],
+        "Not sent. Auto stop loss hasn’t placed this trade’s stop yet. Try again once it’s placed."
+    );
+    let wrong = admit(vec![own_stop("own", 59_800.0, 0.0)], 61_000.0);
+    assert_eq!(wrong["kind"], "refused", "{wrong}");
+    assert_eq!(wrong["message"], WRONG_SIDE_STOP);
+}
+
+#[test]
+fn a_typed_stop_on_the_wrong_side_of_the_market_is_refused_alike_with_auto_stop_loss_on_and_off() {
+    for auto in [true, false] {
+        for (side, stops) in [
+            ("buy", [60_000.0, 61_000.0, 65_000.0]),
+            ("sell", [60_000.0, 59_000.0, 55_000.0]),
+        ] {
+            for stop in stops {
+                let refused = admit_typed(auto, side, None, stop);
+                assert_eq!(
+                    refused["kind"], "refused",
+                    "{auto} {side} {stop}: {refused}"
+                );
+                assert_eq!(
+                    refused["message"],
+                    wrong_side_text(auto),
+                    "{auto} {side} {stop}"
+                );
+                assert_ne!(refused["reserved"], true, "{refused}");
+            }
+        }
+        // the crossing limits fill at the market, so the market decides there too
+        for (side, limit, stop) in [("buy", 62_000.0, 61_000.0), ("sell", 58_000.0, 59_000.0)] {
+            let refused = admit_typed(auto, side, Some(limit), stop);
+            assert_eq!(refused["kind"], "refused", "{auto} {side}: {refused}");
+            assert_eq!(refused["message"], wrong_side_text(auto), "{auto} {side}");
+        }
+        for (side, stop) in [("buy", 59_000.0), ("sell", 61_000.0)] {
+            let sized = admit_typed(auto, side, None, stop);
+            assert_eq!(sized["kind"], "admitted", "{auto} {side}: {sized}");
+            assert_eq!(sized["stopLoss"].as_f64(), Some(stop), "{sized}");
+        }
+        assert_eq!(
+            admit_typed(auto, "buy", None, 59_000.0)["amount"].as_f64(),
+            Some(0.446)
+        );
+    }
+}
+
+#[test]
+fn a_stop_entrys_planned_stop_is_judged_where_it_fills() {
+    let decide = |auto: bool, side: &str, trigger: f64, limit: Option<f64>, stop: f64| {
+        let mut input = json!({
+            "book": {
+                "ctx": { "market": market(), "balanceInQuote": true },
+                "policy": { "kind": "enforced", "maxLoss": { "kind": "amount", "value": 100 }, "bufferBps": 5 },
+                "adjustedBalance": 10_000, "positions": [], "positionsLoaded": true, "orders": [], "hooks": {},
+                "referencePrice": 60_000.0, "lotStep": 0.001, "farthestBrackets": {}, "reduceOnlyMarket": true,
+                "attachedStopOnResting": true,
+            },
+            "mode": "cap",
+            "candidate": { "side": side, "legs": [{
+                "price": limit.unwrap_or(trigger), "nativeSize": 0.01,
+                "marketFilled": limit.is_none(), "trigger": trigger,
+            }] },
+        });
+        if auto {
+            input["candidate"]["attachedStop"] = json!(stop);
+        } else {
+            let held = if side == "buy" { "long" } else { "short" };
+            input["book"]["plannedStops"] = json!({ held: stop });
+        }
+        ok("enforceOpeningRisk", input)
+    };
+    for (trigger, limit, stop, sent) in [
+        (65_000.0, None, 61_000.0, true),
+        (65_000.0, None, 65_000.0, false),
+        (65_000.0, Some(65_500.0), 65_200.0, false),
+        (65_000.0, Some(64_000.0), 63_000.0, true),
+        (59_500.0, None, 60_000.0, false),
+    ] {
+        for side in ["buy", "sell"] {
+            let at = |price: f64| {
+                if side == "buy" {
+                    price
+                } else {
+                    120_000.0 - price
+                }
+            };
+            let on = decide(true, side, at(trigger), limit.map(at), at(stop));
+            assert_eq!(on["send"], sent, "{side} {trigger} {stop}: {on}");
+            let off = decide(false, side, at(trigger), limit.map(at), at(stop));
+            if sent {
+                assert_eq!(off, on, "{side} {trigger} {stop}");
+            } else {
+                assert_eq!(off["send"], false, "{side} {trigger} {stop}: {off}");
+                assert_eq!(on["decision"]["reason"], "ownStopWrongSide", "{on}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_order_that_fills_past_its_own_stop_is_refused_beside_an_open_position_too() {
+    let admit = |auto: bool, open: bool, price: f64, stop: Option<f64>| {
+        let mut order = json!({
+            "symbol": "BTCUSDT", "side": "buy", "type": "limit", "amount": 0.01, "price": price,
+        });
+        if let Some(stop) = stop {
+            order["stopLoss"] = json!(stop);
+        }
+        let stops = if open {
+            vec![own_stop("own", 59_800.0, 0.0)]
+        } else {
+            vec![]
+        };
+        let mut input = admit_input(order, stops);
+        input["trade"]["positions"] = if open {
+            json!([position(0.01)])
+        } else {
+            json!([])
+        };
+        if auto {
+            return serde_json::from_str::<Value>(
+                &maintainer().admit_order(&input.to_string()).unwrap(),
+            )
+            .unwrap();
+        }
+        input["settings"]["settings"]["autoStopLoss"] = json!(false);
+        ok("cliAdmitOrder", input)
+    };
+    for open in [true, false] {
+        for auto in [true, false] {
+            for stop in [58_000.0, 59_000.0, 61_000.0] {
+                let refused = admit(auto, open, 58_000.0, Some(stop));
+                assert_eq!(
+                    refused["kind"], "refused",
+                    "{open} {auto} {stop}: {refused}"
+                );
+                if auto {
+                    assert_eq!(refused["message"], WRONG_SIDE_STOP, "{open} {stop}");
+                }
+            }
+        }
+        let sent = admit(true, open, 58_000.0, Some(57_000.0));
+        assert_eq!(sent["kind"], "admitted", "{open}: {sent}");
+        assert_eq!(sent["stopLoss"].as_f64(), Some(57_000.0), "{sent}");
+    }
+    let plain = admit(true, true, 59_900.0, None);
+    assert_eq!(plain["kind"], "admitted", "{plain}");
+}
+
+/// TEAL-1038: under auto stop loss too, an entry whose stop the venue's engine refuses is refused here, unreserved.
+#[test]
+fn an_entry_whose_stop_the_venue_refuses_is_refused_unreserved() {
+    let admit = |venue: &str, order: Value, maximum: f64| -> Value {
+        let mut input = admit_input(order, vec![]);
+        input["exchangeName"] = json!(venue);
+        input["trade"]["exchangeName"] = json!(venue);
+        input["trade"]["positions"] = json!([]);
+        input["trade"]["maximumAmount"] = json!(maximum);
+        let answer: Value =
+            serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap();
+        if answer["kind"] == "refused" {
+            assert_eq!(answer["ledger"]["sends"], json!([]), "{venue} {answer}");
+        }
+        answer
+    };
+    let market = json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.2 });
+    let limit = json!({
+        "symbol": "BTCUSDT", "side": "buy", "type": "limit", "amount": 0.2, "price": 59_900.0, "stopLoss": 59_000.0,
+    });
+    let mut bare_limit = limit.clone();
+    bare_limit.as_object_mut().unwrap().remove("stopLoss");
+    for venue in [
+        "cryptocom",
+        "derive",
+        "txflow",
+        "polymarket",
+        "coinbase",
+        "kraken",
+    ] {
+        let refused = admit(venue, market.clone(), 0.0);
+        assert_eq!(
+            refused["message"].as_str(),
+            Some(crate::cli_gate::messages::market_stop_unsupported().as_str()),
+            "{venue} {refused}"
+        );
+        // Kraken takes the stop on a limit entry; the others refuse it even as the trader's own
+        let resting = admit(venue, limit.clone(), 0.0);
+        let expected = if venue == "kraken" {
+            "admitted"
+        } else {
+            "refused"
+        };
+        assert_eq!(resting["kind"], expected, "{venue} {resting}");
+        if venue == "kraken" {
+            continue;
+        }
+        // the venue's reason, not Auto SL's: a market order or turning Auto SL off would be refused too
+        for refused in [resting, admit(venue, bare_limit.clone(), 0.0)] {
+            assert_eq!(
+                refused["message"],
+                "Not sent. This venue can't attach a stop loss to a resting order of this type.",
+                "{venue} {refused}"
+            );
+        }
+    }
+    assert_eq!(admit("okx", market.clone(), 0.1)["kind"], "admitted");
+    assert_eq!(admit("apexomni", market.clone(), 0.2)["kind"], "admitted");
+    let large = admit("apexomni", market, 0.1);
+    assert!(
+        large["message"]
+            .as_str()
+            .unwrap()
+            .contains("market order larger than 0.1,"),
+        "{large}"
+    );
+}
+
 /// A percentage max loss, and no balance read for the coin the market is margined in (TEAL-1136).
 fn unread_balance_input(order: Value) -> Value {
     let mut input = admit_input(order, vec![own_stop("own", 59_800.0, 0.0)]);

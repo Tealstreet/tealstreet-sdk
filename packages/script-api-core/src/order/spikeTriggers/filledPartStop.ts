@@ -26,7 +26,7 @@ export type StoppedEntry = {
 };
 
 export type FilledPartStopDeps = {
-  readonly orders: Pick<SpikeOrders, 'stop' | 'cancel' | 'describeError'>;
+  readonly orders: Pick<SpikeOrders, 'stop' | 'cancel' | 'describeError' | 'trackWrites'>;
   readonly text: SpikeText;
   /** What the entry's own fills prove, its `size` when whole; undefined when they cannot be read. */
   readonly readFilled: () => Promise<number | undefined>;
@@ -88,14 +88,19 @@ export const createFilledPartStop = (
     covered = filled;
   };
 
+  const tracked =
+    <Args extends unknown[], T>(run: (...args: Args) => Promise<T>) =>
+    (...args: Args): Promise<T> =>
+      deps.orders.trackWrites ? deps.orders.trackWrites(() => run(...args)) : run(...args);
+
   return {
-    cover,
+    cover: tracked(cover),
     covered: () => covered,
     /**
      * Covers all that filled, reading again until nothing more did. An answer means the entry must not be cancelled:
      * what filled (undefined when unread) and why its stop is missing.
      */
-    coverBeforeCancel: async (): Promise<{ readonly filled?: number; readonly reason: string } | undefined> => {
+    coverBeforeCancel: tracked(async (): Promise<{ readonly filled?: number; readonly reason: string } | undefined> => {
       const startedAt = Date.now();
       for (;;) {
         const filled = await deps.readFilled();
@@ -119,15 +124,15 @@ export const createFilledPartStop = (
             ),
           };
       }
-    },
+    }),
     /** The entry filled whole: the separate stops go once its own stop shows. */
-    dropOnceWhole: async (): Promise<void> => {
+    dropOnceWhole: tracked(async (): Promise<void> => {
       if (ids.length === 0) return;
       const contractSize = market()?.contractSize || 1;
       const ownStop = () => openStops().some((row) => !ids.includes(row.id) && row.amount * contractSize >= whole);
       if (!(await showsWithin(ownStop))) return;
       const rows = openStops().filter((row) => ids.includes(row.id));
       if (rows.length > 0) await deps.orders.cancel(rows).catch(() => undefined);
-    },
+    }),
   };
 };

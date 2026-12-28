@@ -4,6 +4,7 @@ mod account_wire;
 pub mod drb;
 pub mod drb_auth;
 mod drb_linkage;
+mod fresh_read;
 mod history;
 #[cfg(test)]
 #[path = "../tests/support/hosted_parity.rs"]
@@ -77,6 +78,7 @@ pub struct Coinbase {
     pub(crate) read_disabled: bool,
     rest: rest::Rest,
     pub(crate) account: account::Account,
+    pub(crate) reads: fresh_read::Reads,
     pub(crate) trading: trading::Trading,
     pub(crate) trading_drb: trading_drb::Trading,
     pub(crate) history: history::History,
@@ -134,6 +136,7 @@ impl Coinbase {
             read_disabled: false,
             rest: rest::Rest::default(),
             account: account::Account::new(),
+            reads: fresh_read::Reads::default(),
             trading: trading::Trading::default(),
             trading_drb: trading_drb::Trading::default(),
             history: history::History::default(),
@@ -282,13 +285,13 @@ impl Venue for Coinbase {
         _command: safe_cex_engine::CommandId,
         action: safe_cex_engine::VenueAction,
     ) {
-        if matches!(action, safe_cex_engine::VenueAction::CancelAccountOrders) {
-            self.drb_cancel_account(cx);
-        } else {
-            cx.refuse_command(
+        match action {
+            safe_cex_engine::VenueAction::CancelAccountOrders => self.drb_cancel_account(cx),
+            safe_cex_engine::VenueAction::ReadPositions => self.read_positions(cx),
+            _ => cx.refuse_command(
                 safe_cex_engine::request_context::Operation::Read,
                 "This action is not supported on Coinbase",
-            );
+            ),
         }
     }
     fn on_http_preparation_failed(
@@ -317,9 +320,10 @@ impl Venue for Coinbase {
     }
     fn read_root_retired(
         &mut self,
-        _: safe_cex_engine::request_context::Owner,
+        owner: safe_cex_engine::request_context::Owner,
         pending: Vec<Pending>,
     ) {
+        self.reads.retired(owner);
         self.drb_private_retired(pending);
     }
     fn guard_order_mutations(&self) -> bool {
@@ -373,6 +377,7 @@ impl Venue for Coinbase {
             account: safe_cex_engine::AccountLookup::AfterLoad,
             leverage_query: safe_cex_engine::LeverageQuery::OnRead,
             nuke_account_cancel: self.drb_authenticated(),
+            fresh_positions: !self.options.spot_only,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
