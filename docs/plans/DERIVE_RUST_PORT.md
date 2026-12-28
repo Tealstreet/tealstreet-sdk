@@ -393,20 +393,21 @@ gaps COSIGNED waits on.
   - a stamp more than 60 s from the device clock;
   - an expiry past 120 days or already passed;
   - a nonce off the stamp;
-  - an unknown field.
+  - an unknown or duplicate field.
 
   The module is fixed to the trade module, so no statement can sign a transfer or a
   withdrawal.
-- **Remote signer.** `Family::Derive` binds the address at setup. It forwards a login
-  (one signature) or an order (action and login) and returns `[sha256, address, signatures]`.
-  The venue checks that each signature recovers to the bound address over its own digest.
+- **Remote signer.** `Family::Derive` (native) and the TS `remoteSignerProvider` bind the
+  address at setup. Each forwards a login (one signature) or an order (action and login) and
+  returns `[sha256, address, signatures]`; an order's receipt carries its nonce as decimal
+  text. The venue's login and order steps both check that the hash is their own statement's
+  and that each signature recovers over their own digest; the order step also checks the
+  bound address. `rust.derive-hosted-provider.wasm.test.ts` drives a keyless engine through
+  the TS provider to the device's WASM, against local custody.
 - **Server.** `remoteSigning` is enabled, so DELEGATED is available on the server. The
   account identity is the session key's address under the owner wallet and subaccount. A
   DELEGATED init's session key address must be the sealed secret's own address. This settles
   TEAL-503: a second session key for the same wallet is a separate account.
-- **SDK RemoteSigner.** The TypeScript remote-signer adapter has no Derive family yet, so beta
-  admission refuses a private Derive account with a `remoteSigner` callback
-  (`remoteSignerPending` in `betaVenues.ts`) until it does (TEAL-492).
 - **COSIGNED stays excluded** in the proof catalog until a live Hosted test passes with a
   funded account. NX keeps Derive LOCAL (`AWAITING_LIVE_TEST`) until then.
 
