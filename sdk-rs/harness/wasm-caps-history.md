@@ -7,14 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-28 — #4759 merged with master `5b3024dc21`: combined ceiling
+## 2026-12-28 — #4671 raises the combined ceiling after #4728
 
-#4759 and master (#4728) each raised the combined cap since base, so the cap is the sum of both raises:
-master + PR - base. Every family cap merged without conflict. CI's measurement on the merged head supersedes this if it differs.
+The expected size adds two CI figures; it is not a measurement of the merge. Master `5b3024dc21` has the same tree as
+#4728's `8a4919ee67`, measured at [23019195](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52190372287/job/161397472338) B.
+SDK #4671 (TEAL-1205) adds 7,250 B: `c28a214c1a` at [23007758](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52186786397/job/161387315119) B
+over its master `ca78efd16e` at [23000508](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180861878/job/161360870922) B.
+The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
 
-| module | cap base | cap PR | cap master | cap after |
-| --- | ---: | ---: | ---: | ---: |
-| combined | 23003136 | 23055360 | 23023616 | 23075840 |
+| module | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 23026445 | 23023616 | 23036928 |
 
 ## 2026-12-27 — #4728 raises the combined ceiling
 
@@ -24,29 +27,6 @@ SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is ru
 | module | PR B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | [23012403](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52175441413/job/161342068858) | 23003136 | 23023616 |
-
-## 2026-12-27 — #4759 raises the Backpack and Bybit and Paradex ceilings
-
-Hyperliquid's protect-the-filled-part fix CI measured `8d54171dcf` at the sizes below. Each cap is rule 17 on that: plus the
-10240 B reserve, rounded up to a KiB.
-
-| module | PR B | cap before | cap after |
-| --- | ---: | ---: | ---: |
-| backpack | [2469440](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180402178/job/161357227586) | 2468864 | 2480128 |
-| bybit | [3062376](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180402178/job/161357227533) | 3061760 | 3073024 |
-| paradex | [2673815](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180402178/job/161357227546) | 2672640 | 2684928 |
-
-## 2026-12-27 — #4759 merged with master `7a11a9ab5a`: ceilings
-
-#4759 and master (#4715, #4789, #4790) each raised the combined and Bitunix caps since base `af9d20b7ee`, so each cap is
-the sum of both raises: master + PR - base. Hyperliquid was raised by #4759 only. Every other family is master's. CI's
-measurement on the merged head supersedes these if it differs.
-
-| module | cap base | cap PR | cap master | cap after |
-| --- | ---: | ---: | ---: | ---: |
-| bitunix | 2381824 | 2393088 | 2393088 | 2404352 |
-| combined | 22942720 | 22994944 | 23003136 | 23055360 |
-| hyperliquid | 2727936 | 2762752 | 2727936 | 2762752 |
 
 ## 2026-12-27 — combined ceiling for #4789 from CI's measurement on master
 
@@ -108,45 +88,6 @@ After merging master into #4361 (3eba0edc), CI measured the combined wasm at 229
 | module | PR B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | [22932278](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52125268304/job/161179992294) | 22929408 | 22942720 |
-
-## 2026-12-27 — #4759 combined ceiling from CI's measurement
-
-After merging master `04994f2c93`, CI measured `719f20e7a6` 107 B over the projected cap below. The cap is rule 17 on
-CI's number: plus the 10240 B reserve, rounded up to a KiB. Hyperliquid stays within its cap.
-
-| module | PR B | cap before | cap after |
-| --- | ---: | ---: | ---: |
-| combined | [22947947](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52125568220/job/161181016444) | 22947840 | 22959104 |
-
-## 2026-12-27 — #4759 merged with master: ceilings
-
-Merging master `04994f2c93` into #4759 (base `d7da982aae`). Each cap is max(master, PR, master + PR - base). Families not
-listed are master's. CI's measurement on the merged head supersedes these if it differs.
-
-| module | cap base | cap PR | cap master | cap after |
-| --- | ---: | ---: | ---: | ---: |
-| hyperliquid | 2727936 | 2762752 | 2727936 | 2762752 |
-| combined | 20278272 | 20319232 | 22906880 | 22947840 |
-
-## 2026-12-27 — #4759 merged with master: ceilings
-
-Merging master `fc71f36e73` into #4759 (base `1df925b677`). Each cap is max(master, PR, master + PR - base). Families not
-listed are master's. CI's measurement on the merged head supersedes these if it differs.
-
-| module | cap base | cap PR | cap master | cap after |
-| --- | ---: | ---: | ---: | ---: |
-| hyperliquid | 2727936 | 2762752 | 2727936 | 2762752 |
-| combined | 20242432 | 20283392 | 20278272 | 20319232 |
-
-## 2026-12-27 — #4759 raises the Hyperliquid and combined ceilings
-
-Giving a partly filled entry's filled part its own stop before the entry is cancelled (TEAL-1267). CI measured
-`7ca3d4826c` at the sizes below. Each cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
-
-| module | PR B | cap before | cap after |
-| --- | ---: | ---: | ---: |
-| hyperliquid | [2752492](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52106061507/job/161118905479) | 2727936 | 2762752 |
-| combined | [20272489](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52106061507/job/161118905194) | 20242432 | 20283392 |
 
 ## 2026-12-27 — #4355 merged with master `fc71f36e73`: combined ceiling
 
@@ -6566,15 +6507,3 @@ Combined is master's 20,278,272 B plus this PR's own raise of 22,528 B. The expe
 | --- | ---: | ---: | ---: | ---: |
 | okx | 2476133 | 2465792 | 2487296 | 11163 |
 | combined | 20274242 | 20278272 | 20300800 | 26558 |
-
-## 2026-12-27 — #4759 Bitunix after its master merge
-
-The filled-part stop grows the bitunix family. CI measured it at
-[2382141](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52134284279/job/161208761672) B on merge commit
-`2a03822d8e`, which is 317 B over the old cap. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. The combined
-module measured [22979584](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52134284279/job/161208761232) B in the
-same run, inside its cap, so the combined cap is unchanged.
-
-| module | measured B | cap before | cap after | reserve B |
-| --- | ---: | ---: | ---: | ---: |
-| bitunix | 2382141 | 2381824 | 2393088 | 10947 |

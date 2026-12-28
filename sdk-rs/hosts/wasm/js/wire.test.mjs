@@ -1224,11 +1224,18 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
   assert.equal(bitunix.positionHistory, 'bitunix');
   assert.equal(bitunix.closedPositionFormat, 'bitunix');
   assert.equal(capabilities(0, 8 << 20).positionHistory, 'bybitLifecycles');
-  assert.throws(() => capabilities(0, 9 << 20), /unknown capability positionHistory/);
-  assert.throws(() => capabilities(0, 5 << 24), /unknown capability closedPositionFormat/);
-  assert.throws(() => capabilities(0, 3 << 28), /unknown capability fillHistoryTime/);
-  assert.throws(() => capabilities(0, 4 << 8), /unknown capability leverageQuery/);
-  assert.throws(() => capabilities(0, 9), /unknown capability account/);
+  // An unknown history reader leaves the rest of the record readable.
+  const newer = capabilities(1 << 15, (9 << 20) | (5 << 24) | (2 << 28) | 2);
+  assert.deepEqual(newer, capabilities(1 << 15, (2 << 28) | 2));
+  assert.equal(newer.positionHistory, 'unsupported');
+  assert.equal(newer.closedPositionFormat, 'unsupported');
+  assert.equal(capabilities(0, 9 << 20).positionHistory, 'unsupported');
+  assert.equal(capabilities(0, 15 << 24).closedPositionFormat, 'unsupported');
+  // Every other unknown value could change sizes, times or order rules.
+  for (const [name, word] of [
+    ['account', 3], ['cancelAll', 3 << 4], ['leverageQuery', 4 << 8], ['maxLeverage', 4 << 12],
+    ['quantityUnits', 5 << 16], ['fillHistoryTime', 3 << 28],
+  ]) assert.throws(() => capabilities(0, word | (9 << 20)), new RegExp(`unknown capability ${name}$`));
   assert.equal(numericFrame([]).capabilities(), undefined);
 });
 
