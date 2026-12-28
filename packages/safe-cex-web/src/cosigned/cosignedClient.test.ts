@@ -830,7 +830,8 @@ describe('reconnecting', () => {
 
     it.each([
       ['a read', 'fetchHistoricalOrders', undefined],
-      ['one that changes something', 'stopAccountAlgos', 'unknown'],
+      ['one that changes something', 'cancelOrders', 'unknown'],
+      ['one whose answer follows the account', 'stopAccountAlgos', 'unknown'],
     ])('fails when the connection drops: %s', async (_, method, outcome) => {
       await call(method);
       latest().close(1006);
@@ -1596,6 +1597,34 @@ describe('an access token about to run out', () => {
     expect(done).toHaveBeenCalledOnce();
     unbroken();
   });
+
+  it.each(['nuke', 'nukePositions', 'nukeOrders', 'stopAccountAlgos'])(
+    'gives %s the answer that comes on the new connection, once, and never sends it again',
+    async (method) => {
+      const done = vi.fn();
+      current.exchange.on('callMethod:done', done);
+      for (const requestId of ['one', 'two']) engine.emitter.emit('callMethod', { requestId, method, args: [] });
+      const fresh = await dialed();
+      await pass(8_000, old);
+      fresh.receive('session', { resumeId: 'r2', resumeProof: 'p2' });
+      frame(fresh);
+      expect(old.readyState).toBe(FakeSocket.CLOSED);
+      expect(done).not.toHaveBeenCalled();
+      const { instanceId } = old.of('init')[0];
+      const data = { requestId: 'one', success: true, result: { stoppedChasers: 1, stoppedTwaps: 0 } };
+      fresh.receive('msg', { op: 'callMethod:done', accountName: 'Main', instanceId, data });
+      expect(done).toHaveBeenCalledExactlyOnceWith(data);
+      expect(fresh.of('msg').filter(({ op }: any) => op === 'callMethod')).toEqual([]);
+      unbroken();
+      // The new connection owes the other answer now, so its own end still fails that one.
+      fresh.close(1006);
+      expect(done).toHaveBeenCalledTimes(2);
+      expect(done.mock.calls[1][0]).toMatchObject({
+        requestId: 'two',
+        result: { code: 'CONNECTION_LOST', outcome: 'unknown' },
+      });
+    },
+  );
 
   it('sends a held command on the old connection when that one stays', async () => {
     await dialed();

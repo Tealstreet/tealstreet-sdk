@@ -2,11 +2,14 @@
  * Calls the server has been sent and not yet answered. An answer comes back only on the connection that
  * carried the call: the server drops the ones it still owes when that socket ends (`Session::close` in
  * `sdk-rs/hosts/server`), also when another takes the session over. The caller is then told at once.
+ * Except a nuke (`FOLLOW_ACCOUNT`), which the server answers on whichever connection holds the account.
  */
 import { WORKER_WRITE_METHODS } from '@tealstreet/safe-cex/src/exchanges/base';
 
 /** Calls whose answer comes back on the connection they were sent on. */
 const ANSWERED_OPS: ReadonlySet<string> = new Set(['callMethod', 'updatePositions']);
+/** `Plan::Nuke` in the server's `methods.rs`: `Account::notify` sends the answer to the current holder. */
+const FOLLOW_ACCOUNT: ReadonlySet<string> = new Set(['nuke', 'nukePositions', 'nukeOrders', 'stopAccountAlgos']);
 const LOOKUP = 'findOrderByClientOrderId';
 /** A bot waits for this one with an order whose fate it does not know. */
 const LOOKUP_ANSWER_MS = 30_000;
@@ -54,11 +57,14 @@ export function createUnansweredCalls<Connection>() {
       const now = performance.now();
       return [...calls.values()].some(({ sentAt }) => now - sentAt < ms);
     },
-    /** Every connection but `current` is gone, and with it the answers it owed. */
+    /** Every connection but `current` is gone, and with it the answers it owed. `current` holds its accounts. */
     connectionReplaced(current?: Connection): void {
-      for (const [id, call] of [...calls])
-        if (call.connection !== current)
-          fail(id, call, 'the connection to the exchange server was replaced', 'CONNECTION_LOST');
+      for (const [id, call] of [...calls]) {
+        if (call.connection === current) continue;
+        if (current !== undefined && call.op === 'callMethod' && FOLLOW_ACCOUNT.has(call.method))
+          call.connection = current;
+        else fail(id, call, 'the connection to the exchange server was replaced', 'CONNECTION_LOST');
+      }
     },
     /** Call often: a lookup has a time limit of its own, on a connection that works. */
     checkLimits(): void {
