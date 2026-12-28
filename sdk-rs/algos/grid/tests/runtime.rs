@@ -1603,6 +1603,42 @@ async fn a_shutdown_ends_in_one_window_when_a_cancel_is_not_answered() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_drained_grid_says_what_it_still_waits_for_and_can_be_resumed() {
+    run(async {
+        let grid = resting().await;
+        let levels = grid.level_prices();
+        assert_eq!(grid.factory.resting().len(), levels.len());
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Lose]);
+        grid.factory.pause_all(StopReason::OwnerMoved);
+        let job = grid.factory.jobs().remove(0);
+        assert_eq!((job.paused, job.settling), (true, true));
+        wait(20_000).await;
+        status(&grid, "paused", "ownerMoved");
+        assert!(!grid.factory.jobs()[0].settling);
+        assert!(grid.factory.resting().is_empty());
+        grid.op("grid:resume", json!({"id": "g"})).unwrap();
+        wait(3_000).await;
+        assert_eq!(grid.level_prices(), levels);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frozen_grid_is_shown_paused_and_sends_nothing() {
+    run(async {
+        let grid = resting().await;
+        let (levels, writes) = (grid.level_prices(), grid.sim.writes.borrow().len());
+        grid.factory.freeze(StopReason::OwnerMoved);
+        wait(5_000).await;
+        status(&grid, "paused", "ownerMoved");
+        assert_eq!(grid.level_prices(), levels);
+        assert_eq!(grid.sim.writes.borrow().len(), writes);
+        assert!(grid.op("grid:resume", json!({"id": "g"})).is_err());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_restored_grid_is_paused_and_runs_on_when_resumed() {
     run(async {
         let grid = resting().await;

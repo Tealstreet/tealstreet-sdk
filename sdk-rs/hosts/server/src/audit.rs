@@ -951,6 +951,34 @@ mod tests {
     }
 
     #[test]
+    fn a_grid_op_keeps_its_terms_and_never_its_saved_copy() {
+        let start = algo_op(
+            "grid:start",
+            r#"{"id":"g","symbol":"BTC","side":"long","lower":1,"upper":2,"levels":5,"size":3,"maxLoss":4,"plan":{"stopPrice":0.5}}"#,
+        );
+        assert_eq!(
+            Value::Object(start),
+            json!({"op":"grid:start","id":"g","symbol":"BTC","side":"long","lower":1,"upper":2,"levels":5,"size":3,"maxLoss":4})
+        );
+        let update = algo_op(
+            "grid:update",
+            r#"{"id":"g","range":{"side":"long","lower":6,"maxLoss":7}}"#,
+        );
+        assert_eq!(
+            (&update["lower"], &update["maxLoss"]),
+            (&json!(6), &json!(7))
+        );
+        let restore = algo_op(
+            "grid:state",
+            r#"[{"id":"g","symbol":"BTC","status":"paused","saved":{"levels":["secret"]}}]"#,
+        );
+        assert_eq!(
+            restore["grids"],
+            json!([{"id":"g","symbol":"BTC","status":"paused"}])
+        );
+    }
+
+    #[test]
     fn a_twap_state_restore_lists_each_restored_twap() {
         let state = r#"[{"id":"twap-1","options":{"accountName":"bear5","activeMarket":{"symbol":"BTCUSDT"},"size":0.3,"duration":30,"ordersCount":10,"side":"buy"},"state":{}}]"#;
         let fields = algo_op("twap:state", state);

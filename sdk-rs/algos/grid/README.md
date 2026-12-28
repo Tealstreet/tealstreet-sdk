@@ -103,6 +103,8 @@ restored grid is always paused and trusts none of it: every order is read again,
 rests is cancelled, and a position it cannot account for shows `positionMismatch`. The saved
 copy comes from the client, so a changed one is refused (`Saved::is_sound`), and only client IDs
 with the grid's marker are accepted. `stop_for_nuke` ends the grids and names what may rest.
+`pause_all` is a shutdown that can be resumed, for a drain. `freeze` only marks the grids paused
+and sends nothing, for a server that may no longer trade for the account.
 
 `grid:plan` places nothing. Its answer is a `grid:plan` event with the same `requestId` and
 either `plan` or `error`.

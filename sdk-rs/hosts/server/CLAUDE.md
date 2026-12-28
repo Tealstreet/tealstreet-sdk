@@ -723,9 +723,31 @@ a governed chase start is refused; expiry, intent age, drain, mode and fence are
 once TEAL-835 sizes them instead. Contract:
 `docs/plans/callers/teal-837-farthest-bracket-fold.md`.
 
+## Grids
+
+`src/algo_grids.rs` hosts `safe-cex-algo-grid` (contract: `STRATEGY_BOTS_PHASE0_CONTRACT_v1.md`
+in tealstreet-next, sections 8 to 10). What is easy to break:
+
+- **A grid never ends by itself, so nothing may wait for one.** A drain pauses every grid within
+  `RECOUNT_EVERY`, and a paused one with no order out is not a running job. Only the user resumes.
+- **Grids run only while the server signs.** An account can go back to its browser's signature in
+  place, so `Running::server_signs` is asked each time and `page_signs` is not enough.
+- **The store's leverage is a guess until the venue is asked**: Hyperliquid seeds one. `grid:plan`
+  reads it first, and a start without that read is refused. A restored grid is read within a minute;
+  until then it runs but does not re-anchor.
+- **A fence sends nothing**, not even cancels: the next owner may be trading already. Every other
+  stop cancels the levels in the same 8 s window as the chases and TWAPs.
+- **Clients restore from the last `activeGrids` frame**, so it is flushed before the engine ends.
+  `Grids::publish` also runs on the recount, since a grid can pause with no feed change.
+- **Each pause has its own notification key.** A grid can pause many times under one id.
+- **DELEGATED sessions refuse every `grid:*` op** until the typed v1 actions exist (step 5).
+
+Not modelled: Hyperliquid's margin tiers for very large positions. Maintenance is taken as half the
+initial margin at the market's highest leverage.
+
 ## Algo outcome notices
 
-`warning`, `chaser:complete` and `twap:complete` reach every live tab/device
+`warning`, `chaser:complete`, `twap:complete` and `grid:complete` reach every live tab/device
 holding the account, as algo errors do, not only the signing socket: a
 non-signing tab that missed an algo's end reported it as lost. Both ends are
 kept as unheard, replayed with `replayed: true`, and survive a dispose like

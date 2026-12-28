@@ -144,8 +144,9 @@ Retention emits for DELEGATED residents only:
   stopped by drain/SIGTERM. The gateway treats it as a diagnostic: it logs it
   and never stores, pushes or replays it (Sam, 2026-11-21: notifications to end
   users are not telemetry; never push server-lifecycle events that are not
-  user-specific). An ordinary roll waits for the user's chases and TWAPs, so it
-  stops only idle residents; what a drain cuts short is reported per algo below.
+  user-specific). An ordinary roll waits for the user's chases and TWAPs and
+  pauses their grids, so it stops only idle residents; what a drain cuts short,
+  each paused grid included, is reported per algo below.
   The drain waits for delivery beside the engine shutdown, bounded to 3 seconds
   in all: first for each algo host to queue its `algo.stopped` events, then for
   the hub to ack everything the outbox holds.

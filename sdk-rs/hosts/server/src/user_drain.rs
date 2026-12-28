@@ -1410,6 +1410,37 @@ mod tests {
     }
 
     #[test]
+    fn a_drain_waits_for_a_grid_until_it_is_paused_and_its_orders_have_ended() {
+        let users = Users::default();
+        let running = tracked(&users, "u");
+        let grid = |paused, settling| {
+            vec![safe_cex_algo_grid::factory::GridJob {
+                id: "g".into(),
+                symbol: "BTC".into(),
+                side: safe_cex_algo_grid::GridSide::Long,
+                paused,
+                settling,
+            }]
+        };
+        users.start("u", DEFAULT_CAP_MS);
+        running.refresh_grids(grid(false, false));
+        let status = users.status("u");
+        assert_eq!(
+            status["runningJobs"],
+            json!([{"accountName":"acct","kind":"grid","id":"g"}])
+        );
+        running.refresh_grids(grid(true, true));
+        let status = users.status("u");
+        assert_eq!(
+            (&status["runningJobs"], &status["pendingStarts"]),
+            (&json!([]), &json!(1))
+        );
+        assert_eq!(status["released"], false);
+        running.refresh_grids(grid(true, false));
+        assert_eq!(users.status("u")["released"], true);
+    }
+
+    #[test]
     fn admission_and_release_are_one_fence_including_pending_exec_handoffs() {
         let users = Arc::new(Users::default());
         let running = tracked(&users, "u");

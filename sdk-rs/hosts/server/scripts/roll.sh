@@ -65,11 +65,11 @@ admin() {
 }
 
 if ((now)); then
-  log "break-glass: stopping every chase and TWAP, then moving every socket"
+  log "break-glass: stopping every chase, TWAP and grid, then moving every socket"
   admin '/admin/drain?now=1' 60
 else
   admin /admin/drain 10
-  log "waiting up to ${ceiling}s for chases and TWAPs to end"
+  log "waiting up to ${ceiling}s for chases and TWAPs to end; grids are paused, not waited for"
   deadline=$((SECONDS + ceiling))
   while :; do
     body=$(health_body) || fail "GET /health: no answer"
