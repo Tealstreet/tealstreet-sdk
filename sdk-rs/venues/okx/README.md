@@ -201,19 +201,23 @@ This crate opens every position as cross, but a position opened in OKX's own app
 A stop sent as cross for it is refused with `51023` ("Position doesn't exist"), so the position had
 no stop (TEALSTREET-NEXT-FHT). Stop loss, take profit, trailing stop and reduce-only orders therefore
 take `tdMode` from the open position on the side they close (`closing_mode`). With no such position,
-and for every opening order, it stays `cross`. A new entry's own TP/SL legs stay cross with it.
+and for every opening order, it stays `cross`. A new entry's own TP/SL legs stay cross with it, and so
+does a trigger order, even one asked for as reduce-only (TEAL-1232).
 
 A standalone TP/SL refused with `51023` is counted. The second one repeats the request, since OKX may
 not have had the position yet; after that every other one names the other margin mode, so a caller that
 keeps retrying never sends the same refused request for good. The count starts over when OKX takes a
-TP/SL for the position, and when its margin mode, entry price or size changes. An inverse position's size
-is read from `notional`, because its `contracts` follow the mark price. Each refusal still reaches the caller.
+TP/SL for the position, and when its side, margin mode, entry price or size changes. Size is OKX's own
+contract count, because an inverse row's `contracts` follow the mark price. Each refusal still reaches the caller.
 
 Only TP/SL orders look for the other mode. A trailing stop and an ordinary close always name the mode the
 position shows, and every trailing stop is sent `reduceOnly`: without it, one-way mode could open a
 position when it triggers.
 
-Known limit: the store keeps one row per symbol and side, so where OKX holds a cross and an isolated
+The TypeScript reference (`packages/safe-cex/src/__tests__/reference/okx/okx.exchange.ts`) still sends every
+order as `cross`. This crate differs from it on purpose; do not restore that parity.
+
+Known limit (TEAL-1317): the store keeps one row per symbol and side, so where OKX holds a cross and an isolated
 position on the same side, only the last one reported is shown and closed.
 
 ## Native write refusal diagnostics

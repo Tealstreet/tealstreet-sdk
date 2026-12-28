@@ -2902,10 +2902,11 @@ impl Okx {
                     pos.abs() * mark * m.contract_size.unwrap_or(1.0)
                 },
                 leverage,
-                margin_type: Some(if p.mgn_mode == "cross" {
-                    MarginType::Cross
-                } else {
+                // It decides a closing order's `tdMode`, so a row that names no mode stays cross.
+                margin_type: Some(if p.mgn_mode == "isolated" {
                     MarginType::Isolated
+                } else {
+                    MarginType::Cross
                 }),
                 position_mode: Some(if cx.store.hedged() {
                     PositionMode::Hedged

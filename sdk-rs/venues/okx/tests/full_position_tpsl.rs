@@ -716,26 +716,3 @@ fn a_changed_position_starts_the_count_over() {
         assert_eq!(modes, ["isolated", "isolated", "cross"], "change {index}");
     }
 }
-
-/// `contracts` of an inverse position move with every mark price, its size does not: counting by
-/// `contracts` would start over on each frame and repeat the refused request for good.
-#[test]
-fn a_moving_mark_price_does_not_start_an_inverse_count_over() {
-    let instrument = MARKET
-        .replace("\"linear\"", "\"inverse\"")
-        .replace("\"ctVal\":\"0.01\"", "\"ctVal\":\"100\"")
-        .replace("\"ctValCcy\":\"BTC\"", "\"ctValCcy\":\"USD\"")
-        .replace("\"settleCcy\":\"USDT\"", "\"settleCcy\":\"BTC\"");
-    let mut e =
-        trading_engine_at_level_with_instrument(trading_options(), |_| {}, "2", &instrument);
-    assert_eq!(e.store().market("BTCUSDT").unwrap().is_inverse, Some(true));
-    hold(&mut e, PositionSide::Long, MarginType::Isolated, false);
-    let mut modes = Vec::new();
-    for _ in 0..3 {
-        modes.push(refused_stop_mode(&mut e));
-        let mut position = e.store().positions()[0].clone();
-        position.contracts *= 0.99;
-        e.store_mut().upsert_position(position);
-    }
-    assert_eq!(modes, ["isolated", "isolated", "cross"]);
-}

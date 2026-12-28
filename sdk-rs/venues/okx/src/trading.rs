@@ -275,25 +275,31 @@ struct UnmatchedStop {
 /// What makes a position the same one for `UnmatchedStop`.
 #[derive(PartialEq)]
 struct Held {
+    side: PositionSide,
     margin_type: Option<MarginType>,
     entry_price: f64,
-    size: f64,
+    /// OKX's own contract count: an inverse row's `contracts` follow the mark price.
+    native_size: Option<f64>,
 }
 impl Held {
     fn of(cx: &Cx<'_, Pending>, position: &Position) -> Self {
-        // An inverse position's `contracts` follow the mark price; its notional is the native size.
-        let inverse = cx
-            .store
-            .market(&position.symbol)
-            .is_some_and(|m| m.is_inverse == Some(true));
         Self {
+            side: position.side,
             margin_type: position.margin_type,
             entry_price: position.entry_price,
-            size: if inverse {
-                position.notional
-            } else {
-                position.contracts
-            },
+            native_size: cx.store.market(&position.symbol).and_then(|market| {
+                num::native_position_size(
+                    &num::NativeSizeInputs {
+                        contracts: Some(position.contracts),
+                        notional: Some(position.notional),
+                        contracts_native: None,
+                    },
+                    &num::NativeSizeMarket {
+                        contract_size: market.contract_size,
+                        is_inverse: market.is_inverse,
+                    },
+                )
+            }),
         }
     }
 }
@@ -1479,7 +1485,8 @@ impl Okx {
             .map(|(o, leg, link)| {
                 let mut payload = self.order_payload(cx, &o, o.amount)?;
                 payload.role = leg.then(|| algo_role(&payload));
-                // A leg closes its own entry, which is always cross, whatever is held beside it.
+                // A leg closes its own entry, never the position held beside it. An opening entry is
+                // cross; a reduce-only entry's leg has nothing of its own to close.
                 if leg && !self.is_spot() {
                     payload.td_mode = "cross";
                 }
