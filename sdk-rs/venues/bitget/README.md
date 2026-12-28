@@ -104,8 +104,8 @@ so an entry amend preserves its TP/SL before the next REST refresh.
 
 Trading uses sequenced jobs for orders, brackets, conditional stops and account
 settings. Native amendments send a fresh `newClientOid`; cancellation retains
-the original native `loss_plan` or `pos_loss` identity. Ambiguous writes halt the remaining writes of that action and are
-never retried. This is the recorded stop-after-UNKNOWN parity exception
+the original native `loss_plan` or `pos_loss` identity. Ambiguous writes are never retried and halt the
+remaining writes of that action, except the legs behind a placed stop (TEAL-1297). This is the recorded stop-after-UNKNOWN parity exception
 (Sean/daxx, 2026-11-08): legacy TS can continue after an unproven acknowledgement.
 Venue-authored terminal write failures retain acknowledged IDs and say
 `We couldn’t confirm this change. Check your open orders before trying again.`.
@@ -320,9 +320,15 @@ entry in a refused Classic batch is taken out of the stop's size.
 
 So an entry that fills at once is covered. An entry that rests is only reported: the user is told how
 much has no stop, or that none was placed when the second send does not land either. Those notices use
-`order.partially_filled`, the warning code that both page and hosted accounts show. A refused stop does
-not hold back the closing orders after it. Classic uses the same rules; its refusal of a too-large stop
-has not been measured.
+`order.partially_filled`, the warning code that both page and hosted accounts show. Classic uses the
+same rules; its refusal of a too-large stop has not been measured.
+
+From the first stop on, every leg stands alone. A stop, take profit or resting close that is refused or
+gets no clear answer holds back nothing behind it, and is itself never sent again. The result reports
+each failure in the order it was sent, as "not placed" or "sent but not confirmed", and names any leg
+that was not sent. Going on after an unknown answer uses the engine's bounded lease
+(`plan_independent_placements`), taken before the stop goes out, for up to 39 legs behind it. Entries
+still stop at an unknown answer.
 
 ### A stop for an entry that may rest (TEAL-1297)
 

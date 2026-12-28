@@ -2158,7 +2158,29 @@ fn retained_whole_position_cancels_keep_their_plan_and_client_identity_before_pr
 enum StopReply {
     Refused(&'static str),
     Unproven,
+    ServerError,
     Lost,
+}
+impl StopReply {
+    fn answer(&self, h: &mut Harness, request: safe_cex_engine::RequestId) {
+        match self {
+            Self::Refused(code) => h.reply(
+                request,
+                400,
+                &json!({"code":code,"msg":"Insufficient available quantity in position","data":null}).to_string(),
+            ),
+            Self::Unproven => h.reply(
+                request,
+                200,
+                r#"{"code":"40725","msg":"service return an error","data":null}"#,
+            ),
+            Self::ServerError => h.reply(request, 503, "unavailable"),
+            Self::Lost => h.event(Event::HttpFailed {
+                request,
+                error: "connection reset",
+            }),
+        }
+    }
 }
 const TOO_LARGE: StopReply = StopReply::Refused("25225");
 
@@ -2169,6 +2191,8 @@ struct StopRun {
     side: PositionSide,
     contracts: f64,
     stop_replies: Vec<StopReply>,
+    /// Answers to the plain orders sent after a stop.
+    rest_replies: Vec<StopReply>,
     refuse_first_batch: bool,
 }
 struct StopResult {
@@ -2187,6 +2211,7 @@ impl StopRun {
             side: PositionSide::Long,
             contracts: 1.0,
             stop_replies: vec![],
+            rest_replies: vec![],
             refuse_first_batch: false,
         }
     }
@@ -2250,6 +2275,7 @@ impl StopRun {
         place(&mut h, orders);
         let reads = self.reads();
         let mut replies = self.stop_replies.into_iter();
+        let mut rest_replies = self.rest_replies.into_iter();
         let mut refuse_batch = self.refuse_first_batch;
         let (mut sent, mut stop_clients, mut bodies) = (vec![], vec![], vec![]);
         for _ in 0..40 {
@@ -2264,20 +2290,7 @@ impl StopRun {
                     sent.push(size.as_str().unwrap_or("whole").to_owned());
                     stop_clients.push(body["clientOid"].as_str().unwrap().to_owned());
                     match replies.next() {
-                        Some(StopReply::Refused(code)) => h.reply(
-                            request.id,
-                            400,
-                            &json!({"code":code,"msg":"Insufficient available quantity in position","data":null}).to_string(),
-                        ),
-                        Some(StopReply::Unproven) => h.reply(
-                            request.id,
-                            200,
-                            r#"{"code":"40725","msg":"service return an error","data":null}"#,
-                        ),
-                        Some(StopReply::Lost) => h.event(Event::HttpFailed {
-                            request: request.id,
-                            error: "connection reset",
-                        }),
+                        Some(reply) => reply.answer(&mut h, request.id),
                         None => h.reply(
                             request.id,
                             200,
@@ -2297,6 +2310,12 @@ impl StopRun {
                     })
                     .collect();
                 sent.push(format!("orders {}", sizes.join(",")));
+                if !stop_clients.is_empty()
+                    && let Some(reply) = rest_replies.next()
+                {
+                    reply.answer(&mut h, request.id);
+                    continue;
+                }
                 if std::mem::take(&mut refuse_batch) {
                     h.reply(
                         request.id,
@@ -2337,6 +2356,10 @@ impl StopRun {
     }
 }
 impl StopResult {
+    fn error(&self) -> &safe_cex_engine::VenueError {
+        assert_eq!(self.h.done.len(), 1, "{:?}", self.sent);
+        &self.h.failures[0]
+    }
     fn is_ok(&self) -> bool {
         assert_eq!(self.h.done.len(), 1, "{:?}", self.sent);
         self.h.done[0].1.is_ok()
@@ -2361,6 +2384,9 @@ fn resting_target(amount: f64) -> Value {
 }
 fn stop_of(amount: f64) -> Value {
     json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":amount,"price":80})
+}
+fn target_of(amount: f64) -> Value {
+    json!({"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":amount,"price":120})
 }
 const COVERS_ONE: &str = "Your BTCUSDT stop loss covers 1 BTC. The other 0.4 BTC has no stop loss. Check your position and add one if you need it.";
 
@@ -2476,15 +2502,135 @@ fn a_full_stop_goes_out_before_the_targets_that_rest() {
     }
 }
 
+/// Whatever Bitget answers to the stop, everything behind it is sent once and the stop never again.
 #[test]
-fn a_refused_stop_does_not_hold_back_the_targets_that_rest() {
+fn a_failed_stop_does_not_hold_back_the_legs_behind_it() {
+    use safe_cex_engine::Outcome;
+    for is_uta in [false, true] {
+        for (name, reply, result, outcome) in [
+            ("refused", TOO_LARGE, "not placed", None),
+            (
+                "unproven",
+                StopReply::Unproven,
+                "sent but not confirmed",
+                Some(Outcome::Unknown),
+            ),
+            (
+                "server error",
+                StopReply::ServerError,
+                "sent but not confirmed",
+                Some(Outcome::Unknown),
+            ),
+            (
+                "lost",
+                StopReply::Lost,
+                "sent but not confirmed",
+                Some(Outcome::Unknown),
+            ),
+        ] {
+            let run = StopRun {
+                stop_replies: vec![reply],
+                ..StopRun::new(is_uta)
+            }
+            .send(vec![
+                resting_target(0.2),
+                resting_target(0.3),
+                stop_of(1.0),
+                target_of(1.0),
+            ]);
+            let name = format!("{name}, uta={is_uta}");
+            let targets: &[&str] = if is_uta {
+                &["orders 0.2", "orders 0.3"]
+            } else {
+                &["orders 0.2,0.3"]
+            };
+            assert_eq!(run.sent[..2], ["1", "1"], "{name}");
+            assert_eq!(run.sent[2..], *targets, "{name}");
+            let error = run.error();
+            assert_eq!(error.outcome, outcome, "{name}: {error:?}");
+            let expected = format!("BTCUSDT stop loss at 80 {result}: ");
+            assert!(error.message.starts_with(&expected), "{name}: {error:?}");
+            assert!(!error.message.contains("not sent"), "{name}: {error:?}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_stop_and_a_refused_target_are_both_reported_in_order() {
+    for is_uta in [false, true] {
+        let run = StopRun {
+            stop_replies: vec![TOO_LARGE],
+            rest_replies: vec![StopReply::Refused("43012")],
+            ..StopRun::new(is_uta)
+        }
+        .send(vec![resting_target(0.4), stop_of(1.0)]);
+        assert_eq!(run.sent, ["1", "orders 0.4"], "uta={is_uta}");
+        let error = run.error();
+        let stop = error.message.find("BTCUSDT stop loss at 80 not placed: ");
+        let target = (error.message).find("BTCUSDT sell limit order at 110 not placed: ");
+        assert_eq!(stop, Some(0), "uta={is_uta}: {error:?}");
+        assert!(target.is_some(), "uta={is_uta}: {error:?}");
+    }
+}
+
+/// A refused entry still ends a unified batch; the stop behind it is named.
+#[test]
+fn a_stop_that_is_never_sent_is_named() {
+    let mut h = uta();
+    place(&mut h, vec![market_order("buy", 0.4), stop_of(1.4)]);
+    let entry = h.take("/place-order");
+    h.reply(
+        entry.id,
+        400,
+        r#"{"code":"43012","msg":"Insufficient balance","data":null}"#,
+    );
+    let error = &h.failures[0];
+    assert!(
+        error.message.contains("not sent: BTCUSDT stop loss at 80"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_take_profit_follows_the_same_rules() {
     for is_uta in [false, true] {
         let run = StopRun {
             stop_replies: vec![TOO_LARGE],
             ..StopRun::new(is_uta)
         }
-        .send(vec![resting_target(0.4), stop_of(1.0)]);
+        .send(vec![market_order("buy", 0.4), target_of(1.4)]);
+        assert_eq!(run.sent, ["orders 0.4", "1.4", "1"], "uta={is_uta}");
+        assert!(run.is_ok(), "uta={is_uta}: {:?}", run.h.done);
+        assert_eq!(
+            run.warnings(),
+            [COVERS_ONE.replace("stop loss", "take profit")]
+        );
+
+        let run = StopRun {
+            stop_replies: vec![TOO_LARGE],
+            ..StopRun::new(is_uta)
+        }
+        .send(vec![target_of(1.0), resting_target(0.4)]);
         assert_eq!(run.sent, ["1", "orders 0.4"], "uta={is_uta}");
+        let error = run.error();
+        assert!(
+            (error.message).starts_with("BTCUSDT take profit at 120 not placed: "),
+            "uta={is_uta}: {error:?}"
+        );
+    }
+}
+
+/// With under one lot of position there is no smaller size to send.
+#[test]
+fn a_position_under_one_lot_earns_no_smaller_stop() {
+    for is_uta in [false, true] {
+        let run = StopRun {
+            contracts: 0.00001,
+            stop_replies: vec![TOO_LARGE],
+            ..StopRun::new(is_uta)
+        }
+        .send(vec![market_order("buy", 0.4), stop_of(0.4)]);
+        assert_eq!(run.sent, ["orders 0.4", "0.4"], "uta={is_uta}");
         assert!(!run.is_ok(), "uta={is_uta}");
     }
 }

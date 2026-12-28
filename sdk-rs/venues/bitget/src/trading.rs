@@ -308,8 +308,10 @@ struct Job {
     fallback: Option<VecDeque<Planned>>,
     rollback: Option<Planned>,
     error: Option<VenueError>,
-    /// A Classic batch refusal TS continues past, retained for reporting.
-    batch_error: Option<VenueError>,
+    /// Failures this job went on past, in order, reported together when it ends.
+    failures: Vec<VenueError>,
+    /// The entries are done: each stop and resting close still queued stands alone.
+    past_entries: bool,
     /// A stop Bitget refused, until its smaller second send is accepted: symbol and size.
     gap: Option<(String, StopCover)>,
     /// Stops whose own ID no write carries, because their entry holds them whole (TEAL-1297).
@@ -513,6 +515,10 @@ impl Part {
         self.side != stop && !self.reducing
     }
 }
+
+/// The most legs behind a stop that may go on after an unknown answer: the engine allows 120
+/// sends, and a leg may take three (a re-signed attempt, a smaller stop).
+const INDEPENDENT_LEGS: usize = 39;
 
 /// A closing order that rests is sent after the stop on its side: Bitget takes it off what a
 /// later stop may cover, but leaves an earlier stop at its full size.
@@ -1065,7 +1071,8 @@ impl BitgetFutures {
             fallback: None,
             rollback: None,
             error: None,
-            batch_error: None,
+            failures: vec![],
+            past_entries: false,
             gap: None,
             unused_stop_ids: vec![],
             ids: vec![],
@@ -1294,6 +1301,7 @@ impl BitgetFutures {
                         match cx.continue_serial_plan(&plan, slot, context, next) {
                             Ok(slot) => slot,
                             Err(reason) => {
+                                job.calls.push_front(outgoing.call);
                                 let error = VenueError::new(reason.venue_error().message);
                                 return self.end(cx, job, current, error);
                             }
@@ -1341,7 +1349,7 @@ impl BitgetFutures {
 
     /// Queues one Plan call, applying native optimistic status after admission.
     #[inline(never)]
-    fn issue(&mut self, cx: &mut Cx<'_, Pending>, job: Job, slot: Slot, outgoing: Outgoing) {
+    fn issue(&mut self, cx: &mut Cx<'_, Pending>, mut job: Job, slot: Slot, outgoing: Outgoing) {
         let Outgoing {
             call,
             method,
@@ -1349,6 +1357,13 @@ impl BitgetFutures {
             body,
         } = outgoing;
         let plan = job.plan.clone().expect("admitted Plan");
+        if matches!(job.intent, Command::PlaceOrders { .. }) && call.is_stop_place() {
+            job.past_entries = true;
+            // Without it, an unknown answer to this stop leaves the rest unsent, and `end` names it.
+            if (1..=INDEPENDENT_LEGS).contains(&job.calls.len()) {
+                let _ = cx.plan_independent_placements(&plan, 120, 120_000);
+            }
+        }
         let context = if narrowable(&job.intent, call.intent()) {
             cx.plan_leg_context_with_intent(&plan, &slot, call.intent())
         } else {
@@ -1462,6 +1477,13 @@ impl BitgetFutures {
         mut error: VenueError,
     ) {
         self.note_gap(cx, job.gap.take(), error.outcome == Some(Outcome::Unknown));
+        if !job.failures.is_empty() {
+            error = job.take_failures(Some(error)).expect("a kept failure");
+        }
+        if let Some(unsent) = job.unsent_legs() {
+            error.message = safe_cex_engine::error::join_note(&error.message, &unsent);
+            error.presents = true;
+        }
         // A rollback that cannot finish, whatever stops it, keeps the original
         // refusal and the protection note.
         if job.error.is_some() {
@@ -1570,8 +1592,13 @@ impl BitgetFutures {
         mut job: Job,
         current: Option<(&Slot, &Context)>,
     ) {
-        if let Some(error) = job.error.take().or_else(|| job.batch_error.take()) {
-            return self.end(cx, job, current, error);
+        if let Some(error) = job.error.take().or_else(|| job.take_failures(None)) {
+            let is_unknown = error.outcome == Some(Outcome::Unknown);
+            self.end(cx, job, current, error);
+            if is_unknown {
+                self.refresh_orders(cx, false);
+            }
+            return;
         }
         if !job.stayed.is_empty() {
             let refused = job.cancel_refused;
@@ -2071,7 +2098,7 @@ impl BitgetFutures {
                 let (calls, below_lot) = self.place_calls(cx, orders)?;
                 job.unused_stop_ids = unused_stop_ids(orders, &calls);
                 job.calls = calls.into();
-                job.batch_error = below_lot;
+                job.failures = below_lot.into_iter().collect();
             }
             Command::CancelOrders { ids, .. } => {
                 let named: Vec<_> = ids.iter().map(String::as_str).collect();
@@ -3063,6 +3090,34 @@ impl BitgetFutures {
             )
         };
         cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, message);
+    }
+
+    /// The legs behind a failed stop or resting close do not depend on it: the failure is kept
+    /// and reported once they are sent. The failed leg itself is never sent again.
+    fn keep_failure(&self, cx: &mut Cx<'_, Pending>, job: &mut Job, error: VenueError) {
+        let gap = job.gap.take();
+        self.note_gap(cx, gap, error.outcome == Some(Outcome::Unknown));
+        job.failures.push(error);
+    }
+
+    /// The engine's bound on the remaining legs ran out: say what was not sent.
+    pub(crate) fn placement_expired(
+        &mut self,
+        owner: safe_cex_engine::request_context::Owner,
+        mut error: VenueError,
+    ) -> VenueError {
+        let Some(job) = (self.trading.active.as_mut())
+            .filter(|job| job.plan.as_ref().is_some_and(|plan| plan.owner() == owner))
+        else {
+            return error;
+        };
+        error.message = "Bitget did not answer in time".into();
+        error = job.take_failures(Some(error)).expect("the expiry itself");
+        if let Some(unsent) = job.unsent_legs() {
+            error.message = safe_cex_engine::error::join_note(&error.message, &unsent);
+        }
+        error.presents = true;
+        error
     }
 
     fn stop_words(
@@ -5017,18 +5072,12 @@ impl BitgetFutures {
                     return self.drive(cx, job, At::Data(&request.slot, &request.context));
                 }
             }
-            // The closing orders that wait for a stop do not depend on it. Its refusal is kept
-            // and reported once they are sent.
-            if explicit_rejection
-                && matches!(job.intent, Command::PlaceOrders { .. })
-                && request.call.is_stop_place()
-                && job.calls.iter().any(Planned::is_plain_place)
-            {
-                let gap = job.gap.take();
-                self.note_gap(cx, gap, false);
-                job.calls.retain(Planned::is_plain_place);
-                job.batch_error.get_or_insert(error);
-                return self.drive(cx, job, At::Data(&request.slot, &request.context));
+            if job.past_entries && request.call.is_place() {
+                error = request.call.named_failure(&job.intent, error);
+                if !job.calls.is_empty() {
+                    self.keep_failure(cx, &mut job, error);
+                    return self.drive(cx, job, At::Data(&request.slot, &request.context));
+                }
             }
             if explicit_rejection
                 && request.call.is_place()
@@ -5052,7 +5101,7 @@ impl BitgetFutures {
                         .is_none_or(|data| data.failure_list.is_empty())
                 })
             {
-                job.batch_error.get_or_insert(error);
+                job.failures.push(error);
                 let refused = request.call.payload.order_list.as_deref();
                 let hedged = cx.store.hedged();
                 for call in &mut job.calls {
@@ -5844,6 +5893,13 @@ impl BitgetFutures {
         {
             self.check_unknown_cancels(cx, orders);
         }
+        if job.past_entries && request.call.is_place() {
+            error = request.call.named_failure(&job.intent, error);
+            if !job.calls.is_empty() {
+                self.keep_failure(cx, &mut job, error);
+                return self.drive(cx, job, At::Data(&request.slot, &request.context));
+            }
+        }
         let _ = cx.finish_plan_failed_call(&plan, &request.slot, &request.context);
         self.end(cx, job, None, error);
         if released {
@@ -6367,11 +6423,58 @@ impl Planned {
     }
 
     fn is_stop_place(&self) -> bool {
-        matches!(self.path, paths::PLACE_TPSL | paths::UTA_STRATEGY)
+        self.is_place()
+            && matches!(
+                self.path,
+                paths::PLACE_TPSL | paths::PLACE_TRAILING | paths::UTA_STRATEGY
+            )
     }
 
-    fn is_plain_place(&self) -> bool {
-        matches!(self.path, paths::BATCH_PLACE | paths::UTA_PLACE)
+    /// The orders this places, as a user would name them.
+    fn leg_names(&self) -> Vec<String> {
+        let payload = &self.payload;
+        let symbol = payload.symbol.as_deref().unwrap_or_default();
+        let at =
+            |price: Option<&String>| price.map_or_else(String::new, |price| format!(" at {price}"));
+        if self.is_stop_place() {
+            let plan = payload.plan_type.as_deref().unwrap_or_default();
+            let kind = if payload.trailing_stop_params.is_some() || plan == "track_plan" {
+                "trailing stop"
+            } else if payload.take_profit.is_some() || matches!(plan, "profit_plan" | "pos_profit")
+            {
+                "take profit"
+            } else {
+                "stop loss"
+            };
+            let price = (payload.trigger_price.as_ref())
+                .or(payload.take_profit.as_ref())
+                .or(payload.stop_loss.as_ref());
+            return vec![format!("{symbol} {kind}{}", at(price))];
+        }
+        let rows = payload.order_list.as_deref();
+        rows.unwrap_or(std::slice::from_ref(payload))
+            .iter()
+            .map(|row| {
+                let side = row.side.unwrap_or_default();
+                let kind = row.order_type.unwrap_or_default();
+                format!("{symbol} {side} {kind} order{}", at(row.price.as_ref()))
+            })
+            .collect()
+    }
+
+    /// Names the failed leg when the command placed more than this one order.
+    fn named_failure(&self, intent: &Command, mut error: VenueError) -> VenueError {
+        if matches!(intent, Command::PlaceOrders { orders, .. } if orders.len() > 1) {
+            let result = if error.outcome == Some(Outcome::Unknown) {
+                "sent but not confirmed"
+            } else {
+                "not placed"
+            };
+            let legs = self.leg_names().join_with(", ");
+            error.message = format!("{legs} {result}: {}", error.message);
+            error.presents = true;
+        }
+        error
     }
 
     /// Takes orders Bitget refused out of the size of a stop still to be sent with them.
@@ -6854,6 +6957,36 @@ pub(crate) fn trade_reconciliation(
 }
 
 impl Job {
+    /// Every kept failure, then `last`, as one error. One unknown leg makes the result unknown.
+    fn take_failures(&mut self, last: Option<VenueError>) -> Option<VenueError> {
+        let mut failures = std::mem::take(&mut self.failures).into_iter().chain(last);
+        let mut all = failures.next()?;
+        for error in failures {
+            all.message = safe_cex_engine::error::join_note(&all.message, &error.message);
+            all.presents = true;
+            if error.outcome == Some(Outcome::Unknown) {
+                all.outcome = error.outcome;
+                all.kind = error.kind;
+            }
+        }
+        Some(all)
+    }
+
+    /// Names the orders of a batch with a stop that this job ends without sending.
+    fn unsent_legs(&self) -> Option<String> {
+        if self.plan.is_none()
+            || !matches!(self.intent, Command::PlaceOrders { .. })
+            || !(self.past_entries || self.calls.iter().any(Planned::is_stop_place))
+        {
+            return None;
+        }
+        let legs: Vec<_> = (self.calls.iter())
+            .filter(|call| call.is_place())
+            .flat_map(Planned::leg_names)
+            .collect();
+        (!legs.is_empty()).then(|| format!("not sent: {}", legs.join_with(", ")))
+    }
+
     /// Legs that cannot go alone hold back nothing else; with nothing else, it refuses.
     fn keep_legs(&mut self, stayed: Vec<String>) -> Result<(), String> {
         if self.calls.is_empty() && !stayed.is_empty() {

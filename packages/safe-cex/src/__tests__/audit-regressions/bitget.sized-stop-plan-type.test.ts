@@ -360,10 +360,16 @@ describe.each(['classic', 'uta'] as const)('Bitget %s stop placed together with 
   const warned = (covered: number, missing: number) =>
     `Your TRXUSDT stop loss covers ${covered} TRX. The other ${missing} TRX has no stop loss. Check your position and add one if you need it.`;
 
-  type Options = { position?: any; mode?: PositionMode; stopReplies?: any[]; entryReply?: any };
+  type Options = {
+    position?: any;
+    mode?: PositionMode;
+    stopReplies?: any[];
+    entryReply?: any;
+    restingReply?: any;
+  };
   /** Sends `orders`; `sent` lists every request in order: a stop's size, or "orders" with their sizes. */
   const place = async (orders: any[], contracts: number, options: Options = {}) => {
-    const { position = {}, mode = PositionMode.OneWay, stopReplies = [], entryReply } = options;
+    const { position = {}, mode = PositionMode.OneWay, stopReplies = [], entryReply, restingReply } = options;
     const exchange = buildExchange();
     vi.spyOn(exchange as any, 'ensureAccountTypeDetected').mockResolvedValue(undefined);
     vi.spyOn(exchange as any, 'usesUtaRouting', 'get').mockReturnValue(isUta);
@@ -383,6 +389,7 @@ describe.each(['classic', 'uta'] as const)('Bitget %s stop placed together with 
         const rows = body.orderList ?? [body];
         sent.push(`orders ${rows.map((row: any) => row.size ?? row.qty).join(',')}`);
         if (entryReply && sent.length === 1) return entryReply;
+        if (restingReply && stops.length > 0) return restingReply;
         const successList = rows.map((_: any, index: number) => ({ orderId: `order-${sent.length}-${index}` }));
         return { data: { code: '00000', data: { orderId: successList[0].orderId, successList, failureList: [] } } };
       }
@@ -431,10 +438,37 @@ describe.each(['classic', 'uta'] as const)('Bitget %s stop placed together with 
     expect(run.warnings).toEqual([]);
   });
 
-  it('still sends the resting targets when the stop is refused, and reports the refusal', async () => {
-    const run = await place([target(40), { ...stop, amount: 100 }], 100, { stopReplies: [refusal] });
+  it.each([
+    ['refused', refusal, 'Insufficient available quantity'],
+    ['not confirmed', unproven, 'timeout'],
+    ['lost', new Error('connection reset'), 'connection reset'],
+  ])('still sends the resting targets once when the stop is %s, and reports it', async (_name, reply, message) => {
+    const run = await place([target(40), { ...stop, amount: 100 }], 100, { stopReplies: [reply] });
 
     expect(run.sent).toEqual(['100', 'orders 40']);
+    expect(run.error?.message).toContain(message);
+  });
+
+  it('reports a refused stop first, then a refused resting target', async () => {
+    const run = await place([target(40), { ...stop, amount: 100 }], 100, {
+      stopReplies: [refusal],
+      restingReply: { data: { code: '43012', msg: 'Insufficient balance' } },
+    });
+
+    expect(run.sent).toEqual(['100', 'orders 40']);
+    // A bare Classic batch refusal is not an error in this reference, so only the stop is reported.
+    expect(run.error?.message).toBe(
+      isUta
+        ? 'TRXUSDT stop loss at 0.33509 not placed: Insufficient available quantity in position; TRXUSDT sell limit order at 0.4 not placed: Insufficient balance'
+        : 'Insufficient available quantity in position',
+    );
+  });
+
+  it('still sends the take profit behind a refused stop', async () => {
+    const profit = { ...stop, type: OrderType.TakeProfit, amount: 100, price: 0.4 };
+    const run = await place([{ ...stop, amount: 100 }, profit], 100, { stopReplies: [refusal] });
+
+    expect(run.sent).toEqual(['100', '100']);
     expect(run.error?.message).toContain('Insufficient available quantity');
   });
 
