@@ -2554,6 +2554,7 @@ fn command_id(command: &mut Command) -> Option<&mut u32> {
         | Command::FetchAccountGreeks { command, .. }
         | Command::PlaceOrders { command, .. }
         | Command::CancelOrders { command, .. }
+        | Command::CancelOrdersWithoutStop { command, .. }
         | Command::CancelOrdersWithSymbols { command, .. }
         | Command::CancelVisibleOrder { command, .. }
         | Command::AmendOrder { command, .. }
@@ -5016,6 +5017,48 @@ mod tests {
                     assert_eq!(handle.disposal_cause(), Some(expected), "{mode}");
                     assert_eq!(later.disposal_cause(), Some(expected), "{mode}");
                 }
+            })
+            .await;
+    }
+
+    /// TEAL-1307: older apps read only `Bybit` (3), in the frames an account sends and in its capabilities.
+    #[cfg(feature = "venues")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bybit_account_names_the_history_reader_older_apps_know() {
+        struct Account;
+        impl safe_cex_venues::Visit for Account {
+            type Output = AccountHandle;
+            fn visit<V: Venue + 'static>(
+                self,
+                engine: safe_cex_engine::Engine<V>,
+            ) -> AccountHandle {
+                let host = Host::new(engine, NoTransport);
+                spawn_account(host, ServerConfig::default()).unwrap().0
+            }
+        }
+        let history = |frame: &[u8]| {
+            let mut sections = safe_cex_engine::wire::sections(frame);
+            let (_, record) = sections
+                .find(|(kind, _)| *kind == safe_cex_engine::wire::section::CAPABILITIES)
+                .unwrap();
+            u32::from_le_bytes(record[4..8].try_into().unwrap()) >> 20 & 0xf
+        };
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let options = serde_json::from_str(r#"{ "publicDataOnly": true }"#).unwrap();
+                let entropy = safe_cex_engine::test_support::seeded_entropy(17);
+                let built = safe_cex_venues::build("bybit", options, Some(entropy), Account);
+                let handle = built.unwrap_or_else(|error| panic!("{}", error.message));
+                let named = safe_cex_engine::PositionHistory::Bybit;
+                assert_eq!(handle.capabilities().position_history, named);
+                assert_eq!(history(&handle.snapshot_frame().await.unwrap()), 3);
+                let mut link = handle.join(5, false).await.unwrap();
+                let joined = loop {
+                    if let Some(Outgoing::Frame(frame)) = link.outgoing.recv().await {
+                        break frame;
+                    }
+                };
+                assert_eq!(history(&joined), 3);
             })
             .await;
     }

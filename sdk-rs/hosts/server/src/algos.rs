@@ -1066,7 +1066,9 @@ struct GuardedActionPort {
 /// an order that can only reduce a position does not, until that position is confirmed closed.
 fn cancel_removes_risk(store: &AlgoStore, command: &Command, reduces: Option<&str>) -> bool {
     let ids: Vec<&str> = match command {
-        Command::CancelOrders { ids, .. } => ids.iter().map(String::as_str).collect(),
+        Command::CancelOrders { ids, .. } | Command::CancelOrdersWithoutStop { ids, .. } => {
+            ids.iter().map(String::as_str).collect()
+        }
         Command::CancelOrdersWithSymbols { orders, .. } => {
             orders.iter().map(|order| order.id.as_str()).collect()
         }

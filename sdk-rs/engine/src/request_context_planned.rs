@@ -1191,7 +1191,7 @@ impl<P> Cx<'_, P> {
     ) -> Result<Context, Error> {
         let leg = self
             .core()
-            .make_plan_leg_context(plan, slot, intent, false, true)?;
+            .make_plan_leg_context(plan, slot, intent, Declared::Nothing, true)?;
         self.note_session_resume(plan, &leg);
         Ok(leg)
     }
@@ -1203,7 +1203,7 @@ impl<P> Cx<'_, P> {
 
     pub fn plan_leg_context(&mut self, plan: &Plan, slot: &Slot) -> Result<Context, Error> {
         self.core()
-            .make_plan_leg_context(plan, slot, None, false, false)
+            .make_plan_leg_context(plan, slot, None, Declared::Nothing, false)
     }
 
     /// Narrow a write leg using the common engine intent rules before its first
@@ -1215,7 +1215,7 @@ impl<P> Cx<'_, P> {
         intent: crate::classify::Intent,
     ) -> Result<Context, Error> {
         self.core()
-            .make_plan_leg_context(plan, slot, Some(intent), false, false)
+            .make_plan_leg_context(plan, slot, Some(intent), Declared::Nothing, false)
     }
 
     /// The Plan form of `http_write_protection_cancel_leg`: an amend's cancel
@@ -1230,7 +1230,33 @@ impl<P> Cx<'_, P> {
             plan,
             slot,
             Some(crate::classify::Intent::Cancel),
-            true,
+            Declared::ProtectionCancel,
+            false,
+        )
+    }
+
+    /// A cancel command's reduce-only stop, placed for the filled part before
+    /// the order whose own stop would go with it is cancelled. Its refusals read
+    /// as a placement's. `orders` is what the leg places: anything but a
+    /// reduce-only stop is refused before the leg is issued.
+    pub fn plan_cancel_cover_leg_context<'a>(
+        &mut self,
+        plan: &Plan,
+        slot: &Slot,
+        orders: impl IntoIterator<Item = &'a crate::model::Order>,
+    ) -> Result<Context, Error> {
+        let mut orders = orders.into_iter().peekable();
+        if orders.peek().is_none()
+            || !orders
+                .all(|order| order.reduce_only && order.kind == crate::model::OrderType::StopLoss)
+        {
+            return Err(Error::Invalid);
+        }
+        self.core().make_plan_leg_context(
+            plan,
+            slot,
+            Some(crate::classify::Intent::Place),
+            Declared::CancelCover,
             false,
         )
     }
@@ -1272,7 +1298,7 @@ impl crate::engine::CoreCx<'_> {
         plan: &Plan,
         slot: &Slot,
         intent: Option<crate::classify::Intent>,
-        protection_cancel: bool,
+        declared: Declared,
         resumed: bool,
     ) -> Result<Context, Error> {
         #[cfg(all(feature = "serial-plans", feature = "session-bearer"))]
@@ -1404,9 +1430,7 @@ impl crate::engine::CoreCx<'_> {
             .owner_entry_mut(plan.owner())
             .unwrap();
         let narrowed = match intent {
-            Some(intent) if owner.prepare_leg_intent(&context, intent, protection_cancel)? => {
-                Some(intent)
-            }
+            Some(intent) if owner.prepare_leg_intent(&context, intent, declared)? => Some(intent),
             _ => None,
         };
         // Journal enrollment precedes headers, recipe preparation and all queue

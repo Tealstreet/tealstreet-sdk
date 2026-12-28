@@ -69,6 +69,7 @@ mod tests {
             ("hyrotrader", Bybit, 3, false),
             ("bybitinverse", Unsupported, 0, false),
             ("bybitspot", Unsupported, 0, false),
+            ("paper", Unsupported, 0, false),
             ("okx", Okx, 4, false),
         ] {
             let options = serde_json::json!({ "publicDataOnly": true, "endpoints": (venue == "hyrotrader").then(|| serde_json::json!({

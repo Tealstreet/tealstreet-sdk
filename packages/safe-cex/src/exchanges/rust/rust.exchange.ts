@@ -16,6 +16,7 @@ import type {
 } from '@tealstreet/safe-cex-wasm/host';
 import type { ExchangeErrorKind } from '../../commandOutcome';
 import type { JoinProofResponse } from '../../joinProof.types';
+import type { CancelOrdersOptions } from '../../cancelHeld';
 import type { BybitEvidence } from '../../journal/bybit.evidence';
 import type { VenuePositionHistory } from '../../journal/venueRecords';
 import type { CancelTelemetry } from '../../telemetry';
@@ -4323,7 +4324,7 @@ export class RustEngineExchange extends BaseExchange {
     return Array.isArray(result) ? result : withReplacementClientOrderId(result.orderIds, result.clientOrderId);
   };
 
-  cancelOrders = async (orders: Order[], telemetry?: CancelTelemetry) => {
+  cancelOrders = async (orders: Order[], telemetry?: CancelTelemetry | null, options?: CancelOrdersOptions) => {
     const timing = claimWriteTiming('cancelOrders');
     const cancelRequestId = cancelTelemetryId(telemetry);
     const descriptors = orders.map(({ id, symbol, type }) => ({ id, symbol, type }));
@@ -4341,6 +4342,7 @@ export class RustEngineExchange extends BaseExchange {
           op: 'cancelOrders',
           ids: orders.map((order) => order.id),
           orders: descriptors,
+          ...(options?.withoutStop ? { withoutStop: true } : {}),
         },
         undefined,
         cancelRequestId,
