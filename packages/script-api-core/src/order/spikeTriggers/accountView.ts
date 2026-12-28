@@ -10,6 +10,10 @@ const VENUES_STREAMING_TRADES_ON_DEMAND = new Set<string>(['hyperliquid']);
 export const publishesLastTrade = (venue: string): boolean => !VENUES_WITHOUT_LAST_TRADE.has(venue);
 export const needsTradeStream = (venue: string): boolean => VENUES_STREAMING_TRADES_ON_DEMAND.has(venue);
 
+/** Whether the exchange can report an order's fills, by its engine's own record; true while that is not read yet. */
+export const provesFills = (exchange: { capabilities?: { fillHistory?: boolean } } | null | undefined): boolean =>
+  exchange?.capabilities?.fillHistory !== false;
+
 export type SpikePositionLock = {
   readonly account: string;
   readonly symbol: string;

@@ -22,7 +22,6 @@ import {
   spikeMessageText,
 } from '@tealstreet/script-api-core/src/order/spikeTriggers/messages';
 import { trackPriceAge } from '@tealstreet/script-api-core/src/order/spikeTriggers/priceAge';
-import { isReadableSpikeRule } from '@tealstreet/script-api-core/src/order/spikeTriggers/rules';
 import { englishText } from '@tealstreet/script-api-core/src/order/spikeTriggers/text';
 import { createWasmSpikeEngine } from '@tealstreet/script-api-core/src/order/spikeTriggers/wasmEngine';
 import { recordSpikeEvent, runWithAuditRunId } from '../audit-log';
@@ -97,14 +96,7 @@ const runAccount = (
   let standing: SpikeStanding = 'pending';
   let askedAt = 0;
   const locks = () => readSpikeSettings()?.positionLocks ?? [];
-  const prices = trackPriceAge(store);
-  const shortestWindow = (symbol: string) =>
-    Math.min(
-      ...rulesNow()
-        .filter(isReadableSpikeRule)
-        .filter((rule) => rule.armed && rule.accountKey === accountKey && rule.symbol === symbol)
-        .map((rule) => rule.trigger.windowMs),
-    );
+  const prices = trackPriceAge(store, rulesNow);
   const orders = createCliSpikeOrders({
     account: name,
     exchange,
@@ -112,7 +104,7 @@ const runAccount = (
     simulating,
     fatFingerCeiling: () => readSpikeSettings()?.fatFingerCeiling ?? 0,
     autoStopActive: (symbol, side) => autoStopActive(exchange, name, symbol, side),
-    priceStalled: (symbol) => prices.stalled(symbol, shortestWindow(symbol)),
+    priceStalled: prices.stalled,
     isLocked: (symbol, side) =>
       locks().some((lock) => lock.account === name && lock.symbol === symbol && lock.side === side),
     notice: (text) => out.printWarning(`[${name}] ${text}`),

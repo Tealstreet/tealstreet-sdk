@@ -72,7 +72,7 @@ with an unknown answer is reported `unknown`, never sent again. A host that watc
 between a stop and its confirmation supplies `releaseChase` / `trackWrites`; `noteOutcome` tells it how far a firing got.
 `refusingUnproven` in `host.ts` is the one gate on what `engine.configure` gets: where `capabilities.fillHistory` is
 false, a rule with several actions never reaches the engine, however it was stored. `priceAge.ts` repeats the engine's
-stall limit for prices read outside it; `apps/cli`'s `session.wasm.test.ts` holds the two together.
+stall limit, by the window of the rule that fired, for prices read outside it; `apps/cli`'s `session.wasm.test.ts` holds the two together.
 
 **Enforced risk mode's policy is here** (TEAL-452,
 `docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):
