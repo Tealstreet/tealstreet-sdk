@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4671 raises the combined ceiling after #4728
+
+The expected size adds two CI figures; it is not a measurement of the merge. Master `5b3024dc21` has the same tree as
+#4728's `8a4919ee67`, measured at [23019195](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52190372287/job/161397472338) B.
+SDK #4671 (TEAL-1205) adds 7,250 B: `c28a214c1a` at [23007758](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52186786397/job/161387315119) B
+over its master `ca78efd16e` at [23000508](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180861878/job/161360870922) B.
+The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
+
+| module | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 23026445 | 23023616 | 23036928 |
+
 ## 2026-12-27 — #4728 raises the combined ceiling
 
 SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
