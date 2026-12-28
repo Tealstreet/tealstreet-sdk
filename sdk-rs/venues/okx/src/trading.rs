@@ -775,6 +775,17 @@ struct TrailingAmend {
     refusal: Option<VenueError>,
     quote: Option<(f64, f64)>,
 }
+impl TrailingAmend {
+    /// What is left once the old stop's cancel landed and nothing is proven in its place.
+    /// `None` until then: the old stop may still stand.
+    fn left_behind(&self, uncertain: bool) -> Option<&'static str> {
+        (self.phase != TrailingPhase::Cancel).then_some(if uncertain {
+            "Your old trailing stop was cancelled, but its replacement wasn’t confirmed, so this position may have no stop. Check your open orders before adding another stop."
+        } else {
+            "The old OKX trailing stop was canceled and could not be replaced; the position is unprotected"
+        })
+    }
+}
 enum Finish {
     Ids,
     Amend(String),
@@ -840,6 +851,10 @@ struct OrderPayload {
     algo_cl_ord_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sz: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tgt_ccy: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ban_amend: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     px: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1020,6 +1035,21 @@ fn empty_ack_message<'a>() -> std::borrow::Cow<'a, str> {
 
 impl Okx {
     pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
+        if self.is_spot()
+            && matches!(
+                command,
+                Command::FetchLeverage { .. }
+                    | Command::SetLeverage { .. }
+                    | Command::SetMarginType { .. }
+                    | Command::SetPositionMode { .. }
+            )
+        {
+            self.refuse_entry(
+                cx,
+                not_sent("OKX Spot uses cash trading").kind(ErrorKind::Unsupported),
+            );
+            return;
+        }
         let (id, result) = match command {
             Command::PlaceOrders { command, orders } => (command, self.plan_place(cx, orders)),
             Command::CancelOrders { command, ids } => (command, self.plan_cancel(cx, ids)),
@@ -1220,7 +1250,19 @@ impl Okx {
         }
     }
 
-    fn plan_place(&self, cx: &Cx<'_, Pending>, orders: Vec<PlaceOrderOpts>) -> Result<Job, String> {
+    fn plan_place(
+        &self,
+        cx: &Cx<'_, Pending>,
+        mut orders: Vec<PlaceOrderOpts>,
+    ) -> Result<Job, String> {
+        if self.is_spot() {
+            // The engine refuses a buy with either flag. A sell only ever spends held coins
+            // (OKX refuses more, 51008), so it needs neither.
+            for order in &mut orders {
+                order.reduce_only = None;
+                order.close = None;
+            }
+        }
         if orders.iter().any(|order| {
             order.bybit_bbo.is_some() || order.bybit_slippage_tolerance_ticks.is_some()
         }) {
@@ -1234,10 +1276,9 @@ impl Okx {
         }
         // AGT-115: legs are derived only after a limit/market entry; an algo entry
         // would be placed without them, so refuse the whole command before any write.
-        if orders
-            .iter()
-            .any(PlaceOrderOpts::stop_entry_with_attached_legs)
-        {
+        if orders.iter().any(|o| {
+            o.stop_entry_with_attached_legs() && !(self.is_spot() && crate::spot::is_oco(o))
+        }) {
             return Err(stop_entry_legs_refusal("OKX"));
         }
         let mut seen = HashSet::new();
@@ -1246,8 +1287,11 @@ impl Okx {
                 .store
                 .market(&o.symbol)
                 .ok_or_else(|| format!("Market {} not found on OKX", o.symbol))?;
-            // The legs go out after the entry, so OKX would refuse one with the position open.
-            if o.stop_loss.is_some() || o.take_profit.is_some() {
+            if self.is_spot() {
+                // Its only legs are a standalone OCO's, which close the order's own side.
+                crate::spot::validate_order(o, m)?;
+            } else if o.stop_loss.is_some() || o.take_profit.is_some() {
+                // The legs go out after the entry, so OKX would refuse one with the position open.
                 let sent = |price: Option<f64>| {
                     price
                         .filter(|price| *price != 0.0)
@@ -1286,9 +1330,9 @@ impl Okx {
                     && (o.trigger_price.is_none() || o.redundant_protective_trigger());
                 let plain = matches!(o.kind, OrderType::Limit | OrderType::Market)
                     && o.trigger_price.is_none();
-                if !(plain || standalone_stop)
-                    || o.stop_loss.is_some()
-                    || o.take_profit.is_some()
+                let spot_algo = self.is_spot() && (o.kind == OrderType::Conditional);
+                if !(plain || standalone_stop || spot_algo)
+                    || (!spot_algo && (o.stop_loss.is_some() || o.take_profit.is_some()))
                     || o.amount > m.limits.amount.max
                 {
                     return Err(
@@ -1621,7 +1665,7 @@ impl Okx {
         let size = adjusted(
             amount,
             m.precision.amount,
-            algo && o.kind != OrderType::Conditional,
+            !self.is_spot() && algo && o.kind != OrderType::Conditional,
         )?;
         if o.kind == OrderType::Conditional && !size.is_finite() {
             return Err("Conditional amount must be finite after adjustment".into());
@@ -1632,7 +1676,7 @@ impl Okx {
         );
         let closing =
             protective || (o.kind != OrderType::Conditional && o.reduce_only.unwrap_or(false));
-        let pos_side = if cx.store.hedged() {
+        let pos_side = if !self.is_spot() && cx.store.hedged() {
             Some(if (o.side == OrderSide::Buy) != closing {
                 "long"
             } else {
@@ -1644,7 +1688,7 @@ impl Okx {
         let mut p = OrderPayload {
             symbol: o.symbol.clone(),
             inst_id: m.id.clone(),
-            td_mode: "cross",
+            td_mode: if self.is_spot() { "cash" } else { "cross" },
             tag: self.broker_tag().into(),
             side: o.side,
             ord_type: match o.kind {
@@ -1671,7 +1715,28 @@ impl Okx {
                 None => generated()?,
             });
         }
+        if self.is_spot() && crate::spot::is_oco(o) {
+            p.ord_type = "oco";
+            p.sz = Some(num::format(size));
+            p.sl_trigger_px = o
+                .stop_loss
+                .map(|px| crate::spot::price(px, m))
+                .transpose()?;
+            p.tp_trigger_px = o
+                .take_profit
+                .map(|px| crate::spot::price(px, m))
+                .transpose()?;
+            p.sl_ord_px = Some("-1");
+            p.tp_ord_px = Some("-1");
+            p.sl_trigger_px_type = Some("last");
+            p.tp_trigger_px_type = Some("last");
+            return Ok(p);
+        }
         if !algo {
+            if self.is_spot() && o.kind == OrderType::Market {
+                p.tgt_ccy = Some("base_ccy");
+                p.ban_amend = Some(true);
+            }
             p.sz = Some(num::format(size));
             p.reduce_only = o.reduce_only.filter(|b| *b);
             if o.kind == OrderType::Limit {
@@ -1704,14 +1769,22 @@ impl Okx {
                 } else {
                     p.close_fraction = Some("1");
                 }
-                p.reduce_only = Some(true);
+                if self.is_spot() {
+                    if o.side == OrderSide::Buy {
+                        p.tgt_ccy = Some("base_ccy");
+                    }
+                } else {
+                    p.reduce_only = Some(true);
+                }
                 let price =
                     num::format(adjusted(o.price.unwrap_or(0.0), m.precision.price, false)?);
                 if o.kind == OrderType::StopLoss {
                     p.sl_trigger_px = Some(price);
                     p.sl_ord_px = Some("-1");
-                    p.sl_trigger_px_type =
-                        Some(trigger_name(o.sl_trigger_type.or(Some(SL_TRIGGER))));
+                    p.sl_trigger_px_type = Some(trigger_name(
+                        o.sl_trigger_type
+                            .or((!self.is_spot()).then_some(SL_TRIGGER)),
+                    ));
                 } else {
                     p.tp_trigger_px = Some(price);
                     p.tp_ord_px = Some("-1");
@@ -2098,7 +2171,11 @@ impl Okx {
             new_tp_trigger_px_type: None,
         };
         if let Some(amount) = amount.filter(|_| o.amount != 0.0) {
-            a.new_sz = Some(num::format(adjusted(amount, m.precision.amount, false)?));
+            let size = adjusted(amount, m.precision.amount, false)?;
+            if self.is_spot() && (size < m.limits.amount.min || size > m.limits.amount.max) {
+                return Err("OKX Spot amend amount is outside the market limits".into());
+            }
+            a.new_sz = Some(num::format(size));
         }
         let mut result = if o.kind == OrderType::Limit {
             a.ord_id = Some(id);
@@ -2106,7 +2183,11 @@ impl Okx {
                 if !price.is_finite() || price <= 0.0 {
                     return Err("invalid order price".into());
                 }
-                a.new_px = Some(num::format(price));
+                a.new_px = Some(if self.is_spot() {
+                    crate::spot::price(price, m)?
+                } else {
+                    num::format(price)
+                });
             }
             job(
                 vec![step("/api/v5/trade/amend-order", &a, 1, false)?],
@@ -2356,6 +2437,10 @@ impl Okx {
                 return self.end(cx, command, None, error, false);
             }
         };
+        // The engine ends a 5xx itself, so what it may have cost is said before the send.
+        if let Some(words) = job.trailing.as_ref().and_then(|a| a.left_behind(true)) {
+            let _ = cx.present_plan_failure(&plan, words);
+        }
         let step = job.steps.front().expect("issued step");
         cx.command_progress(command, step.receipts.clone());
         self.release(cx, command, slot, context);
@@ -3003,6 +3088,7 @@ impl Okx {
         request: Request,
         response: Response<'_>,
     ) {
+        let spot = self.is_spot();
         let Some(read) = self
             .trading
             .jobs
@@ -3029,8 +3115,10 @@ impl Okx {
                 let row: crate::account::RowIdentity = serde_json::from_str(item.get())
                     .map_err(|_| "an order on OKX couldn’t be read".to_owned())?;
                 cursor = crate::account::page_cursor(read.kind, &row.ord_id, &row.algo_id).into();
+                // The list also names margin orders on a Spot market, which Spot never cancels.
                 if crate::account::terminal_state(&row.state)
                     || crate::account::unmodelled_algo(&row.ord_type)
+                    || (spot && !crate::spot::cash_mode(&row.td_mode))
                 {
                     continue;
                 }
@@ -4037,26 +4125,18 @@ impl Okx {
             error.message = format!("{}; your stop is unchanged by this edit", error.message);
             error.presents = true;
         }
-        let trailing_canceled = job
-            .trailing
-            .as_ref()
-            .is_some_and(|a| a.phase != TrailingPhase::Cancel);
-        if trailing_canceled
+        let left_behind = job.trailing.as_ref().and_then(|a| a.left_behind(uncertain));
+        if let Some(words) = left_behind
             && error.protection != Some(safe_cex_engine::error::Protection::Restored)
         {
-            if !uncertain {
-                error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
-            }
             error.presents = true;
-            error.message = format!(
-                "{}; {}",
-                error.message,
-                if uncertain {
-                    "The OKX trailing stop wasn’t confirmed. Check your open orders before adding another stop."
-                } else {
-                    "The old OKX trailing stop was canceled and could not be replaced; the position is unprotected"
-                }
-            );
+            // Unconfirmed, these words say all of it, so nothing generic is joined to them.
+            error.message = if uncertain {
+                words.into()
+            } else {
+                error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
+                format!("{}; {words}", error.message)
+            };
         }
         if job.effective && !uncertain {
             error.outcome = None;
@@ -4079,10 +4159,12 @@ impl Okx {
         if uncertain && let Some(step) = job.steps.front().filter(|step| step.query.is_none()) {
             cx.command_error(command, unknown_text);
             // The request itself is in the Requests Log, never the user's text.
-            note = Some(match note {
-                Some(note) => format!("{note}; {unknown_text}"),
-                None => unknown_text.to_owned(),
-            });
+            if left_behind.is_none() {
+                note = Some(match note {
+                    Some(note) => format!("{note}; {unknown_text}"),
+                    None => unknown_text.to_owned(),
+                });
+            }
             // Replyless failures are reported once by the engine's #3359 hook.
             // Native decoded replies keep their existing companion event.
             if current.is_some() {
@@ -4132,7 +4214,7 @@ impl Okx {
             {
                 cx.store.set_order_status(
                     &id,
-                    if stop_gone || trailing_canceled {
+                    if stop_gone || left_behind.is_some() {
                         OrderStatus::Canceled
                     } else {
                         status
@@ -4435,6 +4517,8 @@ fn empty_payload(broker: &str) -> OrderPayload {
         cl_ord_id: None,
         algo_cl_ord_id: None,
         sz: None,
+        tgt_ccy: None,
+        ban_amend: None,
         px: None,
         reduce_only: None,
         close_fraction: None,

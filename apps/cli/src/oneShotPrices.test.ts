@@ -5,7 +5,7 @@ import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryPreprocessStore, type ExchangeLike } from '@tealstreet/cli-core';
 import { createPriceWait } from './oneShotPrices';
-import { findKeyRejection, stripAnsi, summarizeOneShot } from './oneShotResult';
+import { collectExchangeLines, findKeyRejection, stripAnsi, summarizeOneShot } from './oneShotResult';
 
 const market = (base: string) => ({ id: `${base}USDT`, symbol: `${base}USDT`, base, quote: 'USDT' });
 const fakeExchange = () => ({
@@ -174,12 +174,19 @@ const functionText = (name: string) =>
     .replace(/^export /, '');
 
 /** Runs a real one-shot function from `repl.ts`; `duringWait` is what the venue does while prices are awaited. */
-const runOneShot = async (name: string, duringWait: (exchange: ExchangeLike, tap: (line: string) => void) => void) => {
+const runOneShot = async (
+  name: string,
+  duringWait: (exchange: ExchangeLike, tap: (line: string) => void) => void,
+  duringCommand: (tap: (line: string) => void) => void = () => {},
+) => {
   const exchange = fakeExchange() as unknown as ExchangeLike;
   let consoleTap: ((kind: string, message: string) => void) | null = null;
   const emitted: { code: string; error?: string; output: { text: string }[] }[] = [];
   const exits: number[] = [];
-  const execute = vi.fn(async () => true);
+  const execute = vi.fn(async () => {
+    duringCommand((line) => consoleTap?.('error', line));
+    return true;
+  });
   class Exited extends Error {}
   const exit = async (_exchange: unknown, code = 0) => {
     exits.push(code);
@@ -209,10 +216,12 @@ const runOneShot = async (name: string, duringWait: (exchange: ExchangeLike, tap
     emitJson: async (result: (typeof emitted)[number]) => void emitted.push(result),
     emitJsonAndExit: async () => {},
     teardownOneShot: exit,
+    saveOneShotAutoStop: async () => {},
     twapManager: { runningTwaps: new Map() },
     watchOneShotChases: () => async () => undefined,
     waitForTwapsStartedByCommand: async () => {},
     processCommandSucceeded: execute,
+    collectExchangeLines,
     findKeyRejection,
     stripAnsi,
     summarizeOneShot,
@@ -252,4 +261,20 @@ describe('a key rejected while waiting for prices', () => {
       expect(run.exits[0]).toBe(0);
     },
   );
+});
+
+describe('an exchange refusal logged while the command reports success', () => {
+  it.each(['runSingleCommand', 'runSingleCommandJson'])('makes %s exit 1', async (name) => {
+    const run = await runOneShot(
+      name,
+      () => {},
+      (tap) => tap('Exchange error: insufficient margin'),
+    );
+    expect(run.exits[0]).toBe(1);
+  });
+
+  it('ignores what the exchange logged before the command in text mode', async () => {
+    const run = await runOneShot('runSingleCommand', (_exchange, tap) => tap('Exchange error: slow start'));
+    expect(run.exits[0]).toBe(0);
+  });
 });
