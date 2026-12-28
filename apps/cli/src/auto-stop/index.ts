@@ -38,6 +38,7 @@ import { createOneShotAutoStop } from './one-shot';
 export interface AutoStopSessionOptions {
   readonly accounts: () => MaintainedAccount[];
   readonly warn: (text: string) => void;
+  readonly info?: (text: string) => void;
   readonly createSocket?: (url: string) => RelaySocket;
   /** The REPL's persisted simulation mode: while it is on, Auto SL stands down and sends nothing to the venue. */
   readonly simulating?: () => boolean;
@@ -120,6 +121,7 @@ const build = (opts: AutoStopSessionOptions): Session => {
     lifetime: () => epoch,
     sessionCurrent: () => isStorageSessionCurrent(epoch),
     warn: opts.warn,
+    info: opts.info,
   });
   // as web's critical settings link: every (re)subscription, resync or interruption needs a fresh read before a write,
   // and while the link is down a read is current for less (`ENFORCED_RISK_LINK_DOWN_CURRENT_MS`)

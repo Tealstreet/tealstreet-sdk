@@ -785,16 +785,101 @@ describe('reconnecting', () => {
     latest().close(1006);
     account.exchange.emitter.emit('callMethod', { requestId: 'q2' });
     await flush();
-    expect(done).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        requestId: 'q2',
-        success: false,
-        result: expect.objectContaining({ outcome: 'notSent' }),
-      }),
-    );
+    // The first was sent and lost its answer; the second never left the page.
+    expect(done.mock.calls.map(([reply]) => reply)).toMatchObject([
+      { requestId: 'q1', success: false, result: { code: 'CONNECTION_LOST' } },
+      { requestId: 'q2', success: false, result: { outcome: 'notSent' } },
+    ]);
     await redial();
     snapshot();
     expect(latest().of('msg')).toEqual([]);
+  });
+
+  describe('a call the server never answers', () => {
+    const failed = vi.fn();
+    const call = async (method: string, op = 'callMethod') => {
+      const { exchange } = await connected();
+      snapshot();
+      failed.mockClear();
+      exchange.on(`${op}:done`, failed);
+      exchange.emitter.emit(op, { requestId: 'q1', method, args: [] });
+      expect(latest().of('msg')).toHaveLength(1);
+    };
+    const failure = () => failed.mock.calls[0]?.[0];
+
+    it('fails once its connection goes silent, and never reads as an order that was not found', async () => {
+      const onConnection = vi.fn();
+      client.close();
+      FakeSocket.all = [];
+      client = createCosignedClient({ url: 'wss://host/account', getToken: async () => 'token', onConnection });
+      await call('findOrderByClientOrderId');
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(failed).not.toHaveBeenCalled();
+      expect(onConnection.mock.calls).toEqual([[true]]);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onConnection.mock.calls[1]).toEqual([false]);
+      expect(failed).toHaveBeenCalledOnce();
+      expect(failure()).toMatchObject({ requestId: 'q1', success: false, result: { code: 'CONNECTION_LOST' } });
+      expect(failure().result.message).toContain('does not mean that the order was not found');
+      expect(failure().result).not.toHaveProperty('outcome');
+      await redial();
+      snapshot();
+      expect(latest().of('msg')).toEqual([]);
+      expect(failed).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ['a read', 'fetchHistoricalOrders', undefined],
+      ['one that changes something', 'cancelOrders', 'unknown'],
+      ['one whose answer follows the account', 'stopAccountAlgos', 'unknown'],
+    ])('fails when the connection drops: %s', async (_, method, outcome) => {
+      await call(method);
+      latest().close(1006);
+      expect(failure()).toMatchObject({ success: false, result: { command: method, code: 'CONNECTION_LOST' } });
+      expect(failure().result.outcome).toBe(outcome);
+      await redial();
+      expect(latest().of('msg')).toEqual([]);
+    });
+
+    it('fails a position refresh in its own form', async () => {
+      await call('', 'updatePositions');
+      latest().close(1006);
+      expect(failure()).toEqual({ requestId: 'q1', success: false, reason: expect.stringContaining('got no answer') });
+    });
+
+    it.each([
+      ['findOrderByClientOrderId', 1],
+      // Reading a long history may take that long.
+      ['fetchHistoricalFills', 0],
+    ])('on a connection that works, %s has failed %i times after 35 s', async (method, times) => {
+      await call(method);
+      for (let gone = 0; gone < 35_000; gone += 5_000) {
+        expect(failed).toHaveBeenCalledTimes(gone <= 25_000 ? 0 : times);
+        await vi.advanceTimersByTimeAsync(5_000);
+        latest().receive('echo', { id: gone });
+      }
+      expect(failed).toHaveBeenCalledTimes(times);
+      if (times) expect(failure().result.code).toBe('COMMAND_TIMEOUT');
+    });
+
+    it('still gives a lookup the answer that arrives just after its limit', async () => {
+      await connected();
+      // The limit then falls between two of the client's own checks.
+      await vi.advanceTimersByTimeAsync(2_000);
+      snapshot();
+      const { emitter } = engine;
+      failed.mockClear();
+      emitter.on('callMethod:done', failed);
+      emitter.emit('callMethod', { requestId: 'q1', method: 'findOrderByClientOrderId', args: [] });
+      await vi.advanceTimersByTimeAsync(20_000);
+      latest().receive('echo', { id: 1 });
+      await vi.advanceTimersByTimeAsync(10_500);
+      expect(failed).not.toHaveBeenCalled();
+      const { instanceId } = latest().of('init')[0];
+      const data = { requestId: 'q1', success: true, result: { found: false } };
+      latest().receive('msg', { op: 'callMethod:done', accountName: 'Main', instanceId, data });
+      expect(failed).toHaveBeenCalledExactlyOnceWith(data);
+    });
   });
 
   it('re-sends an init the server lost, and redials a silent socket', async () => {
@@ -1494,6 +1579,52 @@ describe('an access token about to run out', () => {
     pong(old);
     expect(kinds(fresh)).toEqual(['resume', 'init']);
   });
+
+  it('fails a call that the old connection took with it, and not one it still answers', async () => {
+    const done = vi.fn();
+    current.exchange.on('callMethod:done', done);
+    engine.emitter.emit('callMethod', { requestId: 'slow', method: 'fetchHistoricalFills' });
+    const fresh = await dialed();
+    await pass(8_000, old);
+    expect(kinds(fresh)[0]).toBe('resume');
+    expect(done).not.toHaveBeenCalled();
+    fresh.receive('session', { resumeId: 'r2', resumeProof: 'p2' });
+    frame(fresh);
+    expect(done).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ requestId: 'slow', result: expect.objectContaining({ code: 'CONNECTION_LOST' }) }),
+    );
+    engine.emitter.emit('callMethod', { requestId: 'next', method: 'fetchHistoricalFills' });
+    expect(done).toHaveBeenCalledOnce();
+    unbroken();
+  });
+
+  it.each(['nuke', 'nukePositions', 'nukeOrders', 'stopAccountAlgos'])(
+    'gives %s the answer that comes on the new connection, once, and never sends it again',
+    async (method) => {
+      const done = vi.fn();
+      current.exchange.on('callMethod:done', done);
+      for (const requestId of ['one', 'two']) engine.emitter.emit('callMethod', { requestId, method, args: [] });
+      const fresh = await dialed();
+      await pass(8_000, old);
+      fresh.receive('session', { resumeId: 'r2', resumeProof: 'p2' });
+      frame(fresh);
+      expect(old.readyState).toBe(FakeSocket.CLOSED);
+      expect(done).not.toHaveBeenCalled();
+      const { instanceId } = old.of('init')[0];
+      const data = { requestId: 'one', success: true, result: { stoppedChasers: 1, stoppedTwaps: 0 } };
+      fresh.receive('msg', { op: 'callMethod:done', accountName: 'Main', instanceId, data });
+      expect(done).toHaveBeenCalledExactlyOnceWith(data);
+      expect(fresh.of('msg').filter(({ op }: any) => op === 'callMethod')).toEqual([]);
+      unbroken();
+      // The new connection owes the other answer now, so its own end still fails that one.
+      fresh.close(1006);
+      expect(done).toHaveBeenCalledTimes(2);
+      expect(done.mock.calls[1][0]).toMatchObject({
+        requestId: 'two',
+        result: { code: 'CONNECTION_LOST', outcome: 'unknown' },
+      });
+    },
+  );
 
   it('sends a held command on the old connection when that one stays', async () => {
     await dialed();

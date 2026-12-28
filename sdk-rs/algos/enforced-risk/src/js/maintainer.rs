@@ -20,8 +20,9 @@ use crate::host::closed_trade::{SideAsk, SidePosition, TradesView, lists_live};
 use crate::host::maintainer::{
     Action, AmountLimits, Connection, CorePricing, Event, MaintainerState, OrdersRead, PassContext,
     PassStep, SendResult, SentSideStop, SidePass, SidePlan, SideStopAnswer, StoreView,
-    TightenResult, has_whole_position_tpsl, opening_on_its_way, places_before_cancel, plan_side,
-    side_ownership_pending, tighten_lacks_full, tighten_settled, tighten_targets,
+    TightenResult, WaitReason, WaitStop, has_whole_position_tpsl, opening_on_its_way,
+    places_before_cancel, plan_side, side_ownership_pending, tighten_lacks_full, tighten_settled,
+    tighten_targets,
 };
 use crate::host::messages::{self, Param, RuntimeMessage};
 use crate::host::owned_record::{AutoStopOwned, merge_auto_stop_owned};
@@ -237,6 +238,15 @@ enum Step {
     Finished,
     Refused(RuntimeMessage),
     Retired,
+}
+
+/// A wait answered before, given back by the host.
+#[derive(Deserialize)]
+struct KeptWait {
+    symbol: String,
+    side: PositionSide,
+    reason: WaitReason,
+    stop: WaitStop,
 }
 
 /// An account round: each side's pass with its outstanding write, the first one the host's.
@@ -977,6 +987,84 @@ impl Maintainer {
             });
         }
         Ok(step_wire(step, &venue).to_text())
+    }
+
+    /// Whether the run's outstanding write is a stop placed for the side.
+    fn sending_stop(&self, k: &str) -> bool {
+        match &self.run {
+            Some(Run::Round { round, .. }) => (round.pending.front())
+                .is_some_and(|q| q.k == k && matches!(q.action, Action::PlaceStop { .. })),
+            Some(Run::Tighten(run)) => {
+                let placing = matches!(
+                    run.stage,
+                    Tighten::AwaitFull { .. } | Tighten::Full { placed: true, .. }
+                );
+                run.k == k && placing
+            }
+            None => false,
+        }
+    }
+
+    /// `{account, owner?, lifetime?, view, now, kept?}`: `[{symbol, side, reason, stop}]`, each shown position auto
+    /// stop loss waits on, by [`MaintainerState::side_wait`]. `kept`: earlier answers for sides the position list
+    /// no longer shows but cannot clear. A read, for the host to show; ask at any time.
+    pub fn waits(&self, input: &str) -> Res<String> {
+        let input = Wire::parse(input)?;
+        let account = input.get("account").str()?;
+        let now = input.get("now").num()?;
+        let data = view_of(input.get("view"), &self.state, account, now)?;
+        let remaining = |order: &Order| data.native.get(&order.id).copied();
+        let kept: Vec<KeptWait> = input.maybe("kept")?.unwrap_or_default();
+        let wire = |symbol: &str, side: PositionSide, (reason, stop): (WaitReason, WaitStop)| {
+            obj([
+                ("symbol", Wire::Str(symbol.to_owned())),
+                ("side", Wire::of(&side)),
+                ("reason", Wire::of(&reason)),
+                ("stop", Wire::of(&stop)),
+            ])
+        };
+        let mut seen = BTreeSet::new();
+        let mut waits = Vec::new();
+        for row in &data.positions {
+            let (symbol, side) = (row.position.symbol.as_str(), row.position.side);
+            let (k, _) = keys(&input, account, symbol, side)?;
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            let view = data.store(symbol, &remaining);
+            let wait = self.maintainer.side_wait(
+                &CorePricing,
+                &self.state,
+                account,
+                &k,
+                &view,
+                symbol,
+                side,
+                self.sending_stop(&k),
+                now,
+            );
+            waits.extend(wait.map(|wait| wire(symbol, side, wait)));
+        }
+        for kept in &kept {
+            let (symbol, side) = (kept.symbol.as_str(), kept.side);
+            let (k, _) = keys(&input, account, symbol, side)?;
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            let wait = self.maintainer.kept_wait(
+                &self.state,
+                account,
+                &k,
+                &data.store(symbol, &remaining),
+                symbol,
+                side,
+                (kept.reason, kept.stop),
+                self.sending_stop(&k),
+                now,
+            );
+            waits.extend(wait.map(|wait| wire(symbol, side, wait)));
+        }
+        Ok(Wire::Arr(waits).to_text())
     }
 
     fn round_step(pending: &VecDeque<Queued>) -> Step {

@@ -197,6 +197,20 @@ impl Harness {
             },
         });
     }
+    /// Answers the Classic status read of a regular order a cancel found gone (TEAL-1262).
+    #[allow(dead_code)]
+    pub fn answer_gone(&mut self, id: &str, state: &str, filled: &str) {
+        let read = self.take("/api/v2/mix/order/detail?");
+        assert!(
+            read.url.contains("symbol=BTCUSDT") && read.url.ends_with(&format!("orderId={id}")),
+            "{}",
+            read.url
+        );
+        let row = format!(
+            r#"{{"code":"00000","data":{{"orderId":"{id}","symbol":"BTCUSDT","size":"1","baseVolume":"{filled}","state":"{state}"}}}}"#
+        );
+        self.reply(read.id, 200, &row);
+    }
     pub fn respond(&mut self, path: &str, status: u16, body: &str) {
         let r = self.take(path);
         self.reply(r.id, status, body);

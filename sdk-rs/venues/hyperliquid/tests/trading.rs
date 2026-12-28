@@ -1467,6 +1467,24 @@ fn terminal_cancel_miss_allows_amend_and_regular_cancel_as_ts() {
                 })
                 .collect();
             assert_eq!(writes.len(), usize::from(amend));
+            if !amend {
+                // The order's own final status proves the cancel (TEAL-1262).
+                assert!(!actions.iter().any(|a| matches!(
+                    a,
+                    Action::Notice(
+                        Notice::CommandDone { command: 1, .. }
+                            | Notice::CommandFailed { command: 1, .. }
+                    )
+                )));
+                let read = cancel_after_fill::status_read(&actions).expect("its final status");
+                support::answer_final(&mut e, &read, "canceled", 1., 1.);
+                actions = fire_timers(&mut e);
+                assert!(
+                    !actions
+                        .iter()
+                        .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
+                );
+            }
             if let Some(replacement) = writes.first() {
                 let body: serde_json::Value =
                     serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
@@ -2431,5 +2449,7 @@ fn a_rowless_perp_id_an_algo_names_is_cancelled_on_its_asset() {
         serde_json::json!({"a":0,"o":77})
     );
 }
+#[path = "trading/cancel_after_fill.rs"]
+mod cancel_after_fill;
 #[path = "trading/lost_row_cancel.rs"]
 mod lost_row_cancel;

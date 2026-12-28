@@ -120,6 +120,12 @@ pub enum Request {
         id: String,
         amend: crate::trading::AmendRead,
     },
+    /// A cancelled order HL called already gone: its final status says whether it filled
+    /// (TEAL-1262).
+    CancelCheck {
+        id: String,
+        check: crate::trading::AmendRead,
+    },
     /// A protective amend's mark, read on demand when the stream's is too old.
     AmendMark {
         id: String,
@@ -158,6 +164,7 @@ impl Request {
             | Self::AmendLinks { .. }
             | Self::AmendOpen { .. }
             | Self::AmendFinal { .. }
+            | Self::CancelCheck { .. }
             | Self::AmendMark { .. } => (ReadPriority::Foreground, false),
         };
         ReadClass { priority, staged }
@@ -180,6 +187,7 @@ impl Request {
             Self::AmendLinks { .. } => "amendLinks",
             Self::AmendOpen { .. } => "amendOpen",
             Self::AmendFinal { .. } => "amendFinal",
+            Self::CancelCheck { .. } => "cancelCheck",
             Self::AmendMark { .. } => "amendMark",
         }
     }
@@ -561,6 +569,7 @@ impl Hyperliquid {
                 | Request::AmendLinks { .. }
                 | Request::AmendOpen { .. }
                 | Request::AmendFinal { .. }
+                | Request::CancelCheck { .. }
                 | Request::AmendMark { .. } => {}
                 _ => return,
             }
@@ -571,6 +580,7 @@ impl Hyperliquid {
             | Request::Spot { .. }
             | Request::AmendSource { .. }
             | Request::AmendFinal { .. }
+            | Request::CancelCheck { .. }
             | Request::AmendQuote { .. } => 2,
             _ => 20,
         };
@@ -1314,6 +1324,29 @@ impl Hyperliquid {
         );
         self.account.fence_read = false;
     }
+    /// The final status of an order a cancel found already gone, as a fence read.
+    pub(crate) fn read_cancel_check(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        check: crate::trading::AmendRead,
+    ) {
+        let (Some(user), Ok(oid)) = (self.user(), id.parse::<u64>()) else {
+            self.cancel_check_read(cx, id, check, Err("the account is not resolved"));
+            return;
+        };
+        let body = order_status_body(user, oid);
+        self.account.fence_read = true;
+        self.read_body(
+            cx,
+            body,
+            Request::CancelCheck {
+                id: id.to_owned(),
+                check,
+            },
+        );
+        self.account.fence_read = false;
+    }
     /// Full-precision depth provides amend evidence without a UI subscription.
     pub(crate) fn read_amend_quote(
         &mut self,
@@ -2011,6 +2044,22 @@ impl Hyperliquid {
                     .ok_or("the order read was unreadable");
                 self.final_fills_read(cx, &id, amend, read);
             }
+            Request::CancelCheck { id, check } => {
+                #[derive(serde::Deserialize)]
+                struct Lookup<'a> {
+                    #[serde(default, borrow)]
+                    order: Option<crate::wire::OrderUpdate<'a>>,
+                }
+                let row = serde_json::from_str::<Lookup>(raw)
+                    .ok()
+                    .and_then(|lookup| lookup.order)
+                    .filter(|row| row.order.oid.to_string() == id);
+                let read = row
+                    .as_ref()
+                    .map(|row| (row.status.as_ref(), row.order.orig_sz, row.order.sz))
+                    .ok_or("the order read was unreadable");
+                self.cancel_check_read(cx, &id, check, read);
+            }
             Request::AmendMark {
                 id,
                 amend,
@@ -2478,6 +2527,9 @@ impl Hyperliquid {
                 if self.amend_read_current(&id, amend) {
                     self.final_fills_read(cx, &id, amend, Err(error));
                 }
+            }
+            Request::CancelCheck { id, check } => {
+                self.cancel_check_read(cx, &id, check, Err(error))
             }
             Request::AmendQuote { id, amend, symbol } => {
                 self.amend_quote_answered(cx, &id, amend, &symbol, None);
