@@ -28,6 +28,14 @@ unproven 30 s after its ack is reported unconfirmed and stops holding edits, and
 entry opened only for its census stops reading. An amended order
 the census does not list stays in view (TEAL-226 model).
 
+A standalone stop's or take profit's trigger moves the same way, with `stopPxRp` (TEAL-1158, live
+2026-12-24, DOGEUSDT hedged): the id, size (0, whole position, included) and an omitted trigger source are
+kept, and no cancel leaves the position bare. Its accepted answer is a blank template (`orderID` "",
+`UNSPECIFIED`, `Created`/`Init`), so only the census or the `Untriggered`/`Registered` frame proves the
+trigger. A crossed trigger answers `11044` and changes nothing. A refused replace, limit or stop, also sends
+a frame with the same id `Rejected`/`ReplaceRejected` and no `ordType`: it never ends the order. A resize, an
+attached leg and a stop that has begun filling keep the older path.
+
 An entry's attached `stopLossRp`/`takeProfitRp` is position-scoped, and Phemex documents no
 per-order mode (TEAL-478). On mainnet (2026-12-09, DOGEUSDT hedged Long) a 150 entry with SL
 0.044 made one `<account>_DOGEUSDT_1_SL` stop of qty 0 (whole position); a 150 add with SL
@@ -86,6 +94,13 @@ the orders whose cancellation is still unconfirmed.
 DELEGATED receipts preserve the classification on a proven whole-command refusal.
 The Rust chaser's capacity handling links into the Phemex WASM family.
 
+**A moved stop answers its command only once the move shows (TEAL-1158).** Phemex accepts the replace
+with a blank template, then sends one order row under the same id: `Untriggered`/`Registered`,
+`tradeType: Replace`, the new `stopPxRp`, and no ending row for the old version (live 2026-12-24, sized,
+whole-position and take-profit stops). Repeating the same move is accepted again, not refused. So the
+command waits (`Job::stop_move`) for that row, the order's end, or an open-order read asked for after the
+answer; answering earlier would let a caller see the old trigger and send the move twice.
+
 A refused private `user.auth` (id 999) keeps Phemex's numeric error code as `venueCode` and claims no
 auth kind, so it stays an unclassified `error` (TEAL-806, TEALSTREET-NEXT-ETN). Phemex documents no auth
 failure, and live (2026-12-16) `6012 invalid login token` answered a wrong key, a wrong secret AND an
@@ -113,7 +128,32 @@ own symbol only (TEAL-992): a snapshot whose one gap is such orders is taken as 
 other symbol. It names every working order, so a stored row it leaves out is gone on a held symbol
 too; only the orders it names but can't read keep their last known rows. An order on a
 market it does not know, or any other gap, holds the account.
-Keep the stream open while a stop replacement still needs it for the cancel.
+Keep the stream open while a stop replacement still needs it for the cancel, or a moved stop for its row.
+A refused replace (`ReplaceRejected`) is no replacement: it never waits for a successor row or marks the
+live list stale. A snapshot showing only that row for a live order cannot cover it.
+
+A stop with a limit price goes out as `StopLimit` (stop-loss) or `LimitIfTouched` (take-profit): fires
+at `stopPxRp`, rests at `priceRp`. Phemex documents both on `/g-orders/create` (TEAL-1178).
 
 An untriggered trigger order's `leavesQtyRq` is `0`, not its size; `OrderRow::orders` ignores it
 until the order fires, so `remaining` comes from the order size.
+
+**The balance is loaded only once USDT and USDC are both settled (TEAL-1133).** Each is its own
+`accountPositions` read. A currency is listed in `currency_balances` from its first read or `accounts_p`
+row; until both are settled, the account total and `loaded.balance` wait, because a USDC position judged on
+an unread balance of 0 gets a stop far too tight. A position push alone reads no balance. Once read, a
+currency keeps its last value through failed refreshes and reconnects. A currency never read is settled by:
+- **Code 11097 (`TE_CANNOT_FIND_WALLET_OF_THIS_CURRENCY`):** no wallet, so it is read and left out. While a
+  position in that currency is stored the answer is not believed. Phemex documents the code but not that this
+  endpoint sends it for an account with no USDC wallet, and no capture shows what it does send. For
+  `positionsStale` the answer lists its own currency only, like any other read.
+- **Three misses in a row** (any other error, rate limit or 20 s deadline), once the other currency is read:
+  it is listed as NaN, "no reading", never 0, and the total is the other currency's. NX's `balanceUnread`
+  and the Rust Auto SL resident (`BalanceReads`, TEAL-1091) then hold back that currency's markets alone.
+  Leaving the row out would not do: both read a missing dollar row as the account's total.
+Each miss is still the `Phemex <currency> account read: …` warning and is retried with backoff. With neither
+currency read, nothing loads and the startup watch names the missing balance after 60 s.
+Deliberate difference from the TypeScript reference (`fetchPositionsAndBalance`): it waits for both reads,
+but fills a failed currency it never read with zeros and still marks the balance loaded. Rust does not.
+No replay tape reproduces it, so `harness/accepted-differences.json`, which pins observed tape values,
+has no entry.

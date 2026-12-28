@@ -383,3 +383,77 @@ fn refresh_with_a_malformed_row_for_a_held_market_keeps_the_market_and_position(
         assert_eq!(e.store().positions().len(), 1, "{bad_tick}");
     }
 }
+/// TEAL-1258: nothing polls positions, so the refresh that lists the missing market reads them again.
+#[test]
+fn listing_the_market_of_a_missing_position_reads_the_list_again() {
+    let eth = r#"{"r":[{"i":"ETH_USDT_Perp","s":"1","ep":"100","ep1":"100","n":"100","l":"10","el":"10","up":"0","mt":"CROSS","et":"1700000000000000900"}]}"#;
+    let (mut e, timer, _) = boot_with(eth);
+    let missing = |e: &Engine<Grvt>| e.store().positions_complete_except().join(",");
+    assert_eq!(missing(&e), "ETH_USDT_Perp");
+    let actions = refresh(&mut e, timer, REFRESH);
+    assert!(missing(&e).is_empty() && !e.store().positions_complete());
+    let mut request = None;
+    for action in actions {
+        let Action::SetTimer { timer, at_ms } = action else {
+            continue;
+        };
+        e.handle(at_ms, Event::TimerFired { timer });
+        request = request.or(
+            safe_cex_engine::test_support::prepared_actions(&mut e, at_ms)
+                .into_iter()
+                .find_map(|a| match a {
+                    Action::Http(r) if r.url.ends_with("/positions") => Some(r),
+                    _ => None,
+                }),
+        );
+    }
+    respond(&mut e, &request.expect("a new positions read"), eth, "");
+    assert!(e.store().positions_complete());
+    assert_eq!(e.store().positions()[0].symbol, "ETH_USDT_PERP");
+}
+/// TEAL-1258: a read sent before a market was listed cannot name what it misses, so it is sent again.
+#[test]
+fn a_market_listed_while_the_positions_read_is_out_reads_the_list_again() {
+    let sol = r#"{"r":[{"i":"SOL_USDT_Perp","s":"1","ep":"100","ep1":"100","n":"100","l":"10","el":"10","up":"0","mt":"CROSS","et":"1700000000000000900"}]}"#;
+    let (mut e, timer, private) = boot_with(sol);
+    let socket = private.expect("private socket");
+    let read = |e: &mut Engine<Grvt>, at: f64| {
+        safe_cex_engine::test_support::prepared_actions(e, at)
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.ends_with("/positions") => Some(r),
+                _ => None,
+            })
+            .expect("a positions read")
+    };
+    let retry = |actions: Vec<Action>| {
+        let retry = actions.into_iter().find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if at_ms == NOW + 502. => Some(timer),
+            _ => None,
+        });
+        retry.expect("the list is asked for again")
+    };
+    let proven = |e: &Engine<Grvt>| e.store().positions_complete_for("BTC_USDT_PERP");
+    e.handle(NOW + 1., Event::WsOpened { socket });
+    let sent = read(&mut e, NOW + 1.);
+    let again = retry(refresh(&mut e, timer, REFRESH));
+    e.handle(NOW + 502., Event::TimerFired { timer: again }); // one read at a time
+    let again = retry(respond(&mut e, &sent, sol, ""));
+    assert!(!proven(&e), "asked for before the listing");
+    e.handle(NOW + 502., Event::TimerFired { timer: again });
+    let sent = read(&mut e, NOW + 502.);
+    respond(&mut e, &sent, sol, "");
+    assert!(proven(&e));
+}
+/// TEAL-1258: a refresh that lists nothing new cannot settle a list left incomplete by its own row.
+#[test]
+fn a_refresh_listing_nothing_new_leaves_the_positions_alone() {
+    let unreadable = r#"{"r":[{"s":"1","ep":"100","n":"100"}]}"#;
+    let (mut e, timer, _) = boot_with(unreadable);
+    assert!(e.store().loaded().positions && !e.store().positions_complete());
+    let actions = refresh(&mut e, timer, CATALOG);
+    assert!(!actions.iter().any(
+        |a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms <= NOW + 1_000.)
+            || matches!(a, Action::Http(r) if r.url.ends_with("/positions"))
+    ));
+}

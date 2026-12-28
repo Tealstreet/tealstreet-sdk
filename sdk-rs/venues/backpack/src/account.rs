@@ -622,7 +622,7 @@ impl Backpack {
                     } else {
                         self.report_unlisted_market(cx, &r.symbol);
                         for side in ["long", "short"] {
-                            rows.reject(Some(format!("{}-{side}", r.symbol)));
+                            rows.reject_in(Some(format!("{}-{side}", r.symbol)), &r.symbol);
                         }
                     }
                 } else if r.net_quantity != 0.0 || r.net_exposure_notional != 0.0 {
@@ -715,7 +715,7 @@ impl Backpack {
             } else {
                 self.report_unlisted_market(cx, &symbol);
                 for side in ["long", "short"] {
-                    rows.reject(Some(format!("{symbol}-{side}")));
+                    rows.reject_in(Some(format!("{symbol}-{side}")), &symbol);
                 }
             }
             return;
@@ -788,13 +788,17 @@ impl Backpack {
         let Request { read, data } = *pending;
         let next = data.next();
         if !(200..300).contains(&response.status) {
-            cx.startup_read_refused(&crate::trading::http_failure(
-                response.status,
-                format!("Backpack refused the API key: {}", response.body),
-            ));
+            let reason = crate::trading::refusal_text(response.body);
+            cx.startup_read_refused(
+                &crate::trading::http_failure(
+                    response.status,
+                    format!("Backpack refused the API key ({reason})"),
+                )
+                .venue_message(reason.clone()),
+            );
             cx.retried_failure(
                 "backpack.account:613",
-                format!("Backpack HTTP {}: {}", response.status, response.body),
+                format!("Backpack HTTP {}: {reason}", response.status),
             );
             if cx.finish_http_context(read.context()).is_ok() && cx.now.is_finite() {
                 self.next_account(cx, next);
@@ -831,11 +835,11 @@ impl Backpack {
                             self.account.position_skips.clear();
                         }
                         // A rejected row cannot prove its position flat; keep the stored copy.
-                        let complete = rows.rejected() == 0;
+                        let missing = rows.unproven().to_vec();
                         let rows =
                             rows.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                         cx.store.set_positions(rows);
-                        cx.store.reconcile_positions(complete);
+                        cx.store.reconcile_positions_except(true, &missing);
                     }
                 }
                 ReadData::Balance {

@@ -15,6 +15,7 @@
       "@tealstreet/logging/src": ["../logging/src"],
       "@tealstreet/logging/src/*": ["../logging/src/*"],
       "@tealstreet/http-over-websocket/*": ["../http-over-websocket/*"],
+      "@tealstreet/service-telemetry/*": ["../service-telemetry/*"],
       "@tealstreet/json-parse/*": ["../json-parse/*"],
       "@tealstreet/sleep/*": ["../sleep/*"],
       "@tealstreet/data-structures/src": ["../data-structures/src"],

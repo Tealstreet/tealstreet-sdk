@@ -63,3 +63,16 @@ exist or has already stopped" on amend-algos) is `Rejected` with `ErrorCause::Or
 edit changed nothing (`gone_code`). It drops "your stop is unchanged" and schedules the amend census,
 whose read takes the ended row out of the book (TEALSTREET-NEXT-ENQ, F9N). A join or leg deletion's
 51291 is not an edit and keeps its own handling.
+
+`positions_complete` (TEAL-1252): only a full, clean read (risk and every instrument type's `account/positions`) turns it
+on. Web takes a missing row on a complete list as a flat side and may treat its trade as closed, so nothing else may.
+OKX's `positions` channel sends two kinds of push: `event_update` holds only what changed (a close is `pos` 0), and
+`snapshot`, first and then about every 5 s while anything is open, lists everything, in pages (docs, and recorded live
+2026-12-27). Clean pushes change rows in place and leave the mark alone. An unreadable push, a lost or renewed private
+stream, or a snapshot without a held position ends it, and a read follows within 500 ms (`reread_positions`, TEAL-1258).
+A list that misses only named markets (`positions_complete_except`) counts as proven here: a push of such a position keeps
+it while the position is open, and its end asks for a new read.
+Reads are ordered against position pushes by `positions_heard`, never `revision`, which every order event moves too; a
+clean push during a read keeps a list that was already proven. Clearing the mark on every push left it off for up to the
+30 s config poll, so a flat account's first entry counted twice in the web app. Spot is left out of the stream-gap rule:
+its empty table is proven once and never read again. Pinned by `tests/positions_complete.rs`.

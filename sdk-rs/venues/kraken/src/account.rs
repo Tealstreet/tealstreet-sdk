@@ -1360,7 +1360,7 @@ impl Kraken {
                         let mapped = recovered(&builder, |p| (&p.id, &p.symbol));
                         self.account
                             .rearm_skips("position:", builder.rejected() == 0, mapped);
-                        let complete = builder.rejected() == 0 && request.unlisted.is_empty();
+                        let read = builder.rejected() == 0;
                         let mut positions =
                             builder.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                         if !self.account.snapshot_positions_seen
@@ -1376,7 +1376,7 @@ impl Kraken {
                         }
                         self.account.snapshot_positions_seen = true;
                         self.account_commit_positions(cx, positions);
-                        cx.store.reconcile_positions(complete);
+                        cx.store.reconcile_positions_except(read, &request.unlisted);
                     } else {
                         cx.notice(
                             Level::Warn,
@@ -1873,7 +1873,7 @@ impl Kraken {
                     }
                     self.account_commit_positions(cx, positions);
                     cx.store
-                        .reconcile_positions(!rejected && request.unlisted.is_empty());
+                        .reconcile_positions_except(!rejected, &request.unlisted);
                     if rejected {
                         let error = VenueError::new("Kraken positions: a row could not be mapped");
                         self.account.fresh_positions.failed(cx, 0, read, &error);

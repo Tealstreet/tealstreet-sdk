@@ -44,6 +44,12 @@ export type StoreData = {
      * read. Absent while the list is stale means the whole account (TEAL-992).
      */
     readonly ordersStaleSymbols?: Array<string>;
+    /**
+     * The only symbols, or market ids, whose positions the list can't show: markets the
+     * SDK doesn't list. Present only while `loaded.positionsComplete` is absent and every other
+     * listed symbol is proven (TEAL-1258).
+     */
+    readonly positionsCompleteExcept?: Array<string>;
     readonly options: StoreOptions;
     readonly updateIds: StoreUpdateIds;
     readonly messageHandlerStats?: Partial<Record<MessageHandlerStatsType, MessageHandlersStats>>;

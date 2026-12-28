@@ -2223,6 +2223,16 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 self.tickers();
                 return;
             }
+            Command::SetTickerReceipts { .. } => {
+                self.send(
+                    client,
+                    Outgoing::Text(encode_notice(ServerNotice::Error {
+                        command: None,
+                        error: "ticker receipts are not supported on a shared account",
+                    })),
+                );
+                return;
+            }
             // One engine serves every client, and hosted clients name tickers with
             // `SetTickerSymbols`: one client's interest must not narrow another's.
             Command::SetTickerInterest { .. } => {
@@ -2233,6 +2243,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         error: "ticker interest is not supported on a shared account",
                     })),
                 );
+                return;
+            }
+            // The trader's own rate: every client of this account belongs to them.
+            Command::SetBuilderFee { .. } => {
+                self.handle(command);
                 return;
             }
             // Shared and intent-neutral: the engine warns when nothing is live.
@@ -2558,7 +2573,9 @@ fn command_id(command: &mut Command) -> Option<&mut u32> {
         | Command::FetchCandles { command, .. }
         | Command::Venue { command, .. } => Some(command),
         Command::SetTickerSymbols { .. }
+        | Command::SetTickerReceipts { .. }
         | Command::SetTickerInterest { .. }
+        | Command::SetBuilderFee { .. }
         | Command::SubscribeOrderBook { .. }
         | Command::UnsubscribeOrderBook { .. }
         | Command::SubscribeCandles { .. }
@@ -2704,9 +2721,13 @@ fn segment_frame(frame: &[u8], max: usize) -> Option<Vec<Arc<[u8]>>> {
         at += bytes.len();
         match (kind, section_parent(kind)) {
             (section::STRINGS, _) => strings = bytes,
-            (section::STATUS | section::ORDERS_STALE_SYMBOLS | section::SETTINGS, _) => {
-                tail.push(bytes)
-            }
+            (
+                section::STATUS
+                | section::POSITIONS_COMPLETE_EXCEPT
+                | section::ORDERS_STALE_SYMBOLS
+                | section::SETTINGS,
+                _,
+            ) => tail.push(bytes),
             (_, Some(parent)) => {
                 let unit = units.last_mut().filter(|unit| unit.0 == parent)?;
                 unit.1 += bytes.len();
@@ -4317,13 +4338,14 @@ mod tests {
         assert!(segment_frame(&orphan, 900).is_none());
     }
 
-    /// TEAL-992: the stale symbols follow the STATUS they narrow, in the same segment.
+    /// TEAL-1258, TEAL-992: the symbols a list misses or is stale for follow the STATUS they narrow.
     #[test]
-    fn segments_keep_stale_symbols_with_their_status() {
+    fn segments_keep_named_symbols_with_their_status() {
         use safe_cex_engine::wire::section::*;
         let frame = kinded_frame(&[
             (STATUS, 64),
             (ORDERS_STALE_SYMBOLS, 16),
+            (POSITIONS_COMPLETE_EXCEPT, 16),
             (ORDERS, 400),
             (POSITIONS, 400),
             (BOOK, 400),
@@ -4334,7 +4356,10 @@ mod tests {
             .map(|(kind, _)| kind)
             .collect();
         let status = kinds.iter().position(|kind| *kind == STATUS).unwrap();
-        assert_eq!(kinds.get(status + 1), Some(&ORDERS_STALE_SYMBOLS));
+        assert_eq!(
+            kinds[status + 1..=status + 2],
+            [ORDERS_STALE_SYMBOLS, POSITIONS_COMPLETE_EXCEPT]
+        );
     }
 
     /// Codex on #4068 at 435edbcd: a segment carrying a replacement POSITIONS table

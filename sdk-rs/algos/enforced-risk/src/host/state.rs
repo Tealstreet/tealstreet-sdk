@@ -354,6 +354,12 @@ pub fn keeps_full_stop_on(exchange_name: &str) -> bool {
         )
 }
 
+/// TS: gathersOwnStops. Where one whole stop takes the place of all of auto stop loss's own sized ones
+/// (TEAL-1205): each buy brings its own. The trader's stops are not in it.
+pub fn gathers_own_stops(exchange_name: &str) -> bool {
+    exchange_name == "hyperliquid"
+}
+
 /// TS: holdsOneWholeStop. Whether a whole stop the trader set holds the side, so auto stop loss
 /// leaves it to that stop.
 pub fn holds_one_whole_stop(exchange_name: &str) -> bool {
@@ -2410,13 +2416,10 @@ impl AutoStopState {
     }
 
     /// TS: forgetLearnedAutoStopBandsBeyond. The bands of `account`'s symbols not in `live`.
-    pub fn forget_learned_bands_beyond(&mut self, account: &str, live: &[String]) {
+    pub fn forget_learned_bands_beyond(&mut self, account: &str, kept: &dyn Fn(&str) -> bool) {
         self.learned_bands.retain(|key, _| {
             let mut parts = key.split('\u{0}');
-            parts.next() != Some(account)
-                || parts
-                    .next()
-                    .is_none_or(|symbol| live.iter().any(|held| held == symbol))
+            parts.next() != Some(account) || parts.next().is_none_or(kept)
         });
     }
 

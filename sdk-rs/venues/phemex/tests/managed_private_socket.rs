@@ -729,6 +729,85 @@ fn a_working_successor_in_the_same_snapshot_covers_the_replace() {
     }
 }
 
+/// The live row of a refused replace: the order's id, Rejected, with no order type (TEAL-1158).
+fn refused_replace(version: u64) -> String {
+    at_version(ORDER, version).replace(
+        r#""ordType":"Limit","ordStatus":"New""#,
+        r#""ordStatus":"Rejected","execStatus":"ReplaceRejected""#,
+    )
+}
+
+/// The order rests on unchanged, so no successor row follows and nothing is stale.
+#[test]
+fn a_refused_replace_keeps_the_live_list_current_and_the_stream_open() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    let first = h.socket();
+    let refused = refused_replace(2);
+    assert!(refused.contains("ReplaceRejected"));
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{refused}]}}"#
+    ));
+    assert!(!h.e.store().loaded().orders_stale);
+    keep_alive(&mut h, NOW + 60_000.);
+    assert_eq!(h.socket(), first, "a refused edit never reconnects");
+    let order = h.e.store().order("one").unwrap();
+    assert_eq!((order.status, order.price), (OrderStatus::Open, 69000.));
+}
+
+#[test]
+fn a_refused_replace_after_a_finished_one_does_not_hide_its_successor() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    let marker = at_version(&replaced_out_order(), 2);
+    let successor = at_version(ORDER, 3)
+        .replace(
+            r#""ordStatus":"New""#,
+            r#""ordStatus":"New","execStatus":"ReAdded""#,
+        )
+        .replace("69000", "69100");
+    let refused = refused_replace(4);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{marker},{successor},{refused}]}}"#
+    ));
+    assert!(!h.e.store().loaded().orders_stale);
+    let order = h.e.store().order("one").unwrap();
+    assert_eq!((order.status, order.price), (OrderStatus::Open, 69100.));
+}
+
+/// A reconnect snapshot showing only the refusal of a known order cannot drop that order.
+#[test]
+fn a_snapshot_with_only_a_refused_replace_keeps_the_order_and_stays_stale() {
+    let refused = refused_replace(2);
+    for (rows, stale) in [
+        (refused.clone(), true),
+        (format!("{ORDER},{refused}"), false),
+        (format!("{refused},{ORDER}"), false),
+    ] {
+        let mut h = Harness::new();
+        h.open();
+        h.message(AUTHED);
+        h.message(&snapshot(1));
+        h.event(Event::WsClosed {
+            socket: h.socket(),
+            code: 1006,
+        });
+        h.advance(NOW + 10_000.);
+        h.open();
+        h.message(AUTHED);
+        h.message(&format!(
+            r#"{{"type":"snapshot","sequence":1,"orders_p":[{rows}]}}"#
+        ));
+        assert_eq!(h.e.store().loaded().orders_stale, stale, "{rows}");
+        let order = h.e.store().order("one").unwrap();
+        assert_eq!((order.status, order.price), (OrderStatus::Open, 69000.));
+    }
+}
+
 #[test]
 fn an_ordinary_cancel_at_the_replace_timestamp_is_ambiguous() {
     let mut h = Harness::new();
@@ -1377,7 +1456,8 @@ fn a_list_asked_for_behind_an_unfinished_write_never_overrules_its_answer() {
                 command: 1,
                 id: "one".into(),
                 price: Some(67900.),
-                amount: None,
+                // A move alone edits in place; a resize cancels first.
+                amount: Some(0.2),
             }
         } else {
             Command::CancelOrders {

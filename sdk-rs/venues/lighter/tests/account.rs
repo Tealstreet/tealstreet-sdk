@@ -207,6 +207,73 @@ fn failed_account_reads_preserve_balance_positions_and_settings() {
     assert_eq!(e.store().setting("ETH").unwrap().leverage, 10.0);
 }
 #[test]
+fn a_failed_snapshot_logs_its_status_and_reason() {
+    for (status, body, reason, code) in [
+        (429, "", "rate limited", None),
+        (429, "<html>a proxy page</html>", "rate limited", None),
+        (
+            200,
+            r#"{"code":23000,"message":"a venue text"}"#,
+            "rate limited",
+            Some("23000"),
+        ),
+        (
+            200,
+            r#"{"code":23100,"message":"a venue text"}"#,
+            "rate limited",
+            Some("23100"),
+        ),
+        (405, "", "rate limited", None),
+        (503, "a proxy page", "HTTP error", None),
+        (
+            200,
+            r#"{"code":21500,"message":"a venue text"}"#,
+            "refused in the answer",
+            Some("21500"),
+        ),
+        (
+            200,
+            r#"{"code":200,"accounts":7,"orders":7}"#,
+            "unreadable rows",
+            None,
+        ),
+    ] {
+        let (mut e, s) = ready_unopened();
+        e.handle(NOW + 1.0, Event::WsOpened { socket: s });
+        for r in requests(&mut e) {
+            reply_at(&mut e, NOW + 2.0, &r, status, body);
+        }
+        let logged = snapshot_failures(&mut e);
+        for read in ["account", "order"] {
+            let line = logged
+                .iter()
+                .find(|line| line.starts_with(&format!("Lighter {read} snapshot failed")))
+                .unwrap_or_else(|| panic!("{read}/{status}: {logged:?}"));
+            assert!(
+                line.contains(&format!("({reason}, HTTP {status}); preserving")),
+                "{line}"
+            );
+            assert!(code.is_none_or(|code| line.contains(code)), "{line}");
+            assert!(!line.contains("a proxy page") && !line.contains("a venue text"));
+        }
+    }
+}
+fn snapshot_failures(
+    e: &mut safe_cex_engine::Engine<safe_cex_venue_lighter::Lighter>,
+) -> Vec<String> {
+    safe_cex_engine::test_support::prepared_actions(e, NOW + 2.0)
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == "snapshot.discarded" =>
+            {
+                Some(format!("{} {:?}", event.message, event.fields))
+            }
+            _ => None,
+        })
+        .collect()
+}
+#[test]
 fn conditional_order_metadata_stays_sticky_across_sparse_updates() {
     let (mut e, s) = ready();
     message(
@@ -1366,6 +1433,7 @@ fn skipped_position_rows_keep_the_balance_updating() {
         reply_at(&mut e, NOW + 2., &request, 200, &body);
         assert_eq!(e.store().position("ETH").map(|p| p.contracts), eth, "{row}");
         assert!(!e.store().positions_complete(), "{row}");
+        assert_eq!(e.store().positions_complete_except().join(","), "");
         let balance = e.store().balance();
         assert_eq!(
             (balance.total, balance.free, balance.used),

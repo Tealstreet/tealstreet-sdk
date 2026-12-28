@@ -55,6 +55,28 @@ test('a write disconnected before claim is preparation failure; loss after hando
   }
 });
 
+// TEALSTREET-NEXT-EJZ: the SDK engine transport's own deadline aborts a sent request with its
+// timed-out preparation error, which has no own `name`; it read as `cause: unknown`.
+test('a sent request whose transport deadline expires fails as a timeout, not an unknown cause', async () => {
+  const expired = () => Object.assign(new HttpPreparationError('timedOut'), { message: 'HTTP request timed out (class=orderWrite budget=20000ms elapsed=20001ms)' });
+  for (const handoff of ['response', 'body']) {
+    const r = rig(() => ({ bind: () => ({
+      ready: () => true,
+      dispatch: () => handoff === 'response' ? Promise.reject(expired())
+        : Promise.resolve({ status: 200, body: (async function* () { throw expired(); })() }),
+    }) }));
+    const losses = [];
+    const events = [];
+    r.host.engine.httpFailed = (_, message) => { losses.push(message); return ''; };
+    r.host.handlers.onEvent = (event) => { if (event.code === 'http.request_failed') events.push(event.fields); };
+    r.host.execute(prepare); await tick();
+    // A body that fails after the headers keeps its separate, unchanged response-body failure.
+    assert.deepEqual(losses, [handoff === 'response' ? 'HTTP transport request failed (cause: timeout)' : 'HTTP response body failed']);
+    if (handoff === 'response') assert.deepEqual(events.map(({ kind, phase }) => [kind, phase]), [['network', 'released']]);
+    r.host.dispose();
+  }
+});
+
 test('a reconciliation event reaches the existing event handler after the Unknown command retired', async () => {
   const r = rig(() => { assert.fail('no transport needed'); });
   let command;
@@ -511,6 +533,24 @@ test('throwing post-handoff diagnostics cannot strand a rejected response or bec
   assert.deepEqual(r.events, [['prepared', token, '1'], ['claim', permit, 0], ['send'], ['httpFailed']]);
   assert.equal(r.host.managedHttp.resources.size, 0);
   r.host.dispose();
+});
+
+test('only the marked proxy refusal settles as unsent, once; anything else stays unconfirmed', async () => {
+  const refusal = (code) => Object.assign(new Error('Tealstreet proxy refused our proxy authorization'), code && { code });
+  const getter = Object.defineProperty(refusal(), 'code', { get() { throw new Error('hostile'); } });
+  for (const [error, exported, settled] of [
+    [refusal('PROXY_AUTHORIZATION_REFUSED'), true, 'httpProxyRefused'],
+    [refusal('PROXY_AUTHORIZATION_REFUSED'), false, 'httpFailed'],
+    [refusal(), true, 'httpFailed'],
+    [getter, true, 'httpFailed'],
+  ]) {
+    const r = rig(() => ({ bind: () => ({ ready: () => true, dispatch() { r.events.push(['send']); return Promise.reject(error); } }) }));
+    if (exported) r.host.engine.httpProxyRefused = () => { r.events.push(['httpProxyRefused']); return JSON.stringify([cancel]); };
+    r.host.execute(prepare); await tick();
+    assert.deepEqual(r.events.map(([kind]) => kind), ['prepared', 'claim', 'send', 'drain', settled]);
+    assert.equal(r.host.managedHttp.resources.size, 0);
+    r.host.dispose();
+  }
 });
 
 test('managed retirement aborts the exact primitive provider and ignores its late result', async () => {

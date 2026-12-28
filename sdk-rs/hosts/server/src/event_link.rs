@@ -25,6 +25,7 @@ use tokio_tungstenite::tungstenite::Message;
 mod interest;
 mod outbox;
 mod positions;
+pub(crate) mod replay;
 #[cfg(test)]
 mod tests;
 
@@ -171,19 +172,26 @@ pub(crate) type Source = Arc<
 pub struct EventLink {
     outbox: Arc<Outbox>,
     task: tokio::task::JoinHandle<()>,
+    /// Hands the hub's `replay` windows to residents (§10.4).
+    replays: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for EventLink {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(replays) = &self.replays {
+            replays.abort();
+        }
     }
 }
 
 impl EventLink {
     /// Drains `outbox`, the registry's (`Registry::with_events`).
     pub fn start(config: Config, registry: Arc<Registry>, outbox: Arc<Outbox>) -> Self {
-        let source = registry_source(registry, outbox.clone());
-        Self::start_with(config, source, outbox, TICK)
+        let source = registry_source(registry.clone(), outbox.clone());
+        let mut link = Self::start_with(config, source, outbox.clone(), TICK);
+        link.replays = Some(tokio::spawn(replay::route(registry, outbox)));
+        link
     }
 
     pub(crate) fn start_with(
@@ -193,7 +201,11 @@ impl EventLink {
         tick: Duration,
     ) -> Self {
         let task = tokio::spawn(run(config, source, outbox.clone(), tick));
-        Self { outbox, task }
+        Self {
+            outbox,
+            task,
+            replays: None,
+        }
     }
 
     /// Names transitions `from..=to` of an epoch the outbox evicted (§7). It
@@ -877,6 +889,7 @@ fn receive(text: &str, received: Instant, leases: &mut Leases, outbox: &Outbox) 
             };
         }
         HubFrame::Ack { ids, refused } => outbox.ack(&ids, &refused),
+        HubFrame::Replay(replay) => outbox.replays.request(replay),
         HubFrame::Unknown => {}
     }
     Change::default()

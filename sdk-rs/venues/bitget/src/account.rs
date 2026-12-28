@@ -977,7 +977,12 @@ impl BitgetFutures {
                             "skipped Bitget position record {}: {error}",
                             key.as_ref().map_or("without symbol", |(s, _)| s.as_str())
                         );
-                        skipped.skip(cx, key, Level::Warn, message);
+                        let missing = key
+                            .as_ref()
+                            .map(|(symbol, _)| symbol.clone())
+                            .filter(|symbol| cx.store.market(symbol).is_none())
+                            .unwrap_or_default();
+                        skipped.skip_in(cx, key, &missing, Level::Warn, message);
                     }
                 }
             }
@@ -1213,8 +1218,9 @@ impl BitgetFutures {
                 // A position message since this read's cut, even an empty one, supersedes it:
                 // like a held read, it neither proves absence nor answers; the next read can.
                 let superseded = cut.ordinal != self.account.position_ordinal;
-                cx.store.reconcile_positions(
-                    skipped.rejected() == 0 && conflicts.is_empty() && !stream_held && !superseded,
+                cx.store.reconcile_positions_except(
+                    conflicts.is_empty() && !stream_held && !superseded,
+                    skipped.unproven(),
                 );
                 // Only this read's own admitted rows that every later filter kept carry a
                 // split, and only onto that same occurrence; a duplicated identity keeps none.
@@ -1573,7 +1579,7 @@ impl BitgetFutures {
     ) {
         if rejected {
             let error = VenueError::new("Bitget positions: a row could not be mapped");
-            self.account.fresh_positions.failed(cx, 0, read, &error);
+            self.account.fresh_positions.unmapped(cx, 0, read, &error);
         } else if !stream_held {
             self.account.fresh_positions.committed(cx, 0, read, &[]);
         }

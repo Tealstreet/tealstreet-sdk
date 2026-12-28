@@ -41,12 +41,17 @@ pub struct TradeRead {
     /// TS `reduceOnlyMarket(market)`.
     pub reduce_only_market: bool,
     pub balance_in_quote: bool,
-    /// The margin-currency slice plus its unrealized PnL; NaN while no balance is loaded.
+    /// The margin-currency slice plus its unrealized PnL; NaN while no balance is
+    /// loaded, or the margin coin has no row yet (`lacks_margin_row`).
     pub adjusted_balance: f64,
     pub positions: Vec<Position>,
     pub positions_loaded: bool,
-    /// The list is known to hold every open position (TS `loaded.positionsComplete`).
+    /// The list is known to hold every open position on this market (TS `listCovers`).
     pub positions_complete: bool,
+    /// A stream gap may have outdated the list, which stays `positions_complete` (TS `loaded.positionsStale`).
+    pub positions_stale: bool,
+    /// The account reports hedge mode (TS `store.options.isHedged`), for a trade with no row to read it from.
+    pub account_hedged: bool,
     /// The symbol's rows in store order, attached legs not folded.
     pub orders: Vec<Rc<Order>>,
     pub native_remaining: OrderHook<f64>,
@@ -302,8 +307,11 @@ pub fn read_trade(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Opti
     let option = extras.option_symbols.iter().any(|s| s == symbol);
     let market = market_of(listed, option);
     let balance = store.balance.as_ref();
-    let adjusted_balance =
-        balance_slice(balance, extras, &market).map_or(f64::NAN, |slice| slice.total + slice.upnl);
+    let adjusted_balance = if lacks_margin_row(extras, &market) {
+        f64::NAN // no reading, so what is priced from it waits
+    } else {
+        balance_slice(balance, extras, &market).map_or(f64::NAN, |slice| slice.total + slice.upnl)
+    };
     let positions = store
         .positions
         .iter()
@@ -326,7 +334,10 @@ pub fn read_trade(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Opti
         adjusted_balance,
         positions,
         positions_loaded: store.loaded.is_some_and(|loaded| loaded.positions),
-        positions_complete: store.loaded.is_some_and(|loaded| loaded.positions_complete),
+        positions_complete: store.positions_complete_for(symbol),
+        positions_stale: store.loaded.is_some_and(|loaded| loaded.positions_stale),
+        // the algo store holds no account mode; a host that knows it sets it
+        account_hedged: false,
         orders: rows.iter().map(|row| Rc::new(order_of(row))).collect(),
         native_remaining: native_remaining_of(&rows),
         reference_price: ticker_last(store, symbol),
@@ -642,6 +653,24 @@ pub(crate) mod tests {
         assert_eq!(trade.lot_step, Some(0.001));
         assert_eq!(trade.minimum_amount, 0.002);
         assert!(trade.positions_loaded && trade.reduce_only_market && !trade.balance_in_quote);
+        // currencies listed, but not the coin an inverse market is margined in: no reading
+        let mut inverse = engine_market("BTCUSD");
+        inverse.is_inverse = Some(true);
+        store.markets.insert("BTCUSD".into(), inverse);
+        let listed = |currency: &str| StoreExtras {
+            currency_balances: Some(vec![engine::CurrencyBalance {
+                currency: currency.into(),
+                balance: balance(0.5, 0.0),
+            }]),
+            ..Default::default()
+        };
+        let adjusted = |extras: &StoreExtras, symbol: &str| {
+            read_trade(&store, extras, symbol).unwrap().adjusted_balance
+        };
+        assert!(adjusted(&listed("USDT"), "BTCUSD").is_nan());
+        assert_eq!(adjusted(&listed("BTC"), "BTCUSD"), 0.5);
+        assert_eq!(adjusted(&StoreExtras::default(), "BTCUSD"), 10_025.0);
+        assert_eq!(adjusted(&listed("USDC"), "BTCUSDT"), 10_025.0);
         store.balance = None;
         assert!(
             read_trade(&store, &extras, "BTCUSDT")

@@ -320,6 +320,7 @@ describe('closed history diagnostic tags', () => {
     'ORDER_GONE',
     'STALE_NONCE',
     'ORDER_FENCED',
+    'PROXY_AUTHORIZATION',
     'PROTECTIVE_AMEND_REFUSED',
     'REDUCE_ONLY_NO_POSITION',
     'POST_ONLY_WOULD_TAKE',
@@ -335,6 +336,8 @@ describe('closed history diagnostic tags', () => {
     'HISTORY_WINDOW_MISMATCH',
     'HISTORY_NETWORK',
     'HISTORY_TIMEOUT',
+    'DEVICE_CLOCK',
+    'SIGNING_KEY_UNREADABLE',
   ])('keeps the native cause %s', (causeCode) => {
     expect(exchangeErrorTags({ causeCode })).toEqual({ cause_code: causeCode });
   });

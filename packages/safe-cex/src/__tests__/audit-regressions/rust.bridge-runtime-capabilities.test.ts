@@ -10,7 +10,7 @@ import { enforcesReduceOnly, refusesRestingEntryLegs } from '../../exchanges/bas
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderType } from '../../types';
-import { adoptEngineCapabilities } from '../fixtures/engineCapabilities';
+import { adoptEngineCapabilities, BYBIT_OPTION_CAPABILITIES } from '../fixtures/engineCapabilities';
 
 vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
   const { retainedRustPolicy } = await import('../reference/retainedRustPolicy');
@@ -87,6 +87,42 @@ it.each([
     expect(command).toHaveBeenCalledExactlyOnceWith({ op: 'fetchFills', from: expectedFrom, to: expectedTo });
   },
 );
+
+// 'unknown' is the frame reader's name; a server's JSON record carries its own newer one.
+it.each(['unknown', 'aNewerRule'])('refuses to read fills under the %s time rule with its own engine, unsent', async (rule) => {
+  const { exchange, command } = make('binance', {
+    fillHistoryTime: rule as EngineCapabilities['fillHistoryTime'],
+  });
+  const refusal = { kind: 'unsupported', outcome: 'notSent', message: expect.stringMatching(/older than the server/) };
+  await expect(exchange.fetchHistoricalFills({ from: 1, to: 2 })).rejects.toMatchObject(refusal);
+  await expect(exchange.fetchHistoricalFills({})).rejects.toMatchObject(refusal);
+  expect(command).not.toHaveBeenCalled();
+  await exchange.fetchHistoricalOrders({ from: 1, to: 2 });
+  expect(command).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ op: 'fetchOrderHistory' }));
+});
+
+it("reads a newer server's position history reader as unsupported", async () => {
+  const { exchange, command } = make('bybit', { positionHistory: 'aNewerReader' as 'unsupported' });
+  const { exchange: known } = make('bybit', { positionHistory: 'unsupported' });
+  const read = (from: RustEngineExchange) =>
+    from.fetchHistoricalPositions({ account: 'fixture' }).then(
+      (records) => ({ records }),
+      (error: Error) => ({ error: error.message }),
+    );
+  expect(await read(exchange)).toEqual(await read(known));
+  expect(command).not.toHaveBeenCalled();
+});
+
+it('refuses account greeks from a source only a newer server knows, unsent', async () => {
+  const { exchange, command } = make('bybit', {
+    options: true,
+    optionCapabilities: { ...BYBIT_OPTION_CAPABILITIES, accountGreeks: 'aNewerSource' as 'none' },
+  });
+  expect(exchange.capabilities.accountGreeks).toBe(false);
+  expect(exchange.capabilities.optionChain).toBe(true);
+  await expect(exchange.fetchAccountGreeks()).rejects.toThrow('this app is older than the server');
+  expect(command).not.toHaveBeenCalled();
+});
 
 it.each([
   ['fillsAccount', false],

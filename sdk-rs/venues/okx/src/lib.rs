@@ -980,6 +980,10 @@ impl Venue for Okx {
         Some(unknown_telemetry::project)
     }
 
+    fn places_stop_limits(&self) -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("OKX")
     }
@@ -1246,14 +1250,12 @@ impl Venue for Okx {
             event: Option<&'a serde_json::value::RawValue>,
             #[serde(borrow)]
             arg: PositionChannel<'a>,
-            #[serde(default, borrow)]
-            data: Option<&'a serde_json::value::RawValue>,
         }
         #[derive(serde::Deserialize)]
         struct PositionChannel<'a> {
             channel: &'a str,
         }
-        if self.connections[channel]
+        let positions_push = self.connections[channel]
             .feed
             .is_some_and(|feed| cx.socket_authenticated(feed))
             && serde_json::from_str::<PositionTopic<'_>>(text).is_ok_and(|message| {
@@ -1264,16 +1266,16 @@ impl Venue for Okx {
                             r#""subscribe""# | r#""unsubscribe""# | r#""error""# | r#""login""#
                         )
                     })
-                    && !message
-                        .data
-                        .is_some_and(|data| self.positions_readable(cx, data.get()))
-            })
-        {
-            cx.store.invalidate_positions();
+            });
+        if positions_push {
             self.account.revision += 1;
-            self.reread_positions(cx);
+            self.account.positions_heard += 1;
         }
-        let Ok(message) = serde_json::from_str::<wire::Message<'_>>(text) else {
+        let message = serde_json::from_str::<wire::Message<'_>>(text);
+        if positions_push && !message.as_ref().is_ok_and(|m| m.data.is_some()) {
+            self.positions_unproven(cx);
+        }
+        let Ok(message) = message else {
             return;
         };
         if message.event == "channel-conn-count-error"
@@ -1891,6 +1893,10 @@ impl Venue for Okx {
                     }
                 }
                 cx.store.set_markets(merged);
+                // A position on a market listed only now has no row yet.
+                if cx.store.positions_outlisted() {
+                    self.reread_positions(cx);
+                }
                 // A dropped market's last quote leaves with it.
                 if cx
                     .store

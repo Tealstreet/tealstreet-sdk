@@ -45,6 +45,28 @@ Position population proof and the venue rejection audit are documented in
 [`POSITION_COMPLETENESS.md`](POSITION_COMPLETENESS.md). Consumers must require
 `loaded.positionsComplete` before interpreting an empty table as flat.
 
+`positionsCompleteExcept`, beside `loaded` (section 39 `POSITIONS_COMPLETE_EXCEPT`, sent after
+STATUS), names the only symbols a list that is otherwise whole can't show: positions on markets
+the SDK doesn't list, by the symbol or id they would be listed under (TEAL-1258).
+`positionsComplete` stays unset beside it, so a reader that knows only that flag proves nothing,
+as before.
+
+- A listed symbol with no row is flat when the list is current (`positionsStale` clear) and either
+  `positionsComplete` is set, or the names are present and neither its symbol nor its market id is
+  among them (`Store::positions_complete_for`). A named symbol, and any symbol the SDK doesn't
+  list, proves nothing.
+- Absent beside an unset `positionsComplete` means nothing is proven: a row nobody could read well
+  enough to name, a row of a listed market that couldn't be read, a read that didn't hold, more
+  than 64 names, or an older source.
+- A venue passes what it couldn't show to `reconcile_positions_except`: the symbol or id the store
+  would list the market under, only where its own market lookup found nothing, and `""` for any
+  other row it couldn't map (`RowAdmission::reject_in` keeps both). It answers `readPositions` after
+  such a list with `FreshPositions::unmapped`; `failed` would take the names away again.
+- A market listed later ends the exception until the next list, since its row can be shown now. A
+  list whose read was sent before the listing can't name anything either: the store refuses the
+  names, so its list is plainly incomplete. OKX and GRVT then list again themselves
+  (`Store::positions_outlisted`); the others poll.
+
 `loaded.ordersStale` (STATUS loaded bit 6) means a socket that carries account
 orders closed or reopened, and the account has not been listed whole since.
 `loaded.orders` stays true and the last rows stay visible, so reads and cancels
@@ -68,7 +90,7 @@ not at all after a failed read. An older source never sends the bit.
 
 A working order the SDK can't read, on a venue that says so (OKX, Phemex), stales only its own
 symbol (TEAL-992). `loaded.ordersStale` is still set, exactly as for a gap, and
-the store's `ordersStaleSymbols`, beside `loaded` (section 38 `ORDERS_STALE_SYMBOLS`, sent after STATUS) names the only
+the store's `ordersStaleSymbols`, beside `loaded` (section 40 `ORDERS_STALE_SYMBOLS`, sent after STATUS) names the only
 symbols it is about. Absent beside a set flag means the whole account: a gap, a failed read, an
 unreadable order on no known market, or an older source.
 
@@ -231,6 +253,17 @@ Mutation Context, followed by `Cx::send_websocket_write`. The host must enable
 the typed write handoff and consume its single-use binding through
 `Engine::claim_websocket_write` immediately before the physical send. The shared
 write lifecycle reports transport-neutral timeout and unproven-outcome errors.
+
+## Stops with a limit price (TEAL-1178)
+
+A standalone `stop_market` or `take_profit_market` order fires at `triggerPrice` and runs at
+market when `price` agrees with it or is absent. When the two differ it is a stop-limit:
+fire at `triggerPrice`, rest at `price`. An adapter that reads only one of them places a
+different order than the one asked for, so the engine refuses a two-price stop `NotSent`
+before any venue sees it (`PlaceOrderOpts::stop_limit_refusal`) unless the venue declares
+`Venue::places_stop_limits` and formats `PlaceOrderOpts::stop_limit_price`. OKX, Phemex
+perpetuals and Bitget futures do. They need a size (a whole-position stop runs at market only,
+OKX 51330) and good-till-cancelled.
 
 ## Journal-only Unknown telemetry
 
@@ -647,6 +680,16 @@ The published WEEX and Orderly error tables contain no dedicated codes for eithe
 case; their command errors stay untyped. Backpack's REST error schema likewise
 has no documented dedicated code, so its new mapping uses documented stream
 expiry reasons only. No speculative code or message-substring mapping is added.
+
+## Stop sizes that round to zero (TEAL-1165)
+
+Many venues read a stop or take profit of size 0 as the whole position. The engine
+(`engine/src/order_minimum.rs`) therefore refuses a command `notSent`, before any venue
+sees it, when a stop, take profit or trailing stop has a non-zero size that rounds to 0,
+or when any row's size is negative or not finite. One such row refuses its whole batch.
+An explicit 0 still means the whole position, and `close: true` rows are exempt because
+their amount is not the size sent. Other rows below the venue minimum keep the older rule:
+a batch with any sendable row goes to the venue.
 
 ## Independent cascade cleanup (TEAL-362)
 

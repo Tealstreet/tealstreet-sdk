@@ -925,7 +925,11 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         Some("PartialStopLoss" | "PartialTakeProfit") if hyro => Some("Partial"),
         _ => None,
     });
-    let position_bound = matches!(tpsl_mode, Some("Full" | "Partial"));
+    // A trigger entry carrying its own stop has a `tpslMode` too: there it is the leg's mode, and
+    // the row still opens a position (live 2026-12-27, TEAL-1286).
+    let trigger_entry =
+        !hyro && stop_order_type == Some("Stop") && !o.reduce_only && !o.close_on_trigger;
+    let position_bound = !trigger_entry && matches!(tpsl_mode, Some("Full" | "Partial"));
     let create_type = present(&o.create_type);
     let from_create_type = position_bound
         .then(|| match create_type? {
@@ -2059,7 +2063,7 @@ impl BybitLinear {
         );
         // An overtaken snapshot may still publish rows, but never proves absence.
         cx.store
-            .reconcile_positions(snapshot.unlisted.is_empty() && !moved);
+            .reconcile_positions_except(!moved, &snapshot.unlisted);
         cx.store.set_hedged(false);
         self.account.wallet = snapshot.wallet;
         self.account.coins = Some(snapshot.coins);
@@ -3951,6 +3955,11 @@ impl BybitLinear {
                             self.account.coins = Some(coins);
                             self.account.spot_coins = spot;
                             self.commit_balance(cx);
+                            if self.account.spot_coins.is_some()
+                                && self.category == self.primary_category
+                            {
+                                cx.store.currency_balances_read();
+                            }
                         }
                     }
                     Err(message) => {
@@ -4366,8 +4375,9 @@ impl BybitLinear {
             cx.store.set_position_greeks(greek_rows);
         }
         self.positions_loaded.insert(self.category);
-        if !join.rejected.any() && !frame_held && join.unlisted.is_empty() {
-            self.positions_clean.insert(self.category);
+        if !join.rejected.any() && !frame_held {
+            self.positions_clean
+                .insert(self.category, join.unlisted.clone());
         } else {
             self.positions_clean.remove(&self.category);
         }
@@ -4382,12 +4392,19 @@ impl BybitLinear {
                 .into_iter()
                 .map(Category::as_str)
                 .collect();
+            let categories = self.categories();
+            let missing: Vec<String> = categories
+                .iter()
+                .filter_map(|c| self.positions_clean.get(c))
+                .flatten()
+                .cloned()
+                .collect();
             cx.store.reconcile_positions_part(
                 !self.option_degraded
-                    && self
-                        .categories()
+                    && categories
                         .iter()
-                        .all(|c| self.positions_clean.contains(c)),
+                        .all(|c| self.positions_clean.contains_key(c)),
+                &missing,
                 self.category.as_str(),
                 &account,
             );
@@ -4606,6 +4623,25 @@ mod tests {
         );
         assert_eq!((moved.free, moved.used), (read.free, read.used));
         assert_eq!((read.free, moved.upnl), (905.0, 30.0));
+    }
+
+    /// TEAL-1293, read live 2026-12-27 with the figures replaced: Bybit sends no `free` and leaves
+    /// `availableToWithdraw` empty, so what a Spot sell can spend is the wallet less what is locked.
+    #[test]
+    fn a_bought_spot_coin_is_free_less_what_is_locked() {
+        for (locked, free) in [("0", 0.999), ("0.5", 0.499), ("0.999", 0.0)] {
+            let json = serde_json::json!({"accountType":"UNIFIED", "totalInitialMargin":"0", "totalAvailableBalance":"500",
+                "coin":[{"coin":"LTC", "equity":"0.999", "walletBalance":"0.999", "usdValue":"99.9", "locked":locked,
+                    "bonus":"0", "availableToWithdraw":"", "availableToBorrow":"", "totalOrderIM":"0",
+                    "totalPositionIM":"0", "borrowAmount":"0.000000000000000000", "spotBorrow":"0",
+                    "marginCollateral":true, "collateralSwitch":true}]})
+            .to_string();
+            let account: WalletAccount<'_> = serde_json::from_str(&json).unwrap();
+            let wallet = Wallet::from_wire(&account);
+            let coins = SpotCoin::all(&account);
+            let read = coins[0].free(&wallet, MarginType::Cross).unwrap();
+            assert!((read - free).abs() < 1e-12, "locked {locked}: {read}");
+        }
     }
 
     #[test]
@@ -4856,6 +4892,49 @@ mod row_class_tests {
                     Some(scope)
                 );
             }
+        }
+    }
+
+    /// TEAL-1286: a trigger entry with its own stop carries the stop's `tpslMode`. It stays an opening order, never a
+    /// position's stop, and its stop is read as its leg.
+    #[test]
+    fn a_trigger_entry_with_its_own_stop_opens_and_its_stop_is_its_leg() {
+        let rows = include_str!("wire_rows/live-entry-stops.jsonl");
+        let live = rows.lines().next().unwrap();
+        let mapped = |json: &str, hyro| {
+            let row: OrderRow<'_> = serde_json::from_str(json).unwrap();
+            map_order(&row, &Store::default(), 1., hyro).unwrap()
+        };
+        for (symbol, mode) in [
+            ("BTCUSDT", "Partial"),
+            ("BTCUSDT", "Full"),
+            ("BTCUSD", "Partial"),
+        ] {
+            let json = live.replace("BTCUSDT", symbol).replace("Partial", mode);
+            let row = mapped(&json, false);
+            assert!(!row.position_bound, "{symbol} {mode}");
+            let [entry, stop] = &row.orders[..] else {
+                panic!("the entry and its stop: {:?}", row.orders);
+            };
+            assert_eq!(
+                (entry.kind, entry.side, entry.price, entry.amount),
+                (OrderType::Conditional, OrderSide::Buy, 110., 1.)
+            );
+            assert!(!entry.reduce_only);
+            assert_eq!(entry.close, Some(false));
+            let scope = |order: &Order| order.extra.as_ref().and_then(|extra| extra.stop_scope);
+            assert_eq!(scope(entry), None);
+            assert_eq!(
+                (stop.kind, stop.side, stop.price),
+                (OrderType::StopLoss, OrderSide::Sell, 104.)
+            );
+            assert_eq!(stop.parent_id.as_deref(), Some("trigger-entry"));
+            assert_eq!(scope(stop), Some(StopScope::Position));
+        }
+        // A closing `Stop` row keeps its reading, and HyroTrader's rows were not measured.
+        let closing = live.replace("\"reduceOnly\":false", "\"reduceOnly\":true");
+        for (json, hyro) in [(closing.as_str(), false), (live, true)] {
+            assert_eq!(mapped(json, hyro).orders[0].kind, OrderType::StopLoss);
         }
     }
 

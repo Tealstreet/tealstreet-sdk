@@ -75,6 +75,10 @@ quantity. For amount 11/max 5/step 1, the primary entry is `[3,3,3,1]` (sum 10),
 while SL and TP are each `[11]`. The kept entry under-allocation does not change
 attached protection quantities; standalone stops retain the primary split policy.
 
+A Spot limit order, IOC and FOK included, refuses attached SL/TP before anything is sent
+(`refusesRestingEntryLegs`, TEAL-1285): the children are orders of their own, sent without
+waiting for the fill, so one could fill although the entry never did. Market orders keep them.
+
 After a definite native batch item refusal in a successful HTTP response, USD-M
 and COIN-M continue later chunks and attached children, matching the reference's
 per-item logging loop. Returned signature-error rows also continue without
@@ -408,6 +412,17 @@ Network/Unknown. No exception text grants a resend after handoff.
 PM keeps cancel-replace for limits, although Binance publishes `PUT /papi/v1/um/order`.
 Spot and Options have no modify. Every stop, take-profit and trailing stop is an algo
 order, which the modify endpoint does not accept.
+
+### Linked Spot orders (TEAL-1285)
+
+Orders placed as a Binance order list (OCO, OTO, OTOCO, OPO, OPOCO), for example on
+Binance's own site, share an `orderListId`. Binance: "Canceling an individual order from an order
+list will cancel the entire order list" (`DELETE /api/v3/orderList` notes). A Spot amend cancels
+first, so it would lose the other side with nothing placed for it. An amend, of price or
+size, of any order in a list is therefore refused NotSent, and both orders keep resting.
+Membership comes from `orderListId` in `openOrders` and `g` in `executionReport`; -1 or an
+absent field means no list. The last order left of an OTO is still refused, because the row
+does not say whether its partner has finished. Cancelling is unchanged.
 
 ### Price band before a cancel-replace
 

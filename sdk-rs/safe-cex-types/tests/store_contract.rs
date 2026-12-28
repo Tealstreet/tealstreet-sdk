@@ -165,3 +165,15 @@ fn stale_symbols_are_optional_and_round_trip() {
     let store: StoreData = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(serde_json::to_value(&store).unwrap(), value);
 }
+
+#[test]
+fn the_symbols_a_position_list_misses_are_optional_and_round_trip() {
+    let old = serde_json::to_value(initial_store_data()).unwrap();
+    assert!(old.get("positionsCompleteExcept").is_none());
+    let store: StoreData = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(store.positions_complete_except, None, "proves nothing");
+    let mut value = old;
+    value["positionsCompleteExcept"] = json!(["NEW-PERP"]);
+    let store: StoreData = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&store).unwrap(), value);
+}

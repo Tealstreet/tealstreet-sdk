@@ -408,10 +408,14 @@ pub(crate) fn key_refusal(response: &Response<'_>) -> Option<safe_cex_engine::Ve
     crate::trading::KEY_REFUSALS
         .contains(&evidence.code)
         .then(|| {
-            safe_cex_engine::VenueError::new(format!("BingX refused the API key: {}", evidence.msg))
-                .kind(safe_cex_engine::ErrorKind::AuthInvalid)
-                .venue_code(evidence.code.to_string())
-                .venue_message(evidence.msg.to_string())
+            let reason = safe_cex_engine::diagnostic::venue_reason(&evidence.msg);
+            safe_cex_engine::VenueError::new(format!(
+                "BingX refused the API key{}",
+                safe_cex_engine::diagnostic::bracketed(&reason)
+            ))
+            .kind(safe_cex_engine::ErrorKind::AuthInvalid)
+            .venue_code(evidence.code.to_string())
+            .venue_message(reason)
         })
 }
 /// A typed cause for a failing read: a refused key, or a rate limit.
@@ -1140,7 +1144,7 @@ impl Account {
                                 code::ROW_SKIPPED,
                                 format!("Skipping BingX position on uncatalogued market {symbol}"),
                             );
-                            unlisted.push(symbol);
+                            unlisted.push(row.symbol.to_string());
                         }
                     }
                     return;
@@ -1485,6 +1489,8 @@ impl Account {
                 if revision == self.positions_revision {
                     let rejected = !skipped.is_empty();
                     let unidentified = skipped.iter().any(String::is_empty);
+                    let native = unlisted;
+                    let unlisted: Vec<_> = native.iter().map(|id| id.replace('-', "")).collect();
                     // A malformed row never closes the known position it names
                     // (by id, or by symbol when its side is unreadable).
                     let kept: Vec<_> = cx
@@ -1506,8 +1512,7 @@ impl Account {
                     });
                     rows.extend(kept);
                     cx.store.set_positions(rows);
-                    cx.store
-                        .reconcile_positions(!rejected && unlisted.is_empty());
+                    cx.store.reconcile_positions_except(!rejected, &native);
                     if !settings.is_empty() {
                         self.settings_changed();
                     }
@@ -2775,6 +2780,26 @@ mod sign_failure_owners {
 mod tests {
     use super::*;
     use safe_cex_engine::{Action, Command, Event, Venue, book::Book, wire};
+
+    #[test]
+    fn a_key_refusal_shows_the_cleaned_reason() {
+        let error = key_refusal(&Response {
+            status: 200,
+            headers: "",
+            body: r#"{"code":100001,"msg":"sign error\nfor https://example.test/x?made=up"}"#,
+        })
+        .unwrap();
+        let said = "sign error for https://example.test/x?[redacted]";
+        assert_eq!(error.message, format!("BingX refused the API key ({said})"));
+        assert_eq!(error.venue_message.as_deref(), Some(said));
+        let silent = key_refusal(&Response {
+            status: 200,
+            headers: "",
+            body: r#"{"code":100001,"msg":""}"#,
+        })
+        .unwrap();
+        assert_eq!(silent.message, "BingX refused the API key");
+    }
 
     #[derive(Default)]
     struct PlacementVenue {

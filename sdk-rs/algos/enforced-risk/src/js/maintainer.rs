@@ -13,8 +13,8 @@ use serde::Deserialize;
 use super::trade::trade_of;
 use super::wire::{Res, Wire, obj};
 use crate::cli_gate::{
-    AutoStopHost, CliOrder, RunningChase, RunningTwap, build_cli_enforced_risk_book, leg_of,
-    messages as cli_messages, proven_legs, running_cli_algo_entries,
+    AutoStopHost, CliOrder, RunningChase, RunningTwap, build_cli_enforced_risk_book,
+    is_hedged_trade, leg_of, messages as cli_messages, proven_legs, running_cli_algo_entries,
 };
 use crate::host::closed_trade::{SideAsk, SidePosition, TradesView, lists_live};
 use crate::host::maintainer::{
@@ -34,8 +34,7 @@ use crate::reservations::{
 };
 use crate::settings::{AccountPolicy, PlannedStops, resolve_enforced_risk_account};
 use crate::types::{
-    AutoStopOrRefused, Book, Leg, Market, Order, OrderSide, PerSide, Position, PositionMode,
-    PositionSide,
+    AutoStopOrRefused, Book, Leg, Market, Order, OrderSide, PerSide, Position, PositionSide,
 };
 use crate::venues::attached_stop_held_by;
 
@@ -117,14 +116,11 @@ fn live_book(
             .unwrap_or_default(),
         running_cli_algo_entries(&extras.chases, &extras.twaps, symbol, trade.reference_price),
     );
-    let hedged = base
-        .positions
-        .iter()
-        .any(|p| p.position_mode == Some(PositionMode::Hedged));
     let ledger = match &extras.ledger {
         Some(ledger) => absorb_fills(ledger, account, symbol, &proven_legs(trade)),
         None => no_reservations(),
     };
+    let hedged = is_hedged_trade(&trade.positions, symbol, &ledger, trade.account_hedged);
     let ledger = reserve_resting_entries(
         &ledger,
         &base,
@@ -200,6 +196,15 @@ fn view_of(view: &Wire, state: &AutoStopState, account: &str, now: f64) -> Res<V
 }
 
 impl ViewData {
+    /// The CLI's view says only whether the whole list is complete.
+    fn cover(&self) -> &'static dyn Fn(&str) -> bool {
+        if self.positions_complete {
+            &|_| true
+        } else {
+            &|_| false
+        }
+    }
+
     fn store<'a>(
         &'a self,
         symbol: &str,
@@ -210,7 +215,7 @@ impl ViewData {
             orders: &self.orders,
             positions: &self.positions,
             positions_loaded: self.positions_loaded,
-            positions_complete: self.positions_complete,
+            positions_cover: self.cover(),
             balance_loaded: self.balance_loaded,
             positions_requested_at: self.positions_requested_at,
             positions_undated: self.positions_undated,
@@ -350,6 +355,7 @@ fn result_of(result: &Wire) -> Res<Option<SendResult>> {
             may_have_taken_effect: result.get("mayHaveTakenEffect").is_true(),
             fields: FailureFields {
                 venue_code: result.maybe("venueCode")?,
+                unprotected: result.get("unprotected").is_true(),
                 ..FailureFields::default()
             },
         }),
@@ -360,7 +366,7 @@ fn result_of(result: &Wire) -> Res<Option<SendResult>> {
 }
 
 /// `venue` names the account's exchange: an Auto SL stop goes out on its trigger source (TEAL-755).
-fn action_wire(action: &Action, venue: &str) -> Wire {
+pub(super) fn action_wire(action: &Action, venue: &str) -> Wire {
     match action {
         Action::Amend {
             order,
@@ -386,6 +392,7 @@ fn action_wire(action: &Action, venue: &str) -> Wire {
             side,
             price,
             amount,
+            replaces,
         } => {
             let mut out = obj([
                 ("kind", Wire::Str("placeStop".into())),
@@ -395,9 +402,14 @@ fn action_wire(action: &Action, venue: &str) -> Wire {
                 ("amount", Wire::Num(*amount)),
                 ("reduceOnly", Wire::Bool(true)),
             ]);
-            if let (Wire::Obj(members), Some(trigger)) = (&mut out, crate::auto_stop_trigger(venue))
+            if let (Wire::Obj(members), Some(trigger)) =
+                (&mut out, crate::auto_stop_trigger(venue, symbol))
             {
                 members.insert("slTriggerType".into(), Wire::of(&trigger));
+            }
+            // else the engine counts the old stop too and refuses this one (TEAL-1122)
+            if let (Wire::Obj(members), Some(old)) = (&mut out, replaces) {
+                members.insert("replacesOrderId".into(), Wire::Str(old.clone()));
             }
             out
         }
@@ -534,10 +546,6 @@ fn event_wire(event: Event) -> Option<Wire> {
 
 /// TS tightenFailedMessage: the venue's reason after the sentence, without its full stop.
 fn tighten_failed(reason: Param) -> RuntimeMessage {
-    let reason = match reason {
-        Param::Text(text) => Param::Text(text.trim_end_matches('.').to_owned()),
-        other => other,
-    };
     messages::auto_tighten_failed(Param::reason(reason))
 }
 
@@ -812,7 +820,7 @@ impl Maintainer {
             &TradesView {
                 positions: &data.positions,
                 positions_loaded: data.positions_loaded,
-                positions_complete: data.positions_complete,
+                positions_cover: data.cover(),
                 positions_stale: data.positions_stale,
                 balance_loaded: data.balance_loaded,
                 live: lists_live(data.private_live, data.orders_stale, data.positions_stale),
@@ -915,7 +923,7 @@ impl Maintainer {
             &data.orders,
             &data.positions,
             data.positions_loaded,
-            data.positions_complete,
+            data.cover(),
             data.orders_read,
             data.orders_stale,
             data.positions_stale,
@@ -1441,6 +1449,7 @@ impl Maintainer {
                                 side: stop_side(side),
                                 price,
                                 amount: 0.0,
+                                replaces: None,
                             },
                         );
                     }

@@ -310,7 +310,9 @@ export function consumerFrame(
       [[data.latency ?? 0]],
     );
   const staleSymbols = data.ordersStaleSymbols;
-  if (staleSymbols) table(38, [staleSymbols.length, ...staleSymbols.map((symbol) => ref(symbol))], []);
+  if (staleSymbols) table(40, [staleSymbols.length, ...staleSymbols.map((symbol) => ref(symbol))], []);
+  const except = data.positionsCompleteExcept;
+  if (except) table(39, [except.length, ...except.map((name) => ref(name))], []);
   if (data.fetchedLeverage) {
     const entries = Object.entries(data.fetchedLeverage);
     const rows = entries.map(([, value]) => value);
