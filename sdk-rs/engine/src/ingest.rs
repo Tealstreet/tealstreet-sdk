@@ -160,6 +160,9 @@ pub fn parse(frame: &[u8]) -> Result<Frame<'_>, IngestError> {
 pub struct IngestState {
     /// STATUS can certify only a position table decoded since the last refusal.
     pub(crate) positions_decoded: bool,
+    /// When the frame being applied was written, on this host's clock; `None` until the
+    /// source's clock offset is known.
+    pub(crate) frame_written_at: Option<f64>,
     /// The source's market symbols, by its market index.
     pub source_markets: Vec<String>,
     /// The source's native market ids, by its market index.
@@ -313,7 +316,9 @@ pub fn apply(
                         }
                     }
                 }
-                section::TICKER_REFERENCES => ticker_references(store, frame, section)?,
+                section::TICKER_REFERENCES => {
+                    ticker_references(store, state.frame_written_at, frame, section)?
+                }
                 section::ORDERS => {
                     orders(store, state, frame, section)?;
                     applied.orders = true;
@@ -583,12 +588,15 @@ fn tickers(
 /// `TICKER_REFERENCES`: every row is checked before any price is dated.
 fn ticker_references(
     store: &mut Store,
+    written_at: Option<f64>,
     frame: &Frame<'_>,
     section: &Section<'_>,
 ) -> Result<(), IngestError> {
     if section.revision != 0 || !section.payload.len().is_multiple_of(32) {
         return Err(IngestError("invalid ticker reference section"));
     }
+    // The ages count from the write, so time spent on the way here makes a price older too.
+    let written_at = written_at.map_or(store.clock(), |at| at.min(store.clock()));
     for apply in [false, true] {
         let mut cursor = Cursor::new(section.payload);
         while cursor.at < section.payload.len() {
@@ -599,7 +607,7 @@ fn ticker_references(
                 return Err(IngestError("invalid ticker reference age"));
             }
             if apply {
-                store.see_references_again(symbol, ages);
+                store.see_references_again(symbol, ages.map(|age| written_at - age));
             }
         }
     }
@@ -1976,6 +1984,29 @@ pub(crate) mod tests {
         flush(&mut source, &mut state, &mut store, 8_000.);
         assert_eq!(mark_at(&store, "BTCUSDT", 9_000.), Some(100.5));
         assert!(mark_at(&store, "BTCUSDT", 9_001.).is_none());
+    }
+
+    #[test]
+    fn a_frame_delayed_on_the_way_does_not_make_its_price_look_newer() {
+        // The receiver's clock is ahead of the stamp by the 3 s the frame was under way.
+        for (written_at, stale_after) in [
+            (Some(4_000.), 9_000.),
+            (Some(8_000.), 12_000.),
+            (None, 12_000.),
+        ] {
+            let (mut source, mut state, mut store) = priced_pair();
+            source.set_clock(4_000.);
+            source.observe_ticker_fields("BTCUSDT", LAST_MARK_INDEX);
+            state.frame_written_at = written_at;
+            let pending = source.take_pending();
+            let mut writer = FrameWriter::new(Vec::new(), 4_000.);
+            source.write(&pending, &mut writer);
+            let frame = writer.finish();
+            store.set_clock(7_000.);
+            apply(&mut store, &mut state, &parse(&frame).unwrap(), false).unwrap();
+            assert_eq!(mark_at(&store, "BTCUSDT", stale_after), Some(100.5));
+            assert!(mark_at(&store, "BTCUSDT", stale_after + 1.).is_none());
+        }
     }
 
     #[test]

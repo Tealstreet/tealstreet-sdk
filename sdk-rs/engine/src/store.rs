@@ -2241,14 +2241,35 @@ impl Store {
         rows
     }
 
-    /// A data source saw these prices again `ages` ms ago, unchanged. Never makes one older.
-    pub(crate) fn see_references_again(&mut self, symbol: &str, ages: [f64; 3]) {
+    /// These prices were seen again unchanged `at` (NaN: not). Never makes one older.
+    pub(crate) fn see_references_again(&mut self, symbol: &str, at: [f64; 3]) {
         if let Some(index) = self.ticker_index(symbol)
             && let Some(seen) = self.ticker_seen_at.get_mut(index as usize)
         {
-            for (seen, age) in seen.iter_mut().zip(ages) {
-                if !age.is_nan() {
-                    *seen = seen.max(self.clock - age);
+            for (seen, at) in seen.iter_mut().zip(at) {
+                *seen = seen.max(at);
+            }
+        }
+    }
+
+    /// The shared provider saw these prices again: move each on by what its own clock says
+    /// passed, never past now. That clock's offset from this host's is unknown.
+    pub(crate) fn advance_references(
+        &mut self,
+        symbol: &str,
+        before: [Option<f64>; 3],
+        after: [Option<f64>; 3],
+    ) {
+        if let Some(index) = self.ticker_index(symbol)
+            && let Some(seen) = self.ticker_seen_at.get_mut(index as usize)
+        {
+            for (slot, seen) in seen.iter_mut().enumerate() {
+                if let (Some(before), Some(after)) = (before[slot], after[slot]) {
+                    let at = (*seen + after - before).min(self.clock);
+                    if at > *seen {
+                        *seen = at;
+                        self.ticker_untold[index as usize] |= 1 << slot;
+                    }
                 }
             }
         }

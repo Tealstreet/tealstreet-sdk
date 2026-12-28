@@ -761,7 +761,20 @@ impl Okx {
             let Some(index) = index else {
                 return;
             };
-            cx.store.update_ticker_at(index, |t| match channel {
+            // The price a message carries was seen now even when it did not change.
+            let seen = match channel {
+                PriceChannel::Tickers if last > 0.0 => {
+                    if spot {
+                        7 << 2
+                    } else {
+                        1 << 2
+                    }
+                }
+                PriceChannel::Mark if num::parse(p.mark_px) > 0.0 => 1 << 3,
+                PriceChannel::Index if num::parse(p.idx_px) > 0.0 => 1 << 4,
+                _ => 0,
+            };
+            cx.store.update_ticker_at_observed(index, seen, |t| match channel {
                 PriceChannel::Tickers => {
                     t.bid = bid;
                     t.ask = ask;

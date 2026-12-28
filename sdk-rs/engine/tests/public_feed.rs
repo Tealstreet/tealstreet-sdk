@@ -357,6 +357,26 @@ fn typed_ingest_uses_native_symbols_ids_metadata_settings_and_private_state() {
 }
 
 #[test]
+fn a_price_the_shared_feed_repeats_unchanged_stays_fresh_only_while_it_keeps_coming() {
+    use safe_cex_engine::model::StopTriggerType::MarkPrice;
+    let mut engine = shared();
+    // The provider's clock is far from this host's.
+    let feed = |engine: &mut Engine<Feeds>, now: f64, seen: f64| {
+        let text = format!(
+            r#"{{"op":"publicFeedUpdate","tickers":[{{"symbol":"A","mark":100,"observedAt":[null,{seen},null]}}]}}"#
+        );
+        engine.apply_public_feed(now, update(&text)).unwrap();
+        engine.store().reference_seen_at("A", MarkPrice).unwrap()
+    };
+    assert_eq!(feed(&mut engine, 10_000., 500.), 10_000.);
+    assert_eq!(feed(&mut engine, 13_000., 3_500.), 13_000.);
+    // Two seconds under way: only the provider's own three count.
+    assert_eq!(feed(&mut engine, 18_000., 6_500.), 16_000.);
+    // Replays of the last sighting, as when another field changes, date nothing.
+    assert_eq!(feed(&mut engine, 30_000., 6_500.), 16_000.);
+}
+
+#[test]
 fn shared_midpoint_add_change_clear_and_omission_preserve_native_last() {
     let mut engine = shared();
     engine.take_frame(0.);
