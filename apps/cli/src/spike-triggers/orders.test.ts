@@ -64,6 +64,16 @@ describe('a spike rule’s orders', () => {
     expect(the.exchange.placeOrder.mock.calls[0][0]).toMatchObject({ side: 'buy', amount: 0.013, reduceOnly: false });
   });
 
+  it.each([
+    ['contracts of 1000 coins', { contractSize: 1000, precision: { amount: 0.01, price: 0.1 } }, 0.02, '20'],
+    ['contracts of 100 dollars', { contractSize: 100, isInverse: true, precision: { amount: 1, price: 0.1 } }, 3, '3'],
+  ])('logs coins where the exchange takes %s, and sends its own size', async (_name, over, size, shown) => {
+    the.exchange.store.markets = [{ ...market, ...over }];
+    await sendMarket(action({ size }));
+    expect(the.exchange.placeOrder.mock.calls[0][0]).toMatchObject({ amount: size });
+    expect(recordSpikeEvent).toHaveBeenLastCalledWith('main', `buy ${shown} BTCUSDT market`, { orderIds: ['o1'] });
+  });
+
   it('sends a close reduce-only', async () => {
     await sendMarket(action({ kind: 'reduceOnly', side: 'sell' }));
     expect(the.exchange.placeOrder.mock.calls[0][0]).toMatchObject({ side: 'sell', reduceOnly: true });
