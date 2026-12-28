@@ -152,6 +152,19 @@ function checkIsolatedTypes(text) {
 
 test('complete types suite retains isolation and dependencies for both native oracle lanes', () => checkIsolatedTypes(source));
 
+test('the released app’s reader checks current server records, with the SDK dependencies installed', () => {
+  const native = job(source, 'native');
+  const lane = /- check: released-reader\n([\s\S]*?)(?=          - check:)/.exec(native)?.[1];
+  assert(lane, 'missing released-reader lane');
+  const records = lane.indexOf('cargo run --locked -p safe-cex-native --example account-records -- harness/out/account-records');
+  const check = lane.indexOf('node ../scripts/node-test.mjs --import tsx harness/released-reader.check.mjs');
+  assert(records >= 0 && check > records, 'records are written before they are read');
+  for (const action of ['actions/setup-node', './.github/actions/prepare-yarn', './.github/actions/install-yarn']) {
+    const step = native.split('      - uses: ').find(value => value.startsWith(action));
+    assert.match(step, /\n        if: [^\n]*matrix\.check == 'released-reader'/, action);
+  }
+});
+
 test('types suite rejects a skipped audit, library-only selection or missing compiler', () => {
   for (const changed of [
     source.replace('cargo test --locked --no-fail-fast -p safe-cex-types --tests', 'cargo test --locked --no-fail-fast -p safe-cex-types --lib'),
