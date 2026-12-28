@@ -7,6 +7,7 @@
 #[cfg(test)]
 use safe_cex_engine::ControlFrame;
 
+mod app_record;
 mod how_pool;
 mod how_sign_in;
 mod managed_http;
@@ -23,6 +24,7 @@ pub use trusted_identities::TrustedSignerIdentities;
 #[cfg(test)]
 mod websocket_write_tests;
 
+pub use app_record::app_snapshot_frame;
 pub use routing::resolve;
 pub use routing::{
     HttpRoute, HttpRouteMode, ProxyTokenFuture, ProxyTokenProvider, RoutingPlan, SocketChannel,

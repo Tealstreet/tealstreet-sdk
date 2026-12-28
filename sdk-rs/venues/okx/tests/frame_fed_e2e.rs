@@ -642,3 +642,51 @@ fn a_frame_fed_amend_ack_schedules_no_census() {
     );
     assert!(requests(&after).is_empty(), "no read after the ack");
 }
+
+/// TEAL-1334: OKX repeats a mark or index that holds still. The page must not call it stale
+/// while it keeps coming, and must once it stops, however late the last frame lands.
+#[test]
+fn a_price_okx_repeats_unchanged_stays_fresh_on_the_page_until_it_stops() {
+    use safe_cex_engine::model::StopTriggerType::{self, IndexPrice, LastPrice, MarkPrice};
+    use safe_cex_engine::protective_amend::fresh_reference;
+    const ALL: [StopTriggerType; 3] = [LastPrice, MarkPrice, IndexPrice];
+    const PRICES: [&str; 3] = [
+        r#"{"arg":{"channel":"tickers"},"data":[{"instId":"BTC-USDT-SWAP","last":"40000","open24h":"40000","bidPx":"39999.9","askPx":"40000.1","volCcy24h":"123.4","vol24h":"12340"}]}"#,
+        r#"{"arg":{"channel":"mark-price"},"data":[{"instId":"BTC-USDT-SWAP","markPx":"40001"}]}"#,
+        r#"{"arg":{"channel":"index-tickers"},"data":[{"instId":"BTC-USDT","idxPx":"40002"}]}"#,
+    ];
+    const BLANK: [&str; 2] = [
+        r#"{"arg":{"channel":"mark-price"},"data":[{"instId":"BTC-USDT-SWAP","markPx":""}]}"#,
+        r#"{"arg":{"channel":"index-tickers"},"data":[{"instId":"BTC-USDT","idxPx":null}]}"#,
+    ];
+    let (mut source, socket, _) = support::public(support::FixtureOptions::default());
+    source.store_mut().set_orders(vec![resting("701", 39000.)]);
+    let mut page = frame_fed();
+    let send = |source: &mut Engine<Okx>, now: f64, messages: &[&str]| {
+        for text in messages {
+            source.handle(now, Event::WsMessage { socket, text });
+        }
+    };
+    send(&mut source, 1_000., &PRICES);
+    page.apply_frame(1_000., source.snapshot_frame(1_000.), true)
+        .unwrap();
+    source.take_frame(1_000.);
+    let fresh = |page: &Engine<Okx>, now: f64| {
+        ALL.map(|reference| fresh_reference(page.store(), "BTCUSDT", reference, now))
+    };
+    let live = [Some(40000.), Some(40001.), Some(40002.)];
+    for now in [4_000., 7_000., 10_000.] {
+        send(&mut source, now, &PRICES);
+        let frame = source.take_frame(now).expect("the repeat is told").to_vec();
+        // Under way for two seconds, which count towards the price's age.
+        page.apply_frame(now + 2_000., &frame, false).unwrap();
+        assert_eq!(fresh(&page, now + 5_000.), live);
+        assert_eq!(fresh(&page, now + 5_001.), [None; 3]);
+    }
+    // A message without a price is no sighting of one.
+    send(&mut source, 13_000., &BLANK);
+    if let Some(frame) = source.take_frame(13_000.).map(<[u8]>::to_vec) {
+        page.apply_frame(13_000., &frame, false).unwrap();
+    }
+    assert_eq!(fresh(&page, 15_001.), [None; 3]);
+}

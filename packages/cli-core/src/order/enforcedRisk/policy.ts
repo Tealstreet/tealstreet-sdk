@@ -95,6 +95,8 @@ export interface CliTradeSpec {
   readonly market: Market;
   /** The smallest order the venue takes, in order units (`cliSmallestOrder`); only a gate decision reads it. */
   readonly minimumAmount?: number;
+  /** `market.limits.amount.max`; 0 when unpublished. */
+  readonly maximumAmount: number;
   readonly reduceOnlyMarket: boolean;
   readonly balanceInQuote: boolean;
   /** The margin-currency slice plus its unrealized PnL; NaN while no balance is loaded. */

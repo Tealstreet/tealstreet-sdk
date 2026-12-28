@@ -136,6 +136,24 @@ describe('exchangeMetadata', () => {
       expect(exchangeMetadata.okxdemo.supportsOpeningTriggerOrders).toBe(true);
       expect(exchangeMetadata.okxeu.supportsOpeningTriggerOrders).toBe(true);
     });
+
+    it('offers no whole-position stop on Spot, which has no positions', () => {
+      const spot = (Object.keys(exchangeMetadata) as ExchangeName[]).filter((name) => /spot$/.test(name));
+      expect(spot).toContain('bybitspot');
+      expect(spot.filter((name) => exchangeMetadata[name].supportsInfinityStops)).toEqual([]);
+      for (const name of ['bybit', 'kucoin', 'hyperliquid'] as const)
+        expect(exchangeMetadata[name].supportsInfinityStops).toBe(true);
+      // Sized stops stay where the engine takes them.
+      expect(exchangeMetadata.bybitspot.supportsPartialStops).toBe(true);
+      expect(exchangeMetadata.kucoinspot.supportsPartialStops).toBe(true);
+    });
+
+    it('offers trailing stops on Spot only where the venue takes them', () => {
+      const spot = (Object.keys(exchangeMetadata) as ExchangeName[]).filter((name) => /spot$/.test(name));
+      expect(spot).toContain('bybitspot');
+      expect(spot.filter((name) => exchangeMetadata[name].supportsTrailingStopLoss)).toEqual(['krakenspot']);
+      expect(exchangeMetadata.bybit.supportsTrailingStopLoss).toBe(true);
+    });
   });
 
   describe('latencyDomainToExchanges', () => {
