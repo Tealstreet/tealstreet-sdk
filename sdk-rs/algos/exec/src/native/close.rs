@@ -1,7 +1,7 @@
 //! `close`: sends each leg, then proves the full ones gone (TEAL-1180). Twin of cli-core's
 //! `CloseCommand.ts` and `confirmClosed.ts`: same proof, same words.
 use super::{Adapter, Host, nuke::FreshRead};
-use crate::{call_outcome, message_of, placement::nearest, protection, rows};
+use crate::{message_of, outcome::call_outcome, placement::nearest, protection, rows};
 use safe_cex_algos::executor::{Instant, sleep_ms};
 use safe_cex_engine::model::PositionSide;
 use serde_json::{Value, json};

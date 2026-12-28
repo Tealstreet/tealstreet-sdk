@@ -20,8 +20,7 @@ fn sequence(actions: Vec<Action>, success: impl Into<String>) -> Evaluation {
     Evaluation::Sequence {
         actions: actions.into(),
         success: success.into(),
-        attempt_all: false,
-        failure_summary: None,
+        legs: None,
     }
 }
 fn positions<'a>(store: &'a Value, symbol: &str) -> Vec<&'a Value> {

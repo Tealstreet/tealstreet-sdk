@@ -775,3 +775,34 @@ fn inverse_fills_read_the_coin_m_trade_list() {
     assert_eq!(rows[0]["orderId"], "28", "{answer}");
     assert_eq!(rows[0]["qty"], 1.0, "{answer}");
 }
+
+/// TEAL-566: a sale over a size cap counts only coins read since the stream's gap.
+#[test]
+fn currency_balances_are_current_again_once_read_after_a_reconnect() {
+    let mut h = spot();
+    let private = h.socket("ws-api/v3").unwrap();
+    safe_cex_engine::test_support::balances_are_read_again_after_a_reconnect(
+        &mut h.engine,
+        h.now,
+        private,
+        |r| r.url.contains("/api/v3/account"),
+        |sent| {
+            let sent: serde_json::Value = serde_json::from_str(sent).ok()?;
+            let id = sent["id"].as_str().filter(|id| !id.contains("heartbeat"))?;
+            Some(format!(
+                r#"{{"id":"{id}","status":200,"result":{{"subscriptionId":0}}}}"#
+            ))
+        },
+        |r| {
+            let url = &r.url;
+            let body = if url.contains("/api/v3/account") {
+                ACCOUNT
+            } else if url.contains("/api/v3/openOrders") {
+                ORDERS
+            } else {
+                return None;
+            };
+            Some(body.into())
+        },
+    );
+}

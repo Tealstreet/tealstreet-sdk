@@ -173,6 +173,12 @@ struct State {
     /// Fill events per order: the same fills a row's `filled` reports.
     event_fills: HashMap<String, f64>,
     fill_ids: HashSet<String>,
+    /// Fills of orders whose placement has not answered yet: (order, fill, amount).
+    early_fills: Vec<(String, Option<String>, f64)>,
+    /// Cancelled orders the venue's own fills list has answered for.
+    fills_read: HashSet<String>,
+    /// The user was told an order's fill could not be read.
+    fills_unread_told: bool,
     /// What each order was placed for, in placement units.
     placed: HashMap<String, f64>,
     remaining: f64,
@@ -432,6 +438,35 @@ impl Chase {
         self.finish_if_filled(&mut state, "Fully filled via fill events");
     }
 
+    /// A fill for an order this chase does not know, seen while its placement is on the wire:
+    /// the venue can report the fill before it answers the placement. [`Self::set_current`]
+    /// counts it if the order proves to be this chase's.
+    pub fn hold_early_fill(&self, order_id: &str, fill_id: Option<&str>, amount: f64) {
+        if self.is_placing() {
+            self.state.borrow_mut().early_fills.push((
+                order_id.to_owned(),
+                fill_id.map(str::to_owned),
+                amount,
+            ));
+        }
+    }
+
+    pub fn note_fills_read(&self, ids: &[String]) {
+        self.state
+            .borrow_mut()
+            .fills_read
+            .extend(ids.iter().cloned());
+    }
+
+    pub fn fills_read(&self, order_id: &str) -> bool {
+        self.state.borrow().fills_read.contains(order_id)
+    }
+
+    /// True the first time, for the caller that tells the user.
+    pub fn claim_fills_unread(&self) -> bool {
+        !std::mem::replace(&mut self.state.borrow_mut().fills_unread_told, true)
+    }
+
     /// An absolute fill from REST or the store; only ever raises.
     pub fn set_filled_amount(&self, order_id: &str, total: f64) {
         let mut state = self.state.borrow_mut();
@@ -522,10 +557,22 @@ impl Chase {
                 state.ever.push(id.clone());
             }
         }
-        if !state.orders_released {
+        let early = std::mem::take(&mut state.early_fills);
+        let kept = !state.orders_released;
+        if kept {
             state.current = ids;
         }
-        !state.orders_released
+        drop(state);
+        for (order_id, fill_id, amount) in early {
+            if self.placed_order(&order_id) {
+                self.add_fill_amount(&order_id, fill_id.as_deref(), amount);
+            }
+        }
+        kept
+    }
+
+    fn placed_order(&self, order_id: &str) -> bool {
+        self.state.borrow().ever.iter().any(|id| id == order_id)
     }
 
     /// Orders it holds now are let go; one landing later too, unless [`Self::take_over`].
