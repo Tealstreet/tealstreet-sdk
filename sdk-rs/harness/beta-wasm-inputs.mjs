@@ -43,8 +43,6 @@ export const HARNESS_NOT_BUILT = Object.freeze([
   /^sdk-rs\/harness\/wasm-caps\.json$/,
   /^sdk-rs\/harness\/wasm-caps-history\.md$/,
   /^sdk-rs\/harness\/update-wasm-caps\.mjs$/,
-  // The released-app check reads server records only; moving its pin must not force a beta cut.
-  /^sdk-rs\/harness\/released-(?:app\.json|(?:reader|server)(?:\.check)?\.mjs)$/,
 ]);
 const notBuilt = (rel) => HARNESS_NOT_BUILT.some((pattern) => pattern.test(rel));
 
