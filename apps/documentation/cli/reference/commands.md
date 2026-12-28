@@ -841,6 +841,9 @@ Stops monitors, listener, exchanges, then `process.exit(0)`.
 | `account enable --all`           | Start streaming for every account  |
 | `account disable acc1` / `--all` | Stop streaming                     |
 
+Switching to an account that is still connecting, for example right after the
+CLI starts, waits for that connection instead of opening a second one.
+
 Disabling a Phemex account stops its scheduled TWAPs and blocks new orders
 while the CLI finishes chaser cleanup. Check any orders named in a warning.
 

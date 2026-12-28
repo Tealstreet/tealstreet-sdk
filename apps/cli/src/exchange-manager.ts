@@ -20,6 +20,8 @@ export class ExchangeManager {
   private exchanges: Map<string, RunningExchange> = new Map();
   private healthMonitors: Map<string, ExchangeHealthMonitor> = new Map();
   private readonly disabling = new Set<string>();
+  /** Connects still running, per account and login: a second request joins the first (one account, one connection). */
+  private readonly connecting = new Map<string, Promise<ExchangeLike>>();
   private adapter: Pick<CLIPlatformAdapter, 'createExchange' | 'startExchange' | 'stopExchange' | 'updateAccount'>;
 
   constructor(
@@ -117,7 +119,7 @@ export class ExchangeManager {
 
   /**
    * Enable an account - create exchange, start it, and track it
-   * Returns the exchange instance
+   * Returns the exchange instance, joining a connect that is already running for the account
    */
   async enable(account: ExchangeAccountConfig): Promise<ExchangeLike> {
     this.assertCanConnect(account.name);
@@ -126,6 +128,15 @@ export class ExchangeManager {
     const existing = this.get(account.name);
     if (existing) return existing.exchange;
 
+    const key = `${epoch}|${this.key(account.name)}`;
+    const running = this.connecting.get(key);
+    if (running) return running;
+    const connect = this.connect(account, epoch).finally(() => this.connecting.delete(key));
+    this.connecting.set(key, connect);
+    return connect;
+  }
+
+  private async connect(account: ExchangeAccountConfig, epoch: number): Promise<ExchangeLike> {
     // Create and start the exchange
     const exchange = await this.adapter.createExchange(account);
     try {
@@ -196,6 +207,7 @@ export class ExchangeManager {
    * Register an already-running exchange (used when switching primary account)
    */
   register(accountName: string, exchange: ExchangeLike, accountConfig: ExchangeAccountConfig): void {
+    if (this.getExchange(accountName) === exchange) return;
     this.exchanges.set(this.key(accountName), {
       exchange,
       accountName,

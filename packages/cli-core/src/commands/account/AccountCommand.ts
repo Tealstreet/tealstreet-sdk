@@ -1,3 +1,5 @@
+import type { ExchangeAccountConfig, ExchangeLike } from '../../types';
+
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 
@@ -107,8 +109,7 @@ export class AccountCommand extends BaseCommand {
     }
 
     try {
-      const newExchange = await ctx.adapter.createExchange(account);
-      await ctx.adapter.startExchange(newExchange);
+      const newExchange = await this.connect(ctx, account);
       this.printSuccess(ctx, `Connected to ${account.exchange}`);
 
       return {
@@ -122,6 +123,14 @@ export class AccountCommand extends BaseCommand {
       this.printError(ctx, `Failed to connect: ${(error as Error).message}`);
       return this.success();
     }
+  }
+
+  /** Through the host's one connection per account where it keeps them, else a connection of this command's own. */
+  private async connect(ctx: CommandContext, account: ExchangeAccountConfig): Promise<ExchangeLike> {
+    if (ctx.adapter.connectAccount) return ctx.adapter.connectAccount(account);
+    const exchange = await ctx.adapter.createExchange(account);
+    await ctx.adapter.startExchange(exchange);
+    return exchange;
   }
 
   /**

@@ -356,6 +356,11 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
       }
     },
 
+    async connectAccount(account: ExchangeAccountConfig): Promise<ExchangeLike> {
+      if (!exchangeManager) throw new Error('Exchange manager is not ready');
+      return exchangeManager.enable(account);
+    },
+
     // Get exchange by account name
     getExchange(accountName: string): ExchangeLike | undefined {
       return exchangeManager?.getExchange(accountName);
