@@ -1433,6 +1433,9 @@ impl Venue for Bingx {
                 if let Some(c) = &self.credentials {
                     self.account.on_response(cx, request, response, c);
                 }
+                if self.account.take_blank_mode() {
+                    self.trading.report_blank_mode(cx);
+                }
                 self.observe_orders(cx);
                 return;
             }

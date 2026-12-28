@@ -86,22 +86,26 @@ fn answer(response: Response<'_>) -> Result<Option<bool>, String> {
         .map_err(|error| format!("invalid BingX response: {error}"))
 }
 
-/// BingX names no mode for this account: go by the stored one, one-way if there is none.
-/// BingX refuses a write whose side doesn't fit its mode, so a wrong one opens nothing.
-pub(crate) fn report_blank_mode(cx: &mut Cx<'_, Pending>) {
-    let mode = if cx.store.hedged() {
-        "hedge"
-    } else {
-        "one-way"
-    };
-    cx.notice(
-        safe_cex_engine::log::Level::Warn,
-        safe_cex_engine::log::code::SETTING_CAUTION,
-        format!("BingX left the position mode blank twice; using {mode} mode"),
-    );
-}
-
 impl Trading {
+    /// BingX names no mode for this account: go by the stored one, one-way if there is none.
+    /// BingX refuses a write whose side doesn't fit its mode, so a wrong one opens nothing.
+    /// Said once, whichever read met it first.
+    pub(crate) fn report_blank_mode(&mut self, cx: &mut Cx<'_, Pending>) {
+        if std::mem::replace(&mut self.mode_blank_reported, true) {
+            return;
+        }
+        let mode = if cx.store.hedged() {
+            "hedge"
+        } else {
+            "one-way"
+        };
+        cx.notice(
+            safe_cex_engine::log::Level::Warn,
+            safe_cex_engine::log::code::SETTING_CAUTION,
+            format!("BingX left the position mode blank twice; using {mode} mode"),
+        );
+    }
+
     pub(crate) fn set_mode_known(&mut self, known: bool) {
         self.mode_known = known;
         self.mode_change = None;
@@ -353,7 +357,7 @@ impl Trading {
                 }
                 self.mode_known = true;
                 self.mode_change = Some(true);
-                report_blank_mode(cx);
+                self.report_blank_mode(cx);
             }
             _ => {}
         }

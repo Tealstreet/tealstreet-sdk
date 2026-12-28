@@ -129,7 +129,8 @@ pub struct Account {
     mode_doubted: bool,
     /// The last answer was blank; a second one settles on the stored mode.
     mode_blank: bool,
-    mode_blank_reported: bool,
+    /// Blank twice, so the stored mode stands; the engine still has to say so.
+    mode_blank_settled: bool,
     mode_in_flight: bool,
     epoch: u64,
     key_in_flight: bool,
@@ -935,6 +936,11 @@ impl Account {
         }
     }
 
+    /// Whether a second blank answer settled on the stored mode since last asked.
+    pub(crate) fn take_blank_mode(&mut self) -> bool {
+        std::mem::take(&mut self.mode_blank_settled)
+    }
+
     /// Whether a write may trust the stored mode.
     pub(crate) fn mode_known(&self) -> bool {
         self.mode_known && !self.mode_doubted
@@ -1441,10 +1447,7 @@ impl Account {
                         // Blank changes no stored mode; at startup that is one-way.
                         let blank = row.data.dual.is_none() && !self.mode_known();
                         self.mode_doubted = blank && !self.mode_blank;
-                        if blank && self.mode_blank && !self.mode_blank_reported {
-                            self.mode_blank_reported = true;
-                            crate::trading::position_mode::report_blank_mode(cx);
-                        }
+                        self.mode_blank_settled |= blank && self.mode_blank;
                         self.mode_blank = self.mode_doubted;
                         again |= self.mode_blank;
                         let hedged = row.data.dual.unwrap_or(cx.store.hedged());

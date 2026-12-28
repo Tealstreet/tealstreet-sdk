@@ -770,9 +770,12 @@ fn a_mode_read_overtaken_by_a_refusal_never_chooses_a_side() {
         rig.write(PLACE, HEDGE_ORDER_REFUSAL);
         rig.own_read(0);
         rig.requests.push(read);
-        rig.answer(MODE, ONE_WAY);
+        // Hedge would let this market's order through if the answer were believed.
+        rig.answer(MODE, HEDGED);
         assert_eq!(rig.count(PLACE), 0);
-        assert_eq!(rig.failure().outcome, Some(Outcome::NotSent));
+        let error = rig.failure();
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        assert!(error.message.contains("couldn’t be read"), "{error:?}");
     }
 }
 
@@ -832,6 +835,7 @@ fn a_blank_answer_never_replaces_a_stored_hedge_mode() {
         rig.answer(MODE, BLANK);
     }
     assert!(rig.engine.store().hedged());
+    assert_eq!(rig.blank_reports, 1, "said once, by either read");
 }
 
 #[test]

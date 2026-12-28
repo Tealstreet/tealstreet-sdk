@@ -447,6 +447,7 @@ pub struct Trading {
     /// The command whose mode read is in flight, and the commands waiting on it, in order.
     mode_read: Option<Preflight>,
     mode_waiters: Vec<position_mode::ModeWaiter>,
+    mode_blank_reported: bool,
     /// tradeMinUSDT by contract id. Market limits carry no value minimum.
     min_order_value: HashMap<String, f64>,
     /// tradingRules limit-price ratios by contract id, with their receipt time.

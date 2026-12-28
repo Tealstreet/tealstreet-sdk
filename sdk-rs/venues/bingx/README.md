@@ -180,7 +180,7 @@ leverage re-read are separate requests.
 
 A blank answer names no mode and never changes the stored one. With no trusted mode it is
 read once more; a second blank settles on the stored mode, one-way if there is none, and
-logs `setting.caution`. BingX refuses a write whose side doesn't fit its mode, so a wrong
+logs `setting.caution` once. BingX refuses a write whose side doesn't fit its mode, so a wrong
 one opens nothing. The account's own read does the same and loads positions meanwhile.
 
 A read that a completed `SetPositionMode` overtook is ignored: the write's mode is newer.
