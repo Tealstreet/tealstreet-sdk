@@ -307,7 +307,10 @@ The context carries `fatFingerNotional` for the same reason: the host ENFORCES
 it by throwing from inside the order path, so without it here an over-size
 order looks fine on the confirm card and then fails mid-batch. The exemptions
 have to match the host's exactly, because refusing a close when the position is
-large would be the protection working backwards.
+large would be the protection working backwards. The one stricter case is a stop
+BUY on Spot (TEAL-1255): it is an ordinary buy, so `place_stop_loss` sends it
+without `reduceOnly` and holds it to the size limits and fat-finger like
+`place_order`.
 
 **An amend is checked too (TEAL-1167)**, by the same rule as the web host's
 `assertAmendWithinFatFinger`: refused only when it raises the order's value and

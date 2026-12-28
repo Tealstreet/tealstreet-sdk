@@ -3098,20 +3098,9 @@ impl Okx {
             "trigger" => {
                 let trigger = trigger(o.trigger_px_type);
                 let reference = cx.store.ticker(&m.symbol).map_or(0.0, |t| match trigger {
-                    StopTriggerType::MarkPrice => {
-                        if self.marks.contains(&m.id) {
-                            t.mark
-                        } else {
-                            0.0
-                        }
-                    }
-                    StopTriggerType::IndexPrice => {
-                        if self.indexes.contains(&m.id) {
-                            t.index
-                        } else {
-                            0.0
-                        }
-                    }
+                    _ if !self.price_delivered(&m.id, trigger) => 0.0,
+                    StopTriggerType::MarkPrice => t.mark,
+                    StopTriggerType::IndexPrice => t.index,
                     StopTriggerType::LastPrice => t.last,
                 });
                 let price = num::parse(o.trigger_px);

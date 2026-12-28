@@ -243,6 +243,11 @@ An add that needs a resting entry's attached stop moved is refused where no pass
 order would be out before its stop could follow. `venues::attached_stop_held_by` is script-api-core's `attachedStopHeldBy`, which
 carries each venue's reason; the `venues` and `web.attachedStopVenues` parity families fail if a copy differs.
 
+Some venues' engines refuse an entry that carries a stop loss (TEAL-1038): `venues::entry_stop_refused_on` and
+`market_entry_stop_limit` are script-api-core's `entryStopRefusedOn` and `marketEntryStopLimit`, compared by the `venues` family. The
+CLI gate sets the book's `entry_stop_refused`, so a resting opening there refuses `RestingNeedsStop` even with its own stop, and refuses a
+market opening past the limit, both before anything is reserved. A book without the field decides as before.
+
 **Coinbase refuses every stop amend, and its US futures do not enforce reduce-only** (`venues::cannot_amend_stops`, TEAL-1103,
 the web's TEAL-1074). The side's own sized stops count as one (`own_parts`). Grown: one more stop for the missing size, before any
 price move. Shrunk or moved: a new stop, then the old one's cancel. Closed: its own stops are cancelled, only on a side this host

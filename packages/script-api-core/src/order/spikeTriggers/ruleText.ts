@@ -137,5 +137,10 @@ export const spikeProblemText = (problem: SpikeRuleProblem, text: SpikeText = en
         'trade.spike-problem-acknowledgement',
         'This market asks for your confirmation before its first order. Place one order on it yourself, then arm the rule.',
       );
+    case 'oneActionOnly':
+      return text(
+        'trade.spike-problem-one-action-only',
+        'This exchange can’t confirm order fills, so a rule here can have only one action. Keep one, or make a separate rule for each.',
+      );
   }
 };

@@ -11,8 +11,8 @@ import { createWasmSpikeEngine } from './wasmEngine';
 
 const flush = () => vi.advanceTimersByTimeAsync(0);
 
-const setup = (load?: () => Promise<never>, venue = 'bybit') => {
-  const calls: { op: string; last?: number | null; symbol?: string }[] = [];
+const setup = (load?: () => Promise<never>, venue = 'bybit', capabilities?: { fillHistory: boolean }) => {
+  const calls: { op: string; last?: number | null; symbol?: string; rules?: unknown[] }[] = [];
   const state = { broken: false };
   const free = vi.fn();
   const engine = (): SpikeEngine =>
@@ -34,12 +34,13 @@ const setup = (load?: () => Promise<never>, venue = 'bybit') => {
     subscribe: (listener: () => void) => ((onFrame = listener), unsubscribe),
     subscribeTickerReceipts: (listener: typeof onReceipts) => ((onReceipts = listener), unsubscribe),
   };
-  const exchange = { name: venue, store, setTickerReceipts: vi.fn() };
+  const exchange = { name: venue, capabilities, store, setTickerReceipts: vi.fn() };
   const reportFailure = vi.fn();
   const unlisten = vi.fn();
   const streamTrades = vi.fn(() => unlisten);
   const election = { read: () => 'holder', leadsBrowser: () => true, noteFrame: vi.fn(), release: vi.fn() };
   const deps = {
+    accountKey: 'asl:key',
     createExecutor: () => ({ send: vi.fn(), cancel: vi.fn(), dispose: vi.fn() }),
     election,
     readSettings: () => ({ rules: [armSpikeRule(spikeRule(), 1_000)], current: true, revision: 1 }),
@@ -102,6 +103,16 @@ it('asks for the prices its engine watches, and streams trades only where the la
   const other = setup();
   await flush();
   expect(other.streamTrades).not.toHaveBeenCalled();
+});
+
+it.each([
+  [undefined, 1],
+  [{ fillHistory: true }, 1],
+  [{ fillHistory: false }, 0],
+])('hands the engine a rule with several actions only where fills can be proven: %o', async (capabilities, count) => {
+  const { calls } = setup(undefined, 'bybit', capabilities);
+  await flush();
+  expect(calls.find(({ op }) => op === 'configure')?.rules).toHaveLength(count);
 });
 
 describe('what the store feeds it', () => {
