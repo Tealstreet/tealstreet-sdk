@@ -42,6 +42,9 @@ pub struct Options {
     pub secondary_validation: Option<Result<(), &'static str>>,
     pub testnet: bool,
     pub public_data_only: bool,
+    /// A per-account sub-broker code for order attribution. Anything that is not
+    /// a valid Crypto.com broker code is ignored in favour of ours.
+    pub broker_id: Option<String>,
 }
 safe_cex_crypto::redacted_debug!(Options);
 impl safe_cex_crypto::secrets::EraseSecrets for Options {
@@ -203,6 +206,11 @@ impl Skipped {
 }
 
 impl Cryptocom {
+    /// The code every create is attributed to: the account's sub-broker code, else ours.
+    pub(crate) fn broker_code(&self) -> &str {
+        self.options.broker_id.as_deref().unwrap_or(trading::BROKER)
+    }
+
     fn discovery_read(&mut self, cx: &mut Cx<'_, Pending>, tickers: bool) {
         let issue = if tickers {
             Cx::http_live_context
@@ -250,7 +258,10 @@ impl Cryptocom {
             }
         }
     }
-    pub fn new(options: Options) -> Self {
+    pub fn new(mut options: Options) -> Self {
+        options.broker_id = options
+            .broker_id
+            .filter(|id| trading::valid_broker_code(id));
         let credentials = options
             .credentials
             .as_ref()

@@ -4350,6 +4350,7 @@ pub fn unauthenticated_init_refusal(init: &InitPayload) -> Option<&'static str> 
         init.enable_inverse_markets.is_some(),
         init.enable_option_markets.is_some(),
         init.okx_broker_id.is_some(),
+        init.cryptocom_broker_id.is_some(),
     ];
     present
         .contains(&true)
@@ -7978,6 +7979,10 @@ mod tests {
             },
             InitPayload {
                 okx_broker_id: Some("9ab882ede824SUDE".into()),
+                ..public_init()
+            },
+            InitPayload {
+                cryptocom_broker_id: Some("TEAL_9IM7WW8Y".into()),
                 ..public_init()
             },
         ] {

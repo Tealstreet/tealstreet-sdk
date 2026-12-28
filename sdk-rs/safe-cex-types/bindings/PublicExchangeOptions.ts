@@ -64,6 +64,7 @@ export type PublicExchangeOptions = {
         };
         okxBrokerId?: string;
         blofinBrokerId?: string;
+        cryptocomBrokerId?: string;
     };
     readonly remoteSigner?: RemoteSigner;
     readonly transport?: TransportProvider;

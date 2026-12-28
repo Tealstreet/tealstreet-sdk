@@ -42,7 +42,11 @@ ws(PRIVATE, message('user.positions', [{ instrument_name: 'BTCUSD-PERP', quantit
 const stop = order('2001', 'ETHUSD-PERP', 'SELL', '1', '0', { order_type: 'STOP_LOSS', ref_price: '2900', exec_inst: ['REDUCE_ONLY'] });
 ws(PRIVATE, message('user.advance.order', [stop]));
 command({ op: 'placeOrders', orders: [{ symbol: 'BTCUSD-PERP', type: 'limit', side: 'buy', amount: 0.0021, price: 90500.04, clientOrderId: 'caller-123' }] });
-post('private/create-order', { instrument_name: 'BTCUSD-PERP', side: 'BUY', type: 'LIMIT', quantity: '0.0021', price: '90500.04', client_oid: 'caller-123' }, { order_id: '1003' });
+const create = { instrument_name: 'BTCUSD-PERP', side: 'BUY', type: 'LIMIT', quantity: '0.0021', price: '90500.04', client_oid: 'caller-123' };
+post('private/create-order', { ...create, broker_id: 'TEAL' }, { order_id: '1003' });
+// Rust signs the house broker code into every create (ccxt's `broker_id`); the TS
+// reference never sent one, so it keeps its exact legacy request.
+records.at(-1).tsRequestBody = JSON.stringify({ method: 'private/create-order', params: create });
 const placed = order('1003', 'BTCUSD-PERP', 'BUY', '0.0021', '90500.04', { client_oid: 'caller-123', update_time: 1610000004000 });
 ws(PRIVATE, message('user.order', [placed]));
 command({ op: 'amendOrder', id: '1003', price: 90510 });

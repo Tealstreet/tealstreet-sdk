@@ -81,7 +81,11 @@ okxBrokerId?: string,
 /**
  * @ts-mutable
  */
-blofinBrokerId?: string, }, 
+blofinBrokerId?: string, 
+/**
+ * @ts-mutable
+ */
+cryptocomBrokerId?: string, }, 
 /**
  * Typed extension consumed by the Polymarket source constructor.
  */

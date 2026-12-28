@@ -80,6 +80,7 @@ export type ExchangeOptions = {
         };
         okxBrokerId?: string;
         blofinBrokerId?: string;
+        cryptocomBrokerId?: string;
     };
     /**
      * Typed extension consumed by the Polymarket source constructor.
