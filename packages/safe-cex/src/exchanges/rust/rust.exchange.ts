@@ -80,7 +80,7 @@ import {
   ExchangeError,
   nativeTransport,
 } from '@tealstreet/safe-cex-wasm/host';
-import { Frame, LOADED_FLAG, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
+import { Frame, LOADED_FLAG, TICKER_FIELDS, unknownCapabilityFields } from '@tealstreet/safe-cex-wasm/wire';
 import {
   classifiedError,
   engineEventClassified,
@@ -226,7 +226,8 @@ const okxClientOrderIdRuleFor = (brokerCode: string, spot = false) =>
         '$1xK',
       ),
     // TEAL-550: a sized standalone stop's ID goes out as its `algoClOrdId`.
-    isHonorableShape: (opts) => (spot && opts.type === OrderType.Conditional) || isUnmergedStopClientOrderShape(opts),
+    isHonorableShape: (opts) =>
+      (spot && opts.type === OrderType.Conditional) || isUnmergedStopClientOrderShape(opts),
   });
 const okxClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID);
 const okxSpotClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID, true);
@@ -555,12 +556,11 @@ const PRIVATE_HISTORY_READS: ReadonlySet<string> = new Set([
 /** The engine commands behind those reads, refused the same way after the caller's input is checked. */
 const PRIVATE_HISTORY_OPS: ReadonlySet<string> = new Set(['fetchFills', 'fetchOrderHistory', 'fetchIncome']);
 
-/** The fills time rules this build can apply. Any other, by frame or JSON record, is a newer engine's. */
-const FILL_HISTORY_TIMES: ReadonlySet<string> = new Set([
-  'asProvided',
-  'secondsOrMilliseconds',
-  'nonnegativeSecondsOrMilliseconds',
-]);
+/** Said when a server's newer value leaves this build unable to read something. */
+const olderThanServer = (what: string): ExchangeError => {
+  const message = `${what} not read: this app is older than the server. Update the app to read them.`;
+  return new ExchangeError(message, { message, kind: 'unsupported', outcome: 'notSent' });
+};
 
 const notReadOnPublicData = (what: string): ExchangeError => {
   const message = `${what} was not read: this account is on public data`;
@@ -1099,6 +1099,17 @@ export class RustEngineExchange extends BaseExchange {
     return this.capabilityRecord;
   }
   private capabilityRecord?: EngineCapabilities;
+  /** The fields whose value only a newer server knows. */
+  private readonly unknownCapabilities = new Set<string>();
+
+  /** Why `method` can't be read, if the server describes it in a way this build does not know. */
+  private readTooNew(method: string): ExchangeError | undefined {
+    if (method === 'fetchHistoricalFills' && this.unknownCapabilities.has('fillHistoryTime'))
+      return olderThanServer('Past fills were');
+    if (method === 'fetchAccountGreeks' && this.unknownCapabilities.has('accountGreeks'))
+      return olderThanServer('Account greeks were');
+    return undefined;
+  }
 
   override get capabilities() {
     const answers = super.capabilities;
@@ -1183,9 +1194,22 @@ export class RustEngineExchange extends BaseExchange {
   // History axes the engine lacks take the branded base fallbacks, which
   // `exchange.capabilities` reports absent. A main-thread mirror adopts the
   // record from the worker's snapshot frame; the record never changes.
-  protected override adoptEngineCapabilities(capabilities: EngineCapabilities) {
+  protected override adoptEngineCapabilities(
+    capabilities: EngineCapabilities,
+    unknown: ReadonlyArray<{ field: string; value: number }> = [],
+  ) {
     if (this.capabilityRecord) return;
     this.capabilityRecord = capabilities;
+    // A frame numbers what it could not read; a JSON record only names the field.
+    const numbers = new Map(unknown.map(({ field, value }) => [field, value]));
+    for (const field of new Set([...numbers.keys(), ...unknownCapabilityFields(capabilities)])) {
+      this.unknownCapabilities.add(field);
+      const number = numbers.has(field) ? ` (${numbers.get(field)})` : '';
+      this.log(
+        `The server's ${field}${number} is newer than this app, which treats it as not available`,
+        LogSeverity.Warning,
+      );
+    }
     if (!capabilities.fillHistory)
       this.fetchHistoricalFills = markBaseCapabilityFallback('fetchHistoricalFills', async () => []);
     if (!capabilities.orderHistory)
@@ -2987,6 +3011,8 @@ export class RustEngineExchange extends BaseExchange {
         // The explicit flag, not isPublicDataOnly: a keyed account's mirror holds no key and derives public.
         if (this.routesToWorker && this.options.publicDataOnly === true && PRIVATE_HISTORY_READS.has(method))
           return Promise.reject(notReadOnPublicData(method));
+        const tooNew = this.readTooNew(method);
+        if (tooNew) return Promise.reject(tooNew);
         if (
           method === 'fetchOHLCV' &&
           this.routesToWorker &&
@@ -4769,10 +4795,8 @@ export class RustEngineExchange extends BaseExchange {
 
   fetchAccountGreeks = (): Promise<AccountGreeks[]> => {
     this.assertOptionQueries();
-    // Absent on an engine without the option record, which is still asked.
-    const source = this.capabilityRecord?.optionCapabilities?.accountGreeks;
-    if (source !== undefined && source !== 'venue' && source !== 'derived')
-      this.rejectPreflight('Account greeks are not available on this account');
+    const tooNew = this.readTooNew('fetchAccountGreeks');
+    if (tooNew) return Promise.reject(tooNew);
     return this.command({ op: 'fetchAccountGreeks' });
   };
 
@@ -4958,10 +4982,8 @@ export class RustEngineExchange extends BaseExchange {
   fetchHistoricalFills = async (opts: ExecutionsOptions) => {
     const ready = this.capabilitiesFor('fetchHistoricalFills');
     const capabilities = ready instanceof Promise ? await ready : ready;
-    if (capabilities.fillHistoryTime !== undefined && !FILL_HISTORY_TIMES.has(capabilities.fillHistoryTime)) {
-      const message = 'Fills history was not read: this app is older than the server. Update the app to read it.';
-      throw new ExchangeError(message, { message, kind: 'unsupported', outcome: 'notSent' });
-    }
+    const tooNew = this.readTooNew('fetchHistoricalFills');
+    if (tooNew) throw tooNew;
     const nonnegative = capabilities.fillHistoryTime === 'nonnegativeSecondsOrMilliseconds';
     if (
       capabilities.finiteHistoryBounds &&

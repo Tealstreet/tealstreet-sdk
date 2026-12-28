@@ -1143,11 +1143,12 @@ test('revised fills preserve raw orphan symbols before aligned optional financia
 });
 
 test('capabilities decode the words engine/src/capabilities.rs pins', () => {
-  const capabilities = (flags, enums) =>
+  const frameOf = (flags, enums) =>
     numericFrame([{ kind: SECTION.CAPABILITIES, length: 8, write: (view, at) => {
       view.setUint32(at, flags, true);
       view.setUint32(at + 4, enums, true);
-    } }]).capabilities();
+    } }]);
+  const capabilities = (flags, enums) => frameOf(flags, enums).capabilities();
   assert.deepEqual(capabilities(1 | (1 << 10) | (1 << 12) | (1 << 14), 2 | (1 << 4) | (2 << 8) | (3 << 12) | (4 << 16)), {
     clientOrderLookup: true,
     fillHistory: false,
@@ -1235,6 +1236,7 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
     const { fillHistoryTime, ...rest } = capabilities(1 << 15, (value << 28) | (1 << 20) | 2);
     const { fillHistoryTime: known, ...older } = capabilities(1 << 15, (1 << 20) | 2);
     assert.equal(fillHistoryTime, 'unknown');
+    assert.deepEqual(frameOf(1 << 15, (value << 28) | (1 << 20) | 2).unknownCapabilities(), [{ field: 'fillHistoryTime', value }]);
     assert.equal(known, 'asProvided');
     assert.deepEqual(rest, older);
   }

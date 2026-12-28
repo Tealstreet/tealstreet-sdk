@@ -113,14 +113,14 @@ it("reads a newer server's position history reader as unsupported", async () => 
   expect(command).not.toHaveBeenCalled();
 });
 
-it.each(['none', 'aNewerSource'])('refuses account greeks from the %s source, unsent', async (source) => {
+it('refuses account greeks from a source only a newer server knows, unsent', async () => {
   const { exchange, command } = make('bybit', {
     options: true,
-    optionCapabilities: { ...BYBIT_OPTION_CAPABILITIES, accountGreeks: source as 'none' },
+    optionCapabilities: { ...BYBIT_OPTION_CAPABILITIES, accountGreeks: 'aNewerSource' as 'none' },
   });
   expect(exchange.capabilities.accountGreeks).toBe(false);
   expect(exchange.capabilities.optionChain).toBe(true);
-  await expect((async () => exchange.fetchAccountGreeks())()).rejects.toThrow('Account greeks are not available');
+  await expect(exchange.fetchAccountGreeks()).rejects.toThrow('this app is older than the server');
   expect(command).not.toHaveBeenCalled();
 });
 

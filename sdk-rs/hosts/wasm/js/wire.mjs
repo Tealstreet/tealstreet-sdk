@@ -118,6 +118,16 @@ const optionCapabilities = (word) => {
   record.rfq = OPTION_RFQ[(word >>> 16) & 0xf] ?? 'none';
   return record;
 };
+/** The fields of a record received as JSON whose value this reader does not know and need not refuse. */
+export const unknownCapabilityFields = (record) => {
+  const options = record.optionCapabilities ?? {};
+  const known = [
+    ...CAPABILITY_ENUMS.filter(([name]) => name in UNKNOWN_ENUMS).map(([name, values]) => [name, values, record[name]]),
+    ['accountGreeks', OPTION_GREEKS, options.accountGreeks],
+    ['rfq', OPTION_RFQ, options.rfq],
+  ];
+  return known.filter(([, values, value]) => value !== undefined && !values.includes(value)).map(([name]) => name);
+};
 export const LOADED_FLAG = { BALANCE: 1, ORDERS: 2, MARKETS: 4, TICKERS: 8, POSITIONS: 16, POSITIONS_COMPLETE: 32, ORDERS_STALE: 64, POSITIONS_STALE: 128 };
 export const STATUS_FLAG = { HEDGED: 1, LATENCY_MEASURED: 2 };
 
@@ -1225,6 +1235,21 @@ export class Frame {
     // Never framed: a mirror never asks for the referral code, only the engine that signs does.
     record.referrer = false;
     return record;
+  }
+
+  /** The fields `capabilities()` read as not available because their number is newer than this reader. */
+  unknownCapabilities() {
+    const section = this.first(SECTION.CAPABILITIES);
+    if (!section) return [];
+    requireEnd(section, section.offset + 8);
+    const enums = this.view.getUint32(section.offset + 4, true);
+    const numbers = CAPABILITY_ENUMS.map(([name, values], field) => [name, values, (enums >>> (field * 4)) & 0xf])
+      .filter(([name]) => name in UNKNOWN_ENUMS);
+    if (section.length >= 12 && (this.view.getUint32(section.offset, true) >>> CAPABILITY_FLAGS.indexOf('options')) & 1) {
+      const word = this.view.getUint32(section.offset + 8, true);
+      numbers.push(['accountGreeks', OPTION_GREEKS, (word >>> 12) & 0xf], ['rfq', OPTION_RFQ, (word >>> 16) & 0xf]);
+    }
+    return numbers.filter(([, values, value]) => values[value] === undefined).map(([field, , value]) => ({ field, value }));
   }
 
   status() {

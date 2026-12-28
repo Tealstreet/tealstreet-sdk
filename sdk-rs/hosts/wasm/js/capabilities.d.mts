@@ -18,7 +18,7 @@ export interface OptionCapabilities {
   nativeAmend: boolean;
   /** The time-in-force values a limit option order may carry. */
   timeInForce: Array<'GoodTillCancel' | 'ImmediateOrCancel' | 'FillOrKill' | 'PostOnly'>;
-  /** A newer engine's value reads `none`. */
+  /** A newer engine's value reads `none` from a frame and arrives as it is in JSON, so test for `taker`. */
   rfq: 'none' | 'taker';
 }
 
