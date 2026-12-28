@@ -4650,10 +4650,12 @@ impl BitgetFutures {
                             *message = clear;
                         }
                     }
-                    error = Some(format!(
-                        "Bitget batch failure after ids {ids:?}: {}",
-                        failure_text(&failures)
-                    ));
+                    let text = failure_text(&failures);
+                    error = Some(if ids.is_empty() {
+                        format!("Bitget: {text}")
+                    } else {
+                        format!("Bitget placed some of these orders but not all: {text}")
+                    });
                     answer = Answer::Batch {
                         expected,
                         accepted: ids.clone(),
