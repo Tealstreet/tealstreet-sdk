@@ -235,8 +235,12 @@ fn cancel_retryable(error: &VenueError) -> bool {
 
 /// The venue itself answered. An engine refusing an id before sending, as it does
 /// for a row a snapshot dropped, says nothing about whether the order is open.
+/// `OrderGone` is the venue's own proof the order ended, even on a NotSent row (TEAL-1262).
 fn venue_answered(error: &VenueError) -> bool {
     use safe_cex_engine::write_plan::ElementResult;
+    if error.cause_code == Some(safe_cex_engine::error::ErrorCause::OrderGone) {
+        return true;
+    }
     error.outcome != Some(Outcome::NotSent)
         && !error.elements.as_ref().is_some_and(|rows| {
             rows.iter()
@@ -256,6 +260,13 @@ fn venue_says_gone(error: &VenueError) -> bool {
         ]
         .iter()
         .any(|phrase| error.message.contains(phrase))
+}
+
+/// The engine asked the venue how an order its cancel found gone ended (TEAL-1262): it
+/// filled, or that stayed unknown. Either way its fills are read before any replacement.
+fn found_gone(error: &VenueError) -> bool {
+    use safe_cex_engine::error::{ErrorCause, GONE_ORDER_TEXT};
+    error.cause_code == Some(ErrorCause::OrderGone) || error.message.contains(GONE_ORDER_TEXT)
 }
 
 fn has_unknown_outcome(error: &VenueError) -> bool {
@@ -1430,7 +1441,7 @@ impl ChaserBook {
                     .iter()
                     .any(|phrase| message.contains(phrase));
                 let finished_meanwhile = ids.iter().all(|id| self.known_closed(chase, id));
-                if !(fill_tracked && filled_or_gone) && !finished_meanwhile {
+                if !(fill_tracked && filled_or_gone) && !found_gone(&error) && !finished_meanwhile {
                     // A lost row most often filled: the completion reads its fills and says
                     // which, filled or still open, without sending its cancel again.
                     if ids.iter().all(|id| self.store().order(id).is_none()) {
@@ -1470,8 +1481,8 @@ impl ChaserBook {
                 return Ok(());
             }
         }
-        // A cancel the venue answers as done (Bybit 110001) may be an order that
-        // filled unseen: only the venue's fills tell, and none, no replacement.
+        // A cancel that found its order gone may be one that filled unseen: only the
+        // venue's fills tell, and none, no replacement.
         let hides_fills = cancel_answer_hides_fills(&self.store().venue);
         if !hides_fills && !fill_tracked {
             let mut waited = 0;
