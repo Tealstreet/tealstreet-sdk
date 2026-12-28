@@ -1989,10 +1989,9 @@ impl PhemexPerpetuals {
                         self.account.uncertain_fills.remove(row.order_id.as_ref());
                     }
                 }
-                if self.account.terminals.contains_key(row.order_id.as_ref())
-                    || !safe_snapshot
-                        && version <= self.account.terminal_floor
-                        && self.account.terminal_floor > 0
+                if !safe_snapshot
+                    && version <= self.account.terminal_floor
+                    && self.account.terminal_floor > 0
                 {
                     continue;
                 }
@@ -2003,6 +2002,45 @@ impl PhemexPerpetuals {
                     .get(row.order_id.as_ref())
                     .is_some_and(|last| native_version > 0 && native_version < *last)
                 {
+                    continue;
+                }
+                if self.account.terminals.contains_key(row.order_id.as_ref()) {
+                    // A status-only cancel ack may precede the terminal frame
+                    // that reports its cumulative fill.
+                    let primary = &mapped[0];
+                    if !snapshot
+                        && version > 0
+                        && let Some(qty) = primary
+                            .extra
+                            .as_ref()
+                            .and_then(|e| e.filled_in_placement_units)
+                        && let Some(mut order) = cx.store.order(&primary.id).cloned()
+                        && matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                        && order.symbol == primary.symbol
+                        && order.amount == primary.amount
+                        && primary
+                            .client_order_id
+                            .as_ref()
+                            .is_none_or(|id| order.client_order_id.as_ref() == Some(id))
+                        && (order.status != primary.status
+                            || order
+                                .extra
+                                .as_ref()
+                                .and_then(|e| e.filled_in_placement_units)
+                                != Some(qty))
+                        && crate::account_wire::record_final_limit_fill(
+                            &mut order,
+                            primary.status,
+                            qty,
+                        )
+                    {
+                        if native_version > 0 {
+                            self.account
+                                .order_versions
+                                .insert(primary.id.clone(), native_version);
+                        }
+                        cx.store.upsert_order(order);
+                    }
                     continue;
                 }
                 if !snapshot {
