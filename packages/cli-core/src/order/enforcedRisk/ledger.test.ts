@@ -35,7 +35,7 @@ let refuseSteps: string | undefined;
 vi.mock('./policy', () => ({
   EMPTY_RESERVATIONS: { sends: [], journals: [] },
   isHedgedTrade: () => false,
-  isWorkingOpeningRow: () => false,
+  isWorkingOpeningRow: (row: Order) => row.status === 'open',
   legPositions: (positions: readonly Position[]) => {
     const net = positions.reduce((sum, p) => sum + p.contracts, 0);
     return { legs: { net, long: net, short: 0 } };
@@ -98,6 +98,62 @@ afterEach(() => {
   onCliCountsProven(undefined);
   resetCliLedgers();
   vi.useRealTimers();
+});
+
+describe('a counted order that leaves the list', () => {
+  const row = (id: string) => ({ id, symbol: MARKET.symbol, side: OrderSide.Buy, status: 'open' }) as Order;
+  const counted = (id: string) => ({
+    sendId: `send-${id}`,
+    symbol: MARKET.symbol,
+    side: OrderSide.Buy,
+    venueOrderIds: [id],
+    clientIds: [],
+    readAfter: 0,
+  });
+  const show = (...orders: Order[]) => {
+    (exchange.store as { orders: Order[] }).orders = orders;
+    followCliStore(ACCOUNT, exchange);
+  };
+  const reads = () => ops.filter(({ op }) => op === 'applyVenueRead').length;
+  /** The orders rest long enough for the reads after their answers to have stopped. */
+  const rest = async (...ids: string[]) => {
+    sends = ids.map(counted);
+    writeCliLedger(ACCOUNT, { sends: [...sends], journals: [] } as never);
+    show(...ids.map(row));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(readPositions).not.toHaveBeenCalled();
+  };
+
+  it.each([
+    ['is removed', () => show()],
+    ['shows as cancelled', () => show({ ...row('v1'), status: 'canceled' } as Order)],
+  ])('is read for at once when it %s, with no other order to ask', async (_name, leave) => {
+    await rest('v1');
+    leave();
+    await vi.advanceTimersByTimeAsync(1_400);
+    expect(readPositions).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(reads()).toBe(1);
+  });
+
+  it('is read for soon, though an earlier read is waiting its longer turn', async () => {
+    await rest('v1', 'v2');
+    show(row('v2'));
+    // the reads for v1 prove nothing here, so they back off
+    await vi.advanceTimersByTimeAsync(60_000);
+    const before = reads();
+    show();
+    await vi.advanceTimersByTimeAsync(1_600);
+    expect(reads()).toBe(before + 1);
+  });
+
+  it('starts no read when an order nobody counts leaves', async () => {
+    await rest('v1');
+    show(row('v1'), row('other'));
+    show(row('v1'));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(readPositions).not.toHaveBeenCalled();
+  });
 });
 
 describe('fills the position is not yet seen to hold (TEAL-1150)', () => {

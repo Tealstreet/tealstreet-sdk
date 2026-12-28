@@ -41,7 +41,13 @@ interface Flight {
 const ledgers = new Map<string, EnforcedRiskReservations>();
 const flights = new Map<string, Flight>();
 const exchanges = new Map<string, ReadableExchange>();
-const readLoops = new Map<string, { timer: ReturnType<typeof setTimeout> | undefined; attempt: number }>();
+interface ReadLoop {
+  timer: ReturnType<typeof setTimeout> | undefined;
+  dueAt: number;
+  attempt: number;
+  readonly arm: (delay: number) => void;
+}
+const readLoops = new Map<string, ReadLoop>();
 /** Brackets sent with opening orders, per account and symbol: part of the side's farthest-bracket record. */
 const sentBrackets = new Map<string, SentBrackets>();
 
@@ -253,6 +259,16 @@ const stillHeld = (account: string, held: Iterable<readonly [string, boolean]>):
 const isSendOf = (r: EnforcedRiskReservation, o: Order): boolean =>
   r.venueOrderIds.includes(o.id) || (o.clientOrderId !== undefined && r.clientIds.includes(o.clientOrderId));
 
+const isOpenRow = (o: Order): boolean => o.status !== OrderStatus.Closed && o.status !== OrderStatus.Canceled;
+
+/** A counted order that rested is gone from the list: only a read lets it go, and nothing else would ask for one. */
+const countedOrderLeft = (account: string, before: readonly Order[], after: readonly Order[]): boolean => {
+  const { sends } = cliLedgerOf(account);
+  if (sends.length === 0) return false;
+  const open = new Set(after.filter(isOpenRow).map((o) => o.id));
+  return before.some((o) => isOpenRow(o) && !open.has(o.id) && sends.some((r) => isSendOf(r, o)));
+};
+
 /** The sends the gate is told are held: an order they make smaller, or refuse, says so. None while the orders load. */
 export const heldCliSends = (account: string): string[] => {
   const watch = watches.get(account);
@@ -352,7 +368,7 @@ const holdUnlisted = (account: string, watch: ListWatch, before: readonly Order[
       held: [...watch.held].flatMap(([id, reserved]) => (reserved ? [id] : [])),
       at: now(),
     });
-    const open = listed.filter((o) => o.status !== OrderStatus.Closed && o.status !== OrderStatus.Canceled);
+    const open = listed.filter(isOpenRow);
     const held = new Map(watch.held);
     for (const r of cliLedgerOf(account).sends) {
       if (r.symbol !== symbol) continue;
@@ -432,6 +448,7 @@ export const noteCliStore = (account: string, exchange: ExchangeLike): void => {
   }
   watch.closes = closes;
   const orders = store.orders ?? [];
+  if (watch.orders !== orders && countedOrderLeft(account, watch.orders ?? [], orders)) readCliVenueSoon(account);
   const seen = JSON.stringify([current, loaded?.positionsComplete, ordered]);
   const reordered = watch.orders !== orders;
   const changed = watch.positions !== store.positions || watch.loaded !== seen || reordered;
@@ -664,12 +681,14 @@ const hasReadWork = (account: string): boolean =>
 /** Keep reading while a held send could be released by a read; stop once none is. Timers are unref'd. */
 export const scheduleCliVenueReads = (account: string): void => {
   if (!hasReadWork(account) || readLoops.has(account)) return;
-  const loop: { timer: ReturnType<typeof setTimeout> | undefined; attempt: number } = { timer: undefined, attempt: 0 };
-  readLoops.set(account, loop);
   const arm = (delay: number) => {
+    if (loop.timer !== undefined) clearTimeout(loop.timer);
+    loop.dueAt = now() + delay;
     loop.timer = setTimeout(tick, delay);
     (loop.timer as { unref?: () => void }).unref?.();
   };
+  const loop: ReadLoop = { timer: undefined, dueAt: 0, attempt: 0, arm };
+  readLoops.set(account, loop);
   const tick = async () => {
     loop.timer = undefined;
     try {
@@ -697,6 +716,15 @@ export const scheduleCliVenueReads = (account: string): void => {
     else readLoops.delete(account);
   };
   arm(READ_BACKOFF_MS[0]);
+};
+
+/** The same, without waiting out the longer turn of a read already scheduled. */
+const readCliVenueSoon = (account: string): void => {
+  const loop = readLoops.get(account);
+  if (!loop) return scheduleCliVenueReads(account);
+  loop.attempt = 0;
+  // no timer: a read is running, and the next one follows it after the first wait
+  if (loop.timer !== undefined && loop.dueAt > now() + READ_BACKOFF_MS[0]) loop.arm(READ_BACKOFF_MS[0]);
 };
 
 /** A new sign-in or a test: forget every ledger, record and timer. */
