@@ -469,12 +469,12 @@ pub fn settle(
                 && !crate::session::order_frames::partial_effects(&error);
             data["outcome"] = if not_sent { "refused" } else { "unknown" }.into();
             dispatched = kind == "algo" && !not_sent && error["dispatched"] == true;
-            let message: String = error["message"]
-                .as_str()
-                .unwrap_or("We couldn’t confirm this action. Check your open orders and positions before trying again.")
-                .chars()
-                .take(512)
-                .collect();
+            let message = crate::session::order_frames::capped(
+                error["message"]
+                    .as_str()
+                    .unwrap_or("We couldn’t confirm this action. Check your open orders and positions before trying again."),
+                512,
+            );
             data["error"] =
                 json!({"message":message,"outcome":if not_sent {"notSent"} else {"unknown"}});
             crate::order_contract::copy_error_classification(&error, &mut data["error"]);
@@ -832,6 +832,38 @@ mod tests {
             let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
             assert_eq!(frame["d"]["outcome"], "refused", "{kind}");
             assert_eq!(frame["d"]["error"], error, "{kind}");
+        }
+    }
+
+    /// A long reason is cut inside the receipt; what to do about it stays whole (TEAL-1221).
+    #[tokio::test]
+    async fn a_long_action_error_keeps_its_advice() {
+        for action in [
+            "Check your open orders before trying again.",
+            "Check your open orders and positions before trying again.",
+        ] {
+            let message = format!(
+                "We couldn’t confirm this change: {} (50026). {action}",
+                "busy ".repeat(200).trim_end()
+            );
+            let error = json!({"message":message,"outcome":"unknown"});
+            let (out, mut sent, _) = Out::channel(4);
+            settle(
+                &out,
+                "main",
+                &json!("intent"),
+                1,
+                "cancelOrders",
+                Err(error),
+            );
+            let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+            let said = frame["d"]["error"]["message"].as_str().unwrap();
+            assert!(said.chars().count() <= 512, "{said}");
+            assert!(
+                said.starts_with("We couldn’t confirm this change: busy"),
+                "{said}"
+            );
+            assert!(said.ends_with(&format!("… (50026). {action}")), "{said}");
         }
     }
 

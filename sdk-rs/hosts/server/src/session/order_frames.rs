@@ -539,7 +539,7 @@ fn shorten(message: &str, max: usize) -> String {
 }
 
 /// [`shorten`], and never over `max`: a longer text would lose the reader the whole list.
-fn capped(message: &str, max: usize) -> String {
+pub(crate) fn capped(message: &str, max: usize) -> String {
     shorten(message, max).chars().take(max).collect()
 }
 
