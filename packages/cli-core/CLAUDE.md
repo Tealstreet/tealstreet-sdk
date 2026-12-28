@@ -927,13 +927,15 @@ resync also empties. One rule says what the current list is, `currentPositions` 
 `order/positionProof.ts`, for `close`, its confirmation and `be`. `confirmClosed` waits 5 s, up to
 10 s for a read still out (Bitget holds one for up to 5 s after a fill), then fails naming what is
 still open or could not be confirmed, always `unknown`: an accepted close never reads as having had
-no effect.
+no effect. Derive never sets `positionsComplete`, so its full closes end unconfirmed. The engine keeps
+`positionsComplete` when the private stream drops, so read it only through `positionProof.ts`, which also
+refuses `positionsStale`. On such a list every named symbol is uncertain and a partial close reads first.
 Listed positions are sent before the read that looks for missing ones (a partial close of one symbol
 reads first), and what it shows is closed too. When nothing is open, `close` says "No open position
 on X" and exits 0, never "Positions closed", but only on that proof. Without it, it ends `unknown`.
 A close of several positions also fails when any leg was refused, `notSent` only when nothing
-was accepted or in doubt. This is the CLI on the user's own
-machine only: the typed `close` that runs in Rust (web terminal, hosted) does none of it yet (TEAL-1180).
+was accepted or in doubt. The typed `close` that runs in Rust (web terminal, hosted) is its twin
+(`sdk-rs/algos/exec/src/native/close.rs`, TEAL-1180): change the proof or the words in both.
 Every `prepareCliOrder` caller passes `cutNotice`, so a reduced order is always printed.
 Swarm, multi-symbol `buy`/`sell` and `bump` return `errorDetails` for all their
 requests (`order/orderOutcome.ts`, TEAL-1082 and TEAL-1108), the twin of

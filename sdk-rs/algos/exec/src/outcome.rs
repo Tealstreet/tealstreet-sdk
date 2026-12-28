@@ -226,7 +226,6 @@ impl Settled {
 #[derive(Clone, Copy)]
 pub(crate) enum Verb {
     Place,
-    Close,
     Bump,
 }
 
@@ -279,7 +278,6 @@ impl Legs {
     fn message(&self, name_ids: bool) -> String {
         let (done, not_done) = match self.verb {
             Verb::Place => ("Placed", "Not placed"),
-            Verb::Close => ("Closing", "Not closed"),
             Verb::Bump => ("Bumped", "Not bumped"),
         };
         let mut groups = [

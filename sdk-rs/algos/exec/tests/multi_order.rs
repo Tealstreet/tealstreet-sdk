@@ -55,11 +55,7 @@ fn failed(message: &str, outcome: &str) -> Reply {
 }
 /// Answers each call in turn; the time limit passes before the last answer when `expires`.
 fn run_until(command: &str, replies: Vec<Reply>, expires: bool) -> Port {
-    let mut p = port(if command.contains("shorts") {
-        "short"
-    } else {
-        "long"
-    });
+    let mut p = port("long");
     let mut e = Exec::default();
     e.handle(
         &json!({"symbol":"BTCUSDT","command":command,"reqId":"r"}),
@@ -97,12 +93,6 @@ fn outcome(p: &Port) -> &Value {
     &result(p)["errorDetails"]["outcome"]
 }
 const ENTRIES: [&str; 2] = ["buy BTC,ETH $100", "sell BTC,ETH $100"];
-const CLOSES: [&str; 4] = [
-    "close all",
-    "close longs",
-    "close shorts",
-    "close longs 50%",
-];
 
 #[test]
 fn an_entry_refused_after_an_accepted_one_never_reads_as_not_sent() {
@@ -175,82 +165,6 @@ fn an_entry_that_cannot_be_prepared_after_an_accepted_one_never_reads_as_not_sen
     );
 }
 #[test]
-fn a_close_refused_beside_an_accepted_one_fails_and_names_each_position() {
-    for command in CLOSES {
-        let side = if command.contains("shorts") {
-            "short"
-        } else {
-            "long"
-        };
-        for refusal in ["notSent", "rejected"] {
-            for refused_first in [true, false] {
-                let mut replies = vec![placed("real-1"), failed("no", refusal)];
-                let (closed, open) = if refused_first {
-                    replies.reverse();
-                    ("ETHUSDT", "BTCUSDT")
-                } else {
-                    ("BTCUSDT", "ETHUSDT")
-                };
-                let p = run(command, replies);
-                assert_eq!(p.calls.len(), 2, "{command}");
-                assert_eq!(outcome(&p), "rejected", "{command}");
-                assert_eq!(
-                    error(&p),
-                    format!(
-                        "Closing: {closed} {side} (order IDs real-1). Not closed: {open} {side} (no)."
-                    )
-                );
-                assert_eq!(
-                    result(&p)["errorDetails"]["partialOrderIds"],
-                    json!(["real-1"])
-                );
-            }
-        }
-    }
-}
-#[test]
-fn a_lost_close_is_unknown_whatever_the_others_answered() {
-    for command in CLOSES {
-        for other in [
-            placed("real-1"),
-            failed("no", "notSent"),
-            failed("no", "rejected"),
-        ] {
-            for lost_first in [true, false] {
-                let mut replies = vec![other.clone(), failed("lost", "unknown")];
-                if lost_first {
-                    replies.reverse();
-                }
-                let p = run(command, replies);
-                assert_eq!(outcome(&p), "unknown", "{command}");
-                assert!(error(&p).ends_with(UNCONFIRMED), "{}", error(&p));
-            }
-        }
-    }
-}
-#[test]
-fn closes_that_were_all_refused_are_not_sent_only_when_every_one_was_not_sent() {
-    for command in CLOSES {
-        for (second, expected) in [("notSent", "notSent"), ("rejected", "rejected")] {
-            let p = run(command, vec![failed("a", "notSent"), failed("b", second)]);
-            assert_eq!(outcome(&p), expected, "{command}");
-            assert_eq!(result(&p)["errorDetails"]["partialOrderCount"], 0);
-        }
-    }
-}
-#[test]
-fn a_close_of_named_symbols_keeps_the_first_when_the_second_is_refused() {
-    let p = run(
-        "close BTC,ETH",
-        vec![placed("real-1"), failed("no", "notSent")],
-    );
-    assert_eq!(outcome(&p), "rejected");
-    assert_eq!(
-        error(&p),
-        "Closing: BTCUSDT long (order IDs real-1). Not closed: ETHUSDT long (no)."
-    );
-}
-#[test]
 fn a_bump_refused_beside_an_accepted_one_fails_and_names_each_order() {
     for refusal in ["notSent", "rejected"] {
         for refused_first in [true, false] {
@@ -308,11 +222,7 @@ fn bumps_that_were_all_refused_are_not_sent_only_when_every_one_was_not_sent() {
 }
 #[test]
 fn a_command_whose_every_request_was_accepted_still_succeeds() {
-    for command in ENTRIES
-        .iter()
-        .chain(CLOSES.iter())
-        .chain(["bump +10"].iter())
-    {
+    for command in ENTRIES.iter().chain(["bump +10"].iter()) {
         let p = run(command, vec![placed("a"), placed("b")]);
         assert_eq!(result(&p)["success"], true, "{command}");
         assert!(result(&p).get("errorDetails").is_none(), "{command}");
@@ -320,7 +230,7 @@ fn a_command_whose_every_request_was_accepted_still_succeeds() {
 }
 #[test]
 fn the_time_limit_keeps_what_was_accepted_and_names_what_was_never_sent() {
-    for command in ENTRIES.iter().chain(CLOSES.iter()) {
+    for command in ENTRIES.iter() {
         let p = run_until(command, vec![placed("real-1")], true);
         assert_eq!(p.calls.len(), 1, "{command}");
         assert_eq!(outcome(&p), "unknown", "{command}");
@@ -362,19 +272,6 @@ fn hedged(command: &str, long_only: bool, replies: Vec<Reply>) -> Port {
         e.complete(token, reply, &mut p);
     }
     p
-}
-#[test]
-fn a_two_sided_close_never_reads_as_not_sent_once_one_side_went_through() {
-    let p = hedged(
-        "close",
-        false,
-        vec![placed("real-1"), failed("no", "notSent")],
-    );
-    assert_eq!(outcome(&p), "rejected");
-    assert_eq!(
-        error(&p),
-        "Closing: BTCUSDT long (order IDs real-1). Not closed: BTCUSDT short (no)."
-    );
 }
 #[test]
 fn a_command_refused_before_any_request_is_proven_not_sent() {
@@ -443,7 +340,7 @@ fn an_unconfirmed_order_is_also_an_error_event() {
         }
         !errors.is_empty()
     };
-    let commands = ENTRIES.iter().chain(&CLOSES).chain(&["bump +10"]);
+    let commands = ENTRIES.iter().chain(&["bump +10"]);
     for command in commands {
         let lost = || failed("lost", "unknown");
         assert!(shown(command, vec![placed("a"), lost()]), "{command}");

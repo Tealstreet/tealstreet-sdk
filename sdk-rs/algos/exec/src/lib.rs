@@ -19,7 +19,7 @@ mod outcome;
 mod placement;
 mod protection;
 #[doc(hidden)]
-pub use protection::is_leg_of;
+pub use protection::{close_orders, is_leg_of};
 mod swarm;
 mod waits;
 
@@ -85,6 +85,8 @@ struct Chain {
     /// The next step's prices were read, or could not be.
     priced: bool,
     wait_barrier: bool,
+    /// The step running is a `close`: nothing after it may run unless it is confirmed.
+    close_step: bool,
     symbol: String,
     req_id: Option<Value>,
     steps: VecDeque<String>,
@@ -110,6 +112,19 @@ impl Chain {
         result
     }
 }
+impl Chain {
+    /// Drops the steps after a failed `close` and names them, in the CLI runner's words.
+    fn stop_after_close(&mut self) -> Option<String> {
+        if !self.close_step || self.steps.is_empty() {
+            return None;
+        }
+        let steps: Vec<_> = self.steps.drain(..).collect();
+        Some(format!(
+            "Chain stopped after a failed step. Not run: {}",
+            steps.join("; ")
+        ))
+    }
+}
 struct Pending {
     #[cfg(not(target_arch = "wasm32"))]
     activity: (u64, usize),
@@ -127,6 +142,9 @@ struct Pending {
     group: Option<(u64, usize)>,
     current_place: bool,
     native_summary: bool,
+    /// The method's own error speaks for every call it made.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // read only by deadline.rs
+    whole_outcome: bool,
     /// A failure is also an `error` event: a macro button reads no reply.
     notify_failure: bool,
 }
@@ -179,18 +197,13 @@ enum Evaluation {
 enum Action {
     Buy(placement::Placement),
     Order(Value),
-    Amend {
-        order: Value,
-        price: f64,
-    },
-    Close {
-        position: Value,
-        size: Option<String>,
-    },
+    Amend { order: Value, price: f64 },
     Call(&'static str, Value),
 }
 /// `be`'s one host call: the new stop goes in before the old one goes (`protection::move_stop`).
 pub(crate) const MOVE_STOP: &str = "moveStop";
+/// `close`'s one host call: it sends every leg and proves the full ones gone (`native::close`).
+pub(crate) const CLOSE_POSITIONS: &str = "closePositions";
 /// Only a venue with a ticker interest has prices nothing streams; no other wasm links the reads.
 pub(crate) const READS: bool = cfg!(feature = "ticker-interest");
 /// Reads the named symbols' prices into the store. It always succeeds: a price that could not
@@ -208,14 +221,6 @@ impl Action {
             Self::Amend { order, price } => Ok((
                 "updateOrder",
                 json!([{"update":{"price":protection::amend_price(&order,price,store)?},"order":order}]),
-            )),
-            Self::Close { position, size } => Ok((
-                "placeOrder",
-                json!([protection::prepare_close(
-                    &position,
-                    size.as_deref(),
-                    store
-                )?]),
             )),
         }
     }
@@ -300,6 +305,7 @@ impl Exec {
             Chain {
                 priced: false,
                 wait_barrier: false,
+                close_step: false,
                 symbol: object
                     .get("symbol")
                     .and_then(Value::as_str)
@@ -426,15 +432,22 @@ impl Exec {
                 }
                 result
             }
-            Err(error) => {
-                let original = error
+            Err(mut error) => {
+                let mut message = error
                     .get("message")
                     .and_then(Value::as_str)
-                    .unwrap_or("Command failed");
-                let message = pending
-                    .leg_summary
-                    .take()
-                    .unwrap_or_else(|| original.to_string());
+                    .unwrap_or("Command failed")
+                    .to_string();
+                if let Some(summary) = pending.leg_summary.take() {
+                    message = summary;
+                }
+                let chain = pending.chain.and_then(|id| self.chains.get_mut(&id));
+                if let Some(stopped) = chain.and_then(Chain::stop_after_close) {
+                    message = format!("{message}\n{stopped}");
+                    if let Some(details) = error.as_object_mut() {
+                        details.insert("message".into(), json!(message));
+                    }
+                }
                 log(
                     host,
                     &pending.req_id,
@@ -609,12 +622,11 @@ impl Exec {
                 None => (false, text.as_str()),
             };
             if !parallel {
-                chain.wait_barrier = matches!(
-                    positional(text)
-                        .first()
-                        .and_then(|head| display::canonical(head)),
-                    Some("wait" | "sleep")
-                );
+                let head = positional(text)
+                    .first()
+                    .and_then(|head| display::canonical(head));
+                chain.wait_barrier = matches!(head, Some("wait" | "sleep"));
+                chain.close_step = head == Some("close");
             }
             #[cfg(not(target_arch = "wasm32"))]
             let step = self
@@ -654,6 +666,12 @@ impl Exec {
                     if !parallel {
                         if chain.wait_barrier && result["success"] == false {
                             stop_wait_chain(&mut chain, &mut result, host);
+                        }
+                        if result["success"] == false
+                            && let Some(stopped) = chain.stop_after_close()
+                        {
+                            let error = result["error"].as_str().unwrap_or("Command failed");
+                            result["error"] = json!(format!("{error}\n{stopped}"));
                         }
                         if chain.req_id.is_none()
                             && result["handled"] == true
@@ -699,6 +717,7 @@ impl Exec {
                         group: None,
                         current_place: false,
                         native_summary: false,
+                        whole_outcome: false,
                         notify_failure: false,
                     };
                     self.chains.insert(id, chain);
@@ -772,6 +791,7 @@ impl Exec {
                             group: Some((group, index)),
                             current_place: false,
                             native_summary: false,
+                            whole_outcome: false,
                             notify_failure: false,
                         };
                         self.issue(pending, "placeOrder", json!([order]), host);
@@ -797,6 +817,7 @@ impl Exec {
                         group: None,
                         current_place: false,
                         native_summary: false,
+                        whole_outcome: false,
                         notify_failure: false,
                     };
                     self.chains.insert(id, chain);
@@ -837,6 +858,7 @@ impl Exec {
                         group: None,
                         current_place: false,
                         native_summary: false,
+                        whole_outcome: false,
                         notify_failure: false,
                     };
                     self.chains.insert(id, chain);
@@ -879,8 +901,12 @@ impl Exec {
                             failed: 0,
                             group: None,
                             current_place: false,
-                            native_summary: matches!(method, "nuke" | "fetchOHLCV" | MOVE_STOP),
-                            notify_failure: method == MOVE_STOP,
+                            native_summary: matches!(
+                                method,
+                                "nuke" | "fetchOHLCV" | MOVE_STOP | CLOSE_POSITIONS
+                            ),
+                            whole_outcome: method == CLOSE_POSITIONS,
+                            notify_failure: matches!(method, MOVE_STOP | CLOSE_POSITIONS),
                         },
                     );
                     self.chains.insert(id, chain);
