@@ -157,6 +157,15 @@ type StopCover = {
   unit: string;
 };
 
+/** An order as the user would name it. */
+const legName = ({ symbol, type, side, price }: PlaceOrderOpts) => {
+  const at = price === undefined ? '' : ` at ${price}`;
+  if (type === OrderType.StopLoss) return `${symbol} stop loss${at}`;
+  if (type === OrderType.TakeProfit) return `${symbol} take profit${at}`;
+  if (type === OrderType.TrailingStopLoss) return `${symbol} trailing stop${at}`;
+  return `${symbol} ${side} ${type} order${at}`;
+};
+
 const isReducing = (order: PlaceOrderOpts) => Boolean(order.reduceOnly || order.close);
 
 const partEffect = ({ side, isReducing: reduces }: Omit<BatchPart, 'amount'>, stop: OrderSide, isHedged: boolean) => {
@@ -169,7 +178,7 @@ export class BitgetExchange extends BaseExchange {
   protected stopCovers = new WeakMap<object, StopCover>();
   private batchParts = new WeakMap<object, BatchPart>();
   /** Errors that are Bitget's definite refusal of a stop. */
-  private refusedStops = new WeakSet<object>();
+  private definiteRefusals = new WeakSet<object>();
 
   protected readonly clientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/);
 
@@ -2127,14 +2136,21 @@ export class BitgetExchange extends BaseExchange {
           .flat()
           .filter((o) => this.toFiniteNumber(o.qty) > 0);
       const firstPayloads = await format(first);
-      const restingPayloads = await format(resting);
+      const restingLegs = await Promise.all(
+        resting.map(async (order) => ({ name: legName(order), payloads: await format([order]) })),
+      );
       const strategyPayloads = await Promise.all(algoOrders.map((o) => this.formatUtaStrategyOrder(o, first)));
       return [
         ...(await this.placeUtaOrders(firstPayloads)),
-        ...(await this.placeStopsThen(
-          () => this.placeUtaStrategyOrders(strategyPayloads),
-          restingPayloads.length > 0 ? () => this.placeUtaOrders(restingPayloads) : undefined,
-        )),
+        ...(await this.placeStandaloneLegs([
+          ...strategyPayloads.map((payload, i) => ({
+            name: legName(algoOrders[i]),
+            place: () => this.placeUtaStrategyOrders([payload]),
+          })),
+          ...restingLegs.flatMap(({ name, payloads }) =>
+            payloads.map((payload) => ({ name, place: () => this.placeUtaOrders([payload]) })),
+          ),
+        ])),
       ];
     }
 
@@ -2159,10 +2175,15 @@ export class BitgetExchange extends BaseExchange {
 
     return [
       ...(await this.placeOrderBatch(firstPayloads, (rows) => this.dropRefused(rows, algoPayloads))),
-      ...(await this.placeStopsThen(
-        () => this.placeAlgoOrders(algoPayloads),
-        restingPayloads.length > 0 ? () => this.placeOrderBatch(restingPayloads) : undefined,
-      )),
+      ...(await this.placeStandaloneLegs([
+        ...algoPayloads.map((payload, i) => ({
+          name: legName(algoOrders[i]),
+          place: () => this.placeAlgoOrders([payload]),
+        })),
+        ...(restingPayloads.length > 0
+          ? [{ name: resting.map(legName).join(', '), place: () => this.placeOrderBatch(restingPayloads) }]
+          : []),
+      ])),
     ];
   };
 
@@ -2188,16 +2209,24 @@ export class BitgetExchange extends BaseExchange {
     );
   };
 
-  /** The resting closes do not depend on the stop: its definite refusal is thrown once they are sent. */
-  private placeStopsThen = async (stops: () => Promise<string[]>, resting?: () => Promise<string[]>) => {
-    let ids: string[];
-    try {
-      ids = await stops();
-    } catch (err: any) {
-      if (resting && this.refusedStops.has(err)) await resting();
-      throw err;
+  /**
+   * Stops, then resting closes. None depends on another, so a refused or unconfirmed one holds back
+   * nothing and is never sent again. Every failure is reported, in order.
+   */
+  private placeStandaloneLegs = async (legs: Array<{ name: string; place: () => Promise<string[]> }>) => {
+    const ids: string[] = [];
+    const failures: Array<{ err: any; text: string }> = [];
+    for (const { name, place } of legs) {
+      try {
+        ids.push(...(await place()));
+      } catch (err: any) {
+        const result = this.definiteRefusals.has(err) ? 'not placed' : 'sent but not confirmed';
+        failures.push({ err, text: `${name} ${result}: ${err?.response?.data?.msg || err?.message}` });
+      }
     }
-    return resting ? [...ids, ...(await resting())] : ids;
+    if (failures.length === 1) throw failures[0].err;
+    if (failures.length > 1) throw new Error(failures.map(({ text }) => text).join('; '));
+    return ids;
   };
 
   /** Takes orders Bitget refused out of the size of the stops still to be sent with them. */
@@ -2521,9 +2550,10 @@ export class BitgetExchange extends BaseExchange {
 
           data?.failureList?.forEach?.((obj: any) => {
             this.emitAndLogError(obj.errorMsg);
-            throw new Error(obj.errorMsg);
+            throw this.noteRefusal(new Error(obj.errorMsg), obj.errorCode, 200);
           });
         } catch (err: any) {
+          if (err?.response?.data) this.noteRefusal(err, err.response.data.code, err.response.status);
           this.emitAndLogError(err?.response?.data?.msg || err?.message);
           throw err;
         }
@@ -2544,12 +2574,14 @@ export class BitgetExchange extends BaseExchange {
         const { data } = await this.unlimitedXHR.post(ENDPOINTS.UTA_PLACE_ORDER, payload);
 
         if (!isBitgetSuccessCode(data?.code)) {
-          throw new Error(data?.msg || 'Bitget UTA place order request failed');
+          const error = new Error(data?.msg || 'Bitget UTA place order request failed');
+          throw this.noteRefusal(error, data?.code, 200);
         }
 
         const orderId = data?.data?.orderId || data?.data?.clientOid || payload.clientOid;
         if (orderId) newOrderIds.push(orderId);
       } catch (err: any) {
+        if (err?.response?.data) this.noteRefusal(err, err.response.data.code, err.response.status);
         this.emitAndLogError(err?.response?.data?.msg || err?.message);
         throw err;
       }
@@ -2559,6 +2591,12 @@ export class BitgetExchange extends BaseExchange {
       this.schedulePrivateStreamWriteCheck();
     }
     return newOrderIds;
+  };
+
+  /** Marks an error as Bitget's own refusal, when its answer proves nothing was placed. */
+  private noteRefusal = (error: any, code: unknown, status: number) => {
+    if (isDefiniteRefusal(code, status)) this.definiteRefusals.add(error);
+    return error;
   };
 
   private coverSize = (symbol: string, cover: StopCover, cap: number) =>
@@ -2573,14 +2611,12 @@ export class BitgetExchange extends BaseExchange {
       ({ data } = await this.unlimitedXHR.post(endpoint, payload));
     } catch (err: any) {
       const answer = err?.response;
-      if (answer?.data && isDefiniteRefusal(answer.data.code, answer.status)) this.refusedStops.add(err);
-      throw err;
+      throw answer?.data ? this.noteRefusal(err, answer.data.code, answer.status) : err;
     }
     const isPlaced = sizeKey === 'qty' ? isBitgetSuccessCode(data?.code) : parseInt(data.code || '0') === 0;
     if (isPlaced) return data;
     const error = new Error(data?.msg || 'Bitget did not confirm the stop');
-    if (isDefiniteRefusal(data?.code, 200)) this.refusedStops.add(error);
-    throw error;
+    throw this.noteRefusal(error, data?.code, 200);
   };
 
   // Bitget refuses a stop above the open size, so one raised for an entry that has not filled is
@@ -2590,7 +2626,7 @@ export class BitgetExchange extends BaseExchange {
       return await this.postStopOnce(endpoint, payload, sizeKey);
     } catch (err: any) {
       const cover = this.stopCovers.get(payload);
-      if (!cover || !this.refusedStops.has(err)) throw err;
+      if (!cover || !this.definiteRefusals.has(err)) throw err;
       const { symbol } = payload;
       const { leg, unit } = cover;
       const full = this.coverSize(symbol, cover, cover.held + cover.entries);
@@ -2604,7 +2640,7 @@ export class BitgetExchange extends BaseExchange {
       } catch (second: any) {
         this.emitter.emit(
           'warning',
-          this.refusedStops.has(second)
+          this.definiteRefusals.has(second)
             ? `Your ${symbol} ${leg} was not placed, so ${full} ${unit} has no ${leg}. Check your position and add one.`
             : `We couldn’t confirm your ${symbol} ${leg}, so ${full} ${unit} may have no ${leg}. Check your open orders and position.`,
         );

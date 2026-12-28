@@ -936,6 +936,20 @@ impl Venue for BitgetFutures {
         true
     }
 
+    /// A placement's remaining legs go on after a stop whose answer is unknown (TEAL-1297).
+    fn independent_write_plans() -> bool {
+        true
+    }
+
+    fn independent_write_expired(
+        &mut self,
+        _cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        self.placement_expired(owner, error)
+    }
+
     /// `minTradeUSDT`. Coin-margined sizes are not dollar contracts, so it is not applied there.
     fn order_minimum(
         &self,
