@@ -37,7 +37,9 @@ acks move no row and ask for the census (TEAL-231). See
 
 A closing order takes `tdMode` from the open position it closes, never a fixed `cross`: OKX refuses
 the wrong mode with 51023, which left isolated positions with no stop (TEAL-1313). Entries and their own
-legs stay cross. See README "Margin mode of a closing order".
+legs stay cross. After repeated 51023 refusals only a TP/SL may try the other mode; never let a trailing
+stop or a close do so, and keep `reduceOnly` on every trailing stop, or it can open a position. See README
+"Margin mode of a closing order".
 
 OKX ordinary historical orders retain native gross close PnL and signed aggregate
 fee/credit totals with their currencies. Unknown money remains absent; this does

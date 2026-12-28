@@ -575,12 +575,18 @@ fn reduce_only_and_trailing_orders_take_the_held_margin_mode_and_opening_ones_do
         let sent = body(writes(&out)[0]);
         let row = if sent.is_array() { &sent[0] } else { &sent };
         assert_eq!(row["tdMode"], mode, "{order}");
+        // Without the flag a one-way trailing stop could open a position when it triggers.
+        assert_eq!(row["reduceOnly"] == true, order != ADD, "{order}");
     }
 }
 
 /// Places the full stop, has OKX answer 51023, and returns the margin mode it was sent with.
 fn refused_stop_mode(e: &mut Engine<Okx>) -> String {
-    let out = place(e, &[FULL_SL]);
+    refused_mode(e, FULL_SL)
+}
+
+fn refused_mode(e: &mut Engine<Okx>, order: &str) -> String {
+    let out = place(e, &[order]);
     let sent = writes(&out)[0].clone();
     reply(
         e,
@@ -599,13 +605,17 @@ fn refused_stop_mode(e: &mut Engine<Okx>) -> String {
 /// request changes on every other try, and a changed position starts over at its own mode.
 #[test]
 fn a_stop_refused_twice_for_no_position_tries_the_other_margin_mode() {
+    let sought = ["isolated", "isolated", "cross", "isolated", "cross"];
+    for (order, hedged) in [(FULL_TP, false), (FULL_SL, true)] {
+        let mut e = trading_engine();
+        hold(&mut e, PositionSide::Long, MarginType::Isolated, hedged);
+        let modes: Vec<_> = (0..5).map(|_| refused_mode(&mut e, order)).collect();
+        assert_eq!(modes, sought, "{order} hedged={hedged}");
+    }
     let mut e = trading_engine();
     hold(&mut e, PositionSide::Long, MarginType::Isolated, false);
     let modes: Vec<_> = (0..5).map(|_| refused_stop_mode(&mut e)).collect();
-    assert_eq!(
-        modes,
-        ["isolated", "isolated", "cross", "isolated", "cross"]
-    );
+    assert_eq!(modes, sought);
     // An ordinary close never follows that search.
     refused_stop_mode(&mut e);
     let out = place(
@@ -640,6 +650,92 @@ fn a_no_position_code_on_the_envelope_counts_too() {
         );
         prepared(&mut e, 6.);
         modes.push(body(&sent)["tdMode"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(modes, ["isolated", "isolated", "cross"]);
+}
+
+/// Two refusals make the next TP/SL name the other mode; a trailing stop never does, and its own
+/// refusals don't move the count.
+#[test]
+fn a_trailing_stop_after_two_refusals_keeps_the_held_mode_and_stays_reduce_only() {
+    const TRAILING: &str = r#"{"symbol":"BTCUSDT","type":"trailing_stop_market","side":"sell","amount":1,"price":39000}"#;
+    for hedged in [false, true] {
+        let mut e = trading_engine();
+        hold(&mut e, PositionSide::Long, MarginType::Isolated, hedged);
+        refused_stop_mode(&mut e);
+        refused_stop_mode(&mut e);
+        let out = place(&mut e, &[TRAILING]);
+        let sent = writes(&out)[0].clone();
+        assert_eq!(body(&sent)["ordType"], "move_order_stop");
+        assert_eq!(body(&sent)["tdMode"], "isolated", "hedged={hedged}");
+        assert_eq!(body(&sent)["reduceOnly"], true, "hedged={hedged}");
+        reply(
+            &mut e,
+            &sent,
+            r#"{"code":"1","msg":"","data":[{"algoId":"","algoClOrdId":"","sCode":"51023","sMsg":"Position doesn't exist"}]}"#,
+            6.,
+        );
+        prepared(&mut e, 6.);
+        assert_eq!(refused_stop_mode(&mut e), "cross", "hedged={hedged}");
+    }
+}
+
+#[test]
+fn an_accepted_stop_starts_the_count_over() {
+    let mut e = trading_engine();
+    hold(&mut e, PositionSide::Long, MarginType::Isolated, false);
+    refused_stop_mode(&mut e);
+    refused_stop_mode(&mut e);
+    let out = place(&mut e, &[FULL_SL]);
+    let sent = writes(&out)[0].clone();
+    assert_eq!(body(&sent)["tdMode"], "cross");
+    reply(
+        &mut e,
+        &sent,
+        r#"{"code":"0","msg":"","data":[{"algoId":"77","algoClOrdId":"","sCode":"0","sMsg":""}]}"#,
+        6.,
+    );
+    let out = prepared(&mut e, 6.);
+    assert!(done(&out).is_some(), "{out:?}");
+    let modes: Vec<_> = (0..3).map(|_| refused_stop_mode(&mut e)).collect();
+    assert_eq!(modes, ["isolated", "isolated", "cross"]);
+}
+
+#[test]
+fn a_changed_position_starts_the_count_over() {
+    let changes: [fn(&mut Position); 2] = [|p| p.entry_price += 100., |p| p.contracts *= 2.];
+    for (index, change) in changes.into_iter().enumerate() {
+        let mut e = trading_engine();
+        hold(&mut e, PositionSide::Long, MarginType::Isolated, false);
+        refused_stop_mode(&mut e);
+        refused_stop_mode(&mut e);
+        let mut position = e.store().positions()[0].clone();
+        change(&mut position);
+        e.store_mut().upsert_position(position);
+        let modes: Vec<_> = (0..3).map(|_| refused_stop_mode(&mut e)).collect();
+        assert_eq!(modes, ["isolated", "isolated", "cross"], "change {index}");
+    }
+}
+
+/// `contracts` of an inverse position move with every mark price, its size does not: counting by
+/// `contracts` would start over on each frame and repeat the refused request for good.
+#[test]
+fn a_moving_mark_price_does_not_start_an_inverse_count_over() {
+    let instrument = MARKET
+        .replace("\"linear\"", "\"inverse\"")
+        .replace("\"ctVal\":\"0.01\"", "\"ctVal\":\"100\"")
+        .replace("\"ctValCcy\":\"BTC\"", "\"ctValCcy\":\"USD\"")
+        .replace("\"settleCcy\":\"USDT\"", "\"settleCcy\":\"BTC\"");
+    let mut e =
+        trading_engine_at_level_with_instrument(trading_options(), |_| {}, "2", &instrument);
+    assert_eq!(e.store().market("BTCUSDT").unwrap().is_inverse, Some(true));
+    hold(&mut e, PositionSide::Long, MarginType::Isolated, false);
+    let mut modes = Vec::new();
+    for _ in 0..3 {
+        modes.push(refused_stop_mode(&mut e));
+        let mut position = e.store().positions()[0].clone();
+        position.contracts *= 0.99;
+        e.store_mut().upsert_position(position);
     }
     assert_eq!(modes, ["isolated", "isolated", "cross"]);
 }

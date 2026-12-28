@@ -203,11 +203,15 @@ no stop (TEALSTREET-NEXT-FHT). Stop loss, take profit, trailing stop and reduce-
 take `tdMode` from the open position on the side they close (`closing_mode`). With no such position,
 and for every opening order, it stays `cross`. A new entry's own TP/SL legs stay cross with it.
 
-A standalone TP/SL refused with `51023` is counted while the position stays as it was (margin mode,
-entry price, size). The second one repeats the request, since OKX may not have had the position yet;
-after that every other one names the other margin mode, so a caller that keeps retrying never sends
-the same refused request for good. Each refusal still reaches the caller. Ordinary closes always use
-the mode the position shows.
+A standalone TP/SL refused with `51023` is counted. The second one repeats the request, since OKX may
+not have had the position yet; after that every other one names the other margin mode, so a caller that
+keeps retrying never sends the same refused request for good. The count starts over when OKX takes a
+TP/SL for the position, and when its margin mode, entry price or size changes. An inverse position's size
+is read from `notional`, because its `contracts` follow the mark price. Each refusal still reaches the caller.
+
+Only TP/SL orders look for the other mode. A trailing stop and an ordinary close always name the mode the
+position shows, and every trailing stop is sent `reduceOnly`: without it, one-way mode could open a
+position when it triggers.
 
 Known limit: the store keeps one row per symbol and side, so where OKX holds a cross and an isolated
 position on the same side, only the last one reported is shown and closed.
