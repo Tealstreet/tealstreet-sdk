@@ -173,7 +173,8 @@ pub enum MissingStop {
     /// Bot inventory has no stop: place a separate one at once.
     PlaceStop,
     /// The level may still fill with no stop: cancel it and show it as unprotected. A
-    /// separate stop is no help while flat, since the venue removes that too.
+    /// separate stop does not replace the cancel: the venue removes one when the position
+    /// goes flat.
     CancelUnprotectedLevel,
     /// Both: place a separate stop for the inventory, then cancel the level.
     PlaceStopThenCancelLevel,
