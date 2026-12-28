@@ -115,7 +115,7 @@ const exchangeWith = (
       positions: over.positions ?? [],
       orders: (over.orders ?? []).map((order) => ({ ...order, symbol: MARKET.symbol })),
       balance: { total: 10_000, free: 10_000, used: 0, upnl: 0 },
-      loaded: { positions: true },
+      loaded: { orders: true, positions: true },
     },
     placeOrder: over.placeOrder ?? vi.fn(async () => ['venue-1']),
   }) as unknown as ExchangeLike;
@@ -484,6 +484,29 @@ describe('reservations price the next order beside the last', () => {
       expect(() => sizeOf(exchange)).not.toThrow(NAMED);
     });
 
+    it.each(['positions', 'orders'])('counts a resting order until both lists are read, with the %s first', (first) => {
+      const exchange = listed();
+      const free = sizeOf(listed([]));
+      resetCliEnforcedRiskLedgers();
+      noteCliStore(ACCOUNT, exchange);
+      const store = exchange.store!;
+      const arrive = (loaded: object) => {
+        Object.assign(store.loaded!, loaded);
+        noteCliStore(ACCOUNT, exchange);
+      };
+      const counted = () => cliLedgerOf(ACCOUNT).sends.some((r) => r.venueOrderIds.includes('e1'));
+      store.orders = [];
+      arrive({ orders: false, positions: false, positionsComplete: false });
+      const lists = [{ positions: true, positionsComplete: true }, { orders: true }];
+      if (first === 'orders') lists.reverse();
+      arrive(lists[0]);
+      expect(counted()).toBe(true);
+      // the size a gate admits while one list is out
+      if (first === 'positions') expect(sizeOf(exchange)).toBeLessThan(free);
+      arrive(lists[1]);
+      expect(counted()).toBe(false);
+    });
+
     it('lets go of a row an earlier gate had counted, with no fresh read to do it', () => {
       const exchange = listed();
       sizeOf(exchange);
@@ -784,6 +807,36 @@ describe('chase and TWAP start gated as one capped opening (Sam, 2026-12-13)', (
     runTwap(exchange, 'twap-running', 1);
     expect(admitted(() => gateCliAlgoStart(exchange, algo('chase', 0.01)))).toBeLessThan(0.01);
   });
+
+  // TEAL-1099: the orders were read again and one is missing, while the positions still are not
+  it.each(['chase', 'TWAP'] as const)(
+    'names an order held through a lost connection in a %s it cuts or refuses',
+    (kind) => {
+      const NAMED = 'This counts a BTCUSDT order that disappeared while the connection was down';
+      const start = (missing?: number) => {
+        resetCliEnforcedRiskLedgers();
+        report.mockReset();
+        const exchange = protectedLong();
+        const { orders, loaded } = exchange.store!;
+        if (missing)
+          exchange.store!.orders = [
+            ...orders!,
+            limitEntry(PositionSide.Long, 60_000, missing, { id: 'e1', stopLoss: 59_000 }),
+          ];
+        Object.assign(loaded!, { orders: true, positions: true, positionsComplete: true });
+        noteCliStore(ACCOUNT, exchange);
+        Object.assign(loaded!, { positionsStale: true });
+        exchange.store!.orders = orders;
+        noteCliStore(ACCOUNT, exchange);
+        return gateCliAlgoStart(exchange, algo(kind, 10));
+      };
+      const free = start();
+      expect(report.mock.calls.flat().join()).not.toContain('disappeared');
+      expect(start(0.01)).toBeLessThan(free);
+      expect(report.mock.calls.flat().join()).toContain(NAMED);
+      expect(() => start(1)).toThrow(NAMED);
+    },
+  );
 
   it('holds a started TWAP as a reservation until its manager shows it', () => {
     const exchange = protectedLong();

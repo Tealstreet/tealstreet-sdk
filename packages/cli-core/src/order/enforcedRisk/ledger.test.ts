@@ -84,7 +84,7 @@ beforeEach(() => {
     store: {
       markets: [MARKET],
       orders: [],
-      loaded: { positions: true, positionsComplete: true },
+      loaded: { orders: true, positions: true, positionsComplete: true },
       get positions() {
         return [{ symbol: MARKET.symbol, contracts }];
       },
@@ -328,7 +328,6 @@ describe('an order held through a lost connection is told (TEAL-1099)', () => {
       report,
     });
     store().orders = [row];
-    store().loaded.orders = true;
     contracts = 0;
     look();
   });
@@ -396,6 +395,95 @@ describe('an order held through a lost connection is told (TEAL-1099)', () => {
     relist();
     expect(heldCliSends(ACCOUNT)).toEqual([]);
     expect(sends).toEqual([]);
+  });
+
+  /** The stream drops and the store starts over: both lists are loading, and the resting order is on neither. */
+  const loading = () => {
+    writeCliLedger(ACCOUNT, { sends, journals: [] } as never);
+    Object.assign(store().loaded, { orders: false, positions: false, positionsComplete: false });
+    store().orders = [];
+    look();
+  };
+  const positionsArrive = () => {
+    Object.assign(store().loaded, { positions: true, positionsComplete: true });
+    look();
+  };
+  const ordersArrive = (orders: Order[]) => {
+    store().orders = orders;
+    store().loaded.orders = true;
+    look();
+  };
+  const counted = () => sends.map((r) => r.sendId);
+
+  describe.each([
+    { name: 'already counted', before: 'cli-send:1' },
+    { name: 'known only from the list', before: undefined },
+  ])('an order $name keeps counting until both lists are current', ({ before }) => {
+    const id = before ?? 'e1';
+    beforeEach(() => {
+      if (before) sends = [{ sendId: id, symbol: row.symbol, side: row.side, venueOrderIds: ['e1'], clientIds: [] }];
+    });
+
+    it.each(['positions', 'orders'])('with the %s first, and the orders list really empty', (first) => {
+      loading();
+      expect(counted()).toContain(id);
+      if (first === 'positions') positionsArrive();
+      else ordersArrive([]);
+      expect(counted()).toContain(id);
+      vi.advanceTimersByTime(10);
+      look();
+      expect(counted()).toContain(id);
+      if (first === 'positions') ordersArrive([]);
+      else positionsArrive();
+      expect(counted()).toEqual([]);
+    });
+
+    it('and a list that is loaded but out of date is not current', () => {
+      store().loaded.ordersStale = true;
+      loading();
+      positionsArrive();
+      ordersArrive([]);
+      expect(counted()).toContain(id);
+      // nothing is called missing before the orders list is read
+      expect(heldCliSends(ACCOUNT)).toEqual([]);
+      store().loaded.ordersStale = false;
+      look();
+      expect(counted()).toEqual([]);
+    });
+  });
+
+  it('an orders list that goes out of date alone lets nothing go', () => {
+    store().loaded.ordersStale = true;
+    store().orders = [];
+    look();
+    expect(counted()).toEqual(['e1']);
+    expect(ops.some((op) => op.op === 'positionsGap')).toBe(false);
+    store().loaded.ordersStale = false;
+    look();
+    expect(counted()).toEqual([]);
+  });
+
+  it('a venue read releases nothing while the orders are loading', async () => {
+    sends = [{ sendId: 'cli-send:1', symbol: row.symbol, side: row.side, venueOrderIds: ['e1'], clientIds: [] }];
+    loading();
+    positionsArrive();
+    buyFills(1);
+    await vi.advanceTimersByTimeAsync(1_600);
+    expect(readPositions).toHaveBeenCalledTimes(1);
+    expect(ops.some((op) => op.op === 'applyVenueRead')).toBe(false);
+  });
+
+  it('counts the orders in both lines where more than one is held', () => {
+    store().orders = [row, { ...row, id: 'e2' }];
+    look();
+    drop();
+    store().orders = [];
+    look();
+    vi.advanceTimersByTime(3_000);
+    expect(report.mock.calls[0][0]).toContain('main: 2 BTCUSDT long orders disappeared');
+    expect(report.mock.calls[0][0]).toContain('They still count toward');
+    relist();
+    expect(report.mock.calls[1][0]).toBe('main: the missing BTCUSDT long orders are settled and no longer held.');
   });
 
   it('a refused step is told once and never thrown into a listener, and is taken again', () => {

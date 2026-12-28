@@ -341,16 +341,17 @@ filled. Enforced risk keeps counting the part that was not filled, with or
 without Auto SL, so a new order on that market can be made smaller or refused.
 The message then says why.
 
-- The order counts until the exchange shows your position on that market, or
-  confirms there is none. A positions list that is current but not complete is
+- The order counts until your orders and your positions have both been read
+  again, and the exchange shows your position on that market or confirms there
+  is none. A positions list that is current but not complete is
   not enough when it leaves that market out. The order can therefore still count
   after the [degraded-connection lock](#degraded-connection-lock) has lifted.
 - If this lasts more than about 3 seconds, the CLI prints one line naming the
   market and side, and another once it is settled. A short reconnect that
   changes nothing prints nothing.
-- On an exchange that cannot confirm an empty position, such as Derive, the
-  order can count until you open a position there or restart the CLI. After a
-  restart it no longer counts, so check your positions first.
+- If the exchange does not confirm it, the order keeps counting until you
+  restart the CLI. After a restart it no longer counts, so check your positions
+  first.
 - Closing and reduce-only orders are never held up.
 
 ---

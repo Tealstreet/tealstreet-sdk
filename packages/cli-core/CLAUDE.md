@@ -330,11 +330,13 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
   account's store, and runs before anything reads the ledger; a drop between two looks shows in
   `socketHealth.privateCloseCountTotal`. From the last current list to the next, no move proves a fill (`positionsGap`),
   an opening row that leaves stays counted for its unfilled part (`holdUnlisted`), and a read's answer proves nothing if it
-  was asked for before the list was current again. The first current list settles each leg it shows by itself
-  (`currentList`): what was heard before the gap, and the rows held for it. A new exchange object for the account is a gap too, and so is every routine private-socket close;
-  a read proves nothing until `loaded.positions` was seen. A send already counted when its row leaves (its own, or an
+  was asked for before both lists were current again. The first current positions list settles each leg it shows by itself
+  (`currentList`), for the fills heard before the gap. **An order is let go only once the orders list and the positions
+  list have both been read since the gap and are current** (`bothSince`; loaded and not `ordersStale`/`positionsStale`):
+  until then a missing row may still rest, so it counts, and an empty orders list that is loading proves nothing. A new
+  exchange object for the account is a gap too, and so is every routine private-socket close; a read proves nothing until `loaded.positions` was seen. A send already counted when its row leaves (its own, or an
   earlier gate's) is held the same way.
-- **A hold is told.** `noteHolds` prints one line per symbol and side once it lasted 3 s with the orders loaded, and one
+- **A hold is told.** `noteHolds` prints one line per symbol and side once it lasted 3 s with the orders list current, and one
   when it ends. The gate passes `heldCliSends` as `held`; the crate decides again without them and names the hold only
   where the order would have been larger. `heldCliOrders` is the readable state.
 - **`noteCliStore` throws when the crate refuses a step; use it only where a failure must stop the decision** (the gate's
@@ -776,8 +778,8 @@ Bybit's whole-position stop returns none; then it must be the one row that is ne
 has the new price and size, and is no open entry's leg (`isOpenEntrysLeg`). Reads are cut off at
 the 10 s limit, as the engine's own runs to 120 s. "Position closed" needs a fresh `readPositions`
 where the venue has one, else `loaded.positionsComplete` (`order/positionProof.ts`, shared with
-`close`); `loaded.positions` only means a table arrived. Derive never
-sets that flag, so there a position that closes meanwhile ends `unknown`. OKX lists
+`close`); `loaded.positions` only means a table arrived. Every venue sets the
+flag from a clean read (`sdk-rs/POSITION_COMPLETENESS.md`, Derive since TEAL-1200). OKX lists
 a market stop with `conditionalOrderPrice: -1`; only a positive one is a limit.
 
 **Beyond the mark it adds a take profit and keeps every stop.** A take profit protects
@@ -919,7 +921,7 @@ resync also empties. One rule says what the current list is, `currentPositions` 
 `order/positionProof.ts`, for `close`, its confirmation and `be`. `confirmClosed` waits 5 s, up to
 10 s for a read still out (Bitget holds one for up to 5 s after a fill), then fails naming what is
 still open or could not be confirmed, always `unknown`: an accepted close never reads as having had
-no effect. Derive never sets `positionsComplete`, so its full closes end unconfirmed.
+no effect.
 Listed positions are sent before the read that looks for missing ones (a partial close of one symbol
 reads first), and what it shows is closed too. When nothing is open, `close` says "No open position
 on X" and exits 0, never "Positions closed", but only on that proof. Without it, it ends `unknown`.

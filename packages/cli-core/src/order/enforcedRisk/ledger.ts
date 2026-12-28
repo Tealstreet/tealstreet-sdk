@@ -153,6 +153,16 @@ const provenLegs = (exchange: ExchangeLike, symbol: string, market: Market): Ret
   return { legs: { long: proven(legs.long), short: proven(legs.short), net: proven(legs.net) } };
 };
 
+/** The engine marks both lists out of date when the stream drops, until each has been read again. */
+const positionsCurrent = (exchange: ExchangeLike): boolean => {
+  const loaded = exchange.store?.loaded;
+  return loaded?.positions === true && loaded.positionsStale !== true;
+};
+const ordersCurrent = (exchange: ExchangeLike | undefined): boolean => {
+  const loaded = exchange?.store?.loaded;
+  return loaded?.orders === true && loaded.ordersStale !== true;
+};
+
 const marketOf = (exchange: ExchangeLike, symbol: string) => exchange.store?.markets?.find((m) => m.symbol === symbol);
 
 /**
@@ -168,6 +178,8 @@ interface ListWatch {
   /** When the positions list was last seen current, and since when it has been. */
   currentAt: number;
   currentSince?: number;
+  /** Since when both the positions and the orders list have been current: before that no order is let go. */
+  bothSince?: number;
   /** The last gap's `currentAt`, until every leg is settled. */
   gapFrom?: number;
   orders?: readonly Order[];
@@ -181,7 +193,7 @@ interface ListWatch {
   /** Sends counted for opening rows that left during a gap, and whether the hold itself reserved them. */
   held: ReadonlyMap<string, boolean>;
   /** Each held symbol and side, since when, and whether the trader was told. */
-  readonly holds: Map<string, CliHeldOrders & { told: boolean }>;
+  readonly holds: Map<string, CliHeldOrders & { count: number; told: boolean }>;
   /** The refused step already reported, until a look succeeds. */
   failed?: string;
 }
@@ -191,6 +203,8 @@ export interface CliHeldOrders {
   readonly symbol: string;
   readonly side: 'long' | 'short';
   readonly since: number;
+  /** The most orders held at once since then. */
+  readonly count: number;
 }
 const watches = new Map<string, ListWatch>();
 
@@ -227,6 +241,7 @@ const openGap = (account: string, watch: ListWatch): void => {
   for (const held of unproven.values()) if (held.account === account) held.from = null;
   watch.gapFrom = watch.currentAt;
   watch.currentSince = undefined;
+  watch.bothSince = undefined;
   watch.switched = false;
 };
 
@@ -238,14 +253,20 @@ const stillHeld = (account: string, held: Iterable<readonly [string, boolean]>):
 const isSendOf = (r: EnforcedRiskReservation, o: Order): boolean =>
   r.venueOrderIds.includes(o.id) || (o.clientOrderId !== undefined && r.clientIds.includes(o.clientOrderId));
 
-/** The sends the gate is told are held: an order they make smaller, or refuse, says so. */
-export const heldCliSends = (account: string): string[] => [
-  ...stillHeld(account, watches.get(account)?.held ?? []).keys(),
-];
+/** The sends the gate is told are held: an order they make smaller, or refuse, says so. None while the orders load. */
+export const heldCliSends = (account: string): string[] => {
+  const watch = watches.get(account);
+  return watch && ordersCurrent(watch.exchange) ? [...stillHeld(account, watch.held).keys()] : [];
+};
 
 /** What still counts for orders that left the list during a lost connection. */
 export const heldCliOrders = (account: string): CliHeldOrders[] =>
-  [...(watches.get(account)?.holds.values() ?? [])].map(({ symbol, side, since }) => ({ symbol, side, since }));
+  [...(watches.get(account)?.holds.values() ?? [])].map(({ symbol, side, since, count }) => ({
+    symbol,
+    side,
+    since,
+    count,
+  }));
 
 /** Prints a line while the mode is on; settings that can't be read may have it on. */
 const tell = (message: string): void => {
@@ -267,37 +288,47 @@ const noteHolds = (account: string, watch: ListWatch): void => {
   watch.held = stillHeld(account, watch.held);
   const { holds } = watch;
   const at = now();
-  const current = new Set<string>();
+  // a row missing from a list still being read has not left
+  const listed = ordersCurrent(watch.exchange);
+  const counts = new Map<string, number>();
   for (const { sendId, symbol, side: orderSide } of cliLedgerOf(account).sends) {
     if (!watch.held.has(sendId)) continue;
     const side = orderSide === OrderSide.Buy ? 'long' : 'short';
     const key = `${symbol}\u0000${side}`;
-    current.add(key);
-    if (holds.has(key)) continue;
-    holds.set(key, { symbol, side, since: at, told: false });
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    if (holds.has(key) || !listed) continue;
+    holds.set(key, { symbol, side, since: at, count: 0, told: false });
     const timer = setTimeout(() => {
       if (watches.get(account) === watch) noteHolds(account, watch);
     }, HOLD_NOTICE_MS);
     (timer as { unref?: () => void }).unref?.();
   }
-  const loaded = watch.exchange?.store?.loaded?.orders === true;
   for (const [key, hold] of holds) {
     const { symbol, side } = hold;
-    if (!current.has(key)) {
+    const count = counts.get(key);
+    if (count !== undefined) hold.count = Math.max(hold.count, count);
+    const many = hold.count > 1;
+    if (count === undefined) {
       holds.delete(key);
-      if (hold.told) tell(`${account}: the missing ${symbol} ${side} order is settled and no longer held.`);
-    } else if (!hold.told && loaded && at - hold.since >= HOLD_NOTICE_MS) {
+      if (hold.told)
+        tell(
+          many
+            ? `${account}: the missing ${symbol} ${side} orders are settled and no longer held.`
+            : `${account}: the missing ${symbol} ${side} order is settled and no longer held.`,
+        );
+    } else if (!hold.told && listed && at - hold.since >= HOLD_NOTICE_MS) {
       hold.told = true;
       tell(
-        `${account}: a ${symbol} ${side} order disappeared while the connection was down and may have filled. ` +
-          `It still counts toward your max loss until the exchange shows your ${symbol} position or confirms there is none.`,
+        `${account}: ${many ? `${hold.count} ${symbol} ${side} orders` : `a ${symbol} ${side} order`} disappeared while ` +
+          `the connection was down and may have filled. ${many ? 'They still count' : 'It still counts'} toward your ` +
+          `max loss until the exchange shows your ${symbol} position or confirms there is none.`,
       );
     }
   }
 };
 
 /**
- * Keeps the opening rows that left while the list is out of date: any of them may have filled unheard. Answers those
+ * Keeps the opening rows that left while either list is out of date: any of them may have filled unheard. Answers those
  * whose market is not loaded yet, for the next look.
  */
 const holdUnlisted = (account: string, watch: ListWatch, before: readonly Order[]): Order[] => {
@@ -337,7 +368,10 @@ const holdUnlisted = (account: string, watch: ListWatch, before: readonly Order[
   return before.filter((o) => !listed.some((row) => row.id === o.id) && !marketOf(exchange, o.symbol));
 };
 
-/** The list is current: settles each leg it shows. True once nothing waits on it any more. */
+/**
+ * The positions list is current: it proves the fills on each leg it shows. The orders held on that leg go only once the
+ * orders list is current too, since until then a missing row may still rest. True once nothing waits any more.
+ */
 const settleGap = (account: string, watch: ListWatch, gapFrom: number): boolean => {
   const { exchange } = watch;
   if (!exchange) return false;
@@ -349,6 +383,7 @@ const settleGap = (account: string, watch: ListWatch, gapFrom: number): boolean 
       if (fills.account === account && fills.from === null) symbols.add(fills.symbol);
     return symbols;
   };
+  const both = watch.bothSince !== undefined;
   let proven = false;
   for (const symbol of waiting()) {
     const market = marketOf(exchange, symbol);
@@ -361,7 +396,7 @@ const settleGap = (account: string, watch: ListWatch, gapFrom: number): boolean 
         symbol,
         asOf: gapFrom,
         positions: legs,
-        held: [...watch.held.keys()],
+        held: both ? [...watch.held.keys()] : [],
       });
     for (const [key, fills] of unproven) {
       if (fills.account !== account || fills.symbol !== symbol || fills.from !== null || legs[fills.leg] === null)
@@ -373,7 +408,7 @@ const settleGap = (account: string, watch: ListWatch, gapFrom: number): boolean 
   const released = stillHeld(account, watch.held).size < watch.held.size;
   watch.held = stillHeld(account, watch.held);
   if (proven || released) countsProven?.(account);
-  return waiting().size === 0;
+  return both && waiting().size === 0;
 };
 
 /**
@@ -384,22 +419,29 @@ export const noteCliStore = (account: string, exchange: ExchangeLike): void => {
   const watch = watchOf(account, exchange);
   const store = exchange.store ?? {};
   const { loaded } = store;
-  const current = loaded?.positions === true && loaded.positionsStale !== true;
+  const current = positionsCurrent(exchange);
+  const ordered = ordersCurrent(exchange);
   const closes = store.socketHealth?.privateCloseCountTotal;
   const missed = watch.closes !== undefined && closes !== undefined && closes !== watch.closes;
   const outdated = loaded?.positionsStale === true && watch.gapFrom === undefined;
   if (watch.switched || missed || outdated || (!current && watch.currentSince !== undefined)) openGap(account, watch);
+  // the orders list alone: its missing rows may still rest, and the positions prove what they did
+  if (!ordered && watch.bothSince !== undefined) {
+    watch.gapFrom ??= watch.currentAt;
+    watch.bothSince = undefined;
+  }
   watch.closes = closes;
   const orders = store.orders ?? [];
-  const seen = JSON.stringify([current, loaded?.positionsComplete]);
+  const seen = JSON.stringify([current, loaded?.positionsComplete, ordered]);
   const reordered = watch.orders !== orders;
   const changed = watch.positions !== store.positions || watch.loaded !== seen || reordered;
   // before the first current list there is no gap: the rows are only being loaded
-  const inGap = watch.gapFrom !== undefined && watch.currentSince === undefined;
+  const inGap = watch.gapFrom !== undefined && watch.bothSince === undefined;
   if (inGap && (reordered || (watch.unread.length > 0 && watch.markets !== store.markets)))
     watch.unread = holdUnlisted(account, watch, [...(watch.orders ?? []), ...watch.unread]);
   if (current) {
     watch.currentSince ??= now();
+    if (ordered) watch.bothSince ??= now();
     if (watch.gapFrom !== undefined && (changed || missed) && settleGap(account, watch, watch.gapFrom))
       watch.gapFrom = undefined;
     watch.currentAt = now();
@@ -558,7 +600,7 @@ const readableSymbols = (account: string, orders: readonly Order[]) => {
  * Rule 4. The proof is the engine's fresh positions read (nuke's): it asks the venue and lands in the store before
  * it resolves. The orders half is only a reconcile ask, so rows may be the engine's copy; that holds for the market
  * sends the CLI gates (a stale row only delays), not for resting ones. `fetchPositions` is never evidence. An answer
- * to a read sent before the list was current again proves nothing (TEAL-1099), and a leg it can't read stays held.
+ * to a read sent before both lists were current again proves nothing (TEAL-1099), and a leg it can't read stays held.
  */
 const runVenueRead = async (account: string, symbol: string): Promise<void> => {
   const exchange = exchanges.get(account);
@@ -572,7 +614,7 @@ const runVenueRead = async (account: string, symbol: string): Promise<void> => {
   if (exchanges.get(account) !== exchange || answer?.skipped?.includes(symbol)) return;
   exchange.syncAccountState?.();
   noteCliStore(account, exchange);
-  const since = watches.get(account)?.currentSince;
+  const since = watches.get(account)?.bothSince;
   if (since === undefined || since > issuedAt) return;
   const orders = exchange.store?.orders ?? [];
   const { legs } = legPositions(exchange.store?.positions ?? [], symbol, market);
