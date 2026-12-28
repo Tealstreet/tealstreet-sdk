@@ -7,9 +7,12 @@ import { roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestM
 import { amountPrecisionOf } from '../../utils/marketPrecision';
 import { resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
 import { baseToNativeContracts } from '@tealstreet/safe-cex/src/utils/baseToNativeContracts';
+import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
+import { checkBudget, enforceFatfinger, sizeToNotional } from '../../order/openingGuards';
+import { runOrderLegs, type OrderLeg } from '../../order/orderOutcome';
 import { nativeCloseSize, prepareCliAmendPrice } from '../../order/prepareCliOrder';
 import { requireCliMarket } from '../../order/requireCliMarket';
-import type { Market } from '@tealstreet/safe-cex/src/types';
+import type { Market, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import { nativeAmountRules } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
 import { assertSendableOrderSize, roundPercentageCloseSize } from '@tealstreet/script-api-core/src/order/orderPricing';
 import {
@@ -507,14 +510,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * error, NOT a hard exception.
    */
   protected enforceFatfinger(ctx: CommandContext, symbol: string, contracts: number): void {
-    const limit = ctx.preprocessStore?.getFatfinger(symbol);
-    if (limit === undefined || !Number.isFinite(limit) || limit <= 0) return;
-    if (Math.abs(contracts) > limit) {
-      throw new Error(
-        `fatfinger: ${symbol} order size ${Math.abs(contracts)} exceeds limit ${limit}. ` +
-          `Use \`fatfinger ${limit * 2} ${symbol}\` to raise it or \`unfatfinger ${symbol}\` to remove.`,
-      );
-    }
+    enforceFatfinger(ctx.preprocessStore, symbol, contracts);
   }
 
   /**
@@ -526,16 +522,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * rather than mis-counting.
    */
   protected sizeToNotional(exchange: ExchangeLike, symbol: string, amount: number, orderPrice?: number): number {
-    const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
-    if (market?.isInverse) {
-      const contractSize = market.contractSize && market.contractSize > 0 ? market.contractSize : 1;
-      return Math.abs(amount) * contractSize;
-    }
-    const price = orderPrice ?? exchange.store?.tickers?.find((t) => t.symbol === symbol)?.last;
-    if (!price) return 0;
-    // The inverse of `baseToNativeContracts`: a linear contract (OKX, BloFin) is `contractSize` base.
-    const contractSize = market?.contractSize && market.contractSize > 0 ? market.contractSize : 1;
-    return Math.abs(amount) * contractSize * price;
+    return sizeToNotional(exchange, symbol, amount, orderPrice);
   }
 
   /**
@@ -556,18 +543,60 @@ export abstract class TradingBaseCommand extends BaseCommand {
     orderPrice?: number,
     pendingNotional = 0,
   ): number {
-    const store = ctx.preprocessStore;
-    const cap = store?.getBudget();
-    if (!store || !cap || cap <= 0) return 0;
-    const notional = this.sizeToNotional(exchange, symbol, amount, orderPrice);
-    if (notional <= 0) return 0; // can't price → don't gate (fail open)
-    const spent = store.getBudgetSpent() + pendingNotional;
-    if (spent + notional > cap) {
-      throw new Error(
-        `budget: $${spent.toFixed(2)} spent + $${notional.toFixed(2)} this order exceeds the $${cap.toFixed(2)} cap. ` +
-          `Use \`budget reset\` to clear, \`budget <usd>\` to raise it, or \`budget off\` to disable.`,
-      );
+    return checkBudget(ctx.preprocessStore, exchange, symbol, amount, orderPrice, pendingNotional);
+  }
+
+  /**
+   * Send orders `prepareCliOrder(s)` made, in turn. Each one that adds exposure first passes the health, fatfinger and
+   * budget checks, and is charged to the budget once accepted. A refusal releases what the unsent orders reserved.
+   */
+  protected async submitPreparedOrders(ctx: CommandContext, prepared: PlaceOrderOpts[]): Promise<string[]> {
+    const exchange = ctx.exchange;
+    if (!exchange) throw new Error('Not connected to exchange');
+    if (typeof exchange.placeOrder !== 'function') throw new Error('Exchange does not support placing orders');
+    // read after preparing: enforced risk mode wraps the method to settle what its gate admitted
+    const placeOrder = exchange.placeOrder;
+    const notionals = new Map<PlaceOrderOpts, number>();
+    let pendingNotional = 0;
+    try {
+      for (const order of prepared) {
+        if (order.reduceOnly) continue;
+        const blocked = this.healthGate(ctx);
+        if (blocked) throw new Error(blocked);
+        this.enforceFatfinger(ctx, order.symbol, order.amount);
+        const notional = this.checkBudget(ctx, exchange, order.symbol, order.amount, order.price, pendingNotional);
+        notionals.set(order, notional);
+        pendingNotional += notional;
+      }
+    } catch (error) {
+      // nothing was sent: the enforced-risk reservations these orders took hold nothing
+      releaseUnsentCliOrders(prepared);
+      throw error;
     }
-    return notional;
+
+    const legs: OrderLeg[] = [];
+    for (const order of prepared) {
+      legs.push({
+        name: order.symbol,
+        run: async (sending) => {
+          if (!order.reduceOnly) {
+            const blocked = this.healthGate(ctx);
+            if (blocked) throw new Error(blocked);
+          }
+          sending();
+          const ids = await placeOrder.call(exchange, order);
+          const notional = notionals.get(order) ?? 0;
+          if (notional > 0) ctx.preprocessStore?.addBudgetSpent(notional);
+          return ids;
+        },
+      });
+    }
+    const { orderIds, failure, error } = await runOrderLegs('place', legs, { attemptAll: false });
+    if (error) {
+      // the orders after a failed one are never sent; a dispatched order is settled by its own answer
+      releaseUnsentCliOrders(prepared);
+      throw legs.length === 1 ? failure : error;
+    }
+    return orderIds;
   }
 }

@@ -66,6 +66,8 @@ pub enum Request {
         revision: u64,
         rows: Vec<Position>,
         skipped: Skipped,
+        /// Store symbols of rows on no listed market; "" is any other one skipped.
+        missing: Vec<String>,
         bad: bool,
     },
     Orders {
@@ -255,7 +257,7 @@ struct PositionRow<'a> {
 }
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct OrderRow<'a> {
+pub(super) struct OrderRow<'a> {
     #[serde(borrow)]
     symbol: Str<'a>,
     #[serde(deserialize_with = "id")]
@@ -263,7 +265,7 @@ struct OrderRow<'a> {
     #[serde(deserialize_with = "id", rename = "orderId")]
     order_id_camel: String,
     #[serde(deserialize_with = "id", alias = "algoOrderId")]
-    algo_order_id: String,
+    pub(super) algo_order_id: String,
     #[serde(deserialize_with = "id", alias = "rootAlgoOrderId")]
     root_algo_order_id: String,
     #[serde(deserialize_with = "id")]
@@ -271,7 +273,7 @@ struct OrderRow<'a> {
     #[serde(borrow)]
     status: Str<'a>,
     #[serde(borrow, rename = "algoStatus")]
-    algo_status: Str<'a>,
+    pub(super) algo_status: Str<'a>,
     #[serde(borrow)]
     side: Str<'a>,
     #[serde(borrow, rename = "type")]
@@ -279,7 +281,11 @@ struct OrderRow<'a> {
     #[serde(borrow, alias = "orderType")]
     order_type: Str<'a>,
     #[serde(borrow, rename = "algoType")]
-    algo_type: Str<'a>,
+    pub(super) algo_type: Str<'a>,
+    #[serde(rename = "isTriggered")]
+    pub(super) is_triggered: Option<bool>,
+    #[serde(rename = "isActivated")]
+    is_activated: Option<bool>,
     #[serde(deserialize_with = "optional_number")]
     quantity: Option<f64>,
     #[serde(deserialize_with = "optional_number", alias = "orderQuantity")]
@@ -287,19 +293,19 @@ struct OrderRow<'a> {
     #[serde(deserialize_with = "optional_number")]
     executed: Option<f64>,
     #[serde(deserialize_with = "optional_number", rename = "totalExecutedQuantity")]
-    total_executed: Option<f64>,
+    pub(super) total_executed: Option<f64>,
     #[serde(deserialize_with = "optional_number")]
     price: Option<f64>,
     #[serde(deserialize_with = "optional_number", alias = "orderPrice")]
     order_price: Option<f64>,
     #[serde(deserialize_with = "optional_number", rename = "triggerPrice")]
-    trigger_price: Option<f64>,
+    pub(super) trigger_price: Option<f64>,
     #[serde(deserialize_with = "optional_number", rename = "extremePrice")]
     extreme_price: Option<f64>,
     #[serde(deserialize_with = "optional_number", rename = "callbackValue")]
     callback_value: Option<f64>,
     #[serde(borrow, rename = "triggerPriceType")]
-    trigger_price_type: Str<'a>,
+    pub(super) trigger_price_type: Str<'a>,
     #[serde(alias = "reduceOnly")]
     reduce_only: Option<bool>,
     /// `None` when the row omits the field; a plain order reports null or 0.
@@ -314,7 +320,13 @@ struct OrderRow<'a> {
     #[serde(deserialize_with = "id", alias = "tradeId")]
     trade_id: String,
     #[serde(borrow, rename = "childOrders")]
-    children: Option<Vec<OrderRow<'a>>>,
+    pub(super) children: Option<Vec<OrderRow<'a>>>,
+}
+impl OrderRow<'_> {
+    /// The leg a whole-position algo lists but doesn't have: an ID and no trigger price.
+    pub(super) fn inactive(&self) -> bool {
+        self.is_activated == Some(false) && self.trigger_price.is_none_or(|p| p <= 0.0)
+    }
 }
 #[derive(Deserialize, Default)]
 struct Page {
@@ -369,7 +381,7 @@ fn side(s: &str) -> Option<OrderSide> {
         _ => None,
     }
 }
-fn terminal(s: &str) -> Option<OrderStatus> {
+pub(super) fn terminal(s: &str) -> Option<OrderStatus> {
     match s {
         "FILLED" => Some(OrderStatus::Closed),
         "CANCELLED" | "CANCELED" | "REJECTED" | "EXPIRED" => Some(OrderStatus::Canceled),
@@ -611,6 +623,7 @@ impl Woo {
             revision: self.account.revision,
             rows: vec![],
             skipped: Skipped::default(),
+            missing: vec![],
             bad: false,
         };
         match self.signed(
@@ -967,7 +980,11 @@ impl Woo {
         }
         match req {
             Request::Positions {
-                rows, skipped, bad, ..
+                rows,
+                skipped,
+                missing,
+                bad,
+                ..
             } => {
                 let Ok(r) = serde_json::from_str::<PositionRow<'_>>(item) else {
                     match serde_json::from_str::<RowIds<'_>>(item) {
@@ -979,6 +996,7 @@ impl Woo {
                             }
                             if cx.store.market(&symbol).is_none() {
                                 skipped.add(Some(&symbol));
+                                missing.push(symbol.clone());
                                 if self.catalogue_may_list(&ids.symbol) {
                                     *bad = true;
                                 }
@@ -990,8 +1008,12 @@ impl Woo {
                                 |h| position_id(&symbol, holding_side(h), cx.store.hedged()),
                             );
                             skipped.add(Some(&key));
+                            missing.push(String::new());
                         }
-                        _ => skipped.add(None),
+                        _ => {
+                            skipped.add(None);
+                            missing.push(String::new());
+                        }
                     }
                     return;
                 };
@@ -1001,6 +1023,7 @@ impl Woo {
                 }
                 if cx.store.market(&symbol).is_none() {
                     skipped.add(Some(&symbol));
+                    missing.push(symbol.clone());
                     // Only exposure that may sit on a skipped catalogue row is ambiguous.
                     if self.catalogue_may_list(&r.symbol) {
                         *bad = true;
@@ -1018,6 +1041,7 @@ impl Woo {
                 let hedged = cx.store.hedged();
                 if r.average_open_price <= 0.0 || r.leverage <= 0.0 {
                     skipped.add(Some(&position_id(&symbol, side, hedged)));
+                    missing.push(String::new());
                     return;
                 }
                 // The private response publishes its own mark. Public startup may
@@ -1132,7 +1156,7 @@ impl Woo {
                             leaf.algo_type.as_ref(),
                             "STOP" | "STOP_LOSS" | "TAKE_PROFIT" | "TRAILING_STOP"
                         );
-                    if !relevant {
+                    if !relevant || *algo && leaf.inactive() {
                         continue;
                     }
                     if *algo
@@ -1284,6 +1308,7 @@ impl Woo {
                 revision,
                 mut rows,
                 skipped,
+                missing,
                 bad,
             } => {
                 self.account.positions_pending = false;
@@ -1396,12 +1421,8 @@ impl Woo {
                 }
                 cx.store.set_positions(rows);
                 // A retained optimistic fill is not a venue-confirmed population.
-                cx.store.reconcile_positions(
-                    !skipped.anonymous()
-                        && skipped.ids().is_empty()
-                        && current
-                        && retry_symbols.is_empty(),
-                );
+                cx.store
+                    .reconcile_positions_except(current && retry_symbols.is_empty(), &missing);
                 self.account_balance_pnl(cx);
                 self.account_metadata(cx);
                 if !retry_symbols.is_empty() {
@@ -1801,6 +1822,9 @@ impl Woo {
         algo: bool,
         parent: Option<&OrderRow<'_>>,
     ) {
+        if algo && r.inactive() {
+            return;
+        }
         let status = leaf_status(r, algo, parent);
         let mapped = self.account_map_order(cx, r, algo, parent);
         if let Some(order) = &mapped

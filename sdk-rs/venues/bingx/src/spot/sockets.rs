@@ -5,11 +5,17 @@ use safe_cex_engine::{
     SocketChannel, SocketSpec, Store, SubscriptionTopic,
     socket::Config,
     socket_lifecycle::{
-        AuthMode, AuthRecovery, ControlPolicy, EncodedBatch, FeedPolicy, Interest, Invalidation,
-        LifecycleEvent, RetireReason, SocketError, TrafficPolicy,
+        AuthMode, AuthRecovery, Control, ControlPolicy, DataSilence, EncodedBatch, FeedPolicy,
+        Interest, Invalidation, LifecycleEvent, RetireReason, SocketError, TrafficPolicy,
     },
 };
+/// BTC's stream sends about once a second, so the public socket always carries it: a quiet
+/// market sends nothing for minutes, and only BTC tells a dead connection from a quiet one.
+const LIVENESS_ID: &str = "BTC-USDT";
+const LIVENESS_TOPIC: &str = "BTC-USDT@ticker";
+
 fn policy(role: SocketChannel) -> FeedPolicy {
+    let public = role == SocketChannel::Public;
     FeedPolicy {
         role,
         supervision: Config {
@@ -21,11 +27,19 @@ fn policy(role: SocketChannel) -> FeedPolicy {
         recovery: AuthRecovery::Reconnect,
         permanent_refusal_group: None,
         traffic: TrafficPolicy::AnyText,
-        controls: ControlPolicy::None,
+        // Pings and acknowledgements must not count as prices.
+        controls: if public {
+            ControlPolicy::Native
+        } else {
+            ControlPolicy::None
+        },
         invalidation: Invalidation::Required,
         subscription_interval_ms: 0.,
         close_floors: &[],
-        data_silence: None,
+        data_silence: public.then_some(DataSilence {
+            after_ms: DataSilence::AFTER_MS,
+            streams: &[LIVENESS_TOPIC],
+        }),
     }
 }
 impl BingxSpot {
@@ -58,14 +72,24 @@ impl BingxSpot {
         self.private.socket = Some(epoch.socket());
         Ok(())
     }
+    fn follows(&self, symbol: &str) -> bool {
+        self.ticker_symbols
+            .as_ref()
+            .is_none_or(|v| v.iter().any(|s| s == symbol))
+    }
+    /// Every price, book and candle frame names a `<market>@<stream>` topic;
+    /// pings and acknowledgements never do.
+    pub(super) fn control(text: &str) -> Control {
+        match text {
+            "Pong" => Control::Pong,
+            _ if text.contains('@') => Control::Other,
+            _ => Control::Unwatched,
+        }
+    }
     fn topics(&self, store: &Store) -> Vec<Interest> {
         let mut out = vec![];
         for m in store.markets() {
-            if self
-                .ticker_symbols
-                .as_ref()
-                .is_none_or(|v| v.contains(&m.symbol))
-            {
+            if m.id == LIVENESS_ID || self.follows(&m.symbol) {
                 out.push(Interest::from_wire_args(format!("{}@ticker", m.id)));
             }
         }
@@ -140,6 +164,10 @@ impl BingxSpot {
                 && t.q >= 0.
                 && m.data_type.strip_suffix("@ticker") == Some(t.s.as_ref())
             {
+                cx.record_socket_topic(&[&m.data_type]);
+                if t.s == LIVENESS_ID && !self.follows(&wire::symbol(&t.s)) {
+                    return;
+                }
                 let s = wire::stream_symbol(&t.s, &mut self.stream_symbol);
                 let index = cx.store.ensure_ticker(s);
                 if !self.live_tickers.contains(s) {

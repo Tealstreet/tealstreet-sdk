@@ -2,7 +2,7 @@
 //! ```compile_fail
 //! use safe_cex_types::order::strict_codecs::WireOrder;
 //! ```
-use crate::{ModelField, deserialize_present};
+use crate::{ModelField, PositionSide, deserialize_present};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -78,8 +78,9 @@ pub enum OrderStopScope {
 
 /// Which quantity an entry's attached stop-loss/take-profit covers once the entry fills.
 /// `position` asks for one whole-position stop the fill replaces; `order` covers only
-/// the filled order. Only Bybit linear/inverse acts on it (TEAL-644); every other venue
-/// ignores it.
+/// the filled order. Bybit linear/inverse acts on it (TEAL-644). On a standalone Hyperliquid
+/// stop, `order` keeps the size as sent, where a reduce-only stop at least as large as the
+/// position otherwise covers the whole position. Every other venue ignores it.
 /// @ts-union
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 pub enum AttachedStopScope {
@@ -179,6 +180,10 @@ pub struct Order {
     pub r#type: ModelField<OrderType>,
     #[ts(as = "OrderSide")]
     pub side: ModelField<OrderSide>,
+    /// The hedge leg the order targets, only where the venue's own row names one. Absent on a
+    /// one-way row or when the venue does not say.
+    #[ts(as = "Option<PositionSide>")]
+    pub position_side: ModelField<PositionSide>,
     #[ts(as = "f64")]
     pub price: ModelField<f64>,
     pub amount: f64,
@@ -366,13 +371,15 @@ pub struct UpdateOrderOpts {
 impl serde::Serialize for Order {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct(crate::model_field::MODEL_RECORD, 22)?;
+        let mut state = serializer.serialize_struct(crate::model_field::MODEL_RECORD, 23)?;
         state.serialize_field("id", &self.id)?;
         self.parent_id.serialize_field(&mut state, "parentId")?;
         self.status.serialize_field(&mut state, "status")?;
         state.serialize_field("symbol", &self.symbol)?;
         self.r#type.serialize_field(&mut state, "type")?;
         self.side.serialize_field(&mut state, "side")?;
+        self.position_side
+            .serialize_field(&mut state, "positionSide")?;
         self.price.serialize_field(&mut state, "price")?;
         state.serialize_field("amount", &self.amount)?;
         state.serialize_field("filled", &self.filled)?;
@@ -660,6 +667,8 @@ mod strict_codecs {
         r#type: ModelField<OrderType>,
         #[serde(default)]
         side: ModelField<OrderSide>,
+        #[serde(default)]
+        position_side: ModelField<PositionSide>,
         #[serde(default)]
         price: ModelField<f64>,
         amount: f64,

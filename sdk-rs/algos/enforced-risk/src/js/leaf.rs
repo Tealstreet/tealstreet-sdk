@@ -113,6 +113,21 @@ fn answer(family: &str, input: &Wire) -> Res<Wire> {
                     Wire::of(&venues::attached_stop_held_by(venue)),
                 ),
                 (
+                    "entryStopRefused",
+                    Wire::of(&venues::entry_stop_refused_on(
+                        venue,
+                        input.get("symbol").str()?,
+                    )),
+                ),
+                (
+                    "marketEntryStopLimit",
+                    Wire::Num(venues::market_entry_stop_limit(
+                        venue,
+                        input.get("symbol").str()?,
+                        input.get("maximum").num()?,
+                    )),
+                ),
+                (
                     "realStopWhileFlat",
                     Wire::Bool(venues::places_real_stop_while_flat(venue)),
                 ),

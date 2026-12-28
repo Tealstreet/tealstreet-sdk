@@ -6,6 +6,7 @@ import type { JoinProofResponse } from '../joinProof.types';
 import type { PositionRecord } from '../journal/position.types';
 import type { FrameStore } from '../store/frameStore';
 import type { WorkerFrameRejection } from '../store/workerFrameRecoveryScopes';
+import type { CancelOrdersOptions } from '../cancelHeld';
 import type { CancelTelemetry } from '../telemetry';
 import type { EnhancedAxiosError } from '../utils/axiosErrorEnhancer';
 import type { HttpFailureRecord } from '../utils/httpFailureContext';
@@ -330,10 +331,18 @@ export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | u
 
 /**
  * Whether a limit order that may rest is refused, unsent, when it carries a stop-loss or take-profit
- * (TEAL-1181). Send it without one and place the stop after the fill. Unknown and older engines read false.
+ * (TEAL-1181). Without `enforcesReduceOnly` an IOC or FOK limit is refused too, so read both (TEAL-1285).
+ * Send it without one and place the stop after the fill. Unknown and older engines read false.
  */
 export const refusesRestingEntryLegs = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.refusesRestingEntryLegs === true;
+
+/**
+ * Whether an entry's attached stop works only once the entry has filled whole (TEAL-1267). Until then
+ * a filled part has no working stop. Unknown and older engines read false.
+ */
+export const attachedStopStartsWhenWhole = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.attachedStopStartsWhenWhole === true;
 
 /** Unknown and older market metadata never grants closing credit. */
 export const reduceOnlyMarket = (market: Partial<Market> | undefined): boolean => market?.reduceOnlyMarket === true;
@@ -557,7 +566,7 @@ export interface Exchange {
   mintClientOrderId: (opts: PlaceOrderOpts) => string | undefined;
   findOrderByClientOrderId: (symbol: string, clientOrderId: string) => Promise<ClientOrderLookup>;
   updateOrder: (opts: UpdateOrderOpts) => Promise<string[]>;
-  cancelOrders: (orders: Order[], telemetry?: CancelTelemetry) => Promise<void>;
+  cancelOrders: (orders: Order[], telemetry?: CancelTelemetry | null, options?: CancelOrdersOptions) => Promise<void>;
   cancelSymbolOrders: (symbol: string) => Promise<void>;
   cancelAllOrders: () => Promise<void>;
   scheduleCancel: (time?: number | null) => Promise<void>;
@@ -588,6 +597,8 @@ export interface Exchange {
    * before, whatever is named.
    */
   setTickerInterest?: (interest: readonly string[] | 'all', visible?: readonly string[]) => boolean;
+  /** Rust engines only: the trader's own builder rate, null while unknown (TEAL-758). */
+  setBuilderFeeBps?: (bps: number | null) => void;
   /** Rust engines only: report every delivery of these tickers to `store.subscribeTickerReceipts` (TEAL-750). */
   setTickerReceipts?: (symbols: readonly string[]) => void;
   listenOHLCV: (
@@ -1290,7 +1301,7 @@ export class BaseExchange implements Exchange {
     return [] as string[];
   };
 
-  cancelOrders = async (_orders: Order[], _telemetry?: CancelTelemetry) => {
+  cancelOrders = async (_orders: Order[], _telemetry?: CancelTelemetry | null, _options?: CancelOrdersOptions) => {
     await Promise.reject(new Error('Not implemented'));
   };
 
@@ -1792,7 +1803,10 @@ export class BaseExchange implements Exchange {
   }
 
   /** Engine-backed venues take the record a snapshot frame carries; others have none. */
-  protected adoptEngineCapabilities(_capabilities: EngineCapabilities): void {}
+  protected adoptEngineCapabilities(
+    _capabilities: EngineCapabilities,
+    _unknown?: ReadonlyArray<{ field: string; value: number }>,
+  ): void {}
   private workerFrameRecoveryPending = false;
   private workerFrameRecoveryQueued = false;
   private workerFrameRecoveryTimer?: ReturnType<typeof setTimeout>;
@@ -1920,7 +1934,7 @@ export class BaseExchange implements Exchange {
       const decoded = (frame = new Frame(buffer));
       this.noteWorkerFrameTime(decoded.time);
       const capabilities = this.validateSourceFrameMetadata(decoded);
-      if (display && capabilities) this.adoptEngineCapabilities(capabilities);
+      if (display && capabilities) this.adoptEngineCapabilities(capabilities, decoded.unknownCapabilities());
       sourceAccepted = true;
     } catch (error) {
       this.invalidateFrameMarketIdentity();
@@ -2194,7 +2208,8 @@ export class BaseExchange implements Exchange {
       this.emitter.on('callMethod:done', handleDone);
       try {
         // Cancel telemetry belongs to the page request, never the worker's command.
-        const workerArgs = method === 'cancelOrders' ? args.slice(0, 1) : args;
+        const workerArgs =
+          method === 'cancelOrders' ? (args[2] ? [args[0], null, args[2]] : args.slice(0, 1)) : args;
         this.emitter.dispatch('callMethod', {
           method,
           args: workerArgs,
@@ -2794,6 +2809,9 @@ export class BaseExchange implements Exchange {
       case 'orderly-ed25519':
       case 'grvt-order':
       case 'grvt-address':
+      case 'derive-address':
+      case 'derive-login':
+      case 'derive-order':
       case 'kucoin-batch':
       case 'hyperliquid-l1':
       case 'hyperliquid-address':

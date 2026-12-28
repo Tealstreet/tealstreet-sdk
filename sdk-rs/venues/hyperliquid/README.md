@@ -15,6 +15,8 @@ can still proceed to replacement.
 
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486), like the frontend's own position TP/SL frames.
+A sized reduce-only stop at least as large as the position goes out as one too, unless it
+says `attachedStopScope: "order"`, which keeps its size.
 
 A cancel-then-replace amend's replacement and its put-back are placements: their
 legs and journal rows classify as `Place`, so HL's documented place refusals
@@ -25,12 +27,51 @@ its journal holds the applied cancel and the `notSent` replacement, and nothing
 is fenced. A native modify's lost order reads the same way when HL's words after
 its cancel are one of those documented place refusals (TEALSTREET-NEXT-F23).
 
+**Only a listed text proves a refusal** (`PLACE_REFUSALS` and `NATIVE_ERROR` in
+`trading/custody.rs`, tests `refusal_texts.rs`). A whole-position stop reads the same
+place list, under its Setting intent (`FULL_POSITION`), because HL refuses it in the
+same words as any order. "Order price cannot be more than N% away from the reference
+price" matches with any whole N, also for an amend's replacement and a moved or
+put-back stop; `venueMessage` then says "N%", the message HL's own number. Every other text stays Unknown and is never resent;
+in an answer for several orders each row is judged on its own (TEAL-1325).
+
 A cancel answered "Order was never placed, already canceled, or filled" still
 continues to the replacement unfenced (TEAL-58), but HL cannot say whether the
 order filled. The amend's cancel row is `notSent` (rejected, HL's text), never an
-applied cancel; a plain cancel's row stays `applied`, which TWAP and the chaser read
-as gone. A failed replacement says the original "was already closed (filled or
+applied cancel. A failed replacement says the original "was already closed (filled or
 cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
+
+**A sent leverage or margin change holds only the orders that could open its coin**
+(`trading/setting_slot.rs`, TEAL-1338). Once sent it leaves the queue's one active place and waits
+beside it. Other coins, closes, reduce-only orders, cancels, stops and targets go out at once; before,
+all of them waited up to 20 s for its answer. An order that may open or grow a position in the same
+coin, or an amend of one, waits for every change asked for before it. A confirmed change lets it go,
+and so does a proven refusal, since the old setting is then still in force. A change that ends Unknown
+(20 s, or a 5xx) ends it `NotSent`: nobody knows which setting it would have opened with. An order sent
+after that goes out. One change is out at a time, none is ever resent, and a late answer finds no job.
+HL takes leverage and margin mode in one action, so sending one needs the other known. After an Unknown
+change the engine reads the coin's settings back (`activeAssetData`), a frame-fed page too, which also
+asks its source. Until that read lands, an engine that reads its own account refuses the coin's next
+change. A page refuses only the other kind, however long it takes, because it may have no address to
+read with; setting the unknown one again ends that. A proven refusal leaves a page as it was before.
+
+**A plain cancel never reports "cancelled" for an order that filled** (`trading/cancel_check.rs`,
+TEAL-1262). For the same answer it reads each such order's final `orderStatus` (a fence read,
+bounded by `AMEND_READ_MS`, asked again while it still says open) before the command ends:
+- cancelled (`canceled` and the like, e.g. a repeated cancel): the cancel resolves, quietly. As
+  with any cancel, part of the order may have filled first;
+- `filled`: the cancel rejects `ORDER_GONE` (Rejected), its row `notSent`, saying it had already
+  filled, with "N of M" when the status gives the sizes. When the same command did cancel another
+  order the whole is Unknown, as any partly applied batch, and the rows say which;
+- `triggered`, or no answer in the bound: Unknown, keeping HL's words and asking to check fills.
+
+Until that proof the row is `unknown`, never `applied`. A command that also had a row refused ends
+at once without the reads, so its gone rows stay `unknown`.
+
+A caller that cancels and places again therefore places only after a proven cancel. The store
+row goes either way, since HL proved the order is not open. Amends, stop moves and protection
+jobs read their own orders and are unchanged. TWAP and the chaser treat an `ORDER_GONE` row as
+ended, not as left open.
 
 **A whole-position stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158).
 Whole stops rest side by side on HL (live, TEAL-1182), so the old one is cancelled only
@@ -41,6 +82,15 @@ listed, or an unknown answer, keeps the old one and says both may still be open;
 that fails, naming both prices. If the position looks closed meanwhile, a position read issued after
 that decides: flat cancels both stops, still open cancels only the old one. Sized stops, a whole stop
 given a size and every take profit still cancel first; the put-back below serves all three.
+The order list it waits on, and the position read that proves a side flat, are fence reads:
+critical and unstaged, so a history backfill or
+background reads holding the shared `/info` budget cannot hold it back (TEAL-797). The old stop's
+cancel follows the listed new stop, not the amend's 5 s sizing bound: inheriting that bound left a
+cancel listed after it never sent ("HTTP request was not released") and both stops open (live
+2026-12-27). A cancel proven unsent says plainly the old stop was not cancelled, keeping "may
+still be open" for NX's order-risk toast (the old stop may have fired meanwhile). It is not tried
+again: the engine seals a command whose write failed as failed, and its only resend is the
+classifier's one per leg for a venue refusal.
 A moved stop keeps the first eight hex digits of its cloid on both paths, so Auto SL's stays Auto
 SL's, as on venues whose amend keeps the order.
 HL accepts a whole stop already past the mark and fires it at once (live 2026-12-24), so the engine's own
@@ -282,7 +332,12 @@ so a later frame for the unchanged order never adopts the refused price or ALO.
 **Client IDs.** `orderStatus` by cloid answered with the *cancelled* original after an
 accepted modify, while the new oid held the cloid. So nothing after a modify is read
 by cloid. Every check is keyed by oid, and a client-ID lookup is answered from the
-held successor. HL also accepts a cloid already on a live order, which would leave
+held successor. The answer also carries `attached`: the TP/SL orders last listed under
+that entry's `children`, each with its ID, client ID, trigger price and size. A waiting stop
+has no row of its own and its client ID is minted here, so this is how an algo finds it. It
+says the stop was placed, not that it is still there. Until a list has shown it, the answer
+carries `attachedStopClientId` instead: the ID minted for the stop sent with that entry, which
+does not say HL took it, only what to look up. HL also accepts a cloid already on a live order, which would leave
 two live orders sharing it. So a caller client ID is held, account-wide, by a stored
 order or by the record of a sent placement, and a placement carrying a held or
 queued cloid is refused `notSent` (TEAL-48). The check runs when the placement is
@@ -354,7 +409,8 @@ the gap between cancel and place. A tick-size refusal now leaves the order intac
 and the client ID stays with the order. It does not protect against every
 placement refusal (TEAL-246):
 
-- **$10 minimum value.** Every amend (modify or cancel-then-replace) is refused
+- **$10 minimum value.** Every amend (modify or cancel-then-replace) of an order that is not a
+  reduce-only stop or take profit (see "Small stops and take profits") is refused
   `notSent` when its remaining size at the new price is worth under $10. A limit is
   valued at its wire price, after the five-significant-figure and decimal rounding,
   because that is the price HL checks: on a market with five size decimals, 0.11 at
@@ -410,14 +466,15 @@ publication; one correlated event retains the actual Unknown indices and placed 
 
 `tests/support/beta_batch_outcomes.rs` records the real cancel payload, checks
 store effects and empty created IDs, and pins journal, terminal guidance and
-diagnostics independently with the Unknown row first, middle and last. Confirmed
-and already-gone cancellations remain successful without Unknown diagnostics.
+diagnostics independently with the Unknown row first, middle and last. A
+confirmed cancellation succeeds without Unknown diagnostics; an already-gone one does once its
+final status shows it cancelled (TEAL-1262).
 
 `CancelOrdersWithSymbols` cancels an id the store holds no row for only when the
 command carries `own_orders`: the chaser or a TWAP naming an order it placed, so
 the asset is proven. Any other caller's rowless id is refused NotSent before
 sending (TEAL-25): on perps "Order was never placed, already canceled, or filled"
-on a wrong asset is already-gone, so it would read as cancelled while the order
+on a wrong asset is already-gone, so it would drop the row while the order
 rests on its real asset. A listed row's own asset routes its cancel.
 
 A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
@@ -432,6 +489,45 @@ NotSent unless `CancelOrdersWithSymbols` carries `own_orders`, and is otherwise
 never guessed onto an asset:
 "Open orders are still loading" while the store's orders are unloaded, otherwise
 "isn’t among your open orders".
+
+## Cancelling a partly filled entry (TEAL-1267)
+
+An entry's attached stop (`normalTpsl` child) works only once the entry has filled whole, and
+Hyperliquid cancels it with a partly filled entry (mainnet 2026-12-27; evidence in
+`docs/plans/callers/teal-478-attached-stop-scope.md`). So `CancelOrders` and
+`CancelOrdersWithSymbols` protect the filled part first (`src/trading/cover.rs`):
+
+1. Orders that need nothing go at once. An opening perp limit in a market with a sized stop resting on
+   the other side, or any such limit while the order list is unloaded or stale, is read first:
+   `frontendOpenOrders`, then `clearinghouseState`. An order this engine sent without legs is not.
+2. The filled part gets a sized reduce-only stop at the attached stop's own price, sized for
+   what is held and not already covered by a stop at least as near. Several partly filled entries are
+   sized one by one, so their stops together can exceed the position; being reduce-only, they cannot open one. Auto stop loss's client ID tag
+   carries over.
+3. The entry is cancelled only once a list shows that stop: an accepted answer proves nothing rests.
+4. After the cancel, the entry's final `orderStatus` (which can say `open` for seconds) or its stream
+   row says what filled meanwhile, and that part gets a stop too. An entry that filled whole keeps its
+   own stop and the separate one is cancelled, if both are listed.
+
+**An entry Hyperliquid calls already gone is never reported cancelled unless its final status says so**
+(TEAL-1262): once its stops are settled the command fails, saying it had filled or that this is not
+confirmed. The engine takes no later write once a gone order's status check settles, so that check runs
+only on the command's last cancel. An order found gone while entries still need protecting is not read
+and is told as not confirmed.
+
+A stop that is refused, unconfirmed or never listed, or a read with no answer, **holds that cancel**:
+the command fails with a message that names what was cancelled and contains `CANCEL_HELD`, the other orders still go, nothing waits for
+a person, and an unknown stop is never sent again. `Command::CancelOrdersWithoutStop` (wire
+`cancelOrders` with `withoutStop: true`) is the trader's "cancel anyway". A filled part worth
+under $10 at the stop's price is cancelled with a notice and gets no stop: Hyperliquid would accept one
+and refuse it only when it fires (TEAL-1298). What fills during the cancel is valued the same way.
+
+A stop named in the same cancel is one the trader gave up, so it is not replaced; a symbol or account
+cancel names them all and is unchanged. An entry cut elsewhere (another client, Hyperliquid itself)
+raises a warning that its filled part has no stop, except `marginCanceled`, where Hyperliquid places
+the stop itself. A take profit cancelled with the entry is named in the notice, not replaced (TEAL-1269).
+
+A resting, partly filled entry that nobody cancels still has no working stop for the filled part.
 
 ## Protective-edit mark freshness
 
@@ -551,6 +647,23 @@ normal. Left normal, it waited out the amend's bound and refused it unsent, and 
 queued behind it waited that long. A place or cancel never reads `/info` and never waits on
 the budget. The SDK leaves a failed lookup to its caller, because that caller owns the
 unknown outcome.
+
+**A chase's fills read goes ahead of routine re-reads (TEAL-1311).** Before a chase places again,
+and when it ends, it reads the fills of the orders it cancelled, for at most 16 s. That read used
+to be bulk, behind every order re-read. A fills query with an `order_id` and a `from_ms` above 0
+is now `ReadPriority::Settlement`: ahead of routine account reads, behind the critical ones, and
+it always leaves 20 weight free so a stop's own check fits beside it. In the shared budget it is
+`Reconciliation`, so with many accounts on one egress it still takes its turn with their re-reads.
+`order_id` may name several orders joined by commas, answered by one read. This read is all or
+nothing: a list cut off at the venue's limit, or a failed later page, fails the query, where
+caller history keeps its partial rows and the `history.incomplete` notice.
+
+**A fill re-reads only its own exchange's orders (TEAL-1311).** Re-reading the main exchange and
+ten builder exchanges costs 220 weight, 13 s of the allowance, and an account that kept filling
+asked for it about once a second. `schedule_dex_orders` reads one exchange and owes one read of
+every exchange within 60 s (`CENSUS_AFTER_MS`), which corrects an update missed elsewhere.
+A reconnect and an unconfirmed write still re-read every exchange at once.
+
 The SDK has no active-account signal. Active-account-first scheduling would need
 a caller-supplied hint; no such hint is introduced here.
 
@@ -587,3 +700,47 @@ or adds to a position, so it is edited with or without one (TEALSTREET-NEXT-DZG)
 replacement is refused after the cancel, it reads as a replaced order's loss with no
 protection claim, unless it also closes an open position.
 The frame-fed entry-linkage proof remains the earlier guard in both cases.
+
+## Small stops and take profits (TEAL-1298)
+
+Measured live 2026-12-27: Hyperliquid accepts a stop or take profit worth under $10, attached or
+separate, and refuses it only when it fires (`minTradeNtlRejected`). The position stays open.
+
+- `trading/small_stop.rs` refuses it `notSent`, for the whole command, when it is worth under $10 at its
+  trigger price and closes only part of the position. The position counts together with the market orders
+  and the adding limits in the same command. A move that would land there is refused before the cancel, so the old stop stays.
+- `mark_whole` decides once, when the command arrives, whether a reduce-only stop closes the whole
+  position, and takes its size away if so. The check and the wire (`s: "0"`, `positionTpsl`) both read
+  that. Market orders in the command count as filled whether or not the fill was seen; limits do not,
+  so a limit that closes the rest never makes a smaller stop whole.
+- A stop with `attachedStopScope: "order"` keeps its size, so it never counts as whole: under $10 it is
+  refused even when it covers everything open. On an entry the scope changes nothing.
+- While the position list is incomplete or stale a new stop is not refused, but a move of a sized one
+  under $10 is: it keeps the old stop. A whole-position stop still moves, and so does Auto SL's own when it
+  gets no looser and no smaller.
+- Auto SL's own stops (cloid prefix `0x74736173`) are otherwise never refused by this check, on their own or on
+  the entry whose client ID carries that prefix. The entry's take profit is still checked.
+- A resting stop or take profit that the venue refuses as it fires raises `child_leg.failed` with
+  `fired: true`, `orderType`, `reduceOnly` and, for a value refusal, `minimumValue` (`MIN_ORDER_VALUE`), so
+  hosts need no minimum of their own. The message gives the reason in plain words; `status` keeps
+  Hyperliquid's own. Only a reduce-only one says the position may still be open; any other is called a
+  stop entry. The stream's row names no trigger and `triggered` arrives in the same frame, so the stored
+  order says what it was. `reduceOnlyRejected` (the position was already closed) stays silent.
+
+## New orders under $10
+
+Hyperliquid refuses a new order worth under $10. `trading/small_order.rs` refuses it first, `notSent`,
+and names a size that works. Rounding to the size step alone can put a $10 order there. This check is
+Rust-only: `packages/safe-cex` has no Hyperliquid order placement of its own.
+
+- An order that crosses the book is valued at the market, not at its limit. Live 2026-12-28 on BTC, sent
+  as limits 5% through the market: a sell worth $10.18 at the mark and $9.67 at its limit filled; a buy
+  worth $9.70 at the mark and $10.18 at its limit was refused.
+- So a market order counts at the market price, a sell limit at the higher of its own and the market
+  price, and a buy limit at its own. Which market price HL reads is not published: the highest of mark,
+  last, mid and oracle decides, and the size named is enough at the lowest.
+- A stop entry (a trigger that is not reduce-only) counts at its trigger price, when placed and when
+  edited alike.
+- Left to HL: reduce-only orders, an order that could close a position (`small_stop::may_close`, which
+  also covers a position list that is incomplete or stale), spot, and a batch with one order HL may take.
+- An entry that passes can still be refused by the small-stop check above for the stop sent with it.

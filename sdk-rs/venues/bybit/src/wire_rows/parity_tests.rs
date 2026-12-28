@@ -5,6 +5,9 @@ use super::*;
 use serde_json::value::RawValue;
 
 const ORDERS: &str = include_str!("documented-orders.jsonl");
+/// Read live 2026-12-27 (TEAL-1286, TEAL-1292), ids, times, prices and sizes replaced: a trigger entry with its own
+/// stop (resting, then filled) and the stop its fill created, then a part-filled limit entry beside its stop.
+const LIVE_ENTRY_STOPS: &str = include_str!("live-entry-stops.jsonl");
 const POSITIONS: &str = include_str!("documented-positions.jsonl");
 
 /// The pre-trim derived decoders, the parity reference.
@@ -338,7 +341,8 @@ fn corpus(rows: &str) -> Vec<String> {
 
 #[test]
 fn documented_order_rows_and_every_mutation_decode_identically() {
-    let cases = corpus(ORDERS);
+    let mut cases = corpus(ORDERS);
+    cases.extend(corpus(LIVE_ENTRY_STOPS));
     assert!(cases.len() > 1_000, "{} cases", cases.len());
     for case in &cases {
         order_parity(case);

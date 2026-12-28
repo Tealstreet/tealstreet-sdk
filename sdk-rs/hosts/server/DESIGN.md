@@ -223,7 +223,8 @@ chase or TWAP is cut short. `scripts/roll.sh` runs the whole roll on the box.
 - **The moved close:** `4100` with reason `draining: reconnect`. It means this box is going away and the page should reconnect.
   - A join/re-snapshot racing an account deliberately stopped for an active drain may send the original `op:error` frame with optional `data[1].reason: "moving"`. This marker requires the native account handle's first disposal cause plus an active drain for its user or this box. Native disposal/termination and host cleanup share a one-time cause record; a later holder release cannot relabel an earlier stop or crash. Old clients still receive the same first error argument.
   - Break-glass disposal never marks a planned move; its `forceToast` algo notices are unchanged and still flush before 4100.
-- **While waiting:** a socket whose accounts run no chase or TWAP gets the moved close when the drain starts, and again as each algo ends. A socket with a running algo stays until those algos end. The drain never stops an algo.
+- **While waiting:** a socket whose accounts run no chase or TWAP gets the moved close when the drain starts, and again as each algo ends. A socket with a running algo stays until those algos end, and one whose account has a server-run order, edit or cancel out stays until it is answered. The drain never stops an algo.
+  - A shutdown waits for those answers too, within the algo host's 10 s limit; one still unanswered is reported unknown and never sent again.
   - An `init` from a user with no account on this box gets the moved close. A user already here (a second tab, a resume) is still accepted.
   - A moved socket releases its accounts instead of parking them: its page is reconnecting elsewhere.
 - **Unheard algo outcomes:** chase/TWAP ends and algo notices a device missed are replayed only from this box's memory (30 min, `hosts/server/CLAUDE.md` "Algo outcome notices"). A restart, drain or router-lease move to another box loses them; a device away then reads its chase as lost.
@@ -291,6 +292,7 @@ pendingStarts,runningJobs,liveSockets,released,closeCode:4100}`. `drainId` and
 `closing`, `drained`. Each running job is `{accountName,kind:'chase'|'twap',id}`;
 stopped chases still cleaning up and paused TWAPs count. `pendingStarts` also
 conservatively counts outstanding EXEC continuations that may hand off an algo and TWAP slice placements whose row has already stopped.
+It also counts server-run orders, edits and cancels sent and not yet answered.
 `hasRunningAlgo` includes that pending work, even before it has a book row.
 
 Starting the latch stops `chaser:start`, `twap:start`, `twap:resume`, `twap:state`
@@ -779,6 +781,7 @@ All application messages are JSON text frames of the form `{"t": <type>, "d": <d
 | `sendSnapshot`                               | Sends a full `snapshot: true` frame to this socket                                                                                   |
 | `set-publish-interval`                       | `data: {publishIntervalMs}`. Changes public output cadence for this connection’s admitted `accountName` only                         |
 | `set-active-ticker-symbols`                  | `data: {activeTickerSymbols}`. Changes which ticker rows this connection’s admitted `accountName` receives; `null` is the full table |
+| `set-builder-fee`                            | `data: {builderFeeBps}`. The trader’s own rate for the account’s later orders; `null` while unknown                                  |
 | `updatePositions`                            | Answered `updatePositions:done`. Positions are already engine-owned                                                                  |
 | `exec`, `chaser:*`, `twap:*`                 | v1 replies `error` "not supported on the Rust exchange server". These are TS worker features; the post-cutover work is listed below  |
 
@@ -887,6 +890,16 @@ Re-snapshots and settings rebuilds retain this connection's interval; retired
 pumps only finish pending replies and cannot publish cached public state.
 A resumed socket starts at the absent/default rate until its own init or live
 update reapplies a preference. No preference is inherited from a shared account.
+
+### The trader's own builder rate
+
+`init.d.builderFeeBps` is optional (TEAL-758), on Lighter and AsterDEX accounts. Absent keeps
+the venue's standard fee; `null` means the client does not know the rate yet, and orders carry
+no fee; a number is the rate in basis points. The live form is `set-builder-fee`. Unlike the
+interval and the ticker selection it belongs to the whole account: every device of one trader
+has the same rate, so the newest number wins and a `null` never clears one. It is not in the
+fingerprint and never rebuilds an account. A Flowstack account's rate is dropped, and an
+unauthenticated public init that names one is refused.
 
 ### Connection-local ticker selection
 
@@ -1384,6 +1397,7 @@ on this box; a stage that was never observed is omitted, never estimated.
 | `queued`    | the account engine's command queue accepted it, after any load wait; a busy or refused handoff has no `queued`                                 |
 | `sent`      | its native write identity arrives (`commandProgress`); the engine releases it immediately before that write's I/O, so only placements carry it |
 | `responded` | the native `done` completion arrives                                                                                                           |
+| `decided`   | a venue that decides after its answer (Paradex) had taken or refused every order, or the 5 s wait was over; absent elsewhere                   |
 | `replied`   | the outcome frame is accepted by the socket's output queue                                                                                     |
 
 The origin is `received`, or `admitted` when no frame preceded the command.
@@ -1394,7 +1408,8 @@ add only numbers to the existing allowlisted line; no new identifier is logged.
 `scripts/audit-latency.sh` (read-only, needs `jq`) reports per-venue
 p50/p95/p99 in milliseconds for `admit` (received to admitted), `queue`
 (admitted to queued), `release` (queued to sent), `venue` (sent to responded),
-`dispatch` (queued to responded, for every write), `reply` and `total`, plus
+`dispatch` (queued to responded, for every write), `decide` (responded to
+decided), `reply` (from the last of those two) and `total`, plus
 each venue's count of all audit lines, stamped or not, and of those whose
 result outcome is `unknown`:
 
@@ -1874,9 +1889,34 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   what it was), and any other mode clears it. The algo host reads whether any live holder
   maintains, and a count of maintaining holds ever recorded (a held socket that stops standing
   down counts too); any other live holder makes the account the client's. It never takes the TEAL-648 lease.
-- **Not on Coinbase yet (TEAL-1074, `refuses_stop_amends`).** Its engine refuses every stop amend. The maintainer replaces
-  a stop there instead (TEAL-1103), but on US futures the engine counts the old stop against the new one's reduce-only size
-  and refuses it. So the resident sends nothing there, tells a joiner `client`, and logs why once per account host. Remove it once a replacement gets through.
+- **Says what it places to pages it cannot see (TEAL-1248).** A LOCAL page on another device never attaches here, so
+  neither side saw the other and an account could get two stops. A client's `risk.policy` may name the opaque `lease` key
+  its pages claim the TEAL-648 lease by. While the resident is the writer and Auto SL is on, the event link repeats
+  `writers {owner, lease, covers}` every 2 s (`event_link/writers.rs`); the hub shows it beside that lease and such a page
+  leaves the covered stops to the server. `covers` names every kind of stop the resident places, so a new kind must be
+  added in `say_cover`. Any end (a client takes over, Auto SL off, a stop, a drop or a panic) goes at once; a dead box or
+  link lapses in 8 s and the page places again. With no key nothing is said. Two stops for a while beat none.
+- **Says nothing it cannot do (TEAL-1248).** The resident drops the cover when a placement was refused or failed, and when
+  it has waited `COVER_KEPT_MS` (8 s) for current lists, for a placement's answer or for an unknown one's outcome; a
+  shorter wait never flips the maintainer. Either list out of date counts on every venue, also where the resident still
+  plans on it: a position opened meanwhile does not show there. A rate-limited placement counts as an unknown one. It keeps trying, and its `writers` entry says `asks`: the hub answers `pages`
+  with what the page holding the lease says it places. The resident stops writing only while such a page says `autoStop`
+  (`page_places`), so with no page, an older page or an older hub it writes as before. The cover comes back once the lists
+  are current and the failed side holds its stop, is flat or is excluded, with the takeover below. The settle is skipped
+  only when the hub just said no page places them and none did meanwhile.
+  **One write stays its own (`cancel_orphans`):** on Coinbase US futures, where reduce-only is not enforced, it still
+  cancels a stop it placed whose side is flat, once both lists were read again since it saw that. The page cannot: the
+  stop has no tag, so it takes it for the trader's. A refused cancel is told once and tried again after 2 s, then up to 60 s.
+- **Takeover from a page it could not see.** When it starts saying so, its first write waits `TAKEOVER_SETTLE`, and the
+  maintainer (`MaintainerState::take_over`) removes no extra stop on a symbol until a complete positions list and an
+  orders read, both later than that, are in. An extra that read shows goes only at the kept stop's price or farther: the
+  nearer one TEAL-692 would remove stays. Where the engine can prove no such read, the extra stays: the read is asked for
+  again with a capped backoff for as long as it is wanted, and logged once when that passes a minute.
+  A page's stop is known by the auto stop tag, or as the whole stop holding the side's one slot. Where a venue lists it
+  with neither, the resident waits `OWNERSHIP_GIVE_UP_MS` (30 s) and then places its own beside it, and both stay.
+- **Not on Coinbase spot (`refuses_auto_stops`).** It holds no position for a stop to protect. The resident sends nothing
+  there, tells a joiner `client`, and logs why once per account host. Coinbase futures and perpetuals are maintained since
+  TEAL-1122 ("Coinbase US futures" below).
 - **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
   `{autoStopWriter: "resident" | "client"}` to live holders, and sends it again to each joiner
   even when it did not change: a joiner is answered as its join is taken, also while a write waits
@@ -1947,7 +1987,8 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   caller id elsewhere; the resident remembers the ids it placed. They trigger
   on mark wherever the venue's metadata lists mark (`sl_trigger_type`, from the crate's
   `auto_stop_trigger`, TEAL-755); elsewhere no source is sent and the venue's default stands.
-  KuCoin Futures keeps its default (last) until it keeps mark fresh without an open book. The
+  KuCoin Futures keeps its default (last) until it keeps mark fresh without an open book, and
+  Coinbase lists mark only on its USDC perpetuals. The
   price is still chosen against last, so a stop within the mark/last spread may trigger at once. A journal
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
@@ -2117,15 +2158,24 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   closed side's replaced stop only once the side is proven flat. A refused cancel keeps
   both stops and is retried after 2 s, doubling to 60 s; an unknown one holds the side as above. An untagged placement cut short before
   its answer (its task ended mid-write) is reported as unresolved too; a tagged one is not, since
-  its tag still finds it. **Coinbase is the exception (TEAL-1103), once the resident may write there:** its engine refuses every
-  stop amend, so a stop is resized that way too. Its US futures do not enforce reduce-only, so a price
+  its tag still finds it. **Coinbase US futures (TEAL-1103, TEAL-1122):** the engine refuses every
+  stop amend, so a stop is resized that way too, and the new one names the old (`replaces_order_id`), or the
+  engine would count both against the position and refuse it. Reduce-only is not enforced there, so a price
   that crosses both in between can open the opposite position: that short window is chosen over leaving
-  no stop. So there a stop taken and never listed keeps its side held until it shows or the side is
-  flat, never freed by an orders read (TEAL-1087). A refused cancel is sent once
-  more after 1 s, then backs off with both stops resting; the engine proves no orders read, so the new
-  one is never taken back. An unknown cancel holds the side and is never resent. A closed side's own
-  stops are cancelled only if this resident saw it open; after a restart it logs that one is left.
-  Untested on a live account. The algo port settles the account's pre-dispatch refusals and keeps
+  no stop, and everything below keeps it short or tells the trader (`lists_its_own_sends`). **A row proves
+  nothing by itself:** the engine lists an order as its placement is accepted, so the side stays held, and the
+  old stop rests, until a list asked for since the answer shows the new one (`account_orders_read_at`; the
+  resident asks for that list at once, `RefreshOrders`, and it takes about 3 s). **If the new stop fills first**
+  the old one is cancelled before anything else on the side, whatever the side holds then
+  (`note_replacement_filled`). A stop taken and never listed keeps its side held until it shows or the side is
+  flat (TEAL-1087). A second stop on that side (the old one's move, after a stop was added) waits for the same list
+  without a warning. A refused cancel is sent once more after 1 s, then backs off with both stops resting, and the
+  new one is never taken back. An unknown cancel holds the side until a list asked for since still shows the stop
+  open, then goes out again. The trader gets `risk.autoStop.failed` (`unconfirmed`) when both stops still rest 15 s
+  after the new one was accepted, and for what the maintainer warns of there (`TOLD_WARNINGS`: stops over the
+  position's size, a part with none, a leftover stop, a failed move, a stop past the max loss), once a side as
+  any other. A closed side's own stops are cancelled only if this resident saw it open; after a restart the
+  trader is told that one is left. Untested on a live account. The algo port settles the account's pre-dispatch refusals and keeps
   partial-effect evidence only for the resident's own commands, each marked for as long as the
   resident awaits its write (answered, refused before it was queued, timed out or drained on a
   rejoin), so no id stays marked for another algo's later command; other algos' answers are
@@ -2292,12 +2342,31 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
     the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,
     `adopt_own_legs_after_fill`), which is how the page knows its own stop after a take profit
     rebuilds it under a new id. The resident has it off (`is_own_leg_after_fill` under
-    `AutoStopState::resident`, TEAL-871), so there a rebuilt stop reads as the trader's: the
-    resident stands aside on that whole-stop slot rather than adopting by price. On the page the path
+    `AutoStopState::resident`, TEAL-871), so on Bitunix a rebuilt stop reads as the trader's: the
+    resident stands aside on that whole-stop slot rather than adopting by price.
+    **On Orderly it follows its own stop across a rebuild (TEAL-1005, `follow_rebuilt_slot_stop`).**
+    The price alone proves nothing, so all of this must hold on complete order lists: its own whole
+    stop was listed on that symbol and side at that trigger and is gone; the new one is the only whole
+    stop there and was not there before it; the pair's take profit changed with it, which is what
+    makes Orderly rebuild; it shows within 30 s, in the same open trade. Either row may change first. The new
+    stop may be listed before the old one leaves. Where the old one leaves first, no stop is placed for up to
+    5 s (`rebuild_wait_left`, `PUT_BACK_MS`), since it would race the rebuild and the trader's new take
+    profit; with none listed by then a first stop goes in as usual, so a stop the trader cancels is put back that
+    much later. As usual includes the 10 s a fresh placement has to show (`WHOLE_PENDING_MS`): a stop that leaves
+    within them is placed again only once they end. The memory ends with the trade, also one whose stop filled and left nothing on the symbol
+    for a pass to look at (`forget_ended_slot_stops`). A trader's claim on the new id
+    or on the one it replaced wins whenever it is heard, and a whole stop a client sends for the trader
+    ends the memory at once. What is left: a trader who, on Orderly's own site, replaces the stop
+    at exactly its price while also changing the take profit cannot be told apart, and that stop is
+    moved as Auto SL's, as it is on the page. The memory is this process's: a pair rebuilt while the box
+    was away, or before a rebuilt account's first look, reads as the trader's. After a restart the followed
+    id is still the resident's (it is in the saved ids), but a late claim on the stop it replaced no longer
+    ends that; a claim on the followed id does (the limit TEAL-931 has too).
+    On the page the path
     carries Auto SL's stop across the rebuild only at its own symbol, side and trigger price; a stop
     left at another price, or on the other side, stays the trader's (TEAL-956,
-    `orderly_keeps_its_stop_rebuilt_under_a_new_id_at_its_price`; the resident's stand-aside:
-    `orderly_resident_stands_aside_on_its_rebuilt_stop`).
+    `orderly_keeps_its_stop_rebuilt_under_a_new_id_at_its_price`). With no take profit changed, the
+    resident stands aside (`orderly_resident_stands_aside_on_its_rebuilt_stop`).
   - Orderly's amount-0 whole-position stop (TEAL-956). It cancels the side's proven
     `POSITIONAL_TP_SL` in the resolved margin mode and re-posts it at the resident's price with
     its take-profit, so the trader's stop price is lost and the new one can be looser. A quantity
@@ -2569,7 +2638,9 @@ adds an unmanaged write must name its owner there. A managed write refused after
 the engine's release claim, at the handoff or by the transport's own recheck, is
 also `notSent` with its reason (`HostEvent::HttpNotSent`): the engine withdraws
 the release and settles it like a refusal before the claim, and a venue that
-recorded the release undoes that in `Venue::on_release_withdrawn`. Everything
+recorded the release undoes that in `Venue::on_release_withdrawn`. The proxy
+edge's exact refusal of our own login settles the same way (cause
+`PROXY_AUTHORIZATION`), because the edge checks it before forwarding. Everything
 else stays unconfirmed and is never resent: a connection failure, a send that
 began, a timeout while a request waits in the tunnel's queue, a panic, and a
 member of a claimed mutation group, whose siblings may have been sent.
@@ -2581,8 +2652,8 @@ A refused typed receipt also carries the exchange's own code as `venueCode`, bes
 Never move it into `error`: an older router or page reads an unknown key there as a malformed action receipt.
 An EXEC command that reaches its time limit keeps `notSent` as its own outcome only when
 its first step was the only one begun, that step's one reply proves nothing was sent, and
-no earlier request in it was answered or failed. A swarm needs that proof from every one of
-its orders. Anything else is `unknown`, always including a later step, an `@` step and a nuke
+no earlier request in it was answered or failed. A swarm, a multi-symbol `buy`/`sell`, a `close`
+and a `bump` need that proof from every one of their requests. Anything else is `unknown`, always including a later step, an `@` step and a nuke
 (`safe_cex_exec` `deadline.rs`).
 
 This deadline guard is separate from a resident write's send authority (TEAL-872):

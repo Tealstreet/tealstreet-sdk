@@ -3,7 +3,8 @@
 //! with the host-notify bearer and `X-Tealstreet-Box`. It says `hello`, keeps
 //! the hub's interest leases, sends each watched owner's `positions` state at
 //! the lease's cadence and at once on a change, and drains the transition
-//! outbox (`events`, `epoch` and `gap` frames) until the hub acks each id.
+//! outbox (`events`, `epoch` and `gap` frames) until the hub acks each id. It
+//! also repeats which accounts' stops the box places (`writers.rs`), never acked.
 //! Frames are the events crate's `BoxFrame`/`HubFrame`; T1 amounts go only
 //! under a lease asking for them. No key, order id, label or free text has a
 //! field to travel in.
@@ -25,12 +26,15 @@ use tokio_tungstenite::tungstenite::Message;
 mod interest;
 mod outbox;
 mod positions;
+pub(crate) mod replay;
 #[cfg(test)]
 mod tests;
+mod writers;
 
 use interest::{Applied, Leases};
 pub use outbox::Outbox;
 use positions::Projection;
+pub(crate) use writers::{CoverTeller, Page};
 
 /// How often leases are checked and watched stores read for a change. A send
 /// due at its cadence wakes the link at that moment instead (`Leases::next_due`).
@@ -171,19 +175,26 @@ pub(crate) type Source = Arc<
 pub struct EventLink {
     outbox: Arc<Outbox>,
     task: tokio::task::JoinHandle<()>,
+    /// Hands the hub's `replay` windows to residents (§10.4).
+    replays: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for EventLink {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(replays) = &self.replays {
+            replays.abort();
+        }
     }
 }
 
 impl EventLink {
     /// Drains `outbox`, the registry's (`Registry::with_events`).
     pub fn start(config: Config, registry: Arc<Registry>, outbox: Arc<Outbox>) -> Self {
-        let source = registry_source(registry, outbox.clone());
-        Self::start_with(config, source, outbox, TICK)
+        let source = registry_source(registry.clone(), outbox.clone());
+        let mut link = Self::start_with(config, source, outbox.clone(), TICK);
+        link.replays = Some(tokio::spawn(replay::route(registry, outbox)));
+        link
     }
 
     pub(crate) fn start_with(
@@ -193,7 +204,11 @@ impl EventLink {
         tick: Duration,
     ) -> Self {
         let task = tokio::spawn(run(config, source, outbox.clone(), tick));
-        Self { outbox, task }
+        Self {
+            outbox,
+            task,
+            replays: None,
+        }
     }
 
     /// Names transitions `from..=to` of an epoch the outbox evicted (§7). It
@@ -786,7 +801,8 @@ where
         leases: &mut Leases,
         outbox: &Outbox,
     ) -> Result<(), &'static str> {
-        for frame in outbox.unsent() {
+        let writers = outbox.writers_due(Instant::now());
+        for frame in outbox.unsent().into_iter().chain(writers) {
             if let Err(why) = frame.validate() {
                 Log::warn(&format!("event link: frame not sent ({why:?}): {frame:?}"));
                 continue;
@@ -877,6 +893,8 @@ fn receive(text: &str, received: Instant, leases: &mut Leases, outbox: &Outbox) 
             };
         }
         HubFrame::Ack { ids, refused } => outbox.ack(&ids, &refused),
+        HubFrame::Pages { pages } => outbox.hear_pages(pages, received),
+        HubFrame::Replay(replay) => outbox.replays.request(replay),
         HubFrame::Unknown => {}
     }
     Change::default()
