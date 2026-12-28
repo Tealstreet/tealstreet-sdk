@@ -43,8 +43,8 @@ export const cliNativeLotStep = (market: Market, exchangeName: string): number |
 };
 
 /** Exact venue leaves when the adapter supplies them, zero included. */
-const nativeRemainingOf = (order: Pick<Order, 'remaining' | 'extra'>): number =>
-  order.extra?.remainingNative ?? order.remaining;
+export const nativeRemainingOf = (orders: readonly Order[]): Record<string, number> =>
+  Object.fromEntries(orders.map((o) => [o.id, o.extra?.remainingNative ?? o.remaining]));
 
 export const cliTradeSpec = (exchange: ExchangeLike, market: Market): CliTradeSpec => {
   const store = exchange.store ?? {};
@@ -66,8 +66,10 @@ export const cliTradeSpec = (exchange: ExchangeLike, market: Market): CliTradeSp
     positions: (store.positions ?? []).filter((p) => p.symbol === symbol),
     positionsLoaded: store.loaded?.positions === true,
     positionsComplete: positionsComplete(exchange),
+    positionsStale: store.loaded?.positionsStale === true,
+    accountHedged: store.options?.isHedged === true,
     orders,
-    nativeRemaining: Object.fromEntries(orders.map((o) => [o.id, nativeRemainingOf(o)])),
+    nativeRemaining: nativeRemainingOf(orders),
     ...(positive(ticker?.last) ? { referencePrice: ticker.last, last: ticker.last } : {}),
     ...(lotStep !== undefined ? { lotStep } : {}),
     ...(ticker?.bid !== undefined ? { bid: ticker.bid } : {}),
