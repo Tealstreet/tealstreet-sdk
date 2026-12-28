@@ -102,7 +102,8 @@ test('documentation included by Rust, and unresolved include macros, select full
 
 test('docs and inert tests skip replay/size, but unknown and shared inputs select everything', () => {
   for (const path of ['docs/plans/X.md', 'sdk-rs/venues/bitget/tests/ticker.rs',
-    'sdk-rs/engine/tests/http.rs', 'sdk-rs/harness/gate.test.mjs', '.github/tests/x.test.cjs']) {
+    'sdk-rs/engine/tests/http.rs', 'sdk-rs/harness/gate.test.mjs', '.github/tests/x.test.cjs',
+    'sdk-rs/harness/released-app.json', 'sdk-rs/harness/released-reader.mjs', 'sdk-rs/harness/released-reader.check.mjs']) {
     const result = select(path);
     assert.equal(result.replayRequired, false, path); assert.equal(result.sizeRequired, false, path);
   }
