@@ -293,8 +293,7 @@ mode, always for the global variants, and whenever the list is out of date after
 connection. It closes what is listed first (a partial close checks
 first, and isn't sent if your position can't be read while the list is out of date), asks the exchange again where it can, and closes what that shows too. If the list
 can't be confirmed, `close` says a position may still be open and exits 1, even when it closed
-others. On Derive the list never counts as complete, so every full close there, and any close with
-nothing listed, ends this way.
+others.
 
 Plain `close` closes both legs in hedge mode.
 

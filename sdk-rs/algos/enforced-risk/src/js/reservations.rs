@@ -2,7 +2,9 @@
 //! the books it reads. [`apply`] is also the `reservationOp` host op.
 
 use super::book;
+use super::trade::trade_of;
 use super::wire::{Res, Wire, obj};
+use crate::cli_ledger;
 use crate::reservations::{self as res, ReservationError, Reservations, RestingOptions};
 
 /// Every family this runner answers: each must reach the suite with cases.
@@ -118,6 +120,27 @@ pub fn apply(state: &Reservations, op: &Wire) -> Res<Result<Reservations, Reserv
         "applyVenueRead" => {
             let (account, symbol) = trade(op)?;
             res::apply_venue_read(state, &account, &symbol, &op.get("read").read()?)
+        }
+        // the CLI's own steps while the positions list is out of date: no parity family draws them
+        "positionsGap" => cli_ledger::positions_gap(state, op.get("account").str()?),
+        "holdUnlisted" => cli_ledger::hold_unlisted(
+            state,
+            op.get("account").str()?,
+            &trade_of(op.get("trade"), None)?,
+            &trade_of(op.get("before"), None)?,
+            &op.get("held").read::<Vec<String>>()?,
+            op.get("at").num()?,
+        ),
+        "currentList" => {
+            let (account, symbol) = trade(op)?;
+            cli_ledger::current_list(
+                state,
+                &account,
+                &symbol,
+                op.get("asOf").num()?,
+                &op.get("positions").read()?,
+                &op.get("held").read::<Vec<String>>()?,
+            )
         }
         other => return Err(format!("unknown reservation op {other}")),
     }))
