@@ -83,10 +83,7 @@ What the code settles where the contract leaves room:
 
 Known limits, for the build steps that follow:
 
-- A grid lives only in memory. Saving and restoring one, and `grid:plan`, are step 4.
 - `max_loss` can change only while the grid is paused and holds nothing (lead, 2026-12-28).
-- The factory has no shutdown. Step 4 needs one before a host registers it, or a dispose
-  leaves the levels resting.
 - A leftover fill below the venue minimum has no closing order. Its stop stays.
 - One-way positions only, which is all Hyperliquid has.
 - Bare fills are counted per level. Two that are each under the minimum get no stop while the
@@ -98,6 +95,17 @@ refused when it fires, so that one is sent for the whole position (`amount: 0`),
 the position is no larger than what the grid holds. Once it is larger, the grid cancels that
 stop and says how much has none. A stop for the whole position does not replace another one
 (live, 2026-12-28).
+
+**Leaving and joining a server.** `GridFactory::shutdown` pauses every grid, which cancels its
+levels and keeps the position and its stops, and waits at most 8 seconds for all of them
+together. A state frame carries `saved`, which the client sends back in `grid:state`. A
+restored grid is always paused and trusts none of it: every order is read again, what still
+rests is cancelled, and a position it cannot account for shows `positionMismatch`. The saved
+copy comes from the client, so a changed one is refused (`Saved::is_sound`), and only client IDs
+with the grid's marker are accepted. `stop_for_nuke` ends the grids and names what may rest.
+
+`grid:plan` places nothing. Its answer is a `grid:plan` event with the same `requestId` and
+either `plan` or `error`.
 
 A level's stop is normally named by the open orders. When they never show it, the level's
 look-up gives the client ID the stop was sent with, and the grid reads the stop by that once

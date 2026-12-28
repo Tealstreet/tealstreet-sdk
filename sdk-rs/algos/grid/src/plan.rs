@@ -2,6 +2,7 @@
 //! reason a grid cannot start.
 
 use crate::rounding::{Round, from_steps, steps, to_step};
+use serde::{Deserialize, Serialize};
 
 pub const MIN_GRID_LEVELS: u32 = 2;
 /// Pause, stop and drain cancel at most two orders per level, which fits the box's
@@ -14,19 +15,19 @@ pub const ORDERS_PER_LEVEL: u32 = 3;
 /// market. To be revisited after real fills.
 pub const LIQUIDATION_GAP: f64 = 0.005;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GridSide {
     Long,
     Short,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Spacing {
     Arithmetic,
     Geometric,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GridParams {
     pub side: GridSide,
     /// The lowest and highest opening levels. Both ends of the range hold a level.
@@ -108,14 +109,14 @@ pub struct PlanContext {
     pub open_orders_left: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GridLevel {
     pub open: f64,
     /// Where the reduce-only close goes once the level fills: one spacing in profit.
     pub close: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GridPlan {
     pub side: GridSide,
     /// Lowest price first.

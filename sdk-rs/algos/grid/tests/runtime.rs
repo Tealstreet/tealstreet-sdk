@@ -4,7 +4,7 @@
 
 mod support;
 
-use safe_cex_algo_grid::GridParams;
+use safe_cex_algo_grid::{GridParams, StopReason};
 use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome};
 use safe_cex_engine::model::{OrderSide, OrderType, TimeInForce};
 use serde_json::json;
@@ -1549,6 +1549,209 @@ async fn the_range_changes_only_while_paused_and_empty() {
         grid.op("grid:resume", json!({"id": "g"})).unwrap();
         wait(3_000).await;
         assert_eq!(grid.level_prices(), [880.0, 910.0, 940.0, 970.0, 1_000.0]);
+    })
+    .await;
+}
+
+// ---- leaving and joining a server ----
+
+/// Everything the client keeps, as it would send it back.
+fn saved(grid: &Grid) -> serde_json::Value {
+    let text = json!([grid.state()]).to_string();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_cancels_the_levels_and_keeps_the_position_and_its_stops() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 1.0);
+        grid.sim.execute(grid.sim.level_at(975.0), 0.4);
+        wait(1_000).await;
+        assert!(grid.factory.shutdown(StopReason::ServerRestart).await);
+        status(&grid, "paused", "serverRestart");
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+        assert_eq!(grid.sim.open(Kind::Close).len(), 0);
+        assert_eq!(grid.sim.position.get(), 1.4);
+        assert_eq!(grid.sim.sent(Kind::Market), 0);
+        let stopped: f64 = grid.sim.live_stops().iter().map(|(size, _)| size).sum();
+        assert!(stopped >= 1.4, "{stopped} stopped");
+        for op in ["grid:resume", "grid:state"] {
+            let data = if op == "grid:state" {
+                saved(&grid)
+            } else {
+                json!({"id": "g"})
+            };
+            assert!(grid.op(op, data).unwrap_err().contains("restarting"));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_ends_in_one_window_when_a_cancel_is_not_answered() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang]);
+        let before = tokio::time::Instant::now();
+        assert!(!grid.factory.shutdown(StopReason::ServerRestart).await);
+        let took = before.elapsed().as_millis();
+        assert!((8_000..8_100).contains(&took), "{took}");
+        assert_eq!(grid.level_prices().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restored_grid_is_paused_and_runs_on_when_resumed() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 1.0);
+        wait(1_000).await;
+        grid.factory.shutdown(StopReason::ServerRestart).await;
+        let kept = saved(&grid);
+        let grid = grid.moved();
+        grid.op("grid:state", kept.clone()).unwrap();
+        wait(10_000).await;
+        status(&grid, "paused", "serverRestart");
+        assert_eq!(grid.state()["inventory"], 1.0);
+        assert_eq!(grid.state()["unresolved"], json!([]));
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+        // A second device sends its own copy.
+        grid.op("grid:state", kept).unwrap();
+        assert_eq!(grid.factory.active_grids().len(), 1);
+
+        grid.op("grid:resume", json!({"id": "g"})).unwrap();
+        wait(10_000).await;
+        status(&grid, "running", "");
+        assert_eq!(grid.sim.open(Kind::Close).len(), 1);
+        assert_eq!(grid.level_prices(), ALL[..4]);
+    })
+    .await;
+}
+
+/// A crash cancels nothing, and levels can fill while no server runs.
+#[tokio::test(start_paused = true)]
+async fn a_grid_restored_after_a_crash_counts_what_filled_and_cancels_what_rests() {
+    run(async {
+        let grid = resting().await;
+        let kept = saved(&grid);
+        let grid = grid.moved();
+        grid.sim.execute(grid.sim.level_at(1_000.0), 1.0);
+        grid.sim.execute(grid.sim.level_at(975.0), 0.4);
+        grid.op("grid:state", kept).unwrap();
+        wait(20_000).await;
+        status(&grid, "paused", "serverRestart");
+        assert_eq!(grid.state()["inventory"], 1.4);
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+        let stopped: f64 = grid.sim.live_stops().iter().map(|(size, _)| size).sum();
+        assert!(stopped >= 1.4, "{stopped} stopped");
+        assert_eq!(grid.sim.sent(Kind::Market), 0);
+    })
+    .await;
+}
+
+/// The crash came before the exchange's answer.
+#[tokio::test(start_paused = true)]
+async fn an_order_saved_on_its_way_out_is_looked_up_after_a_restore() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.start();
+        let kept = saved(&grid);
+        assert_eq!(kept[0]["inFlight"].as_array().unwrap().len(), 1);
+        let grid = grid.moved();
+        assert_eq!(grid.level_prices(), [1_000.0], "it landed");
+        grid.op("grid:state", kept).unwrap();
+        wait(20_000).await;
+        assert_eq!(grid.state()["inFlight"], json!([]));
+        assert_eq!(grid.state()["unresolved"], json!([]));
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+        assert_eq!(grid.sim.sent(Kind::Level), 1);
+    })
+    .await;
+}
+
+/// The user traded meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_restored_grid_that_cannot_account_for_the_position_does_not_run() {
+    run(async {
+        let grid = resting().await;
+        let kept = saved(&grid);
+        let grid = grid.moved();
+        grid.sim.trader_adds(2.0);
+        grid.op("grid:state", kept).unwrap();
+        wait(20_000).await;
+        status(&grid, "paused", "positionMismatch");
+        assert_eq!(grid.sim.position.get(), 2.0);
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_saved_grid_that_was_changed_is_refused() {
+    run(async {
+        let grid = resting().await;
+        let kept = saved(&grid);
+        let grid = grid.moved();
+        for (path, value) in [
+            ("/0/saved", json!(null)),
+            ("/0/saved/levels", json!([])),
+            ("/0/saved/orders/0/1/role", json!({"Open": 70})),
+            ("/0/saved/orders/0/1/client_id", json!("0x1234")),
+            ("/0/saved/orders/0/1/amount", json!(-1.0)),
+            ("/0/saved/ledger/0", json!(-1.0)),
+            ("/0/saved/levels/0/filled", json!(-1.0)),
+            ("/0/saved/levels/0/open", json!(999)),
+        ] {
+            let mut changed = kept.clone();
+            *changed
+                .pointer_mut(path)
+                .unwrap_or_else(|| panic!("{path}")) = value;
+            assert!(grid.op("grid:state", changed).is_err(), "{path}");
+            assert!(grid.factory.active_grids().is_empty(), "{path}");
+        }
+        assert!(grid.op("grid:state", kept).is_ok());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_nuke_ends_every_grid_and_names_what_may_rest() {
+    run(async {
+        for hang in [false, true] {
+            let grid = resting().await;
+            if hang {
+                grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang]);
+            }
+            let done = grid.factory.stop_for_nuke().await;
+            assert_eq!(done.stopped, ["g"]);
+            assert_eq!(done.left.len(), usize::from(hang));
+            assert_eq!(grid.level_prices().len(), usize::from(hang));
+            assert_eq!(grid.sim.sent(Kind::Market), 0);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plan_is_answered_to_the_request_that_asked() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        let mut ask = grid.start_json(params());
+        let expected = ask["plan"].clone();
+        ask["requestId"] = json!("r1");
+        grid.op("grid:plan", ask.clone()).unwrap();
+        ask["requestId"] = json!("r2");
+        ask["levels"] = json!(1);
+        grid.op("grid:plan", ask).unwrap();
+        let emits = grid.sim.emits.borrow();
+        assert_eq!(emits.len(), 2);
+        assert_eq!(emits[0].0, "grid:plan");
+        assert_eq!(emits[0].1, json!({"requestId": "r1", "plan": expected}));
+        assert_eq!(emits[1].1["requestId"], "r2");
+        assert!(emits[1].1["error"].is_string());
+        assert_eq!(grid.sim.sent.borrow().len(), 0);
     })
     .await;
 }

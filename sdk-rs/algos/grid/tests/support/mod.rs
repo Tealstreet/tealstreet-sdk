@@ -732,6 +732,18 @@ impl Grid {
         }
     }
 
+    /// The same account on another server, which knows only what the client saved.
+    pub fn moved(self) -> Self {
+        self.cx.scope.dispose();
+        let cx = AlgoCx::new(self.sim.clone(), Scope::new());
+        let factory = GridFactory::new(cx.clone(), self.host.clone());
+        Self {
+            factory,
+            cx,
+            ..self
+        }
+    }
+
     pub fn op(&self, op: &str, data: Value) -> Result<(), String> {
         self.factory.handle(op, &data.to_string(), &self.cx)
     }
