@@ -841,8 +841,9 @@ const NATIVE_ERROR: safe_cex_engine::classify::CodeTable = safe_cex_engine::clas
 pub(super) const WALLET_MISSING: &str = "User or API Wallet does not exist.";
 const SCHEDULE_VOLUME: &str = "Cannot set scheduled cancel time until enough volume traded";
 pub(super) const POST_ONLY: &str = "Post only order would have immediately matched";
-/// Stands for the text with any whole percentage (`table_message`).
-const PRICE_TOO_FAR: &str = "Order price cannot be more than 95% away from the reference price";
+/// Stands for the text with any whole percentage. It becomes the venue message, so it names
+/// no number Hyperliquid did not send.
+const PRICE_TOO_FAR: &str = "Order price cannot be more than N% away from the reference price";
 const REDUCE_ONLY: &str = "Reduce only order would increase position.";
 pub(super) const fn refusal(
     message: &'static str,
@@ -875,11 +876,15 @@ pub(super) fn refusal_text(error: &str) -> Cow<'_, str> {
 }
 pub(super) const NO_MATCH: &str = "Order could not immediately match against any resting orders.";
 pub(super) const MARKET_UNFILLED: &str = "Your market order was not filled because there were no orders to match within 5% of the current price. It was cancelled. Try a limit order.";
+/// Hyperliquid's own words without the asset index it appends.
+pub(super) fn without_asset(message: &str) -> &str {
+    message
+        .split_once(" asset=")
+        .map_or(message, |(text, _)| text)
+}
 /// The fixed text of a venue message: it appends " asset=N" and embeds live values.
 pub(super) fn table_message(message: &str) -> &str {
-    let message = message
-        .split_once(" asset=")
-        .map_or(message, |(text, _)| text);
+    let message = without_asset(message);
     for fixed in [POST_ONLY, SCHEDULE_VOLUME, REDUCE_ONLY] {
         if message.starts_with(fixed) {
             return fixed;
@@ -888,7 +893,7 @@ pub(super) fn table_message(message: &str) -> &str {
     if message
         .strip_prefix("Order price cannot be more than ")
         .and_then(|rest| rest.strip_suffix("% away from the reference price"))
-        .is_some_and(|percent| percent.parse::<u32>().is_ok())
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     {
         return PRICE_TOO_FAR;
     }

@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use support::{advance_packet_timers, prepared_now, ready, reply};
 
 const TOO_FAR: &str = "Order price cannot be more than 95% away from the reference price";
+const NO_MARGIN: &str = "Insufficient margin to place order.";
 const NO_MARGIN_TO_LOWER: &str = "Cross position does not have sufficient margin available to decrease leverage. To decrease leverage, deposit more collateral.";
 
 /// Hyperliquid's documented or live-seen order refusals, with words the trader reads.
@@ -22,7 +23,7 @@ const ORDER_REFUSALS: [(&str, &str); 14] = [
         "Order price cannot be more than 80% away from the reference price",
         "80% away from the reference price",
     ),
-    ("Insufficient margin to place order.", "Insufficient margin"),
+    (NO_MARGIN, "Insufficient margin"),
     (
         "Post only order would have immediately matched, bbo was 1@2.",
         "Post only order",
@@ -131,6 +132,11 @@ fn every_listed_refusal_settles_every_order_shape() {
             assert_eq!(error["outcome"], "rejected", "{name}: {text}: {error}");
             assert_eq!(statuses_of(&error), ["notSent"], "{name}: {text}");
             assert_eq!(error["elements"][0]["error"]["outcome"], "rejected");
+            // Only the 95% answer may say 95%, anywhere in the error.
+            assert!(
+                text.contains("95%") || !error.to_string().contains("95%"),
+                "{name}: {error}"
+            );
             let message = error["message"].as_str().expect("message");
             assert!(message.contains(reads), "{name}: {message}");
         }
@@ -160,7 +166,7 @@ fn each_order_in_one_answer_is_judged_on_its_own() {
     let plain = |price: f64| json!({"symbol":"BTC-PERP","type":"limit","side":"buy","amount":3,"price":price});
     let (action, error) = refused(
         place(vec![plain(90.), plain(3.), plain(89.)]),
-        &rows(&json!([{"resting":{"oid":91}}, {"error":TOO_FAR}, {"error":"new words"}])),
+        &rows(&json!([{"resting":{"oid":91}}, {"error":NO_MARGIN}, {"error":"new words"}])),
     );
     assert_eq!(action["orders"].as_array().expect("orders").len(), 3);
     assert_eq!(statuses_of(&error), ["placed", "notSent", "unknown"]);
@@ -178,13 +184,43 @@ fn each_leg_of_a_bracket_answer_is_judged_on_its_own() {
     ] {
         let (action, error) = refused(
             place(vec![bracket.clone()]),
-            &rows(&json!([{"resting":{"oid":91}}, {"error":TOO_FAR}, take_profit])),
+            &rows(&json!([{"resting":{"oid":91}}, {"error":NO_MARGIN}, take_profit])),
         );
         assert_eq!(action["grouping"], "normalTpsl");
         assert_eq!(statuses_of(&error), ["placed", "notSent", status]);
         assert_eq!(error["outcome"], outcome, "{error}");
         assert_eq!(error["partial"]["orderIds"], json!(["91"]));
     }
+}
+
+/// Hyperliquid documents some refusals as one error for the whole request.
+#[test]
+fn one_error_for_the_whole_request_settles_a_bracket_but_not_separate_orders() {
+    let bracket = json!({"symbol":"BTC-PERP","type":"limit","side":"buy","amount":3,
+        "price":90,"stopLoss":3,"takeProfit":120});
+    let plain = json!({"symbol":"BTC-PERP","type":"limit","side":"buy","amount":3,"price":90});
+    let lone = rows(&json!([{ "error": TOO_FAR }]));
+
+    let (action, error) = refused(place(vec![bracket]), &lone);
+    assert_eq!(action["orders"].as_array().expect("legs").len(), 3);
+    assert_eq!(error["outcome"], "rejected", "{error}");
+    assert_eq!(statuses_of(&error), ["notSent"; 3]);
+
+    // One row does not say which of several separate orders it means.
+    let (action, error) = refused(
+        place(vec![plain.clone(), plain.clone(), plain.clone()]),
+        &lone,
+    );
+    assert_eq!(action["orders"].as_array().expect("orders").len(), 3);
+    assert_eq!(error["outcome"], "unknown", "{error}");
+    assert_eq!(statuses_of(&error), ["unknown"; 3]);
+
+    // This text has only been seen as an order's row, so a top-level one is unproven.
+    let (_, error) = refused(
+        place(vec![plain]),
+        &json!({"status":"err","response":TOO_FAR}),
+    );
+    assert_eq!(error["outcome"], "unknown", "{error}");
 }
 
 #[test]
