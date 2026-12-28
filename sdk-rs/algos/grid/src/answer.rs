@@ -144,6 +144,8 @@ pub struct Found {
     pub filled: f64,
     /// The orders the venue lists as this one's own.
     pub attached: Vec<AttachedRow>,
+    /// The client ID its stop was sent with, while no list has shown it. The stop may not exist.
+    pub stop_client_id: Option<String>,
 }
 
 /// `None` when the read failed or found nothing. Neither proves the order never existed.
@@ -161,6 +163,8 @@ pub fn looked_up(result: Result<String, VenueError>) -> Option<Found> {
         order: Option<Order>,
         #[serde(default)]
         attached: Vec<AttachedRow>,
+        #[serde(default, rename = "attachedStopClientId")]
+        stop_client_id: Option<String>,
     }
     let answer: Answer = serde_json::from_str(&result.ok()?).ok()?;
     let order = answer.order.filter(|_| answer.found)?;
@@ -174,6 +178,7 @@ pub fn looked_up(result: Result<String, VenueError>) -> Option<Found> {
         status,
         filled: order.filled,
         attached: answer.attached,
+        stop_client_id: answer.stop_client_id,
     })
 }
 
