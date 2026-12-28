@@ -1038,7 +1038,14 @@ entries } }` names every entry the trader can cancel (working rows and
   together) and scopes it to the order. Where the venue sends the bracket as
   separate orders after the fill, or where atomicity or scope is not known,
   the host passes no `attachedStop`, and a flat order with no planned stop
-  refuses `noStop`. TEAL-478 measured each venue on mainnet: the per-venue
+  refuses `noStop`. An `attachedStop` at or past the reference price on the
+  wrong side refuses `ownStopWrongSide` (TEAL-1281), where a planned stop
+  there refuses `noStop`; a
+  trigger ahead of the market is judged where its order fills, so a stop
+  between the market and a stop entry stays valid, attached or planned
+  (`plannedAtFill`). An order that fills only at or past its own stop refuses
+  `ownStopWrongSide` too, with or without an open position. That reason has no
+  auto stop loss wording: waiting for auto stop loss's stop never clears it. TEAL-478 measured each venue on mainnet: the per-venue
   matrix (atomic and order-scoped) is
   `docs/plans/callers/teal-478-attached-stop-scope.md`. Only Hyperliquid was
   measured through a partial fill and a position flatten; the resting remainder

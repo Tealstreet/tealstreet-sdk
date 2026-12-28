@@ -366,7 +366,10 @@ export const genLegs = (rng: Rng, scene: Scene, side: OrderSide, reference: numb
       price,
       nativeSize: rng.chance(0.03) ? rng.pick([0, NaN]) : lots(rng, scene, 80),
       marketFilled: market,
-      ...(rng.chance(0.12) ? { trigger: price } : {}),
+      ...(rng.chance(0.12)
+        ? // some ahead of the market, past a plan or stop on its wrong side (TEAL-1281)
+          { trigger: rng.chance(0.4) ? priceAt(scene, reference, rng.range(1, 6), -lossSign(positionSide)) : price }
+        : {}),
     };
   });
 };
@@ -389,7 +392,15 @@ export const genCandidate = (rng: Rng, book: BookSpec): EnforcedRiskCandidate =>
       ? { positionSide: rng.chance(0.8) ? positionSide : rng.pick([PositionSide.Long, PositionSide.Short]) }
       : {}),
     ...(rng.chance(0.3)
-      ? { attachedStop: priceAt(scene, scene.center, rng.range(0.5, 10), lossSign(positionSide)) }
+      ? {
+          // some at the market or on its wrong side (TEAL-1281)
+          attachedStop: priceAt(
+            scene,
+            scene.center,
+            rng.chance(0.15) ? rng.range(-3, 0) : rng.range(0.5, 10),
+            lossSign(positionSide),
+          ),
+        }
       : {}),
   };
 };
@@ -430,7 +441,8 @@ const tidy = (rng: Rng, scene: Scene, spec: BookSpec): BookSpec => {
       );
     }
   }
-  const planned = (side: PositionSide) => priceAt(scene, scene.center, rng.range(0.5, 4), lossSign(side));
+  const planned = (side: PositionSide) =>
+    priceAt(scene, scene.center, rng.chance(0.15) ? rng.range(-3, 0) : rng.range(0.5, 4), lossSign(side));
   const plannedStops =
     spec.positions.length === 0 && rng.chance(0.8)
       ? { long: planned(PositionSide.Long), short: planned(PositionSide.Short) }
