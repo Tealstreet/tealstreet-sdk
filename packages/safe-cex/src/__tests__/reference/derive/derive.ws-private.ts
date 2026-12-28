@@ -92,7 +92,7 @@ export class DerivePrivateWebSocket extends BaseWebSocket<DeriveExchange> {
       const name = channel.slice(prefix.length);
       if (name === 'orders') this.parent.account.onOrders(data as DeriveWireOrder[]);
       else if (name === 'trades') this.parent.account.onTrades(data as DeriveWireTrade[]);
-      else if (name === 'balances') void this.parent.account.snapshot();
+      else if (name === 'balances') this.parent.account.onPositionsChanged();
     } catch (error) {
       this.parent.emitAndLogError(String(error));
     }

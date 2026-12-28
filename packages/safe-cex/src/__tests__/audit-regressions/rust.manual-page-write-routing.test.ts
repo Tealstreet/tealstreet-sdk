@@ -56,6 +56,7 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
     httpChunk: idle,
     httpEnd: idle,
     httpFailed: idle,
+    httpCommandOwner: () => undefined,
     timer: idle,
     command: (json: string) => {
       const command = JSON.parse(json) as { op: string; command?: number };
@@ -301,6 +302,112 @@ describe('manual page writes never fall back to the hosted RPC', () => {
       expect.objectContaining({ symbol: 'BTCUSDT', leverage: 5 }),
     ]);
     expect(mirror.calls).toEqual(['fetchLeverageForSymbol']);
+  });
+
+  describe('while the account data is too old', () => {
+    const market = { symbol: 'BTCUSDT', type: OrderType.Market, side: OrderSide.Buy, amount: 1 };
+    const resting = { id: 'o-1', symbol: 'BTCUSDT', type: OrderType.Limit } as never;
+    const sent = (fake: Fake) =>
+      fake.commands.map(({ op }) => op).filter((op) => /^(place|cancel|amend|setLeverage)/.test(op));
+    const mirrored = async (read: () => number | undefined) => {
+      const fake = fakeEngine();
+      exchange = mirrorWith(fake).exchange;
+      await exchange.frameFedReady;
+      exchange.setAccountDataSource(read);
+      return { fake, exchange };
+    };
+
+    it.each<[string, (account: RustEngineExchange) => Promise<unknown>]>([
+      ['a market order', (account) => account.placeOrder(market)],
+      ['a batch with one market order', (account) => account.placeOrders([order, market])],
+      ['a stop', (account) => account.placeOrder({ ...order, type: OrderType.StopLoss, triggerPrice: 2 })],
+      ['a limit with a stop attached', (account) => account.placeOrder({ ...order, stopLoss: 1 })],
+      ['a limit that closes the position', (account) => account.placeOrder({ ...order, close: true })],
+      ['a limit without a price', (account) => account.placeOrder({ ...order, price: undefined })],
+      ['an edit', (account) => account.updateOrder({ order: resting, update: { amount: 2 } } as never)],
+      ['closing every position', (account) => account.nukePositions()],
+      ['a leverage change', (account) => account.setLeverage('BTCUSDT', 5)],
+    ])('refuses %s as not sent', async (_, act) => {
+      const { fake, exchange: account } = await mirrored(() => undefined);
+      await expect(act(account)).rejects.toMatchObject({
+        outcome: 'notSent',
+        message: expect.stringContaining('may be old'),
+      });
+      expect(sent(fake)).toEqual([]);
+    });
+
+    it('still sends a cancel, and a plain limit whose price and size were given', async () => {
+      const { fake, exchange: account } = await mirrored(() => undefined);
+      await account.cancelOrders([resting]);
+      await account.cancelSymbolOrders('BTCUSDT');
+      await account.placeOrder({ ...order, reduceOnly: true, stopLoss: undefined });
+      expect(sent(fake)).toEqual(['cancelOrders', 'cancelSymbolOrders', 'placeOrders']);
+    });
+
+    it('sends what completes a write already begun, and nothing else', async () => {
+      const { fake, exchange: account } = await mirrored(() => undefined);
+      const stop = { ...order, type: OrderType.StopLoss, triggerPrice: 2, reduceOnly: true };
+      const completing = account.finishWrite(() => account.placeOrder(stop));
+      const another = expect(account.placeOrder(market)).rejects.toMatchObject({ outcome: 'notSent' });
+      await completing;
+      await another;
+      expect(sent(fake)).toEqual(['placeOrders']);
+    });
+
+    it('sets every leverage once it has begun', async () => {
+      let begun = false;
+      const { fake, exchange: account } = await mirrored(() => (begun ? undefined : 1));
+      const { loaded } = account.store;
+      vi.spyOn(account.store, 'loaded', 'get').mockReturnValue({ ...loaded, positionsComplete: true });
+      vi.spyOn(account, 'fetchPositions').mockImplementation(async () => {
+        begun = true;
+        return [{ symbol: 'BTCUSDT' }, { symbol: 'ETHUSDT' }] as never;
+      });
+      await account.setAllLeverage(5);
+      expect(sent(fake)).toEqual(['setLeverage', 'setLeverage']);
+    });
+
+    it('sends everything while the data is current', async () => {
+      const { fake, exchange: account } = await mirrored(() => 1);
+      await account.placeOrder(market);
+      expect(sent(fake)).toEqual(['placeOrders']);
+    });
+
+    it('refuses a market order that waited across a gap, even on fresh data', async () => {
+      let data: number | undefined = 1;
+      const { fake, exchange: account } = await mirrored(() => data);
+      // Until its first snapshot, a cancel or an edit waits for the page's orders, and any order for its markets.
+      const placed = account.placeOrder(market);
+      data = 2;
+      await expect(placed).rejects.toMatchObject({ outcome: 'notSent' });
+      expect(sent(fake)).toEqual([]);
+    });
+  });
+
+  it('has the engine host ask about the account data before each send, and not of an answer', async () => {
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    let data = 1;
+    exchange.setAccountDataSource(() => data);
+    const { host } = exchange as unknown as { host: { command: (...args: unknown[]) => Promise<unknown> } };
+    const command = vi.spyOn(host, 'command').mockResolvedValue(['placed-1']);
+    const resting = { id: 'o-1', symbol: 'BTCUSDT', type: OrderType.Limit } as never;
+    await exchange.placeOrder({ ...order, type: OrderType.Market });
+    await exchange.updateOrder({ order: resting, update: { amount: 2 } } as never);
+    await exchange.placeOrder(order);
+    await exchange.cancelOrders([resting]);
+    const [market, edit, limit, cancel] = command.mock.calls
+      .filter(([sent]) => /^(place|amend|cancel)/.test((sent as { op: string }).op))
+      .map(([, options]) => options as { assertCurrent?(): void; beforeSend?(): void });
+    // `assertCurrent` is asked of answers too: old data must never cost one.
+    for (const options of [market, edit, limit, cancel]) expect(options.assertCurrent).toBeUndefined();
+    expect([limit.beforeSend, cancel.beforeSend]).toEqual([undefined, undefined]);
+    market.beforeSend!();
+    edit.beforeSend!();
+    data = 2;
+    expect(() => market.beforeSend!()).toThrow('may be old');
+    expect(() => edit.beforeSend!()).toThrow('may be old');
   });
 
   it('times out locally and never sends after late readiness', async () => {

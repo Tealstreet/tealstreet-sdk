@@ -45,6 +45,28 @@ Position population proof and the venue rejection audit are documented in
 [`POSITION_COMPLETENESS.md`](POSITION_COMPLETENESS.md). Consumers must require
 `loaded.positionsComplete` before interpreting an empty table as flat.
 
+`positionsCompleteExcept`, beside `loaded` (section 39 `POSITIONS_COMPLETE_EXCEPT`, sent after
+STATUS), names the only symbols a list that is otherwise whole can't show: positions on markets
+the SDK doesn't list, by the symbol or id they would be listed under (TEAL-1258).
+`positionsComplete` stays unset beside it, so a reader that knows only that flag proves nothing,
+as before.
+
+- A listed symbol with no row is flat when the list is current (`positionsStale` clear) and either
+  `positionsComplete` is set, or the names are present and neither its symbol nor its market id is
+  among them (`Store::positions_complete_for`). A named symbol, and any symbol the SDK doesn't
+  list, proves nothing.
+- Absent beside an unset `positionsComplete` means nothing is proven: a row nobody could read well
+  enough to name, a row of a listed market that couldn't be read, a read that didn't hold, more
+  than 64 names, or an older source.
+- A venue passes what it couldn't show to `reconcile_positions_except`: the symbol or id the store
+  would list the market under, only where its own market lookup found nothing, and `""` for any
+  other row it couldn't map (`RowAdmission::reject_in` keeps both). It answers `readPositions` after
+  such a list with `FreshPositions::unmapped`; `failed` would take the names away again.
+- A market listed later ends the exception until the next list, since its row can be shown now. A
+  list whose read was sent before the listing can't name anything either: the store refuses the
+  names, so its list is plainly incomplete. OKX and GRVT then list again themselves
+  (`Store::positions_outlisted`); the others poll.
+
 `loaded.ordersStale` (STATUS loaded bit 6) means a socket that carries account
 orders closed or reopened, and the account has not been listed whole since.
 `loaded.orders` stays true and the last rows stay visible, so reads and cancels
@@ -537,6 +559,39 @@ buffered continuations, suppresses recovery on missing lists, and emits ordered
 `Notice::AccountAuth` context to the host. Public/unsigned/trading requests remain
 untagged; generic HTTP or business success is not credential evidence.
 
+
+## Orders decided after the placement answer (TEAL-1172)
+
+Some venues answer a placement before they accept or refuse the order. Such a venue
+reports each decision from its account stream: `Cx::order_accepted` emits an Info
+`order.accepted` event and `Cx::order_rejected` the Error `order.rejected`, both with
+`fields.orderId` (the id the placement returned), the latter also with `orderType`, and with
+`filled` when part of the order had executed. A row that is still undecided emits neither, and
+an order's acceptance is reported once. `Cx::order_stream_live` emits `orders.stream_live` when
+the account's order stream has subscribed. Emission does not depend on any host option.
+
+A host that sets `ExchangeOptions.confirmPlacements` has `RustEngineExchange` hold the
+placement's result for those decisions (`placementConfirmation.ts`), up to 5 seconds. It
+first waits up to 3 seconds for `orders.stream_live`, because a decision made before the
+stream subscribes is never sent again; the order is sent either way. A refusal overrides an
+earlier acceptance unless part of the order filled, and the list gives how long an unfilled
+order must stay accepted on venues that show an order as open and then cancel it.
+
+It applies only to venues in that file's list: Paradex, ApeX, KuCoin, MEXC, BloFin and
+Lighter. Add one only when its stream is known to decide every order: elsewhere a good
+placement would read as unknown.
+
+| Venue   | Undecided     | Refused                                                                                 |
+| ------- | ------------- | --------------------------------------------------------------------------------------- |
+| Paradex | `NEW`         | `CLOSED` with a reason                                                                  |
+| ApeX    | `PENDING`     | `CANCELED` with a reason                                                                |
+| KuCoin  | no event      | the order's first event is an unfilled `canceled`, which gives no reason                 |
+| MEXC    | state 1       | `errorCode` on an unfilled cancel, a few ms after the order showed as open              |
+| BloFin  | no row        | an unfilled `canceled` within 5 s of `live`: reduce-only, or a source other than the user |
+| Lighter | `in-progress` | a `canceled-*` refusal status on a grouped leg; other placements are proven by the venue |
+
+Paradex, ApeX, BloFin, KuCoin and MEXC were checked live. Lighter follows its documented
+rows and earlier captures.
 
 ## Expected order refusal causes (TEAL-208)
 

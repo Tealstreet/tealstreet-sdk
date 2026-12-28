@@ -1106,6 +1106,7 @@ fn a_hedged_long_ends_without_its_short() {
         &max_loss,
         Some(100.0),
         false,
+        "USD",
     );
     trade.frame(vec![long(0.1), short.clone()], trade_stop(59_000.0));
     trade.scene.positions_complete = true;
@@ -1114,7 +1115,7 @@ fn a_hedged_long_ends_without_its_short() {
     let left = trade
         .scene
         .state
-        .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false);
+        .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false, None);
     assert_eq!((left.long, left.short), (None, Some(100.0)));
 }
 
@@ -1352,11 +1353,12 @@ fn a_short_missing_from_an_out_of_date_list_ends_only_once_it_is_current() {
         &max_loss,
         Some(100.0),
         false,
+        "USD",
     );
     let of_short = |trade: &Trade| {
         let state = &trade.scene.state;
         state
-            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false, None)
             .short
     };
     trade.frame(vec![long(0.1), short], trade_stop(59_000.0));

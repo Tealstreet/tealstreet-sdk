@@ -467,7 +467,8 @@ pub struct BybitLinear {
     wallet_values: Option<HashMap<String, f64>>,
     orders_loaded: HashSet<Category>,
     positions_loaded: HashSet<Category>,
-    positions_clean: HashSet<Category>,
+    /// Each category whose last list was whole, with the symbols it could not show.
+    positions_clean: HashMap<Category, Vec<String>>,
     variant: Variant,
     paths: Paths,
     config_error: Option<String>,
@@ -746,7 +747,7 @@ impl BybitLinear {
             wallet_values: None,
             orders_loaded: HashSet::new(),
             positions_loaded: HashSet::new(),
-            positions_clean: HashSet::new(),
+            positions_clean: HashMap::new(),
             variant: options.variant,
             paths,
             config_error,
@@ -3715,6 +3716,8 @@ impl Venue for BybitLinear {
                 || self.variant.is_paper()
             {
                 safe_cex_engine::PositionHistory::Unsupported
+            } else if self.variant == Variant::Linear {
+                safe_cex_engine::PositionHistory::BybitLifecycles
             } else {
                 safe_cex_engine::PositionHistory::Bybit
             },

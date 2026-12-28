@@ -43,6 +43,7 @@ export const SECTION: {
   REQUEST_STATS: 35;
   ORDERS_READ_TOKEN: 36;
   OPTION_TICKERS: 37;
+  POSITIONS_COMPLETE_EXCEPT: 39;
 };
 export const NONE: number;
 export const TICKER_FIELDS: readonly [
@@ -354,6 +355,8 @@ export class Frame {
   managedOrders(state?: NativeSectionState): Readonly<Record<string, ManagedOrderOwnership>> | undefined;
   requestStats(): StoreData['requestStats'] | undefined;
   status(): Status | undefined;
+  /** The venue's names for the only symbols a STATUS without POSITIONS_COMPLETE misses; undefined proves nothing. */
+  positionsCompleteExcept(): string[] | undefined;
   capabilities(): EngineCapabilities | undefined;
   settings(): SettingTable | undefined;
   fills(): FillRows | undefined;

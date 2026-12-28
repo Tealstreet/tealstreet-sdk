@@ -632,6 +632,7 @@ fn rows_on_hidden_or_unlisted_markets_are_skipped_and_the_snapshot_commits() {
         );
         assert_eq!(e.store().positions().len(), 1);
         assert_eq!(e.store().positions()[0].symbol, SYMBOL);
+        assert_eq!(e.store().positions_complete_except().join(","), symbol);
         assert_eq!(e.store().orders().len(), 1);
         assert_eq!(e.store().orders()[0].id, "123");
         assert_eq!(e.store().balance().total, 1005.0);
@@ -1700,4 +1701,13 @@ fn a_repair_that_only_waits_leaves_a_causal_ask_answered() {
     reply(&mut e, &read, 200, &rows);
     assert!(e.store().order("124").is_some());
     assert!(covered(&mut e));
+}
+
+/// TEAL-1258: the list says which symbol it misses, and that nothing else is missing.
+#[test]
+fn an_unreadable_row_of_a_listed_market_leaves_the_list_plainly_incomplete() {
+    let positions = POSITIONS.replace("\"netQuantity\":\"5\"", "\"netQuantity\":\"bad\"");
+    let (e, _, _, _) = ready_catalogue(MARKETS, &positions, "[]");
+    assert!(e.store().loaded().positions && !e.store().positions_complete());
+    assert_eq!(e.store().positions_complete_except().join(","), "");
 }

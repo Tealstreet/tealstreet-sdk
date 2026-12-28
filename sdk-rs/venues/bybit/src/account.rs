@@ -11,9 +11,9 @@ use safe_cex_engine::coverage::{RowAdmission, RowRepeat, RowReports, row_skipped
 use safe_cex_engine::execution::{Arithmetic, CumulativePrice, Cursor, Rejection, Report};
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
-    Balance, CoinBalance, MarginType, OptionGreeks, Order, OrderExtra, OrderSide, OrderStatus,
-    OrderType, Position, PositionGreeks, PositionMode, PositionSide, RejectReason, StopScope,
-    StopTriggerType, TimeInForce,
+    Balance, CoinBalance, CurrencyBalance, MarginType, OptionGreeks, Order, OrderExtra, OrderSide,
+    OrderStatus, OrderType, Position, PositionGreeks, PositionMode, PositionSide, RejectReason,
+    StopScope, StopTriggerType, TimeInForce,
 };
 use safe_cex_engine::store::MarketSetting;
 use safe_cex_engine::text::JoinWith;
@@ -279,6 +279,74 @@ pub struct Wallet {
     available_from_coins: Option<f64>,
 }
 
+/// What the wallet says of one coin a Spot order can spend. `None` is what Bybit did not send.
+struct SpotCoin {
+    currency: String,
+    total: Option<f64>,
+    /// The wallet less what resting Spot orders lock.
+    unlocked: Option<f64>,
+    /// `unlocked` less the margin in use and the bonus: Bybit's rule for isolated margin.
+    isolated: Option<f64>,
+    usd_price: Option<f64>,
+    backs_margin: bool,
+}
+
+impl SpotCoin {
+    fn all(account: &WalletAccount<'_>) -> Vec<Self> {
+        account
+            .coin
+            .iter()
+            .filter_map(|coin| {
+                let total = finite(float_of(&coin.wallet_balance));
+                let unlocked = finite(float_of(&coin.wallet_balance) - float_of(&coin.locked));
+                let margin = float_of(&coin.total_position_im) + float_of(&coin.total_order_im);
+                Some(Self {
+                    currency: present(&coin.coin)?.to_owned(),
+                    total,
+                    unlocked,
+                    isolated: unlocked
+                        .and_then(|free| finite(free - margin - float_of(&coin.bonus))),
+                    usd_price: finite(float_of(&coin.usd_value) / float_of(&coin.equity)),
+                    backs_margin: coin.margin_collateral != Some(false)
+                        && coin.collateral_switch != Some(false),
+                })
+            })
+            .collect()
+    }
+
+    /// Cross margin in use can also hold a coin back: the lower of what is unlocked and the
+    /// account's available balance in this coin, as Bybit's wallet docs say.
+    fn free(&self, wallet: &Wallet, margin: MarginType) -> Option<f64> {
+        let unlocked = self.unlocked?;
+        let free = if unlocked <= 0.0 {
+            0.0
+        } else if margin == MarginType::Isolated {
+            self.isolated?
+        } else if wallet.initial_margin == Some(0.0) || !self.backs_margin {
+            unlocked
+        } else {
+            let price = self.usd_price.filter(|price| *price > 0.0)?;
+            unlocked.min(wallet.available? / price)
+        };
+        Some(free.max(0.0))
+    }
+
+    /// NaN is a figure Bybit did not send; hosts read it as unknown, never as nothing held.
+    fn balance(&self, wallet: &Wallet, margin: MarginType) -> CurrencyBalance {
+        let total = self.total.unwrap_or(f64::NAN);
+        let free = self.free(wallet, margin).unwrap_or(f64::NAN);
+        CurrencyBalance {
+            currency: self.currency.clone(),
+            balance: Balance {
+                total,
+                free,
+                used: total - free,
+                upnl: 0.0,
+            },
+        }
+    }
+}
+
 struct HyroSnapshot {
     revision: u32,
     /// The positions read of this snapshot.
@@ -338,6 +406,8 @@ pub struct AccountState {
     wallet_epoch: u32,
     /// Per-coin holdings; `None` until a wallet read or push is accepted.
     coins: Option<Vec<CoinBalance>>,
+    /// Spot only: `None` until a whole wallet read lands, since a push may omit coins.
+    spot_coins: Option<Vec<SpotCoin>>,
     pub authed: bool,
     /// Code-less private auth refusals since the last accepted auth.
     auth_refusals: u8,
@@ -1989,7 +2059,7 @@ impl BybitLinear {
         );
         // An overtaken snapshot may still publish rows, but never proves absence.
         cx.store
-            .reconcile_positions(snapshot.unlisted.is_empty() && !moved);
+            .reconcile_positions_except(!moved, &snapshot.unlisted);
         cx.store.set_hedged(false);
         self.account.wallet = snapshot.wallet;
         self.account.coins = Some(snapshot.coins);
@@ -2788,7 +2858,8 @@ impl BybitLinear {
                         return;
                     }
                     // A read sent before this push may land after it: drop it, the next tick reads again.
-                    if !self.variant.is_hyro() && self.account.wallet_in_flight {
+                    let dropped_read = !self.variant.is_hyro() && self.account.wallet_in_flight;
+                    if dropped_read {
                         self.account.wallet_in_flight = false;
                         self.account.wallet_epoch = self.account.wallet_epoch.wrapping_add(1);
                     }
@@ -2803,6 +2874,19 @@ impl BybitLinear {
                         }
                     }
                     self.account.coins = Some(coins);
+                    if self.variant.is_spot() {
+                        if let Some(held) = &mut self.account.spot_coins {
+                            for coin in SpotCoin::all(account) {
+                                match held.iter_mut().find(|c| c.currency == coin.currency) {
+                                    Some(known) => *known = coin,
+                                    None => held.push(coin),
+                                }
+                            }
+                        } else if dropped_read {
+                            // Only a whole read says which coins are not held.
+                            self.fetch_wallet(cx);
+                        }
+                    }
                     self.commit_balance(cx);
                 } else if self.variant.is_hyro() {
                     self.fail_hyro(cx, "malformed private wallet event");
@@ -3309,6 +3393,11 @@ impl BybitLinear {
             self.wallet = self.account.wallet;
             if let Some(coins) = &self.account.coins {
                 cx.store.set_coin_balances(coins.clone());
+            }
+            if let (Some(coins), Some(wallet)) = (&self.account.spot_coins, &self.wallet) {
+                let margin = self.margin_type();
+                let rows = coins.iter().map(|coin| coin.balance(wallet, margin));
+                cx.store.set_currency_balances(rows.collect());
             }
         }
         if let Some(wallet) = self.wallet {
@@ -3836,11 +3925,16 @@ impl BybitLinear {
                         .and_then(|w| w.result)
                         .and_then(|r| r.list.into_iter().next())
                         .filter(|account| !self.variant.is_hyro() || valid_hyro_wallet(account))
-                        .map(|account| (Wallet::from_wire(&account), coin_balances(&account)))
+                        .map(|account| {
+                            // A classic account's contract wallet holds no Spot coins.
+                            let spot = (self.variant.is_spot() && !self.account.classic)
+                                .then(|| SpotCoin::all(&account));
+                            (Wallet::from_wire(&account), coin_balances(&account), spot)
+                        })
                         .ok_or_else(|| "Invalid or empty balance data received".to_owned())
                 });
                 match account {
-                    Ok((wallet, coins)) => {
+                    Ok((wallet, coins, spot)) => {
                         // TS keeps the venue's first account verbatim as `balance.info`.
                         self.balance_info = outcome_body
                             .and_then(raw_first_row)
@@ -3855,6 +3949,7 @@ impl BybitLinear {
                             self.account.wallet = Some(wallet);
                             self.mark_wallet(cx, Some(sent_at));
                             self.account.coins = Some(coins);
+                            self.account.spot_coins = spot;
                             self.commit_balance(cx);
                         }
                     }
@@ -4271,8 +4366,9 @@ impl BybitLinear {
             cx.store.set_position_greeks(greek_rows);
         }
         self.positions_loaded.insert(self.category);
-        if !join.rejected.any() && !frame_held && join.unlisted.is_empty() {
-            self.positions_clean.insert(self.category);
+        if !join.rejected.any() && !frame_held {
+            self.positions_clean
+                .insert(self.category, join.unlisted.clone());
         } else {
             self.positions_clean.remove(&self.category);
         }
@@ -4287,12 +4383,19 @@ impl BybitLinear {
                 .into_iter()
                 .map(Category::as_str)
                 .collect();
+            let categories = self.categories();
+            let missing: Vec<String> = categories
+                .iter()
+                .filter_map(|c| self.positions_clean.get(c))
+                .flatten()
+                .cloned()
+                .collect();
             cx.store.reconcile_positions_part(
                 !self.option_degraded
-                    && self
-                        .categories()
+                    && categories
                         .iter()
-                        .all(|c| self.positions_clean.contains(c)),
+                        .all(|c| self.positions_clean.contains_key(c)),
+                &missing,
                 self.category.as_str(),
                 &account,
             );

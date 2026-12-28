@@ -1366,6 +1366,7 @@ fn skipped_position_rows_keep_the_balance_updating() {
         reply_at(&mut e, NOW + 2., &request, 200, &body);
         assert_eq!(e.store().position("ETH").map(|p| p.contracts), eth, "{row}");
         assert!(!e.store().positions_complete(), "{row}");
+        assert_eq!(e.store().positions_complete_except().join(","), "");
         let balance = e.store().balance();
         assert_eq!(
             (balance.total, balance.free, balance.used),

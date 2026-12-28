@@ -311,8 +311,12 @@ fn reject_position(
         if stored { Level::Warn } else { Level::Error },
         format!("Aster skipped malformed position row {label}"),
     );
+    let missing = match cx.store.market(symbol) {
+        Some(_) => "",
+        None => symbol,
+    };
     for id in ids {
-        rows.reject(Some(id));
+        rows.reject_in(Some(id), missing);
     }
 }
 /// Logs a skipped position once per `key` until it maps again; polls would otherwise repeat it.
@@ -1185,19 +1189,20 @@ impl AsterDex {
                 self.account.last_positions = cx.now;
                 if valid && version == self.account.position_version {
                     let rejected = rows.rejected() != 0;
+                    let missing = rows.unproven().to_vec();
                     if !rejected {
                         self.account.skip_logged.clear();
                     }
                     // A skipped row cannot prove its leg flat; keep what the store knows.
                     let rows = rows.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     cx.store.set_positions(rows);
-                    cx.store.reconcile_positions(!rejected);
+                    cx.store.reconcile_positions_except(true, &missing);
                     for (symbol, setting) in settings {
                         cx.store.update_setting(&symbol, |s| *s = setting);
                     }
                     if rejected {
                         let error = VenueError::new("Aster positions: a row could not be mapped");
-                        self.account.fresh_positions.failed(cx, 0, read, &error);
+                        self.account.fresh_positions.unmapped(cx, 0, read, &error);
                     } else {
                         self.account.fresh_positions.committed(cx, 0, read, &[]);
                     }
@@ -1899,12 +1904,14 @@ impl AsterDex {
                 root.used = total - free;
             }
         }
-        if !multi {
+        // Only what changed: the first balance is the full read's, asked again below (TEAL-1133).
+        let unread = !cx.store.loaded().balance;
+        if !multi && !unread {
             root.upnl += delta;
             cx.store.set_balance(root);
         }
         self.commit_currencies(cx);
-        if multi && self.account.balance_timer.is_none() {
+        if (multi || unread) && self.account.balance_timer.is_none() {
             self.account.balance_timer = Some(cx.set_timer(1_000.0));
         }
         if self.account.positions_timer.is_none() {
@@ -1954,14 +1961,18 @@ impl AsterDex {
             .keys()
             .chain(self.account.known_assets.iter())
             .any(|a| a != "USDT");
-        if !multi && let Some((total, free)) = self.account.balances.get("USDT") {
+        let unread = !cx.store.loaded().balance;
+        if !multi
+            && !unread
+            && let Some((total, free)) = self.account.balances.get("USDT")
+        {
             let mut balance = cx.store.balance().clone();
             balance.total = *total;
             balance.free = *free;
             balance.used = total - free;
             cx.store.set_balance(balance);
         }
-        if multi && self.account.balance_timer.is_none() {
+        if (multi || unread) && self.account.balance_timer.is_none() {
             self.account.balance_timer = Some(cx.set_timer(1000.0));
         }
     }
