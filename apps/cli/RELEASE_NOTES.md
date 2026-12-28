@@ -16,6 +16,19 @@ above the new bullet points before running `yarn release`.
   order that is too big for your max loss is sized down or refused, and the CLI
   says why. Closing orders always go through. `risk status` shows the settings
   the CLI applies.
+- **New: spike rules in the CLI.** They place orders on their own when a price
+  moves by a set amount within a set time, as in the web app, and run while the
+  interactive CLI or the web app is open. `spike list`, `add`, `edit`, `arm`,
+  `disarm` and `remove` manage them. New and changed rules stay off until you
+  turn them on. A rule that opens a position needs Auto SL on. On an exchange
+  that cannot confirm order fills, a rule can have only one action.
+- **A spike rule checks the Fat Finger Protection limit again just before its
+  opening order goes out.** If the price has stopped updating by then, a market
+  order is not sent and the CLI says so.
+- **A stop loss on the wrong side of the entry price is refused with Auto SL on
+  too,** because it would not protect the trade. A stop between the market and
+  a trigger order's own trigger price is now accepted, where the exchange can
+  attach a stop to that order.
 - **After a lost connection, an order that may have filled still counts toward
   your max loss** until your orders and your positions have been read again.
 - **Symbols work as in the web app.** `btc`, `BTC/USDT` and `BYBIT:BTCUSDT.P`
@@ -34,6 +47,9 @@ above the new bullet points before running `yarn release`.
 - **Binance Spot: moving one side of a linked take profit and stop loss is
   refused,** because Binance would cancel both.
 - **Spot: a reduce-only buy is refused,** since there is no position to reduce.
+- **Spot: `stop buy` with a size is now an ordinary buy.** It follows the same
+  checks as `buy`, including `fatfinger` and `budget`. Without a size it is
+  refused and asks for one. `trail` is refused if it would buy.
 - **Derive: `close all` no longer says a position may still be open after
   everything has closed.**
 - **MEXC: closing orders and stops sized in dollars are rounded down to whole
