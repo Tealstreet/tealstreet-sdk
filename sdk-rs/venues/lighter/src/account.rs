@@ -232,6 +232,14 @@ impl Status<'_> {
     fn valid(&self) -> bool {
         self.code.as_ref().is_none_or(|c| c.0 == "200") && self.success != Some(false)
     }
+
+    /// Lighter's own refusal number.
+    fn number(&self) -> Option<u32> {
+        self.code
+            .as_ref()
+            .and_then(|c| c.0.parse().ok())
+            .filter(|code| *code != 200)
+    }
 }
 #[derive(Deserialize)]
 struct AccountWire<'a> {
@@ -2514,11 +2522,8 @@ impl Lighter {
                     }
                 } else {
                     self.trade_account_ready(cx, serial, false);
-                    cx.notice(
-                        Level::Warn,
-                        code::SNAPSHOT_DISCARDED,
-                        "Lighter account snapshot failed; preserving account state",
-                    );
+                    let code = status.as_ref().and_then(Status::number);
+                    snapshot_discarded(cx, response.status, code, ok, "account", "account state");
                     let error = snapshot_read_error(&response, ok);
                     let read = serial as u32;
                     self.account.fresh_positions.failed(cx, 0, read, &error);
@@ -2599,11 +2604,8 @@ impl Lighter {
                 } else {
                     self.account.batch = None;
                     self.orders_settled(cx);
-                    cx.notice(
-                        Level::Warn,
-                        code::SNAPSHOT_DISCARDED,
-                        "Lighter order snapshot failed; preserving all orders",
-                    );
+                    let code = status.as_ref().and_then(Status::number);
+                    snapshot_discarded(cx, response.status, code, ok, "order", "all orders");
                 }
             }
         }
@@ -3149,6 +3151,33 @@ impl Lighter {
             Some(sign::AuthPlacement::Header),
         );
     }
+}
+
+/// Lighter answered a snapshot read with nothing usable: say its HTTP status and why.
+fn snapshot_discarded(
+    cx: &mut Cx<'_, Pending>,
+    status: u16,
+    venue_code: Option<u32>,
+    ok: bool,
+    read: &'static str,
+    kept: &'static str,
+) {
+    let reason = match status {
+        405 | 429 => "rate limited",
+        200..300 if ok => "unreadable rows",
+        200..300 => "refused in the answer",
+        _ => "HTTP error",
+    };
+    let mut fields = vec![("reason", reason.into()), ("status", status.into())];
+    if let Some(code) = venue_code {
+        fields.push(("venue_code", code.into()));
+    }
+    cx.event(
+        Level::Warn,
+        code::SNAPSHOT_DISCARDED,
+        format!("Lighter {read} snapshot failed ({reason}, HTTP {status}); preserving {kept}"),
+        fields,
+    );
 }
 
 /// The reply's own error for a positions read that cannot answer.

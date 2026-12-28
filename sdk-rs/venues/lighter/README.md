@@ -26,7 +26,10 @@ those staged unknown indexes from its placed ids.
 
 Protective edits use a genuine MARK receipt no older than five seconds. Missing
 or stale proof triggers one unsigned target-market orderBookDetails read under
-the initiating owner, bounded to 20 seconds with no retry. Only an accepted target
+the initiating owner, bounded to 20 seconds. Nothing has been sent yet, so a failed
+read is made up to three times, at least a second apart, and never starts again more
+than four seconds after the first; a rate-limited one is not repeated. Each failure
+logs its reason and HTTP status. Only an accepted target
 market MARK row grants proof; Last, Index, frame arrival and delayed envelope
 completion cannot renew it. Every final send, including replacement, nonce
 retry and put-back, retains the same pure veto with no I/O inside it.
@@ -36,7 +39,8 @@ The reference read consumes `order_book_details` with a native `market_id` and
 See the official [OrderBookStats](https://github.com/elliottech/lighter-python/blob/5cf8b4812a270152f430791440482b21f433f2b5/lighter/models/order_book_stats.py)
 and [PerpsOrderBookDetail](https://github.com/elliottech/lighter-python/blob/5cf8b4812a270152f430791440482b21f433f2b5/lighter/models/perps_order_book_detail.py) models.
 An unavailable/failed/invalid/delayed public reference refuses before any write
-with `PROTECTIVE_AMEND_REFUSED`, `InvalidInput`, `NotSent` and refresh guidance.
+with `PROTECTIVE_AMEND_REFUSED`, `InvalidInput`, `NotSent`, the last read's reason
+and refresh guidance.
 The shared warning contract applies only with no write effects; post-cancel
 loss or uncertainty remains unchanged.
 

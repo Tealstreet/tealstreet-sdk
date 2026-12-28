@@ -1049,6 +1049,9 @@ impl Venue for Lighter {
     fn display_name(&self) -> Option<&str> {
         Some("Lighter")
     }
+    fn http_pacing(&self) -> &[safe_cex_engine::request_context::Pacing] {
+        &trading::PRICE_READ_PACING
+    }
     // lighter.exchange.ts:2540-2549 exempts market orders: Lighter accepts them below minimums.
     fn order_minimum(
         &self,

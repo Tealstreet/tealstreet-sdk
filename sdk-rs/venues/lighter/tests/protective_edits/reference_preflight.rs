@@ -144,6 +144,219 @@ fn native_order_book_details_mark_can_admit_a_protective_edit() {
     assert_eq!(tx(&write)["Index"], 42);
 }
 
+fn offline(e: &mut Engine<Lighter>, now: f64, r: &HttpRequest) {
+    e.handle(
+        now,
+        Event::HttpFailed {
+            request: r.id,
+            error: "offline",
+        },
+    );
+}
+
+fn unusable(scenario: &str) -> &'static str {
+    match scenario {
+        "legacy-stats" => {
+            r#"{"code":200,"order_book_stats":[{"symbol":"ETH","last_trade_price":100,"daily_trades_count":1,"daily_base_token_volume":2,"daily_quote_token_volume":200,"daily_price_change":0}]}"#
+        }
+        "missing" => r#"{"code":200,"order_book_details":[]}"#,
+        "failed" => r#"{"code":500,"order_book_details":[]}"#,
+        "invalid" => r#"{"code":200,"order_book_details":[{"market_id":1,"mark_price":"0"}]}"#,
+        _ => unreachable!(),
+    }
+}
+
+/// The price-read failures logged in `out`, and the refusal text when the edit ended.
+fn price_read_log(out: &[Action]) -> (Vec<String>, Option<String>) {
+    let logged = out
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(event))
+                if event.message.starts_with("Lighter mark price read failed") =>
+            {
+                assert_eq!(event.level, safe_cex_engine::Level::Warn);
+                Some(format!("{} {:?}", event.message, event.fields))
+            }
+            _ => None,
+        })
+        .collect();
+    let refusal = out.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed { command: 8, error }) => Some(error.message.clone()),
+        _ => None,
+    });
+    (logged, refusal)
+}
+
+/// Prepare the next managed request and ask to send it at `now`.
+fn claim(e: &mut Engine<Lighter>, now: f64) -> safe_cex_engine::request_context::Claim {
+    use safe_cex_engine::request_context::{HttpAction, Prepared};
+    e.prepare_dispatch(now);
+    let prep = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                HttpAction::Prepare { preparation, .. } => Some(preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("a second read");
+    e.http_prepared(
+        now,
+        prep,
+        Prepared {
+            id: prep.attempt().request.0,
+            expires_at: None,
+        },
+    );
+    let permit = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                HttpAction::Bind { permit, .. } => Some(permit),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    e.claim_http(now, permit).unwrap()
+}
+
+#[test]
+fn a_failed_price_read_is_made_again_and_the_edit_goes_out_once() {
+    for scenario in ["transport", "http", "missing", "failed", "invalid"] {
+        let (mut e, _) = page(false, false);
+        edit(&mut e, NOW, false);
+        let first = read(&mut e, NOW);
+        match scenario {
+            "transport" => offline(&mut e, NOW, &first),
+            "http" => reply(&mut e, &first, 503, "busy"),
+            _ => reply(&mut e, &first, 200, unusable(scenario)),
+        }
+        // `read` allows exactly one request: nothing is written before a good price.
+        let second = read(&mut e, NOW + 1_000.);
+        assert_ne!(first.id, second.id);
+        reply_at(&mut e, NOW + 1_000., &first, 200, MARK);
+        assert!(
+            safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 1_000.).is_empty(),
+            "{scenario}: an answer to the first read decides nothing now"
+        );
+        reply_at(&mut e, NOW + 1_000., &second, 200, MARK);
+        let nonce = request(&mut e, NOW + 1_000., "nextNonce");
+        reply_at(
+            &mut e,
+            NOW + 1_000.,
+            &nonce,
+            200,
+            r#"{"code":200,"nonce":10}"#,
+        );
+        let write = request(&mut e, NOW + 1_000., "sendTx");
+        assert_eq!(tx(&write)["TriggerPrice"], 8500);
+        ack(&mut e, &write, NOW + 1_000.);
+        let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 1_000.);
+        assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{out:?}");
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 8, .. }))),
+            "{scenario}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn the_second_price_read_waits_a_second() {
+    let (mut e, _) = page(false, false);
+    edit(&mut e, NOW, false);
+    let first = read(&mut e, NOW);
+    reply(&mut e, &first, 503, "busy");
+    match claim(&mut e, NOW + 10.) {
+        safe_cex_engine::request_context::Claim::WaitUntil(at) => {
+            assert_eq!(at, NOW + 1_000.);
+        }
+        claim => panic!("sent at once: {claim:?}"),
+    }
+}
+
+#[test]
+fn a_rate_limited_or_slow_price_read_is_not_repeated() {
+    for (at, status, body, said) in [
+        (NOW, 429, "", "the price read was refused, HTTP 429"),
+        (NOW, 405, "", "the price read was refused, HTTP 405"),
+        (
+            NOW,
+            200,
+            r#"{"code":23000,"message":"slow down"}"#,
+            "the price read was refused, HTTP 200",
+        ),
+        (
+            NOW + 4_001.,
+            503,
+            "busy",
+            "the price read was refused, HTTP 503",
+        ),
+    ] {
+        let (mut e, _) = page(false, false);
+        edit(&mut e, NOW, false);
+        let r = read(&mut e, NOW);
+        reply_at(&mut e, at, &r, status, body);
+        let out = safe_cex_engine::test_support::prepared_actions(&mut e, at);
+        assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{out:?}");
+        let (logged, refusal) = price_read_log(&out);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains(said), "{logged:?}");
+        assert_eq!(
+            refusal.as_deref(),
+            Some(
+                format!("Lighter stop not changed: reference stale ({said}). Refresh and check your open orders before editing it.")
+                    .as_str()
+            )
+        );
+    }
+}
+
+#[test]
+fn each_failed_price_read_logs_its_reason_status_and_attempt() {
+    let (mut e, _) = page(false, false);
+    edit(&mut e, NOW, false);
+    let r = read(&mut e, NOW);
+    reply(&mut e, &r, 503, r#"{"code":21500,"message":"busy"}"#);
+    let mut out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 1_000.);
+    let next = |out: &[Action]| {
+        out.iter()
+            .find_map(|a| match a {
+                Action::Http(r) => Some(r.clone()),
+                _ => None,
+            })
+            .expect("another read")
+    };
+    let r = next(&out);
+    offline(&mut e, NOW + 1_000., &r);
+    out.extend(safe_cex_engine::test_support::prepared_actions(
+        &mut e,
+        NOW + 2_000.,
+    ));
+    let r = next(&out[out.len() - 1..]);
+    reply_at(&mut e, NOW + 2_000., &r, 200, unusable("missing"));
+    out.extend(safe_cex_engine::test_support::prepared_actions(
+        &mut e,
+        NOW + 2_000.,
+    ));
+    let (logged, refusal) = price_read_log(&out);
+    assert_eq!(logged.len(), 3, "{logged:?}");
+    for (line, parts) in logged.iter().zip([
+        ["refused, HTTP 503", "21500", "attempt"],
+        ["offline", "reason", "attempt"],
+        ["no mark price in the answer, HTTP 200", "status", "attempt"],
+    ]) {
+        assert!(parts.iter().all(|part| line.contains(part)), "{line}");
+        assert!(!line.contains("busy"), "{line}");
+    }
+    assert!(
+        refusal.is_some_and(|text| text.contains("no mark price in the answer, HTTP 200")),
+        "{out:?}"
+    );
+}
+
 #[test]
 fn rejected_public_marks_are_terminal_typed_no_effect_refusals() {
     for robinhood in [false, true] {
@@ -158,15 +371,25 @@ fn rejected_public_marks_are_terminal_typed_no_effect_refusals() {
             let (mut engine, _) = page(robinhood, false);
             let unchanged = engine.store().order("42").unwrap().clone();
             edit(&mut engine, NOW, false);
-            let reference = read(&mut engine, NOW);
-            let now = if scenario == "delayed" {
-                NOW + 5001.
+            // A failed read is made three times; one that took five seconds is not repeated.
+            let mut now = NOW;
+            let mut reference = read(&mut engine, now);
+            if scenario == "delayed" {
+                now = NOW + 5001.;
             } else {
-                NOW
-            };
+                for _ in 0..2 {
+                    if scenario == "transport" {
+                        offline(&mut engine, now, &reference);
+                    } else {
+                        reply_at(&mut engine, now, &reference, 200, unusable(scenario));
+                    }
+                    now += 1_000.;
+                    reference = read(&mut engine, now);
+                }
+            }
             if scenario == "transport" {
                 engine.handle(
-                    NOW,
+                    now,
                     Event::HttpFailed {
                         request: reference.id,
                         error: "offline",
@@ -198,18 +421,7 @@ fn rejected_public_marks_are_terminal_typed_no_effect_refusals() {
                     },
                 );
             } else {
-                let body = match scenario {
-                    "legacy-stats" => {
-                        r#"{"code":200,"order_book_stats":[{"symbol":"ETH","last_trade_price":100,"daily_trades_count":1,"daily_base_token_volume":2,"daily_quote_token_volume":200,"daily_price_change":0}]}"#
-                    }
-                    "missing" => r#"{"code":200,"order_book_details":[]}"#,
-                    "failed" => r#"{"code":500,"order_book_details":[]}"#,
-                    "invalid" => {
-                        r#"{"code":200,"order_book_details":[{"market_id":1,"mark_price":"0"}]}"#
-                    }
-                    _ => unreachable!(),
-                };
-                reply_at(&mut engine, now, &reference, 200, body);
+                reply_at(&mut engine, now, &reference, 200, unusable(scenario));
             }
             let actions = safe_cex_engine::test_support::prepared_actions(&mut engine, now);
             assert!(
@@ -301,21 +513,29 @@ fn failed_sparse_time_only_wrong_market_and_last_cannot_authorize_cancel() {
         let (mut e, frame) = page(false, false);
         e.apply_frame(NOW + 6000., &frame, true).unwrap();
         edit(&mut e, NOW + 6000., false);
-        let r = read(&mut e, NOW + 6000.);
-        reply_at(&mut e, NOW + 6000., &r, 200, body);
-        refused(&mut e, NOW + 6000.);
+        // A good answer whose price crosses the trigger is not a failed read.
+        let reads = if body.contains(r#""mark_price":"85""#) {
+            1
+        } else {
+            3
+        };
+        let mut now = NOW + 6000.;
+        for left in (0..reads).rev() {
+            let r = read(&mut e, now);
+            reply_at(&mut e, now, &r, 200, body);
+            if left > 0 {
+                now += 1_000.;
+            }
+        }
+        refused(&mut e, now);
     }
     let (mut e, _) = page(false, false);
     edit(&mut e, NOW, false);
-    let r = read(&mut e, NOW);
-    e.handle(
-        NOW,
-        Event::HttpFailed {
-            request: r.id,
-            error: "offline",
-        },
-    );
-    refused(&mut e, NOW);
+    for at in [NOW, NOW + 1_000., NOW + 2_000.] {
+        let r = read(&mut e, at);
+        offline(&mut e, at, &r);
+    }
+    refused(&mut e, NOW + 2_000.);
 }
 
 #[test]

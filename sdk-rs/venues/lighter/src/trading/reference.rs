@@ -1,7 +1,20 @@
 //! One genuine public MARK receipt before admitting a protective mutation.
 use super::*;
 use crate::wire::Stats;
-use safe_cex_engine::{Store, json::ArrayAt};
+use safe_cex_engine::request_context::{Pacing, RetryEvidence};
+use safe_cex_engine::{Level, Store, json::ArrayAt, log::code};
+
+/// Nothing is sent to the venue before this read, so a failed one is read again.
+const ATTEMPTS: u16 = 3;
+/// The gap between two price reads, which spaces the retries.
+const PACING: Pacing = Pacing {
+    group: 1,
+    minimum_gap_ms: 1_000.0,
+};
+/// What the venue registers: a read can only name a registered gap.
+pub(crate) const PRICE_READ_PACING: [Pacing; 1] = [PACING];
+/// No retry starts later than this after the first read: the trader is waiting.
+const RETRY_WINDOW_MS: f64 = 4_000.0;
 
 pub struct ReferenceRead {
     preflight: Preflight,
@@ -11,6 +24,27 @@ pub struct ReferenceRead {
     quote: Option<(f64, f64)>,
     store_mark: Option<f64>,
     invalid: bool,
+    attempt: u16,
+    started_at: f64,
+}
+/// Why a price read proved nothing, and the HTTP status when an answer came back.
+struct Failure {
+    status: Option<u16>,
+    /// Lighter's own refusal number.
+    code: Option<u64>,
+    reason: String,
+}
+impl Failure {
+    /// The account polls pause on this too: another read would only add to it.
+    fn rate_limited(&self) -> bool {
+        matches!(self.status, Some(405 | 429)) || matches!(self.code, Some(23000 | 23100))
+    }
+    fn text(&self) -> String {
+        match self.status {
+            Some(status) => format!("{}, HTTP {status}", self.reason),
+            None => self.reason.clone(),
+        }
+    }
 }
 impl ReferenceRead {
     pub(crate) fn item(&mut self, cx: &Cx<'_, Pending>, item: &str) {
@@ -69,13 +103,13 @@ impl Lighter {
                 operation: Operation::Read,
                 credential: None,
                 timeout_ms: 20_000,
-                pacing: None,
-                retry: RetryPolicy::Never,
+                pacing: Some(PACING),
+                retry: RetryPolicy::ReadFailure,
             },
             safe_cex_engine::request_context::plan::CallTerms {
                 wait_ms: 0,
                 timeout_ms: 20_000,
-                attempts: 1,
+                attempts: ATTEMPTS,
                 retry_window: safe_cex_engine::request_context::plan::RetryWindow::FreshAttempt,
             },
         ) {
@@ -101,10 +135,16 @@ impl Lighter {
             quote: None,
             store_mark: None,
             invalid: false,
+            attempt: 1,
+            started_at: cx.now,
         };
+        self.reference_send(cx, read);
+    }
+
+    fn reference_send(&mut self, cx: &mut Cx<'_, Pending>, read: ReferenceRead) {
         self.trading.inflight = true;
         match cx.request_managed(
-            context,
+            read.context.clone(),
             None,
             Method::Get,
             format!(
@@ -137,22 +177,71 @@ impl Lighter {
         })
     }
 
+    /// The read ended without an answer.
     pub(super) fn trade_reference_rejected(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        read: &ReferenceRead,
+        read: ReferenceRead,
         error: VenueError,
     ) {
-        if self.reference_active(read) {
-            self.trading.inflight = false;
-            self.trade_finish(
-                cx,
-                safe_cex_engine::protective_amend::refused(Some(format!(
-                    "Lighter stop not changed: reference stale ({}). Refresh and check your open orders before editing it.",
-                    error.message
-                ))),
-            );
+        let failure = Failure {
+            status: None,
+            code: None,
+            reason: error.message,
+        };
+        self.reference_failed(cx, read, failure);
+    }
+
+    /// Read again while attempts and time allow, else refuse the edit. Each failure is logged.
+    fn reference_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut read: ReferenceRead,
+        failure: Failure,
+    ) {
+        if !self.reference_active(&read) {
+            return;
         }
+        let mut fields = vec![
+            ("reason", failure.reason.clone().into()),
+            ("attempt", u32::from(read.attempt).into()),
+        ];
+        if let Some(status) = failure.status {
+            fields.push(("status", status.into()));
+        }
+        if let Some(code) = failure.code {
+            fields.push(("venue_code", (code as f64).into()));
+        }
+        cx.event(
+            Level::Warn,
+            code::REQUEST_FAILED,
+            format!("Lighter mark price read failed: {}", failure.text()),
+            fields,
+        );
+        if !failure.rate_limited()
+            && cx.now - read.started_at <= RETRY_WINDOW_MS
+            && let Ok(context) = cx.preflight_retry_context(
+                &read.preflight,
+                &read.context,
+                RetryEvidence::ReadFailure,
+            )
+        {
+            read.context = context;
+            read.quote = None;
+            read.store_mark = None;
+            read.invalid = false;
+            read.attempt += 1;
+            self.reference_send(cx, read);
+            return;
+        }
+        self.trading.inflight = false;
+        self.trade_finish(
+            cx,
+            safe_cex_engine::protective_amend::refused(Some(format!(
+                "Lighter stop not changed: reference stale ({}). Refresh and check your open orders before editing it.",
+                failure.text()
+            ))),
+        );
     }
 
     pub(super) fn trade_reference_response(
@@ -173,21 +262,30 @@ impl Lighter {
             self.trade_finish(cx, error);
             return;
         }
-        let accepted = (200..300).contains(&response.status)
-            && serde_json::from_str::<Reply>(response.body)
-                .is_ok_and(|r| r.code.as_ref().and_then(Number::integer) == Some(200));
-        let Some((mark, at)) = read.quote.filter(|(_, at)| {
-            accepted
-                && !read.invalid
-                && cx.now.is_finite()
-                && (0.0..=5_000.0).contains(&(cx.now - at))
-        }) else {
-            self.trade_reference_rejected(
-                cx,
-                &read,
-                not_sent("missing, failed, invalid or delayed public MARK"),
-            );
-            return;
+        let code = serde_json::from_str::<Reply>(response.body)
+            .ok()
+            .and_then(|r| r.code.as_ref().and_then(Number::integer));
+        let accepted = (200..300).contains(&response.status) && code == Some(200);
+        let quote = match read.quote {
+            _ if !accepted => Err("the price read was refused"),
+            _ if read.invalid => Err("invalid mark price"),
+            None => Err("no mark price in the answer"),
+            Some((_, at)) if !(0.0..=5_000.0).contains(&(cx.now - at)) => {
+                Err("the mark price came too late")
+            }
+            Some(quote) => Ok(quote),
+        };
+        let (mark, at) = match quote {
+            Ok(quote) => quote,
+            Err(reason) => {
+                let failure = Failure {
+                    status: Some(response.status),
+                    code: code.filter(|code| *code != 200),
+                    reason: reason.into(),
+                };
+                self.reference_failed(cx, read, failure);
+                return;
+            }
         };
         let replacement = self
             .trading
@@ -219,7 +317,7 @@ impl Lighter {
             return;
         }
         if let Err(error) = cx.finish_preflight_call(&read.preflight, &read.context) {
-            self.trade_reference_rejected(cx, &read, error.venue_error());
+            self.trade_reference_rejected(cx, read, error.venue_error());
             return;
         }
         self.trading.active.as_mut().unwrap().live = None;
