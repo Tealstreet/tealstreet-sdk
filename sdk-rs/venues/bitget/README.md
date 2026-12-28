@@ -324,6 +324,27 @@ much has no stop, or that none was placed when the second send does not land eit
 not hold back the closing orders after it. Classic uses the same rules; its refusal of a too-large stop
 has not been measured.
 
+### A stop for an entry that may rest (TEAL-1297)
+
+On a unified account the stop or take profit is put on the entry itself (`stops_on_entries`), and the
+separate stop keeps only the open position and what fills at once. From flat no separate stop is sent, so
+the command answers with the entry's ID alone and a client ID given for that stop is not used.
+
+Measured live 2026-12-28, XRPUSDT, hedge and one-way:
+
+- Nothing is listed until something fills. Then Bitget lists one stop for exactly the filled size, and
+  the same stop grows as more fills. A stop and a take profit on one entry share one order.
+- Cancelling the rest of the entry leaves that stop in place. It can be moved and cancelled by its ID.
+- When it triggers it closes only its own size; the rest of the position stays.
+- Its client ID is its own order ID and nothing on it names the entry, so after a fresh start it is an
+  ordinary sized stop. Auto SL claims a stop by its tag or its own record, so it never takes this one.
+- In one-way mode an entry that flips a position gets a stop for the whole order, more than what is left
+  open. A flip therefore keeps the separate stop.
+
+These also keep the separate stop: Classic (not measured), Auto SL's own stops, a stop smaller than the
+position and its entries together, several stops of one kind on a side, an entry that already has its own,
+and a price on the wrong side of the entry.
+
 ## Planned maintenance reconnect
 
 Bitget announces deployments on a live socket with "Service upgrade in progress.

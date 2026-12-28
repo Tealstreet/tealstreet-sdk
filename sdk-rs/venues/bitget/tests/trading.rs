@@ -2176,6 +2176,8 @@ struct StopResult {
     /// Every write in order: a stop's size, or "orders" with their sizes.
     sent: Vec<String>,
     stop_clients: Vec<String>,
+    /// The body of every write, in the same order.
+    bodies: Vec<Value>,
 }
 impl StopRun {
     fn new(is_uta: bool) -> Self {
@@ -2249,11 +2251,12 @@ impl StopRun {
         let reads = self.reads();
         let mut replies = self.stop_replies.into_iter();
         let mut refuse_batch = self.refuse_first_batch;
-        let (mut sent, mut stop_clients) = (vec![], vec![]);
+        let (mut sent, mut stop_clients, mut bodies) = (vec![], vec![], vec![]);
         for _ in 0..40 {
             if let Some(index) = h.requests.iter().position(|r| r.method == Method::Post) {
                 let request = h.requests.remove(index);
                 let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+                bodies.push(body.clone());
                 let is_stop = request.url.contains("/place-strategy-order")
                     || request.url.contains("/place-tpsl-order");
                 if is_stop {
@@ -2329,6 +2332,7 @@ impl StopRun {
             h,
             sent,
             stop_clients,
+            bodies,
         }
     }
 }
@@ -2568,4 +2572,129 @@ fn a_refused_entry_is_left_out_of_the_stop_and_the_warning() {
     assert_eq!(run.sent, ["orders 0.4", "1"]);
     assert!(!run.is_ok(), "the entry's refusal is still reported");
     assert!(run.warnings().is_empty());
+}
+
+fn resting_entry(amount: f64) -> Value {
+    json!({"symbol":"BTCUSDT","type":"limit","side":"buy","amount":amount,"price":90})
+}
+fn target_of(amount: f64) -> Value {
+    json!({"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":amount,"price":120})
+}
+
+/// Measured live 2026-12-28: Bitget keeps a stop on an entry at exactly the filled size.
+#[test]
+fn a_stop_for_an_entry_that_may_rest_goes_on_the_entry() {
+    for hedged in [false, true] {
+        let start = || StopRun {
+            hedged,
+            ..StopRun::new(true)
+        };
+        // The position keeps its own stop, the entry carries its part.
+        let run = start().send(vec![resting_entry(0.4), stop_of(1.4)]);
+        assert_eq!(run.sent, ["orders 0.4", "1"], "hedged={hedged}");
+        assert_eq!(run.bodies[0]["stopLoss"], "80");
+        assert_eq!(run.bodies[0]["slOrderType"], "market");
+        assert!(run.is_ok() && run.warnings().is_empty(), "{:?}", run.h.done);
+
+        // Every entry of a ladder, and the target too.
+        let run = start().send(vec![
+            resting_entry(0.4),
+            resting_entry(0.2),
+            stop_of(1.6),
+            target_of(1.6),
+        ]);
+        assert_eq!(run.sent, ["orders 0.4", "orders 0.2", "1", "1"]);
+        for entry in &run.bodies[..2] {
+            assert_eq!(entry["stopLoss"], "80");
+            assert_eq!(entry["takeProfit"], "120");
+        }
+        assert!(run.is_ok(), "{:?}", run.h.done);
+
+        // From flat the whole stop rides on the entry.
+        let flat = StopRun {
+            contracts: 0.0,
+            ..start()
+        };
+        let run = flat.send(vec![resting_entry(0.4), stop_of(0.4)]);
+        assert_eq!(run.sent, ["orders 0.4"], "hedged={hedged}");
+        assert_eq!(run.bodies[0]["stopLoss"], "80");
+        assert!(run.is_ok(), "{:?}", run.h.done);
+
+        // What fills at once still counts towards the separate stop.
+        let run = start().send(vec![
+            market_order("buy", 0.3),
+            resting_entry(0.4),
+            stop_of(1.7),
+        ]);
+        assert_eq!(run.sent, ["orders 0.3", "orders 0.4", "1.3"]);
+        assert!(run.bodies[0].get("stopLoss").is_none());
+        assert_eq!(run.bodies[1]["stopLoss"], "80");
+    }
+}
+
+#[test]
+fn a_stop_that_must_stay_separate_never_goes_on_the_entry() {
+    let with = |mut order: Value, key: &str, value: Value| {
+        order[key] = value;
+        order
+    };
+    let uta = || StopRun::new(true);
+    let cases: [(&str, StopRun, Vec<Value>); 6] = [
+        (
+            "Classic",
+            StopRun::new(false),
+            vec![resting_entry(0.4), stop_of(1.4)],
+        ),
+        (
+            "Auto SL's own",
+            uta(),
+            vec![
+                resting_entry(0.4),
+                with(
+                    stop_of(1.4),
+                    "clientOrderId",
+                    json!("tsaslOyf5ZhzsOZVnDm8PJ89fS3cA5Hk"),
+                ),
+            ],
+        ),
+        (
+            "one-way flip",
+            StopRun {
+                side: PositionSide::Short,
+                ..uta()
+            },
+            vec![resting_entry(1.4), stop_of(0.4)],
+        ),
+        (
+            "smaller than everything",
+            uta(),
+            vec![resting_entry(0.4), stop_of(1.0)],
+        ),
+        (
+            "above the entry",
+            uta(),
+            vec![resting_entry(0.4), with(stop_of(1.4), "price", json!(95))],
+        ),
+        (
+            "entry that cannot rest",
+            uta(),
+            vec![
+                with(
+                    resting_entry(0.4),
+                    "timeInForce",
+                    json!("ImmediateOrCancel"),
+                ),
+                stop_of(1.4),
+            ],
+        ),
+    ];
+    for (name, start, orders) in cases {
+        let run = start.send(orders);
+        assert_eq!(run.stop_clients.len(), 1, "{name}: {:?}", run.sent);
+        let entry = &run.bodies[0];
+        let entry = entry["orderList"].get(0).unwrap_or(entry);
+        for key in ["stopLoss", "presetStopLossPrice"] {
+            assert!(entry.get(key).is_none(), "{name}: {entry}");
+        }
+    }
 }

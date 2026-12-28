@@ -509,11 +509,7 @@ impl Part {
 /// A closing order that rests is sent after the stop on its side: Bitget takes it off what a
 /// later stop may cover, but leaves an earlier stop at its full size.
 fn rests_after_stop(order: &PlaceOrderOpts, orders: &[PlaceOrderOpts], hedged: bool) -> bool {
-    order.kind == OrderType::Limit
-        && !matches!(
-            order.time_in_force,
-            Some(TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill)
-        )
+    may_rest(order)
         && orders.iter().any(|stop| {
             matches!(stop.kind, OrderType::StopLoss | OrderType::TakeProfit)
                 && stop.amount > 0.0
@@ -522,6 +518,17 @@ fn rests_after_stop(order: &PlaceOrderOpts, orders: &[PlaceOrderOpts], hedged: b
                 && (reduces(order) || !hedged)
         })
 }
+
+fn may_rest(order: &PlaceOrderOpts) -> bool {
+    order.kind == OrderType::Limit
+        && !matches!(
+            order.time_in_force,
+            Some(TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill)
+        )
+}
+
+/// The client ID namespace of Auto SL's own stops: `AUTO_STOP_CLIENT_ID_PREFIX` in enforced-risk.
+const AUTO_STOP_PREFIX: &str = "tsasl";
 
 fn reduces(order: &PlaceOrderOpts) -> bool {
     order.reduce_only == Some(true) || order.close == Some(true)
@@ -2539,6 +2546,8 @@ impl BitgetFutures {
         for order in orders {
             self.tpsl_trigger_selection(order)?;
         }
+        let routed = self.stops_on_entries(cx, orders)?;
+        let orders = routed.as_slice();
         let hedged = cx.store.hedged();
         let (later, first): (Vec<_>, Vec<_>) = orders
             .iter()
@@ -2549,6 +2558,140 @@ impl BitgetFutures {
         let (resting, resting_below_lot) = self.plain_calls(cx, &later)?;
         calls.extend(resting);
         Ok((calls, below_lot.or(resting_below_lot)))
+    }
+
+    /// TEAL-1297: a stop for an entry that may rest goes on that entry, where Bitget keeps it at
+    /// exactly the filled size. The stop itself keeps only what is open or fills at once. Classic,
+    /// Auto SL's own stops and a one-way flip keep the separate stop.
+    fn stops_on_entries(
+        &self,
+        cx: &Cx<'_, Pending>,
+        orders: &[PlaceOrderOpts],
+    ) -> Result<Vec<PlaceOrderOpts>, String> {
+        let mut routed = orders.to_vec();
+        if !self.account.uta {
+            return Ok(routed);
+        }
+        let hedged = cx.store.hedged();
+        for (index, stop) in orders.iter().enumerate() {
+            let is_take_profit = stop.kind == OrderType::TakeProfit;
+            let is_auto_stop = (stop.client_order_id.as_deref())
+                .is_some_and(|id| id.starts_with(AUTO_STOP_PREFIX));
+            if !(is_take_profit || stop.kind == OrderType::StopLoss)
+                || stop.amount <= 0.0
+                || is_auto_stop
+            {
+                continue;
+            }
+            let same_side = |o: &&PlaceOrderOpts| {
+                o.symbol == stop.symbol && o.kind == stop.kind && o.side == stop.side
+            };
+            let Some(price) = stop
+                .price
+                .filter(|_| orders.iter().filter(same_side).count() == 1)
+            else {
+                continue;
+            };
+            let lot = (cx.store.market(&stop.symbol))
+                .ok_or("unknown market")?
+                .precision
+                .amount;
+            let (mut now, mut resting, mut fits) = (0.0, 0.0, true);
+            let mut entries = vec![];
+            for (at, order) in orders.iter().enumerate() {
+                if order.symbol != stop.symbol || is_algo(order.kind) {
+                    continue;
+                }
+                let part = Part {
+                    side: order.side,
+                    reducing: reduces(order),
+                    amount: num::adjust(order.amount, lot),
+                };
+                if part.amount <= 0.0 {
+                    continue;
+                }
+                if part.closes(stop.side, hedged) {
+                    if !rests_after_stop(order, orders, hedged) {
+                        now -= part.amount;
+                    }
+                } else if part.opens(stop.side) && !may_rest(order) {
+                    now += part.amount;
+                } else if part.opens(stop.side) {
+                    let own = if is_take_profit {
+                        order.take_profit
+                    } else {
+                        order.stop_loss
+                    };
+                    // A long's stop sits below its entry and its target above; a short's the reverse.
+                    let below = (order.side == OrderSide::Buy) != is_take_profit;
+                    fits &= own.is_none_or(|price| price == 0.0)
+                        && order
+                            .price
+                            .is_some_and(|entry| (price < entry) == below && price != entry);
+                    resting += part.amount;
+                    entries.push(at);
+                }
+            }
+            if entries.is_empty() || !fits {
+                continue;
+            }
+            let protected = protected_position(stop.side);
+            let flipped = protected_position(stop.side.opposite());
+            if !hedged && self.open_size(cx, &stop.symbol, flipped)? > 0.0 {
+                continue;
+            }
+            let open = (self.open_size(cx, &stop.symbol, protected)? + now).max(0.0);
+            // A stop asked to cover less than everything keeps that size as one order.
+            if num::adjust(stop.amount, lot) + lot / 2.0 < open + resting {
+                continue;
+            }
+            for at in entries {
+                let entry = &mut routed[at];
+                if is_take_profit {
+                    entry.take_profit = Some(price);
+                    entry.tp_trigger_type = stop.tp_trigger_type.or(stop.trigger_type);
+                } else {
+                    entry.stop_loss = Some(price);
+                    entry.sl_trigger_type = stop.sl_trigger_type.or(stop.trigger_type);
+                }
+            }
+            // Zero marks a stop that rides whole on its entries; it is dropped below.
+            routed[index].amount = num::adjust(open, lot);
+        }
+        let mut before = orders.iter();
+        routed.retain(|order| {
+            let asked = before.next().is_some_and(|order| order.amount > 0.0);
+            !(asked && order.amount == 0.0)
+        });
+        Ok(routed)
+    }
+
+    /// The open position on `side`, in order units and whole lots.
+    fn open_size(
+        &self,
+        cx: &Cx<'_, Pending>,
+        symbol: &str,
+        side: PositionSide,
+    ) -> Result<f64, String> {
+        let lot = (cx.store.market(symbol))
+            .ok_or("unknown market")?
+            .precision
+            .amount;
+        let Some(position) = (cx.store.positions().iter())
+            .find(|p| p.symbol == symbol && p.side == side && p.contracts > 0.0)
+        else {
+            return Ok(0.0);
+        };
+        let size = if self.inverse() {
+            position.notional
+        } else {
+            position.contracts
+        };
+        let capacity = floor_lot(size, lot);
+        if !size.is_finite() || !capacity.is_finite() {
+            return Err("Position size is unknown".into());
+        }
+        Ok(capacity)
     }
 
     fn plain_calls(
@@ -2767,24 +2910,7 @@ impl BitgetFutures {
         let lot = m.precision.amount;
         let is_take_profit = o.kind == OrderType::TakeProfit;
         let protected = protected_position(o.side);
-        let open_size = |is_protected: bool| -> Result<f64, String> {
-            let Some(position) = cx.store.positions().iter().find(|p| {
-                p.symbol == o.symbol && (p.side == protected) == is_protected && p.contracts > 0.0
-            }) else {
-                return Ok(0.0);
-            };
-            let size = if self.inverse() {
-                position.notional
-            } else {
-                position.contracts
-            };
-            let capacity = floor_lot(size, lot);
-            if !size.is_finite() || !capacity.is_finite() {
-                return Err("Position size is unknown".into());
-            }
-            Ok(capacity)
-        };
-        let capacity = open_size(true)?;
+        let capacity = self.open_size(cx, &o.symbol, protected)?;
         let requested = num::adjust(o.amount, lot);
         let mut size = if o.amount == 0.0 || capacity < lot {
             0.0
@@ -2812,7 +2938,11 @@ impl BitgetFutures {
         }
         if o.amount != 0.0 && entries + closes > 0.0 {
             // One-way: an opposite position is closed by the entries first.
-            let opposite = if hedged { 0.0 } else { open_size(false)? };
+            let opposite = if hedged {
+                0.0
+            } else {
+                self.open_size(cx, &o.symbol, protected_position(o.side.opposite()))?
+            };
             let sized = StopCover {
                 side: o.side,
                 is_take_profit,

@@ -198,3 +198,52 @@ fn a_classic_plan_row_carries_its_client_oid_from_rest_and_ws() {
         h.engine.store().orders()
     );
 }
+
+/// TEAL-1297: the stop Bitget makes for the filled part of an entry, as listed live 2026-12-28. Its
+/// client ID is its own order ID and nothing names the entry, so a fresh start knows only this row.
+#[test]
+fn an_entrys_own_stop_is_an_ordinary_stop_from_a_fresh_start() {
+    let row = r#"{"orderId":"1521248252988997729","clientOid":"1521248252988997729","symbol":"BTCUSDT","category":"USDT-FUTURES","qty":"0.23","posSide":"long","side":"sell","tpTriggerBy":"market","slTriggerBy":"market","takeProfit":"","stopLoss":"80","tpOrderType":"market","slOrderType":"market","tpLimitPrice":"","slLimitPrice":"","createdTime":"1798419767615","updatedTime":"1798419767626","marginMode":"crossed","type":"tpsl","status":"pending"}"#;
+    let id = "1521248252988997729";
+    let mut h = ready(Product::Usdt, true, row, "");
+    let stop = h.engine.store().order(id).expect("listed").clone();
+    assert_eq!((stop.kind, stop.price), (OrderType::StopLoss, 80.0));
+    assert_eq!((stop.amount, stop.parent_id), (0.23, None));
+    assert!(
+        !stop
+            .client_order_id
+            .unwrap_or_default()
+            .starts_with("tsasl")
+    );
+
+    // The rest of its entry is cancelled: the stop for the filled part stays.
+    let entry = |status: &str| {
+        json!({"arg":{"topic":"order"},"action":"snapshot","data":[{"category":"usdt-futures","orderId":"entry","symbol":"BTCUSDT","qty":"0.38","cumExecQty":"0.23","avgPrice":"90","price":"90","side":"buy","posSide":"long","orderType":"limit","orderStatus":status,"stoploss":"80"}]}).to_string()
+    };
+    h.private_message(&entry("partially_filled"));
+    h.private_message(&entry("cancelled"));
+    assert_eq!(h.engine.store().order(id).map(|o| o.amount), Some(0.23));
+
+    h.event(Event::Command(Command::AmendOrder {
+        command: 5,
+        id: id.into(),
+        price: Some(75.0),
+        amount: None,
+    }));
+    let request = h.take("/modify-strategy-order");
+    let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (&body["orderId"], &body["stopLoss"]),
+        (&json!(id), &json!("75"))
+    );
+    let reply = json!({"code":"00000","data":{"orderId":id}}).to_string();
+    h.reply(request.id, 200, &reply);
+
+    h.event(Event::Command(Command::CancelOrders {
+        command: 6,
+        ids: vec![id.into()],
+    }));
+    let request = h.take("/cancel-strategy-order");
+    let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["orderId"], id);
+}
