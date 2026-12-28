@@ -308,6 +308,10 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
   TWAP starts and flights (`ledger.ts`); apply the answer (sent amount and stop, `reserved` under the host's
   `sendId`, the `ledger` and `sentBrackets` records stored as returned, the `sizing.reason` line through
   `host.report`). A fill is journaled under the account `cliGovernedAccount` names.
+- **Under a percentage max loss, a balance not read yet refuses as not loaded** (TEAL-1136, web's TEAL-1132 rule).
+  `book.ts` reads a coin the venue lists no row for as NaN (`lacksMarginRow`), never as the account total; the crate
+  refuses all but an order that purely closes. With no currency listed, or a dollar one missing, the total still
+  stands. A fixed max loss, or Auto SL's frozen one, never waits.
 - **Callers must read `exchange.placeOrder` after preparing**: the first reservation (or deferred admission) installs
   `installCliEnforcedRiskSettlement` (`exchange.placeOrder(prepareCliOrder(...))` reads the callee first, so the
   first send would bypass the wrapper). A prepared order that will not be sent must be released with

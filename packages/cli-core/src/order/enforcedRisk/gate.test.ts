@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OrderSide, OrderStopTriggerType, OrderType } from '@tealstreet/safe-cex/src/types';
 import { prepareCliOrder } from '../prepareCliOrder';
+import { cliTradeSpec } from './book';
 import {
   admitCliOpeningOrders,
   asAutoStopSend,
@@ -334,6 +335,44 @@ describe('the host sends the store as data and applies the answer', () => {
     });
     // no balance loaded: NaN crosses the wire and comes back NaN
     expect((input.trade as { adjustedBalance: number }).adjustedBalance).toBeNaN();
+  });
+
+  // TEAL-1136, web's rule (TEAL-1132): the account's total is other currencies' money
+  describe('the balance a trade is priced from', () => {
+    const row = (total: number) => ({ total, free: total, used: 0, upnl: 0 });
+    const INVERSE: Market = { ...MARKET, quote: 'USD', isInverse: true };
+    const COIN_QUOTED: Market = { ...MARKET, base: 'ETH', quote: 'BTC' };
+    const dollarsOnly = { ...row(10_000), currencies: { USDT: row(10_000) } };
+    const adjusted = (market: Market, balance: unknown) => {
+      const exchange = exchangeWith();
+      Object.assign(exchange.store!, { markets: [market], balance });
+      return cliTradeSpec(exchange, market).adjustedBalance;
+    };
+
+    it.each([
+      ['margined in its base coin', INVERSE],
+      ['quoted in a coin', COIN_QUOTED],
+    ])('is unread where the venue lists currencies but not the coin of a market %s', (_name, market) => {
+      expect(adjusted(market, dollarsOnly)).toBeNaN();
+    });
+
+    it.each([10_000, NaN])('is the coin’s own row once it arrives, with an account total of %d', (total) => {
+      const balance = { ...row(total), currencies: { USDT: row(10_000), BTC: row(0.5) } };
+      expect(adjusted(INVERSE, balance)).toBe(0.5);
+    });
+
+    it.each([
+      ['no currency is listed at all', INVERSE, row(10_000)],
+      ['the list is empty', INVERSE, { ...row(10_000), currencies: {} }],
+      ['the missing currency is USDT', MARKET, { ...row(10_000), currencies: { USDC: row(10_000) } }],
+      ['the missing currency is USDC', { ...MARKET, quote: 'USDC' }, dollarsOnly],
+    ])('is the account total where %s', (_name, market, balance) => {
+      expect(adjusted(market, balance)).toBe(10_000);
+    });
+
+    it('is a real 0 for Binance COIN-M’s missing coin', () => {
+      expect(adjusted(INVERSE, { ...dollarsOnly, info: { coinMargined: true } })).toBe(0);
+    });
   });
 
   it('sends the size and stop the crate admitted, holds its ledger and prints its sizing line', () => {

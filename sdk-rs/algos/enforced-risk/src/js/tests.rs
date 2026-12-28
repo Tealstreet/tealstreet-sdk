@@ -541,6 +541,52 @@ fn an_order_is_admitted_through_the_op_and_under_auto_stop_loss_through_the_main
     assert_eq!(auto["ledger"]["sends"][0]["sendId"], "send-1");
 }
 
+/// A percentage max loss, and no balance read for the coin the market is margined in (TEAL-1136).
+fn unread_balance_input(order: Value) -> Value {
+    let mut input = admit_input(order, vec![own_stop("own", 59_800.0, 0.0)]);
+    input["settings"]["settings"]["maxLoss"] =
+        json!({ "kind": "percentOfAdjustedBalance", "value": 5 });
+    input["trade"]["adjustedBalance"] = json!({ "$f": "NaN" });
+    input
+}
+
+const NOT_LOADED: &str = "Not sent. The account’s data is not loaded yet.";
+
+#[test]
+fn an_opening_priced_from_an_unread_balance_is_refused_as_not_loaded() {
+    let order = |side: &str, amount: f64| json!({ "symbol": "BTCUSDT", "side": side, "type": "market", "amount": amount });
+    let plain = ok("cliAdmitOrder", unread_balance_input(order("buy", 0.2)));
+    assert_eq!(plain["message"], NOT_LOADED, "{plain}");
+    assert_eq!(plain["ledger"]["sends"], json!([]), "nothing is reserved");
+    // an order that only closes needs no max loss
+    let closes = ok("cliAdmitOrder", unread_balance_input(order("sell", 0.5)));
+    assert_eq!(closes["kind"], "admitted", "{closes}");
+    assert_eq!(closes["reduceOnly"], true, "{closes}");
+    let mut fixed = unread_balance_input(order("buy", 0.2));
+    fixed["settings"]["settings"]["maxLoss"] = json!({ "kind": "amount", "value": 500 });
+    let fixed = ok("cliAdmitOrder", fixed);
+    assert_eq!(fixed["kind"], "admitted", "{fixed}");
+}
+
+#[test]
+fn auto_stop_loss_waits_for_an_unread_balance_unless_the_trades_max_loss_is_frozen() {
+    let percent = json!({ "kind": "percentOfAdjustedBalance", "value": 5 });
+    let mode = json!({ "enabled": true, "autoStopLoss": true, "maxLoss": percent });
+    let order = json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.2 });
+    let admit = |settings: Value| -> Value {
+        let mut m = Maintainer::new(&settings.to_string()).unwrap();
+        let input = unread_balance_input(order.clone()).to_string();
+        serde_json::from_str(&m.admit_order(&input).unwrap()).unwrap()
+    };
+    let unread = admit(json!({ "mode": mode }));
+    assert_eq!(unread["message"], NOT_LOADED, "{unread}");
+    let frozen = admit(json!({
+        "mode": mode,
+        "frozen": { "main": { "BTCUSDT": { "long": { "value": 500, "from": percent } } } },
+    }));
+    assert_eq!(frozen["kind"], "admitted", "{frozen}");
+}
+
 #[test]
 fn an_algo_start_reserves_a_twap_under_the_hosts_send_id() {
     let mut input = admit_input(Value::Null, vec![own_stop("keep", 59_800.0, 0.0)]);

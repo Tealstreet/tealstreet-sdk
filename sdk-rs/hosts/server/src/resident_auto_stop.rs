@@ -728,14 +728,7 @@ impl Snapshot {
         at: f64,
         coverage: OrderCoverage,
     ) -> Self {
-        let trade = symbol.and_then(|symbol| {
-            let extras = extras_of(store);
-            let mut trade = read_trade(store, &extras, symbol)?;
-            if lacks_margin_row(&extras, &trade.market) {
-                trade.adjusted_balance = f64::NAN; // no reading, so the side waits
-            }
-            Some(trade)
-        });
+        let trade = symbol.and_then(|symbol| read_trade(store, &extras_of(store), symbol));
         let book = trade.as_ref().map(|trade| {
             read_store_book(
                 trade,
