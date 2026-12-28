@@ -2579,6 +2579,44 @@ fn v3_limit_amend_refused_by_the_price_band_leaves_the_order_resting() {
     );
 }
 
+/// TEALSTREET-NEXT-FH4: a small move rounded back onto the order's own price, and Aster
+/// refuses a modify that changes nothing.
+#[test]
+fn v3_limit_amend_that_changes_nothing_is_done_when_aster_refuses_it() {
+    const REFUSED: &str = r#"{"code":-2033,"msg":"invalid order modification."}"#;
+    for (price, amount) in [(Some(100.0), None), (None, Some(2.0))] {
+        let mut h = resting_limit_v3();
+        amend_resting(&mut h, price, amount);
+        let modify = h.take("/order");
+        assert_eq!(query_value(&modify.url, "price"), Some("100"));
+        assert_eq!(query_value(&modify.url, "quantity"), Some("2"));
+        h.respond_status(modify, 400, REFUSED);
+        assert_eq!(
+            h.done.last().map(|(c, r)| (*c, r.clone())),
+            Some((60, Ok("[\"123\"]".to_owned())))
+        );
+        let order = h.engine.store().order("123").unwrap();
+        assert_eq!(
+            (order.status, order.price, order.amount),
+            (OrderStatus::Open, 100.0, 2.0)
+        );
+        no_write_after_the_modify(&h);
+    }
+
+    // The same answer to a real change is still a refusal.
+    let mut h = resting_limit_v3();
+    amend_resting(&mut h, Some(105.0), None);
+    let modify = h.take("/order");
+    h.respond_status(modify, 400, REFUSED);
+    let error = h.failures.last().unwrap();
+    assert_eq!(
+        error.message,
+        "Your BTCUSDT order was not changed: invalid order modification."
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("-2033"));
+}
+
 #[test]
 fn v3_limit_amend_without_a_reply_is_unknown_and_never_resent() {
     let mut h = resting_limit_v3();

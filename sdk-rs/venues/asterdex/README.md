@@ -71,7 +71,9 @@ order's whole quantity and price). Aster documents that a modify failing
 PRICE_FILTER, PERCENT_PRICE or LOT_SIZE "will be rejected and the original order
 will remain", so a refusal reports `Your <symbol> order was not changed: <venue
 text>` and the order stays resting; a cancel-replace there lost the order to the
-mark-price band (Sentry TEALSTREET-NEXT-ENF). A modify answer whose status is
+mark-price band (Sentry TEALSTREET-NEXT-ENF). A modify that asks for the price and size the
+order already has, once rounded, is done when Aster answers `-2033` ("invalid order
+modification", undocumented); any other `-2033` is a refusal. A modify answer whose status is
 CANCELED/EXPIRED/REJECTED reports that the order ended instead of moving; an
 unreadable answer or a 408/5xx stays Unknown and is never resent. A V1 limit
 amend is refused `notSent` before any write: Aster retired the V1 order routes,
