@@ -363,6 +363,10 @@ impl Hyperliquid {
                     self.finish_trade(cx, Err(error));
                     return true;
                 };
+                if too_small(cx.store, &filled, filled.size) {
+                    job.steps.push_back(cancel_without_stop(cx, &filled));
+                    return false;
+                }
                 match mint_cloid(cx) {
                     Ok(minted) => {
                         let cloid = keep_namespace(filled.tag.as_deref(), minted);
@@ -880,7 +884,17 @@ impl Hyperliquid {
             .map_or(0., |market| market.precision.amount);
         let missed = partial_fill::lot_floor((total - filled.filled).max(0.), step);
         cover.stage = Stage::Next;
-        if missed > 0. {
+        let mut covers = "the filled part".to_owned();
+        if missed > 0. && too_small(cx.store, filled, missed) {
+            covers = format!("{} of it", filled.size);
+            warn(
+                cx,
+                format!(
+                    "Your {} filled {missed} more while it was being cancelled. That is too small for a stop on Hyperliquid, so it has no stop.",
+                    filled.named()
+                ),
+            );
+        } else if missed > 0. {
             match mint_cloid(cx) {
                 Ok(minted) => {
                     let cloid = keep_namespace(filled.tag.as_deref(), minted);
@@ -893,7 +907,7 @@ impl Hyperliquid {
             }
         }
         let mut text = format!(
-            "Your {} was cancelled after {total} filled. A separate stop at {} covers the filled part.",
+            "Your {} was cancelled after {total} filled. A separate stop at {} covers {covers}.",
             filled.named(),
             filled.stop
         );
@@ -989,21 +1003,8 @@ impl Hyperliquid {
             Stage::Placing if definite => {
                 let filled = cover.now.take()?;
                 if custody::table_message(&words) == TOO_SMALL {
-                    let entry = cx
-                        .store
-                        .order(&filled.entry.id)
-                        .unwrap_or(&filled.entry)
-                        .clone();
-                    warn(
-                        cx,
-                        format!(
-                            "Cancelling your {}. The {} that filled is too small for a stop on Hyperliquid, so it has no stop.",
-                            filled.named(),
-                            filled.filled
-                        ),
-                    );
                     cover.stage = Stage::Next;
-                    job.steps.push_back(Step::Cancel(vec![entry]));
+                    job.steps.push_back(cancel_without_stop(cx, &filled));
                 } else {
                     let reason = if error.outcome == Some(Outcome::NotSent) {
                         format!("a separate stop for that part could not be sent ({words})")
@@ -1107,6 +1108,30 @@ fn late_fill_bare(filled: &Filled, size: f64) -> String {
         "Your {} filled {size} more while it was being cancelled, and a stop for that part was not confirmed. Check your position and its stop.",
         filled.named()
     )
+}
+/// Hyperliquid accepts a sized stop worth under $10 and refuses it only when it fires (TEAL-1298).
+fn too_small(store: &safe_cex_engine::Store, filled: &Filled, size: f64) -> bool {
+    store.market(&filled.entry.symbol).is_some_and(|market| {
+        small_stop::worth_too_little(size, filled.stop, market.precision.amount).is_some()
+    })
+}
+/// Says that the filled part has no stop, and cancels its entry.
+fn cancel_without_stop(cx: &mut Cx<'_, Pending>, filled: &Filled) -> Step {
+    // Another stop can already cover the rest of what filled.
+    let part = if filled.size < filled.filled * (1. - 1e-9) {
+        format!("{} of what filled", filled.size)
+    } else {
+        format!("The {} that filled", filled.size)
+    };
+    warn(
+        cx,
+        format!(
+            "Cancelling your {}. {part} is too small for a stop on Hyperliquid, so it has no stop.",
+            filled.named()
+        ),
+    );
+    let entry = cx.store.order(&filled.entry.id).unwrap_or(&filled.entry);
+    Step::Cancel(vec![entry.clone()])
 }
 fn warn(cx: &mut Cx<'_, Pending>, text: String) {
     cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);

@@ -518,8 +518,9 @@ and is told as not confirmed.
 A stop that is refused, unconfirmed or never listed, or a read with no answer, **holds that cancel**:
 the command fails with a message that names what was cancelled and contains `CANCEL_HELD`, the other orders still go, nothing waits for
 a person, and an unknown stop is never sent again. `Command::CancelOrdersWithoutStop` (wire
-`cancelOrders` with `withoutStop: true`) is the trader's "cancel anyway". A filled part Hyperliquid
-calls too small for a stop is cancelled with a notice.
+`cancelOrders` with `withoutStop: true`) is the trader's "cancel anyway". A filled part worth
+under $10 at the stop's price is cancelled with a notice and gets no stop: Hyperliquid would accept one
+and refuse it only when it fires (TEAL-1298). What fills during the cancel is valued the same way.
 
 A stop named in the same cancel is one the trader gave up, so it is not replaced; a symbol or account
 cancel names them all and is unchanged. An entry cut elsewhere (another client, Hyperliquid itself)

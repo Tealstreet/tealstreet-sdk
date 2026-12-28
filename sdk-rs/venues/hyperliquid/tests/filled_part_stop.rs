@@ -444,6 +444,91 @@ fn a_part_too_small_for_a_stop_is_cancelled_and_told() {
     assert!(done(&run.answer(&sent[0], CANCELLED)));
 }
 
+/// Hyperliquid accepts a stop worth under $10 and refuses it only when it fires (TEAL-1298). At 80
+/// that is under 0.125.
+#[test]
+fn a_filled_part_under_ten_dollars_gets_no_stop_and_is_told() {
+    for tag in [TRADERS, TAGGED] {
+        let attached = [stop(10, "80", "3", tag)];
+        for (open, size, enough) in [
+            ("2.8751", "0.1249", false),
+            ("2.875", "0.125", true),
+            ("2.8749", "0.1251", true),
+        ] {
+            let mut run = Run::new(&[entry(9, "3", &attached), attached[0].clone()]);
+            let actions = run.cancel(&["9"]);
+            let rows = [entry(9, open, &attached), attached[0].clone()];
+            let actions = run.judge(&actions, &rows, "2");
+            if enough {
+                run.separate(&actions, size);
+                assert!(said(&actions).is_empty(), "{size}");
+                continue;
+            }
+            let sent = writes(&actions);
+            assert_eq!(sent.len(), 1, "{size}");
+            assert_eq!(cancelled_ids(&sent[0]), [9]);
+            let last = run.answer(&sent[0], CANCELLED);
+            assert!(done(&last), "{last:?}");
+            assert_eq!(
+                format!("{}{}", said(&actions), said(&last)),
+                "Cancelling your BTC-PERP buy at 99. The 0.1249 that filled is too small for a stop on Hyperliquid, so it has no stop."
+            );
+        }
+    }
+}
+
+#[test]
+fn an_older_stop_that_covers_a_small_filled_part_stays() {
+    for (size, held) in [("0", "2"), ("2", "2")] {
+        let older = stop(12, "80", size, TRADERS);
+        let mut run = Run::new(&[
+            entry(9, "3", &legs()),
+            stop(10, "80", "3", TRADERS),
+            older.clone(),
+        ]);
+        let actions = run.cancel(&["9"]);
+        let rows = [entry(9, "2.9", &legs()), legs()[0].clone(), older];
+        let actions = run.judge(&actions, &rows, held);
+        let sent = writes(&actions);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(cancelled_ids(&sent[0]), [9], "only the entry goes");
+        let last = run.answer(&sent[0], CANCELLED);
+        assert!(done(&last) && writes(&last).is_empty(), "{last:?}");
+        assert!(run.e.store().order("12").is_some());
+        let told = format!("{}{}", said(&actions), said(&last));
+        assert!(!told.contains("no stop"), "it has one: {told}");
+    }
+}
+
+#[test]
+fn only_the_part_an_older_stop_leaves_open_is_called_too_small() {
+    let mut run = started();
+    let actions = run.cancel(&["9"]);
+    let mut rows = part(&legs());
+    rows.push(stop(12, "80", "1.9", TRADERS));
+    let actions = run.judge(&actions, &rows, "2");
+    assert_eq!(cancelled_ids(&writes(&actions)[0]), [9]);
+    let told = said(&actions);
+    assert!(told.contains("0.1 of what filled is too small"), "{told}");
+}
+
+#[test]
+fn a_late_fill_under_ten_dollars_is_never_called_covered() {
+    let mut run = started();
+    let cancel = run.covered(&part(&legs()));
+    let actions = run.answer(&cancel, CANCELLED);
+    let last = read(&actions, "orderStatus").unwrap();
+    let actions = run.answer(&last, &ended("canceled", "1.9"));
+    assert!(done(&actions) && writes(&actions).is_empty(), "{actions:?}");
+    let told = said(&actions);
+    assert!(told.contains("filled 0.1 more"), "{told}");
+    assert!(told.contains("so it has no stop"), "{told}");
+    assert!(
+        told.contains("separate stop at 80 covers 1 of it"),
+        "{told}"
+    );
+}
+
 #[test]
 fn an_unfilled_entry_is_cancelled_with_no_stop() {
     let mut run = started();
