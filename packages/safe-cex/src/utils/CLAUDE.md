@@ -275,7 +275,7 @@ completion. The timer rechecks monotonic elapsed time; `stop()` clears pending w
 ## Files
 
 - `diagnosticRedaction.ts` — re-exports service-telemetry's one policy for detached copies
-  (console, log events, telemetry). No matcher of its own.
+  (console, log events, telemetry), with `dropUrlQueries` set. No matcher of its own.
 - `httpFailure.ts` — `getHttpFailure` / `appendHttpFailure` / `describeHttpFailure`.
   The HOW adapter resolves non-2xx tunnel frames without axios' `settle()`, so a
   venue interceptor's SUCCESS handler receives the failure with its status

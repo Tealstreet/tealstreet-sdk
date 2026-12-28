@@ -77,9 +77,12 @@ pub(crate) fn key_refusal(body: &str) -> Option<safe_cex_engine::VenueError> {
         Code::Text(text) => text.parse().ok()?,
     };
     matches!(code, 40006 | 40009 | 40012 | 40014 | 40018).then(|| {
-        safe_cex_engine::VenueError::new(format!("WEEX refused the API key ({})", evidence.msg))
-            .kind(safe_cex_engine::ErrorKind::AuthInvalid)
-            .venue_code(code.to_string())
+        safe_cex_engine::VenueError::new(format!(
+            "WEEX refused the API key ({})",
+            safe_cex_engine::diagnostic::venue_reason(&evidence.msg)
+        ))
+        .kind(safe_cex_engine::ErrorKind::AuthInvalid)
+        .venue_code(code.to_string())
     })
 }
 impl Skipped {
@@ -1263,6 +1266,14 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_key_refusal_shows_the_cleaned_reason() {
+        let body = r#"{"code":"40009","msg":"sign error\nfor https://example.test/x?made=up"}"#;
+        assert_eq!(
+            key_refusal(body).unwrap().message,
+            "WEEX refused the API key (sign error for https://example.test/x?[redacted])"
+        );
+    }
     #[test]
     fn bounded_terminal_memory_keeps_ws_floor_but_accepts_old_authoritative_active_rows() {
         let mut state = State::new();

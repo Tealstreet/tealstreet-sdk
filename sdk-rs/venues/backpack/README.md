@@ -167,7 +167,9 @@ or leg that "may still be open":
 - a lost read, or a lost or engine-sealed leg cancel, which keeps its Unknown
   outcome.
 
-A failed request shows Backpack's own reason and code (`refusal_text`), never its whole reply.
+A failed request shows Backpack's own reason and code (`refusal_text`), never its whole reply. The engine's
+`diagnostic::venue_reason` makes it one short line and names a gateway's HTML page instead of quoting it; Phemex, BingX and
+WEEX use it for a refused key.
 
 After a proven unfilled entry cancel, failed leg cancels continue bounded
 independent sibling cleanup, including transport loss and HTTP 408/5xx Unknown

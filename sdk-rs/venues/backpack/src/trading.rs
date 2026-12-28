@@ -2955,7 +2955,7 @@ pub(crate) fn refusal_text(body: &str) -> String {
     }
     const NO_REASON: &str = "no reason given";
     let reason = match serde_json::from_str::<Reply<'_>>(body) {
-        Err(_) => body.trim().to_owned(),
+        Err(_) => body.to_owned(),
         Ok(reply) => {
             let nested = reply
                 .error
@@ -2974,14 +2974,11 @@ pub(crate) fn refusal_text(body: &str) -> String {
             }
         }
     };
+    let reason = safe_cex_engine::diagnostic::venue_reason(&reason);
     if reason.is_empty() {
         return NO_REASON.into();
     }
-    // A gateway can answer with a page of HTML.
-    safe_cex_engine::diagnostic::scrub_text(&reason)
-        .chars()
-        .take(200)
-        .collect()
+    reason
 }
 
 /// A rejected HTTP write: 408 and 5xx do not prove the venue refused it.
@@ -3350,7 +3347,14 @@ mod managed_repair_gate_tests {
             (r#"{"error":"refused"}"#, "refused"),
             (r#"{"detail":"made-up"}"#, "no reason given"),
             ("", "no reason given"),
+            (" \n", "no reason given"),
             ("unavailable\n", "unavailable"),
+            ("try\r\nagain", "try again"),
+            (r#"{"message":"try\nagain"}"#, "try again"),
+            (
+                "<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n</html>",
+                "an HTML page",
+            ),
         ] {
             assert_eq!(super::refusal_text(body), said, "{body}");
         }

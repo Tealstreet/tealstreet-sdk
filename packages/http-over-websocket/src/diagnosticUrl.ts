@@ -80,6 +80,13 @@ const decodeDiagnosticLayer = (text: string): string =>
       }
     });
 
+// Short names that mean a credential only as the whole name of a parameter or field.
+const SHORT_SECRET_NAME =
+  /^(?:pass|passwd|pwd|pw|passcode|pin|otp|totp|creds?|credentials?|bearer|jwt|hmac|seed|mnemonic|privkey|pkey|[as]k)$/;
+
+/** `normalized` is the name in lowercase without separators. */
+export const isShortSecretName = (normalized: string): boolean => SHORT_SECRET_NAME.test(normalized);
+
 export const isDiagnosticSecretKey = (key: string, includeAuthTiming = false): boolean => {
   let decoded = key;
   for (let depth = 0; depth < MAX_DECODE_DEPTH; depth++) {
@@ -91,6 +98,7 @@ export const isDiagnosticSecretKey = (key: string, includeAuthTiming = false): b
   const normalized = decoded.replace(/[^a-z0-9]/gi, '').toLowerCase();
   return (
     /^(?:key|sign|sig|auth|session|.*(?:api|access)sign)$/.test(normalized) ||
+    isShortSecretName(normalized) ||
     /^(?:sub)?accountid$/.test(normalized) ||
     /apikey|secret|password|passphrase|privatekey|accesskey|token|signature|authorization|listenkey|cookie/.test(
       normalized,

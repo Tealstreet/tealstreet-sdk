@@ -2,11 +2,14 @@
 
 `redactDiagnosticData` is the single policy for Requests Log, Loki, diagnostic
 console, Sentry events/breadcrumbs, worker diagnostics and exchange-server logs.
-No sink-specific switches are allowed. `diagnosticText` and `diagnosticConsole`
-only format or forward copies produced by that function.
+`diagnosticText` and `diagnosticConsole`
+only format or forward copies produced by that function. It has one option, `dropUrlQueries`,
+which drops every URL's whole query and fragment; safe-cex always sets it. Add no other
+sink-specific switch.
 
 Credential roles use case-insensitive name substrings (sign/signature, hmac,
-proof, auth, JWT, token, key, passphrase, session, challenge, cookie, password, seed and mnemonic)
+proof, auth, JWT, token, key, passphrase, session, challenge, cookie, password, seed and mnemonic),
+the short whole names in `isShortSecretName` (http-over-websocket `diagnosticUrl.ts`; add new ones there)
 and authenticated header families. Independently of field names, remove long
 hex (40+ characters, excluding constant low-entropy runs), signature-length 0x values, PEM blocks, JWTs, and base64 /
 base64url runs of 32+ characters with at least 3 bits/character entropy. UUIDs,
@@ -19,13 +22,13 @@ record, even when that role's own value is already a `[REDACTED]` marker; a mark
 is a label's complete value only when no record is glued to it.
 
 **What must stay readable.** Traders and live listeners read these copies. An order id
-named as one stays: after `order`, `orders`, `order id` or `orderId=` in text, and in a
-field or list whose name ends in `orderId(s)`, `orderLinkId(s)` or `algoId(s)`. Its shape is
-bounded to `0x` plus at most 64 hex characters, or at most 40 word characters with a digit;
-the same run anywhere else, or a longer one, is redacted. A V8, Safari or Firefox frame with
+named as one stays. In text it follows the whole word `order`, `orders` or `order id(s)`, alone or
+after `client`, `algo`, `parent` or `link`, and is `0x` plus at most 40 hex characters or at most 40
+word characters with a digit. In a field or list its name is one of `orderIdKeys` exactly, and it may
+be `0x` plus at most 64 hex characters. The same run anywhere else, or a longer one, is redacted. A V8, Safari or Firefox frame with
 a source or wasm coordinate (`stack`, or a lone `frame`) is judged per path segment, so a chunk
-path survives. Error copies keep their `cause`. Snake-case field names are names at any length,
-`parameterNames` is a list of names, and `receiptKey` keeps the host's
+path survives; a line whose location holds a label is ordinary text. Error copies keep their `cause`. Snake-case field names are names at any length,
+`parameterNames` is a list of names when every entry is letters, `_` and `-`, and `receiptKey` keeps the host's
 `<uuid>:<instance>:<command>` form. A record after a `[venue]` tag is parsed like any other.
 
 A passphrase or password named in prose loses the quoted value after it, or a next word that

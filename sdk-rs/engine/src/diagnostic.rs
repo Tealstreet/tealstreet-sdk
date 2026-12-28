@@ -228,6 +228,18 @@ pub fn scrub_text(text: &str) -> String {
     out
 }
 
+/// A venue's own words for a refusal, as one short line. A gateway can answer
+/// with a page of HTML, which is never quoted.
+pub fn venue_reason(text: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = line.to_ascii_lowercase();
+    if line.starts_with('<') || lower.contains("<html") || lower.contains("<!doctype") {
+        return "an HTML page".into();
+    }
+    scrub_text(&line).chars().take(MAX_CHARS).collect()
+}
+
 /// Diagnostic serialization keeps the live error or transport value intact.
 pub fn serialize_text<S: serde::Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&scrub(text))

@@ -46,6 +46,25 @@ describe('auth text and diagnostic argument boundaries', () => {
     },
   );
 
+  it.each(['Invalid API-key, IP, or permissions for action', 'Authorization failed'])(
+    'cleans the options after ordinary message %s',
+    (message) => {
+      const request = {
+        url: `https://api.example/order?symbol=BTC&signature=${sentinel}`,
+        headers: { 'X-MBX-APIKEY': sentinel, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbol: 'BTC', sign: sentinel }),
+      };
+      const result = redactWorkerError({ op: 'error', data: [message, { sendToSentry: true, request }] });
+      expect(result.data[0]).toBe(message);
+      expect(result.data[1]).toMatchObject({
+        sendToSentry: true,
+        request: { headers: { 'Content-Type': 'application/json' } },
+      });
+      expect(JSON.stringify(result)).not.toContain(sentinel);
+      expect(JSON.stringify(result)).not.toContain('symbol=BTC');
+    },
+  );
+
   it('still tells the user something failed when the report cannot be copied', () => {
     const options = {
       get sentryData() {
