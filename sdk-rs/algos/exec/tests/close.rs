@@ -897,3 +897,50 @@ async fn an_expired_action_does_not_wait_for_a_read() {
         })
         .await;
 }
+
+/// An account holding `held` XLMUSDT, whose lot is 1.
+fn holding(held: f64) -> Venue {
+    let venue = Venue::new(&["XLMUSDT"]);
+    venue.store.borrow_mut().positions[0].contracts = held;
+    venue.truth.borrow_mut()[0].1 = held;
+    venue
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_under_one_lot_is_sent_only_for_the_whole_position() {
+    for command in ["close", "close 100%", "close long", "close all", "close $5"] {
+        let (venue, result) = run(holding(0.3), command).await;
+        assert_eq!(*venue.sent.borrow(), [("XLMUSDT".to_owned(), 0.3)]);
+        assert_eq!(result["success"], true, "{command}: {result}");
+    }
+    for (held, command) in [
+        (0.6, "close 50%"),
+        (0.6, "close all 50%"),
+        (3., "close 10%"),
+    ] {
+        let (venue, result) = run(holding(held), command).await;
+        assert!(venue.sent.borrow().is_empty(), "{command}");
+        failed_with(&result, "below the venue lot step", "notSent");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_under_one_lot_is_not_sent_from_an_out_of_date_list() {
+    let text = "Your XLMUSDT position is out of date, so this close under one lot wasn’t sent. Try again in a moment.";
+    for command in ["close", "close 100%", "close all"] {
+        let venue = holding(0.3);
+        venue
+            .store
+            .borrow_mut()
+            .loaded
+            .as_mut()
+            .unwrap()
+            .positions_stale = true;
+        let (venue, result) = run(venue, command).await;
+        assert!(venue.sent.borrow().is_empty(), "{command}");
+        assert!(
+            result["error"].as_str().unwrap().contains(text),
+            "{command}: {result}"
+        );
+    }
+}

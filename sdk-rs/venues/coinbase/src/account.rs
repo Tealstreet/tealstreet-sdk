@@ -1358,7 +1358,10 @@ impl Coinbase {
                             let level = if stored { Level::Warn } else { Level::Error };
                             let key = format!("position:{}", symbol.as_deref().unwrap_or(""));
                             self.account.skip_logged.report(cx, key, level, message);
-                            rows.reject(symbol);
+                            let missing = symbol
+                                .clone()
+                                .filter(|symbol| cx.store.market(symbol).is_none());
+                            rows.reject_in(symbol, missing.as_deref().unwrap_or_default());
                             return Ok(());
                         }
                     };
@@ -1997,8 +2000,8 @@ impl Coinbase {
                         builder.rows().iter().map(|p| p.symbol.as_str()),
                     );
                     // An account change while the read was out may postdate its rows.
-                    let complete =
-                        builder.rejected() == 0 && read_revision == self.account.revision;
+                    let current = read_revision == self.account.revision;
+                    let missing = builder.unproven().to_vec();
                     let mut rows =
                         builder.commit(cx.store.positions().iter().cloned(), |p| p.symbol.clone());
                     rows.extend(flat);
@@ -2009,7 +2012,7 @@ impl Coinbase {
                         });
                     }
                     cx.store.set_positions(rows);
-                    cx.store.reconcile_positions(complete);
+                    cx.store.reconcile_positions_except(current, &missing);
                     self.account.position_read_revision = Some(read_revision);
                     self.account.position_generation =
                         self.account.position_generation.wrapping_add(1);

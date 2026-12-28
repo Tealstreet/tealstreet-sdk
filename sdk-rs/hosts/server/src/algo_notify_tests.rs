@@ -1306,8 +1306,12 @@ async fn a_burst_past_the_token_cap_carries_none() {
 #[test]
 fn other_kinds_carry_no_push_tokens() {
     let scope = Scope::new("auth0|u1", "bybit", "synthetic-main", "venue-account");
-    let notification =
-        crate::host_notify::shutdown_warning(false, 1_795_103_600_000).build(&scope, false, 1);
+    let notification = crate::host_notify::shutdown_warning(
+        false,
+        1_795_103_600_000,
+        crate::host_notify::WARNING_LEADS[0],
+    )
+    .build(&scope, false, 1);
     assert!(
         serde_json::to_value(&notification)
             .unwrap()
