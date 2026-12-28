@@ -15,6 +15,7 @@ const orders = vi.hoisted(() => ({
   cancel: vi.fn(async () => undefined),
   refusal: () => undefined,
   closeRefusal: () => undefined,
+  describeError: (error: Error) => ({ reason: error.message, mayHaveTakenEffect: false }),
 }));
 
 vi.mock('../audit-log', async (original) => ({
@@ -108,12 +109,13 @@ const run = (loaded: object) => {
     } as unknown as GatewaySocket,
     'cli-device',
   );
-  return { warned, end };
+  return { warned, end, store };
 };
 
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
+  orders.cancel.mockResolvedValue(undefined);
   setSpikeEngineHostClass(OneClose);
 });
 afterEach(() => {
@@ -121,12 +123,24 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-const text = 'Position closed. Its stops are still open; please check them.';
+const says = 'Spike rule: BTCUSDT long: ';
 
-it('prints and logs that a rule’s close left the stops open when no list proves the side flat', async () => {
+it('prints and logs the market, the side and why when a refused cancel leaves the stops open', async () => {
+  orders.cancel.mockRejectedValue(new Error('Order is locked'));
+  const { warned, end } = run({});
+  await vi.advanceTimersByTimeAsync(30_000);
+  end();
+  const text = `${says}the position is closed, but its stops couldn’t be cancelled (Order is locked). Cancel them yourself.`;
+  expect(orders.cancel).toHaveBeenCalledTimes(1);
+  expect(warned).toEqual([`[main] ${text}`]);
+  expect(recordSpikeEvent).toHaveBeenCalledExactlyOnceWith('main', text, { ok: false });
+});
+
+it('prints and logs that the stops were kept when no list proves the side flat', async () => {
   const { warned, end } = run({ positionsComplete: false });
   await vi.advanceTimersByTimeAsync(30_000);
   end();
+  const text = `${says}we couldn’t confirm that the position closed, so its stops were kept. Check your position and open orders.`;
   expect(orders.market).toHaveBeenCalledTimes(1);
   expect(orders.cancel).not.toHaveBeenCalled();
   expect(warned).toEqual([`[main] ${text}`]);
@@ -134,7 +148,8 @@ it('prints and logs that a rule’s close left the stops open when no list prove
 });
 
 it('cancels them and prints nothing once a current list proves it', async () => {
-  const { warned, end } = run({});
+  const { warned, end, store } = run({});
+  orders.cancel.mockImplementation(async () => void (store.orders = []));
   await vi.advanceTimersByTimeAsync(30_000);
   end();
   expect(orders.cancel).toHaveBeenCalledExactlyOnceWith([stop]);

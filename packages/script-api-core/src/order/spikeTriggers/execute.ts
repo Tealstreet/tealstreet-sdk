@@ -1,6 +1,7 @@
 import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import type { Execution, Market, Order, Position } from '@tealstreet/safe-cex/src/types';
-import type { SpikeAction, SpikeActionResult, SpikeCancelStep, SpikeSendStep } from './engine';
+import type { SpikeAction, SpikeActionResult, SpikeCancelStep, SpikeMessage, SpikeSendStep } from './engine';
+import type { SpikeStopsLeft } from './stopsLeft';
 import type { SpikeText } from './text';
 
 import { OrderSide, OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
@@ -9,7 +10,8 @@ import { nativeAmountRules } from '../nativeAmountRules';
 import { sideOpen } from '../positionSideOpen';
 import { nativePositionSize } from '../positionSizing';
 import { createFilledPartStop, stopStartsOnlyWhenWhole } from './filledPartStop';
-import { awaitCancelSettled, readOrderFills } from './settle';
+import { awaitCancelSettled, readOrderFills, readOrdersAgain } from './settle';
+import { spikeStopsLeftMessage } from './stopsLeft';
 import { englishText } from './text';
 
 /** Waits between looks at a market order's fills, inside the 30 s the engine gives an answer. */
@@ -19,10 +21,16 @@ const FILL_RECHECK_MS = 1_000;
 const RESTING_LOOK_MS = 1_000;
 /** A flat position must show within this for its leftover stops to go; past it they stay. */
 const FLAT_WAIT_MS = 10_000;
-/** What a sent step left behind after its answer: a full close's stops, still open with the side not proven flat. */
-export type SpikeSendEnd = 'stopsLeft' | void;
+/** How a sent step ended after its answer: the stops a full close left open, or cut short with its host or account. */
+export type SpikeSendEnd = SpikeStopsLeft | 'interrupted' | void;
 
-export type SpikeAnswer = (id: number, result: SpikeActionResult) => void;
+/** A filled close's stops, handed over with its answer: what to tell if the host ends before they are dealt with. */
+export type SpikeStopsWait = {
+  readonly firingId: string;
+  readonly orderIds: readonly string[];
+  readonly message: SpikeMessage;
+};
+export type SpikeAnswer = (id: number, result: SpikeActionResult, stops?: SpikeStopsWait) => void;
 
 /** What the venue answered; `sent` is the size that went after the host's own gates, in native units. */
 export type SpikeSent = { readonly ids: readonly string[]; readonly sent: number; readonly stopLoss?: number };
@@ -72,7 +80,8 @@ const defaultDeps: SpikeExecutorDeps = {
   newJob: () => `SPK-${crypto.randomUUID()}`,
   readOrderFills,
   awaitCancelSettled,
-  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  // never what keeps a process alive: a CLI that ends waits for its orders by itself
+  sleep: (ms) => new Promise((resolve) => (setTimeout(resolve, ms) as { unref?: () => void }).unref?.()),
 };
 
 const isEnded = (order: Order | undefined) =>
@@ -109,8 +118,8 @@ export const createSpikeExecutor = (
     const { reason, mayHaveTakenEffect } = orders.describeError(error);
     return { kind: mayHaveTakenEffect ? 'unknown' : 'refused', reason };
   };
-  const say: SpikeAnswer = (id, result) => {
-    if (!disposed) answer(id, result);
+  const say: SpikeAnswer = (id, result, stops) => {
+    if (!disposed) answer(id, result, stops);
   };
   const marketOf = (symbol: string) => exchange.store.marketsBySymbol?.[symbol];
   const rowOf = (id: string) => exchange.store.orders.find((order) => order.id === id);
@@ -152,17 +161,56 @@ export const createSpikeExecutor = (
     return undefined;
   };
 
+  const stopsLeft = (rows: readonly Order[], cause: SpikeStopsLeft['cause'], reason?: string): SpikeStopsLeft => ({
+    cause,
+    ...(reason ? { reason } : {}),
+    mayOpen: rows.some((order) => !order.reduceOnly && order.close !== true),
+  });
+
+  /** Ended in the list, or missing from a current one: from any other list a missing row proves nothing. */
+  const isGone = ({ id }: Order): boolean => {
+    const row = rowOf(id);
+    const { loaded } = exchange.store;
+    return row ? isEnded(row) : loaded.orders === true && loaded.ordersStale !== true;
+  };
+
+  /** Cancels a flat side's stops, and once more only where a fresh read still lists them and the side is still flat. */
+  const cancelStops = async (action: SpikeCloseAction, stops: readonly Order[]): Promise<SpikeSendEnd> => {
+    let open = stops;
+    for (let attempt = 1; ; attempt += 1) {
+      let failed: SpikeActionResult | undefined;
+      await orders.cancel(open).catch((error: unknown) => (failed = failure(error)));
+      if (!failed) {
+        const settled = await Promise.all(open.map((order) => deps.awaitCancelSettled(current, exchange, order)));
+        open = open.filter((_, index) => settled[index].kind === 'stillOpen');
+        if (open.length === 0) return current.isCurrent() ? undefined : 'interrupted';
+      }
+      const read = await readOrdersAgain(exchange, action.symbol, { sleep: deps.sleep, ...current });
+      if (!current.isCurrent()) return 'interrupted';
+      open = open.filter((order) => !(read ? isEnded(rowOf(order.id)) || !rowOf(order.id) : isGone(order)));
+      if (open.length === 0) return;
+      const side = sideOpen(exchange, action.symbol, action.positionSide);
+      if (side !== false) return stopsLeft(open, side ? 'open' : 'unproven');
+      if (!read || attempt === 2)
+        return failed?.kind === 'refused' ? stopsLeft(open, 'refused', failed.reason) : stopsLeft(open, 'unconfirmed');
+    }
+  };
+
   /** A rule's full close removes the side's stops only once a current list proves it flat; a missing row is no proof. */
   const clearStopsOnceFlat = async (action: SpikeCloseAction, leftover: readonly Order[]): Promise<SpikeSendEnd> => {
-    const stillOpen = () => leftover.filter((order) => rowOf(order.id)?.status === OrderStatus.Open);
     for (let waited = 0; ; waited += RESTING_LOOK_MS) {
-      if (!current.isCurrent()) return;
-      if (sideOpen(exchange, action.symbol, action.positionSide) === false) {
-        const open = stillOpen();
-        if (open.length > 0) await orders.cancel(open).catch(() => undefined);
-        return;
+      if (!current.isCurrent()) return 'interrupted';
+      const side = sideOpen(exchange, action.symbol, action.positionSide);
+      const left = leftover.filter((order) => !isGone(order));
+      const listed = left.filter((order) => rowOf(order.id));
+      if (side === false && left.length === 0) return;
+      if (side === false && listed.length === left.length) return cancelStops(action, listed);
+      if (waited >= FLAT_WAIT_MS) {
+        if (left.length === 0) return;
+        if (side !== false) return stopsLeft(left, side ? 'open' : 'unproven');
+        const end = listed.length > 0 ? await cancelStops(action, listed) : undefined;
+        return end ?? stopsLeft(left, 'unconfirmed');
       }
-      if (waited >= FLAT_WAIT_MS) return stillOpen().length > 0 ? 'stopsLeft' : undefined;
       await deps.sleep(RESTING_LOOK_MS);
     }
   };
@@ -180,7 +228,7 @@ export const createSpikeExecutor = (
   const legOf = (action: SpikeCloseAction) =>
     exchange.store.positions?.find((row) => row.symbol === action.symbol && row.side === action.positionSide);
 
-  const sendMarket = async (id: number, action: SpikeAction, ruleId: string): Promise<SpikeSendEnd> => {
+  const sendMarket = async ({ id, action, ruleId, firingId }: SpikeSendStep): Promise<SpikeSendEnd> => {
     const { symbol, size, side } = action;
     const leg = action.kind === 'close' ? legOf(action) : undefined;
     const market = marketOf(symbol);
@@ -191,8 +239,16 @@ export const createSpikeExecutor = (
     const { ids, sent } = await orders.market(action, ruleId);
     if (ids.length === 0) return say(id, { kind: 'unknown' });
     const filled = await proveMarketFill(symbol, ids, sent);
-    say(id, { kind: 'placed', orderIds: ids, sent, ...(filled === undefined ? {} : { filled }) });
-    if (action.kind === 'close' && leftover.length > 0 && filled === sent) return clearStopsOnceFlat(action, leftover);
+    const placed: SpikeActionResult = {
+      kind: 'placed',
+      orderIds: ids,
+      sent,
+      ...(filled === undefined ? {} : { filled }),
+    };
+    if (action.kind !== 'close' || leftover.length === 0 || filled !== sent) return say(id, placed);
+    const message = spikeStopsLeftMessage(action, stopsLeft(leftover, 'unproven'));
+    say(id, placed, { firingId, orderIds: leftover.map((order) => order.id), message });
+    return clearStopsOnceFlat(action, leftover);
   };
 
   /** Reports a limit that ends by itself; the engine asks for the cancel when its time is up. */
@@ -318,7 +374,8 @@ export const createSpikeExecutor = (
   };
 
   return {
-    send: ({ id, ruleId, action }: SpikeSendStep): Promise<SpikeSendEnd> => {
+    send: (step: SpikeSendStep): Promise<SpikeSendEnd> => {
+      const { id, action } = step;
       const market = marketOf(action.symbol);
       const blocked = market && orders.refusal(action, market);
       if (!market || blocked) {
@@ -331,7 +388,7 @@ export const createSpikeExecutor = (
       const { execution } = action;
       const run: Promise<SpikeSendEnd> =
         execution.style === 'market'
-          ? sendMarket(id, action, ruleId)
+          ? sendMarket(step)
           : execution.style === 'chase'
             ? sendChase(id, action)
             : sendLimit(id, action, execution.price);
