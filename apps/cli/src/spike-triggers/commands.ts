@@ -146,7 +146,7 @@ const stateText = (rule: SpikeRule, firings: SpikeFirings, exchange: ExchangeLik
   // an account not connected here is judged where it runs
   const unchecked =
     !exchange && rule.actions.length > 1
-      ? `, unless its exchange can’t confirm order fills: then it needs one rule per action (${rule.account} is not connected here to check)`
+      ? `, unless its exchange can't confirm order fills: then it needs one rule per action (${rule.account} is not connected here to check)`
       : '';
   return `${state.kind === 'coolingDown' ? `waiting until ${timeOf(state.until)} to fire again` : 'on'}${unchecked}`;
 };
