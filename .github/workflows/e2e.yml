@@ -59,6 +59,9 @@ permissions:
   actions: read
 
 env:
+  # A fetch that goes silent ends after a minute, and actions/checkout then tries again.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1
+  GIT_HTTP_LOW_SPEED_TIME: 60
   HUSKY: 0
   TURBO_TELEMETRY_DISABLED: 1
 
@@ -74,6 +77,7 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - name: Checkout
+        timeout-minutes: 5
         uses: actions/checkout@v7
 
       - name: Setup Node.js
@@ -125,6 +129,7 @@ jobs:
 
     steps:
       - name: Checkout
+        timeout-minutes: 5
         uses: actions/checkout@v7
 
       - name: Setup Node.js
@@ -256,6 +261,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
+        timeout-minutes: 5
         uses: actions/checkout@v7
 
       - name: Setup Node.js

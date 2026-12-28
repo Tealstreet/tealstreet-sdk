@@ -10,9 +10,15 @@ What differs from Bybit, measured live 2026-12-24:
   the symbols named beside it and reads the bulk tickers every 2 s instead of 5 s.
 - Every frame is a whole row, so a symbol needs no anchor, no fresh snapshot and no repair. A
   socket with no topic stays open on pings alone.
-- About 30 messages a second closes a socket (`30006`); 6 a second was fine. Topic changes go
-  out at most every 250 ms, as one difference per socket.
-- Market `i` always streams on socket `i % 3`; a refused ticker topic is retried there.
+- About 30 messages a second closes a socket (`30006`). Bitget also documents 240 subscription
+  requests an hour per connection. That counts messages, not channels, and is not enforced
+  today: 301 one-channel subscribes in a minute were all accepted (live 2026-12-24).
+- So topic changes go out at most every 3 s, as one difference per socket, and each connection
+  has an allowance for ticker messages: 120 at once, refilled at 100 an hour. The last 20 are
+  for positions and orders. What has to wait shows its bulk row and counts as old.
+- Market `i` streams on socket `i % 3` until a host names an interest. After that a new ticker
+  goes on socket `1 + i % 2`, so none shares socket 0 with books and candles; one already
+  streaming stays put. A refused ticker topic goes out again with the next change.
 - Bulk rows go in through `Store::show_ticker` and never count as fresh. An algo's
   `ReadTicker` and a trailing stop, measured from the last price, read the one-symbol
   endpoint first when nothing streams the symbol, and refuse `notSent` if it has no answer.

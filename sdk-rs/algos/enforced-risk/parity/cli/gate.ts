@@ -16,7 +16,7 @@ import type { EnforcedRiskAccountPolicy } from '@tealstreet/script-api-core/src/
 import type { OpeningOrderSizing } from '@tealstreet/script-api-core/src/api/CoreApi.types';
 import type { HostOpeningAdmission } from '@tealstreet/script-api-core/src/adapter/HostBindings';
 
-import { OrderSide, OrderType, PositionMode } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
 import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { enforceOpeningRisk } from '@tealstreet/script-api-core/src/order/enforcedRisk';
@@ -34,6 +34,7 @@ import {
   answerCliSend,
   cliLedgerOf,
   hasFreshPositionsRead,
+  isHedgedTrade,
   noteCliFill,
   noteCliPositions,
   noteSentBracket,
@@ -128,12 +129,23 @@ const nativeMinimumOf = (market: Market, exchangeName: string): number => {
   return positive(market.contractSize) ? min / market.contractSize : 0;
 };
 
-const isHedged = (book: EnforcedRiskBook) => book.positions.some((p) => p.positionMode === PositionMode.Hedged);
-
 interface ReadBook {
   readonly book: EnforcedRiskBook;
   readonly hedged: boolean;
 }
+
+/**
+ * Whether an outcome rests on a balance still to be read (web's `planOpening`): under a percentage max loss, everything
+ * but an order that only closes. A fixed max loss never waits.
+ */
+const waitsForBalance = (
+  book: EnforcedRiskBook,
+  policy: Extract<EnforcedRiskAccountPolicy, { kind: 'enforced' }>,
+  outcome: EnforcedRiskOutcome,
+): boolean =>
+  policy.maxLoss.kind === 'percentOfAdjustedBalance' &&
+  !Number.isFinite(book.adjustedBalance) &&
+  (!outcome.send || outcome.capped || outcome.sends.some((part) => !part.reduceOnly));
 
 /** A TWAP admitted at its gate that its manager does not show yet: its reservation stands in for it. */
 interface PendingAlgoStart {
@@ -202,7 +214,7 @@ const readBook = (
     plannedStops: plannedStopsOf(),
     sentBrackets: sentBracketsOf(account, market.symbol),
   });
-  const hedged = isHedged(base);
+  const hedged = isHedgedTrade(account, exchange, market.symbol);
   writeCliLedger(
     account,
     reserveRestingEntries(cliLedgerOf(account), base, account, market.symbol, { at: Date.now(), hedged }),
@@ -334,6 +346,7 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   const leg = legOf(exchange, order);
   const candidate: EnforcedRiskCandidate = { side: order.side, legs: [leg] };
   const outcome = enforceOpeningRisk(decisionBook, candidate, 'cap');
+  if (waitsForBalance(book, policy, outcome)) return refuse(cliRiskMessages.accountNotLoaded());
   if (!outcome.send) return refuse(refusalText(outcome.message));
   // one order in, one order out: a flip the core would split into a close and a new order is refused, as on web
   if (outcome.sends.length !== 1) return refuse(cliRiskMessages.flipRefused());
@@ -581,6 +594,7 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
     );
   let decisionBook = algoBook;
   let outcome = enforceOpeningRisk(decisionBook, candidate, 'cap');
+  if (waitsForBalance(book, policy, outcome)) return refuse(cliRiskMessages.accountNotLoaded());
   if (!outcome.send) return refuseAlgo(outcome);
   // an algo that wholly closes a one-way position carries no risk and starts as it is
   const closing = outcome.sends.reduce((total, part) => total + (part.reduceOnly ? part.nativeSize : 0), 0);

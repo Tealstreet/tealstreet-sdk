@@ -1,6 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 //! Behavioral contracts use the documented native transaction fields.
 mod support;
+use safe_cex_engine::builder_fee::BuilderFee;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{Action, Command, Engine, Event, HttpRequest, Notice, Outcome, TimerId};
 use safe_cex_venue_lighter::Lighter;
@@ -2342,6 +2343,114 @@ fn a_builder_fee_exempt_account_skips_the_tier_and_approval_reads_and_signs_with
             "robinhood={robinhood}"
         );
     }
+}
+
+fn fee_options(robinhood: bool, builder_fee: BuilderFee) -> Options {
+    let mut opts = options();
+    opts.robinhood = robinhood;
+    opts.builder_fee = builder_fee;
+    opts
+}
+
+/// Answers the fee gate of the order just placed with an approval of `cap` for takers.
+fn approve_up_to(e: &mut Engine<Lighter>, robinhood: bool, cap: u32) {
+    let tier = http(e, "accountLimits");
+    reply(e, &tier, 200, r#"{"code":200,"user_tier_name":"plus"}"#);
+    let approval = http(e, "/account?");
+    let account = if robinhood { 47296 } else { 158385 };
+    let row = json!({"account_index":account,"approval_expiry":NOW as u64 + 100_000,
+        "max_perps_taker_fee":cap,"max_perps_maker_fee":0});
+    reply(
+        e,
+        &approval,
+        200,
+        &json!({"code":200,"accounts":[{"approved_integrators":[row]}]}).to_string(),
+    );
+}
+
+fn signed_fees(e: &mut Engine<Lighter>) -> Value {
+    let nonce = http(e, "nextNonce");
+    reply(e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    wire(&http(e, "sendTx"))["L2TxAttributes"].clone()
+}
+
+/// The approval read compares with the trader's own rate, not the standard one.
+#[test]
+fn a_traders_own_rate_is_signed_for_takers_and_needs_only_its_own_approval() {
+    for robinhood in [false, true] {
+        for rate in [25, 100, 500] {
+            let (mut e, _) = ready_with(fee_options(robinhood, BuilderFee::Rate(rate)));
+            place(&mut e, vec![limit()]);
+            approve_up_to(&mut e, robinhood, rate);
+            let account = if robinhood { 47296 } else { 158385 };
+            assert_eq!(signed_fees(&mut e), json!({"1":account,"2":rate,"3":0}));
+
+            let (mut e, _) = ready_with(fee_options(robinhood, BuilderFee::Rate(rate)));
+            place(&mut e, vec![limit()]);
+            approve_up_to(&mut e, robinhood, rate - 1);
+            assert!(failure(&mut e).contains("Approve Builder Fee"));
+        }
+    }
+}
+
+/// A charged spot fill would fail that day's fee ingest.
+#[test]
+fn no_rate_reaches_a_spot_order_because_spot_symbols_are_refused_before_any_request() {
+    let meta = META.replace(
+        r#""order_book_details":["#,
+        r#""order_book_details":[{"market_id":2048,"symbol":"ETH/USDC","status":"active","market_type":"spot","supported_size_decimals":3,"supported_price_decimals":2,"min_base_amount":"0.001","min_quote_amount":"1"},"#,
+    );
+    let (mut e, _) = ready_with_meta(fee_options(false, BuilderFee::Rate(100)), &meta);
+    let spot = json!({"symbol":"ETH/USDC","type":"limit","side":"buy","amount":0.2,"price":90});
+    place(&mut e, vec![order(spot)]);
+    let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::Http(_))),
+        "{actions:?}"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 7, .. })))
+    );
+}
+
+#[test]
+fn a_zero_or_unknown_rate_signs_without_attributes_tier_or_approval() {
+    for robinhood in [false, true] {
+        for fee in [BuilderFee::Unknown, BuilderFee::Rate(0)] {
+            let (mut e, _) = ready_with(fee_options(robinhood, fee));
+            // `begin` finds the nonce read first: no fee gate ran.
+            let sent = begin(&mut e, vec![limit()]);
+            assert!(wire(&sent).get("L2TxAttributes").is_none(), "{fee:?}");
+        }
+    }
+}
+
+#[test]
+fn a_rate_read_late_applies_to_the_next_order_and_not_the_one_being_signed() {
+    let set = |e: &mut Engine<Lighter>, fee| {
+        e.handle(NOW, Event::Command(Command::SetBuilderFee { fee }));
+    };
+    let (mut e, _) = ready_with(fee_options(false, BuilderFee::Unknown));
+    place(&mut e, vec![limit()]);
+    let nonce = http(&mut e, "nextNonce");
+    set(&mut e, BuilderFee::Rate(100));
+    reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let first = http(&mut e, "sendTx");
+    assert!(wire(&first).get("L2TxAttributes").is_none());
+    ack(&mut e, &first);
+
+    // A later failed read keeps the known rate.
+    set(&mut e, BuilderFee::Unknown);
+    place(&mut e, vec![limit()]);
+    approve_up_to(&mut e, false, 100);
+    set(&mut e, BuilderFee::Rate(500));
+    let sent = http(&mut e, "sendTx");
+    assert_eq!(
+        wire(&sent)["L2TxAttributes"],
+        json!({"1":158385,"2":100,"3":0})
+    );
 }
 
 #[test]

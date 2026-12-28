@@ -122,6 +122,8 @@ export interface HttpPacket {
   /** Native admission hint; never sent as an HTTP header or payload field. */
   readClass?: 'normal' | 'critical' | 'reconciliation' | 'bulk';
   signal?: AbortSignal;
+  /** Once sent, only `signal` ends the request: its owner keeps the time limit. */
+  endsBySignal?: boolean;
   /** Host-only observation; never serialized or used for admission authority. */
   onPreparationStage?(stage: HttpPreparationStage, route?: 'direct' | 'proxy' | 'tunnel'): void;
   /** Diagnostic-only observation after invoking fetch; never grants admission. */
@@ -163,6 +165,8 @@ export interface Transport {
   /** Upgrade headers must be supported without dropping authentication. */
   webSocketHeaders?: boolean;
   now(): number;
+  /** A write is going out: until the returned call, `now` leaves out any time the page does not run. */
+  awaitAnswer?(): () => void;
   connect(
     url: string,
     handlers: { binary?: boolean; onBinary?(data: Uint8Array): void; context?: { feed: string; recover: boolean; rejectRoute?: boolean }; channel?: 'public' | 'private' | 'business'; publicTopics?: boolean; headers?: Record<string, string>; onOpen(): void; onMessage(text: string): void; onClose(code?: number): void; onRouteExhausted?(): void },
@@ -251,8 +255,8 @@ export interface EngineHandlers {
    * Complete events are idempotent and may repeat for duplicate native done. */
   onCommandProgress?(event: CommandProgress): void;
   /** Structured events at or above the engine's `logLevel` option, plus semantic
-   * history.incomplete markers regardless of level; Info+ also reach `onLog`
-   * when this is absent. */
+   * history.incomplete markers and the ws.public_unavailable / ws.public_recovered
+   * pair regardless of level; Info+ also reach `onLog` when this is absent. */
   onEvent?(event: EngineEvent): void;
   /** A socket opened, received its first frame, or closed; never per frame. */
   onSocketChange?(): void;
@@ -635,6 +639,8 @@ export interface WasmEngineLike {
   restoreRestartState?(scope: string, record: Uint8Array): number;
   /** How many restart links the engine holds now. */
   restartLinkCount?(): number | undefined;
+  /** Brackets dropped for room without being known closed; absent on a build that cannot share its record. */
+  restartLinksDropped?(): number | undefined;
   /** `[step, minimum, contracts]` for each slice now, in order units; absent on older builds. */
   sliceMinimum?(symbol: string, marketOrder: boolean, reduceOnly: boolean, slices: number): Float64Array | undefined;
   takeFrame(now: number, marketOnly: boolean): Uint8Array | undefined;
@@ -654,6 +660,8 @@ export interface WasmEngineLike {
   httpChunk(request: number, data: Uint8Array, now: number): string;
   httpEnd(request: number, now: number): string;
   httpFailed(request: number, error: string, now: number): string;
+  /** Our proxy refused the login before forwarding; older engines settle it as `httpFailed`. */
+  httpProxyRefused?(request: number, error: string, now: number): string;
   /** Explicit read-route retry; older engines have no terminal route holds. */
   reconnectRoutes?(now: number): string;
   signingPending?(attempt: number): boolean;
@@ -710,7 +718,7 @@ export class EngineHost {
   hostedSigning(input: HostedSigningInput): Promise<HostedSigningOutput>;
   /** Device answer for a keyless server's wallet ws-auth request, signed by the
    * local provider; refuses an injected signer. Returns the venue's encoded result. */
-  hostedWalletSigning(input: { toSign: string; outputFormat: 'txflow-agent' | 'txflow-address' | 'asterdex-address' | 'asterdex-hmac' | 'asterdex-wallet' | 'grvt-order' | 'grvt-address' | 'hyperliquid-l1' | 'hyperliquid-address' | 'lighter-tx' | 'paradex-stark' | 'paradex-public' }): string;
+  hostedWalletSigning(input: { toSign: string; outputFormat: 'txflow-agent' | 'txflow-address' | 'asterdex-address' | 'asterdex-hmac' | 'asterdex-wallet' | 'grvt-order' | 'grvt-address' | 'derive-address' | 'derive-login' | 'derive-order' | 'hyperliquid-l1' | 'hyperliquid-address' | 'lighter-tx' | 'paradex-stark' | 'paradex-public' }): string;
   /** Resolves with the command's result for commands that report one. */
   command(command: { op: string; [field: string]: unknown }, options?: CommandOptions): Promise<unknown>;
   /** With `marketOnly`, only books, candles and fills. */
@@ -724,8 +732,8 @@ export class EngineHost {
   exportRestartState(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */
   restoreRestartState(scope: string, record: ArrayBuffer | Uint8Array): boolean;
-  /** Diagnostics: links held now, and why the last record given was refused. */
-  restartLinks(): { held: number; refusal?: RestartRefusal } | undefined;
+  /** Diagnostics: links held now, open brackets dropped for room, and why the last record given was refused. */
+  restartLinks(): { held: number; droppedOpen?: number; refusal?: RestartRefusal } | undefined;
   /** The step and smallest order the venue takes now, as a TWAP start is gated on them, and
    * whether they count contracts (`Market.contractSize` coin each) rather than coin. */
   sliceMinimum(

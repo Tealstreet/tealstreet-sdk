@@ -41,6 +41,7 @@ export const SECTION = {
   REQUEST_STATS: 35,
   ORDERS_READ_TOKEN: 36,
   OPTION_TICKERS: 37,
+  TICKER_RECEIPTS: 38,
 };
 
 export const NONE = 0xffffffff;
@@ -49,6 +50,9 @@ export const TICKER_FIELDS = [
   'bid', 'ask', 'last', 'mark', 'index', 'percentage',
   'openInterest', 'fundingRate', 'fundingTime', 'volume', 'quoteVolume', 'midPrice',
 ];
+
+/** `wire::ticker_receipt_flag`: last is a trade print, and last itself was reported. */
+export const TICKER_RECEIPT = Object.freeze({ LAST_IS_TRADE: 1, LAST_REPORTED: 2 });
 
 const LEGACY_TICKER_FIELDS = TICKER_FIELDS.slice(0, 11);
 const REVISED_SECTIONS = new Set([SECTION.MARKETS, SECTION.TICKERS, SECTION.TICKER_DELTAS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.FILLS, SECTION.SETTINGS, SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
@@ -99,6 +103,9 @@ const CAPABILITY_ENUMS = [
   ['closedPositionFormat', ['unsupported', 'bybit', 'okx', 'blofin', 'bitunix']],
   ['fillHistoryTime', ['asProvided', 'secondsOrMilliseconds', 'nonnegativeSecondsOrMilliseconds']],
 ];
+// A newer engine's value for these only turns off one history read, so the account still loads.
+// `unknown` is no engine value: the fills read refuses it. Any other unknown value is refused.
+const UNKNOWN_ENUMS = { positionHistory: 'unsupported', closedPositionFormat: 'unsupported', fillHistoryTime: 'unknown' };
 // CAPABILITIES' optional third word: the option record, absent from older engines.
 const OPTION_FLAGS = ['chain', 'ivOrders', 'marketOrders', 'triggerOrders', 'restingReduceOnly', 'nativeAmend'];
 const OPTION_TIME_IN_FORCE = ['GoodTillCancel', 'ImmediateOrCancel', 'FillOrKill', 'PostOnly'];
@@ -110,11 +117,20 @@ const optionCapabilities = (word) => {
     record[name] = ((word >>> bit) & 1) === 1;
   });
   record.timeInForce = OPTION_TIME_IN_FORCE.filter((_, bit) => ((word >>> (8 + bit)) & 1) === 1);
-  record.accountGreeks = OPTION_GREEKS[(word >>> 12) & 0xf];
-  record.rfq = OPTION_RFQ[(word >>> 16) & 0xf];
-  if (record.accountGreeks === undefined) throw new Error('unknown capability optionCapabilities.accountGreeks');
-  if (record.rfq === undefined) throw new Error('unknown capability optionCapabilities.rfq');
+  // A newer engine's value is one this reader cannot use, so that feature is not available.
+  record.accountGreeks = OPTION_GREEKS[(word >>> 12) & 0xf] ?? 'none';
+  record.rfq = OPTION_RFQ[(word >>> 16) & 0xf] ?? 'none';
   return record;
+};
+/** The fields of a record received as JSON whose value this reader does not know and need not refuse. */
+export const unknownCapabilityFields = (record) => {
+  const options = record.optionCapabilities ?? {};
+  const known = [
+    ...CAPABILITY_ENUMS.filter(([name]) => name in UNKNOWN_ENUMS).map(([name, values]) => [name, values, record[name]]),
+    ['accountGreeks', OPTION_GREEKS, options.accountGreeks],
+    ['rfq', OPTION_RFQ, options.rfq],
+  ];
+  return known.filter(([, values, value]) => value !== undefined && !values.includes(value)).map(([name]) => name);
 };
 export const LOADED_FLAG = { BALANCE: 1, ORDERS: 2, MARKETS: 4, TICKERS: 8, POSITIONS: 16, POSITIONS_COMPLETE: 32, ORDERS_STALE: 64, POSITIONS_STALE: 128 };
 export const STATUS_FLAG = { HEDGED: 1, LATENCY_MEASURED: 2 };
@@ -985,6 +1001,14 @@ export class Frame {
       subscribed: (i) => Boolean(flags(i) & 1), active: (i) => Boolean(flags(i) & 2), ageMs };
   }
 
+  /** Watched rows the venue delivered since the last frame, changed or not: [row, TICKER_RECEIPT flags]. */
+  tickerReceipts() {
+    const section = this.first(SECTION.TICKER_RECEIPTS);
+    if (!section) return undefined;
+    if (section.length % 8) throw new Error('invalid ticker receipt length');
+    return new Uint32Array(this.buffer, section.offset, section.length / 4);
+  }
+
   /** Source receipt times, independent of price changes: [row, last, mark, index]. */
   tickerObservations() {
     const section = this.first(SECTION.TICKER_OBSERVATIONS);
@@ -1209,7 +1233,7 @@ export class Frame {
       if (name !== null) record[name] = ((flags >>> bit) & 1) === 1;
     });
     CAPABILITY_ENUMS.forEach(([name, values], field) => {
-      const value = values[(enums >>> (field * 4)) & 0xf];
+      const value = values[(enums >>> (field * 4)) & 0xf] ?? UNKNOWN_ENUMS[name];
       if (value === undefined) throw new Error(`unknown capability ${name}`);
       record[name] = value;
     });
@@ -1223,6 +1247,21 @@ export class Frame {
     // Never framed: a mirror never asks for the referral code, only the engine that signs does.
     record.referrer = false;
     return record;
+  }
+
+  /** The fields `capabilities()` read as not available because their number is newer than this reader. */
+  unknownCapabilities() {
+    const section = this.first(SECTION.CAPABILITIES);
+    if (!section) return [];
+    requireEnd(section, section.offset + 8);
+    const enums = this.view.getUint32(section.offset + 4, true);
+    const numbers = CAPABILITY_ENUMS.map(([name, values], field) => [name, values, (enums >>> (field * 4)) & 0xf])
+      .filter(([name]) => name in UNKNOWN_ENUMS);
+    if (section.length >= 12 && (this.view.getUint32(section.offset, true) >>> CAPABILITY_FLAGS.indexOf('options')) & 1) {
+      const word = this.view.getUint32(section.offset + 8, true);
+      numbers.push(['accountGreeks', OPTION_GREEKS, (word >>> 12) & 0xf], ['rfq', OPTION_RFQ, (word >>> 16) & 0xf]);
+    }
+    return numbers.filter(([, values, value]) => values[value] === undefined).map(([field, , value]) => ({ field, value }));
   }
 
   status() {

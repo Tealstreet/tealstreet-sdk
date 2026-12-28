@@ -61,8 +61,8 @@ commands, nuke) as well as the hosted server, and reads the mode from `Store::un
 which the Bitget venue sets whenever its detected mode changes (unknown reads false).
 **In TypeScript no cut is silent**: `onLocked` fires for held size and for orders ahead
 alike, `cutText` words it, and `placeOrder`/`placeOrders` results carry it as `cut`/`cuts`.
-The Rust `clamp` (`sdk-rs/algos/exec/src/placement.rs`) still cuts without saying so, and
-its `close` still reports success on acceptance (TEAL-1180).
+The Rust `close` shows its cuts in the same words (TEAL-1180); a reduce-only `buy`/`sell`
+there is still cut without saying so (`clamp` in `sdk-rs/algos/exec/src/placement.rs`).
 
 **Enforced risk mode's policy is here** (TEAL-452,
 `docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):
@@ -804,6 +804,23 @@ entries } }` names every entry the trader can cancel (working rows and
   resting rider reserved with `bracketStop: null` before round 16 is still
   read as having no stop: flat, every opening on its side refuses
   (`beyondLastStop`) until it leaves.
+- **A send in flight may land late** (TEAL-801). Every walk fills a send at
+  its own level before price passes it; it may instead land after price
+  crossed that level and stops past it fired, then fill at its terms or
+  better. Rows cannot: the matching engine fills a resting order before price
+  passes it. A send with its own stop is bounded wherever it lands: the
+  bracket attaches at the fill, fires at once where price already passed it,
+  and the lot loses no more than in time. Every resting send carries one
+  (above), so TEAL-695's independent single-term reservations need no late
+  listing. The TEAL-801 properties land each send at its level, after any
+  later stop or bracket, or past them all, beside closer edits, riders and
+  openings: admitted edits and openings stay within the larger of the max
+  loss and the worst before (`TEAL_801_EDIT_RUNS`, `TEAL_801_OPEN_RUNS`).
+  A stopless at-once rider (`bracketStop: null`) rests on the at-once
+  premise: landing after the stop it rides fired, nothing closes it. Listing
+  that world would refuse every stopless market add, so the premise stays,
+  pinned long and short; such a book is already unbounded late, and an edit
+  beside it raises no late worst case.
 - **The venue's listed worlds may clear what the strict walk refuses**
   (TEAL-491). The strict walk is an upper bound: the whole-position view
   prices every lot at the farthest stop or bracket and lets sized stops
@@ -1028,8 +1045,9 @@ entries } }` names every entry the trader can cancel (working rows and
   one Full stop covered the position); Phemex and HyroTrader stay
   position-scoped. The admitted venues and resting kinds are
   `attachesStopOnResting` in `enforcedRiskPlannedStopVenues.ts` (TEAL-465),
-  which hosts pass as the book's `attachedStopOnResting`; resting limits only:
-  no venue is measured with a stop on a stop entry. `attachedStopHeldBy` beside
+  which hosts pass as the book's `attachedStopOnResting`; resting limits,
+  and a trigger (stop) entry on Bybit linear only (TEAL-1286: a venue needs the
+  stop order-scoped and covering a part fill). `attachedStopHeldBy` beside
   it says where auto stop loss cannot move such a stop afterwards, and why
   (TEAL-1004): a host whose stop follows the order refuses an add that needs one
   moved there. A venue admitted to the first list goes on the second until its
@@ -1906,7 +1924,8 @@ metadata map used to fail the write rather than skip an optimisation.
 
 **A size that rounds to 0 is never sent (TEAL-1165).** Venues read 0 on a stop or take
 profit as the whole position, so `assertSendableOrderSize` judges the size as asked beside the
-rounded one: only an explicit 0 on a stop-like order passes. `prepareOrder`, the adapter's amend
+rounded one: only an explicit 0 on a stop-like order passes. Negative and non-finite sizes get their own
+text ("is not a valid size"). `prepareOrder`, the adapter's amend
 and the MCP server's `amend_order` all call it; do not add another copy. It cannot see a 0 the
 caller already rounded, so a caller must pass the raw size.
 

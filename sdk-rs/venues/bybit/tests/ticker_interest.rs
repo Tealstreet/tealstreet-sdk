@@ -833,6 +833,13 @@ fn stale(h: &Harness, symbol: &str) -> bool {
 
 #[test]
 fn an_algo_reads_a_stale_ticker_into_the_store_and_streams_it_for_a_while() {
+    let receipted = |h: &mut Harness| {
+        let now = h.now;
+        h.engine.take_frame(now).is_some_and(|frame| {
+            safe_cex_engine::wire::sections(frame)
+                .any(|(kind, _)| kind == safe_cex_engine::wire::section::TICKER_RECEIPTS)
+        })
+    };
     let v = Variant::Linear;
     let mut h = ready(v, Some(symbols(&[])));
     assert_eq!(
@@ -842,6 +849,9 @@ fn an_algo_reads_a_stale_ticker_into_the_store_and_streams_it_for_a_while() {
     );
     run(&mut h, v, 10_000.0);
     assert!(stale(&h, "SOLUSDT") && stale(&h, "ETHUSDT"));
+    h.command(Command::SetTickerReceipts {
+        symbols: vec!["SOLUSDT".into()],
+    });
     algo_read(&mut h, 40, "SOLUSDT");
     assert_eq!(streaming(&h, v), BTreeSet::from(["SOL".to_owned()]));
     assert!(h.result(40).is_none());
@@ -849,7 +859,9 @@ fn an_algo_reads_a_stale_ticker_into_the_store_and_streams_it_for_a_while() {
     assert!(h.result(40).unwrap().is_ok());
     assert_eq!(last(&h, "SOLUSDT"), 3100.0);
     assert!(!stale(&h, "SOLUSDT") && stale(&h, "ETHUSDT"));
+    assert!(!receipted(&mut h), "a read is no delivery");
     snapshot(&mut h, v, "SOLUSDT", "3110");
+    assert!(receipted(&mut h));
     run(&mut h, v, 10_000.0);
     assert!(!stale(&h, "SOLUSDT"), "streamed, so live");
     run(&mut h, v, 60_000.0);
