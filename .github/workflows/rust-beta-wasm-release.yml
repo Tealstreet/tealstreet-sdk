@@ -44,6 +44,9 @@ concurrency:
 env:
   RUST_BETA_HOLD: ${{ vars.RUST_BETA_HOLD }}
   WASM_BINDGEN_VERSION: 0.2.129
+  # A fetch that goes silent ends after a minute, and actions/checkout then tries again.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1
+  GIT_HTTP_LOW_SPEED_TIME: 60
 
 jobs:
   roster:
@@ -80,7 +83,8 @@ jobs:
           [[ "$TAG" == "rust-beta-wasm-${SDK_SHA:0:11}" ]] || { echo "tag must name sdk_sha"; exit 1; }
           echo "sdk_sha=$SDK_SHA" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ steps.source.outputs.sdk_sha }}
           fetch-depth: 0
@@ -185,7 +189,8 @@ jobs:
     env:
       SAFE_CEX_WASM_OPT: required
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.roster.outputs.sdk_sha }}
       - uses: actions/setup-node@v4
@@ -238,7 +243,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.roster.outputs.sdk_sha }}
       - uses: actions/setup-node@v4

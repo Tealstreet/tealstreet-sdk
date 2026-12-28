@@ -537,6 +537,30 @@ describe('Rust worker engine ownership', () => {
     ).toBe(true);
   });
 
+  it('gives a running engine the rate once it is read, and its replacement the same one (TEAL-758)', async () => {
+    const built: unknown[] = [];
+    setWasmEngineLoader(async () => ({
+      WasmEngine: class extends ControlledEngine {
+        constructor(venue: string, config: string) {
+          super(venue);
+          built.push(JSON.parse(config).builderFeeBps);
+        }
+      },
+    }));
+    const { worker } = createWorker({}, 'same-name', undefined, 'lighter');
+    worker.handlePayload({ op: 'ui:state', data: { builderFeeBps: null } });
+    expect(await start(worker)).toBe(true);
+    worker.handlePayload({ op: 'ui:state', data: { builderFeeBps: 1 } });
+    worker.handlePayload({ op: 'ui:state', data: { builderFeeBps: 1 } });
+    worker.handlePayload({ op: 'ui:state', data: { builderFeeBps: null } });
+    expect(sources[0].commands.filter((command) => command.op === 'setBuilderFee')).toEqual([
+      expect.objectContaining({ op: 'setBuilderFee', bps: 1 }),
+    ]);
+    await panic(sources[0]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(built).toEqual([null, 1]);
+  });
+
   it.each(['dispose', 'deactivate'] as const)('%s cancels a queued recovery', async (op) => {
     const { worker } = createWorker();
     await start(worker);

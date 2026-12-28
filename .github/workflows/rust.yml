@@ -66,6 +66,9 @@ concurrency:
 # No global RUSTFLAGS: it would replace sdk-rs/.cargo/config.toml's flags,
 # including the wasm stack size. Warnings are denied per command instead.
 env:
+  # A fetch that goes silent ends after a minute, and actions/checkout then tries again.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1
+  GIT_HTTP_LOW_SPEED_TIME: 60
   CARGO_INCREMENTAL: 0
   CARGO_BUILD_JOBS: 4
   # libgit2 has dropped git-dependency fetches on transient TLS errors; the git CLI
@@ -88,7 +91,8 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
@@ -127,7 +131,8 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -181,7 +186,8 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.wasm-size-source.outputs.merge }}
           fetch-depth: 2
@@ -230,7 +236,8 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22.23.4
@@ -283,7 +290,8 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
@@ -308,7 +316,8 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
@@ -333,7 +342,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
@@ -429,7 +439,8 @@ jobs:
               CARGO_TARGET_DIR=target cargo test --locked --no-fail-fast --manifest-path hosts/native/tests/barrier-feature-unification/Cargo.toml --features host-barriers
               node ../scripts/node-test.mjs hosts/wasm/js/hostmanagedhttp.test.mjs hosts/wasm/js/hostmanagedhttp-group.test.mjs
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       # Workspace test binaries exhausted runner storage; that row caches sources only.
       - uses: actions/cache@v6
         with:
@@ -487,7 +498,8 @@ jobs:
           --health-timeout 3s
           --health-retries 15
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/cache@v6
         with:
           path: |
@@ -522,7 +534,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/cache@v6
         with:
           path: |
@@ -556,7 +569,8 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -648,7 +662,8 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -754,7 +769,8 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -868,7 +884,8 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -926,7 +943,8 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -1125,7 +1143,8 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
@@ -1179,7 +1198,8 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
@@ -1383,7 +1403,8 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 1
@@ -1666,7 +1687,8 @@ jobs:
       run:
         working-directory: .
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
