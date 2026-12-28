@@ -7,16 +7,27 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-28 — combined ceiling for #4745 on master with #4728 and #4758
+## 2026-12-28 — combined ceiling for #4745 on master with #4671
 
-An expected size, not a measurement of the merge. On master `26d0c03ff1` CI measured 23019195 B with #4728
-(`8a4919ee`); #4758 (`7f72ef92`) adds 907 B. #4745 (TEAL-1036, TEAL-1005) adds 31953 B: 23032461 B at `06c40e1b` against
-23000508 B for master `ca78efd16e`. Rule 17 adds the 10240 B reserve and rounds up to a KiB. No family cap changes. It
-replaces this PR's earlier 23037952 B, set before #4728 raised master's cap.
+An expected size, not a measurement of the merge. All parts are CI figures over master `5b3024dc21` (23019195 B): #4671
+measured 23026675 B at `934c82e5`, #4787 and #4824 add 120 B (`ff367094`), and #4745 (TEAL-1036, TEAL-1005) adds
+32145 B (23051340 B at `761559cc`). Rule 17 adds the 10240 B reserve and rounds up to a KiB. No family cap changes.
 
 | module | expected B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | 23052055 | 23023616 | 23062528 |
+| combined | 23058940 | 23036928 | 23069696 |
+
+## 2026-12-28 — #4671 raises the combined ceiling after #4728
+
+The expected size adds two CI figures; it is not a measurement of the merge. Master `5b3024dc21` has the same tree as
+#4728's `8a4919ee67`, measured at [23019195](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52190372287/job/161397472338) B.
+SDK #4671 (TEAL-1205) adds 7,250 B: `c28a214c1a` at [23007758](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52186786397/job/161387315119) B
+over its master `ca78efd16e` at [23000508](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180861878/job/161360870922) B.
+The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
+
+| module | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 23026445 | 23023616 | 23036928 |
 
 ## 2026-12-27 — #4728 raises the combined ceiling
 

@@ -35,6 +35,9 @@ Owners. Comment in your own section, and don't edit anyone else's.
   - CA certs in the image are harmless but not required.
 - **Signals:** SIGTERM starts a graceful drain. Clients get a `1001` close, and accounts are disposed. The process exits within 10s.
 - **Logs:** JSON lines on stdout. Warn and above go to stderr as well.
+  - `attached <name> (<exchange>) <mode> client <id> socket <id> session <prefix>`: an account joined a session.
+  - `first full data sent <name> client <id>`: that client's first snapshot went out. Every
+    re-snapshot is a new client, so a held account's line names a later client than its `attached` line.
 
 ### Image contract (codex-mxb4mq)
 
