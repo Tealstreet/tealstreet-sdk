@@ -59,7 +59,7 @@ fn seal(marks: &mut HashMap<String, Mark>, symbol: &str, epoch: u64, blocks: boo
     mark.blocks |= blocks;
 }
 
-fn native(id: &str) -> &str {
+pub(crate) fn native(id: &str) -> &str {
     [
         "__stop_loss",
         "__take_profit",

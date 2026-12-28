@@ -136,6 +136,13 @@ impl GoneOrders {
             .retain(|hold| hold.command != command || hold.result.is_some());
     }
 
+    /// Whether the command named a gone order and is still at the venue.
+    #[cfg(feature = "cancel-split")]
+    pub(crate) fn found(&self, command: CommandId) -> bool {
+        let mut open = self.holds.iter().filter(|hold| hold.result.is_none());
+        open.any(|hold| hold.command == command)
+    }
+
     /// Takes the command's success when it named gone orders. `Err` returns it to publish.
     pub(crate) fn hold(
         &mut self,
