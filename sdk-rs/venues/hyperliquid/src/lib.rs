@@ -1439,21 +1439,6 @@ impl Venue for Hyperliquid {
         true
     }
 
-    fn splits_cancels() -> bool {
-        true
-    }
-    /// One signed action cancels any number of orders and answers for each.
-    fn cancel_group(
-        &self,
-        _order: &safe_cex_engine::model::Order,
-    ) -> safe_cex_engine::cancel_split::CancelGroup {
-        safe_cex_engine::cancel_split::CancelGroup {
-            key: 1,
-            max: usize::MAX,
-            one_symbol: false,
-        }
-    }
-
     /// Hyperliquid's flat minimum order value; metadata does not publish it.
     fn order_minimum(
         &self,
