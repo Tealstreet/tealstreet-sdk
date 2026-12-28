@@ -2632,6 +2632,48 @@ fn a_stop_for_an_entry_that_may_rest_goes_on_the_entry() {
     }
 }
 
+/// Nobody may wait for an order under an ID that no order carries.
+#[test]
+fn a_stop_kept_whole_on_its_entry_says_its_client_id_was_not_used() {
+    let named = |mut stop: Value, id: &str| {
+        stop["clientOrderId"] = json!(id);
+        stop
+    };
+    let flat = || StopRun {
+        contracts: 0.0,
+        ..StopRun::new(true)
+    };
+    let run = flat().send(vec![
+        resting_entry(0.4),
+        resting_entry(0.2),
+        named(stop_of(0.6), "my-stop"),
+        named(target_of(0.6), "my-target"),
+    ]);
+    assert_eq!(run.sent, ["orders 0.4", "orders 0.2"]);
+    assert!(run.is_ok(), "{:?}", run.h.done);
+    assert_eq!(
+        run.warnings(),
+        [
+            "Your BTCUSDT stop loss is set on its entry order, so its client order ID my-stop was not used.",
+            "Your BTCUSDT take profit is set on its entry order, so its client order ID my-target was not used.",
+        ]
+    );
+
+    // With a position open, the separate stop carries the ID.
+    let run = StopRun::new(true).send(vec![resting_entry(0.4), named(stop_of(1.4), "my-stop")]);
+    assert_eq!(run.stop_clients, ["my-stop"]);
+    assert!(run.is_ok() && run.warnings().is_empty());
+
+    // A refused entry holds no stop, so there is nothing to say about its ID.
+    let run = StopRun {
+        refuse_first_batch: true,
+        ..flat()
+    }
+    .send(vec![resting_entry(0.4), named(stop_of(0.4), "my-stop")]);
+    assert!(!run.is_ok());
+    assert!(run.warnings().is_empty());
+}
+
 #[test]
 fn a_stop_that_must_stay_separate_never_goes_on_the_entry() {
     let with = |mut order: Value, key: &str, value: Value| {

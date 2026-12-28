@@ -328,7 +328,8 @@ has not been measured.
 
 On a unified account the stop or take profit is put on the entry itself (`stops_on_entries`), and the
 separate stop keeps only the open position and what fills at once. From flat no separate stop is sent, so
-the command answers with the entry's ID alone and a client ID given for that stop is not used.
+the command answers with the entry's ID alone. A client ID given for that stop is on no order: once the
+entry is accepted, a warning names it (`unusedClientOrderId` on the engine event), so nobody looks it up.
 
 Measured live 2026-12-28, XRPUSDT, hedge and one-way:
 

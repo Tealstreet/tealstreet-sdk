@@ -272,6 +272,12 @@ enum Parked {
     Plan(ConditionWait, Condition),
 }
 
+struct UnusedStopId {
+    symbol: String,
+    is_take_profit: bool,
+    client: String,
+}
+
 struct Job {
     id: CommandId,
     preflight: Preflight,
@@ -306,6 +312,8 @@ struct Job {
     batch_error: Option<VenueError>,
     /// A stop Bitget refused, until its smaller second send is accepted: symbol and size.
     gap: Option<(String, StopCover)>,
+    /// Stops whose own ID no write carries, because their entry holds them whole (TEAL-1297).
+    unused_stop_ids: Vec<UnusedStopId>,
     ids: Vec<String>,
     /// Strategies the stream ended while the current call was out.
     ended: Vec<String>,
@@ -525,6 +533,55 @@ fn may_rest(order: &PlaceOrderOpts) -> bool {
             order.time_in_force,
             Some(TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill)
         )
+}
+
+/// The sized stops in `orders` whose client ID none of `calls` sends.
+fn unused_stop_ids(orders: &[PlaceOrderOpts], calls: &[Planned]) -> Vec<UnusedStopId> {
+    orders
+        .iter()
+        .filter(|o| matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit) && o.amount > 0.0)
+        .filter_map(|o| {
+            let client = o.client_order_id.clone()?;
+            let sent = |call: &Planned| call.payload.client_oid.as_deref() == Some(client.as_str());
+            (!calls.iter().any(sent)).then(|| UnusedStopId {
+                symbol: o.symbol.clone(),
+                is_take_profit: o.kind == OrderType::TakeProfit,
+                client,
+            })
+        })
+        .collect()
+}
+
+/// Once an entry holding such a stop is accepted, says that no order carries the stop's client ID.
+fn note_unused_stop_ids(cx: &mut Cx<'_, Pending>, entry: &Planned, unused: &mut Vec<UnusedStopId>) {
+    unused.retain(|stop| {
+        let leg = if stop.is_take_profit {
+            &entry.payload.take_profit
+        } else {
+            &entry.payload.stop_loss
+        };
+        if leg.is_none() || entry.payload.symbol.as_deref() != Some(stop.symbol.as_str()) {
+            return true;
+        }
+        let name = if stop.is_take_profit {
+            "take profit"
+        } else {
+            "stop loss"
+        };
+        cx.event(
+            Level::Warn,
+            code::ORDER_PARTIALLY_FILLED,
+            format!(
+                "Your {} {name} is set on its entry order, so its client order ID {} was not used.",
+                stop.symbol, stop.client
+            ),
+            vec![
+                ("symbol", stop.symbol.as_str().into()),
+                ("unusedClientOrderId", stop.client.as_str().into()),
+            ],
+        );
+        false
+    });
 }
 
 /// The client ID namespace of Auto SL's own stops: `AUTO_STOP_CLIENT_ID_PREFIX` in enforced-risk.
@@ -1010,6 +1067,7 @@ impl BitgetFutures {
             error: None,
             batch_error: None,
             gap: None,
+            unused_stop_ids: vec![],
             ids: vec![],
             ended: vec![],
             effective: false,
@@ -2011,6 +2069,7 @@ impl BitgetFutures {
                     );
                 }
                 let (calls, below_lot) = self.place_calls(cx, orders)?;
+                job.unused_stop_ids = unused_stop_ids(orders, &calls);
                 job.calls = calls.into();
                 job.batch_error = below_lot;
             }
@@ -4753,6 +4812,7 @@ impl BitgetFutures {
                 if error.is_none() {
                     self.retain_trailing(&request, &ids);
                     self.note_uncovered(cx, &request.call);
+                    note_unused_stop_ids(cx, &request.call, &mut job.unused_stop_ids);
                     if request.call.payload.cover.is_some() {
                         job.gap = None;
                     }

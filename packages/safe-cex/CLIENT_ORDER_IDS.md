@@ -140,7 +140,9 @@ is why a stop's mint must not carry it; a caller that sends a broker-prefixed ID
 Because NX asks for a mint on every manual stop, the OKX and BloFin TS rules honor only sized stops:
 a whole-position stop gets no caller ID there, so it keeps an engine ID and still merges with the
 other full leg as before. Bitget unified accounts merge two marked full legs into one order that keeps
-the first one's ID (TEAL-1189); Classic never merges and honors both. An edit that the venue
+the first one's ID (TEAL-1189); Classic never merges and honors both. A sized stop that a
+unified account keeps whole on its resting entry (TEAL-1297) is no order of its own: a warning names its unused ID.
+An edit that the venue
 performs as cancel and re-place (giving a Bitget UTA full-position stop a size) gives the replacement a generated
 ID, as every cancel+replace does; NX still adopts untagged stops on an Auto SL side.
 
