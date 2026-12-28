@@ -1235,6 +1235,10 @@ impl SpikeEngine {
         if self.rules[index].settling.is_none() || now < self.settle_until {
             return;
         }
+        if !self.rules[index].rule.armed {
+            drop_held(&mut self.rules[index], NotFiredReason::RuleChanged, steps);
+            return;
+        }
         if self.rules[index].spent {
             drop_held(
                 &mut self.rules[index],

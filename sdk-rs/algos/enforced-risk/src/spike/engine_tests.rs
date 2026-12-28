@@ -377,9 +377,60 @@ fn a_crossing_while_settling_is_refused_while_a_firing_is_still_out() {
     host.price(1_200.0, 42_000.0);
     let steps = host.price(1_300.0, 42_400.0);
     assert_eq!(not_fired(&steps), vec![NotFiredReason::Busy]);
+    assert!(events(&steps)[0].feed, "the trader is told");
     host.engine
         .record_result(&claim.id, RecordResult::Failed, &host.view, 1_400.0);
     assert!(records(&host.engine.tick(&host.view, 3_100.0)).is_empty());
+}
+
+#[test]
+fn a_repeat_rule_never_fires_later_from_a_crossing_seen_while_busy() {
+    let mut rule = up_rule();
+    rule["repeat"] = json!({ "mode": "repeat", "cooldownMs": 60_000 });
+    let mut host = Host::new(&[rule], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0))[0].clone();
+    host.engine.set_standing(Standing::Holder, true, 1_100.0);
+    host.price(1_200.0, 42_000.0);
+    let steps = host.price(1_300.0, 42_400.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::Busy]);
+    // the failed claim left no cooldown, so only the dropped crossing keeps the rule quiet
+    host.engine
+        .record_result(&claim.id, RecordResult::Failed, &host.view, 1_400.0);
+    assert!(records(&host.engine.tick(&host.view, 3_100.0)).is_empty());
+    assert!(records(&host.price(3_200.0, 42_410.0)).is_empty());
+    // a fresh edge fires as ever
+    host.price(3_300.0, 42_000.0);
+    assert_eq!(records(&host.price(3_400.0, 42_400.0)).len(), 1);
+}
+
+#[test]
+fn a_crossing_held_for_settings_and_one_kept_from_the_settle_end_in_one_claim_or_one_notice() {
+    for settings_arrive in [true, false] {
+        let mut host = Host::new(&[up_rule()], 1.0);
+        host.price(0.0, 42_000.0);
+        host.engine
+            .set_settings_current(false, 0, &host.view, 500.0);
+        assert!(host.price(1_000.0, 42_400.0).is_empty(), "held");
+        host.engine.set_standing(Standing::Holder, true, 1_100.0);
+        host.price(1_200.0, 42_000.0);
+        // the later crossing takes the held one's place, which is recorded
+        let mut steps = host.price(1_300.0, 42_400.0);
+        assert_eq!(not_fired(&steps), vec![NotFiredReason::Settling]);
+        if settings_arrive {
+            steps.extend(
+                host.engine
+                    .set_settings_current(true, 1, &host.view, 1_400.0),
+            );
+        }
+        for now in [3_100.0, 4_000.0, 6_100.0, 9_000.0] {
+            steps.extend(host.engine.tick(&host.view, now));
+        }
+        let told = events(&steps).iter().filter(|event| event.feed).count();
+        assert_eq!(records(&steps).len(), usize::from(settings_arrive));
+        // with the claim out, its own timeout is the one notice
+        assert_eq!(told, 1);
+    }
 }
 
 #[test]
