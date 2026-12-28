@@ -4371,11 +4371,10 @@ impl BitgetFutures {
                         }
                     }
                     let text = failure_text(&failures);
-                    error = Some(match ids.len() {
-                        0 => format!("Bitget: {text}"),
-                        placed => format!(
-                            "Bitget: {placed} of {expected} orders placed, the rest failed: {text}"
-                        ),
+                    error = Some(if ids.is_empty() {
+                        format!("Bitget: {text}")
+                    } else {
+                        format!("Bitget placed some of these orders but not all: {text}")
                     });
                     answer = Answer::Batch {
                         expected,

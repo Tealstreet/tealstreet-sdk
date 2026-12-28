@@ -100,10 +100,7 @@ fn a_refused_close_says_what_holds_the_position_in_the_failure_list() {
         .to_string(),
     );
     let error = h.failures.last().unwrap();
-    assert_eq!(
-        error.message,
-        format!("Bitget: {ONE_WAY}")
-    );
+    assert_eq!(error.message, format!("Bitget: {ONE_WAY}"));
     assert_ne!(error.outcome, Some(Outcome::Unknown));
     assert!(result(&h, 2).is_err());
     assert!(
@@ -197,7 +194,7 @@ fn each_failure_names_its_own_close_in_a_mixed_hedge_batch() {
     h.reply(id, 200, &json!({"code":"00000","data":{"successList":[{"orderId":"long-ok","clientOid":"long-close"}],"failureList":[{"clientOid":"short-close","errorCode":"40757","errorMsg":REFUSAL}]}}).to_string());
     assert_eq!(
         h.failures.last().unwrap().message,
-        "Bitget: 1 of 2 orders placed, the rest failed: only 0 of your 0.5 BTCUSDT short position is free to close; 0.5 is held by open close orders; cancel them first (Not enough position is available)"
+        "Bitget placed some of these orders but not all: only 0 of your 0.5 BTCUSDT short position is free to close; 0.5 is held by open close orders; cancel them first (Not enough position is available)"
     );
 }
 

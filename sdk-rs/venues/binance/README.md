@@ -314,6 +314,14 @@ the Tealstreet proxy):
 USD-M and COIN-M were not live-checked: the team has no key for those accounts
 yet.
 
+
+## User data stream outages
+
+A failed listenKey create retries from 5 s up to every 60 s, a failed keepalive every 60 s. Each failure
+is a `stream.unavailable` warning. The fourth in one outage is the only error, and from there the text
+says how long the outage has lasted; only an open stream (or an accepted keepalive) ends it. A refusal,
+such as a bad key or an inactive account, is an error at once, because no retry ends it.
+
 ## Limit amends
 
 A USD-M or COIN-M LIMIT amend is one native modify, `PUT /fapi/v1/order` or
