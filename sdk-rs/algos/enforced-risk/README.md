@@ -89,6 +89,7 @@ whether the position holds a lot, it counts beside it: twice puts the stop too n
   TEAL-1180): it opens no journal and releases nothing. `cli_ledger` holds the rest of the box's out-of-date rules over
   reservations (TEAL-1099): a gap forgets every journal's starting position, an opening row that leaves in it is reserved
   for its unfilled part, and the first current list settles each leg it shows by itself, proving only what was heard before.
+  The host names the held sends (`CliLedger::held`), and a refusal or a cut they cause says so (`messages::counts_held`).
 
 An order and its fill must also be on the same ledger leg, or each counts beside the position (TEAL-1266). `is_hedged_trade`
 is the one rule for both (web `isHedgedTrade`): a listed hedge row, else the leg the ledger holds on the symbol, else a listed

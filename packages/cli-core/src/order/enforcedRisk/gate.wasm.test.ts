@@ -423,6 +423,80 @@ describe('reservations price the next order beside the last', () => {
     expect(counted()).toEqual([]);
   });
 
+  describe('an order sized or refused because of one held through a lost connection', () => {
+    const NAMED = 'This counts a BTCUSDT order that disappeared while the connection was down';
+    const row = () => limitEntry(PositionSide.Long, 60_000, 0.05, { id: 'e1', stopLoss: 59_000 });
+    const listed = (orders: Order[] = [row()]) => {
+      const exchange = exchangeWith({ orders });
+      Object.assign(exchange.store!.loaded!, { positions: true, orders: true, positionsComplete: true });
+      exchange.store!.socketHealth = { privateCloseCountTotal: 0 } as never;
+      noteCliStore(ACCOUNT, exchange);
+      return exchange;
+    };
+    /** The private stream closed and the lists were read again, with `orders` on the list. */
+    const reconnect = (exchange: ExchangeLike, orders: Order[], complete = true) => {
+      const { loaded } = exchange.store!;
+      exchange.store!.socketHealth = { privateCloseCountTotal: 1 } as never;
+      Object.assign(loaded!, { positionsStale: true });
+      noteCliStore(ACCOUNT, exchange);
+      exchange.store!.orders = orders;
+      noteCliStore(ACCOUNT, exchange);
+      Object.assign(loaded!, { positionsStale: false, positionsComplete: complete });
+      noteCliStore(ACCOUNT, exchange);
+    };
+    const sizeOf = (exchange: ExchangeLike) => prepareCliOrder(exchange, marketBuy(10)).amount!;
+
+    it('is not touched by a routine reconnect that changes nothing', () => {
+      const before = sizeOf(listed());
+      resetCliEnforcedRiskLedgers();
+      report.mockReset();
+      const exchange = listed();
+      reconnect(exchange, exchange.store!.orders!);
+      expect(sizeOf(exchange)).toBe(before);
+      expect(report).toHaveBeenCalledTimes(1);
+      expect(report.mock.calls[0][0]).not.toContain('disappeared');
+    });
+
+    it('says so while an incomplete list keeps the hold, and stops once the leg is listed', () => {
+      const exchange = listed();
+      reconnect(exchange, [], false);
+      const held = sizeOf(exchange);
+      expect(report).toHaveBeenCalledTimes(1);
+      expect(report.mock.calls[0][0]).toContain(NAMED);
+      expect(report.mock.calls[0][0]).toContain('or confirms there is none.');
+
+      resetCliEnforcedRiskLedgers();
+      report.mockReset();
+      const settled = listed();
+      reconnect(settled, []);
+      expect(sizeOf(settled)).toBeGreaterThan(held);
+      expect(report.mock.calls[0][0]).not.toContain('disappeared');
+    });
+
+    it('names it in a refusal it causes, and in no other', () => {
+      // twice the max loss by itself
+      const exchange = listed([{ ...row(), amount: 0.2, remaining: 0.2 }]);
+      reconnect(exchange, [], false);
+      expect(() => sizeOf(exchange)).toThrow(NAMED);
+      // no planned stop: refused with or without it
+      settings = { status: 'known', settings: ENABLED, plannedStops: {} };
+      expect(() => sizeOf(exchange)).toThrow(EnforcedRiskRefusalError);
+      expect(() => sizeOf(exchange)).not.toThrow(NAMED);
+    });
+
+    it('lets go of a row an earlier gate had counted, with no fresh read to do it', () => {
+      const exchange = listed();
+      sizeOf(exchange);
+      const counted = () => cliLedgerOf(ACCOUNT).sends.some((r) => r.venueOrderIds.includes('e1'));
+      expect(counted()).toBe(true);
+      reconnect(exchange, [], false);
+      expect(counted()).toBe(true);
+      Object.assign(exchange.store!.loaded!, { positionsComplete: true });
+      noteCliStore(ACCOUNT, exchange);
+      expect(counted()).toBe(false);
+    });
+  });
+
   it('lets a row that comes back speak for itself', () => {
     const row = limitEntry(PositionSide.Long, 60_000, 0.05, { id: 'e1' });
     const exchange = exchangeWith({ orders: [row] });

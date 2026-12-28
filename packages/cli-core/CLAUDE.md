@@ -331,7 +331,14 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
   `socketHealth.privateCloseCountTotal`. From the last current list to the next, no move proves a fill (`positionsGap`),
   an opening row that leaves stays counted for its unfilled part (`holdUnlisted`), and a read's answer proves nothing if it
   was asked for before the list was current again. The first current list settles each leg it shows by itself
-  (`currentList`): what was heard before the gap, and the rows held for it. A new exchange object for the account is a gap too.
+  (`currentList`): what was heard before the gap, and the rows held for it. A new exchange object for the account is a gap too, and so is every routine private-socket close;
+  a read proves nothing until `loaded.positions` was seen. A send already counted when its row leaves (its own, or an
+  earlier gate's) is held the same way.
+- **A hold is told.** `noteHolds` prints one line per symbol and side once it lasted 3 s with the orders loaded, and one
+  when it ends. The gate passes `heldCliSends` as `held`; the crate decides again without them and names the hold only
+  where the order would have been larger. `heldCliOrders` is the readable state.
+- **`noteCliStore` throws when the crate refuses a step; use it only where a failure must stop the decision** (the gate's
+  read, a maintainer view). Listeners and code after a send use `followCliStore`, which prints each failure once.
 - Auto SL (tighten, then admit; the web now sends the add first and moves after, the CLI stays with the safer order): where `host.autoStop.active` holds for an opening's side, the gate
   does not decide synchronously. The order is marked pending; at send time the wrapper (or a script admission's
   `beforeSend`) builds the exact `cliAdmitOrder` input, awaits `autoStop.tightenThenAdmit`, and applies the answer

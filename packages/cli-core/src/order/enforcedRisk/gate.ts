@@ -27,6 +27,7 @@ import {
   answerCliSend,
   hasFreshPositionsRead,
   heldCliLedger,
+  heldCliSends,
   noteCliFill,
   noteCliPositions,
   noteCliSendReserved,
@@ -92,8 +93,8 @@ const decide = <T>(run: () => T, opening: boolean, algo?: 'chase' | 'TWAP'): T |
   try {
     return run();
   } catch (error) {
-    if (!isPolicyFailure(error)) throw error;
     if (!opening) return undefined;
+    if (!isPolicyFailure(error)) throw error;
     return refuse(unavailable(error.message, algo));
   }
 };
@@ -175,6 +176,7 @@ const baseOf = (exchange: ExchangeLike, market: Market, gate: Gate): CliGateBase
     chases: runningCliChases(exchange, market.symbol),
     twaps: runningCliTwaps(exchange, market.symbol),
     ledger: account ? heldCliLedger(account) : null,
+    held: account ? heldCliSends(account) : [],
     sentBrackets: account ? sentBracketsOf(account, market.symbol) : {},
     at: Date.now(),
   };
@@ -739,16 +741,25 @@ const settle = (
 ) => {
   const { account } = pending;
   if (!account) return;
-  noteOwnEntry(pending, result, ownIds, placed);
-  for (const sendId of pending.sendIds) {
-    if (result.error !== undefined) {
-      // a refusal that placed part of the order still holds what it placed
-      if (!mayHaveTakenEffect(result.error)) releaseCliSend(account, sendId);
-      else unansweredCliSend(account, sendId, placed);
-    } else if (ownIds && ownIds.length > 0) answerCliSend(account, sendId, ownIds);
-    // a batch answer that cannot be mapped to its orders: each waits for a venue read
-    else unansweredCliSend(account, sendId);
-  }
+  // the order is out: a record that fails is told, and never becomes the order's own failure
+  const record = (step: () => void) => {
+    try {
+      step();
+    } catch (error) {
+      cliEnforcedRiskHost()?.report(`Enforced risk mode could not record an order's answer: ${messageOf(error)}`);
+    }
+  };
+  record(() => noteOwnEntry(pending, result, ownIds, placed));
+  for (const sendId of pending.sendIds)
+    record(() => {
+      if (result.error !== undefined) {
+        // a refusal that placed part of the order still holds what it placed
+        if (!mayHaveTakenEffect(result.error)) releaseCliSend(account, sendId);
+        else unansweredCliSend(account, sendId, placed);
+      } else if (ownIds && ownIds.length > 0) answerCliSend(account, sendId, ownIds);
+      // a batch answer that cannot be mapped to its orders: each waits for a venue read
+      else unansweredCliSend(account, sendId);
+    });
 };
 
 const installed = new WeakSet<object>();

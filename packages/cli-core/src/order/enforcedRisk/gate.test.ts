@@ -1281,3 +1281,27 @@ describe('review of #4355: Auto SL ownership, the trader Full stop and algo star
     expect(gateCliAlgoStart(exchangeWith(), algo(true))).toBe(2);
   });
 });
+
+describe('a failed ledger step (TEAL-1099)', () => {
+  it('after the order went out is told, and the order still answers its ids', async () => {
+    admit = admitting(0.5);
+    const exchange = exchangeWith();
+    const sent = prepareCliOrder(exchange, marketBuy(1));
+    setEnforcedRiskPolicy(() => {
+      throw new Error('engine gone');
+    });
+    await expect(exchange.placeOrder!(sent)).resolves.toEqual(['venue-1']);
+    expect(report).toHaveBeenCalledWith("Enforced risk mode could not record an order's answer: engine gone");
+  });
+
+  it('never blocks a reduce-only order, whatever failed', () => {
+    const exchange = exchangeWith();
+    Object.defineProperty(exchange.store!, 'socketHealth', {
+      get: () => {
+        throw new TypeError('no store');
+      },
+    });
+    expect(() => prepareCliOrder(exchange, marketBuy(1))).toThrow('no store');
+    expect(() => prepareCliOrder(exchange, marketBuy(1, { reduceOnly: true }))).not.toThrow();
+  });
+});

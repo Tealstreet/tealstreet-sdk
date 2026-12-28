@@ -1,10 +1,17 @@
 import type { ExchangeLike } from '../../types';
 import type { Market, Order, OrderFillEvent } from '@tealstreet/safe-cex/src/types';
-import type { EnforcedRiskReservations, ReservationLeg, ReservationOp, SentBrackets } from './policy';
+import type {
+  EnforcedRiskReservation,
+  EnforcedRiskReservations,
+  ReservationLeg,
+  ReservationOp,
+  SentBrackets,
+} from './policy';
 
 import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
-import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
 import { cliTradeSpec, nativeRemainingOf } from './book';
+import { cliEnforcedRiskHost } from './host';
 import { EMPTY_RESERVATIONS, isHedgedTrade, isWorkingOpeningRow, legPositions, reservationOp } from './policy';
 
 /**
@@ -89,7 +96,7 @@ export const storeSentBrackets = (account: string, symbol: string, record: SentB
 /** The exchange a read for this account goes through: the one its latest gate read. Its lists are watched from here. */
 export const trackCliExchange = (account: string, exchange: ExchangeLike): void => {
   exchanges.set(account, exchange as ReadableExchange);
-  noteCliStore(account, exchange);
+  followCliStore(account, exchange);
 };
 
 /** The crate reserved `sendId` in the ledger it returned: track its flight until evidence releases it. */
@@ -153,7 +160,8 @@ const marketOf = (exchange: ExchangeLike, symbol: string) => exchange.store?.mar
  * they were, so from the last current list to the next nothing is settled: a move between them may be another order's.
  */
 interface ListWatch {
-  readonly exchange: ExchangeLike;
+  /** Undefined once that connection was closed. */
+  exchange?: ExchangeLike;
   readonly unsubscribe: () => void;
   /** The private stream's closes: one that came and went between two looks is a gap too. */
   closes?: number;
@@ -163,10 +171,26 @@ interface ListWatch {
   /** The last gap's `currentAt`, until every leg is settled. */
   gapFrom?: number;
   orders?: readonly Order[];
+  /** Rows that left in a gap while their market was not loaded, and the markets they were looked for in. */
+  unread: readonly Order[];
+  markets?: unknown;
   positions?: unknown;
   loaded?: string;
-  /** Sends reserved for opening rows that left during a gap. */
-  held: ReadonlySet<string>;
+  /** Another connection than the last look's: a gap still to be opened. */
+  switched: boolean;
+  /** Sends counted for opening rows that left during a gap, and whether the hold itself reserved them. */
+  held: ReadonlyMap<string, boolean>;
+  /** Each held symbol and side, since when, and whether the trader was told. */
+  readonly holds: Map<string, CliHeldOrders & { told: boolean }>;
+  /** The refused step already reported, until a look succeeds. */
+  failed?: string;
+}
+
+/** Orders on one side that left the list during a lost connection and still count. */
+export interface CliHeldOrders {
+  readonly symbol: string;
+  readonly side: 'long' | 'short';
+  readonly since: number;
 }
 const watches = new Map<string, ListWatch>();
 
@@ -184,20 +208,17 @@ const watchOf = (account: string, exchange: ExchangeLike): ListWatch => {
   const watch: ListWatch = {
     exchange,
     unsubscribe: subscribeStore(exchange, () => {
-      if (watches.get(account) !== watch) return;
-      try {
-        noteCliStore(account, exchange);
-      } catch {
-        // the engine could not take the step: nothing is settled, and the next look or gate takes it again
-      }
+      if (watches.get(account) === watch) followCliStore(account, exchange);
     }),
     currentAt: 0,
-    held: known?.held ?? new Set(),
-    ...(known ? { orders: known.orders } : {}),
+    // its list may be older than what the last connection heard, so it proves none of it
+    switched: known !== undefined,
+    orders: known?.orders,
+    unread: known?.unread ?? [],
+    held: known?.held ?? new Map(),
+    holds: known?.holds ?? new Map(),
   };
   watches.set(account, watch);
-  // another connection: its list may be older than what the last one heard, so it proves none of it
-  if (known) openGap(account, watch);
   return watch;
 };
 
@@ -206,11 +227,73 @@ const openGap = (account: string, watch: ListWatch): void => {
   for (const held of unproven.values()) if (held.account === account) held.from = null;
   watch.gapFrom = watch.currentAt;
   watch.currentSince = undefined;
+  watch.switched = false;
 };
 
-const stillHeld = (account: string, ids: Iterable<string>): Set<string> => {
+const stillHeld = (account: string, held: Iterable<readonly [string, boolean]>): Map<string, boolean> => {
   const sends = new Set(cliLedgerOf(account).sends.map((r) => r.sendId));
-  return new Set([...ids].filter((id) => sends.has(id)));
+  return new Map([...held].filter(([id]) => sends.has(id)));
+};
+
+const isSendOf = (r: EnforcedRiskReservation, o: Order): boolean =>
+  r.venueOrderIds.includes(o.id) || (o.clientOrderId !== undefined && r.clientIds.includes(o.clientOrderId));
+
+/** The sends the gate is told are held: an order they make smaller, or refuse, says so. */
+export const heldCliSends = (account: string): string[] => [
+  ...stillHeld(account, watches.get(account)?.held ?? []).keys(),
+];
+
+/** What still counts for orders that left the list during a lost connection. */
+export const heldCliOrders = (account: string): CliHeldOrders[] =>
+  [...(watches.get(account)?.holds.values() ?? [])].map(({ symbol, side, since }) => ({ symbol, side, since }));
+
+/** Prints a line while the mode is on; settings that can't be read may have it on. */
+const tell = (message: string): void => {
+  const host = cliEnforcedRiskHost();
+  if (!host) return;
+  try {
+    const read = host.readSettings();
+    if (read.status === 'off' || !read.settings.enabled) return;
+  } catch {
+    // unreadable: the line is still true
+  }
+  host.report(message);
+};
+
+/** A reconnect often settles a missing order within a moment: only one that lasts is worth a line. */
+const HOLD_NOTICE_MS = 3_000;
+
+const noteHolds = (account: string, watch: ListWatch): void => {
+  watch.held = stillHeld(account, watch.held);
+  const { holds } = watch;
+  const at = now();
+  const current = new Set<string>();
+  for (const { sendId, symbol, side: orderSide } of cliLedgerOf(account).sends) {
+    if (!watch.held.has(sendId)) continue;
+    const side = orderSide === OrderSide.Buy ? 'long' : 'short';
+    const key = `${symbol}\u0000${side}`;
+    current.add(key);
+    if (holds.has(key)) continue;
+    holds.set(key, { symbol, side, since: at, told: false });
+    const timer = setTimeout(() => {
+      if (watches.get(account) === watch) noteHolds(account, watch);
+    }, HOLD_NOTICE_MS);
+    (timer as { unref?: () => void }).unref?.();
+  }
+  const loaded = watch.exchange?.store?.loaded?.orders === true;
+  for (const [key, hold] of holds) {
+    const { symbol, side } = hold;
+    if (!current.has(key)) {
+      holds.delete(key);
+      if (hold.told) tell(`${account}: the missing ${symbol} ${side} order is settled and no longer held.`);
+    } else if (!hold.told && loaded && at - hold.since >= HOLD_NOTICE_MS) {
+      hold.told = true;
+      tell(
+        `${account}: a ${symbol} ${side} order disappeared while the connection was down and may have filled. ` +
+          `It still counts toward your max loss until the exchange shows your ${symbol} position or confirms there is none.`,
+      );
+    }
+  }
 };
 
 /**
@@ -219,6 +302,8 @@ const stillHeld = (account: string, ids: Iterable<string>): Set<string> => {
  */
 const holdUnlisted = (account: string, watch: ListWatch, before: readonly Order[]): Order[] => {
   const { exchange } = watch;
+  if (!exchange) return [...before];
+  const listed = exchange.store?.orders ?? [];
   const heldSymbols = cliLedgerOf(account)
     .sends.filter((r) => watch.held.has(r.sendId))
     .map((r) => r.symbol);
@@ -233,20 +318,29 @@ const holdUnlisted = (account: string, watch: ListWatch, before: readonly Order[
       account,
       trade,
       before: { ...trade, orders: rows, nativeRemaining: nativeRemainingOf(rows) },
-      held: [...watch.held],
+      held: [...watch.held].flatMap(([id, reserved]) => (reserved ? [id] : [])),
       at: now(),
     });
-    const added = cliLedgerOf(account).sends.flatMap((r) => (had.has(r.sendId) ? [] : [r.sendId]));
-    watch.held = stillHeld(account, [...watch.held, ...added]);
+    const open = listed.filter((o) => o.status !== OrderStatus.Closed && o.status !== OrderStatus.Canceled);
+    const held = new Map(watch.held);
+    for (const r of cliLedgerOf(account).sends) {
+      if (r.symbol !== symbol) continue;
+      if (!had.has(r.sendId)) held.set(r.sendId, true);
+      // counted already, by its own send or an earlier gate: the same list settles it, unless its row is back
+      else if (open.some((o) => isSendOf(r, o))) held.delete(r.sendId);
+      else if (!r.pendingAmends?.length && rows.some((o) => isSendOf(r, o)) && !held.has(r.sendId))
+        held.set(r.sendId, false);
+    }
+    watch.held = stillHeld(account, held);
   }
   if (watch.held.size > 0) scheduleCliVenueReads(account);
-  const listed = new Set((exchange.store?.orders ?? []).map((o) => o.id));
-  return before.filter((o) => !listed.has(o.id) && !marketOf(exchange, o.symbol));
+  return before.filter((o) => !listed.some((row) => row.id === o.id) && !marketOf(exchange, o.symbol));
 };
 
 /** The list is current: settles each leg it shows. True once nothing waits on it any more. */
 const settleGap = (account: string, watch: ListWatch, gapFrom: number): boolean => {
   const { exchange } = watch;
+  if (!exchange) return false;
   const waiting = () => {
     const { sends, journals } = cliLedgerOf(account);
     const symbols = new Set(sends.filter((r) => watch.held.has(r.sendId)).map((r) => r.symbol));
@@ -267,7 +361,7 @@ const settleGap = (account: string, watch: ListWatch, gapFrom: number): boolean 
         symbol,
         asOf: gapFrom,
         positions: legs,
-        held: [...watch.held],
+        held: [...watch.held.keys()],
       });
     for (const [key, fills] of unproven) {
       if (fills.account !== account || fills.symbol !== symbol || fills.from !== null || legs[fills.leg] === null)
@@ -294,23 +388,51 @@ export const noteCliStore = (account: string, exchange: ExchangeLike): void => {
   const closes = store.socketHealth?.privateCloseCountTotal;
   const missed = watch.closes !== undefined && closes !== undefined && closes !== watch.closes;
   const outdated = loaded?.positionsStale === true && watch.gapFrom === undefined;
-  if (missed || outdated || (!current && watch.currentSince !== undefined)) openGap(account, watch);
+  if (watch.switched || missed || outdated || (!current && watch.currentSince !== undefined)) openGap(account, watch);
   watch.closes = closes;
   const orders = store.orders ?? [];
   const seen = JSON.stringify([current, loaded?.positionsComplete]);
-  const changed = watch.positions !== store.positions || watch.loaded !== seen || watch.orders !== orders;
+  const reordered = watch.orders !== orders;
+  const changed = watch.positions !== store.positions || watch.loaded !== seen || reordered;
   // before the first current list there is no gap: the rows are only being loaded
   const inGap = watch.gapFrom !== undefined && watch.currentSince === undefined;
-  const unread = inGap && watch.orders !== orders ? holdUnlisted(account, watch, watch.orders ?? []) : [];
+  if (inGap && (reordered || (watch.unread.length > 0 && watch.markets !== store.markets)))
+    watch.unread = holdUnlisted(account, watch, [...(watch.orders ?? []), ...watch.unread]);
   if (current) {
     watch.currentSince ??= now();
     if (watch.gapFrom !== undefined && (changed || missed) && settleGap(account, watch, watch.gapFrom))
       watch.gapFrom = undefined;
     watch.currentAt = now();
   }
-  watch.orders = unread.length > 0 ? [...orders, ...unread] : orders;
+  watch.orders = orders;
+  watch.markets = store.markets;
   watch.positions = store.positions;
   watch.loaded = seen;
+  noteHolds(account, watch);
+};
+
+/** `noteCliStore` where nothing waits on the answer: a step the engine refuses is told once, and taken again later. */
+export const followCliStore = (account: string, exchange: ExchangeLike): void => {
+  const watch = watchOf(account, exchange);
+  try {
+    noteCliStore(account, exchange);
+    watch.failed = undefined;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (watch.failed === message) return;
+    watch.failed = message;
+    tell(`Enforced risk mode could not follow the orders and positions of ${account}: ${message}`);
+  }
+};
+
+/** The connection was closed: stop watching it. What it showed last stays, for the account's next one. */
+export const forgetCliExchange = (exchange: ExchangeLike): void => {
+  for (const watch of watches.values()) {
+    if (watch.exchange !== exchange) continue;
+    watch.unsubscribe();
+    watch.exchange = undefined;
+  }
+  for (const [account, held] of exchanges) if (held === exchange) exchanges.delete(account);
 };
 
 /** The account's symbols whose count may be low, judged on the positions the store shows now. */
@@ -352,7 +474,8 @@ const noteUnproven = (
  * units record none (`fillEventUnits`).
  */
 export const noteCliFill = (account: string, exchange: ExchangeLike, fill: OrderFillEvent): void => {
-  noteCliStore(account, exchange);
+  // a store step that fails never loses the fill
+  followCliStore(account, exchange);
   const watch = watchOf(account, exchange);
   const current = watch.currentSince !== undefined;
   // a list asked for after a gap holds what was heard before it, never what was heard in it, the same moment included
@@ -472,6 +595,8 @@ const runVenueRead = async (account: string, symbol: string): Promise<void> => {
       positions: legs,
     },
   });
+  const watch = watches.get(account);
+  if (watch) noteHolds(account, watch);
   let proven = false;
   for (const [key, held] of unproven)
     if (held.account === account && held.symbol === symbol && held.heardAt < issuedAt && legs[held.leg] !== null)

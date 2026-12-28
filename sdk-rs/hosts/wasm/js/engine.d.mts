@@ -94,7 +94,8 @@ export function resolveConstruction(venue: string, optionsJson: string): string;
  *     order: {symbol, side, type, amount, price?, triggerPrice?, stopLoss?, reduceOnly?, close?,
  *       timeInForce?, opening?},
  *     sendId: string, at: number}`. `settings` absent is no registered host; `ledger` null is an
- *   account with no ledger yet. Output: `{kind:'ungoverned'}` (send the order unchanged) |
+ *   account with no ledger yet; `held?: string[]` names its sends kept counted through a lost connection, and a
+ *   refusal or sizing they cause says so. Output: `{kind:'ungoverned'}` (send the order unchanged) |
  *   `{kind:'refused', message, ledger?}` | `{kind:'admitted', amount, reduceOnly?: true,
  *   stopLoss?, reserved, sentBrackets, sizing?: {symbol, requestedSize, sentSize, maxLoss?,
  *   currency, reason}, autoStopPrice?, autoStopLeg?: {trigger, restless}, ledger}`. Send

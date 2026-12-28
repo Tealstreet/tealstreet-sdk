@@ -161,6 +161,8 @@ export interface CliGateBase {
   readonly chases: readonly CliRunningChase[];
   readonly twaps: readonly CliRunningTwap[];
   readonly ledger: EnforcedRiskReservations | null;
+  /** Sends in `ledger` kept counted through a lost connection: an answer they cause names them. */
+  readonly held?: readonly string[];
   readonly sentBrackets: SentBrackets;
   readonly at: number;
 }

@@ -1731,3 +1731,49 @@ fn a_row_that_is_back_or_amended_speaks_for_itself() {
     // amended in the same look: never left
     assert!(sizes(&hold_unlisted(&empty, vec![row], vec![amended], false)).is_empty());
 }
+
+/// TEAL-1099: an order held through a lost connection is named only where it is the reason.
+#[test]
+fn an_answer_a_held_order_caused_names_it() {
+    let empty = json!({ "sends": [], "journals": [] });
+    let held_of = |stop: Option<f64>| {
+        let mut row = order("e1", "limit", "buy", 60_000.0, 0.05, false);
+        if let Some(stop) = stop {
+            row["stopLoss"] = json!(stop);
+        }
+        hold_unlisted(&empty, vec![row], vec![], false)
+    };
+    let (stopped, bare) = (held_of(Some(58_000.0)), held_of(None));
+    let held = json!([bare["sends"][0]["sendId"]]);
+    let answer = |ledger: &Value, amount: f64, held: &Value| {
+        let order =
+            json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": amount });
+        let mut input = admit_input(order, vec![]);
+        input["trade"]["positions"] = json!([]);
+        input["ledger"] = ledger.clone();
+        input["held"] = held.clone();
+        let answer: Value =
+            serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap();
+        answer
+    };
+    let named = |answer: &Value| {
+        answer
+            .to_string()
+            .contains("disappeared while the connection")
+    };
+    // no stop is known for it, so nothing can be sized: refused, naming it
+    let refused = answer(&bare, 0.001, &held);
+    assert_eq!(refused["kind"], "refused", "{refused}");
+    assert!(named(&refused), "{refused}");
+    // the same refusal where the host names no held send
+    assert!(!named(&answer(&bare, 0.001, &json!([]))));
+    // a cut it caused
+    let cut = answer(&stopped, 10.0, &held);
+    assert_eq!(cut["kind"], "admitted", "{cut}");
+    assert!(cut["amount"].as_f64().unwrap() < 10.0, "{cut}");
+    assert!(named(&cut), "{cut}");
+    // it goes whole: nothing to explain
+    let whole = answer(&stopped, 0.001, &held);
+    assert_eq!(whole["amount"].as_f64(), Some(0.001), "{whole}");
+    assert!(!named(&whole), "{whole}");
+}

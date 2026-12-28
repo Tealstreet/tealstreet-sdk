@@ -25,8 +25,8 @@ use crate::landed_fills::LandedFills;
 use crate::port::{StoreExtras, TradeRead, read_trade};
 use crate::reservations::{
     NewReservation, ReservationBaseline, ReservationLeg, ReservationLegPositions, Reservations,
-    RestingOptions, absorb_fills, confirm_landed, no_reservations, open_fill_journal,
-    reserve_resting_entries, reserve_send, with_reservations,
+    RestingOptions, absorb_fills, confirm_landed, no_reservations, on_trade, open_fill_journal,
+    reserve_resting_entries, reserve_send, with_reservations, without_sends,
 };
 use crate::settings::{
     AccountPolicy, EnforcedPolicy, ModeSettings, PlannedStops, planned_stop_for,
@@ -250,6 +250,13 @@ pub mod messages {
         )
     }
 
+    /// Follows a refusal or a sizing that a held order (`cli_ledger::hold_unlisted`) caused.
+    pub fn counts_held(symbol: &str) -> String {
+        format!(
+            " This counts a {symbol} order that disappeared while the connection was down and may have filled, until the exchange shows your {symbol} position or confirms there is none."
+        )
+    }
+
     pub fn not_sent(message: &str) -> String {
         format!("Not sent. {message}")
     }
@@ -349,6 +356,22 @@ impl<'a> CliScene<'a> {
 pub struct CliLedger<'a> {
     pub state: Option<&'a Reservations>,
     pub sent_brackets: PerSide,
+    /// The send ids `cli_ledger::hold_unlisted` keeps counted: an answer they caused says so.
+    pub held: &'a [String],
+}
+
+impl CliLedger<'_> {
+    /// The ledger without what is held on the trade; `None` when nothing is.
+    fn unheld(&self, account: &str, symbol: &str) -> Option<Reservations> {
+        let state = self.state?;
+        let held: Vec<String> = state
+            .sends
+            .iter()
+            .filter(|r| on_trade(account, symbol, *r) && self.held.contains(&r.send_id))
+            .map(|r| r.send_id.clone())
+            .collect();
+        (!held.is_empty()).then(|| without_sends(state, &held, false))
+    }
 }
 
 /// A governed order's account, policy and the planned stops its settings read carries.
@@ -931,7 +954,46 @@ pub struct AlgoStarted {
 /// `scene` is `None` while the market is not listed. With `twap_send_id`, an admitted TWAP holds a
 /// reservation under it until its manager shows it; `at` is the host clock. With `auto_stop` (the
 /// maintainer's state, and the symbol's rows) a side Auto SL runs is priced at its frozen max loss, as a direct order is.
+///
+/// Where orders held through a lost connection are why it is refused or smaller, the answer says so.
 pub fn cli_algo_start(
+    scene: Option<&CliScene>,
+    host: Option<&CliHost>,
+    ledger: &CliLedger,
+    input: &CliAlgoStartInput,
+    twap_send_id: Option<&str>,
+    auto_stop: Option<(&AutoStopState, &[HostPosition])>,
+    at: f64,
+) -> Gated<AlgoStarted> {
+    let decide = |ledger: &CliLedger| {
+        decide_algo_start(scene, host, ledger, input, twap_send_id, auto_stop, at)
+    };
+    let mut gated = decide(ledger);
+    let (sent, text) = match &mut gated.outcome.start {
+        AlgoStart::Refused(message) => (0.0, message),
+        AlgoStart::Start {
+            native_size,
+            report: Some(report),
+        } => (*native_size, report),
+        AlgoStart::Start { report: None, .. } => return gated,
+    };
+    let unheld = host
+        .and_then(|host| host.account.as_deref())
+        .and_then(|account| ledger.unheld(account, &input.symbol));
+    if let Some(state) = unheld {
+        let without = decide(&CliLedger {
+            state: Some(&state),
+            ..*ledger
+        });
+        if matches!(without.outcome.start, AlgoStart::Start { native_size, .. } if native_size > sent)
+        {
+            text.push_str(&messages::counts_held(&input.symbol));
+        }
+    }
+    gated
+}
+
+fn decide_algo_start(
     scene: Option<&CliScene>,
     host: Option<&CliHost>,
     ledger: &CliLedger,
@@ -1415,7 +1477,63 @@ pub struct AutoStopHost<'a> {
 /// `send_id`, in one step. Under Auto SL (`auto_stop` active for the side) the decision is the web
 /// gate's (`decideEnforcedRiskOpening`): the order is sized against the auto stop, and carries no
 /// stop of its own unless the trader set one.
+///
+/// Where orders held through a lost connection are why it is refused or smaller, the answer says so.
 pub fn admit_cli_order(
+    scene: &CliScene,
+    host: Option<&CliHost>,
+    ledger: &CliLedger,
+    order: &CliOrder,
+    send_id: &str,
+    mut auto_stop: Option<&mut AutoStopHost>,
+    at: f64,
+) -> Gated<Admission> {
+    let mut gated = decide_cli_order(
+        scene,
+        host,
+        ledger,
+        order,
+        send_id,
+        auto_stop.as_deref_mut(),
+        at,
+    );
+    let (sent, text) = match &mut gated.outcome {
+        Admission::Refused(message) => (0.0, message),
+        Admission::Admitted(Admitted {
+            amount,
+            sizing: Some(sizing),
+            ..
+        }) => (*amount, &mut sizing.reason),
+        _ => return gated,
+    };
+    let symbol = scene.trade.market.symbol.as_str();
+    let unheld = host
+        .and_then(|host| host.account.as_deref())
+        .and_then(|account| ledger.unheld(account, symbol));
+    if let Some(state) = unheld {
+        let ledger = CliLedger {
+            state: Some(&state),
+            ..*ledger
+        };
+        // only a question: it must leave Auto SL's record as the real decision left it
+        let mut kept = auto_stop.as_ref().map(|auto| auto.state.clone());
+        let mut asked = auto_stop
+            .zip(kept.as_mut())
+            .map(|(auto, state)| AutoStopHost {
+                state,
+                positions: auto.positions,
+                now: auto.now,
+                stops_stay: auto.stops_stay,
+            });
+        let without = decide_cli_order(scene, host, &ledger, order, send_id, asked.as_mut(), at);
+        if matches!(&without.outcome, Admission::Admitted(admitted) if admitted.amount > sent) {
+            text.push_str(&messages::counts_held(symbol));
+        }
+    }
+    gated
+}
+
+fn decide_cli_order(
     scene: &CliScene,
     host: Option<&CliHost>,
     ledger: &CliLedger,

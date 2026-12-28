@@ -37,6 +37,7 @@ struct Base {
     twaps: Vec<RunningTwap>,
     ledger: Option<Reservations>,
     sent_brackets: PerSide,
+    held: Vec<String>,
     at: f64,
 }
 
@@ -55,6 +56,7 @@ fn base_of(input: &Wire) -> Res<Base> {
         twaps: input.maybe("twaps")?.unwrap_or_default(),
         ledger: input.maybe("ledger")?,
         sent_brackets: input.maybe("sentBrackets")?.unwrap_or_default(),
+        held: input.maybe("held")?.unwrap_or_default(),
         at: input.get("at").num()?,
     })
 }
@@ -72,6 +74,7 @@ impl Base {
         CliLedger {
             state: self.ledger.as_ref(),
             sent_brackets: self.sent_brackets,
+            held: &self.held,
         }
     }
 

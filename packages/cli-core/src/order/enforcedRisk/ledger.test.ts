@@ -5,6 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OrderSide } from '@tealstreet/safe-cex/src/types';
 import {
+  followCliStore,
+  forgetCliExchange,
+  heldCliOrders,
+  heldCliSends,
   noteCliFill,
   noteCliStore,
   onCliCountsProven,
@@ -13,8 +17,19 @@ import {
   unprovenCliFills,
   writeCliLedger,
 } from './ledger';
+import { setCliEnforcedRiskHost } from './host';
 
-let ops: { op: string; asOf?: number; before?: { orders: Order[] } }[] = [];
+let ops: {
+  op: string;
+  asOf?: number;
+  before?: { orders: Order[] };
+  positions?: { net: number | null };
+  held?: string[];
+}[] = [];
+
+/** What the fake crate leaves in the ledger: `holdUnlisted` reserves each row that left, `currentList` lets go. */
+let sends: { sendId: string; symbol: string; side: string; venueOrderIds: string[]; clientIds: string[] }[] = [];
+let refuseSteps: string | undefined;
 
 vi.mock('./policy', () => ({
   EMPTY_RESERVATIONS: { sends: [], journals: [] },
@@ -25,8 +40,15 @@ vi.mock('./policy', () => ({
     return { legs: { net, long: net, short: 0 } };
   },
   reservationOp: (_state: unknown, op: (typeof ops)[number]) => {
+    if (refuseSteps) throw new Error(refuseSteps);
     ops.push(op);
-    return { sends: [], journals: [] };
+    if (op.op === 'holdUnlisted')
+      for (const row of op.before!.orders)
+        if (!sends.some((r) => r.sendId === row.id))
+          sends.push({ sendId: row.id, symbol: row.symbol, side: row.side, venueOrderIds: [row.id], clientIds: [] });
+    if (op.op === 'currentList' && op.positions!.net !== null)
+      sends = sends.filter((r) => !op.held!.includes(r.sendId));
+    return { sends: [...sends], journals: [] };
   },
 }));
 
@@ -51,6 +73,8 @@ beforeEach(() => {
   vi.useFakeTimers();
   contracts = 1;
   ops = [];
+  sends = [];
+  refuseSteps = undefined;
   readPositions = vi.fn(async () => ({ open: [], skipped: [] }));
   exchange = {
     name: 'binance',
@@ -277,5 +301,132 @@ describe('an out-of-date positions list (TEAL-1099)', () => {
     expect(named('positionsGap')).toHaveLength(1);
     resetCliLedgers();
     expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('an order held through a lost connection is told (TEAL-1099)', () => {
+  const report = vi.fn();
+  const row = { id: 'e1', symbol: MARKET.symbol, side: OrderSide.Buy, amount: 1, remaining: 1 } as Order;
+  let enabled: boolean;
+  const store = () => exchange.store as { orders: Order[]; loaded: Record<string, boolean>; [key: string]: unknown };
+  const look = () => followCliStore(ACCOUNT, exchange);
+  const drop = () => {
+    store().loaded.positionsStale = true;
+    look();
+  };
+  const relist = (complete = true) => {
+    Object.assign(store().loaded, { positionsStale: false, positionsComplete: complete });
+    look();
+  };
+
+  beforeEach(() => {
+    enabled = true;
+    report.mockReset();
+    setCliEnforcedRiskHost({
+      readSettings: () => ({ status: 'known', settings: { enabled }, plannedStops: {} }) as never,
+      accountOf: () => ACCOUNT,
+      report,
+    });
+    store().orders = [row];
+    store().loaded.orders = true;
+    contracts = 0;
+    look();
+  });
+  afterEach(() => setCliEnforcedRiskHost(undefined));
+
+  it('says so once, over any number of reconnects, and once when it ends', () => {
+    drop();
+    store().orders = [];
+    look();
+    expect(report).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(3_000);
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(report.mock.calls[0][0]).toContain('main: a BTCUSDT long order disappeared');
+    expect(heldCliOrders(ACCOUNT)).toMatchObject([{ symbol: 'BTCUSDT', side: 'long' }]);
+    // current, but the list says nothing about this trade: still held, and nothing new to say
+    for (let i = 0; i < 3; i++) {
+      relist(false);
+      vi.advanceTimersByTime(5_000);
+      drop();
+      vi.advanceTimersByTime(5_000);
+    }
+    expect(heldCliSends(ACCOUNT)).toEqual(['e1']);
+    expect(report).toHaveBeenCalledTimes(1);
+    relist();
+    expect(report).toHaveBeenCalledTimes(2);
+    expect(report.mock.calls[1][0]).toBe('main: the missing BTCUSDT long order is settled and no longer held.');
+    expect(heldCliOrders(ACCOUNT)).toEqual([]);
+    vi.advanceTimersByTime(60_000);
+    expect(report).toHaveBeenCalledTimes(2);
+  });
+
+  it('says nothing for a short reconnect, whether the list is unchanged or settles at once', () => {
+    drop();
+    relist();
+    drop();
+    store().orders = [];
+    look();
+    vi.advanceTimersByTime(1_000);
+    relist();
+    vi.advanceTimersByTime(60_000);
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it('says nothing while the orders are only being loaded, or with the mode off', () => {
+    drop();
+    store().loaded.orders = false;
+    store().orders = [];
+    look();
+    vi.advanceTimersByTime(10_000);
+    look();
+    expect(report).not.toHaveBeenCalled();
+    enabled = false;
+    store().loaded.orders = true;
+    look();
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it('holds a send that was counted before its row left, and lets it go with the list', () => {
+    sends = [{ sendId: 'cli-send:1', symbol: row.symbol, side: row.side, venueOrderIds: ['e1'], clientIds: [] }];
+    writeCliLedger(ACCOUNT, { sends, journals: [] } as never);
+    drop();
+    store().orders = [];
+    look();
+    expect(heldCliSends(ACCOUNT)).toContain('cli-send:1');
+    relist();
+    expect(heldCliSends(ACCOUNT)).toEqual([]);
+    expect(sends).toEqual([]);
+  });
+
+  it('a refused step is told once and never thrown into a listener, and is taken again', () => {
+    writeCliLedger(ACCOUNT, { sends: [], journals: [] });
+    refuseSteps = 'bad wire';
+    expect(() => {
+      drop();
+      look();
+      buyFills(1);
+    }).toThrow('bad wire'); // the fill's own step: `noteCliEnforcedRiskFill` prints it
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(report.mock.calls[0][0]).toContain('could not follow the orders and positions of main: bad wire');
+    expect(() => trackCliExchange(ACCOUNT, exchange)).not.toThrow();
+    expect(() => noteCliStore(ACCOUNT, exchange)).toThrow('bad wire');
+    refuseSteps = undefined;
+    look();
+    expect(ops.filter((op) => op.op === 'positionsGap')).toHaveLength(1);
+  });
+
+  it('stops watching a closed connection, and treats the next one as a gap', () => {
+    const unsubscribe = vi.fn();
+    const first = {
+      ...exchange,
+      store: { ...exchange.store, subscribe: () => unsubscribe },
+    } as unknown as ExchangeLike;
+    trackCliExchange('other', first);
+    writeCliLedger('other', { sends: [], journals: [] });
+    forgetCliExchange(first);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    ops = [];
+    trackCliExchange('other', exchange);
+    expect(ops.some((op) => op.op === 'positionsGap')).toBe(true);
   });
 });
