@@ -2593,8 +2593,8 @@ A refused typed receipt also carries the exchange's own code as `venueCode`, bes
 Never move it into `error`: an older router or page reads an unknown key there as a malformed action receipt.
 An EXEC command that reaches its time limit keeps `notSent` as its own outcome only when
 its first step was the only one begun, that step's one reply proves nothing was sent, and
-no earlier request in it was answered or failed. A swarm needs that proof from every one of
-its orders. Anything else is `unknown`, always including a later step, an `@` step and a nuke
+no earlier request in it was answered or failed. A swarm, a multi-symbol `buy`/`sell`, a `close`
+and a `bump` need that proof from every one of their requests. Anything else is `unknown`, always including a later step, an `@` step and a nuke
 (`safe_cex_exec` `deadline.rs`).
 
 This deadline guard is separate from a resident write's send authority (TEAL-872):

@@ -935,11 +935,19 @@ A close of several positions also fails when any leg was refused, `notSent` only
 was accepted or in doubt. This is the CLI on the user's own
 machine only: the typed `close` that runs in Rust (web terminal, hosted) does none of it yet (TEAL-1180).
 Every `prepareCliOrder` caller passes `cutNotice`, so a reduced order is always printed.
-Swarm returns `errorDetails` for all its orders (`order/swarmOutcome.ts`, TEAL-1082),
-the twin of `swarm::settle` in `sdk-rs/algos/exec/src/swarm.rs`: `notSent` only when
-every order is proven not sent, `unknown` when any may be live. An unknown swarm fails even when
-other orders were accepted; it keeps and names their IDs. Change both together. `commandRouter`
-also emits an `unknown` swarm as an `error` event, because a macro button reads no reply.
+Swarm, multi-symbol `buy`/`sell` and `bump` return `errorDetails` for all their
+requests (`order/orderOutcome.ts`, TEAL-1082 and TEAL-1108), the twin of
+`sdk-rs/algos/exec/src/outcome.rs`, which the hosted `close` also uses: `notSent` only when every
+request is proven not sent, `unknown` when any may be live. Change both together. All of them fail
+when any request is `unknown`, and all but swarm when any was refused; the error names what was
+accepted, what was not and what is unconfirmed, and `data.orderIds` keeps a swarm's accepted IDs.
+`commandRouter` also emits an `unknown` failure as an `error` event, because a macro button reads
+no reply.
+
+`BaseCommand.error()` is for a refusal BEFORE anything was sent: it carries `notSent`, which
+lets `retry` repeat the command. After sending began, return `failure()`, which keeps the
+error's own outcome. The worker's reply to a `;` chain is the last step's, but it never reads
+`notSent` once an earlier step went out, nor less than `unknown` after an `@` step.
 
 ## Side words and market aliases
 

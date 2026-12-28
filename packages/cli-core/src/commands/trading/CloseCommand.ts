@@ -1,6 +1,7 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { combineCloseFailures, confirmClosed, sentClose, type SentClose } from '../../order/confirmClosed';
+import { notSent } from '../../order/orderOutcome';
 import { nativeCloseSize, prepareCliOrder } from '../../order/prepareCliOrder';
 import {
   OrderSide,
@@ -23,10 +24,12 @@ interface Closes {
   readonly attempted: Set<string>;
   readonly full: SentClose[];
   readonly refused: SerializedCommandError[];
+  /** Orders the exchange accepted, also those of partial closes. */
+  readonly orderIds: string[];
   placed: number;
 }
 
-const newCloses = (): Closes => ({ attempted: new Set(), full: [], refused: [], placed: 0 });
+const newCloses = (): Closes => ({ attempted: new Set(), full: [], refused: [], orderIds: [], placed: 0 });
 
 const legOf = ({ symbol, side }: Pick<Position, 'symbol' | 'side'>): string => `${symbol}:${side}`;
 
@@ -225,12 +228,14 @@ export class CloseCommand extends TradingBaseCommand {
       sending = true;
       const orderIds = await exchange.placeOrder!(prepared);
       closes.placed++;
+      closes.orderIds.push(...(orderIds ?? []));
       if (order.amount >= full) closes.full.push(sentClose(position, orderIds));
       return undefined;
     } catch (e) {
       const error = serializeCommandError(e);
       closes.refused.push({ ...error, outcome: sending ? (error.outcome ?? 'unknown') : 'notSent' });
-      return e as Error;
+      // A size that can't be worked out is refused before the request, so the command may be sent again.
+      return sending ? (e as Error) : notSent(e);
     }
   }
 
@@ -251,7 +256,7 @@ export class CloseCommand extends TradingBaseCommand {
     unsure: string,
     said: () => string,
   ): Promise<CommandResult | undefined> {
-    const failure = combineCloseFailures(closes.refused, await confirmClosed(exchange, closes.full), closes.placed);
+    const failure = combineCloseFailures(closes.refused, await confirmClosed(exchange, closes.full), closes);
     if (!failure) this.printSuccess(ctx, said());
     return failure || unsure ? this.failed(failure, unsure) : undefined;
   }

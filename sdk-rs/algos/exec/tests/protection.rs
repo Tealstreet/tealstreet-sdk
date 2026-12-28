@@ -88,13 +88,15 @@ fn global_close_continues_after_a_failed_symbol_without_retrying_it() {
     e.complete(p.calls[1].0, Ok(json!(["real"])), &mut p);
     e.complete(first, Ok(json!(["late"])), &mut p);
     assert_eq!(p.calls.len(), 2);
-    assert_eq!(result(&p)["success"], true);
-    assert!(result(&p).get("data").is_none());
-    assert!(
-        p.events
-            .iter()
-            .any(|(_, d)| d["message"] == "Closing 1 open position(s)")
+    // TEAL-1108: a partial failure is a failure, and names every position.
+    assert_eq!(result(&p)["success"], false);
+    assert_eq!(
+        result(&p)["errorDetails"]["partialOrderIds"],
+        json!(["real"])
     );
+    assert!(result(&p)["error"].as_str().unwrap().starts_with(
+        "Closing: ETHUSDT short (order IDs real). Not confirmed: BTCUSDT long (lost)."
+    ));
 }
 #[test]
 fn global_close_missing_market_does_not_abort_other_positions() {
@@ -108,7 +110,11 @@ fn global_close_missing_market_does_not_abort_other_positions() {
     assert_eq!(p.calls.len(), 1);
     assert_eq!(p.calls[0].2[0]["symbol"], "BTCUSDT");
     e.complete(p.calls[0].0, Ok(json!([])), &mut p);
-    assert_eq!(result(&p)["success"], true);
+    assert_eq!(result(&p)["success"], false);
+    assert_eq!(
+        result(&p)["error"],
+        "Closing: BTCUSDT long. Not closed: MISSING long (Market not found for MISSING)."
+    );
 }
 #[test]
 fn stop_bare_price_infers_reducing_side_and_native_full_position_shape() {

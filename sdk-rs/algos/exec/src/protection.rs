@@ -1,4 +1,5 @@
 //! Close, native protective orders and price-only amendments.
+use crate::outcome::{Legs, Verb};
 use crate::placement::{Placement, n, native_position, nearest, number, prepare_order, price};
 use crate::{Action, Evaluation, done, failed, priced, resolve, rows};
 use safe_cex_algos::{AlgoCx, AlgoStore, amend_command, cancel_command};
@@ -14,12 +15,11 @@ fn target(symbol: &str, args: &[String], store: &Value, skip: &[&str]) -> String
         .find_map(|s| resolve(store, s))
         .unwrap_or_else(|| symbol.into())
 }
-fn sequence(actions: Vec<Action>, success: impl Into<String>, attempt_all: bool) -> Evaluation {
+fn sequence(actions: Vec<Action>, success: impl Into<String>, legs: Option<Legs>) -> Evaluation {
     Evaluation::Sequence {
         actions: actions.into(),
         success: success.into(),
-        attempt_all,
-        failure_summary: None,
+        legs,
     }
 }
 fn positions<'a>(store: &'a Value, symbol: &str) -> Vec<&'a Value> {
@@ -149,7 +149,19 @@ fn close(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, Str
     } else {
         "Positions closed".into()
     };
-    Ok(sequence(actions, success, global))
+    let names: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Close { position, .. } => Some(format!(
+                "{} {}",
+                position["symbol"].as_str().unwrap_or("unknown symbol"),
+                position["side"].as_str().unwrap_or("position"),
+            )),
+            _ => None,
+        })
+        .collect();
+    let legs = (global || names.len() > 1).then(|| Legs::new(Verb::Close, names, global));
+    Ok(sequence(actions, success, legs))
 }
 pub(crate) fn prepare_close(
     position: &Value,
@@ -302,7 +314,7 @@ fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
         } else {
             "Placing a stop order"
         },
-        false,
+        None,
     ))
 }
 fn breakeven(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, String> {
@@ -411,7 +423,7 @@ fn trail(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Eval
             json!({"symbol":target,"side":side,"type":"trailing_stop_market","timeInForce":"GoodTillCancel","reduceOnly":true,"price":price,"amount":0}),
         )],
         format!("Trailing stop {distance} behind {last} (currently {price})"),
-        false,
+        None,
     ))
 }
 
@@ -459,7 +471,7 @@ fn move_order(args: &[String], store: &Value) -> Result<Evaluation, String> {
             json!([{"order":order,"update":{"price":rounded}}]),
         )],
         format!("Order moved to {price}"),
-        false,
+        None,
     ))
 }
 
