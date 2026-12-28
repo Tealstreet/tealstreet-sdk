@@ -2,7 +2,9 @@
  * Calls the server has been sent and not yet answered. An answer comes back only on the connection that
  * carried the call: the server drops the ones it still owes when that socket ends (`Session::close` in
  * `sdk-rs/hosts/server`), also when another takes the session over. The caller is then told at once.
- * Except a nuke (`FOLLOW_ACCOUNT`), which the server answers on whichever connection holds the account.
+ * Except a nuke (`FOLLOW_ACCOUNT`), which the server answers on whichever connection holds the account. A
+ * refusal while the account still loads, or an answer while no connection holds it, never reaches the next
+ * connection: that call ends as unknown at the engine's own limit.
  */
 import { WORKER_WRITE_METHODS } from '@tealstreet/safe-cex/src/exchanges/base';
 
