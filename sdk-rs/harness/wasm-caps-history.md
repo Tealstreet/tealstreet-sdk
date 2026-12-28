@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4599 raises the paradex ceiling
+
+SDK #4599 (TEAL-487) CI measured `c5a32d97a8`, merged with master `b317ce4cf4`, at the size below, 101 B over the cap.
+Every other family and the combined module fit theirs in that run. The cap is rule 17 on it: plus the 10240 B reserve,
+rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| paradex | [2672741](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52215670282/job/161478254187) | 2672640 | 2683904 |
+
 ## 2026-12-28 — #4747 combined ceiling after #4671
 
 The expected size adds CI figures; it is not a measurement of the merge. This PR (TEAL-1266, TEAL-1163, TEAL-1099)
