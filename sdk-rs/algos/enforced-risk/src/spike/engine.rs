@@ -19,7 +19,8 @@ use crate::currency::native_position_size;
 use crate::host::messages::RuntimeMessage;
 use crate::types::{OrderSide, PositionMode, PositionSide};
 
-/// How long a new holder waits after a takeover before it may fire (the maintainer's settle).
+/// How long a new holder waits after a takeover before it may fire (the maintainer's settle). A
+/// crossing in that time is kept and fires at its end if the move still stands.
 pub const TAKEOVER_SETTLE_MS: f64 = 2_000.0;
 /// How long a firing waits for its claim to land before it gives up and sends nothing.
 pub const CLAIM_TIMEOUT_MS: f64 = 5_000.0;
@@ -626,6 +627,8 @@ struct RuleState {
     stale: bool,
     /// A crossing refused only because settings were stale, waiting for them until `until`.
     held: Option<(Crossing, f64)>,
+    /// A crossing seen while the takeover settles, judged again when that ends.
+    settling: Option<Crossing>,
     /// The held crossing comes from a `settingsMoved` claim: its next claim is the last.
     held_after_move: bool,
     /// A crossing refused for no election or the lease's fallback already reached the feed since
@@ -935,6 +938,7 @@ impl SpikeEngine {
                         spent,
                         stale: false,
                         held: None,
+                        settling: None,
                         held_after_move: false,
                         standing_reported: false,
                         firing: state.firing.take(),
@@ -947,6 +951,7 @@ impl SpikeEngine {
                     spent,
                     stale: false,
                     held: None,
+                    settling: None,
                     held_after_move: false,
                     standing_reported: false,
                     firing: None,
@@ -1219,6 +1224,38 @@ impl SpikeEngine {
         Ok(())
     }
 
+    /// The takeover has settled: a crossing kept from it is claimed if the move still stands on
+    /// prices that still arrive, and reported to the trader if not.
+    fn release_settled(&mut self, index: usize, now: f64, steps: &mut Vec<Step>) {
+        if self.rules[index].settling.is_none() || now < self.settle_until {
+            return;
+        }
+        if self.rules[index].spent {
+            drop_held(
+                &mut self.rules[index],
+                NotFiredReason::ClaimedElsewhere,
+                steps,
+            );
+            return;
+        }
+        let rule = &self.rules[index].rule;
+        let standing = self.windows.get_mut(&window_key(rule)).and_then(|window| {
+            window.evict(now);
+            let moves = window.moves().filter(|_| !window.stalled(now))?;
+            crossing_of(rule, &moves)
+        });
+        match standing {
+            Some(crossing) => self.on_crossing(index, crossing, now, steps),
+            None => {
+                let state = &mut self.rules[index];
+                state.held_after_move = false;
+                if let Some(crossing) = state.settling.take() {
+                    steps.push(not_fired(state, crossing, NotFiredReason::Settling, true));
+                }
+            }
+        }
+    }
+
     fn on_crossing(&mut self, index: usize, crossing: Crossing, now: f64, steps: &mut Vec<Step>) {
         if self.rules[index].spent {
             return;
@@ -1228,6 +1265,17 @@ impl SpikeEngine {
             Ok(()) if self.rules[index].stale => Err(NotFiredReason::AwaitingRule),
             other => other,
         };
+        if eligible == Err(NotFiredReason::Settling) {
+            let state = &mut self.rules[index];
+            // a newer crossing replaces a kept one, which is recorded
+            if state.settling.is_some() || state.held.is_some() {
+                drop_held(state, NotFiredReason::Settling, steps);
+            }
+            state.settling = Some(crossing);
+            return;
+        }
+        // this crossing is the later word on one kept from the settle
+        self.rules[index].settling = None;
         if let Err(reason) = eligible {
             let state = &mut self.rules[index];
             if reason == NotFiredReason::StaleSettings {
@@ -1246,9 +1294,7 @@ impl SpikeEngine {
                 NotFiredReason::NoElection | NotFiredReason::Fallback => {
                     !std::mem::replace(&mut state.standing_reported, true)
                 }
-                NotFiredReason::Standby | NotFiredReason::Pending | NotFiredReason::Settling => {
-                    false
-                }
+                NotFiredReason::Standby | NotFiredReason::Pending => false,
                 _ => true,
             };
             event.rule_id = Some(state.rule.id.clone());
@@ -1439,6 +1485,7 @@ impl SpikeEngine {
 
     /// Plan and send the rule's next order, if nothing is awaiting a placement.
     fn advance(&mut self, index: usize, view: &AccountView, now: f64, steps: &mut Vec<Step>) {
+        self.release_settled(index, now, steps);
         let settings_current = self.settings_current;
         let holder = self.standing == Standing::Holder;
         loop {
@@ -2194,10 +2241,10 @@ impl SpikeEngine {
     }
 
     pub fn next_wake(&self) -> Option<f64> {
-        let held = self
-            .rules
-            .iter()
-            .filter_map(|state| state.held.map(|(_, until)| until));
+        let held = self.rules.iter().filter_map(|state| {
+            let settled = state.settling.map(|_| self.settle_until);
+            state.held.map(|(_, until)| until).or(settled)
+        });
         let stalls = self.watches.iter().filter_map(|(key, watch)| {
             if self.standing != Standing::Holder || watch.reported {
                 return None;
@@ -2318,22 +2365,29 @@ fn same_run(a: &SpikeRule, b: &SpikeRule) -> bool {
 /// no host can act on the account, or prices were lost (§7).
 fn drop_held(state: &mut RuleState, reason: NotFiredReason, steps: &mut Vec<Step>) {
     state.held_after_move = false;
-    let Some((crossing, _)) = state.held.take() else {
+    let settling = state.settling.take();
+    let Some(crossing) = state.held.take().map(|(crossing, _)| crossing).or(settling) else {
         return;
     };
-    let mut event = SpikeEvent::new(
-        SpikeEventKind::NotFired,
-        messages::not_fired(&state.rule.symbol, reason),
-    );
-    event.feed = matches!(
+    let feed = matches!(
         reason,
         NotFiredReason::Fallback | NotFiredReason::NoElection
     ) && !std::mem::replace(&mut state.standing_reported, true)
         || reason == NotFiredReason::PricesLost;
+    steps.push(not_fired(state, crossing, reason, feed));
+}
+
+/// A crossing the rule did not act on, and whether the trader reads it.
+fn not_fired(state: &RuleState, crossing: Crossing, reason: NotFiredReason, feed: bool) -> Step {
+    let mut event = SpikeEvent::new(
+        SpikeEventKind::NotFired,
+        messages::not_fired(&state.rule.symbol, reason),
+    );
+    event.feed = feed;
     event.rule_id = Some(state.rule.id.clone());
     event.crossing = Some(crossing);
     event.not_fired = Some(reason);
-    steps.push(Step::Event(event));
+    Step::Event(event)
 }
 
 /// What the trader has not been told, were the firing's page to close now: each step as sent, not
