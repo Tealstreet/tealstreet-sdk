@@ -128,10 +128,14 @@ impl Run {
         self.keep(actions)
     }
     fn cancel(&mut self, ids: &[&str]) -> Vec<Action> {
-        self.send(Command::CancelOrders {
+        let mut actions = self.send(Command::CancelOrders {
             command: 90,
             ids: ids.iter().map(|id| (*id).into()).collect(),
-        })
+        });
+        // Woken behind a waiting order, its first read is refused inside that callback and
+        // asked again 1 ms later.
+        actions.extend(self.later(1.));
+        actions
     }
     fn answer(&mut self, request: &HttpRequest, body: &str) -> Vec<Action> {
         reply(&mut self.e, request, 200, body);
@@ -713,4 +717,86 @@ fn a_failed_cancel_of_the_others_is_the_reason_an_unread_entry_stays() {
     // Trying again protects the filled part, so this is no "cancel anyway".
     assert!(!error.message.contains(CANCEL_HELD), "{}", error.message);
     assert!(writes(&actions).is_empty());
+}
+
+/// A sent leverage change, never answered here.
+fn change_leverage(run: &mut Run) -> HttpRequest {
+    let actions = run.send(Command::SetLeverage {
+        command: 91,
+        symbol: "BTC-PERP".into(),
+        leverage: 7.,
+        side: None,
+    });
+    let sent = writes(&actions);
+    assert_eq!(sent.len(), 1, "{actions:?}");
+    assert_eq!(action(&sent[0])["type"], "updateLeverage");
+    sent[0].clone()
+}
+
+/// TEAL-1338: only an order that could open the coin waits for a leverage change without an answer.
+#[test]
+fn a_waiting_leverage_change_and_the_order_held_for_it_never_hold_the_cancel() {
+    let mut run = started();
+    change_leverage(&mut run);
+    let order = json!({"symbol":"BTC-PERP","type":"limit","side":"buy","amount":1,"price":98});
+    let held = run.send(Command::PlaceOrders {
+        command: 92,
+        orders: vec![serde_json::from_value(order).unwrap()],
+    });
+    assert!(writes(&held).is_empty(), "it could open the position");
+    let cancel = run.covered(&part(&legs()));
+    let actions = run.answer(&cancel, CANCELLED);
+    let last = read(&actions, "orderStatus").unwrap();
+    let actions = run.answer(&last, &ended("canceled", "2"));
+    assert!(done(&actions), "{actions:?}");
+    assert!(writes(&actions).is_empty(), "the order still waits");
+}
+
+/// The change's answer arrives while the cancel reads, waits for its stop, or reads the end.
+#[test]
+fn a_leverage_answer_in_the_middle_of_a_cancel_changes_nothing_about_it() {
+    let ok = (200, r#"{"status":"ok","response":{"type":"default"}}"#);
+    let refused = (200, r#"{"status":"err","response":"Invalid leverage"}"#);
+    let unknown = (502, "bad gateway");
+    for (status, body) in [ok, refused, unknown] {
+        for point in 0..4 {
+            let mut run = started();
+            let change = change_leverage(&mut run);
+            let mut settled = false;
+            let mut settle = |run: &mut Run, at: usize| {
+                if at != point {
+                    return;
+                }
+                reply(&mut run.e, &change, status, body);
+                let actions = prepared_now(&mut run.e);
+                let actions = run.keep(actions);
+                assert!(writes(&actions).is_empty(), "{status} {point}: {actions:?}");
+                assert!(!done(&actions) && failure(&actions).is_none());
+                settled = actions.iter().any(|a| {
+                    matches!(
+                        a,
+                        Action::Notice(Notice::CommandDone { command: 91, .. })
+                            | Action::Notice(Notice::CommandFailed { command: 91, .. })
+                    )
+                });
+            };
+            let reading = run.cancel(&["9"]);
+            settle(&mut run, 0);
+            let actions = run.judge(&reading, &part(&legs()), "2");
+            let (place, cloid) = run.separate(&actions, "1");
+            settle(&mut run, 1);
+            run.answer(&place, RESTING);
+            settle(&mut run, 2);
+            let shown = run.show(&stop(50, "80", "1", &cloid));
+            let sent = writes(&shown);
+            assert_eq!(sent.len(), 1, "{status} {point}");
+            assert_eq!(cancelled_ids(&sent[0]), [9]);
+            let actions = run.answer(&sent[0], CANCELLED);
+            let last = read(&actions, "orderStatus").unwrap();
+            settle(&mut run, 3);
+            let actions = run.answer(&last, &ended("canceled", "2"));
+            assert!(done(&actions), "{status} {point}: {actions:?}");
+            assert!(settled, "{status} {point}: the change was answered once");
+        }
+    }
 }

@@ -91,17 +91,19 @@ impl Registry {
         resident.retain_until(deadline);
         let interval = deadline.saturating_duration_since(now);
         let deadline_ms = now_ms().saturating_add(interval.as_millis() as u64);
-        // AGT-37: armed with, and aborted by, the retention task; never when off
-        // or when the interval is shorter than the lead.
-        let warn_at = (self.events.is_some() && interval >= crate::host_notify::WARNING_LEAD)
-            .then(|| deadline - crate::host_notify::WARNING_LEAD);
+        // AGT-37: armed with, and aborted by, the retention task; none when off, and
+        // none whose moment has already passed.
+        let leads: Vec<_> = crate::host_notify::WARNING_LEADS
+            .into_iter()
+            .filter(|lead| self.events.is_some() && interval >= *lead)
+            .collect();
         let registry = Arc::downgrade(self);
         let captured = Arc::downgrade(account);
         let task = tokio::spawn(async move {
-            if let Some(warn_at) = warn_at {
-                tokio::time::sleep_until(warn_at).await;
+            for lead in leads {
+                tokio::time::sleep_until(deadline - lead).await;
                 if let (Some(registry), Some(account)) = (registry.upgrade(), captured.upgrade()) {
-                    registry.warn_delegated(&account, generation);
+                    registry.warn_delegated(&account, generation, lead);
                 }
             }
             tokio::time::sleep_until(deadline).await;
@@ -132,7 +134,7 @@ impl Registry {
     }
 
     /// The warning re-checks the same identity and generation as expiry does.
-    fn warn_delegated(&self, account: &Arc<Account>, generation: u64) {
+    fn warn_delegated(&self, account: &Arc<Account>, generation: u64, lead: Duration) {
         let accounts = self.accounts.lock().unwrap();
         let key = (account.user.clone(), account.registry_name().to_owned());
         if !accounts
@@ -149,8 +151,11 @@ impl Registry {
         }) else {
             return;
         };
-        let draft =
-            crate::host_notify::shutdown_warning(retention.proxy_expired, retention.deadline_ms);
+        let draft = crate::host_notify::shutdown_warning(
+            retention.proxy_expired,
+            retention.deadline_ms,
+            lead,
+        );
         drop(holders);
         drop(accounts);
         self.emit_event(account, draft);
