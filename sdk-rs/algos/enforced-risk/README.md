@@ -35,7 +35,9 @@ one key. Its tests pin keys the TypeScript produced. The TypeScript copy goes wh
 mark wherever the venue's exchange metadata lists it, else none, keeping the venue's default
 (after safe-cex `resolveEnforcedRiskStopTrigger`). Hosts send it as `sl_trigger_type`.
 KuCoin Futures is excepted (`MARK_UNMAINTAINABLE`): its mark goes stale without an open book, which a
-mark stop's amend refuses. The TypeScript resolver has no such exception and still picks mark there. Auto SL prices still reference last (`ticker_last`), not the trigger source.
+mark stop's amend refuses. The TypeScript resolver
+itself has no such exception; the web and the CLI gate each keep KuCoin on last. Coinbase lists mark only
+for a USDC perpetual's symbol: its US futures refuse a named source. Auto SL prices still reference last (`ticker_last`), not the trigger source.
 
 `decide_stop_edit` and `decide_opening_amend` judge captured stop terms and resting-entry amends.
 Both preserve the TypeScript decisions, including snap prices, capped sizes, cancellation advice

@@ -79,6 +79,8 @@ Definite NotSent releases only the reservation acquired by that attempt; it
 must neither clear nor restart reconciliation for an older Unknown placement.
 DRB mutations also reserve their logical recovery key until native read-back;
 a second pending or uncertain mutation cannot replace that reservation.
+A standalone DRB stop or take-profit takes `sl_trigger_type`/`tp_trigger_type`, then
+`trigger_type`, then last. The Advanced Trade path (US futures, spot) refuses a named leg source.
 Protective ACKs and recovery reads must match the requested trigger and basis.
 Bracket ACKs and recovery must also echo the requested fill condition. Missing,
 malformed or different conditions retain Unknown and its instrument fence;

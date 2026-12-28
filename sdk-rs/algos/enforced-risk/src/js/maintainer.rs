@@ -391,7 +391,8 @@ fn action_wire(action: &Action, venue: &str) -> Wire {
                 ("amount", Wire::Num(*amount)),
                 ("reduceOnly", Wire::Bool(true)),
             ]);
-            if let (Wire::Obj(members), Some(trigger)) = (&mut out, crate::auto_stop_trigger(venue))
+            if let (Wire::Obj(members), Some(trigger)) =
+                (&mut out, crate::auto_stop_trigger(venue, symbol))
             {
                 members.insert("slTriggerType".into(), Wire::of(&trigger));
             }

@@ -857,7 +857,7 @@ fn stop_order(
         trigger_type: None,
         tp_trigger_type: None,
         // TEAL-755: mark where the venue offers it. A standalone stop reads its source from here.
-        sl_trigger_type: auto_stop_trigger(venue),
+        sl_trigger_type: auto_stop_trigger(venue, symbol),
         client_order_id: tag,
         close: None,
         stp_mode: None,
