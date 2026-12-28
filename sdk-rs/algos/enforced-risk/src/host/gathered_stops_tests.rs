@@ -114,6 +114,35 @@ fn one_whole_stop_is_placed_and_the_old_ones_go_in_one_cancel_once_it_is_listed(
     }
 }
 
+/// Hyperliquid may answer the whole stop with its client id and list it under another (TEAL-1124).
+#[test]
+fn a_whole_stop_answered_with_its_client_id_gathers_the_old_ones_once_listed() {
+    const CLIENT_ID: &str = "0x74736173aaaaaaaaaaaaaaaaaaaaaaaa";
+    let [_, mut world] = worlds();
+    world.venue = Box::new(|action, orders| match action {
+        Action::PlaceStop { .. } => SendResult::Done {
+            ids: vec![CLIENT_ID.into()],
+        },
+        Action::Cancel { orders: gone } => {
+            orders.retain(|row| !gone.iter().any(|o| o.id == row.id));
+            ok_venue(action, orders)
+        }
+        _ => ok_venue(action, orders),
+    });
+    run(&mut world, 3_000.0);
+    assert_eq!(wrote(&world), [PLACED]);
+    world.orders.push(Rc::new(Order {
+        client_order_id: Some(CLIENT_ID.into()),
+        ..stop("50", 58_000.0)
+    }));
+    run(&mut world, 60_000.0);
+    assert_eq!(world.sent.len(), 2, "one cancel: {:?}", wrote(&world));
+    let mut cancelled = world.cancelled();
+    cancelled.sort();
+    assert_eq!(cancelled, ["a", "b"]);
+    assert!(world.warnings().is_empty());
+}
+
 #[test]
 fn sized_stops_at_the_right_price_are_not_replaced_to_change_their_kind() {
     for mut world in worlds() {

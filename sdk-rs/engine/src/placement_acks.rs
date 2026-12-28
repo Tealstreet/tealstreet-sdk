@@ -138,6 +138,31 @@ fn named_ids(command: &Command) -> &[String] {
     }
 }
 
+/// Rewrite each client id a cancel or amend names to the id its one open row is listed
+/// under. An id that is a row's or a lost row's own is never taken for a client id.
+#[inline(never)]
+pub(crate) fn resolve_client_ids(store: &Store, command: &mut Command) {
+    let resolve = |id: &mut String| {
+        if store.order(id).is_none()
+            && store.lost_order(id).is_none()
+            && let Some(order) = store.order_by_client_id(id)
+        {
+            id.clone_from(&order.id);
+        }
+    };
+    match command {
+        Command::CancelOrders { ids, .. } => ids.iter_mut().for_each(resolve),
+        Command::CancelOrdersWithSymbols { orders, .. } => {
+            orders
+                .iter_mut()
+                .map(|order| &mut order.id)
+                .for_each(resolve);
+        }
+        Command::AmendOrder { id, .. } | Command::AmendOrderWithSymbol { id, .. } => resolve(id),
+        _ => {}
+    }
+}
+
 impl PlacementAcks {
     pub fn placing(&mut self, command: CommandId) {
         self.placing.push(command);
