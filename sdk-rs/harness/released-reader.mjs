@@ -93,14 +93,14 @@ export function setRawCapability(record, field, value) {
   view.setUint32(at, (view.getUint32(at, true) & ~(0xf << shift)) | (value << shift), true);
 }
 
-function refusal(record, error) {
+function refusal(record, error, app) {
   const message = error instanceof Error ? error.message : String(error);
   const field = /unknown capability (\S+)/.exec(message)?.[1];
   const value = field && rawCapability(record, field);
-  if (value !== undefined) return `${field} = ${value} is not readable by the released app`;
+  if (value !== undefined) return `${field} = ${value} is not readable by ${app}`;
   const units = /unknown market quantity units (\d+)/.exec(message)?.[1];
-  if (units) return `market quantityUnits = ${units} is not readable by the released app`;
-  return `the released app refuses the record: ${message}`;
+  if (units) return `market quantityUnits = ${units} is not readable by ${app}`;
+  return `${app} refuses the record: ${message}`;
 }
 
 // What an account screen shows. A field only a newer reader knows is not listed, so it cannot fail.
@@ -117,35 +117,35 @@ const ROWS = {
   ],
 };
 
-function differences(store, expected) {
+function differences(store, expected, app) {
   const problems = [];
   const compare = (label, fields, row, wanted) => {
     for (const field of fields) {
       const got = row?.[field];
       const want = wanted[field];
       if (!isDeepStrictEqual(got, want))
-        problems.push(`${label}.${field} = ${JSON.stringify(want)} is read as ${JSON.stringify(got)} by the released app`);
+        problems.push(`${label}.${field} = ${JSON.stringify(want)} is read as ${JSON.stringify(got)} by ${app}`);
     }
   };
   compare('balance', ['used', 'free', 'total', 'upnl'], store.balance, expected.balance);
   for (const [section, fields] of Object.entries(ROWS)) {
     const rows = store[section];
     if (rows.length !== expected[section].length)
-      problems.push(`${section}: ${expected[section].length} rows are read as ${rows.length} by the released app`);
+      problems.push(`${section}: ${expected[section].length} rows are read as ${rows.length} by ${app}`);
     for (const wanted of expected[section]) {
       compare(`${section}[${wanted.id}]`, fields, rows.find((row) => row.id === wanted.id), wanted);
     }
   }
   for (const section of ['balance', 'markets', 'tickers', 'orders', 'positions']) {
-    if (!store.loaded[section]) problems.push(`${section} is not loaded in the released app`);
+    if (!store.loaded[section]) problems.push(`${section} is not loaded in ${app}`);
   }
   if (store.displayedPositions.length !== expected.positions.length)
-    problems.push('the positions table is not filled in the released app');
+    problems.push(`the positions table is not filled in ${app}`);
   return problems;
 }
 
-/** The app at `commit`: its key sealing, and an account that takes frames the way it does. */
-export async function appAt(commit) {
+/** The app at `commit`, called `app` in what it cannot read: its key sealing, and an account that takes frames the way it does. */
+export async function appAt(commit, app = 'the released app') {
   const load = (path) => import(pathToFileURL(`${sources(commit)}/${path}`));
   const { BaseExchange } = await load('packages/safe-cex/src/exchanges/base.ts');
   const { FrameStore } = await load('packages/safe-cex/src/store/frameStore.ts');
@@ -164,7 +164,7 @@ export async function appAt(commit) {
         store.ingest(frame, { snapshot });
         return store.candles(frame);
       } catch (error) {
-        throw new Error(refusal(record, error));
+        throw new Error(refusal(record, error, app));
       }
     };
     return { store, ingest };
@@ -173,8 +173,8 @@ export async function appAt(commit) {
 }
 
 /** The reader of `commit`: gives every problem an app on it has with a record, or an empty list. */
-export async function readerAt(commit) {
-  const { account } = await appAt(commit);
+export async function readerAt(commit, app) {
+  const { account } = await appAt(commit, app);
   return (name, record, expected) => {
     const { store, ingest } = account(name);
     try {
@@ -182,6 +182,6 @@ export async function readerAt(commit) {
     } catch (error) {
       return [error.message];
     }
-    return differences(store, expected);
+    return differences(store, expected, app);
   };
 }
