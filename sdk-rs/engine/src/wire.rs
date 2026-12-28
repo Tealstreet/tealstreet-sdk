@@ -71,6 +71,9 @@ pub mod section {
     /// Opt-in [ticker row, `ticker_receipt_flag`s] u32 pairs, one per watched row the
     /// venue delivered since the previous frame, changed or not. Never in a snapshot.
     pub const TICKER_RECEIPTS: u16 = 38;
+    /// For a frame-fed engine: prices seen again without changing, on symbols with an order
+    /// or a position. [symbol ref, pad, f64 last/mark/index ages in ms (NaN: not seen again)].
+    pub const TICKER_REFERENCES: u16 = 39;
 }
 
 pub mod ticker_receipt_flag {
