@@ -1763,3 +1763,13 @@ test('sparse option tickers decode zero Greeks and missing sides without changin
   }]]);
   assert.equal(frame.tickerDeltas(), undefined);
 });
+
+test('ticker receipts are row and flag pairs, absent unless asked for', () => {
+  const receipts = { kind: SECTION.TICKER_RECEIPTS, length: 16, write(view, at) {
+    [1, 3, 0, 0].forEach((value, slot) => view.setUint32(at + slot * 4, value, true));
+  } };
+  assert.deepEqual([...numericFrame([tickerTable(100), receipts]).tickerReceipts()], [1, 3, 0, 0]);
+  assert.equal(numericFrame([tickerTable(100)]).tickerReceipts(), undefined);
+  assert.throws(() => numericFrame([{ ...receipts, length: 12, write() {} }]).tickerReceipts(), /receipt length/);
+  assert.throws(() => numericFrame([{ ...receipts, revision: 1 }]), /unsupported section 38 revision 1/);
+});
