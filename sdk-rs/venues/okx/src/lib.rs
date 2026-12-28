@@ -774,39 +774,40 @@ impl Okx {
                 PriceChannel::Index if num::parse(p.idx_px) > 0.0 => 1 << 4,
                 _ => 0,
             };
-            cx.store.update_ticker_at_observed(index, seen, |t| match channel {
-                PriceChannel::Tickers => {
-                    t.bid = bid;
-                    t.ask = ask;
-                    if !p.last.is_empty() {
-                        t.last = last;
-                        if spot {
-                            t.mark = last;
-                            t.index = last;
+            cx.store
+                .update_ticker_at_observed(index, seen, |t| match channel {
+                    PriceChannel::Tickers => {
+                        t.bid = bid;
+                        t.ask = ask;
+                        if !p.last.is_empty() {
+                            t.last = last;
+                            if spot {
+                                t.mark = last;
+                                t.index = last;
+                            }
+                        }
+                        if !p.last.is_empty() && !p.open24h.is_empty() {
+                            t.percentage = change(last, open24h);
+                        }
+                        t.volume = volume;
+                        t.quote_volume = quote_volume;
+                    }
+                    // A blank or null live value keeps the last good one.
+                    PriceChannel::Mark if !p.mark_px.is_empty() => t.mark = num::parse(p.mark_px),
+                    PriceChannel::Index if !p.idx_px.is_empty() => t.index = num::parse(p.idx_px),
+                    PriceChannel::OpenInterest if !p.oi_ccy.is_empty() => {
+                        t.open_interest = num::parse(p.oi_ccy)
+                    }
+                    PriceChannel::Funding => {
+                        if !p.funding_rate.is_empty() {
+                            t.funding_rate = num::parse(p.funding_rate);
+                        }
+                        if !p.funding_time.is_empty() {
+                            t.funding_time = num::parse(p.funding_time);
                         }
                     }
-                    if !p.last.is_empty() && !p.open24h.is_empty() {
-                        t.percentage = change(last, open24h);
-                    }
-                    t.volume = volume;
-                    t.quote_volume = quote_volume;
-                }
-                // A blank or null live value keeps the last good one.
-                PriceChannel::Mark if !p.mark_px.is_empty() => t.mark = num::parse(p.mark_px),
-                PriceChannel::Index if !p.idx_px.is_empty() => t.index = num::parse(p.idx_px),
-                PriceChannel::OpenInterest if !p.oi_ccy.is_empty() => {
-                    t.open_interest = num::parse(p.oi_ccy)
-                }
-                PriceChannel::Funding => {
-                    if !p.funding_rate.is_empty() {
-                        t.funding_rate = num::parse(p.funding_rate);
-                    }
-                    if !p.funding_time.is_empty() {
-                        t.funding_time = num::parse(p.funding_time);
-                    }
-                }
-                _ => {}
-            });
+                    _ => {}
+                });
             let mask = match channel {
                 PriceChannel::Tickers => {
                     3 | (1 << 9)
