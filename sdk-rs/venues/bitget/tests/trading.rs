@@ -2723,9 +2723,6 @@ fn a_refused_entry_is_left_out_of_the_stop_and_the_warning() {
 fn resting_entry(amount: f64) -> Value {
     json!({"symbol":"BTCUSDT","type":"limit","side":"buy","amount":amount,"price":90})
 }
-fn target_of(amount: f64) -> Value {
-    json!({"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":amount,"price":120})
-}
 
 /// Measured live 2026-12-28: Bitget keeps a stop on an entry at exactly the filled size.
 #[test]
