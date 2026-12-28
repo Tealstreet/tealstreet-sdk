@@ -633,6 +633,55 @@ fn explicit_inverse_trailing_size_does_not_require_position_notional() {
     }
 }
 
+/// Coin-margined sizes are USD contracts: the position's notional plus the entry.
+#[test]
+fn an_inverse_stop_covers_the_position_and_its_entry_in_contracts() {
+    let mut h = ready();
+    h.engine.store_mut().update_positions(|p| {
+        if p.symbol == "BTCUSD" {
+            p.notional = 1000.0;
+        }
+    });
+    h.requests.clear();
+    h.command(Command::PlaceOrders {
+        command: 94,
+        orders: [
+            json!({"symbol":"BTCUSD","type":"market","side":"buy","amount":20}),
+            json!({"symbol":"BTCUSD","type":"stop_market","side":"sell","amount":5000,"price":48000}),
+        ]
+        .map(|order| serde_json::from_value(order).unwrap())
+        .into(),
+    });
+    let entry = h.take("/batch-place-order");
+    h.reply(
+        entry.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[{"orderId":"entry"}],"failureList":[]}}"#,
+    );
+    let size = |body: Option<String>| {
+        serde_json::from_str::<Value>(&body.unwrap()).unwrap()["size"].clone()
+    };
+    let stop = h.take("/place-tpsl-order");
+    assert_eq!(size(stop.body), "1020");
+    h.reply(
+        stop.id,
+        400,
+        r#"{"code":"25225","msg":"Insufficient available quantity in position","data":null}"#,
+    );
+    let smaller = h.take("/place-tpsl-order");
+    assert_eq!(size(smaller.body), "1000");
+    h.reply(
+        smaller.id,
+        200,
+        r#"{"code":"00000","data":{"orderId":"stop"}}"#,
+    );
+    assert!(
+        h.done
+            .iter()
+            .any(|(id, result)| *id == 94 && result.is_ok())
+    );
+}
+
 #[test]
 fn unknown_notional_refuses_inverse_sized_stops_before_http() {
     for value in [1000.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {

@@ -1416,7 +1416,7 @@ impl BitgetFutures {
             error = job.take_failures(Some(error)).expect("a kept failure");
         }
         if let Some(unsent) = job.unsent_legs() {
-            error.message = format!("{}; {unsent}", error.message);
+            error.message = safe_cex_engine::error::join_note(&error.message, &unsent);
             error.presents = true;
         }
         // A rollback that cannot finish, whatever stops it, keeps the original
@@ -2925,7 +2925,7 @@ impl BitgetFutures {
         error.message = "Bitget did not answer in time".into();
         error = job.take_failures(Some(error)).expect("the expiry itself");
         if let Some(unsent) = job.unsent_legs() {
-            error.message = format!("{}; {unsent}", error.message);
+            error.message = safe_cex_engine::error::join_note(&error.message, &unsent);
         }
         error.presents = true;
         error
@@ -6772,7 +6772,7 @@ impl Job {
         let mut failures = std::mem::take(&mut self.failures).into_iter().chain(last);
         let mut all = failures.next()?;
         for error in failures {
-            all.message = format!("{}; {}", all.message, error.message);
+            all.message = safe_cex_engine::error::join_note(&all.message, &error.message);
             all.presents = true;
             if error.outcome == Some(Outcome::Unknown) {
                 all.outcome = error.outcome;
