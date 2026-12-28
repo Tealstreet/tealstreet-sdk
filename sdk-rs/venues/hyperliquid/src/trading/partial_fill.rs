@@ -68,7 +68,10 @@ impl Job {
         (orig == total && open.is_finite() && (0. ..=orig).contains(&open)).then_some(orig - open)
     }
     pub(super) fn take_unplaced(&mut self) -> Option<VenueError> {
-        self.fills.as_mut()?.unplaced.take()
+        match self.fills.as_mut().and_then(|fills| fills.unplaced.take()) {
+            Some(error) => Some(error),
+            None => self.take_gone_error(),
+        }
     }
     pub(super) fn count_fills(&mut self, filled: f64) {
         if let Some(fills) = self.fills.as_mut() {

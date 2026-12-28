@@ -102,7 +102,17 @@ put-backs retain master's protection reporting and no-resend rules.
 | Split lots / chunks: USD-M, COIN-M definite native batch row refusal | Continue later writes | `binance.exchange.ts:1997`, `binanceinverse.exchange.ts:937` |
 | Split lots / chunks: HTTP failure, including Spot and PM serial placement | Stop | `binance.exchange.ts:2012`, `binancespot.exchange.ts:586`, `binancepm.exchange.ts:1035` |
 | Attached TP/SL: HTTP failure | Stop later children | `binance.exchange.ts:2029`, `binancepm.exchange.ts:1068` |
+| Whole-position stop or take profit placed over an open one (USD-M, COIN-M): new one definitely refused after the old one's cancel landed | Put the old one back once, with its own price, trigger source and hedge side; never after Unknown, or when the cancel found it already gone | TS cancels, then places, with no put-back; Rust only (TEAL-1346) |
 | Cancel-replace: replacement definitely refused after a proven protective cancel | Preserve master Rust's one exact original-stop put-back; no put-back after Unknown | TS cancel/place: `binance.exchange.ts:1617`, `binanceinverse.exchange.ts:808`, `binancespot.exchange.ts:459`, `binancepm.exchange.ts:834`; retained Rust: master `6890877e6`, `trading.rs:1388-1438` |
+
+Binance allows one closePosition stop and one closePosition take profit per direction
+and answers a second one with -4130, keeping the first; it never replaces. So on USD-M
+and COIN-M **we** cancel the old one, right before its own replacement, never earlier in
+the command. A price that would fire at once is refused before that cancel. -4130 is
+checked before -2021, so sending the new one first can't test it. PM never cancels: the
+refusal names the stop still open. -4509 (no open position) and -4130 end the put-back
+only when the old stop gets them too. The put-back has no journal row; the refused
+stop's row carries the final words.
 
 Placement failures include the reporting-only `WritePlan` journal. Its indexes
 follow prepared step order, with one row per native batch element; a conflicting
@@ -486,6 +496,19 @@ All pages retain that request's original read root and deadline. The fold
 reconstructs intervals after native draining and refuses an incomplete source.
 Other venues retain their existing fill-read windows.
 
+## Hedge leg on order rows (TEAL-487)
+
+A hedge-mode order closes through its position side, and Binance reports it with
+`reduceOnly: false`. Every USD-M, COIN-M and Portfolio Margin order row, from REST
+lists and private streams, ordinary, conditional and algo alike, therefore keeps the
+venue's own `positionSide` / `ps`: `LONG` or `SHORT` becomes `Order.positionSide`,
+and `BOTH`, a missing or an unknown value leaves it unset. `reduceOnly` still says only
+what Binance said. Spot and Options have no leg.
+
+In the engine it is `OrderExtra::position_side`. It crosses hosts in bits 20-21 of the
+ORDERS trigger word (`order_trigger_word`), which older readers mask off and older
+writers leave zero, so either side of a mixed release reads "no leg", as before.
+
 ## Lost-row cancels
 
 `CancelOrdersWithSymbols` plans from the store's row or kept lost copy
@@ -502,11 +525,16 @@ holds only `CancelOrders` and `AmendOrder`, so a stand-in for an acknowledged
 placement whose row has not arrived goes at once, planned as the row would plan it.
 
 A validated cancel ack proves the stand-in cancelled. A -2011 answer means no such
-order is open, filled or cancelled. It is answered as it is for a listed row, and no
+order is open, filled or cancelled. It is answered as it is for a listed row (below), and no
 store row is invented. On USD-M and COIN-M the stand-in carries the numeric id, so
 -2011 records the same native evidence as for a listed row (`note_unknown_cancels`:
 the id counts as gone until later snapshots keep listing it); Spot and PM record
 none. The chaser then reads the venue's fills.
+
+**Already gone.** A plain cancel answered `-2011` (or `-2013` on an algo order) ends as the order's own
+row says (TEAL-1262, `src/gone_order.rs`): the variant's order read by native id, or by client id where
+it has none, and the algo read for a conditional. The entry read a linked bracket already makes serves as
+that row. An accepted cancel whose own row says `FILLED` is "already filled" with no read. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
 
 ## PM algo cancel read-back
 

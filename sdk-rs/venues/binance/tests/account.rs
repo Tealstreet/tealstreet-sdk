@@ -475,6 +475,10 @@ fn a_close_order_replacement_completes_the_placement_successfully() {
     // The conflicting-order cancel is a cancel leg: its ID-less answer must
     // not turn the whole placement into an unknown failure.
     let mut h = ready();
+    h.engine.store_mut().update_ticker("BTCUSDT", |ticker| {
+        ticker.mark = 95_000.0;
+        ticker.last = 95_000.0;
+    });
     let mut stop = limit(OrderSide::Sell, 0.0, 86000.0);
     stop.kind = OrderType::StopLoss;
     stop.close = Some(true);
@@ -498,6 +502,10 @@ fn a_close_order_replacement_completes_the_placement_successfully() {
 #[test]
 fn full_position_stops_replace_the_existing_close_order() {
     let mut h = ready();
+    h.engine.store_mut().update_ticker("BTCUSDT", |ticker| {
+        ticker.mark = 95_000.0;
+        ticker.last = 95_000.0;
+    });
     let mut stop = limit(OrderSide::Sell, 0.0, 86000.0);
     stop.kind = OrderType::StopLoss;
     stop.close = Some(true);
@@ -2527,9 +2535,16 @@ fn review_b_d_a_partly_filled_lost_rows_cancel_answered_unknown_order_forgets_it
         "",
         r#"{"code":-2011,"msg":"Unknown order sent."}"#,
     );
+    h.answer_gone(
+        "/fapi/v1/order?",
+        "orderId=8389765519993909000",
+        "BTCUSDT",
+        ("8389765519993909000", "abc"),
+        "CANCELED",
+    );
     assert!(
         h.result(76).is_some_and(|result| result.is_ok()),
-        "-2011 is reported as a cancel success"
+        "-2011 and a cancelled status are a cancel success"
     );
     let kept = h.engine.store().lost_order("8389765519993909000").cloned();
     assert!(
