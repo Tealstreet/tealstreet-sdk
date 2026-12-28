@@ -29,7 +29,7 @@ use crate::reservations::{
     reserve_resting_entries, reserve_send, with_reservations, without_sends,
 };
 use crate::settings::{
-    AccountPolicy, EnforcedPolicy, ModeSettings, PlannedStops, planned_stop_for,
+    AccountPolicy, EnforcedPolicy, MaxLoss, ModeSettings, PlannedStops, planned_stop_for,
     resolve_enforced_risk_account,
 };
 use crate::types::{
@@ -259,6 +259,10 @@ pub mod messages {
 
     pub fn not_sent(message: &str) -> String {
         format!("Not sent. {message}")
+    }
+
+    pub fn account_not_loaded() -> String {
+        "Not sent. The account’s data is not loaded yet.".into()
     }
 
     pub fn account_unknown() -> String {
@@ -876,6 +880,33 @@ fn position_side(side: OrderSide) -> PositionSide {
     }
 }
 
+/// Whether the side's max loss is a share of a balance still to be read (web's `openingWaitsForData`).
+/// A fixed max loss, or one frozen for the open trade, never waits.
+fn needs_unread_balance(book: &Book, side: PositionSide) -> bool {
+    let frozen = book.frozen_max_loss.and_then(|frozen| match side {
+        PositionSide::Long => frozen.long,
+        PositionSide::Short => frozen.short,
+    });
+    !book.adjusted_balance.is_finite()
+        && !frozen.is_some_and(positive)
+        && matches!(
+            &book.policy,
+            AccountPolicy::Enforced(EnforcedPolicy {
+                max_loss: MaxLoss::PercentOfAdjustedBalance { .. },
+                ..
+            })
+        )
+}
+
+/// TS: waitsForBalance. Whether an outcome rests on that unread balance: all but an order that only closes.
+fn waits_for_balance(book: &Book, side: PositionSide, outcome: &Outcome) -> bool {
+    needs_unread_balance(book, side)
+        && match outcome {
+            Outcome::NotSent(_) => true,
+            Outcome::Sent(sent) => sent.capped || sent.sends.iter().any(|part| !part.reduce_only),
+        }
+}
+
 /// What a gate decided, with the ledger as its read left it (`None` where it never read the book).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gated<T> {
@@ -1152,7 +1183,11 @@ fn algo_decision(
         }
     };
     let mut decision_book = algo_book.clone();
-    let mut outcome = match enforce_opening_risk(&decision_book, &candidate, GateMode::Cap) {
+    let first = enforce_opening_risk(&decision_book, &candidate, GateMode::Cap);
+    if waits_for_balance(book, side, &first) {
+        return Err(messages::account_not_loaded());
+    }
+    let mut outcome = match first {
         Outcome::Sent(sent) => sent,
         Outcome::NotSent(refused) => return Err(refuse_algo(&refused)),
     };
@@ -1622,7 +1657,11 @@ fn order_decision(
             position_side: None,
             attached_stop: None,
         };
-        let outcome = match enforce_opening_risk(&decision_book, &candidate, GateMode::Cap) {
+        let outcome = enforce_opening_risk(&decision_book, &candidate, GateMode::Cap);
+        if waits_for_balance(book, side, &outcome) {
+            return Err(messages::account_not_loaded());
+        }
+        let outcome = match outcome {
             Outcome::Sent(sent) => sent,
             Outcome::NotSent(refused) => return Err(refusal_text(&refused.message)),
         };
@@ -1711,7 +1750,11 @@ fn auto_order_decision(
         auto.positions,
         auto.now,
     );
+    let side = position_side(order.side);
     let (outcome, admitted, auto_stop, auto_sized) = match decided {
+        OpeningDecision::Refuse { .. } if needs_unread_balance(&frozen, side) => {
+            return Err(messages::account_not_loaded());
+        }
         OpeningDecision::Refuse { message, .. } => return Err(message.text),
         OpeningDecision::Decision {
             outcome,
@@ -1721,6 +1764,11 @@ fn auto_order_decision(
             ..
         } => (outcome, candidate, auto_stop, auto_sized),
     };
+    if waits_for_balance(&frozen, side, &outcome)
+        || (auto_sized && needs_unread_balance(&frozen, side))
+    {
+        return Err(messages::account_not_loaded());
+    }
     let outcome = if own_stop_under_auto {
         auto_stop_worded(outcome)
     } else {

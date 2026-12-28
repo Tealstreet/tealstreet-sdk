@@ -54,7 +54,8 @@ pub enum Side {
     Sell,
 }
 
-/// Types native placement emits; an attached stop-loss child is STOP_LOSS_MARKET.
+/// Types native placement emits. A stop loss is STOP_LOSS_MARKET; STOP_MARKET is
+/// only ever a put-back of an older stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OrderType {

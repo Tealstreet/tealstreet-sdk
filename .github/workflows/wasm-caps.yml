@@ -32,6 +32,11 @@ concurrency:
   group: wasm-caps
   cancel-in-progress: false
 
+env:
+  # A fetch that goes silent ends after a minute, and actions/checkout then tries again.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1
+  GIT_HTTP_LOW_SPEED_TIME: 60
+
 jobs:
   refresh:
     name: Restore rule-17 reserve
@@ -46,10 +51,12 @@ jobs:
       BOT_BRANCH: bot/wasm-caps
     steps:
       - name: Check out current master (the caps to rewrite)
+        timeout-minutes: 5
         uses: actions/checkout@v7
         with:
           ref: master
       - name: Check out the measured source (validates each artifact's build-input fingerprint)
+        timeout-minutes: 5
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha }}

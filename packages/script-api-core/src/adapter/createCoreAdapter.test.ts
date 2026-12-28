@@ -736,7 +736,8 @@ describe('createCoreAdapter', () => {
       async (type, amount) => {
         for (const hosted of [false, true]) {
           const { done, sent } = await resize(type, amount, hosted);
-          await expect(done).rejects.toThrow(`order size ${amount} rounds to `);
+          const why = Number.isFinite(amount) && amount > 0 ? 'below the venue lot step' : 'is not a valid size';
+          await expect(done).rejects.toThrow(why);
           expect(sent).not.toHaveBeenCalled();
         }
       },
@@ -1031,6 +1032,41 @@ describe('position close hook and id-targeted close', () => {
     finish!(['accepted']);
     await expect(result).resolves.toEqual({ orderIds: ['accepted'] });
     expect(f.writes.at(-1)).toMatchObject({ ok: true, orderIds: ['accepted'] });
+  });
+
+  it.each([
+    ['notSent', 'rejected'],
+    ['rejected', 'rejected'],
+    ['unknown', 'unknown'],
+  ])('a later leg that failed as %s never denies the close already sent', async (own, outcome) => {
+    const f = fakeHost({ getStore: book as never });
+    const failure = Object.assign(new Error('no'), { venueCode: '110', outcome: own });
+    f.placeOrder.mockResolvedValueOnce(['accepted']).mockRejectedValueOnce(failure);
+    const error = await createCoreAdapter(f.host)
+      .closePosition({ symbol: 'BTCUSDT' }, 'main')
+      .catch((thrown: unknown) => thrown);
+    expect(error).toMatchObject({
+      message: 'no (Orders already sent: accepted)',
+      partialOrderIds: ['accepted'],
+      partialOrderCount: 1,
+      venueCode: '110',
+      outcome,
+    });
+    expect(error).toBe(failure);
+  });
+
+  it("keeps a host's own error type and words when the close already sent returned no id", async () => {
+    class HostBindingError extends Error {
+      readonly outcome = 'notSent';
+    }
+    const f = fakeHost({ getStore: book as never });
+    const failure = new HostBindingError('account changed');
+    f.placeOrder.mockResolvedValueOnce([]).mockRejectedValueOnce(failure);
+    const error = await createCoreAdapter(f.host)
+      .closePosition({ symbol: 'BTCUSDT' }, 'main')
+      .catch((thrown: unknown) => thrown);
+    expect(error).toBeInstanceOf(HostBindingError);
+    expect(error).toMatchObject({ message: 'account changed', outcome: 'rejected', partialOrderCount: 1 });
   });
 
   it('propagates an unknown send outcome once, retaining earlier ids in the audit', async () => {
