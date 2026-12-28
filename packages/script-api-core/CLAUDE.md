@@ -70,6 +70,8 @@ A host supplies `SpikeOrders` (its own gated order path), a `SpikeElection`, the
 translator. Never decide here whether a rule fires: `execute.ts` only reports what the venue proved, and an order
 with an unknown answer is reported `unknown`, never sent again. A host that watches a chase's start or must not reload
 between a stop and its confirmation supplies `releaseChase` / `trackWrites`; `noteOutcome` tells it how far a firing got.
+A close's leftover stops go only once `sideOpen` (`order/positionSideOpen.ts`) proves the side flat: **a missing position
+row proves nothing** unless the list is current and covers that market. Unproven within 10 s, they stay.
 `refusingUnproven` in `host.ts` is the one gate on what `engine.configure` gets: where the exchange can't
 report fills, a rule with several actions never reaches the engine, however it was stored, and while the exchange is still
 loading it waits. Ask `exchangeProvesFills`: `capabilities.fillHistory` reads `true` until the engine's record arrives.

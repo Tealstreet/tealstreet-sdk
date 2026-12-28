@@ -77,6 +77,7 @@ const setup = (over: Overrides = {}, store: object = {}) => {
       orders: [] as object[],
       positions: [long],
       marketsBySymbol: { BTCUSDT: market },
+      loaded: { positions: true, positionsComplete: true },
       ...store,
     },
     emitter: {
@@ -264,6 +265,53 @@ describe('a close', () => {
     // the leg was read before the send, so an empty list afterwards is what a flat account shows
     await pass(60_000);
     expect(deps.cancel).not.toHaveBeenCalled();
+  });
+
+  const gone = { positions: [] };
+  const flatRow = { positions: [{ ...long, contracts: 0, notional: 0 }] };
+  const partial = { positions: true, positionsComplete: false };
+  it.each([
+    ['a partial list has no row for it', { ...gone, loaded: partial }],
+    ['the list names it as missing', { ...gone, loaded: partial, positionsCompleteExcept: ['BTCUSDT'] }],
+    [
+      'an out-of-date list has no row for it',
+      { ...gone, loaded: { ...partial, positionsComplete: true, positionsStale: true } },
+    ],
+    [
+      'an out-of-date list shows it flat',
+      { ...flatRow, loaded: { ...partial, positionsComplete: true, positionsStale: true } },
+    ],
+    ['the list is not loaded', { ...gone, loaded: { positions: false } }],
+  ])('keeps the stop while %s, and drops it once a current list proves it flat', async (_, after) => {
+    const { send, deps, exchange } = setup({}, { orders: [stop] });
+    void send(close());
+    await pass(1_000);
+    Object.assign(exchange.store, after);
+    await pass(5_000);
+    expect(deps.cancel).not.toHaveBeenCalled();
+    Object.assign(exchange.store, gone, { loaded: { positions: true, positionsComplete: true } });
+    await pass(1_000);
+    expect(deps.cancel).toHaveBeenCalledWith([stop]);
+  });
+
+  it('keeps the stop for good when no list proves the side flat in time', async () => {
+    const { send, deps, exchange } = setup({}, { orders: [stop] });
+    void send(close());
+    Object.assign(exchange.store, gone, { loaded: partial });
+    await pass(60_000);
+    expect(deps.cancel).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['names only another market as missing', { ...gone, loaded: partial, positionsCompleteExcept: ['NEW-PERP'] }],
+    ['shows it at zero', flatRow],
+  ])('drops the stop when a current list %s', async (_, after) => {
+    const { send, deps, exchange } = setup({}, { orders: [stop] });
+    void send(close());
+    await pass(1_000);
+    Object.assign(exchange.store, after);
+    await pass(2_000);
+    expect(deps.cancel).toHaveBeenCalledWith([stop]);
   });
 
   it('is refused on a side locked since the firing was planned', async () => {

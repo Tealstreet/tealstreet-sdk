@@ -6,6 +6,7 @@ import type { SpikeText } from './text';
 import { OrderSide, OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
 import { closeOrdersLeftBy } from '../attachedLegs';
 import { nativeAmountRules } from '../nativeAmountRules';
+import { sideOpen } from '../positionSideOpen';
 import { nativePositionSize } from '../positionSizing';
 import { createFilledPartStop, stopStartsOnlyWhenWhole } from './filledPartStop';
 import { awaitCancelSettled, readOrderFills } from './settle';
@@ -148,13 +149,10 @@ export const createSpikeExecutor = (
     return undefined;
   };
 
-  /** A rule's full close removes the side's stops only once the venue shows the position gone. */
+  /** A rule's full close removes the side's stops only once a current list proves it flat; a missing row is no proof. */
   const clearStopsOnceFlat = async (action: SpikeCloseAction, leftover: readonly Order[]) => {
     for (let waited = 0; waited <= FLAT_WAIT_MS; waited += RESTING_LOOK_MS) {
-      const leg = exchange.store.positions?.find(
-        (position) => position.symbol === action.symbol && position.side === action.positionSide,
-      );
-      if (!leg || leg.contracts === 0) {
+      if (sideOpen(exchange, action.symbol, action.positionSide) === false) {
         const open = leftover.filter((order) => rowOf(order.id)?.status === OrderStatus.Open);
         if (open.length > 0 && current.isCurrent()) await orders.cancel(open).catch(() => undefined);
         return;
