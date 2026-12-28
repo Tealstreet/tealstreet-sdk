@@ -2963,7 +2963,21 @@ pub(crate) fn walk_trade(
     };
     let wide = whole_position();
     // With independently stopped held size and a known bracket on every resting fill, every scope closes the trade. An
-    // opening that brings its own stop is one more such fill, priced as it will read once it rests.
+    // opening with the trader's own stop is one more such fill, priced as it will read once it rests. Under Auto SL
+    // openings stay as they were: a bare resting entry and one with its stop attached count the same (TEAL-1181).
+    let own_stop_rests = options.own_stop
+        && own_bracket.is_some_and(|stop| {
+            // strictly past where it fills: a stop that would fire at once covers nothing
+            let past = |fill: f64| if is_long { stop < fill } else { stop > fill };
+            options.candidate_legs.iter().flatten().all(|leg| {
+                let at_market = if leg.market_filled {
+                    reference
+                } else {
+                    leg.price
+                };
+                past(leg.price) && past(leg.trigger.unwrap_or(at_market))
+            })
+        });
     let bracket_coverage = wide.as_ref().is_some_and(|wide| {
         wide.beyond_entries == 0
             && !wide.candidate_beyond
@@ -2972,7 +2986,7 @@ pub(crate) fn walk_trade(
             && !worlds_unpriced
             && variants.is_empty()
             && lots.len() == position.lots.len()
-            && (candidate_legs.is_empty() || valid_price(options.attached_stop))
+            && (candidate_legs.is_empty() || own_stop_rests)
             && !resting_entries.is_empty()
             && resting_entries.iter().all(|leg| {
                 leg.valid_stop().is_some()

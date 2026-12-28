@@ -1154,6 +1154,7 @@ fn algo_decision(
             market_filled: true,
             trigger: None,
         }],
+        own_stop: false,
         reduce_only: None,
         closes_position: None,
         position_side: None,
@@ -1636,6 +1637,7 @@ fn order_decision(
         let candidate = Candidate {
             side: order.side,
             legs: vec![leg.clone()],
+            own_stop: false,
             reduce_only: None,
             closes_position: None,
             position_side: None,
@@ -1712,6 +1714,7 @@ fn auto_order_decision(
     let candidate = Candidate {
         side: order.side,
         legs: vec![leg.clone()],
+        own_stop: false,
         reduce_only: None,
         closes_position: None,
         position_side: None,

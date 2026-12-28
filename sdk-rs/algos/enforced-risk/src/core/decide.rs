@@ -778,6 +778,7 @@ pub(crate) fn decide_opening(
             &ModelOptions {
                 candidate_legs: Some(legs),
                 attached_stop: candidate.attached_stop,
+                own_stop: candidate.own_stop,
                 carry_bracket,
                 ..ModelOptions::default()
             },
