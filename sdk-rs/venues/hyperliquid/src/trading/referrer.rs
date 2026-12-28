@@ -129,6 +129,7 @@ impl Hyperliquid {
     /// Nothing queued or in flight, and none for `QUIET_MS`: a user write never waits behind it.
     fn trading_quiet(&self, now: f64, read_at: f64) -> bool {
         self.trading.active.is_none()
+            && self.trading.setting.is_none()
             && self.trading.queue.is_empty()
             && !self.trading.inflight
             && now - self.trading.last_write.max(read_at) >= QUIET_MS
@@ -150,6 +151,7 @@ impl Hyperliquid {
                 amend_target: None,
                 amend_filled: false,
                 cancel_missed: false,
+                gone: None,
                 listed_only: false,
                 amend_total: None,
                 amend_read: false,

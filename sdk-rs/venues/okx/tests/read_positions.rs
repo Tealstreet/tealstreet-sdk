@@ -406,6 +406,11 @@ fn an_owned_row_outside_the_catalogue_is_named_and_a_flat_one_is_not() {
             "{name}"
         );
         assert_eq!(h.open(), 0.0, "{name}: the store is unchanged");
+        assert_eq!(
+            h.e.store().positions_complete_except().join(","),
+            "DOGE-USDT-SWAP",
+            "{name}"
+        );
 
         let flat = unlisted.replace("\"pos\":\"5\"", "\"pos\":\"0\"");
         let mut h = started(options());
@@ -428,4 +433,53 @@ fn an_undecodable_position_push_has_the_list_read_again() {
     h.advance(h.now + 500.0);
     h.read_all(POSITION);
     assert!(h.open() == 0.05 && h.e.store().positions_complete());
+}
+
+/// TEAL-1258: a position the list already misses is pushed all day; only its end needs a new list.
+#[test]
+fn a_push_of_a_position_the_list_misses_keeps_what_it_proves() {
+    const GONE: &str = r#"{"instId":"NOT-LISTED-SWAP","pos":"1"}"#;
+    let (mut h, private) = streaming();
+    push(&mut h, private, "positions", GONE);
+    h.advance(h.now + 500.0);
+    h.read_all(&format!("{POSITION},{GONE}"));
+    let missing = |h: &H| h.e.store().positions_complete_except().join(",");
+    assert_eq!(missing(&h), "NOT-LISTED-SWAP");
+    push(&mut h, private, "positions", &format!("{POSITION},{GONE}"));
+    assert_eq!(missing(&h), "NOT-LISTED-SWAP");
+    h.advance(h.now + 1_000.0);
+    assert!(!h.has(POSITIONS), "nothing to read again");
+    push(
+        &mut h,
+        private,
+        "positions",
+        &GONE.replace(r#""1""#, r#""0""#),
+    );
+    assert!(missing(&h).is_empty() && !h.e.store().positions_complete());
+    h.advance(h.now + 500.0);
+    h.read_all(POSITION);
+    assert!(h.e.store().positions_complete());
+}
+
+/// TEAL-1258: DOGE is listed between the page that misses it and the risk read that settles the list.
+#[test]
+fn a_market_listed_while_the_positions_read_is_out_is_read_again() {
+    let unlisted = POSITION.replace("BTC-USDT-SWAP", "DOGE-USDT-SWAP");
+    let mut h = started(Options::default());
+    h.read(72);
+    h.answer(POSITIONS, &envelope(&unlisted));
+    let mut markets = h.e.store().markets().to_vec();
+    let btc = markets.iter().find(|m| m.id == "BTC-USDT-SWAP").unwrap();
+    let mut doge = btc.clone();
+    (doge.symbol, doge.id) = ("DOGEUSDT".into(), "DOGE-USDT-SWAP".into());
+    let btc = btc.symbol.clone();
+    markets.push(doge);
+    h.e.store_mut().set_markets(markets);
+    h.answer(RISK_PATH, &envelope(RISK));
+    for symbol in ["DOGEUSDT", &btc] {
+        assert!(!h.e.store().positions_complete_for(symbol), "{symbol}");
+    }
+    h.advance(h.now + 500.0);
+    h.read_all(POSITION);
+    assert!(h.e.store().positions_complete());
 }

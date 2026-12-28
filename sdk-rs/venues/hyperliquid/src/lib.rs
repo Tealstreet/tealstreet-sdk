@@ -1622,7 +1622,10 @@ impl Venue for Hyperliquid {
             Pending::ManagedInfo(read) => return self.http_budget_write_owned(&read.pending),
             Pending::Account(request) => {
                 request.amend_read().is_some()
-                    || matches!(request, account::Request::Builder { .. })
+                    || matches!(
+                        request,
+                        account::Request::Builder { .. } | account::Request::CancelCheck { .. }
+                    )
             }
             Pending::Trade(_) => true,
             _ => false,
@@ -2324,6 +2327,7 @@ impl Venue for Hyperliquid {
         self.account.fresh_positions.retired(owner);
     }
     fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.settle_retired_setting(cx);
         self.referrer_sealed(cx);
         self.resume_candle_reads(cx);
     }

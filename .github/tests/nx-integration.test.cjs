@@ -810,7 +810,8 @@ test('each job names its failed steps and their kind, including how far the NX c
     const ids = [...jobs[name].matchAll(/^(?:      - |        )id: ([\w-]+)$/gm)].map((match) => match[1]);
     assert.equal(summary[1], ids.map((id) => `            ${id}=\${{ steps.${id}.outcome }}\n`).join(''), `${name} must name each step`);
     for (const step of jobs[name].split(/\n      - /).slice(1)) {
-      if (!step.startsWith('name: Summarize')) assert.match(step, /(?:^|\n        )id: [\w-]+(?:\n|$)/, `${name} has a step without an id`);
+      // The shared Git limit step runs no NX code; checkout-limit.test.cjs covers it.
+      if (!/^(?:name: Summarize|[&*]git-limit(?:\n|$))/.test(step)) assert.match(step, /(?:^|\n        )id: [\w-]+(?:\n|$)/, `${name} has a step without an id`);
     }
   }
   const directory = mkdtempSync(join(tmpdir(), 'nx-final-summary-'));
@@ -870,6 +871,49 @@ test('NX is checked out with only the two refs, and later jobs get the base job\
   assert.throws(() => checkoutNx(refused, url, { master, ready: 'moving-branch' }), /immutable staged import SHA/);
   assert.throws(() => checkoutNx(refused, url, { master: 'moving-branch' }), /immutable NX master SHA/);
   assert.throws(() => checkoutNx(refused, url, { master, ready: 'e'.repeat(40) }), /Command failed/);
+});
+
+test('a stuck NX connection is ended and tried again, at every step that fetches, and three stuck ones fail', async (t) => {
+  const { checkoutNx, selectNxBase } = await import(baseModulePath);
+  const f = baseFixture(t);
+  put(f.nx, 'apps/web/caller.ts', 'newer NX caller\n');
+  const master = commit(f.nx);
+  const top = join(f.nx, '..');
+  const origin = join(top, 'origin.git');
+  git(top, 'init', '-q', '--bare', '-b', 'master', origin);
+  for (const key of ['uploadpack.allowFilter', 'uploadpack.allowAnySHA1InWant']) git(origin, 'config', key, 'true');
+  git(f.nx, 'push', '-q', origin, 'master', `${f.ready}:refs/heads/copybara/sdk-import-ready`);
+  // Stands in for ssh: it hangs on the connections listed in `stuck`, and serves the others.
+  const [ssh, calls, stuck] = ['ssh', 'calls', 'stuck'].map((name) => join(top, name));
+  writeFileSync(ssh, `#!/bin/sh
+echo >> '${calls}'
+if grep -qx "$(($(wc -l < '${calls}')))" '${stuck}'; then exec sleep 30; fi
+for command; do :; done
+exec sh -c "$command"
+`);
+  chmodSync(ssh, 0o755);
+  const saved = { GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND, GIT_SSH_VARIANT: process.env.GIT_SSH_VARIANT };
+  t.after(() => { for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } });
+  Object.assign(process.env, { GIT_SSH_COMMAND: `timeout -k 1 2 ${ssh}`, GIT_SSH_VARIANT: 'ssh' });
+  t.mock.method(console, 'error', () => {});
+  const attempt = (name, hangs) => {
+    writeFileSync(calls, '');
+    writeFileSync(stuck, hangs.map((call) => `${call}\n`).join(''));
+    const nx = join(top, name);
+    checkoutNx(nx, `git@example.invalid:${origin}`);
+    const base = selectNxBase({ sdk: f.sdk, nx, prBase: f.prBase });
+    return { kind: base.kind, tree: git(nx, 'rev-parse', 'HEAD^{tree}'), calls: readFileSync(calls, 'utf8').length };
+  };
+  const clean = attempt('clean', []);
+  assert.equal(clean.kind, 'import-ready+master');
+  assert.ok(clean.calls >= 4, 'listing, history, files and merge each connect');
+  for (let call = 1; call <= clean.calls; call += 1) {
+    const { kind, tree } = attempt(`stuck-${call}`, [call]);
+    assert.deepEqual({ kind, tree }, { kind: clean.kind, tree: clean.tree }, `connection ${call}`);
+  }
+  assert.throws(() => attempt('refused', [1, 2, 3]));
+  assert.equal(readFileSync(calls, 'utf8').length, 3);
+  assert.equal(git(f.nx, 'rev-parse', 'HEAD'), master);
 });
 
 const wasmModulePath = pathToFileURL(join(__dirname, '../scripts/nx-wasm.mjs')).href;

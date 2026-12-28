@@ -1047,17 +1047,25 @@ impl Derive {
         let free = row.initial_margin.0.max(0.);
         // An unported instrument, an unlisted market or a zero size that still carries value is
         // exposure the table does not show.
-        let complete = !self.account.positions_moved
-            && row.positions.iter().all(|p| {
-                if p.amount.0 == 0. {
+        let missing: Vec<String> = row
+            .positions
+            .iter()
+            .filter_map(|p| {
+                let listed = cx.store.market_by_id(&p.instrument_name).is_some();
+                let shown = if p.amount.0 == 0. {
                     p.mark_value.0 == 0.
                 } else {
-                    p.instrument_type == "perp"
-                        && cx.store.market_by_id(&p.instrument_name).is_some()
-                }
-            });
+                    p.instrument_type == "perp" && listed
+                };
+                (!shown).then(|| match listed {
+                    true => String::new(),
+                    false => p.instrument_name.to_string(),
+                })
+            })
+            .collect();
         cx.store.set_positions(positions);
-        cx.store.reconcile_positions(complete);
+        cx.store
+            .reconcile_positions_except(!self.account.positions_moved, &missing);
         cx.store.set_balance(Balance {
             used: (total - free).max(0.),
             free,

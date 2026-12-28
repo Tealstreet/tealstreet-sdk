@@ -1,10 +1,12 @@
 //! Sequenced writes. A lost response reconciles account state; writes never retry.
+mod cancel_check;
 mod custody;
 mod modify;
 mod partial_fill;
 mod protective;
 mod referrer;
 mod schedule;
+mod setting_slot;
 mod stop_move;
 mod unknown_telemetry;
 mod write_plan;
@@ -102,13 +104,21 @@ pub struct Trading {
     queue: VecDeque<Job>,
     active: Option<Job>,
     inflight: bool,
+    /// A sent leverage or margin change waiting for its answer.
+    setting: Option<setting_slot::SentSetting>,
+    /// The market of a change that ended unconfirmed, until the orders held for it are refused.
+    setting_lost: Option<String>,
+    /// That change's answer is being settled in `active`: no other job may start in its place.
+    settling: bool,
     /// A cancel-then-replace amend's fresh approval read (`BUILDER_UNCONFIRMED`).
     pub(crate) builder_wait: Option<TimerId>,
     retry: Option<TimerId>,
     retry_step: usize,
     expected: HashSet<String>,
-    uncertain_settings: HashSet<String>,
+    uncertain_settings: std::collections::HashMap<String, setting_slot::Unconfirmed>,
     amend_wait: Option<(TimerId, AmendRead)>,
+    /// The engine's receipt for a plain cancel answered already gone, until its check starts.
+    gone_receipt: Option<safe_cex_engine::request_context::PendingCancel>,
     amend_issuing: bool,
     /// How often `orderStatus` has not known the active amend's order.
     amend_unknowns: usize,
@@ -152,6 +162,8 @@ struct Job {
     /// The amend's cancel found its order already terminal: filled or cancelled, HL
     /// cannot say which, so a failed replacement must claim neither.
     cancel_missed: bool,
+    /// A plain cancel's orders HL called already gone, whose final status is being read.
+    gone: Option<cancel_check::GoneCheck>,
     /// Only the open-orders list showed the source, and a list can be stale: when a cancel
     /// then finds no such order, a replacement not placed yet could be a second stop.
     listed_only: bool,
@@ -251,6 +263,11 @@ fn intent_expired() -> VenueError {
         .kind(ErrorKind::Timeout)
 }
 impl Job {
+    /// Whether `request` is this job's current write.
+    fn sent(&self, request: &Request) -> bool {
+        self.command == request.command
+            && self.custody.as_ref().and_then(|c| c.context()) == Some(&request.context)
+    }
     fn amend_error(&self, mut error: VenueError) -> VenueError {
         if error.amend_target.is_none() {
             error.amend_target = self.amend_target;
@@ -433,6 +450,10 @@ enum Effect {
         symbol: String,
         leverage: f64,
         isolated: bool,
+        /// The caller changed the margin mode, not the leverage.
+        margin: bool,
+        /// What was already unknown about the market when this was sent.
+        before: Option<setting_slot::Unconfirmed>,
     },
 }
 impl Effect {
@@ -911,6 +932,7 @@ impl Hyperliquid {
                 amend_mark_read: false,
                 amend_filled: false,
                 cancel_missed: false,
+                gone: None,
                 listed_only: false,
                 builder_read: ApprovalRead::NotAsked,
                 effective: false,
@@ -1122,6 +1144,7 @@ impl Hyperliquid {
         let positional = trigger
             && (opts.amount == 0.0
                 || (opts.reduce_only == Some(true)
+                    && opts.attached_stop_scope != Some(AttachedStopScope::Order)
                     && cx.store.positions().iter().any(|p| {
                         p.symbol == opts.symbol
                             && p.contracts > 0.0
@@ -1228,7 +1251,7 @@ impl Hyperliquid {
         {
             return;
         }
-        if self.trading.active.is_none() {
+        if self.trading.active.is_none() && !self.trading.settling {
             self.trading.active = self.take_next_trade();
         }
         if self.trading.active.is_none() {
@@ -1257,9 +1280,12 @@ impl Hyperliquid {
             self.pump_trades(cx);
             return;
         }
-        let job = self.trading.active.as_ref().unwrap();
+        let job = self.trading.active.as_mut().unwrap();
         if job.steps.is_empty() {
-            let outcome = Self::stop_move_outcome(job);
+            let outcome = match job.take_gone_error() {
+                Some(error) => Err(error),
+                None => Self::stop_move_outcome(job),
+            };
             self.finish_trade(cx, outcome);
             return;
         }
@@ -1376,25 +1402,40 @@ impl Hyperliquid {
         if let Some(job) = self.trading.active.as_mut() {
             job.journal.prepared(&effect);
         }
-        if let Err(error) = self.submit_trade(cx, &action, effect) {
-            self.finish_trade(cx, Err(error));
+        let changed = match &effect {
+            Effect::Leverage { symbol, .. } => Some(symbol.clone()),
+            _ => None,
+        };
+        match self.submit_trade(cx, &action, effect) {
+            Err(error) => self.finish_trade(cx, Err(error)),
+            Ok(()) => {
+                if let Some(symbol) = changed {
+                    self.step_aside(cx, symbol);
+                }
+            }
         }
     }
     fn take_next_trade(&mut self) -> Option<Job> {
         let queue = &self.trading.queue;
+        let waiting: Vec<bool> = queue
+            .iter()
+            .enumerate()
+            .map(|(index, job)| job.waiting() || self.setting_holds(job, queue.iter().take(index)))
+            .collect();
         let index = queue
             .iter()
             .enumerate()
-            .filter(|(_, job)| !job.waiting())
+            .filter(|(index, _)| !waiting[*index])
             .find_map(|(index, job)| {
                 (job.urgent()
                     && queue
                         .iter()
+                        .zip(&waiting)
                         .take(index)
-                        .all(|older| older.waiting() || job.independent(older)))
+                        .all(|(older, waits)| *waits || job.independent(older)))
                 .then_some(index)
             })
-            .or_else(|| queue.iter().position(|job| !job.waiting()))?;
+            .or_else(|| waiting.iter().position(|waits| !waits))?;
         self.trading.queue.remove(index)
     }
     fn remember_trade_effect(
@@ -1403,8 +1444,8 @@ impl Hyperliquid {
         _command: CommandId,
         effect: &Effect,
     ) {
-        if let Effect::Leverage { symbol, .. } = effect {
-            self.trading.uncertain_settings.insert(symbol.clone());
+        if let Effect::Leverage { symbol, margin, .. } = effect {
+            self.setting_sent(symbol, *margin);
             self.acknowledge_settings(cx, symbol);
         }
         if let Effect::Cancel(orders) = effect {
@@ -1418,6 +1459,17 @@ impl Hyperliquid {
             self.account.records.insert(c.clone(), (**record).clone());
         }
         if let Effect::Place(records) = effect {
+            // The stop's client ID was minted here, and the open orders may never list it.
+            if let [entry, legs @ ..] = records.as_slice()
+                && matches!(entry.order.kind, OrderType::Limit | OrderType::Market)
+                && let Some(stop) = legs
+                    .iter()
+                    .find(|leg| leg.order.kind == OrderType::StopLoss)
+                && let (Some(entry), Some(stop)) =
+                    (&entry.order.client_order_id, &stop.order.client_order_id)
+            {
+                self.account.minted_stop(entry, stop);
+            }
             for record in records {
                 if let Some(c) = &record.order.client_order_id {
                     self.account.records.insert(c.clone(), record.clone());
@@ -1664,11 +1716,9 @@ impl Hyperliquid {
                 leverage,
                 isolated,
             } => {
-                if self.settings_uncertain(&symbol) {
-                    return Err(
-                        "Hyperliquid’s settings update hasn’t been confirmed. Wait for the account to refresh before changing settings again."
-                            .into(),
-                    );
+                let margin = isolated.is_some();
+                if self.setting_blocked(cx, &symbol, margin) {
+                    return Err(setting_slot::blocked_text(cx.frame_fed(), margin));
                 }
                 let market = cx.store.market(&symbol).ok_or("Market not found")?;
                 // Frame-fed defaults come from the source's settings, never a local seed.
@@ -1709,9 +1759,11 @@ impl Hyperliquid {
                         leverage: leverage as u32,
                     },
                     Effect::Leverage {
+                        before: self.trading.uncertain_settings.get(&symbol).copied(),
                         symbol,
                         leverage,
                         isolated,
+                        margin,
                     },
                 ))
             }
@@ -1800,6 +1852,10 @@ impl Hyperliquid {
         request: Request,
         result: Result<Response<'_>, &str>,
     ) {
+        if self.takes_setting_slot(&request) {
+            self.settle_setting(cx, |venue, cx| venue.trade_response(cx, request, result));
+            return;
+        }
         if !self.trade_valid(cx, &request) {
             return;
         }
@@ -1872,7 +1928,7 @@ impl Hyperliquid {
                         return;
                     }
                     self.restore_cancel(cx, &request.effect);
-                    self.mark_settings_uncertain(cx, &request.effect);
+                    self.settings_answered(cx, &request.effect);
                     self.schedule_orders(cx);
                     let error = VenueError::new(e.message);
                     let rejected =
@@ -1989,6 +2045,7 @@ impl Hyperliquid {
         // Independent rows have no parent, so a deferred row proves nothing.
         let independent = request.order_reply == OrderReply::Independent;
         let cancelled = request.effect.is_cancel();
+        let mut missed = Vec::new();
         match request.effect {
             Effect::ScheduleCancel | Effect::SetReferrer | Effect::Modify { .. } => unreachable!(),
             Effect::Place(records) => {
@@ -2111,7 +2168,8 @@ impl Hyperliquid {
                 }
             }
             Effect::Cancel(orders) => {
-                for (o, status) in orders.into_iter().zip(statuses) {
+                let plain = self.trading.active.as_ref().is_some_and(Job::plain_cancel);
+                for (row, (o, status)) in orders.into_iter().zip(statuses).enumerate() {
                     if let Status::Error { error } = &status
                         && !(idempotent_cancel && only_terminal_cancel(error))
                     {
@@ -2122,6 +2180,9 @@ impl Hyperliquid {
                         && let Some(job) = self.trading.active.as_mut()
                     {
                         job.cancel_missed = true;
+                        if plain {
+                            missed.push((row, o.clone()));
+                        }
                     }
                     self.acknowledge_order_write(cx, &o.symbol);
                     self.account.suppressed.insert(o.id.clone(), cx.now);
@@ -2136,6 +2197,7 @@ impl Hyperliquid {
                 symbol,
                 leverage,
                 isolated,
+                ..
             } => {
                 self.settings_reconciled(&symbol);
                 self.acknowledge_settings(cx, &symbol);
@@ -2187,6 +2249,9 @@ impl Hyperliquid {
         if cancelled && self.read_final_fills(cx, &request.context, None) {
             return;
         }
+        if self.check_gone_cancels(cx, &request.context, missed) {
+            return;
+        }
         self.pump_trades(cx);
     }
     pub(crate) fn amend_source_filled(&mut self, id: &str) {
@@ -2201,20 +2266,41 @@ impl Hyperliquid {
             }
         }
     }
-    fn mark_settings_uncertain(&mut self, cx: &mut Cx<'_, Pending>, effect: &Effect) {
-        // Frame-fed settings come from the data source, which reconciles them.
-        if let Effect::Leverage { symbol, .. } = effect
-            && !cx.frame_fed()
-        {
-            self.trading.uncertain_settings.insert(symbol.clone());
-            self.refresh_uncertain_settings(cx, symbol);
+    /// After a failed answer: a frame-fed page trusts a proven refusal, since it reads nothing back.
+    fn settings_answered(&mut self, cx: &mut Cx<'_, Pending>, effect: &Effect) {
+        let refused = self.trading.active.as_ref().is_some_and(|job| {
+            job.journal.row_outcomes().last().is_some_and(|row| {
+                matches!(
+                    row.result,
+                    safe_cex_engine::write_plan::ElementResult::NotSent { .. }
+                )
+            })
+        });
+        match effect {
+            Effect::Leverage { symbol, before, .. } if refused && cx.frame_fed() => {
+                self.setting_refused(symbol, *before);
+            }
+            // Its re-read is only a check: the change had no effect, so no order is refused.
+            Effect::Leverage { symbol, margin, .. } if refused => {
+                self.setting_sent(symbol, *margin);
+                self.reread_setting(cx, symbol);
+            }
+            _ => self.mark_settings_uncertain(cx, effect),
         }
+    }
+    fn mark_settings_uncertain(&mut self, cx: &mut Cx<'_, Pending>, effect: &Effect) {
+        let Effect::Leverage { symbol, margin, .. } = effect else {
+            return;
+        };
+        self.setting_sent(symbol, *margin);
+        self.trading.setting_lost = Some(symbol.clone());
+        self.reread_setting(cx, symbol);
     }
     pub(crate) fn reconcile_settings(&mut self, cx: &mut Cx<'_, Pending>) {
         for symbol in self
             .trading
             .uncertain_settings
-            .iter()
+            .keys()
             .cloned()
             .collect::<Vec<_>>()
         {
@@ -2225,7 +2311,7 @@ impl Hyperliquid {
         self.trading.uncertain_settings.remove(symbol);
     }
     pub(crate) fn settings_uncertain(&self, symbol: &str) -> bool {
-        self.trading.uncertain_settings.contains(symbol)
+        self.trading.uncertain_settings.contains_key(symbol)
     }
     /// A caller client ID is held by a stored order, or by the record of a placement that
     /// may be live unstored (Unknown, or an oid-less full-position trigger) until a terminal
@@ -2815,6 +2901,9 @@ impl Hyperliquid {
             return;
         }
         self.look_for_new_stop(cx, timer);
+        if self.gone_check_timer(cx, timer) {
+            return;
+        }
         if self
             .trading
             .amend_retry

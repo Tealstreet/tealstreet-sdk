@@ -749,9 +749,9 @@ impl Inner {
 
     /// Cancel every slice not known to have ended. Rows the store lists go in one cancel in
     /// the venue's form; a lost row goes alone, by symbol, because a by-id cancel naming it
-    /// is refused whole (Binance, Bybit, Hyperliquid, OKX) and would strand the rest. No
-    /// refusal proves an order gone (a venue's not-found code is `Satisfied(Cancel)` and
-    /// succeeds), so every order left uncancelled is told, per element. Bounded; never resent.
+    /// is refused whole (Binance, Bybit, Hyperliquid, OKX) and would strand the rest. Only
+    /// `OrderGone` proves an order ended, so every other order left uncancelled is told, per
+    /// element. Bounded; never resent.
     fn cancel_slices(
         inner: &Rc<Self>,
         cx: &AlgoCx,
@@ -1227,8 +1227,10 @@ fn ended(order: &safe_cex_engine::model::Order) -> bool {
 
 /// The orders, one per slice row in the order sent, that a failed cancel did not
 /// cancel: refused, or not known either way. An element row decides its own order;
-/// without one the aggregate does.
+/// without one the aggregate does. A row the venue proved ended (`OrderGone`, e.g.
+/// filled just before the cancel) is not left open (TEAL-1262).
 fn uncancelled(error: &VenueError, sent: Vec<LimitSlice>) -> (Vec<LimitSlice>, Vec<LimitSlice>) {
+    use safe_cex_engine::error::ErrorCause;
     use safe_cex_engine::write_plan::ElementResult;
     let rows = error.elements.as_deref();
     let (mut refused, mut unknown) = (Vec::new(), Vec::new());
@@ -1236,6 +1238,8 @@ fn uncancelled(error: &VenueError, sent: Vec<LimitSlice>) -> (Vec<LimitSlice>, V
         let row = rows.and_then(|rows| rows.iter().find(|row| row.element.index == index));
         match row.map(|row| &row.result) {
             Some(ElementResult::Placed { .. } | ElementResult::Applied { .. }) => {}
+            Some(ElementResult::NotSent { error: Some(error) })
+                if error.cause_code == Some(ErrorCause::OrderGone) => {}
             Some(ElementResult::NotSent { error: Some(error) })
                 if crate::has_unknown_outcome(error) =>
             {
