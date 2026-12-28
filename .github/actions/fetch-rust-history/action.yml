@@ -6,4 +6,9 @@ runs:
     - name: Fetch only tested source and landing history
       shell: bash
       working-directory: ${{ github.workspace }}
-      run: python3 "$GITHUB_ACTION_PATH/fetch-history.py"
+      # This completes the checkout, so it gets one retry too. A second failure fails the job.
+      run: |
+        python3 "$GITHUB_ACTION_PATH/fetch-history.py" && exit 0
+        echo "::warning::The history fetch failed; trying it once more"
+        sleep 10
+        python3 "$GITHUB_ACTION_PATH/fetch-history.py"

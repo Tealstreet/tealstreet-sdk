@@ -1159,12 +1159,13 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     } catch (error) {
       if (!target.current()) return { kind: 'accountChanged' };
       target.noteAction(`${describe(action)}: failed (${errorMessage(error)})`);
-      const venueCode = (error as { venueCode?: unknown } | null)?.venueCode;
+      const { venueCode, protection } = (error ?? {}) as { venueCode?: unknown; protection?: unknown };
       return {
         kind: 'failed',
         message: errorMessage(error),
         mayHaveTakenEffect: mayHaveTakenEffect(error),
         ...(typeof venueCode === 'string' ? { venueCode } : {}),
+        ...(protection === 'unprotected' ? { unprotected: true } : {}),
       };
     }
   };
