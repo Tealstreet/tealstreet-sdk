@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4828 combined, BingX and WEEX ceilings
+
+CI measured the combined module at da8588ab, 523 B over its cap. BingX and WEEX now use the engine's text cleaner on a
+key refusal, with 6203 B and 3942 B left there. Their expected size is that measurement plus 7140 B: the 6116 B Phemex
+grew for the same cleaner, and 1 KiB for the helper around it. It is not a measurement. The caps are rule 17.
+
+| module | measured at da8588ab | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| bingx | [2650053](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52193530959/job/161403756668) | 2657193 | 2656256 | 2667520 |
+| weex | [2333850](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52193530959/job/161403756793) | 2340990 | 2337792 | 2352128 |
+| combined | [23003659](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52193530959/job/161403755902) | not estimated | 23003136 | 23014400 |
+
 ## 2026-12-28 — #4828 Backpack and Phemex ceilings from CI's measurement
 
 Backpack reads its own reason and code from a failed reply (`refusal_text`), and Phemex now uses the engine's text
