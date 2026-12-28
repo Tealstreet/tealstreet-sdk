@@ -195,8 +195,11 @@ struct OrdersPage<'a> {
 pub(crate) fn read_refusal(response: &Response<'_>) -> Option<safe_cex_engine::VenueError> {
     key_refusal(response).or_else(|| {
         (response.status == 429).then(|| {
-            safe_cex_engine::VenueError::new(format!("Phemex HTTP 429: {}", response.body))
-                .kind(safe_cex_engine::ErrorKind::RateLimited)
+            safe_cex_engine::VenueError::new(format!(
+                "Phemex HTTP 429: {}",
+                safe_cex_engine::diagnostic::venue_reason(response.body)
+            ))
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
         })
     })
 }
@@ -215,13 +218,16 @@ pub(crate) fn key_refusal(response: &Response<'_>) -> Option<safe_cex_engine::Ve
         return None;
     }
     // Phemex answers a key bound to another IP in plain text: 401 Request IP mismatch.
-    let detail = evidence
-        .as_ref()
-        .map_or_else(|| response.body.to_owned(), |e| e.msg.to_string());
-    let error = safe_cex_engine::VenueError::new(format!("Phemex refused the API key: {detail}"))
-        .kind(safe_cex_engine::ErrorKind::AuthInvalid)
-        .venue_message(detail.clone());
-    Some(if detail.contains("IP mismatch") {
+    let detail = safe_cex_engine::diagnostic::venue_reason(
+        evidence.as_ref().map_or(response.body, |e| &*e.msg),
+    );
+    let error = safe_cex_engine::VenueError::new(format!(
+        "Phemex refused the API key{}",
+        safe_cex_engine::diagnostic::bracketed(&detail)
+    ))
+    .kind(safe_cex_engine::ErrorKind::AuthInvalid)
+    .venue_message(detail);
+    Some(if response.body.contains("IP mismatch") {
         error.ip_whitelist_refused()
     } else {
         error
