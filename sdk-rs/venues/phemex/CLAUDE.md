@@ -129,6 +129,9 @@ Keep the stream open while a stop replacement still needs it for the cancel, or 
 A refused replace (`ReplaceRejected`) is no replacement: it never waits for a successor row or marks the
 live list stale. A snapshot showing only that row for a live order cannot cover it.
 
+A stop with a limit price goes out as `StopLimit` (stop-loss) or `LimitIfTouched` (take-profit): fires
+at `stopPxRp`, rests at `priceRp`. Phemex documents both on `/g-orders/create` (TEAL-1178).
+
 An untriggered trigger order's `leavesQtyRq` is `0`, not its size; `OrderRow::orders` ignores it
 until the order fires, so `remaining` comes from the order size.
 

@@ -472,6 +472,10 @@ fn apply(book: &mut Book, d: Depth) {
     }
 }
 impl Venue for PhemexPerpetuals {
+    fn places_stop_limits(&self) -> bool {
+        true
+    }
+
     /// Every working order a snapshot or frame row cannot read is told (TEAL-935).
     fn reports_unreadable_orders() -> bool {
         true

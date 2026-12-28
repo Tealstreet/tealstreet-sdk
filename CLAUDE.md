@@ -61,6 +61,9 @@ A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is r
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
 every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
 
+A stop-loss or take-profit whose `price` differs from its `triggerPrice` is a stop-limit; the engine
+refuses it `NotSent` unless the venue declares `Venue::places_stop_limits` (TEAL-1178, `sdk-rs/README.md`).
+
 A `reduceOnly` or `close` buy on a Spot market (`Market.is_spot`) is refused `NotSent` by the engine,
 for every venue and order kind (`PlaceOrderOpts::position_only_buy`, TEAL-1255): Spot holds no short,
 so it would spend cash. The whole command is refused. A Spot sell with either flag is sent as a plain
