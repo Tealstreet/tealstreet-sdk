@@ -143,9 +143,10 @@ const provenLegs = (exchange: ExchangeLike, symbol: string, market: Market): Ret
 
 const marketOf = (exchange: ExchangeLike, symbol: string) => exchange.store?.markets?.find((m) => m.symbol === symbol);
 
-/** The account's symbols whose count may be low, judged on the positions the store shows now. */
-export const unprovenCliFills = (account: string, exchange: ExchangeLike): string[] => {
+/** The account's held fills against the positions the store shows now: the symbols still low, and the keys proven. */
+const judgeUnproven = (account: string, exchange: ExchangeLike) => {
   const symbols = new Set<string>();
+  const proven: string[] = [];
   for (const [key, held] of unproven) {
     if (held.account !== account) continue;
     const market = marketOf(exchange, held.symbol);
@@ -154,10 +155,21 @@ export const unprovenCliFills = (account: string, exchange: ExchangeLike): strin
     const noise = 1e-9 * (Math.abs(position ?? 0) + Math.abs(held.moved));
     // flat proves it too, but not where the fills are still to show
     const closed = position === 0 && held.from !== null && held.from !== 0;
-    if (closed || (movedBy !== null && Math.abs(movedBy - held.moved) <= noise)) unproven.delete(key);
+    if (closed || (movedBy !== null && Math.abs(movedBy - held.moved) <= noise)) proven.push(key);
     else symbols.add(held.symbol);
   }
-  return [...symbols];
+  return { symbols: [...symbols], proven };
+};
+
+/** The account's symbols whose count may be low. A read: it settles nothing. */
+export const symbolsWithUnprovenFills = (account: string, exchange: ExchangeLike): string[] =>
+  judgeUnproven(account, exchange).symbols;
+
+/** The same, forgetting the fills the store proves now: a later move must not bring them back. */
+export const unprovenCliFills = (account: string, exchange: ExchangeLike): string[] => {
+  const { symbols, proven } = judgeUnproven(account, exchange);
+  for (const key of proven) unproven.delete(key);
+  return symbols;
 };
 
 const noteUnproven = (account: string, symbol: string, leg: ReservationLeg, move: number, from: number | null) => {

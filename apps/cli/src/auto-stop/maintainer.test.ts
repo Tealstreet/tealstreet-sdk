@@ -2663,7 +2663,7 @@ describe('Auto SL steps that send nothing (TEAL-1176, TEAL-1150)', () => {
 });
 
 describe('Auto SL waits shown in the CLI', () => {
-  const unread = { symbol: 'BTCUSD', side: 'long', reason: 'balanceUnread', stopped: false } as const;
+  const unread = { symbol: 'BTCUSD', side: 'long', reason: 'balanceUnread', stop: 'none' } as const;
   const waiting = () => {
     crate.core.beginRound = vi.fn((): AutoStopStep => ({ finished: true }));
     crate.core.waits = vi.fn(() => [unread]);
@@ -2723,6 +2723,46 @@ describe('Auto SL waits shown in the CLI', () => {
     await run(60_000);
     expect(warn.mock.calls).toEqual([[expect.stringContaining('No position is checked on main')]]);
     expect(crate.core.beginRound).not.toHaveBeenCalled();
+  });
+
+  it('says a cause it cannot read the waits for once, shortened, and again only when it changes', async () => {
+    waiting();
+    let cause = `bad view\n${'x'.repeat(500)}`;
+    crate.core.waits = vi.fn(() => {
+      throw new Error(cause);
+    });
+    driver.start();
+    await run(120_000);
+    expect(warn.mock.calls).toEqual([['Auto stop loss could not tell what it waits for on main: bad view']]);
+    expect(driver.status().accounts).toMatchObject([{ waits: [], unknown: 'unreadable' }]);
+    cause = 'y'.repeat(500);
+    await run(120_000);
+    expect(warn.mock.calls.slice(1)).toEqual([
+      [`Auto stop loss could not tell what it waits for on main: ${'y'.repeat(120)}…`],
+    ]);
+  });
+
+  it('answers unknown while the position list is incomplete or out of date, and ends no wait on it', async () => {
+    waiting();
+    const { loaded } = venue.exchange.store as { loaded: Record<string, boolean> };
+    driver.start();
+    await run(30_000);
+    expect(driver.status().accounts[0]).not.toHaveProperty('unknown');
+    crate.core.waits = vi.fn(() => []);
+    loaded.positionsComplete = false;
+    await run(60_000);
+    expect(driver.status().accounts).toMatchObject([{ waits: [{ symbol: 'BTCUSD' }], unknown: 'positions' }]);
+    loaded.positionsComplete = true;
+    loaded.positionsStale = true;
+    expect(driver.status().accounts).toMatchObject([{ waits: [{ symbol: 'BTCUSD' }], unknown: 'positions' }]);
+    loaded.positions = false;
+    await run(60_000);
+    expect(info).not.toHaveBeenCalled();
+    loaded.positions = true;
+    loaded.positionsStale = false;
+    await run(31_000);
+    expect(info).toHaveBeenCalledWith('Auto SL is no longer waiting on BTCUSD long (main).');
+    expect(driver.status().accounts[0]).not.toHaveProperty('unknown');
   });
 });
 

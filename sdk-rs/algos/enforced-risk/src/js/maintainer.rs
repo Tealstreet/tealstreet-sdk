@@ -980,7 +980,7 @@ impl Maintainer {
         Ok(step_wire(step, &venue).to_text())
     }
 
-    /// `{account, owner?, lifetime?, view, now}`: `[{symbol, side, reason, stopped}]`, each shown position auto stop
+    /// `{account, owner?, lifetime?, view, now}`: `[{symbol, side, reason, stop}]`, each shown position auto stop
     /// loss waits on, by [`MaintainerState::side_wait`]. A read, for the host to show; ask at any time.
     pub fn waits(&self, input: &str) -> Res<String> {
         let input = Wire::parse(input)?;
@@ -1007,12 +1007,12 @@ impl Maintainer {
                 side,
                 now,
             );
-            if let Some((reason, stopped)) = wait {
+            if let Some((reason, stop)) = wait {
                 waits.push(obj([
                     ("symbol", Wire::Str(symbol.to_owned())),
                     ("side", Wire::of(&side)),
                     ("reason", Wire::of(&reason)),
-                    ("stopped", Wire::Bool(stopped)),
+                    ("stop", Wire::of(&stop)),
                 ]));
             }
         }

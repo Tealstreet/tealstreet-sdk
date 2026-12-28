@@ -241,7 +241,8 @@ export class AutoStopMaintainer {
   takeEvents(): string;
   /**
    * `{account, owner?, lifetime?, view, now}`: the shown positions Auto SL waits on, for the host to show, as
-   * `[{symbol, side: 'long' | 'short', reason, stopped}]`. `stopped`: a loss stop rests there meanwhile. `reason`:
+   * `[{symbol, side: 'long' | 'short', reason, stop}]`. `stop`: `resting | unproven` (only an
+   * out-of-date list shows it) `| notSeen | none`. `reason`:
    * `balanceUnread | turnOnPending | listOutOfDate | dataUnread | stopNotShown | placing`. Changes nothing.
    */
   waits(inputJson: string): string;

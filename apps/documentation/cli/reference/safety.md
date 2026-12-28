@@ -396,7 +396,9 @@ so two devices never place a stop for the same position:
   loss is worked out from. After 15 seconds the CLI prints one warning that
   names each position without a stop and what Auto SL is waiting for, and one
   line when the wait ends. If the wait does not end, place your own stop.
-  `autosl status` lists every wait and when it began.
+  `autosl status` lists every wait and when it began. While the exchange's lists
+  are out of date, the CLI says it can't tell whether a stop is still there, and
+  shows `unknown` when it may not see all your positions.
 
 Leaving the CLI (`exit`, Ctrl+D), turning Auto SL off, removing the account or
 logging out releases the lease, so another device takes over at once. Auto SL

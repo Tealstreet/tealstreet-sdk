@@ -1451,8 +1451,8 @@ fn unread_view(orders: Vec<Value>, positions: Vec<Value>) -> Value {
     unread
 }
 
-fn long_waits(reason: &str, stopped: bool) -> Value {
-    json!([{ "symbol": "BTCUSDT", "side": "long", "reason": reason, "stopped": stopped }])
+fn long_waits(reason: &str, stop: &str) -> Value {
+    json!([{ "symbol": "BTCUSDT", "side": "long", "reason": reason, "stop": stop }])
 }
 
 #[test]
@@ -1463,13 +1463,13 @@ fn a_position_waiting_for_an_unread_balance_is_named_until_it_is_read() {
         begin(&mut m, unread.clone(), T0),
         json!({ "finished": true })
     );
-    assert_eq!(waits(&m, unread), long_waits("balanceUnread", false));
+    assert_eq!(waits(&m, unread), long_waits("balanceUnread", "none"));
     // a stop that rests already protects it, and Auto SL still cannot move it
     let stopped = unread_view(vec![own_stop("own", 59_800.0, 0.0)], vec![position(1.0)]);
-    assert_eq!(waits(&m, stopped), long_waits("balanceUnread", true));
+    assert_eq!(waits(&m, stopped), long_waits("balanceUnread", "resting"));
     // the balance is read before the next round: only the stop is missing
     let read = view("okx", vec![], vec![position(1.0)]);
-    assert_eq!(waits(&m, read.clone()), long_waits("placing", false));
+    assert_eq!(waits(&m, read.clone()), long_waits("placing", "none"));
     let placed = begin(&mut m, read, T0 + 200.0);
     assert_eq!(placed["send"]["kind"], "placeStop", "{placed}");
     let stopped = view(
@@ -1518,13 +1518,13 @@ fn a_missing_price_an_out_of_date_list_and_an_unseen_stop_are_waits_too() {
     }
     unpriced["positions"][0]["entryPrice"] = json!(0);
     begin(&mut m, unpriced.clone(), T0);
-    assert_eq!(waits(&m, unpriced), long_waits("dataUnread", false));
+    assert_eq!(waits(&m, unpriced), long_waits("dataUnread", "none"));
 
     let mut stale = view("okx", vec![], vec![position(1.0)]);
     stale["positionsStale"] = json!(true);
     assert_eq!(
         waits(&maintainer(), stale),
-        long_waits("listOutOfDate", false)
+        long_waits("listOutOfDate", "none")
     );
 
     let mut m = maintainer();
@@ -1533,7 +1533,7 @@ fn a_missing_price_an_out_of_date_list_and_an_unseen_stop_are_waits_too() {
     let done = json!({ "kind": "done", "ids": ["s1"] });
     let after = resolve(&mut m, done, bare.clone(), T0 + 50.0);
     assert_eq!(after, json!({ "finished": true }));
-    assert_eq!(waits(&m, bare), long_waits("stopNotShown", false));
+    assert_eq!(waits(&m, bare), long_waits("stopNotShown", "notSeen"));
 }
 
 #[test]
@@ -1554,4 +1554,68 @@ fn asking_what_waits_changes_no_round() {
         resolve(&mut control, done(), bare, T0 + 50.0)
     );
     assert_eq!(events(&mut asked), events(&mut control));
+}
+
+#[test]
+fn an_out_of_date_order_list_proves_no_stop_there_and_none_missing() {
+    let stale = |mut view: Value| {
+        view["ordersStale"] = json!(true);
+        view
+    };
+    let own = || vec![own_stop("own", 59_800.0, 0.0)];
+    let long = || vec![position(1.0)];
+    let percent = || percent_maintainer(json!({}));
+    assert_eq!(
+        waits(&percent(), stale(unread_view(own(), long()))),
+        long_waits("balanceUnread", "unproven")
+    );
+    assert_eq!(
+        waits(&percent(), stale(unread_view(vec![], long()))),
+        long_waits("balanceUnread", "notSeen")
+    );
+    // nothing else waits: the list alone leaves the stop unproven
+    assert_eq!(
+        waits(&maintainer(), stale(view("okx", own(), long()))),
+        long_waits("listOutOfDate", "unproven")
+    );
+    assert_eq!(
+        waits(&maintainer(), stale(view("okx", vec![], long()))),
+        long_waits("listOutOfDate", "notSeen")
+    );
+}
+
+#[test]
+fn a_side_not_judged_since_the_turn_on_waits_until_a_stop_rests_there() {
+    let mode = json!({
+        "enabled": true, "autoStopLoss": true, "maxLoss": { "kind": "amount", "value": 500 },
+    });
+    let excluded = json!({ "main": { "BTCUSDT": { "long": "pending" } } });
+    let mut m =
+        Maintainer::new(&json!({ "mode": mode, "excluded": excluded }).to_string()).unwrap();
+    let bare = view("okx", vec![], vec![position(1.0)]);
+    assert_eq!(begin(&mut m, bare.clone(), T0), json!({ "finished": true }));
+    assert_eq!(waits(&m, bare), long_waits("turnOnPending", "none"));
+    let stopped = view(
+        "okx",
+        vec![own_stop("own", 59_800.0, 0.0)],
+        vec![position(1.0)],
+    );
+    assert_eq!(waits(&m, stopped), json!([]));
+}
+
+#[test]
+fn both_hedge_sides_wait_at_once_each_by_its_own_stop() {
+    let mut long = position(1.0);
+    long["positionMode"] = json!("hedged");
+    let mut short = long.clone();
+    short["side"] = json!("short");
+    short["liquidationPrice"] = json!(90_000.0);
+    let unread = unread_view(vec![own_stop("own", 59_800.0, 0.0)], vec![long, short]);
+    assert_eq!(
+        waits(&percent_maintainer(json!({})), unread),
+        json!([
+            { "symbol": "BTCUSDT", "side": "long", "reason": "balanceUnread", "stop": "resting" },
+            { "symbol": "BTCUSDT", "side": "short", "reason": "balanceUnread", "stop": "none" },
+        ])
+    );
 }

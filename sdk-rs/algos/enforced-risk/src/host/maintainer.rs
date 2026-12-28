@@ -988,6 +988,18 @@ pub enum WaitReason {
     Placing,
 }
 
+/// What the order list shows of a waiting side's stop. An out-of-date list proves neither way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WaitStop {
+    Resting,
+    /// Shown by an out-of-date list only.
+    Unproven,
+    /// Not shown, but the list is out of date or the stop was just sent.
+    NotSeen,
+    None,
+}
+
 /// TS: waitsForBalance (TEAL-1035). The side's max loss is a share of a balance not read yet
 /// (or read as no finite number), which prices as 0. Only the open trade's own frozen max loss needs
 /// none; a flat side has nothing to price. TS `waitsForCoinRow` needs no counterpart: a host reads a coin
@@ -1732,7 +1744,7 @@ impl MaintainerState {
         );
     }
 
-    /// Why the side's shown position waits, and whether a stop rests on it meanwhile. Reads only what the
+    /// Why the side's shown position waits, and what is known of its stop meanwhile. Reads only what the
     /// passes left and the store as it is now; it decides and records nothing.
     #[allow(clippy::too_many_arguments)]
     pub fn side_wait(
@@ -1745,42 +1757,56 @@ impl MaintainerState {
         symbol: &str,
         side: PositionSide,
         now: f64,
-    ) -> Option<(WaitReason, bool)> {
+    ) -> Option<(WaitReason, WaitStop)> {
         if !side_shown(view, symbol, side)
             || !state.auto_stop_active(account, view.market, view.exchange_name)
             || state.is_auto_stop_excluded(account, symbol, side)
         {
             return None;
         }
-        let stopped = has_live_stop(state, account, view, symbol, side);
+        let orders_current = view.orders_loaded && !view.orders_stale;
+        let stop = match (
+            has_live_stop(state, account, view, symbol, side),
+            orders_current,
+        ) {
+            (true, true) => WaitStop::Resting,
+            (true, false) => WaitStop::Unproven,
+            (false, true) => WaitStop::None,
+            (false, false) => WaitStop::NotSeen,
+        };
         if waits_for_balance(pricing, state, account, view, symbol, side, now) {
-            return Some((WaitReason::BalanceUnread, stopped));
+            return Some((WaitReason::BalanceUnread, stop));
         }
-        if stopped {
-            return None;
+        match stop {
+            WaitStop::Resting => return None,
+            WaitStop::Unproven => return Some((WaitReason::ListOutOfDate, stop)),
+            WaitStop::NotSeen | WaitStop::None => {}
         }
         if state.is_auto_stop_exclusion_pending(account, symbol, side) {
-            return Some((WaitReason::TurnOnPending, false));
+            return Some((WaitReason::TurnOnPending, stop));
         }
-        let reason = match self.telemetry.open_window(k).map(|window| window.reason) {
-            Some(UnprotectedReason::Unknown) => WaitReason::DataUnread,
-            Some(UnprotectedReason::AwaitingConfirmation) => WaitReason::StopNotShown,
-            Some(UnprotectedReason::Placing | UnprotectedReason::BalanceUnread) => {
-                WaitReason::Placing
+        let stale = view.positions_stale || !orders_current;
+        match self.telemetry.open_window(k).map(|window| window.reason) {
+            Some(
+                UnprotectedReason::Unknown
+                | UnprotectedReason::AwaitingConfirmation
+                | UnprotectedReason::Placing
+                | UnprotectedReason::BalanceUnread,
+            )
+            | None
+                if stale =>
+            {
+                Some((WaitReason::ListOutOfDate, stop))
             }
-            Some(_) => return None,
-            None if view.positions_stale => WaitReason::ListOutOfDate,
-            None => return None,
-        };
-        let stale = view.positions_stale || view.orders_stale;
-        Some((
-            if stale {
-                WaitReason::ListOutOfDate
-            } else {
-                reason
-            },
-            false,
-        ))
+            Some(UnprotectedReason::Unknown) => Some((WaitReason::DataUnread, stop)),
+            Some(UnprotectedReason::AwaitingConfirmation) => {
+                Some((WaitReason::StopNotShown, WaitStop::NotSeen))
+            }
+            Some(UnprotectedReason::Placing | UnprotectedReason::BalanceUnread) => {
+                Some((WaitReason::Placing, stop))
+            }
+            _ => None,
+        }
     }
 
     fn record_window_end(&mut self, k: &str, end: WindowEnd, now: f64) {

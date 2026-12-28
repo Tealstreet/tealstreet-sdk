@@ -131,8 +131,8 @@ export interface AutoStopSideWait {
   readonly symbol: string;
   readonly side: AutoStopSide;
   readonly reason: 'balanceUnread' | 'turnOnPending' | 'listOutOfDate' | 'dataUnread' | 'stopNotShown' | 'placing';
-  /** A stop loss rests on it meanwhile. */
-  readonly stopped: boolean;
+  /** Its stop loss meanwhile. `unproven`: only an out-of-date list shows it. `notSeen`: that list may hide one. */
+  readonly stop: 'resting' | 'unproven' | 'notSeen' | 'none';
 }
 
 /** The raw stored records the maintainer reads: the mode, and what the server keeps per side. */

@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createAutoStopWaits, WAIT_NOTICE_MS, type AutoStopWait } from './waits';
+import { createAutoStopWaits, WAIT_NOTICE_MS, waitCause, waitEffect, type AutoStopWait } from './waits';
 
 const long: AutoStopWait = {
   symbol: 'BTCUSD',
   side: 'long',
   reason: 'balanceUnread',
-  stopped: false,
+  stop: 'none',
   currency: 'BTC',
 };
 const short: AutoStopWait = { ...long, symbol: 'ETHUSD', side: 'short', currency: 'ETH' };
@@ -80,7 +80,7 @@ describe('what Auto SL waits for', () => {
   });
 
   it('tells a position that keeps a stop apart, and warns again if that stop goes', () => {
-    store.main = [{ ...long, stopped: true }];
+    store.main = [{ ...long, stop: 'resting' }];
     round();
     pass(60_000);
     expect(warn.mock.calls).toEqual([
@@ -108,7 +108,7 @@ describe('what Auto SL waits for', () => {
   });
 
   it('says so where the account itself has not loaded', () => {
-    store.main = [{ reason: 'accountLoading', stopped: false }];
+    store.main = [{ reason: 'accountLoading', stop: 'notSeen' }];
     round();
     pass(60_000);
     expect(warn.mock.calls).toEqual([
@@ -141,11 +141,85 @@ describe('what Auto SL waits for', () => {
     round();
     pass(40_000);
     store.main = [{ ...long, reason: 'placing' }, short];
-    expect(waits.list('main')).toEqual([
+    expect(waits.list('main', store.main)).toEqual([
       { ...long, reason: 'placing', since: at },
       { ...short, since: at + 40_000 },
     ]);
     store.main = [];
-    expect(waits.list('main')).toEqual([]);
+    expect(waits.list('main', store.main)).toEqual([]);
+  });
+
+  it.each([
+    ['balanceUnread', 'none', 'No stop on X: the BTC balance has not loaded'],
+    ['turnOnPending', 'none', 'No stop on X: it was open when Auto SL was turned on and has not been checked yet'],
+    [
+      'listOutOfDate',
+      'unproven',
+      "Auto SL can't tell whether the stop is still there on X: the list of positions or orders is out of date",
+    ],
+    ['dataUnread', 'none', 'No stop on X: its price or position data has not loaded'],
+    ['stopNotShown', 'notSeen', 'No stop seen on X: the stop Auto SL sent has not shown up yet'],
+    ['placing', 'none', 'No stop on X: Auto SL has not placed it yet'],
+    ['accountLoading', 'notSeen', 'No position is checked on X: its positions and orders have not loaded'],
+  ] as const)('words %s', (reason, stop, text) => {
+    const wait: AutoStopWait = reason === 'accountLoading' ? { reason, stop } : { ...long, reason, stop };
+    expect(`${waitEffect(wait, 'X')}: ${waitCause(wait)}`).toBe(text);
+  });
+
+  it('names the whole balance where the currency is not known', () => {
+    expect(waitCause({ ...long, currency: undefined })).toBe('the account balance has not loaded');
+  });
+
+  it('never says a stop is kept where only an out-of-date list shows it', () => {
+    store.main = [{ ...long, stop: 'unproven' }];
+    round();
+    pass(60_000);
+    expect(warn.mock.calls).toEqual([
+      [
+        "Auto SL is waiting. Auto SL can't tell whether the stop is still there on BTCUSD long (main): " +
+          'the BTC balance has not loaded. Place your own stop where you need one now.',
+      ],
+    ]);
+  });
+
+  it('gives a list that goes out of date its own delay, and names that doubt once', () => {
+    const stop = (state: AutoStopWait['stop']) => {
+      store.main = [{ ...long, stop: state }];
+      round();
+    };
+    stop('resting');
+    pass(60_000);
+    expect(warn).toHaveBeenCalledTimes(1);
+    stop('unproven');
+    pass(WAIT_NOTICE_MS - 1_000);
+    stop('resting');
+    pass(60_000);
+    expect(warn).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 3; i++) {
+      stop('unproven');
+      pass(60_000);
+      stop('resting');
+      pass(60_000);
+    }
+    expect(warn).toHaveBeenCalledTimes(2);
+    stop('none');
+    pass(2_000);
+    expect(warn).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps both sides of a hedge apart', () => {
+    store.main = [long, { ...long, side: 'short', stop: 'resting' }];
+    round();
+    pass(60_000);
+    expect(warn.mock.calls).toEqual([
+      [
+        'Auto SL is waiting. No stop on BTCUSD long (main): the BTC balance has not loaded. ' +
+          'BTCUSD short (main) keeps its stop, but Auto SL cannot move it yet: the BTC balance has not loaded. ' +
+          'Place your own stop where you need one now.',
+      ],
+    ]);
+    store.main = [long];
+    round();
+    expect(info.mock.calls).toEqual([['Auto SL is no longer waiting on BTCUSD short (main).']]);
   });
 });

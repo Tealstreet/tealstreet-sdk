@@ -4,7 +4,14 @@ import type { Market, OrderFillEvent, Position } from '@tealstreet/safe-cex/src/
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OrderSide } from '@tealstreet/safe-cex/src/types';
-import { noteCliFill, onCliCountsProven, resetCliLedgers, trackCliExchange, unprovenCliFills } from './ledger';
+import {
+  noteCliFill,
+  onCliCountsProven,
+  resetCliLedgers,
+  symbolsWithUnprovenFills,
+  trackCliExchange,
+  unprovenCliFills,
+} from './ledger';
 
 vi.mock('./policy', () => ({
   EMPTY_RESERVATIONS: { sends: [], journals: [] },
@@ -69,6 +76,18 @@ describe('fills the position is not yet seen to hold (TEAL-1150)', () => {
     expect(unproven()).toEqual(['BTCUSDT']);
     contracts = 4;
     expect(unproven()).toEqual([]);
+  });
+
+  it('a look at them settles nothing: only the maintainer forgets a proven fill', () => {
+    buyFills(1);
+    contracts = 2;
+    expect(symbolsWithUnprovenFills(ACCOUNT, exchange)).toEqual([]);
+    contracts = 1;
+    expect(symbolsWithUnprovenFills(ACCOUNT, exchange)).toEqual(['BTCUSDT']);
+    contracts = 2;
+    expect(unproven()).toEqual([]);
+    contracts = 1;
+    expect(symbolsWithUnprovenFills(ACCOUNT, exchange)).toEqual([]);
   });
 
   it('ends when the side closes', () => {

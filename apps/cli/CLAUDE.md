@@ -430,7 +430,9 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   since the turn-on, an out-of-date list, unread data, a stop not shown yet). `waits.ts` only dates and words it, for
   `autosl status` and one `warn` per wait after 15 s (web's `BALANCE_WAIT_NOTICE_MS`), with all accounts in one line because
   the terminal drops lines past its rate limit. It is asked after each round and never schedules one. Refusals
-  (past max loss, a rejected stop) are the crate's own warnings, not waits.
+  (past max loss, a rejected stop) are the crate's own warnings, not waits. **An out-of-date or incomplete list proves
+  nothing**: a stop only it shows is `unproven`, a wait it no longer shows is not ended, and status says `unknown`.
+  `storeViewOf` only reads; a run's view goes through `runViewOf`, which first settles the fills the store proves.
 - **`breakeven` on Auto SL's own stop makes it the trader's** (cli-core's `editTraderStop`); `move` and `bump` do not.
 - **An exclusion the crate forgot is scoped to its revision and written back** (TEAL-600): an excluded flat symbol is
   visited so the crate can forget the mark when it sees the side flat. Each forgotten mark keeps the critical

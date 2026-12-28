@@ -35,17 +35,17 @@ describe('autosl status', () => {
 
   it('shows each position Auto SL waits on, for what and since when', async () => {
     const since = Date.now() - 180_000;
-    const wait = { side: 'long', reason: 'balanceUnread', stopped: false, currency: 'BTC', since };
+    const wait = { side: 'long', reason: 'balanceUnread', stop: 'none', currency: 'BTC', since };
     const { info, warnings } = await printed([
       {
         account: 'main',
         standing: 'holder',
         waits: [
           { ...wait, symbol: 'BTCUSD' },
-          { ...wait, symbol: 'ETHUSD', currency: 'ETH', stopped: true },
+          { ...wait, symbol: 'ETHUSD', currency: 'ETH', stop: 'resting' },
         ],
       },
-      { account: 'alt', standing: 'holder', waits: [{ reason: 'accountLoading', stopped: false, since }] },
+      { account: 'alt', standing: 'holder', waits: [{ reason: 'accountLoading', stop: 'notSeen', since }] },
       { account: 'other', standing: 'standby', waits: [] },
     ]);
     expect(warnings).toEqual([
@@ -58,6 +58,17 @@ describe('autosl status', () => {
       '    waiting since 3m ago: ETHUSD long keeps its stop, but Auto SL cannot move it yet: the ETH balance has not loaded',
       '  alt: maintained by this CLI',
       '  other: maintained by another device',
+    ]);
+  });
+
+  it('says unknown, never no waits, where the positions are not proven or the waits cannot be read', async () => {
+    const { warnings } = await printed([
+      { account: 'main', standing: 'holder', waits: [], unknown: 'positions' },
+      { account: 'alt', standing: 'holder', waits: [], unknown: 'unreadable' },
+    ]);
+    expect(warnings).toEqual([
+      '    waiting: unknown. The list of positions is incomplete or out of date, so it may miss one without a stop.',
+      '    waiting: unknown. Auto SL could not tell what it waits for.',
     ]);
   });
 

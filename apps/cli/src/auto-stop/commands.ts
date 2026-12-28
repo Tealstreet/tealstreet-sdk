@@ -49,6 +49,12 @@ const waitText = (account: string, wait: DatedWait): string => {
   return `    waiting since ${ago(wait.since)}: ${effect}: ${waitCause(wait)}`;
 };
 
+const UNKNOWN_TEXT = {
+  positions:
+    '    waiting: unknown. The list of positions is incomplete or out of date, so it may miss one without a stop.',
+  unreadable: '    waiting: unknown. Auto SL could not tell what it waits for.',
+};
+
 /** The settings as the crate parsed them, loading the engine first when no exchange has loaded it yet. */
 export const freshEnforcedRiskSnapshot = async (): Promise<EnforcedRiskSnapshot | null> => {
   await refreshEnforcedRiskSettings();
@@ -128,7 +134,8 @@ export async function cmdAutoStopStatus(out: AutoStopPrinter): Promise<void> {
   for (const account of status.accounts) {
     out.printInfo(`  ${account.account}: ${STANDING_TEXT[account.standing]}`);
     for (const wait of account.waits)
-      (wait.stopped ? out.printInfo : out.printWarning).call(out, waitText(account.account, wait));
+      (wait.stop === 'resting' ? out.printInfo : out.printWarning).call(out, waitText(account.account, wait));
+    if (account.unknown) out.printWarning(UNKNOWN_TEXT[account.unknown]);
     if (account.lastAction) out.printInfo(`    last: ${account.lastAction.text} (${ago(account.lastAction.at)})`);
   }
 }
