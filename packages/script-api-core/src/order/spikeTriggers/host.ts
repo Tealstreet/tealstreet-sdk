@@ -48,8 +48,8 @@ export interface SpikeHostDeps {
   readonly engine: SpikeEngine;
   /** The account the engine was made for: rules under other keys are never its to report. */
   readonly accountKey: string;
-  /** Whether the exchange can report an order's fills; asked each time, since it is known only once the engine is. */
-  readonly provesFills: () => boolean;
+  /** Whether the exchange can report an order's fills; undefined until its engine has said, so asked each time. */
+  readonly provesFills: () => boolean | undefined;
   readonly createExecutor: (answer: SpikeAnswer) => SpikeExecutor;
   readonly election: Pick<SpikeElection, 'read' | 'noteFrame' | 'release' | 'leadsBrowser'>;
   readonly readSettings: () => SpikeSettings;
@@ -253,11 +253,13 @@ export const createSpikeHost = (deps: SpikeHostDeps) => {
 
   /** Every rule reaches the engine through here: one stored before its exchange was checked may already be armed. */
   const refusingUnproven = (rules: readonly unknown[]): readonly unknown[] => {
-    if (deps.provesFills()) return rules;
+    const proves = deps.provesFills();
+    if (proves) return rules;
     return rules.filter((rule) => {
       const actions = field(rule, 'actions');
       if (!Array.isArray(actions) || actions.length <= 1) return true;
-      if (!isReadableSpikeRule(rule) || rule.accountKey !== deps.accountKey) return false;
+      // still loading: it is handed over, or refused, once the exchange has said
+      if (proves === undefined || !isReadableSpikeRule(rule) || rule.accountKey !== deps.accountKey) return false;
       const edit = `${rule.id} ${rule.updatedAt}`;
       const { kind } = spikeRuleState(rule, firings, deps.wallNow());
       if (kind === 'disarmed' || kind === 'fired' || toldNotRunning.has(edit)) return false;

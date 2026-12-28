@@ -31,8 +31,8 @@ export interface SpikeOrdersHost {
   readonly fatFingerCeiling: () => number;
   /** Whether Auto SL keeps a stop on this side of the symbol: without it nothing opens. */
   readonly autoStopActive: (symbol: string, side: 'long' | 'short') => boolean;
-  /** Whether the symbol's price stopped arriving, by the rule the trigger price is held to. */
-  readonly priceStalled: (symbol: string) => boolean;
+  /** Whether the symbol's price stopped arriving, by the limit this rule's trigger price is held to. */
+  readonly priceStalled: (symbol: string, ruleId: string) => boolean;
   readonly isLocked: (symbol: string, side: 'long' | 'short') => boolean;
   readonly notice: (text: string) => void;
 }
@@ -65,8 +65,6 @@ export const createCliSpikeOrders = ({
     const market = exchange.store?.markets?.find((row) => row.symbol === symbol) as Market | undefined;
     const ticker = exchange.store?.tickers?.find((row) => row.symbol === symbol);
     const at = price || ticker?.mark || ticker?.last;
-    if (!price && priceStalled(symbol))
-      throw new Error('The price is out of date, so the fat finger limit could not be checked');
     if (!market || !at) throw new Error('The price is unknown, so the fat finger limit could not be checked');
     if (convertFromNativeSizeToQuote(amount, market, at) > ceiling)
       throw new Error(`Fat Finger Protection: Max allowed order size is $${ceiling}`);
@@ -83,13 +81,19 @@ export const createCliSpikeOrders = ({
     }
   };
 
-  const send = async (opts: PlaceOrderOpts): Promise<SpikeSent> => {
+  const send = async (opts: PlaceOrderOpts, ruleId?: string): Promise<SpikeSent> => {
+    // a limit is held to its own price; only a market opening has a rule to answer for
+    const refuseStalled = () => {
+      if (ruleId !== undefined && priceStalled(opts.symbol, ruleId))
+        throw new Error("The price is out of date, so the order's value could not be checked");
+    };
     refuseSimulated();
     let prepared: PlaceOrderOpts;
     let notional = 0;
     try {
       exchange.syncAccountState?.();
       if (!opts.reduceOnly) {
+        refuseStalled();
         enforceFatfinger(limits, opts.symbol, opts.amount);
         enforceCeiling(opts);
         notional = checkBudget(limits, exchange, opts.symbol, opts.amount, opts.price);
@@ -104,6 +108,7 @@ export const createCliSpikeOrders = ({
       checkCliOrderAtSend(prepared, (sent) => {
         refuseSimulated();
         try {
+          refuseStalled();
           enforceCeiling(sent);
         } catch (error) {
           throw notSent(error);
@@ -116,13 +121,13 @@ export const createCliSpikeOrders = ({
     return { ids, sent: amount, ...(stopLoss === undefined ? {} : { stopLoss }) };
   };
 
-  const place = (opts: PlaceOrderOpts): Promise<SpikeSent> =>
+  const place = (opts: PlaceOrderOpts, ruleId?: string): Promise<SpikeSent> =>
     audited(
       [opts.side, opts.amount, opts.symbol, opts.type, opts.price, opts.reduceOnly && 'reduce-only']
         .filter(Boolean)
         .join(' '),
       ({ ids }) => (ids.length > 0 ? { orderIds: [...ids] } : { ok: false, error: 'sent, not confirmed' }),
-      () => send(opts),
+      () => send(opts, ruleId),
     );
 
   const base = (action: SpikeAction) => ({
@@ -133,7 +138,7 @@ export const createCliSpikeOrders = ({
   });
 
   return {
-    market: (action) => place({ ...base(action), type: OrderType.Market }),
+    market: (action, ruleId) => place({ ...base(action), type: OrderType.Market }, ruleId),
     limit: async (action, price) => {
       const sent = await place({
         ...base(action),
