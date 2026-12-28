@@ -1453,7 +1453,8 @@ impl Venue for Polymarket {
             }
             Command::SetTickerSymbols { .. }
             | Command::SetTickerReceipts { .. }
-            | Command::SetTickerInterest { .. } => {}
+            | Command::SetTickerInterest { .. }
+            | Command::SetBuilderFee { .. } => {}
             Command::Venue { command, .. } => {
                 safe_cex_engine::unsupported_venue_action(cx, command)
             }
