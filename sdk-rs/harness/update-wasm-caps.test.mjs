@@ -14,12 +14,12 @@ const RUN = '123';
 const current = () => readWasmCaps(readFileSync(WASM_CAPS_PATH, 'utf8'));
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-test('a measured module short of the reserve is raised to measured + 10 KiB, rounded up', () => {
+test('a measured module short of the reserve is raised to measured + 128 KiB, rounded up', () => {
   const caps = current();
   const measured = caps.families.okx - 5;
   const plan = planWasmCaps(caps, [{ name: 'okx', bytes: measured }]);
   assert.equal(plan.changed, true);
-  assert.equal(plan.caps.families.okx, Math.ceil((measured + 10 * KiB) / KiB) * KiB);
+  assert.equal(plan.caps.families.okx, Math.ceil((measured + 128 * KiB) / KiB) * KiB);
   assert.deepEqual(plan.rows, [{ name: 'okx', bytes: measured, before: caps.families.okx,
     target: plan.caps.families.okx, after: plan.caps.families.okx, reserve: plan.caps.families.okx - measured }]);
   for (const family of Object.keys(caps.families).filter((name) => name !== 'okx'))
@@ -28,7 +28,7 @@ test('a measured module short of the reserve is raised to measured + 10 KiB, rou
 
 test('a smaller module never lowers its cap and leaves the file unchanged', () => {
   const caps = current();
-  const plan = planWasmCaps(caps, Object.entries(caps.families).map(([name, cap]) => ({ name, bytes: cap - 100 * KiB })));
+  const plan = planWasmCaps(caps, Object.entries(caps.families).map(([name, cap]) => ({ name, bytes: cap - 200 * KiB })));
   assert.equal(plan.changed, false);
   assert.deepEqual(plan.caps, caps);
   assert.ok(plan.rows.every((row) => row.after === row.before && row.target < row.before));
@@ -37,8 +37,8 @@ test('a smaller module never lowers its cap and leaves the file unchanged', () =
 test('the combined package follows the same rule', () => {
   const caps = current();
   const plan = planWasmCaps(caps, [{ name: 'combined', bytes: caps.combined }]);
-  assert.equal(plan.caps.combined, caps.combined + 10 * KiB);
-  assert.equal(planWasmCaps(caps, [{ name: 'combined', bytes: caps.combined - 20 * KiB }]).changed, false);
+  assert.equal(plan.caps.combined, caps.combined + 128 * KiB);
+  assert.equal(planWasmCaps(caps, [{ name: 'combined', bytes: caps.combined - 150 * KiB }]).changed, false);
 });
 
 test('unknown or duplicate measurements refuse instead of growing the census', () => {
@@ -54,7 +54,15 @@ test('raises already proposed on the bot branch are kept, never lowered', () => 
   assert.equal(plan.caps.families.woo, caps.families.woo + 2 * KiB);
   assert.equal(plan.caps.families.okx, caps.families.okx);
   assert.equal(plan.caps.combined, caps.combined + KiB);
-  assert.equal(plan.caps.families.bybit, caps.families.bybit + 10 * KiB);
+  assert.equal(plan.caps.families.bybit, caps.families.bybit + 128 * KiB);
+});
+
+test('a bot lease written under the old 10 KiB reserve still merges', () => {
+  const caps = current();
+  const lease = readWasmCapsShape(serializeWasmCaps({ ...caps, reserveBytes: 10 * KiB, combined: caps.combined + KiB }));
+  const plan = planWasmCaps(caps, [], [lease]);
+  assert.equal(plan.caps.combined, caps.combined + KiB);
+  assert.equal(plan.caps.reserveBytes, 128 * KiB);
 });
 
 test('a bot lease from an older census still merges its shared families', () => {

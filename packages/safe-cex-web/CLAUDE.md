@@ -102,6 +102,7 @@ GH_TOKEN=$(gh auth token) node npm/build.mjs [--newest-wasm]  # dist/*.tgz, with
 node --import tsx npm/test-consumer.mts [--chrome <path>]     # installs it outside the repo
 node --import tsx npm/test-requests.mts                       # the orders it really sends, no browser
 node --import tsx npm/test-accounts.mts                       # whether its data is current and its key approved
+node --import tsx npm/test-sleep.mts                          # an order whose answer is read only after a sleep
 ```
 
 - **Released wasm, never a local build.** The build takes the `rust-beta-wasm-*` release whose inputs
