@@ -8,11 +8,13 @@ use safe_cex_engine::ticker_interest::TickerInterest;
 use safe_cex_engine::{Command, Event, SocketId, VenueAction};
 use safe_cex_venue_bitget::Product;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use support::{FixtureOptions as Options, Harness};
 
-/// Catalogue order, so socket `i % 3` carries the i-th of these.
-const BASES: [&str; 6] = ["BTC", "ETH", "SOL", "XRP", "ADA", "DOT"];
+/// Catalogue order: socket `i % 3` carries the i-th while all stream, `1 + i % 2` by interest.
+const BASES: [&str; 9] = [
+    "BTC", "ETH", "SOL", "XRP", "ADA", "DOT", "LTC", "BCH", "BNB",
+];
 const PRODUCTS: [Product; 3] = [Product::Usdt, Product::Usdc, Product::Inverse];
 const EMPTY: &str = r#"{"code":"00000","data":null}"#;
 
@@ -117,9 +119,9 @@ fn account(interest: Option<TickerInterest>) -> Harness {
     h
 }
 
-/// The bases whose ticker is subscribed on a live socket, each on its own socket.
-fn streaming(h: &Harness) -> BTreeSet<String> {
-    let mut live = BTreeSet::new();
+/// The live socket each base's ticker is subscribed on.
+fn carriers(h: &Harness) -> BTreeMap<String, SocketId> {
+    let mut live = BTreeMap::new();
     for (socket, text) in &h.sent {
         if h.closed.contains(socket) {
             continue;
@@ -132,15 +134,23 @@ fn streaming(h: &Harness) -> BTreeSet<String> {
                 continue;
             }
             let base = topic["instId"].as_str().unwrap()[..3].to_owned();
-            assert_eq!(*socket, public_socket(h, &base), "{base} on its own socket");
             match message["op"].as_str() {
-                Some("subscribe") => assert!(live.insert(base), "subscribed twice: {text}"),
-                Some("unsubscribe") => assert!(live.remove(&base), "not subscribed: {text}"),
+                Some("subscribe") => {
+                    assert!(
+                        live.insert(base, *socket).is_none(),
+                        "subscribed twice: {text}"
+                    );
+                }
+                Some("unsubscribe") => assert_eq!(live.remove(&base), Some(*socket), "{text}"),
                 _ => unreachable!(),
             }
         }
     }
     live
+}
+
+fn streaming(h: &Harness) -> BTreeSet<String> {
+    carriers(h).into_keys().collect()
 }
 
 fn feed_sockets(h: &Harness) -> Vec<SocketId> {
@@ -151,10 +161,12 @@ fn feed_sockets(h: &Harness) -> Vec<SocketId> {
     public.map(|(socket, ..)| *socket).collect()
 }
 
-/// The newest socket of `base`'s feed; feeds are dialled in order before any redial.
 fn public_socket(h: &Harness, base: &str) -> SocketId {
-    let index = BASES.iter().position(|known| *known == base).unwrap() % 3;
-    let role = ["primary", "secondary-1", "secondary-2"][index];
+    carriers(h)[base]
+}
+
+/// The newest socket of a feed.
+fn feed(h: &Harness, role: &str) -> SocketId {
     let mut sockets = h.socket_contexts.iter().rev();
     sockets
         .find(|(_, _, context)| format!("{context:?}").contains(&format!("\"{role}\"")))
@@ -253,7 +265,6 @@ fn a_set_named_at_startup_is_all_that_streams_for_every_product() {
 fn growth_streams_at_once_and_a_released_symbol_lingers_thirty_seconds() {
     let mut h = account(Some(only(&["BTC"])));
     name(&mut h, only(&["BTC", "SOL"]));
-    advance(&mut h, 250.0);
     assert_eq!(streaming(&h), set(&["BTC", "SOL"]));
     name(&mut h, only(&["BTC"]));
     advance(&mut h, 29_000.0);
@@ -307,6 +318,8 @@ fn an_open_list_streams_only_the_rows_on_screen_and_reads_the_rest_every_two_sec
     }
     // Scrolling moves the visible rows.
     name(&mut h, all(&["BTC", "ADA"]));
+    advance(&mut h, 3_000.0);
+    h.respond("/market/tickers", 200, &tickers(Product::Usdt, "105"));
     assert_eq!(streaming(&h), set(&["BTC", "XRP", "ADA"]));
     name(&mut h, only(&["BTC"]));
     advance(&mut h, 31_000.0);
@@ -321,13 +334,10 @@ fn topic_changes_close_together_go_out_together() {
     for list in [&["XRP"][..], &["XRP", "ETH"], &["XRP", "ETH", "SOL"]] {
         name(&mut h, only(list));
     }
-    assert_eq!(
-        h.sent.len(),
-        sent,
-        "Bitget closes a socket sent 30 a second"
-    );
-    advance(&mut h, 250.0);
-    assert_eq!(h.sent.len(), sent + 3, "one message on each socket");
+    advance(&mut h, 2_900.0);
+    assert_eq!(h.sent.len(), sent, "Bitget counts messages, not channels");
+    advance(&mut h, 200.0);
+    assert_eq!(h.sent.len(), sent + 2, "one message on each socket");
     assert_eq!(streaming(&h), set(&["BTC", "XRP", "ETH", "SOL"]));
 }
 
@@ -417,7 +427,7 @@ fn a_position_or_order_in_an_unwatched_symbol_streams_until_it_is_gone() {
         json!({"arg":{"channel":"positions"},"action":"update","data":data}).to_string()
     };
     h.private_message(&position("1"));
-    advance(&mut h, 250.0);
+    advance(&mut h, 3_000.0);
     assert_eq!(streaming(&h), set(&["BTC", "SOL", "XRP"]));
     h.private_message(&order("canceled"));
     h.private_message(&position("0"));
@@ -440,7 +450,7 @@ fn an_open_book_or_candle_feed_streams_its_ticker() {
         }
     };
     h.command(candles(true));
-    advance(&mut h, 250.0);
+    advance(&mut h, 3_000.0);
     assert_eq!(streaming(&h), set(&["ADA", "DOT"]));
     h.command(candles(false));
     advance(&mut h, 31_000.0);
@@ -460,7 +470,7 @@ fn a_reconnect_subscribes_only_the_interest_and_stops_trusting_the_old_row() {
     h.respond("/market/tickers", 200, &tickers(Product::Usdt, "150"));
     assert_eq!(last(&h, "BTC"), 150.0, "a closed socket owns no row");
     assert_eq!(last(&h, "ETH"), 200.0, "another socket still does");
-    let redialled = public_socket(&h, "BTC");
+    let redialled = feed(&h, "secondary-1");
     assert_ne!(redialled, socket);
     name(&mut h, only(&["BTC", "ETH"]));
     h.event(Event::WsOpened { socket: redialled });
@@ -485,7 +495,7 @@ fn a_public_engine_that_names_nothing_streams_and_reads_nothing() {
 }
 
 #[test]
-fn a_refused_ticker_topic_is_retried_on_its_own_socket_while_wanted() {
+fn a_refused_ticker_topic_is_retried_while_wanted() {
     let mut h = account(Some(only(&["ETH"])));
     let refuse = r#"{"event":"error","code":30016,"msg":"param error","arg":{"instType":"USDT-FUTURES","channel":"ticker","instId":"ETHUSDT"}}"#;
     let socket = public_socket(&h, "ETH");
@@ -502,6 +512,40 @@ fn a_refused_ticker_topic_is_retried_on_its_own_socket_while_wanted() {
         .collect();
     assert_eq!(retry.len(), 1);
     assert_eq!(retry[0].0, socket);
+}
+
+#[test]
+fn a_named_ticker_never_uses_the_socket_books_and_candles_need() {
+    let h = account(Some(only(&BASES)));
+    let primary = feed(&h, "primary");
+    assert_eq!(streaming(&h), set(&BASES));
+    assert!(!carriers(&h).values().any(|socket| *socket == primary));
+    // One that streamed there before anything was named leaves when it is released.
+    let mut h = account(None);
+    let primary = feed(&h, "primary");
+    name(&mut h, only(&["BTC"]));
+    advance(&mut h, 31_000.0);
+    assert_eq!(public_socket(&h, "BTC"), primary, "not moved for nothing");
+    name(&mut h, only(&[]));
+    advance(&mut h, 34_000.0);
+    name(&mut h, only(&["BTC"]));
+    advance(&mut h, 3_000.0);
+    assert_ne!(public_socket(&h, "BTC"), primary);
+}
+
+#[test]
+fn a_symbol_whose_socket_closed_moves_off_the_primary() {
+    let mut h = account(None);
+    name(&mut h, only(&["BTC"]));
+    advance(&mut h, 31_000.0);
+    let primary = feed(&h, "primary");
+    h.closed.push(primary);
+    h.event(Event::WsClosed {
+        socket: primary,
+        code: 1006,
+    });
+    advance(&mut h, 3_000.0);
+    assert_eq!(public_socket(&h, "BTC"), feed(&h, "secondary-1"));
 }
 
 fn read(h: &mut Harness, command: u32, symbol: &str) {
@@ -733,4 +777,69 @@ fn a_frame_fed_engine_named_an_interest_opens_and_reads_nothing_but_an_old_price
             .unwrap()
             .contains(r#""callbackRatio":"5""#)
     );
+}
+
+#[test]
+fn an_hour_of_changes_stays_under_the_allowance_and_a_held_symbol_still_streams() {
+    let mut h = account(Some(only(&["BTC"])));
+    let socket = public_socket(&h, "BTC");
+    let messages = |h: &Harness| {
+        h.sent
+            .iter()
+            .filter(|(to, text)| *to == socket && text != "ping")
+            .count()
+    };
+    // BTC, SOL and ADA share a socket. Each is named for 3 s in every 36 s, so it is dropped and
+    // subscribed again every time: some 600 messages an hour.
+    let mut sent = vec![messages(&h)];
+    for step in 0..2_400 {
+        name(
+            &mut h,
+            match step % 12 {
+                0 => only(&["BTC"]),
+                4 => only(&["SOL"]),
+                8 => only(&["ADA"]),
+                _ => only(&[]),
+            },
+        );
+        advance(&mut h, 3_000.0);
+        sent.push(messages(&h));
+    }
+    let hours = sent.windows(1_201).map(|hour| hour[1_200] - hour[0]);
+    let most = hours.max().unwrap();
+    assert!((180..=230).contains(&most), "{most} messages in one hour");
+
+    // The next change to go out takes what the last minute refilled.
+    let before = messages(&h);
+    for step in 0.. {
+        name(&mut h, only(&[["BTC", "SOL", "ADA"][step / 4 % 3]]));
+        advance(&mut h, 3_000.0);
+        if messages(&h) > before {
+            break;
+        }
+    }
+
+    // Spent: a named symbol waits on its bulk price and counts as old.
+    let (waiting, held) = ("LTC", "BNB");
+    name(&mut h, only(&[waiting]));
+    advance(&mut h, 6_000.0);
+    assert!(!streaming(&h).contains(waiting));
+    assert!(
+        h.engine
+            .stale_tickers(h.now)
+            .contains(&format!("{waiting}USDT"))
+    );
+    // What the account holds does not wait, though the host named it before.
+    name(&mut h, only(&[waiting, held]));
+    h.private_message(
+        &json!({"arg":{"channel":"orders"},"action":"snapshot","data":[{"orderId":"9","symbol":format!("{held}USDT"),
+            "size":"2","baseVolume":"0","price":"90","side":"buy","orderType":"limit","status":"live"}]})
+        .to_string(),
+    );
+    advance(&mut h, 3_000.0);
+    assert!(streaming(&h).contains(held));
+    assert!(!streaming(&h).contains(waiting));
+    // The allowance refills on its own; nothing has to change for the rest to follow.
+    advance(&mut h, 15.0 * 60_000.0);
+    assert!(streaming(&h).contains(waiting));
 }

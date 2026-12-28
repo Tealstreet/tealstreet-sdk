@@ -506,7 +506,8 @@ impl BitgetFutures {
         socket: SocketId,
         op: &str,
         topics: &[(String, String)],
-    ) {
+    ) -> usize {
+        let mut sent = 0;
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Topic<'a> {
@@ -552,6 +553,7 @@ impl BitgetFutures {
                     socket,
                     ControlFrame::subscription(std::mem::replace(&mut payload, prefix.clone())),
                 );
+                sent += 1;
             }
             if payload.len() > prefix.len() {
                 payload.push(',');
@@ -561,7 +563,9 @@ impl BitgetFutures {
         if payload.len() > prefix.len() {
             payload.push_str("]}");
             cx.send(socket, ControlFrame::subscription(payload));
+            sent += 1;
         }
+        sent
     }
 
     fn disconnected(&mut self, cx: &mut Cx<'_, Pending>, index: usize) {
@@ -580,6 +584,9 @@ impl BitgetFutures {
             for state in self.books.values_mut() {
                 state.reset();
             }
+        }
+        if self.tickers_narrowed(cx) {
+            self.sync_ticker_topics(cx);
         }
     }
 
@@ -1201,7 +1208,8 @@ impl Venue for BitgetFutures {
                     .filter_map(|(s, i)| candle_topic(s.clone(), *i)),
             );
         }
-        self.send_topics(cx, socket, "subscribe", &topics);
+        let sent = self.send_topics(cx, socket, "subscribe", &topics);
+        self.ticker_interest.opened(index, sent, cx.now);
         cx.send(socket, ControlFrame::heartbeat("ping"));
     }
     fn on_message(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, text: &str) {
@@ -1532,6 +1540,11 @@ impl Venue for BitgetFutures {
                 topic.clone()
             })
         {
+            if topic.0 == "ticker" && self.tickers_narrowed(cx) {
+                self.ticker_interest.retry(&topic.1);
+                self.sync_ticker_topics(cx);
+                return;
+            }
             let index = if topic.0 == "ticker" {
                 self.ticker_socket(&topic.1)
             } else {
