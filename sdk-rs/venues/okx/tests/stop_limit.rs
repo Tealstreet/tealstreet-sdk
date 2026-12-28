@@ -1,0 +1,101 @@
+//! TEAL-1178: a stop whose trigger and limit price differ rests as an OKX stop-limit with
+//! both prices. It used to go out as a market stop triggering at the limit price.
+#![allow(dead_code)]
+mod support;
+
+use safe_cex_engine::{Action, Command, Engine, Event, Method, Notice, Outcome};
+use safe_cex_venue_okx::Okx;
+use serde_json::{Value, json};
+use support::*;
+
+fn stop(kind: &str, side: &str, trigger: f64, limit: f64) -> Value {
+    json!({"symbol":"BTCUSDT","type":kind,"side":side,"amount":0.1,"price":limit,"triggerPrice":trigger,"reduceOnly":true,"timeInForce":"GoodTillCancel"})
+}
+
+fn place(e: &mut Engine<Okx>, order: &Value) -> Vec<Action> {
+    let orders = vec![serde_json::from_str(&order.to_string()).unwrap()];
+    e.handle(
+        5.,
+        Event::Command(Command::PlaceOrders { command: 1, orders }),
+    );
+    prepared(e, 5.)
+}
+
+fn sent(out: &[Action]) -> Vec<Value> {
+    out.iter()
+        .filter_map(|a| match a {
+            Action::Http(r) if r.method != Method::Get => {
+                assert!(r.url.ends_with("/api/v5/trade/order-algo"), "{}", r.url);
+                Some(serde_json::from_str(r.body.as_deref().unwrap()).unwrap())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_limit_stop_keeps_both_prices_on_its_own_hedge_leg() {
+    for hedged in [false, true] {
+        for (kind, side, leg, trigger, limit) in [
+            ("stop_market", "sell", "sl", 39000., 38900.),
+            ("stop_market", "sell", "sl", 39000., 39100.),
+            ("stop_market", "buy", "sl", 41000., 41100.),
+            ("take_profit_market", "sell", "tp", 41000., 40900.),
+            ("take_profit_market", "buy", "tp", 39000., 39100.),
+        ] {
+            let mut e = trading_engine();
+            e.store_mut().set_hedged(hedged);
+            let out = place(&mut e, &stop(kind, side, trigger, limit));
+            let bodies = sent(&out);
+            let [b] = bodies.as_slice() else {
+                panic!("one algo: {out:?}")
+            };
+            assert_eq!(b["ordType"], "conditional");
+            assert_eq!(b["side"], side);
+            assert_eq!(b[format!("{leg}TriggerPx")], trigger.to_string());
+            assert_eq!(b[format!("{leg}OrdPx")], limit.to_string());
+            assert_eq!(b["reduceOnly"], true);
+            assert!(b["sz"].is_string());
+            assert!(b.get("closeFraction").is_none());
+            let closes = if side == "sell" { "long" } else { "short" };
+            assert_eq!(b.get("posSide"), hedged.then(|| json!(closes)).as_ref());
+        }
+    }
+}
+
+#[test]
+fn a_stop_with_one_price_still_runs_at_market() {
+    for order in [
+        stop("stop_market", "sell", 39000., 39000.),
+        json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0.1,"price":39000}),
+        json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0.1,"triggerPrice":39000}),
+    ] {
+        let mut e = trading_engine();
+        let b = sent(&place(&mut e, &order)).remove(0);
+        assert_eq!(b["slTriggerPx"], "39000", "{order}");
+        assert_eq!(b["slOrdPx"], "-1", "{order}");
+    }
+}
+
+/// OKX 51330: closeFraction is only available for stop market orders.
+#[test]
+fn a_limit_stop_okx_cannot_hold_is_refused_unsent() {
+    let mut whole = stop("stop_market", "sell", 39000., 38900.);
+    whole["amount"] = json!(0);
+    let mut post_only = stop("stop_market", "sell", 39000., 38900.);
+    post_only["timeInForce"] = json!("PostOnly");
+    for (order, says) in [(whole, "needs a size"), (post_only, "good till cancelled")] {
+        let mut e = trading_engine();
+        let out = place(&mut e, &order);
+        assert!(sent(&out).is_empty());
+        let error = out
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 1, error }) => Some(error),
+                _ => None,
+            })
+            .expect("refusal");
+        assert!(error.message.contains(says), "{}", error.message);
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+    }
+}

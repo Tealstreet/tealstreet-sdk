@@ -337,7 +337,7 @@ fn split_bracket_and_unsupported_shapes_fail_before_writes() {
 #[test]
 fn standalone_trigger_rounds_before_slippage() {
     let mut e = ready();
-    let r=http(place(&mut e,vec![order(serde_json::json!({"type":"stop_market","triggerPrice":100.0498,"slTriggerType":"last_price"}))])).remove(0);
+    let r=http(place(&mut e,vec![order(serde_json::json!({"type":"stop_market","price":100.0498,"triggerPrice":100.0498,"slTriggerType":"last_price"}))])).remove(0);
     let p = form(&r);
     assert_eq!(p["triggerPrice"], "100");
     assert_eq!(p["price"], "100.5");

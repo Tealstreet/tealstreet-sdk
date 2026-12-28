@@ -1936,28 +1936,6 @@ fn a_market_order_placed_with_executions_does_not_rest() {
 }
 
 #[test]
-fn cancelling_a_gone_order_is_done() {
-    let (mut e, _) = ready();
-    inject(&mut e, "a", OrderType::Limit, None);
-    command(
-        &mut e,
-        Command::CancelOrders {
-            command: 8,
-            ids: vec!["a".into()],
-        },
-    );
-    let r = http(&mut e, "cancelorder");
-    reply(
-        &mut e,
-        &r,
-        200,
-        r#"{"result":"success","cancelStatus":{"status":"notFound","order_id":"a"}}"#,
-    );
-    assert!(done(&mut e).is_ok());
-    assert!(e.store().order("a").is_none());
-}
-
-#[test]
 fn order_events_of_any_shape_never_make_a_placed_order_invalid() {
     for events in [
         r#"null"#,
@@ -2120,11 +2098,44 @@ fn an_amended_size_is_rounded_to_the_step() {
 }
 
 /// An order already filled or gone cannot be cancelled, and that is not a failure.
+/// `filled` says how the order ended; `notFound` does not, so its own status is read. Kraken
+/// drops an ended order after 5 s, and an answer without it proves nothing.
 #[test]
-fn a_cancel_of_an_order_already_gone_is_done() {
-    for body in [
-        json!({"result":"success","cancelStatus":{"status":"notFound"}}),
-        json!({"result":"success","cancelStatus":{"status":"filled","order_id":"a"}}),
+fn a_cancel_of_an_order_already_gone_ends_as_kraken_says() {
+    use safe_cex_engine::{ErrorCause, Outcome};
+    let status = |status: &str, filled: f64| {
+        json!({"result":"success","orders":[{"order":{"type":"ORDER","orderId":"a","symbol":"PF_XBTUSD",
+            "quantity":0.123,"filled":filled},"status":status}]})
+        .to_string()
+    };
+    let not_found = json!({"status":"notFound"});
+    for (cancel, read, ended) in [
+        (
+            json!({"status":"filled","order_id":"a"}),
+            None,
+            Some("filled"),
+        ),
+        (
+            not_found.clone(),
+            Some(status("FULLY_EXECUTED", 0.123)),
+            Some("filled"),
+        ),
+        (
+            not_found.clone(),
+            Some(status("CANCELLED", 0.)),
+            Some("cancelled"),
+        ),
+        (
+            json!({"status":"notFound","order_id":"a"}),
+            Some(status("CANCELLED", 0.)),
+            Some("cancelled"),
+        ),
+        (not_found.clone(), Some(status("ENTERED_BOOK", 0.)), None),
+        (
+            not_found,
+            Some(json!({"result":"success","orders":[]}).to_string()),
+            None,
+        ),
     ] {
         let (mut e, _) = ready();
         inject(&mut e, "a", OrderType::Limit, None);
@@ -2136,8 +2147,32 @@ fn a_cancel_of_an_order_already_gone_is_done() {
             },
         );
         let r = http(&mut e, "cancelorder");
-        reply(&mut e, &r, 200, &body.to_string());
-        assert!(done(&mut e).is_ok(), "{body}");
+        let body = json!({"result":"success","cancelStatus":cancel}).to_string();
+        reply(&mut e, &r, 200, &body);
+        assert!(e.store().order("a").is_none());
+        if let Some(read) = &read {
+            let r = http(&mut e, "/api/v3/orders/status");
+            assert_eq!(
+                (r.method, param(&r, "orderIds").as_deref()),
+                (Method::Post, Some("a"))
+            );
+            reply(&mut e, &r, 200, read);
+        }
+        let actions: Vec<_> = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let end = actions.iter().find_map(|action| match action {
+            Action::Notice(Notice::CommandDone { .. }) => Some(Ok(())),
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(Err(error.clone())),
+            _ => None,
+        });
+        match ended {
+            Some("filled") => {
+                let error = end.expect("settled").unwrap_err();
+                assert_eq!(error.outcome, Some(Outcome::Rejected));
+                assert_eq!(error.cause_code, Some(ErrorCause::OrderGone));
+            }
+            Some(_) => assert!(matches!(end, Some(Ok(()))), "{body}"),
+            None => assert!(end.is_none(), "asked again inside the bound: {end:?}"),
+        }
     }
 }
 

@@ -90,6 +90,20 @@ pub struct Source {
     /// is never read-back proof, as master stored none there (TEAL-755).
     pub carried: [bool; 2],
 }
+impl Source {
+    /// Drops the leg of `kind` from a row that no longer has it.
+    pub(crate) fn clear_leg(&mut self, kind: OrderType) {
+        if kind == OrderType::TakeProfit {
+            (self.tp, self.tp_order_price) = (0.0, 0.0);
+            self.tp_type.clear();
+            self.carried[0] = false;
+        } else {
+            (self.sl, self.sl_order_price) = (0.0, 0.0);
+            self.sl_type.clear();
+            self.carried[1] = false;
+        }
+    }
+}
 // BloFin reports cumulative quantities/value, not individual execution IDs.
 // Keep early observations until the first complete REST census proves a prefix.
 struct Execution {
@@ -322,6 +336,14 @@ pub struct Leverage {
     positions_revision: u64,
 }
 pub enum Request {
+    /// How an order a cancel found gone ended (`Venue::read_gone_order`).
+    GoneOrder {
+        token: u64,
+        family: u8,
+        id: String,
+        /// The order asked about is a leg attached to `id`.
+        attached: bool,
+    },
     Margin {
         revision: u64,
     },
@@ -659,7 +681,7 @@ impl Blofin {
     /// One Background read per account leg, signed by the #2084 recipe; the
     /// native revision checks stay the join. A refused selection, admission or
     /// queue settles the leg through `account_failed` before any send.
-    fn private_read(
+    pub(crate) fn private_read(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         path: &str,
@@ -1724,6 +1746,15 @@ impl Blofin {
         }
         self.account.auth_failures = 0;
         match request {
+            Request::GoneOrder {
+                token,
+                family,
+                id,
+                attached,
+            } => {
+                let end = crate::gone_order::order_end(response.body, family, &id, attached);
+                cx.gone_order_read(token, end);
+            }
             Request::Margin { revision } => {
                 if let Ok(Data { data: m }) =
                     serde_json::from_str::<Data<ModeRow<'_>>>(response.body)
@@ -2230,6 +2261,7 @@ impl Blofin {
                 self.account.fresh_positions.failed(cx, 0, read, &fresh);
                 self.read_fresh_positions_again(cx, read);
             }
+            Request::GoneOrder { token, .. } => return cx.gone_order_read(token, None),
             Request::Margin { .. } => self.setting_unsettled(cx, StartupRead::Margin),
             Request::Mode { .. } => self.setting_unsettled(cx, StartupRead::Mode),
         }
@@ -2331,6 +2363,19 @@ impl Blofin {
                         }
                         let mut source = Self::source(&row);
                         self.keep_omitted_sources(&mut orders, &mut source);
+                        // A frame sent before a leg's proven removal still shows it: the
+                        // ended row stays ended, and the kept leg does not name it (TEAL-868).
+                        for order in &orders {
+                            if !row.tpsl_id.is_empty()
+                                && order.status == OrderStatus::Open
+                                && cx.store.order(&order.id).is_some_and(|ended| {
+                                    ended.status == OrderStatus::Canceled
+                                        && near(order.price, ended.price)
+                                })
+                            {
+                                source.clear_leg(order.kind);
+                            }
+                        }
                         // A row sent before a proven edit keeps no price, size or source;
                         // only its fill progress, which never runs backwards, is taken.
                         if orders.iter().any(|order| {
@@ -2984,6 +3029,7 @@ impl Request {
             Self::Positions { .. } => S::BALANCE.union(S::POSITIONS),
             Self::Orders { .. } => S::ORDERS,
             Self::Margin { .. } | Self::Mode { .. } => S::ACCOUNT,
+            Self::GoneOrder { .. } => S::NONE,
         }
     }
 }

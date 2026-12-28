@@ -233,7 +233,7 @@ pub struct Account {
     executed: HashSet<String>,
     executed_order: std::collections::VecDeque<String>,
     filled: HashMap<String, (Cursor, f64)>,
-    rest_paused_until: f64,
+    pub(crate) rest_paused_until: f64,
     last_payload: f64,
     write_check: Option<(TimerId, f64)>,
     /// A census the stream outran owes another, no sooner than this timer.
@@ -1062,6 +1062,15 @@ impl BitgetFutures {
         }
     }
 
+    /// The pause this answer asks for, which every account read then keeps; 0 for none.
+    pub(crate) fn observe_rest_pause(&mut self, now: f64, response: &Response<'_>) -> f64 {
+        let pause = safe_cex_engine::startup::rate_limit_pause_ms(response, REST_PAUSE_MS);
+        if pause > 0.0 {
+            self.account.rest_paused_until = self.account.rest_paused_until.max(now + pause);
+        }
+        pause
+    }
+
     pub(crate) fn account_response(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1069,10 +1078,7 @@ impl BitgetFutures {
         response: Response<'_>,
     ) {
         let envelope = serde_json::from_str::<Envelope<IgnoredAny>>(response.body);
-        let pause = safe_cex_engine::startup::rate_limit_pause_ms(&response, REST_PAUSE_MS);
-        if pause > 0.0 {
-            self.account.rest_paused_until = self.account.rest_paused_until.max(cx.now + pause);
-        }
+        let pause = self.observe_rest_pause(cx.now, &response);
         if let Request::Probe = request {
             self.probe_response(cx, response, envelope.ok(), pause);
             return;

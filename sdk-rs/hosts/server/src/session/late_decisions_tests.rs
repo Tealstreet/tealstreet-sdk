@@ -268,6 +268,7 @@ async fn the_audit_stamps_the_answer_and_the_decision_apart() {
         origin: "test".into(),
         fields: serde_json::Map::new(),
         stages: Default::default(),
+        sent: None,
     });
     client.hears(answer(1, &["a"]));
     let stages = client.pending.lock().unwrap()[&1]
