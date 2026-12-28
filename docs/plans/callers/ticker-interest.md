@@ -23,7 +23,10 @@ anything read them. `setTickerInterest` lets a host say what it reads.
 - **It returns whether the venue follows it.** `false` means every ticker streams as before, so a
   host has nothing to keep naming.
 - **A host sends changes at once.** A newly named ticker is subscribed straight away, and a
-  released one is kept for 30 s, so naming it again within that time moves nothing.
+  released one is kept for 30 s, so naming it again within that time moves nothing. Bitget
+  sends changes at most every 3 s and within an hourly allowance per connection: a symbol
+  that has to wait shows its 5 s price and counts as old, except one the account holds or
+  has an order in, which has its own share.
 - **Say `'all'` only while something lists every market**, and pass as `visible` the rows on
   screen plus every symbol you would name without the list. Bybit ignores `visible`. Bitget
   sends about 9 full rows a second for each symbol, 0.32 MB a minute, so all 922 USDT markets

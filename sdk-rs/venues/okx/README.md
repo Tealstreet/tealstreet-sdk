@@ -194,6 +194,13 @@ and an update that moves one across the price removes its old-suffix row. Sized 
 take the same leg deletion, also verified live. Partial-size placements and
 other positions are unaffected.
 
+## Stop-limits (TEAL-1178)
+
+A sized stop whose `price` differs from its `triggerPrice` goes out as a `conditional` algo
+with `slTriggerPx`/`tpTriggerPx` at the trigger and `slOrdPx`/`tpOrdPx` at the limit. An edit
+keeps the limit price from the row. `closeFraction` accepts market execution only (51330), so
+the engine refuses a whole-position stop-limit unsent.
+
 ## Native write refusal diagnostics
 
 One ACK decoder borrows plain messages and owns escaped messages. Owned text

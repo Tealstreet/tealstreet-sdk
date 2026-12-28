@@ -7062,6 +7062,9 @@ mod audit_tests {
             let mut bracketed = limit();
             bracketed.stop_loss = Some(90.0);
             bracketed.take_profit = Some(110.0);
+            if variant == Variant::Spot {
+                bracketed.kind = OrderType::Market;
+            }
             cases.extend([(bracketed.clone(), 2), (bracketed, 3)]);
             for kind in [
                 OrderType::StopLoss,

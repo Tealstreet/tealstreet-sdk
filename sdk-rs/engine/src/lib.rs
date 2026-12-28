@@ -30,6 +30,7 @@ pub mod history_output;
 mod id_map;
 pub(crate) use id_map::IdMap;
 mod balance_output;
+pub mod builder_fee;
 mod fill_output;
 pub mod json;
 pub mod log;

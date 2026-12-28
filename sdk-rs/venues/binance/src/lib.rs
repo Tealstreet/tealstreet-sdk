@@ -1652,7 +1652,11 @@ impl Venue for BinanceFutures {
                 fresh_positions: true,
                 ..safe_cex_engine::Capabilities::BASE
             },
-            Variant::Spot => safe_cex_engine::Capabilities::NO_HISTORY,
+            Variant::Spot => safe_cex_engine::Capabilities {
+                // The legs are orders of their own, sent without waiting for the fill (TEAL-1285).
+                refuses_resting_entry_legs: true,
+                ..safe_cex_engine::Capabilities::NO_HISTORY
+            },
             Variant::Options => safe_cex_engine::Capabilities {
                 options: Some(options::OPTION_CAPABILITIES),
                 fill_history: true,

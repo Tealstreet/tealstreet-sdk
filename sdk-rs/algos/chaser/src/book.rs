@@ -5,7 +5,6 @@ use std::rc::Rc;
 use safe_cex_algos::executor::Instant;
 use safe_cex_algos::{AlgoCx, AlgoStore, Change};
 use safe_cex_engine::engine::{Command, Query};
-#[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
 use safe_cex_engine::error::ErrorCause;
 use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
 use safe_cex_engine::model::{
@@ -175,8 +174,11 @@ fn fills_read_retryable(error: &VenueError) -> bool {
 
 /// A placement refusal a re-priced retry only repeats, as (stop reason, message text):
 /// a refused key, or an order no price fixes (a reduce-only size above the position,
-/// an unaffordable or malformed order, an unsupported type).
+/// an unaffordable or malformed order, an unsupported type), or one never resent on its own.
 fn settled_refusal(error: &VenueError) -> Option<(&'static str, &'static str)> {
+    if error.cause_code == Some(ErrorCause::ProxyAuthorization) {
+        return Some(("The order was not sent", "the order was not sent"));
+    }
     match error.kind? {
         ErrorKind::AuthInvalid | ErrorKind::AuthPermission => Some((
             "The venue refused this account's key",

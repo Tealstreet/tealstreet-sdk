@@ -7,6 +7,10 @@ use super::*;
 use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::restart_state::Refusal;
 
+#[path = "cascade/shared_links.rs"]
+mod shared_links;
+pub(super) use shared_links::Record;
+
 /// Every link starts here, and so can a plain `ts…` ID by chance (TEAL-1272): only
 /// a full stem marks a link. Generated plain IDs are at most 23 characters.
 const LINK_PREFIX: &str = "tslk";
@@ -94,8 +98,8 @@ fn entry_link(client: Option<&str>) -> Option<(&str, &'static [OrderType])> {
 }
 /// The links this client placed, by native ID: a store row whose update omitted
 /// the client ID still finds its legs, and each leg is found by its native ID,
-/// since BingX drops a TRIGGER_MARKET order's client ID. Bounded to the last 256
-/// brackets (an entry and two legs each); old ones age out.
+/// since BingX drops a TRIGGER_MARKET order's client ID. Bounded to 256 brackets
+/// (an entry and two legs each); closed ones go first, then the oldest.
 #[derive(Default)]
 pub(super) struct Links {
     placed: VecDeque<(String, Option<String>)>,
@@ -106,9 +110,7 @@ pub(super) struct Links {
     market_generations: HashMap<String, u64>,
     scopes: HashMap<String, Option<String>>,
     superseded: Vec<(String, String, String)>,
-    /// Placed native IDs this engine has seen open in its store, so a later
-    /// reconciled absence proves the order closed (restart state pruning).
-    seen_open: HashSet<String>,
+    shared: shared_links::Shared,
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct LinkState {
@@ -254,8 +256,7 @@ impl Links {
         }
         self.placed.retain(|(known, _)| known != id);
         if self.placed.len() == Self::CAP {
-            self.placed.pop_front();
-            self.incomplete = true;
+            self.evict_one();
         }
         self.placed
             .push_back((id.to_owned(), client.map(str::to_owned)));
@@ -549,97 +550,6 @@ impl Links {
             incomplete,
             pending_incomplete,
         }
-    }
-    /// The links a restarted engine for this account restores
-    /// (`Engine::export_restart_state`, TEAL-501). Bounded like the handoff
-    /// snapshot, and smaller: once the store's orders are loaded, an order this
-    /// engine saw open and the store no longer holds open is dropped, and a
-    /// closed linked entry takes its whole bracket (legs, pending placements,
-    /// scopes and proofs) with it, since only cancelling an open entry cascades.
-    /// The incomplete-lineage marker stays with this session; a session that
-    /// lost pending evidence exports no links at all.
-    pub(super) fn restart_snapshot(
-        &mut self,
-        jobs: &HashMap<CommandId, Run>,
-        store: &safe_cex_engine::Store,
-    ) -> LinkState {
-        let open = |id: &str| {
-            store
-                .order(id)
-                .is_some_and(|order| order.status == OrderStatus::Open)
-        };
-        for (id, _) in &self.placed {
-            if open(id) {
-                self.seen_open.insert(id.clone());
-            }
-        }
-        let placed: HashSet<&str> = self.placed.iter().map(|(id, _)| id.as_str()).collect();
-        self.seen_open.retain(|id| placed.contains(id.as_str()));
-        // Lost pending evidence must keep fencing exact IDs; with no way to carry
-        // that without fencing every later session, this session keeps no links.
-        if self.pending_incomplete {
-            return LinkState {
-                pending_incomplete: false,
-                ..LinkState::default()
-            };
-        }
-        let mut state = self.snapshot(jobs);
-        state.incomplete = false;
-        if state.pending_incomplete {
-            return LinkState {
-                pending_incomplete: false,
-                ..LinkState::default()
-            };
-        }
-        if !store.loaded().orders {
-            return state;
-        }
-        // Closed only when the store says so, or no longer holds even a lost copy
-        // (and evicted none): an omitted row, or one mid-create, -amend or
-        // -cancel, is not proof.
-        let closed = |id: &str| {
-            self.seen_open.contains(id)
-                && store.order(id).map_or_else(
-                    || store.lost_order(id).is_none() && !store.lost_order_copies_evicted(),
-                    |order| matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled),
-                )
-        };
-        let closed_stems: HashSet<String> = state
-            .placed
-            .iter()
-            .filter(|(id, _)| closed(id))
-            .filter_map(|(_, client)| entry_link(client.as_deref()))
-            .map(|(stem, _)| stem.to_owned())
-            .collect();
-        let live = |client: &str| !closed_stems.contains(&client[..STEM_LEN]);
-        state
-            .placed
-            .retain(|(id, client)| !closed(id) && client.as_deref().is_none_or(live));
-        state.pending.retain(|client| live(client));
-        let active: HashSet<&str> = state
-            .placed
-            .iter()
-            .filter_map(|(_, client)| client.as_deref())
-            .chain(state.pending.iter().map(String::as_str))
-            .collect();
-        state
-            .superseded
-            .retain(|(_, _, client)| active.contains(client.as_str()));
-        state
-            .scopes
-            .retain(|(client, _)| active.contains(client.as_str()));
-        state
-    }
-    /// A restarted engine restores the links its predecessor for this same
-    /// account exported, through the same merge a handoff uses. A record
-    /// claiming lost pending evidence is never exported, so it is refused.
-    pub(super) fn restore(&mut self, mut state: LinkState) -> Result<(), Refusal> {
-        if state.pending_incomplete {
-            return Err(Refusal::LostEvidence);
-        }
-        state.incomplete = false;
-        self.import(state);
-        Ok(())
     }
     pub(super) fn leg_count(&self) -> u32 {
         self.placed

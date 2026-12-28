@@ -1,4 +1,6 @@
 //! The shared JSON command boundary for engine hosts.
+#[cfg(feature = "command-builder-fee")]
+use crate::builder_fee::BuilderFee;
 #[cfg(any(
     feature = "command-asterdex",
     feature = "command-kucoinspot",
@@ -44,6 +46,11 @@ enum CommandIn {
     SetTickerInterest {
         symbols: Option<Vec<String>>,
         all: bool,
+    },
+    /// The trader's builder rate in bps; `null` while it is unknown.
+    #[cfg(feature = "command-builder-fee")]
+    SetBuilderFee {
+        bps: BuilderFee,
     },
     SubscribeOrderBook {
         symbol: String,
@@ -250,6 +257,8 @@ enum Op {
     SetTickerReceipts,
     #[cfg(feature = "command-ticker-interest")]
     SetTickerInterest,
+    #[cfg(feature = "command-builder-fee")]
+    SetBuilderFee,
     SubscribeOrderBook,
     UnsubscribeOrderBook,
     SubscribeCandles,
@@ -347,6 +356,13 @@ struct SetTickerInterestIn {
     symbols: Option<Vec<String>>,
     #[serde(default)]
     all: bool,
+}
+
+#[cfg(feature = "command-builder-fee")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::SetBuilderFee with 1 element")]
+struct SetBuilderFeeIn {
+    bps: BuilderFee,
 }
 
 #[derive(Deserialize)]
@@ -747,6 +763,11 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let SetTickerInterestIn { symbols, all } = payload(json)?;
             CommandIn::SetTickerInterest { symbols, all }
         }
+        #[cfg(feature = "command-builder-fee")]
+        Op::SetBuilderFee => {
+            let SetBuilderFeeIn { bps } = payload(json)?;
+            CommandIn::SetBuilderFee { bps }
+        }
         Op::SubscribeOrderBook => {
             let SubscribeOrderBookIn { symbol } = payload(json)?;
             CommandIn::SubscribeOrderBook { symbol }
@@ -1110,6 +1131,8 @@ impl From<CommandIn> for Command {
                     symbols => TickerInterest::All(symbols.unwrap_or_default()),
                 },
             },
+            #[cfg(feature = "command-builder-fee")]
+            CommandIn::SetBuilderFee { bps } => Self::SetBuilderFee { fee: bps },
             CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
             CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
             CommandIn::SubscribeCandles { symbol, interval } => {

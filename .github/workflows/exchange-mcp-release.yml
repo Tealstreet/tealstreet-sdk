@@ -32,6 +32,9 @@ permissions:
   id-token: write
 
 env:
+  # A fetch that goes silent ends after a minute, and actions/checkout then tries again.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1
+  GIT_HTTP_LOW_SPEED_TIME: 60
   PACKAGE_DIR: packages/exchange-mcp
   PACKAGE_NAME: '@tealstreet/exchange-mcp'
 
@@ -42,7 +45,8 @@ jobs:
       contents: write # push the version tag after a dispatched release
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - timeout-minutes: 5
+        uses: actions/checkout@v4
 
       # No `registry-url`: it writes an .npmrc expecting NODE_AUTH_TOKEN, which
       # nothing sets; the publish authenticates by OIDC. check-latest because

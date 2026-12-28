@@ -102,6 +102,11 @@ pub fn project(
             }),
         balance: store.balance().clone(),
         loaded: store.loaded(),
+        #[cfg(not(target_arch = "wasm32"))]
+        account_orders_read_at: store
+            .account_read_cover()
+            .or_else(|| store.account_orders_listed_at()),
+        #[cfg(target_arch = "wasm32")]
         account_orders_read_at: store.account_read_cover(),
         #[cfg(not(target_arch = "wasm32"))]
         orders_read_covers: store.orders_read_covers(),
