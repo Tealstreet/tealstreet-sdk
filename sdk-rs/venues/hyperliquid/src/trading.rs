@@ -1,4 +1,5 @@
 //! Sequenced writes. A lost response reconciles account state; writes never retry.
+mod cancel_check;
 mod custody;
 mod modify;
 mod partial_fill;
@@ -109,7 +110,11 @@ pub struct Trading {
     expected: HashSet<String>,
     uncertain_settings: HashSet<String>,
     amend_wait: Option<(TimerId, AmendRead)>,
+    /// The engine's receipt for a plain cancel answered already gone, until its check starts.
+    gone_receipt: Option<safe_cex_engine::request_context::PendingCancel>,
     amend_issuing: bool,
+    /// How often `orderStatus` has not known the active amend's order.
+    amend_unknowns: usize,
     amend_retry: Option<(TimerId, String, AmendRead)>,
     retired_intent_timers: Vec<TimerId>,
     /// The caller's time in force for orders a modify moved: HL rests them as ALO,
@@ -150,6 +155,11 @@ struct Job {
     /// The amend's cancel found its order already terminal: filled or cancelled, HL
     /// cannot say which, so a failed replacement must claim neither.
     cancel_missed: bool,
+    /// A plain cancel's orders HL called already gone, whose final status is being read.
+    gone: Option<cancel_check::GoneCheck>,
+    /// Only the open-orders list showed the source, and a list can be stale: when a cancel
+    /// then finds no such order, a replacement not placed yet could be a second stop.
+    listed_only: bool,
     /// The total the caller asked for, which the fresh read turns into what is left.
     amend_total: Option<f64>,
     /// The read that sizes this amend has been issued.
@@ -347,8 +357,8 @@ impl Job {
 }
 const AMEND_READ_MS: f64 = 5_000.0;
 const AMEND_RETRY_MS: f64 = 1_000.0;
-/// The amend source status for Hyperliquid's `unknownOid`: the venue has no such order.
-pub(crate) const UNKNOWN_OID: &str = "unknownOid";
+/// The wait before asking once more about an order neither read knew: both can lag a new one.
+const UNLISTED_RETRY_MS: f64 = 300.0;
 /// The stream ended the order (filled or cancelled) while its amend was sizing; HL's
 /// slightly older read can still call it open. Nothing was sent (DZG).
 pub(crate) const SOURCE_ENDED: &str =
@@ -693,7 +703,9 @@ impl Hyperliquid {
                     return;
                 }
                 let Some(old) = cx.store.order(&id).cloned() else {
-                    cx.refuse_command(Operation::Mutation, not_sent("Order not found"));
+                    let reason = self.unmatched_client_id(cx, &id, "changed");
+                    let reason = reason.unwrap_or_else(|| "Order not found".into());
+                    cx.refuse_command(Operation::Mutation, not_sent(reason));
                     return;
                 };
                 let target = self.amend_target(cx, &old);
@@ -904,6 +916,8 @@ impl Hyperliquid {
                 amend_mark_read: false,
                 amend_filled: false,
                 cancel_missed: false,
+                gone: None,
+                listed_only: false,
                 builder_read: ApprovalRead::NotAsked,
                 effective: false,
                 replacing_stop,
@@ -1249,9 +1263,12 @@ impl Hyperliquid {
             self.pump_trades(cx);
             return;
         }
-        let job = self.trading.active.as_ref().unwrap();
+        let job = self.trading.active.as_mut().unwrap();
         if job.steps.is_empty() {
-            let outcome = Self::stop_move_outcome(job);
+            let outcome = match job.take_gone_error() {
+                Some(error) => Err(error),
+                None => Self::stop_move_outcome(job),
+            };
             self.finish_trade(cx, outcome);
             return;
         }
@@ -1300,6 +1317,8 @@ impl Hyperliquid {
                 job.builder_read = ApprovalRead::Unreadable;
             }
             job.amend_read = true;
+            self.trading.amend_unknowns = 0;
+            let job = self.trading.active.as_mut().unwrap();
             // FIFO time uses the caller's bound; only eligible sizing spends this budget.
             job.amend_deadline = Some(job.custody.as_ref().unwrap().amend_deadline(cx.now));
             let amend = job.amend_owner().unwrap();
@@ -1979,6 +1998,7 @@ impl Hyperliquid {
         // Independent rows have no parent, so a deferred row proves nothing.
         let independent = request.order_reply == OrderReply::Independent;
         let cancelled = request.effect.is_cancel();
+        let mut missed = Vec::new();
         match request.effect {
             Effect::ScheduleCancel | Effect::SetReferrer | Effect::Modify { .. } => unreachable!(),
             Effect::Place(records) => {
@@ -2101,7 +2121,8 @@ impl Hyperliquid {
                 }
             }
             Effect::Cancel(orders) => {
-                for (o, status) in orders.into_iter().zip(statuses) {
+                let plain = self.trading.active.as_ref().is_some_and(Job::plain_cancel);
+                for (row, (o, status)) in orders.into_iter().zip(statuses).enumerate() {
                     if let Status::Error { error } = &status
                         && !(idempotent_cancel && only_terminal_cancel(error))
                     {
@@ -2112,6 +2133,9 @@ impl Hyperliquid {
                         && let Some(job) = self.trading.active.as_mut()
                     {
                         job.cancel_missed = true;
+                        if plain {
+                            missed.push((row, o.clone()));
+                        }
                     }
                     self.acknowledge_order_write(cx, &o.symbol);
                     self.account.suppressed.insert(o.id.clone(), cx.now);
@@ -2149,6 +2173,18 @@ impl Hyperliquid {
                 cx.hold_setting(SettingKey::MarginType(symbol.clone()));
             }
         }
+        if self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| job.listed_only && job.cancel_missed && !job.effective)
+        {
+            self.schedule_orders(cx);
+            let error = not_sent(format!("Hyperliquid amendment not sent: {SOURCE_ENDED}"))
+                .kind(ErrorKind::Rejected);
+            self.finish_trade(cx, Err(error));
+            return;
+        }
         if let Some(job) = self.trading.active.as_mut()
             && (batch_error.is_none() || accepted)
         {
@@ -2163,6 +2199,9 @@ impl Hyperliquid {
             self.refresh_account(cx);
         }
         if cancelled && self.read_final_fills(cx, &request.context, None) {
+            return;
+        }
+        if self.check_gone_cancels(cx, &request.context, missed) {
             return;
         }
         self.pump_trades(cx);
@@ -2219,29 +2258,33 @@ impl Hyperliquid {
                 .iter()
                 .any(|o| o.client_order_id.as_deref() == Some(id))
     }
-    /// The order a cancel names, by its oid or by its cloid: a full-position trigger is
-    /// answered with no oid, so the cloid is the only ID its caller was given (TEAL-1121).
+    /// The order a cancel names. The engine has already swapped a listed row's cloid for its
+    /// oid, so a cloid seen here matched no single row.
     fn cancel_target<'s>(&self, cx: &'s Cx<'_, Pending>, id: &str) -> Result<&'s Order, String> {
-        if let Some(order) = cx.store.order(id).or_else(|| cx.store.lost_order(id)) {
-            return Ok(order);
-        }
+        cx.store
+            .order(id)
+            .or_else(|| cx.store.lost_order(id))
+            .ok_or_else(|| {
+                self.unmatched_client_id(cx, id, "cancelled")
+                    .unwrap_or_else(|| unreconciled_cancel(cx.store, id))
+            })
+    }
+    /// Why a cloid names no single open order, when the account can tell (TEAL-1121).
+    fn unmatched_client_id(&self, cx: &Cx<'_, Pending>, id: &str, done: &str) -> Option<String> {
         if !valid_cloid(id) {
-            return Err(unreconciled_cancel(cx.store, id));
+            return None;
         }
-        if let Some(order) = cx.store.order_by_client_id(id) {
-            return Ok(order);
-        }
+        // HL keeps no cloid unique, so two rows cannot say which one is meant.
         let shared = |o: &Order| o.client_order_id.as_deref() == Some(id);
-        Err(if cx.store.orders().iter().any(shared) {
+        if cx.store.orders().iter().any(shared) {
+            return Some(format!(
+                "More than one open order has the client ID {id}, so none was {done}. Use the order in Open Orders."
+            ));
+        }
+        (cx.store.loaded().orders && self.client_id_held(cx, id)).then(|| {
             format!(
-                "More than one open order has the client ID {id}, so none was cancelled. Cancel it from Open Orders."
+                "Hyperliquid hasn’t listed order {id} yet, so it can’t be matched and wasn’t {done}. Try again in a moment."
             )
-        } else if cx.store.loaded().orders && self.client_id_held(cx, id) {
-            format!(
-                "Hyperliquid hasn’t listed order {id} yet, so it can’t be matched and wasn’t cancelled. Try again in a moment."
-            )
-        } else {
-            unreconciled_cancel(cx.store, id)
         })
     }
     /// A refused placement never rested, so its record no longer holds its cloid.
@@ -2518,6 +2561,123 @@ impl Hyperliquid {
         }
         true
     }
+    /// `orderStatus` can answer `unknownOid` for seconds about an order that is still resting
+    /// (TEAL-1129), so the open orders say what became of it. Nothing has been sent.
+    pub(crate) fn amend_source_unknown(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        amend: AmendRead,
+    ) {
+        self.trading.amend_unknowns += 1;
+        let symbol = self.amend_original().map(|order| order.symbol.clone());
+        let id = id.to_owned();
+        let request = crate::account::Request::AmendOpen { id, amend };
+        self.read_amend_orders(cx, symbol.as_deref(), request);
+    }
+    /// The amended order's own open row sizes and proves the amend as `orderStatus` would have.
+    pub(crate) fn amend_source_relisted(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        amend: AmendRead,
+        rows: &[crate::wire::OrderRow<'_>],
+    ) {
+        // An entry elsewhere in the list may hold this order as its leg.
+        rows.iter().for_each(|row| self.observe_order_links(row));
+        let listed = rows.iter().find(|row| row.oid.to_string() == id);
+        let found = match listed {
+            Some(row) => Ok(Some(row)),
+            None => self.follow_amend_source(cx, rows),
+        };
+        match found {
+            Ok(Some(row)) => {
+                let id = row.oid.to_string();
+                if let Some(job) = self.trading.active.as_mut() {
+                    job.listed_only = true;
+                }
+                // This row also proves what a plain limit has filled (TEAL-1185).
+                self.set_amend_fills(Some((row.orig_sz, row.sz)));
+                let captured = self.capture_protective_source(cx, &id, row);
+                let read = captured.map(|()| ("open", row.orig_sz, row.sz));
+                self.amend_source_read(cx, &id, amend, read);
+            }
+            Ok(None) if self.trading.amend_unknowns < 2 => {
+                let timer = cx.set_timer(UNLISTED_RETRY_MS);
+                self.trading.amend_retry = Some((timer, id.to_owned(), amend));
+            }
+            Ok(None) => self.amend_source_read(cx, id, amend, Err(SOURCE_ENDED.to_owned())),
+            Err(error) => self.amend_source_read(cx, id, amend, Err(error.to_owned())),
+        }
+    }
+    /// The amended order as the caller's command found it.
+    fn amend_original(&self) -> Option<&Order> {
+        self.trading
+            .active
+            .as_ref()?
+            .steps
+            .iter()
+            .find_map(|step| match step {
+                Step::Cancel(orders) => orders.first(),
+                Step::Modify { source, .. } => Some(&**source),
+                _ => None,
+            })
+    }
+    /// Another session's edit rests the same order under a new oid with its cloid: the one
+    /// listed row that still is that order takes the amend's place.
+    fn follow_amend_source<'r, 'a>(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        rows: &'r [crate::wire::OrderRow<'a>],
+    ) -> Result<Option<&'r crate::wire::OrderRow<'a>>, &'static str> {
+        const CHANGED: &str = "the order was changed elsewhere, so it wasn’t changed again. Check it in Open Orders and try again";
+        let Some(old) = self.amend_original().cloned() else {
+            return Ok(None);
+        };
+        let cloid = old.client_order_id.as_deref().filter(|c| valid_cloid(c));
+        let mut same = rows
+            .iter()
+            .filter(|row| cloid.is_some() && row.cloid.as_deref() == cloid);
+        let Some(row) = same.next() else {
+            return Ok(None);
+        };
+        if same.next().is_some() {
+            return Err(CHANGED);
+        }
+        let new = self.map_order(cx, row).ok_or(CHANGED)?;
+        let job = self.trading.active.as_mut().ok_or(CHANGED)?;
+        let wanted = job.steps.iter().find_map(|step| match step {
+            Step::Place(opts) => Some(opts.price),
+            Step::Modify { opts, .. } => Some(opts.price),
+            _ => None,
+        });
+        // A size-only edit carries the old price, which must not undo the other session's.
+        let repriced = new.price != old.price && wanted == Some(Some(old.price));
+        // A new total counted the old order's fills, which the new row does not carry.
+        let resized = job.amend_total.is_some() && new.amount != old.amount;
+        if (new.symbol != old.symbol)
+            || new.side != old.side
+            || new.kind != old.kind
+            || new.reduce_only != old.reduce_only
+            || (new.amount == 0.) != (old.amount == 0.)
+            || repriced
+            || resized
+            || self.account.suppressed.contains_key(&new.id)
+        {
+            return Err(CHANGED);
+        }
+        cx.store.remove_orders(&[&old.id]);
+        cx.store.upsert_order(new.clone());
+        job.amend_source = Some(new.id.clone());
+        for step in &mut job.steps {
+            match step {
+                Step::Cancel(orders) => *orders = vec![new.clone()],
+                Step::Modify { source, .. } => **source = new.clone(),
+                _ => {}
+            }
+        }
+        Ok(Some(row))
+    }
     /// The fresh read an amend waits on, or its failure: nothing has been canceled yet.
     pub(crate) fn amend_source_read(
         &mut self,
@@ -2549,11 +2709,7 @@ impl Hyperliquid {
             cx.clear_timer(timer);
         }
         let job = self.trading.active.as_mut().unwrap();
-        let gone = matches!(read, Ok((UNKNOWN_OID, _, _)));
         let sized = read.and_then(|(status, total, left)| {
-            if status == UNKNOWN_OID {
-                return Err("Hyperliquid does not know this order (it may have filled or been cancelled)".into());
-            }
             if !matches!(status, "open" | "triggered") {
                 return Err(format!("Hyperliquid order is already {status}"));
             }
@@ -2632,7 +2788,7 @@ impl Hyperliquid {
                 self.finish_trade(cx, Err(error));
             }
             Err(error) => {
-                let ended = gone || error == SOURCE_ENDED;
+                let ended = error == SOURCE_ENDED;
                 let mut error = not_sent(format!("Hyperliquid amendment not sent: {error}"));
                 if ended {
                     error = error.kind(ErrorKind::Rejected);
@@ -2676,6 +2832,9 @@ impl Hyperliquid {
             return;
         }
         self.look_for_new_stop(cx, timer);
+        if self.gone_check_timer(cx, timer) {
+            return;
+        }
         if self
             .trading
             .amend_retry

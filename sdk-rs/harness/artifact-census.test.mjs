@@ -94,7 +94,8 @@ for (const [label, value, reason] of [
 }
 
 test('generated caps refuse a changed reserve, schema or extra field', (t) => {
-  refuses(probe(t, capsPath, caps.replace('"reserveBytes": 10240', '"reserveBytes": 0')), /reserve must stay 10 KiB/);
+  refuses(probe(t, capsPath, caps.replace('"reserveBytes": 131072', '"reserveBytes": 0')), /invalid wasm caps reserve/);
+  refuses(probe(t, capsPath, caps.replace('"reserveBytes": 131072', '"reserveBytes": 10240')), /reserve must stay 128 KiB/);
   refuses(probe(t, capsPath, caps.replace('"schema": 1', '"schema": 2')), /unsupported wasm caps schema/);
   refuses(probe(t, capsPath, caps.replace('"schema": 1,', '"schema": 1,\n  "venue": 1343488,')), /unexpected wasm caps field: venue/);
 });

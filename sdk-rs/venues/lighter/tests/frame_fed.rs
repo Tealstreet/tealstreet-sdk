@@ -164,6 +164,13 @@ fn seed_nonce(e: &mut Engine<Lighter>, timers: &mut Timers) -> Vec<Action> {
 fn ack(e: &mut Engine<Lighter>, timers: &mut Timers, r: &HttpRequest) -> Vec<Action> {
     reply(e, r, 200, r#"{"code":200,"tx_hash":"transaction-hash"}"#);
     let actions = run(e, timers, NOW);
+    if r.body.as_deref().unwrap().contains("tx_type=15") {
+        // An acknowledged cancel is proven by its own read of the ended orders.
+        let id = tx_info(r)["Index"].as_u64().unwrap();
+        let mut out = answer_cancels(e, NOW, actions, &[id]);
+        out.extend(run(e, timers, NOW));
+        return out;
+    }
     if !creates(r) {
         return actions;
     }
@@ -289,7 +296,10 @@ fn a_cancel_of_an_ingested_order_is_its_one_write() {
         matches!(terminal(&done, 3), Some(Notice::CommandDone { .. })),
         "{done:?}"
     );
-    assert!(http(&done).is_empty(), "no reconcile read: {done:?}");
+    assert!(
+        http(&done).is_empty(),
+        "no read besides its proof: {done:?}"
+    );
 }
 
 #[test]
@@ -787,8 +797,14 @@ fn cancel_all_waits_for_the_group_and_runs_once_it_is_proven() {
                 matches!(terminal(&out, 5), Some(Notice::CommandDone { .. })),
                 "{out:?}"
             );
+            // Several cancels start from a fresh nonce (TEAL-1303).
             assert_eq!(cancels.len(), 1, "{out:?}");
-            assert!(cancels[0].body.as_deref().unwrap().contains("tx_type=15"));
+            assert!(cancels[0].url.contains("/api/v1/nextNonce?"), "{out:?}");
+            let now = now + 200.0;
+            reply_at(&mut e, now, &cancels[0], 200, r#"{"code":200,"nonce":11}"#);
+            let sent = http(&run(&mut e, &mut timers, now));
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert!(sent[0].body.as_deref().unwrap().contains("tx_type=15"));
         } else {
             assert!(cancels.is_empty(), "{out:?}");
             assert!(

@@ -25,16 +25,17 @@ fn done(
         .unwrap()
 }
 #[test]
-fn every_spot_bracket_leg_receipts_its_exact_native_cl_ord_id_before_dispatch() {
+fn every_order_of_a_batch_receipts_its_exact_native_cl_ord_id_before_dispatch() {
     let (mut e, _, _) = ready(false);
-    let mut order = opts("limit", 99.);
-    order.stop_loss = Some(95.);
-    order.take_profit = Some(105.);
     e.handle(
         NOW,
         Event::Command(Command::PlaceOrders {
             command: 91,
-            orders: vec![order],
+            orders: vec![
+                opts("limit", 99.),
+                opts("stop_market", 95.),
+                opts("take_profit_market", 105.),
+            ],
         }),
     );
     let mut identities = std::collections::HashSet::new();
@@ -279,16 +280,17 @@ fn trigger_amend_uses_trigger_price_and_unsafe_types_reject_without_cancel() {
     }
 }
 #[test]
-fn queues_serialize_brackets_and_independent_commands() {
+fn queues_serialize_batches_and_independent_commands() {
     let (mut e, _, _) = ready(false);
-    let mut o = opts("limit", 99.);
-    o.stop_loss = Some(95.);
-    o.take_profit = Some(105.);
     e.handle(
         NOW,
         Event::Command(Command::PlaceOrders {
             command: 6,
-            orders: vec![o],
+            orders: vec![
+                opts("limit", 99.),
+                opts("stop_market", 95.),
+                opts("take_profit_market", 105.),
+            ],
         }),
     );
     let first = requests(&mut e).pop().unwrap();
@@ -604,6 +606,47 @@ fn trailing_quantizes_the_distance_from_unrounded_chart_price() {
     assert!(r.body.unwrap().contains("price=%2B0.1"));
 }
 
+/// TEAL-1285: the legs are orders of their own, so they could fill although the entry never did.
+#[test]
+fn a_limit_entry_with_a_stop_or_take_profit_is_refused_whole_and_unsent() {
+    use safe_cex_engine::model::TimeInForce;
+    for time_in_force in [
+        None,
+        Some(TimeInForce::GoodTillCancel),
+        Some(TimeInForce::PostOnly),
+        Some(TimeInForce::ImmediateOrCancel),
+        Some(TimeInForce::FillOrKill),
+    ] {
+        for (stop_loss, take_profit) in [
+            (Some(95.), None),
+            (None, Some(105.)),
+            (Some(95.), Some(105.)),
+        ] {
+            let (mut e, _, _) = ready(false);
+            // A scaled order: one rung with a leg refuses the whole ladder.
+            let mut orders = vec![opts("limit", 99.), opts("limit", 98.), opts("limit", 97.)];
+            orders[1].time_in_force = time_in_force;
+            orders[1].stop_loss = stop_loss;
+            orders[1].take_profit = take_profit;
+            e.handle(
+                NOW,
+                Event::Command(Command::PlaceOrders {
+                    command: 47,
+                    orders,
+                }),
+            );
+            let actions = e.drain_plain().collect::<Vec<_>>();
+            assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+            assert!(
+                actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 47, error })
+                    if error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+                        && error.legacy_text() == "Kraken can't attach a stop-loss or take-profit to this limit order. Place it after the order fills.")),
+                "{time_in_force:?} {stop_loss:?} {take_profit:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn zero_disabled_brackets_match_ts_without_a_protective_write() {
     let (mut e, _, _) = ready(false);
@@ -690,7 +733,10 @@ fn market_entry_with_zero_brackets_places_only_the_entry() {
 
 #[test]
 fn trigger_price_is_refused_unless_it_repeats_the_stop_price() {
-    for (kind, trigger) in [("stop_market", 98.), ("limit", 99.)] {
+    for (kind, trigger, says) in [
+        ("stop_market", 98., "Stops with a limit price"),
+        ("limit", 99., "triggerPrice"),
+    ] {
         let (mut e, _, _) = ready(false);
         let mut o = opts(kind, 99.);
         o.trigger_price = Some(trigger);
@@ -703,7 +749,7 @@ fn trigger_price_is_refused_unless_it_repeats_the_stop_price() {
         );
         let actions = e.drain_plain().collect::<Vec<_>>();
         assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 46, error: m }) if m.legacy_text().contains("triggerPrice"))));
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 46, error: m }) if m.legacy_text().contains(says))));
     }
     let (mut e, _, _) = ready(false);
     let mut o = opts("stop_market", 99.);

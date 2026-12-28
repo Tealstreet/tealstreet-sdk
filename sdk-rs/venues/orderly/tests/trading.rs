@@ -1403,7 +1403,7 @@ fn other_sizes_keep_the_amount_check_before_writes() {
         ),
         (
             r#"{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":-1,"price":48000}"#,
-            MINIMUM,
+            "Order size -1 for BTCUSDC is not a valid size.",
         ),
         (
             r#"{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":0.0001,"price":48000}"#,

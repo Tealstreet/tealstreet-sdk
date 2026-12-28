@@ -79,13 +79,22 @@ enum Verdict {
     Refused(String),
 }
 pub enum ProofRead {
-    Orders { token: u64 },
-    Tx { token: u64, id: String },
+    Orders {
+        token: u64,
+    },
+    Tx {
+        token: u64,
+        id: String,
+    },
+    /// A plain cancel's orders (`cancel.rs`).
+    Cancels {
+        token: u64,
+    },
 }
 impl ProofRead {
     fn token(&self) -> u64 {
         match self {
-            Self::Orders { token } | Self::Tx { token, .. } => *token,
+            Self::Orders { token } | Self::Tx { token, .. } | Self::Cancels { token } => *token,
         }
     }
 }
@@ -203,15 +212,15 @@ impl TxTime {
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Amount {
+pub(super) enum Amount {
     Text(String),
     Number(f64),
 }
 impl Amount {
-    fn positive(&self) -> bool {
+    pub(super) fn value(&self) -> f64 {
         match self {
-            Self::Text(text) => text.parse::<f64>().is_ok_and(|n| n > 0.0),
-            Self::Number(n) => *n > 0.0,
+            Self::Text(text) => text.parse().unwrap_or(0.0),
+            Self::Number(n) => *n,
         }
     }
     fn zero(&self) -> bool {
@@ -219,6 +228,9 @@ impl Amount {
             Self::Text(text) => text.parse::<f64>().is_ok_and(|n| n == 0.0),
             Self::Number(n) => *n == 0.0,
         }
+    }
+    fn positive(&self) -> bool {
+        self.value() > 0.0
     }
 }
 #[derive(Deserialize)]
@@ -444,7 +456,7 @@ impl Lighter {
         );
     }
 
-    fn proof_request(
+    pub(super) fn proof_request(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         url: String,
@@ -492,6 +504,15 @@ impl Lighter {
 
     /// The next read follows a short backoff, never past the bound.
     fn proof_schedule(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| job.sweep.is_some())
+        {
+            self.sweep_schedule(cx);
+            return;
+        }
         let Some(proof) = self
             .trading
             .active
@@ -513,6 +534,10 @@ impl Lighter {
         }
         self.trading.proof_timer = None;
         let job = self.trading.active.as_ref();
+        if job.is_some_and(|job| job.sweep.is_some()) {
+            self.sweep_poll(cx);
+            return true;
+        }
         if job
             .and_then(|job| job.proof.as_ref())
             .is_some_and(|p| p.outcome.is_some())
@@ -533,12 +558,17 @@ impl Lighter {
         response: Response<'_>,
     ) {
         let token = read.token();
+        if matches!(read, ProofRead::Cancels { .. }) {
+            self.sweep_response(cx, token, Some(response));
+            return;
+        }
         let Some(proof) = self.proof_mut(token) else {
             return;
         };
         proof.inflight = false;
         let ok = (200..300).contains(&response.status);
         match read {
+            ProofRead::Cancels { .. } => {}
             ProofRead::Orders { .. } => {
                 let reply = serde_json::from_str::<OrdersReply>(response.body)
                     .ok()
@@ -669,6 +699,10 @@ impl Lighter {
     }
 
     pub(crate) fn proof_failed(&mut self, cx: &mut Cx<'_, Pending>, read: ProofRead) {
+        if let ProofRead::Cancels { token } = read {
+            self.sweep_response(cx, token, None);
+            return;
+        }
         let Some(proof) = self.proof_mut(read.token()) else {
             return;
         };

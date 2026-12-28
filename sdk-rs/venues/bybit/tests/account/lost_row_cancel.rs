@@ -31,6 +31,19 @@ fn cancels(h: &Harness) -> usize {
         .count()
 }
 
+/// Answers the status read of the order a cancel found gone (TEAL-1262).
+fn answer_gone(h: &mut Harness, status: &str, filled: &str) {
+    let read = h.take(&format!("orderId={ORDER_ID}"));
+    assert!(read.url.contains("symbol=ETHUSDT"), "{}", read.url);
+    h.reply(
+        read.id,
+        200,
+        &format!(
+            r#"{{"retCode":0,"result":{{"list":[{{"category":"linear","symbol":"ETHUSDT","orderId":"{ORDER_ID}","orderStatus":"{status}","orderType":"Limit","side":"Buy","price":"100","qty":"1","cumExecQty":"{filled}","leavesQty":"0"}}]}}}}"#
+        ),
+    );
+}
+
 /// `ready()` lists the ETHUSDT limit; a snapshot without it drops the row.
 fn dropped() -> Harness {
     let mut h = ready();
@@ -87,6 +100,7 @@ fn a_dropped_row_the_venue_no_longer_has_ends_its_copy() {
         200,
         r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"category":"linear","symbol":"ETHUSDT","orderId":"","orderLinkId":""}]},"retExtInfo":{"list":[{"code":110001,"msg":"order not exists or too late to cancel"}]},"time":1}"#,
     );
+    answer_gone(&mut h, "Cancelled", "0");
     assert_eq!(h.result(7), Some(&Ok("[]".to_owned())));
     assert!(h.engine.store().lost_order(ORDER_ID).is_none());
     assert!(h.engine.store().order(ORDER_ID).is_none());
@@ -387,6 +401,7 @@ fn an_already_gone_batch_cancel_of_a_dropped_entry_ends_its_kept_legs() {
     cancel(&mut h, 7, ORDER_ID);
     let request = take_entry_cancel(&mut h, "/v5/order/cancel-batch");
     h.reply(request, 200, BATCH_GONE);
+    answer_gone(&mut h, "Cancelled", "0");
     assert_eq!(h.result(7), Some(&Ok("[]".to_owned())));
     assert_kept(&h, &TREE, false, "110001");
 }
@@ -407,6 +422,7 @@ fn an_already_gone_single_cancel_of_a_dropped_entry_ends_its_kept_legs() {
     cancel(&mut h, 7, ORDER_ID);
     let request = take_entry_cancel(&mut h, "/v5/order/cancel");
     h.reply(request, 200, SINGLE_GONE);
+    answer_gone(&mut h, "Cancelled", "0");
     assert!(h.result(7).is_some_and(Result::is_ok), "{:?}", h.result(7));
     assert_kept(&h, &TREE, false, "110001");
 }
@@ -422,6 +438,9 @@ fn a_dropped_entry_named_with_its_legs_is_cancelled_once() {
         });
         let request = take_entry_cancel(&mut h, "/v5/order/cancel-batch");
         h.reply(request, 200, reply);
+        if reply == BATCH_GONE {
+            answer_gone(&mut h, "Cancelled", "0");
+        }
         assert_eq!(h.result(7), Some(&Ok("[]".to_owned())), "{reply}");
         assert_kept(&h, &TREE, false, reply);
     }
@@ -455,6 +474,9 @@ fn a_listed_entrys_cancel_keeps_its_listed_behaviour() {
         cancel(&mut h, 7, ORDER_ID);
         let request = take_entry_cancel(&mut h, "/v5/order/cancel-batch");
         h.reply(request, 200, reply);
+        if reply == BATCH_GONE {
+            answer_gone(&mut h, "Cancelled", "0");
+        }
         assert_eq!(h.result(7), Some(&Ok("[]".to_owned())), "{reply}");
         for id in TREE {
             assert_eq!(
@@ -464,4 +486,66 @@ fn a_listed_entrys_cancel_keeps_its_listed_behaviour() {
             );
         }
     }
+}
+
+/// TEAL-1262: Bybit's absent-order code covers a fill too, so its own status decides.
+#[test]
+fn a_cancel_that_found_its_order_gone_says_what_the_status_proves() {
+    for (status, filled, outcome, said) in [
+        ("Filled", "1", Outcome::Rejected, "already filled (1 of 1)"),
+        ("Triggered", "0", Outcome::Unknown, "already triggered"),
+    ] {
+        for (mut h, path, reply) in [
+            (ready(), "/v5/order/cancel-batch", BATCH_GONE),
+            (hyro_dropped(), "/v5/order/cancel", SINGLE_GONE),
+        ] {
+            cancel(&mut h, 7, ORDER_ID);
+            let request = take_entry_cancel(&mut h, path);
+            h.reply(request, 200, reply);
+            assert!(h.result(7).is_none(), "held until the status");
+            answer_gone(&mut h, status, filled);
+            let error = failure(&h, 7);
+            assert_eq!(error.outcome, Some(outcome), "{status}");
+            assert!(error.message.contains(said), "{}", error.message);
+            assert_eq!(
+                error.cause_code == Some(safe_cex_engine::error::ErrorCause::OrderGone),
+                status == "Filled"
+            );
+        }
+    }
+}
+
+/// A partly filled order cancelled earlier still reads cancelled, as any cancel does.
+#[test]
+fn a_part_filled_order_already_cancelled_resolves_quietly() {
+    let mut h = ready();
+    cancel(&mut h, 7, ORDER_ID);
+    let request = take_entry_cancel(&mut h, "/v5/order/cancel-batch");
+    h.reply(request, 200, BATCH_GONE);
+    answer_gone(&mut h, "PartiallyFilledCanceled", "0.4");
+    assert_eq!(h.result(7), Some(&Ok("[]".to_owned())));
+}
+
+/// An open or missing row, or a failed read, proves nothing: unknown at the bound.
+#[test]
+fn an_unread_status_is_unknown_and_says_to_check_fills() {
+    let mut h = ready();
+    cancel(&mut h, 7, ORDER_ID);
+    let request = take_entry_cancel(&mut h, "/v5/order/cancel-batch");
+    h.reply(request, 200, BATCH_GONE);
+    answer_gone(&mut h, "New", "0");
+    h.advance(450.0);
+    let read = h.take(&format!("orderId={ORDER_ID}"));
+    h.reply(read.id, 200, r#"{"retCode":0,"result":{"list":[]}}"#);
+    assert!(h.result(7).is_none());
+    h.advance(5_000.0);
+    let error = failure(&h, 7);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(error.cause_code, None);
+    assert!(
+        error.message.contains("Check your fills"),
+        "{}",
+        error.message
+    );
+    assert_eq!(cancels(&h), 0, "never resent: {:?}", h.paths());
 }
