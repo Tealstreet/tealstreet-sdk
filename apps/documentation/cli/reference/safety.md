@@ -473,7 +473,9 @@ or in the web app. The rules come from the same engine in both.
 - **Opening needs [Auto SL](#auto-sl).** The order is sized down to your max
   loss and carries its stop. `fatfinger`, `budget` and a degraded connection
   stop an opening order as they stop one you type; they never stop a close. The
-  web app's Fat Finger Protection limit is also checked when the order is sent.
+  web app's Fat Finger Protection limit is also checked at the price of the
+  moment the order is sent. If the price has stopped updating by then, a market
+  order is not sent and the CLI says so.
 - **Locked positions are never closed** by a rule.
 - **After the price connection was interrupted**, a rule that was already
   running still sends its closing steps, but no opening ones.

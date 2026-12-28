@@ -277,7 +277,8 @@ Three consequences worth knowing before debugging one:
   clamp all go untested. The trading fixtures use `binance`.
 - **The trader's own limits are functions, not command methods** (`openingGuards.ts`: health, fatfinger, budget), and
   so is starting a chase (`startCliChase.ts`), because the CLI's spike rules (TEAL-1316) send without a command. With
-  Auto SL on, an opening is sized and stopped only as it is sent: `cliOrderAsSent(prepared)` is what went out.
+  Auto SL on, an opening is sized and stopped only as it is sent: `cliOrderAsSent(prepared)` is what went out,
+  and `checkCliOrderAtSend(prepared, check)` asks a last check of it after that wait; a throw sends nothing.
 - **`swarm` maps with an `async` callback on purpose.** `prepareCliOrder`
   throws synchronously, and a synchronous throw inside `.map` would reject the
   whole batch — the opposite of the "a single bad slice doesn't stop the rest"

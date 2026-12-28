@@ -3,7 +3,11 @@ import type { ExchangeName, Market, OrderSide, PlaceOrderOpts } from '@tealstree
 import type { SpikeAction } from '@tealstreet/script-api-core/src/order/spikeTriggers/engine';
 import type { SpikeOrders, SpikeSent } from '@tealstreet/script-api-core/src/order/spikeTriggers/execute';
 
-import { cliOrderAsSent, mayHaveTakenEffect } from '@tealstreet/cli-core/src/order/enforcedRisk/gate';
+import {
+  checkCliOrderAtSend,
+  cliOrderAsSent,
+  mayHaveTakenEffect,
+} from '@tealstreet/cli-core/src/order/enforcedRisk/gate';
 import { accountHealthRefusal, checkBudget, enforceFatfinger } from '@tealstreet/cli-core/src/order/openingGuards';
 import { prepareCliOrder, prepareRuleClose } from '@tealstreet/cli-core/src/order/prepareCliOrder';
 import { startCliChase } from '@tealstreet/cli-core/src/order/startCliChase';
@@ -27,6 +31,8 @@ export interface SpikeOrdersHost {
   readonly fatFingerCeiling: () => number;
   /** Whether Auto SL keeps a stop on this side of the symbol: without it nothing opens. */
   readonly autoStopActive: (symbol: string, side: 'long' | 'short') => boolean;
+  /** Whether the symbol's price stopped arriving, by the rule the trigger price is held to. */
+  readonly priceStalled: (symbol: string) => boolean;
   readonly isLocked: (symbol: string, side: 'long' | 'short') => boolean;
   readonly notice: (text: string) => void;
 }
@@ -39,6 +45,7 @@ export const createCliSpikeOrders = ({
   simulating,
   fatFingerCeiling,
   autoStopActive,
+  priceStalled,
   isLocked,
   notice,
 }: SpikeOrdersHost): SpikeOrders => {
@@ -51,13 +58,15 @@ export const createCliSpikeOrders = ({
     if (simulating()) throw notSent(new Error('Simulation is on, so nothing is sent'));
   };
 
-  /** The web's order path asks this at every send, so a rule armed under it is asked again as it fires. */
+  /** The web's order path asks this at every send. Asked before Auto SL's wait, and again as the order goes out. */
   const enforceCeiling = ({ symbol, amount, price }: PlaceOrderOpts) => {
     const ceiling = fatFingerCeiling();
     if (!(ceiling > 0)) return;
     const market = exchange.store?.markets?.find((row) => row.symbol === symbol) as Market | undefined;
     const ticker = exchange.store?.tickers?.find((row) => row.symbol === symbol);
     const at = price || ticker?.mark || ticker?.last;
+    if (!price && priceStalled(symbol))
+      throw new Error('The price is out of date, so the fat finger limit could not be checked');
     if (!market || !at) throw new Error('The price is unknown, so the fat finger limit could not be checked');
     if (convertFromNativeSizeToQuote(amount, market, at) > ceiling)
       throw new Error(`Fat Finger Protection: Max allowed order size is $${ceiling}`);
@@ -91,6 +100,15 @@ export const createCliSpikeOrders = ({
     } catch (error) {
       throw notSent(error);
     }
+    if (!opts.reduceOnly)
+      checkCliOrderAtSend(prepared, (sent) => {
+        refuseSimulated();
+        try {
+          enforceCeiling(sent);
+        } catch (error) {
+          throw notSent(error);
+        }
+      });
     if (!exchange.placeOrder) throw notSent(new Error('This exchange takes no orders here'));
     const ids = (await exchange.placeOrder(prepared)) ?? [];
     if (notional > 0) limits.addBudgetSpent(notional);

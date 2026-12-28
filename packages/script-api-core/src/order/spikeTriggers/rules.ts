@@ -1,4 +1,11 @@
-import type { SpikeActionSpec, SpikeFirings, SpikeRule, SpikeRuleDraft, SpikeTriggersSetting } from './types';
+import type {
+  SpikeActionSpec,
+  SpikeFiring,
+  SpikeFirings,
+  SpikeRule,
+  SpikeRuleDraft,
+  SpikeTriggersSetting,
+} from './types';
 
 export const MIN_WINDOW_MS = 10_000;
 export const MAX_WINDOW_MS = 900_000;
@@ -65,7 +72,9 @@ export type SpikeRuleProblem =
   | { kind: 'needsAutoStop'; action: number }
   | { kind: 'fatFinger'; action: number; limit: number }
   /** The venue may ask for an agreement first, and a rule fires with nobody there to answer the prompt. */
-  | { kind: 'needsAcknowledgement' };
+  | { kind: 'needsAcknowledgement' }
+  /** A firing stops at a market order whose fill nothing proves, so the actions after it would never go. */
+  | { kind: 'oneActionOnly' };
 
 const actionProblem = (spec: SpikeActionSpec, action: number): SpikeRuleProblem | undefined => {
   if (spec.kind === 'close') {
@@ -120,6 +129,8 @@ export type SpikeAccountFacts = {
   readonly stopStartsWhenWhole: boolean;
   /** False where the venue publishes no last trade at all (Derive), so no spike could be measured. */
   readonly publishesLastTrade: boolean;
+  /** Whether the exchange can report an order's fills, by its engine's own record; true while that is not read yet. */
+  readonly provesFills: boolean;
   readonly autoStopOn: boolean;
   readonly needsAcknowledgement: boolean;
   /** 0 when off. */
@@ -138,6 +149,7 @@ export const spikeSaveProblem = (draft: SpikeRuleDraft, facts: SpikeAccountFacts
   if (!facts.publishesLastTrade) return { kind: 'noLastTrade' };
   if (facts.market?.isSpot) return { kind: 'spot' };
   if (facts.market?.option) return { kind: 'option' };
+  if (draft.actions.length > 1 && !facts.provesFills) return { kind: 'oneActionOnly' };
   const chase = draft.actions.findIndex((spec) => spec.execution.style === 'chase');
   if (chase >= 0 && !facts.supportsChase) return { kind: 'chaseUnsupported', action: chase };
   const openingLimit = draft.actions.findIndex((spec) => spec.kind === 'open' && spec.execution.style === 'limit');
@@ -213,15 +225,21 @@ export const hasRoomForSpikeRule = (setting: SpikeTriggersSetting | undefined, a
   MAX_RULES_PER_ACCOUNT;
 
 export type SpikeRuleState =
-  { kind: 'disarmed' | 'armed' } | { kind: 'fired'; at: number } | { kind: 'coolingDown'; until: number };
+  | { kind: 'disarmed' | 'armed' }
+  | { kind: 'fired'; id: string; at: number }
+  | { kind: 'coolingDown'; id: string; until: number };
 
 export const spikeRuleState = (rule: SpikeRule, firings: SpikeFirings, now: number): SpikeRuleState => {
   if (!rule.armed) return { kind: 'disarmed' };
   const list = firings[rule.id] ?? [];
   if (rule.repeat.mode === 'once') {
     const spent = list.find((firing) => firing.armedAt === rule.armedAt);
-    return spent ? { kind: 'fired', at: spent.firedAt } : { kind: 'armed' };
+    return spent ? { kind: 'fired', id: spent.id, at: spent.firedAt } : { kind: 'armed' };
   }
-  const until = Math.max(0, ...list.map((firing) => firing.firedAt)) + rule.repeat.cooldownMs;
-  return list.length > 0 && until > now ? { kind: 'coolingDown', until } : { kind: 'armed' };
+  const last = list.reduce<SpikeFiring | undefined>(
+    (latest, firing) => (latest && latest.firedAt >= firing.firedAt ? latest : firing),
+    undefined,
+  );
+  const until = (last?.firedAt ?? 0) + rule.repeat.cooldownMs;
+  return last && until > now ? { kind: 'coolingDown', id: last.id, until } : { kind: 'armed' };
 };
