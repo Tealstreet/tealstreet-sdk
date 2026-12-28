@@ -201,6 +201,8 @@ pub mod code {
     pub const STREAM_MALFORMED: &str = "stream.malformed";
     /// The venue refused a subscription, or one would exceed its limits.
     pub const SUBSCRIPTION_REJECTED: &str = "subscription.rejected";
+    /// This engine has no feed of its own, so it counts no ticker deliveries: a price rule can't run.
+    pub const TICKER_RECEIPTS_UNSUPPORTED: &str = "ticker_receipts.unsupported";
     /// A demanded stream will be subscribed when its existing startup work completes.
     pub const SUBSCRIPTION_DEFERRED: &str = "subscription.deferred";
     /// A repair ran: its topic, whether it resubscribed or reconnected, and the feed's last data.

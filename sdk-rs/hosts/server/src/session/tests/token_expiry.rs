@@ -126,7 +126,10 @@ async fn token_expiry_does_not_consume_a_parked_resume() {
             let (mut expired, _sent) = user_session(registry.clone(), "alice");
             expired.identity.resume_from = Some(resume.clone());
             expire(&mut expired);
-            expired.open().await;
+            assert_eq!(
+                expired.open().await,
+                Some(Close::Policy(crate::auth::TOKEN_EXPIRED))
+            );
             expired.present_resume_proof(&proof).await;
             assert!(expired.joined.is_empty(), "expired socket cannot resume");
             assert!(!registry.holds(&account, expired.socket));
