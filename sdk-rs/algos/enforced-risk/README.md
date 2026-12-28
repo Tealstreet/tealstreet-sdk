@@ -26,6 +26,8 @@ have no TypeScript, so its functional tests are the spec and the parity oracle d
 DELEGATED resident natively): it watches last prices, claims a firing (`Step::Record`) and sends
 nothing until the host reports the claim landed, then plans one order at a time for the host's own
 gated write path. A `close` after a market order waits until the position the host shows has moved.
+Its orders and the host's answers count the venue's native size, contracts on some; every line it says counts coins,
+an inverse order's valued at the price it was sized at.
 The web page hosts it through the wasm export `SpikeEngineHost`; the resident's `SpikeFactory` is a later phase.
 A host that takes the account over waits 2 s before it may fire (`TAKEOVER_SETTLE_MS`). A crossing in that time is
 kept (TEAL-1331): at its end the rule fires if the move still stands on prices that still arrive, else the trader is told.
