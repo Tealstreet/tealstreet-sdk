@@ -245,6 +245,73 @@ pub struct ApplySettings {
     pub instance_id: Option<String>,
 }
 
+/// A client's risk policy report. `mode` alone serves the automated-opening gate; the resident's
+/// Auto SL also needs every record, each `{}` when empty (`RiskPolicy::delivery`).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RiskPolicy {
+    pub account_name: String,
+    pub instance_id: Option<String>,
+    pub revision: u64,
+    pub mode: Value,
+    /// The client holds records it cannot send (unreadable or over its size limit), so the ones the
+    /// resident has may be out of date. An older client that never sends records leaves it out.
+    #[serde(default)]
+    pub unsendable: bool,
+    #[serde(default)]
+    pub planned_stops: Value,
+    #[serde(default)]
+    pub frozen: Value,
+    #[serde(default)]
+    pub excluded: Value,
+    #[serde(default)]
+    pub owned: Value,
+}
+
+impl RiskPolicy {
+    /// What the resident reads: only this account's rows, filed under the name it runs as, since a
+    /// second device may label the same venue account differently.
+    pub fn delivery(&self, resident: &str) -> crate::resident_auto_stop::Delivery {
+        let row = |record: &Value| match record.get(&self.account_name) {
+            Some(row) => json!({ resident: row }),
+            None => json!({}),
+        };
+        let planned = row(&self.planned_stops);
+        let planned_stops = serde_json::from_value(planned).ok();
+        let mode_only = self.unsendable
+            || planned_stops.is_none()
+            || [
+                &self.planned_stops,
+                &self.frozen,
+                &self.excluded,
+                &self.owned,
+            ]
+            .iter()
+            .any(|record| !record.is_object());
+        // the ownership record is maps by account, beside a few members of its own
+        let owned = self.owned.as_object().into_iter().flatten();
+        let owned = owned.map(|(key, member)| {
+            let member = if member.is_object() {
+                row(member)
+            } else {
+                member.clone()
+            };
+            (key.clone(), member)
+        });
+        crate::resident_auto_stop::Delivery {
+            revision: self.revision,
+            mode: self.mode.clone(),
+            planned_stops: planned_stops.unwrap_or_default(),
+            frozen: row(&self.frozen),
+            excluded: row(&self.excluded),
+            owned: Value::Object(owned.collect()),
+            mode_only,
+            unsendable: self.unsendable,
+            transit: None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "t", content = "d", rename_all = "kebab-case")]
 pub enum Inbound {
@@ -258,6 +325,8 @@ pub enum Inbound {
     OrderCancelQueued(crate::order_contract::CancelQueued),
     Init(Box<InitPayload>),
     ApplySettings(ApplySettings),
+    #[serde(rename = "risk.policy")]
+    RiskPolicy(RiskPolicy),
     Msg(AccountMsg),
     SignRes(Value),
     Dispose {
@@ -290,6 +359,28 @@ pub struct PingData {
 /// keys sorted, which put `d` ahead.
 fn envelope(t: &str, d: Value) -> String {
     format!(r#"{{"t":"{t}","d":{d}}}"#)
+}
+
+/// A dropped frame's `t`, for the log only: a short `[A-Za-z.-]` name, or a fixed label.
+/// Nothing else from the frame is ever read for it (TEAL-1264).
+pub(crate) fn frame_kind(text: &str) -> String {
+    let Ok(frame) = serde_json::from_str::<Value>(text) else {
+        return "unparsable".into();
+    };
+    let Some(kind) = frame.get("t") else {
+        return "untyped".into();
+    };
+    match kind.as_str() {
+        Some(kind)
+            if (1..=32).contains(&kind.len())
+                && kind
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic() || b == b'.' || b == b'-') =>
+        {
+            kind.into()
+        }
+        _ => "unnamed".into(),
+    }
 }
 
 pub(crate) fn account_name(text: &str) -> Option<String> {
@@ -343,7 +434,21 @@ pub(crate) fn with_account_label(text: String, label: &str) -> String {
             }
         }
     }
-    data.insert("accountName".into(), label.into());
+    let named = data.insert("accountName".into(), label.into());
+    // the ownership record is keyed by account name, and a client reads only its own (TEAL-656)
+    if data.get("op").and_then(Value::as_str) == Some("auto-stop-owned")
+        && let Some(named) = named.as_ref().and_then(Value::as_str)
+        && let Some(maps) = data
+            .get_mut("data")
+            .and_then(|data| data.get_mut("autoStopOwned"))
+            .and_then(Value::as_object_mut)
+    {
+        for map in maps.values_mut().filter_map(Value::as_object_mut) {
+            if let Some(rows) = map.remove(named) {
+                map.insert(label.into(), rows);
+            }
+        }
+    }
     envelope(kind, frame["d"].take())
 }
 
@@ -726,12 +831,12 @@ pub fn delegated_released(account_name: &str) -> String {
 pub(crate) const DELEGATED_NOT_OFFERED: &str =
     "Delegated is not available for this account. Connect it in Cosigned mode.";
 
-pub(crate) fn delegated_not_offered(account_name: &str) -> String {
+pub(crate) fn delegated_not_offered(account_name: &str, message: &str) -> String {
     msg(
         account_name,
         "error",
         json!([
-            DELEGATED_NOT_OFFERED,
+            message,
             {
                 "forceToast": true,
                 "initRefused": true,
@@ -845,7 +950,7 @@ impl InitRefusalReasonClass {
                         "bybit" | "bybitinverse" | "bybitspot" | "bybitdemo",
                         Some(10003 | 10010)
                     ) | (
-                        "okx" | "okxeu" | "okxdemo" | "okxeudemo",
+                        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot",
                         Some(50110 | 50111)
                     )
                 );
@@ -1093,6 +1198,27 @@ pub fn pong(accounts: &[String]) -> String {
 mod tests {
     use super::*;
 
+    /// The dropped-frame warning names only a short, plain `t` (TEAL-1264).
+    #[test]
+    fn frame_kind_names_only_a_plain_short_type() {
+        let long = format!(r#"{{"t":"{}"}}"#, "a".repeat(33));
+        for (text, kind) in [
+            (
+                r#"{"t":"risk.policy","d":{"accountName":"secret-label"}}"#,
+                "risk.policy",
+            ),
+            (r#"{"t":"sign-res","d":{}}"#, "sign-res"),
+            (r#"{"t":"a b","d":{}}"#, "unnamed"),
+            (r#"{"t":"x/\"secret\"","d":{}}"#, "unnamed"),
+            (long.as_str(), "unnamed"),
+            (r#"{"t":7}"#, "unnamed"),
+            (r#"{"d":{}}"#, "untyped"),
+            ("not json", "unparsable"),
+        ] {
+            assert_eq!(frame_kind(text), kind, "{text}");
+        }
+    }
+
     #[test]
     fn refusal_reason_class_is_a_closed_wire_enum() {
         for (class, name) in [
@@ -1147,7 +1273,14 @@ mod tests {
                 &[10003, 10010][..],
             ),
             (
-                &["okx", "okxeu", "okxdemo", "okxeudemo"][..],
+                &[
+                    "okx",
+                    "okxeu",
+                    "okxdemo",
+                    "okxeudemo",
+                    "okxspot",
+                    "okxdemospot",
+                ][..],
                 &[50110, 50111][..],
             ),
         ] {

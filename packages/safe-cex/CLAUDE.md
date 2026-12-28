@@ -1313,6 +1313,37 @@ a saturated lookback. Other venues retain their existing read shape and limits.
 
 ## Rust incomplete history
 
+Canonical Bybit closed positions (`journal/bybit.evidence.ts`, TEAL-1127) join closed-PnL rows,
+order legs, fills and the transaction log's `positionAfter`/`executionQuantity` by native id. Entry
+price and time gaps never establish identity. The engine's `positionHistory: 'bybitLifecycles'`
+selects this path; variants and older engines report `'bybit'` and keep the closed-PnL aggregate.
+
+- **Lookback is adaptive.** Only the window is read, unless a close in it belongs to a position
+  (`positionAfter` shows it was already open) or a resting order that began earlier. Then that symbol
+  is read back one 7-day span at a time until flat, a permanent refusal, or 729 days. Settled whole
+  spans are cached per session (32).
+- **Every reported close is represented.** A proven position is one record, keyed
+  `bybit-lifecycle-v2` plus account, symbol, leg and native opening/closing execution ids. Any other
+  closed-PnL row is its own record, keyed `bybit-closing-order` plus account, symbol, order id and
+  `createdTime`; the leg stays out of that key so finding it later updates the row. Both carry `closingOrderIds`, by
+  which a store retires the per-order rows once the position is proven.
+- **Bybit is not proven to write one closed-PnL row per order or one per partial close; both work.**
+  Rows with one order id and one `createdTime` are versions of one close: the newest stays. Different
+  `createdTime`s are separate closes and all stay, unless together they exceed the row's own `qty`
+  (the order's size); then only the newest stays and it is logged once per engine. That check sees only
+  the rows read together, so two such rows in separate windows are not caught.
+- A leg not found after a complete search is published as `positionSide: 'both'`; `side` is Bybit's.
+- One closing order may close two positions: each is valued from its own fills (`provenance: 'derived'`).
+- **A window is incomplete only for something a retry can change**: a failed read, a leg search cut
+  short, or a close under an hour old whose fills have not all arrived. Permanent gaps publish
+  per-order records and complete.
+
+`historical_positions` in NX is keyed `(user_id, exchange, account, venue_id)` and `venue_id` is this
+record key, so old aggregates and new records for one close are different rows. **Ship order: the NX SQL
+(`closing_order_ids`, `superseded_by`, and `fn_historical_positions_read` with the other readers
+skipping replaced rows), the NX release, then this projection.** Nothing is deleted or replayed.
+Raw closing events stay available through `fetchClosedPositions`.
+
 A successful partial Rust history read returns the available rows with a
 command-attributed `history.incomplete` notice. The JS host marks
 that command's array with non-enumerable `incomplete: true`, independently of
@@ -1607,6 +1638,18 @@ and fences further placement; the preflight never grants replay or restoration.
 Ordinary peer orders may omit or null their irrelevant `triggerBy`; the captured
 protective target must still carry its exact known trigger source before cancel
 and in fresh terminal proof. Peer lineage and completeness checks remain required.
+
+## Confirmed placements (`confirmPlacements`)
+
+`ExchangeOptions.confirmPlacements` (the CLI sets it) makes `placeOrders` wait for the venue's
+accept or refuse of each acknowledged order, on venues whose answer comes before that decision
+(`exchanges/rust/placementConfirmation.ts`). A refusal rejects with the venue's words; a live or
+undecided order is always named in `partialOrderIds` and never leaves the outcome `rejected` or
+`notSent`; no decision within 5 s is `unknown`. Nothing is resent. Other venues ignore the option.
+The send itself first waits up to 3 s for the order stream to connect (`orders.stream_live`). MEXC
+and BloFin show a refused order as open first, so an unfilled order must stay open for the venue's
+hold time before it counts.
+Venue side: `sdk-rs/README.md`, "Orders decided after the placement answer".
 
 ## Automatic retries are for reads only
 
@@ -2443,8 +2486,8 @@ truthiness checks so unknown legacy exchange names fail closed.
 
 The certified mobile set is locked by `exchangeMetadata.test.ts`: Binance
 (`binance`, `binancepm`, `binancespot`), Bitget, BloFin, Bybit (`bybit`,
-`bybitdemo`, `bybitspot`, `bybitinverse`), Hyperliquid, Kraken, Lighter, and
-OKX. Spread variants not in that list must pin `supportedOnMobile: false` so
+`bybitdemo`, `bybitspot`, `bybitinverse`), Hyperliquid, Kraken, Lighter, OKX
+and the demo account (`paper`). Spread variants not in that list must pin `supportedOnMobile: false` so
 they do not inherit mobile availability accidentally.
 
 `supportsSpotToggle` drives `ExchangeAccountConfig.enableSpotMarkets` →
@@ -2587,7 +2630,7 @@ Is requiresCors true?
   satisfy the recent-fetch throttle, an arrival race, or a failed-refresh fallback.
   A custom callback's result that reads expired locally triggers one shared,
   rate-limited server-time measurement (`syncClientServerTime({ afterClockStep:
-  true })`, never the local clock) and is handed on only if the measured offset
+true })`, never the local clock) and is handed on only if the measured offset
   makes it fresh (TEAL-558); skew is never tolerated beyond what was measured, and
   a Node/Bun host measures none. Empty/throwing callbacks still cannot reuse a
   cache in the refresh window.
@@ -3133,7 +3176,6 @@ without transport/runtime jargon; unconfirmed orders still say to check open
 orders before trying again. Locale summary fragments retain check-before-retry guidance for consumers
 that show them directly. Presenters with a shared footer avoid repeating it. Cross Trade holds recognize both the previous and current wording
 while server, WASM and retained notices move through the rollout.
-
 
 Expected native order refusals retain `causeCode` through worker serialization
 and public error-event classification: `REDUCE_ONLY_NO_POSITION` or
