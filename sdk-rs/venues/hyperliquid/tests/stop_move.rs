@@ -243,6 +243,29 @@ fn a_refused_new_stop_leaves_the_old_one_untouched() {
 }
 
 #[test]
+fn a_new_stop_refused_for_its_distance_leaves_the_old_one_untouched() {
+    let mut m = moving(&json!(TAGGED));
+    let before = m.e.store().order("9").unwrap().clone();
+    let place = m.place.clone();
+    let actions = m.answer(
+        &place,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order price cannot be more than 80% away from the reference price"}]}}}"#,
+    );
+    let error = failure(&actions).expect("told");
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(
+        error.message,
+        "Order price cannot be more than 80% away from the reference price; Your BTC-PERP stop was not moved, and the old stop at 80 is still in place"
+    );
+    m.clock.0.extend(actions);
+    assert!(
+        writes(&m.until(20_000.)).is_empty(),
+        "no cancel and no put-back"
+    );
+    assert_eq!(m.e.store().order("9"), Some(&before));
+}
+
+#[test]
 fn an_unknown_answer_or_a_stop_never_listed_keeps_the_old_one() {
     for lost in [true, false] {
         let mut m = moving(&json!(TRADERS));
