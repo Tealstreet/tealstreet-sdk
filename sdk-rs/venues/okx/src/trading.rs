@@ -1,6 +1,7 @@
 //! Each command is one Preflight and one streamed serial Plan: ordered,
 //! non-retried writes, each call bounded on its own.
 use crate::{Okx, Pending, sign, wire};
+use safe_cex_engine::cancel_split::CancelGroup;
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Released, Row, SatisfiedIntent, Verdict,
     WriteFact,
@@ -730,6 +731,43 @@ impl CancelReport {
             &mut self.outcomes,
         ))));
         Some(error)
+    }
+}
+/// A cancel that ends early still has a row for each of its orders: the earlier batches', the
+/// failed batch's own or `failed` for each, and those of the batches that were never sent.
+fn cut_cancel_rows(
+    job: &Job,
+    own: Vec<ElementOutcome>,
+    failed: &ElementResult,
+) -> Vec<ElementOutcome> {
+    let plain = |step: &&Step| step.cascade.is_none();
+    let current = job
+        .steps
+        .front()
+        .filter(plain)
+        .map_or(0, |step| step.expected);
+    let unsent = job.steps.iter().skip(1).filter(plain);
+    let unsent: usize = unsent.map(|step| step.expected).sum();
+    let mut rows = job.cancel_report.outcomes.clone();
+    if current == 0 || own.len() == current {
+        rows.extend(own);
+    } else {
+        rows.extend((0..current).map(|_| cancel_row(failed.clone())));
+    }
+    rows.extend((0..unsent).map(|_| cancel_row(ElementResult::NotSent { error: None })));
+    for (index, row) in rows.iter_mut().enumerate() {
+        row.element.index = index;
+    }
+    rows
+}
+fn cancel_row(result: ElementResult) -> ElementOutcome {
+    ElementOutcome {
+        element: Element {
+            index: 0,
+            client_order_id: None,
+            role: None,
+        },
+        result,
     }
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -1973,6 +2011,29 @@ impl Okx {
             _ => {}
         }
         Ok(p)
+    }
+
+    /// Which cancels one job holds: it batches plain orders, then algos, settles row by row and
+    /// cancels every entry before a leg. Trigger and trailing orders go apart, so that its rows
+    /// keep the order the engine counts them in.
+    pub(crate) fn shared_cancel(&self, order: &Order) -> CancelGroup {
+        CancelGroup {
+            key: match order.kind {
+                OrderType::StopLoss | OrderType::TakeProfit => 1,
+                kind if is_algo(kind) => 2,
+                _ => 1,
+            },
+            max: usize::MAX,
+            one_symbol: false,
+        }
+    }
+
+    /// What a linked entry, its sibling lots and their legs share in their client IDs.
+    pub(crate) fn bracket_stem(&self, order: &Order) -> Option<String> {
+        (self.trading.link(&order.id))
+            .or(order.client_order_id.as_deref())
+            .filter(|id| id.is_ascii() && reserved_link_id(id))
+            .map(leg_stem)
     }
 
     fn plan_cancel(&self, cx: &Cx<'_, Pending>, ids: Vec<String>) -> Result<Job, String> {
@@ -4322,6 +4383,7 @@ impl Okx {
                 format!("{}; {words}", error.message)
             };
         }
+        let outcome = error.outcome;
         if job.effective && !uncertain {
             error.outcome = None;
         }
@@ -4390,7 +4452,7 @@ impl Okx {
         if !job.ids.is_empty() {
             error = error.partial_ids(&job.ids);
         }
-        for (id, status) in job.optimistic {
+        for (id, status) in std::mem::take(&mut job.optimistic) {
             if !uncertain
                 && cx.store.order(&id).is_some_and(|o| {
                     matches!(o.status, OrderStatus::Updating | OrderStatus::Canceling)
@@ -4408,6 +4470,22 @@ impl Okx {
         }
         if let Some(writes) = &job.writes {
             error = writes.attach(error);
+        }
+        if job.continue_cancel_errors {
+            let own = error.elements.take().map_or_else(Vec::new, |rows| rows.0);
+            let failed = Box::new(VenueError {
+                outcome,
+                ..error.clone()
+            });
+            let failed = if outcome == Some(Outcome::Unknown) {
+                ElementResult::Unknown { error: failed }
+            } else {
+                ElementResult::NotSent {
+                    error: Some(failed),
+                }
+            };
+            let rows = cut_cancel_rows(&job, own, &failed);
+            error.elements = (!rows.is_empty()).then(|| Box::new(ElementOutcomes(rows)));
         }
         let _ = match (&job.plan, &job.preflight) {
             (Some(plan), _) => {
@@ -4441,6 +4519,18 @@ impl Okx {
         let Some(job) = self.trading.jobs.get(&request.command) else {
             return;
         };
+        if job.continue_cancel_errors {
+            let unknown = VenueError::new(UNKNOWN_OUTCOME_TEXT).outcome(Outcome::Unknown);
+            let unknown = ElementResult::Unknown {
+                error: Box::new(unknown),
+            };
+            let rows = cut_cancel_rows(job, Vec::new(), &unknown);
+            let mut plan = WritePlan::new(rows.iter().map(|row| row.element.clone()).collect());
+            for row in rows {
+                let _ = plan.record(row.element.index, row.result);
+            }
+            evidence.write_plan(&plan);
+        }
         if job
             .steps
             .front()

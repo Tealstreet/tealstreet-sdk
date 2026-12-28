@@ -1480,6 +1480,19 @@ impl Venue for BinanceFutures {
         true
     }
 
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        self.shared_cancel(order)
+    }
+    fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
+        self.bracket_stem(order)
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("Binance")
     }

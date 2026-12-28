@@ -531,6 +531,16 @@ impl Venue for Blofin {
         true
     }
 
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        self.shared_cancel(order)
+    }
+
     fn read_gone_order(
         &mut self,
         cx: &mut Cx<'_, Pending>,

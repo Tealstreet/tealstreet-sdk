@@ -144,7 +144,7 @@ fn a_leg_that_cannot_go_alone_does_not_hold_back_the_other_cancels() {
     for part in [
         "Order 13__stop_loss is attached to order 13",
         "Order 13__take_profit is attached to order 13",
-        "Your other orders were cancelled",
+        "The cancel of 2 of your BTCUSDT orders was not sent",
     ] {
         assert!(failure.message.contains(part), "{}", failure.message);
     }
@@ -169,7 +169,7 @@ fn a_refused_cancel_does_not_stop_the_next_and_every_order_that_stayed_is_named(
         let failure = h.failures.last().expect("the cancel failed");
         for part in [
             "Order 13__stop_loss is attached",
-            "Order 501 wasn’t cancelled",
+            "The cancel of your BTCUSDT order was refused, so it may still be open",
             "busy",
         ] {
             assert_eq!(
@@ -188,17 +188,16 @@ fn a_refused_cancel_does_not_stop_the_next_and_every_order_that_stayed_is_named(
 }
 
 #[test]
-fn an_unclear_cancel_still_stops_the_rest_and_names_the_legs() {
+fn an_unanswered_cancel_still_stops_the_rest_and_names_the_legs() {
     let mut h = beside_others(&["13__stop_loss", "501", "502"]);
     let request = h.take("cancel-algo");
     h.respond_status(request, 503, "unavailable");
     assert_eq!(writes(&h).len(), 1, "{:?}", writes(&h));
     let failure = h.failures.last().expect("the cancel failed");
     assert_eq!(failure.outcome, Some(Outcome::Unknown));
-    assert!(
-        failure.message.contains("Order 13__stop_loss is attached"),
-        "{}",
-        failure.message
+    assert_eq!(
+        failure.message,
+        "The cancel of 2 of your BTCUSDT orders was not sent, so they may still be open: The exchange didn’t answer an earlier cancel. We couldn’t confirm the cancel of your BTCUSDT order, so it may still be open. Check your open orders and fills before trying again."
     );
     all_open(&h);
 }
@@ -218,7 +217,7 @@ fn a_dropped_leg_does_not_hold_back_the_others_either() {
     h.reply("cancel-tpsl", STOP_GONE);
     let failure = h.failures.last().expect("the leg that stayed is named");
     assert!(
-        failure.message.contains("Order 13__stop_loss is attached"),
+        (failure.message).contains("Order 13__stop_loss isn’t among your open orders"),
         "{}",
         failure.message
     );

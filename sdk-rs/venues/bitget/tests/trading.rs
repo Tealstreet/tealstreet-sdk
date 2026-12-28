@@ -1401,47 +1401,42 @@ fn native_amend_receipt_excludes_unused_fallback_replacement() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
+fn cancellation_missing_from_store_errors_before_any_write() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
     use safe_cex_engine::{Action, Notice};
-    for mixed in [false, true] {
-        let mut h = Harness::classic();
-        h.engine.store_mut().set_orders(vec![Order {
-            id: "123".into(),
-            parent_id: None,
-            status: OrderStatus::Open,
-            symbol: "BTCUSDT".into(),
-            kind: OrderType::Limit,
-            side: OrderSide::Buy,
-            price: 90.0,
-            amount: 1.0,
-            filled: 0.0,
-            remaining: 1.0,
-            reduce_only: false,
-            close: None,
-            client_order_id: None,
-            time_in_force: None,
-            last_update: 0.0,
-            trigger_type: None,
-            take_profit: None,
-            stop_loss: None,
-            extra: None,
-        }]);
-        h.engine.drain_actions().for_each(drop);
-        h.engine.handle(
-            2000.0,
-            Event::Command(Command::CancelOrders {
-                command: 991,
-                ids: if mixed {
-                    vec!["123".into(), "456".into()]
-                } else {
-                    vec!["456".into()]
-                },
-            }),
-        );
-        let actions = plain(h.engine.drain_actions());
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(
+    let mut h = Harness::classic();
+    h.engine.store_mut().set_orders(vec![Order {
+        id: "123".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 90.0,
+        amount: 1.0,
+        filled: 0.0,
+        remaining: 1.0,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }]);
+    h.engine.drain_actions().for_each(drop);
+    h.engine.handle(
+        2000.0,
+        Event::Command(Command::CancelOrders {
+            command: 991,
+            ids: vec!["456".into()],
+        }),
+    );
+    let actions = plain(h.engine.drain_actions());
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
             actions.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 991, error })
@@ -1449,15 +1444,14 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             )),
             "missing cancellation error: {actions:?}"
         );
-        assert_eq!(
-            h.engine.store().order("123").unwrap().status,
-            OrderStatus::Open
-        );
-    }
+    assert_eq!(
+        h.engine.store().order("123").unwrap().status,
+        OrderStatus::Open
+    );
 }
 
 #[test]
-fn acknowledged_cancel_route_survives_missing_store_preflight_but_not_an_unknown_mixed_id() {
+fn acknowledged_cancel_route_survives_missing_store_preflight_beside_an_unknown_id() {
     use safe_cex_engine::{Action, Notice};
 
     for mixed in [false, true] {
@@ -1481,23 +1475,35 @@ fn acknowledged_cancel_route_survives_missing_store_preflight_but_not_an_unknown
         let out = plain(
             safe_cex_engine::test_support::prepared_actions(&mut h.engine, 2000.0).into_iter(),
         );
+        let cancel = out
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.contains("/batch-cancel-orders") => Some(r.clone()),
+                _ => None,
+            })
+            .expect("acknowledged native identity is sufficient before a stream echo");
+        let payload: Value = serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["orderIdList"], json!([{"orderId":"ack-only"}]));
         if mixed {
-            assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
+            h.engine.handle(
+                2001.0,
+                Event::HttpResponse {
+                    request: cancel.id,
+                    response: safe_cex_engine::Response {
+                        status: 200,
+                        headers: "",
+                        body: r#"{"code":"00000","data":{"successList":[{"orderId":"ack-only"}],"failureList":[]}}"#,
+                    },
+                },
+            );
+            let out = plain(
+                safe_cex_engine::test_support::prepared_actions(&mut h.engine, 2001.0).into_iter(),
+            );
             assert!(out.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 992, error })
-                    if error.legacy_text().contains("missing") && error.legacy_text().contains("isn’t among your open orders")
+                    if error.message.contains("Order missing isn’t in your open orders list")
             )));
-        } else {
-            let cancel = out
-                .iter()
-                .find_map(|a| match a {
-                    Action::Http(r) if r.url.contains("/batch-cancel-orders") => Some(r),
-                    _ => None,
-                })
-                .expect("acknowledged native identity is sufficient before a stream echo");
-            let payload: Value = serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
-            assert_eq!(payload["orderIdList"][0]["orderId"], "ack-only");
         }
     }
 }

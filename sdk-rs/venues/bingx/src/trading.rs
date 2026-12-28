@@ -30,6 +30,7 @@ pub(crate) const KEY_REFUSALS: [i64; 4] = [100001, 100004, 100413, 100419];
 use crate::sign::{Credentials, Params};
 pub(crate) use cascade::order_end;
 use context::{Entry, SERIAL, TABLE};
+use safe_cex_engine::cancel_split::{CancelGroup, stops_the_rest};
 use safe_cex_engine::classify::{Intent, Native, NativeCode, Verdict, WriteFact};
 use safe_cex_engine::error::{GONE_ORDER_TEXT, closed_unconfirmed};
 use safe_cex_engine::model::{
@@ -739,6 +740,16 @@ fn validated_placement(response: Response<'_>) -> Result<String, VenueError> {
         return Err(unknown("BingX refused placement"));
     }
     placement_id(&envelope.data.unwrap_or_default())
+}
+
+/// One job takes every order of a cancel: it goes on after a refusal, and sends every
+/// entry's cancel before the first leg's.
+pub(crate) fn shared_cancel() -> CancelGroup {
+    CancelGroup {
+        key: 1,
+        max: usize::MAX,
+        one_symbol: false,
+    }
 }
 
 impl Trading {
@@ -1954,6 +1965,9 @@ impl Trading {
                 },
             }
         }
+        // A rejected key or a rate limit would answer every later cancel the same way.
+        let halts =
+            uncertain || run.job.continue_on_error && result.as_ref().is_err_and(stops_the_rest);
         let mut leg_refused = false;
         if let (
             Call::Cancel {
@@ -1973,7 +1987,7 @@ impl Trading {
                 cascade::Link::Leg(index, kind) => {
                     cascade.after_leg_cancel(index, kind, &result);
                     // A refused leg cancel is named in the cascade's terminal detail.
-                    leg_refused = result.is_err() && !uncertain;
+                    leg_refused = result.is_err() && !halts;
                 }
                 // A probe is a read, never a cancel.
                 cascade::Link::Probe(_) => {}
@@ -2037,21 +2051,21 @@ impl Trading {
                 } else {
                     error
                 };
-                if uncertain {
+                if halts {
                     run.abandon(&error);
                 }
-                if guarded || uncertain || run.error.is_none() {
+                if guarded || halts || run.error.is_none() {
                     run.error = Some(error);
                 }
-                if guarded || uncertain {
+                if guarded || halts {
                     run.job.steps.clear();
                 }
             }
         }
         // An ordered write continues only from this call's accepted DATA.
-        if uncertain {
+        if halts {
             let error = run.failure(run.error.clone().unwrap_or_else(|| unknown(UNKNOWN_WORDS)));
-            if cx.fail_plan(&request.plan, error.clone()).is_ok() {
+            if cx.fail_plan(&request.plan, error.clone()).is_ok() && uncertain {
                 run.emit_native_unknown(cx, request.command, response.status, &error);
             }
             return;
@@ -2518,6 +2532,10 @@ impl Trading {
             });
         }
         Ok(job)
+    }
+    /// What a linked entry and its legs share in their client IDs.
+    pub(crate) fn bracket_stem(&self, order: &Order) -> Option<String> {
+        self.links.stem(order)
     }
     /// A user's cancel: an unfilled linked entry also takes its legs (TEAL-179).
     fn cancel_orders(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Result<Job, String> {

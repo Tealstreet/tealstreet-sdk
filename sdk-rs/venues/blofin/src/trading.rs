@@ -3,6 +3,7 @@
 use super::*;
 mod effects;
 use effects::{EffectRow, EffectWrite};
+use safe_cex_engine::cancel_split::CancelGroup;
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Row, SatisfiedIntent, Verdict,
     WriteFact, decode_int,
@@ -967,13 +968,19 @@ impl Job {
     }
     fn prepare_writes(&mut self) {
         let mut elements = Vec::new();
-        for step in self
-            .steps
-            .iter_mut()
-            .chain(&mut self.amend_fallback)
-            .chain(&mut self.restore)
-        {
+        let removes_leg =
+            (self.steps.front()).is_some_and(|step| matches!(step.effect, Effect::AmendTpsl));
+        let steps = self.steps.iter_mut().chain(&mut self.amend_fallback);
+        let mut steps: Vec<_> = steps.chain(&mut self.restore).collect();
+        // The named orders' rows come first: the engine counts them in that order.
+        steps.sort_by_key(|step| !removes_leg && !matches!(step.effect, Effect::Cancel(_)));
+        for step in steps {
             if step.read() {
+                continue;
+            }
+            if removes_leg && !elements.is_empty() && matches!(step.effect, Effect::Cancel(_)) {
+                // The fallback cancels the order whose leg could not be removed: its row.
+                step.write_index = Some(0);
                 continue;
             }
             step.write_index = Some(elements.len());
@@ -2113,6 +2120,31 @@ impl Blofin {
             None => inline_leg_of(store, id).map(str::to_owned),
         };
         entry.filter(|entry| !ids.contains(entry))
+    }
+    /// Which cancels one part can hold: BloFin's plain orders, its TP/SL orders, or its trigger
+    /// orders. The job batches each and keeps BloFin's pause between two requests.
+    pub(crate) fn shared_cancel(&self, order: &Order) -> CancelGroup {
+        let native = order.id.split("__").next().unwrap_or(&order.id);
+        let replaced = |(old, ..): &(String, _, _)| old.as_str() == native;
+        let source = self.account.sources.get(&order.id);
+        let inline = source.is_none_or(|s| s.tpsl_id.is_empty());
+        // A leg attached to its entry goes by that entry's cancel, and a replaced order
+        // cancels its successors: calls and results of that order alone.
+        if native != order.id && inline
+            || matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+            || self.trading.restored.iter().any(replaced)
+        {
+            return CancelGroup::ALONE;
+        }
+        CancelGroup {
+            key: match order.kind {
+                OrderType::Conditional => 3,
+                OrderType::StopLoss | OrderType::TakeProfit => 2,
+                _ => 1,
+            },
+            max: usize::MAX,
+            one_symbol: false,
+        }
     }
     fn cancel_targets(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Result<Vec<Target>, String> {
         let mut out = Vec::new();

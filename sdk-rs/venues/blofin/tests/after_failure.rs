@@ -1059,23 +1059,37 @@ fn unknown_cancel_chunk(protective: bool) {
         .map(|(i, row)| json!({key:row[key],"code":if i+1==payload.len() {"103013"} else {"0"}}))
         .collect();
     h.respond(request, &json!({"code":"0","data":rows}).to_string());
-    let elements = h.failures[0].elements.as_ref().unwrap();
-    assert!(elements[..payload.len() - 1].iter().all(|row| matches!(
-        row.result,
-        safe_cex_engine::write_plan::ElementResult::Applied { .. }
-    )));
-    assert_unknown_halt(&mut h, &[endpoint], payload.len() - 1, &[]);
+    // An unclear answer about one order is never sent again and stops no other (TEAL-1306).
+    let last = h.take(endpoint);
+    let tail: Vec<Value> = serde_json::from_str(last.body.as_deref().unwrap()).unwrap();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0][key], (99 + count).to_string());
+    h.respond(
+        last,
+        &json!({"code":"0","data":[{key:tail[0][key],"code":"0"}]}).to_string(),
+    );
+    assert_eq!(writes(&h), [endpoint, endpoint]);
+    let error = &h.failures[0];
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    let elements = error.elements.as_ref().unwrap();
+    assert_eq!(elements.len(), count);
+    for (index, row) in elements.iter().enumerate() {
+        use safe_cex_engine::write_plan::ElementResult;
+        if index + 2 == count {
+            assert!(matches!(row.result, ElementResult::Unknown { .. }));
+        } else {
+            assert!(matches!(row.result, ElementResult::Applied { .. }));
+        }
+    }
 }
 
 #[test]
-fn normal_cancel_chunks_stop_after_an_unknown_row() {
-    // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/blofin/blofin.exchange.ts:2436-2466.
+fn normal_cancel_chunks_go_on_after_an_unknown_row() {
     unknown_cancel_chunk(false);
 }
 
 #[test]
-fn protective_cancel_chunks_stop_after_an_unknown_row() {
-    // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/blofin/blofin.exchange.ts:2478-2510.
+fn protective_cancel_chunks_go_on_after_an_unknown_row() {
     unknown_cancel_chunk(true);
 }
 
@@ -1146,7 +1160,8 @@ fn sibling_compensation_stops_after_an_unknown_cancel() {
         "cancel-tpsl",
         r#"{"code":"0","data":[{"tpslId":"91","code":"103013"}]}"#,
     );
-    assert_unknown_halt(&mut h, &["amend-tpsl", "cancel-tpsl"], 1, &[]);
+    // The fallback cancel answers for the order whose leg could not be removed.
+    assert_unknown_halt(&mut h, &["amend-tpsl", "cancel-tpsl"], 0, &[]);
 }
 
 #[test]

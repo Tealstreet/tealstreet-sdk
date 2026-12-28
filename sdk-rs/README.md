@@ -720,8 +720,18 @@ same command ID. The caller still hears one terminal, with every order's result 
   those orders are `notSent`. An unknown cancel is never sent again.
 - The whole request is `unknown` when one order can't be proven, `notSent` when nothing was sent,
   and has no outcome when each order's end is proven but they differ.
-- `Venue::cancel_group` says which orders may share one request. The default sends each alone; an
-  entry and its own stop-loss and take-profit always stay together.
+- `Venue::cancel_group` says which orders may share one part, up to how many, and whether they must be
+  one symbol's. The default sends each alone. A venue that batches and paces inside its own job
+  (BloFin) takes any number in one part.
+- An entry and its own stop-loss and take-profit always stay together, entry first. They are known by
+  `parent_id` or the ID they share; a venue that links them by client ID names the link in
+  `Venue::cancel_family`.
+- A part's failure needs a row for every order of its own, in the order they were given. Fewer rows
+  prove nothing: the whole part is unknown. A row that is `notSent` without an error was never
+  begun, and goes out in a further part unless something stops the rest.
+- Entries go before stops and take-profits, so a cancel cut short leaves no live entry without its
+  stop. What a venue left open besides the named orders gets a row after theirs, and its text is
+  told too.
 - With `gone-orders`, a part that found an order already gone ends only with that order's proof (see
   the section above): at most 5 s, or the caller's own deadline if sooner. The next part waits for it,
   and the command keeps its ID, caller wait and send authority meanwhile. A filled order beside a
@@ -731,7 +741,8 @@ same command ID. The caller still hears one terminal, with every order's result 
   host that takes it back between two parts leaves the rest `notSent`.
 
 Only a venue that refuses with `notSent` before anything went out may turn it on: a part refused
-that way is tried again order by order. Bybit and Derive have it.
+that way is tried again order by order. Binance, BingX, Bitget, BloFin, Bybit, Derive, Hyperliquid
+and OKX have it.
 
 ## Stop sizes that round to zero (TEAL-1165)
 

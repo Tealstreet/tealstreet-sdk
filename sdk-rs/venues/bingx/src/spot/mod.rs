@@ -720,6 +720,10 @@ impl Venue for BingxSpot {
         true
     }
 
+    fn splits_cancels() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("BingX")
     }

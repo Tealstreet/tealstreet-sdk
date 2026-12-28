@@ -5717,6 +5717,12 @@ pub trait Venue {
     fn cancel_group(&self, _order: &crate::model::Order) -> crate::cancel_split::CancelGroup {
         crate::cancel_split::CancelGroup::ALONE
     }
+    /// What an entry shares with the stop-loss and take-profit orders its cancel also ends, for
+    /// a venue that links them by client ID. They then stay in one part, as `parent_id` rows do.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_family(&self, _order: &crate::model::Order) -> Option<String> {
+        None
+    }
     /// `guard_order_mutations` for one command, for a venue that serializes only
     /// the mutations whose own steps (such as a cancel-then-replace) must not overlap.
     fn guards_order_mutation(&self, _store: &Store, _command: &Command) -> bool {
@@ -8277,7 +8283,9 @@ impl<V: Venue> Engine<V> {
                     #[cfg(target_arch = "wasm32")]
                     let fenced = false;
                     let splits = &mut cx.io.core.cancel_splits;
-                    let first = splits.begin(&command, cx.store, fenced, group);
+                    let first = splits.begin(&command, cx.store, fenced, group, |order| {
+                        venue.cancel_family(order)
+                    });
                     first.unwrap_or(command)
                 } else {
                     command

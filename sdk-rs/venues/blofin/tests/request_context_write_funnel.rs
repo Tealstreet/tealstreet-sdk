@@ -1167,10 +1167,15 @@ fn a_queued_leverage_is_planned_against_the_state_at_its_wake() {
     managed(&h, &intents, "set-leverage");
 }
 
+fn reply_cancelled(h: &mut Harness, id: &str) {
+    let body = format!(r#"{{"code":"0","data":[{{"orderId":"{id}","code":"0"}}]}}"#);
+    reply(h, "cancel-batch-orders", 200, &body);
+}
+
 // ---- Review pins (dazzy3, 4yjlw0, fe7lgm) ----
 
 #[test]
-fn a_text_only_gone_row_is_classified_by_its_code_and_stops() {
+fn a_text_only_gone_row_is_classified_by_its_code_and_stops_no_other() {
     let mut h = seeded();
     let ids: Vec<String> = (0..21).map(|i| format!("{}", 100 + i)).collect();
     for id in &ids {
@@ -1198,11 +1203,10 @@ fn a_text_only_gone_row_is_classified_by_its_code_and_stops() {
     let body = serde_json::json!({"code": "0", "data": rows}).to_string();
     reply(&mut h, "cancel-batch-orders", 200, &body);
     fire_until(&mut h, 10_000.0);
-    assert_eq!(
-        count(&h, "cancel-batch-orders"),
-        0,
-        "the job stops at the unproven row"
-    );
+    assert_eq!(count(&h, "cancel-batch-orders"), 1, "the other batch");
+    reply_cancelled(&mut h, &ids[20]);
+    fire_until(&mut h, 20_000.0);
+    assert_eq!(count(&h, "cancel-batch-orders"), 0, "nothing goes twice");
     let error = failure(&h, 7);
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert!(

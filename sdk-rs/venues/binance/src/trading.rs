@@ -8,6 +8,7 @@ use crate::wire::{BatchItem, PlacedOrder};
 use crate::{BinanceFutures, Pending};
 use safe_cex_engine::Level;
 use safe_cex_engine::bracket_link::{self, Layout, Note};
+use safe_cex_engine::cancel_split::CancelGroup;
 use safe_cex_engine::classify::{
     CodeTable, Intent, Key, Native, NativeCode, Row, Verdict, WriteFact,
 };
@@ -25,7 +26,9 @@ use safe_cex_engine::request_context::{
 };
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::text::JoinWith;
-use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, LegRole, WritePlan};
+use safe_cex_engine::write_plan::{
+    AppliedEffect, Element, ElementOutcome, ElementResult, LegRole, WritePlan,
+};
 use safe_cex_engine::{
     Command, CommandId, Cx, ErrorKind, Method, Outcome, RequestId, Response, Store, TimerId,
     VenueError, num,
@@ -257,6 +260,8 @@ struct Job {
     ids: Vec<String>,
     /// Native failure controls planning only; execution facts live in the engine.
     stop: bool,
+    /// What a failed batch cancel's answer proves of each order it named.
+    batch_cancel: Vec<BatchEnd>,
     planning_error: Option<VenueError>,
     amendment: Option<Amendment>,
     /// The order a native modify is moving.
@@ -296,6 +301,15 @@ struct Job {
     independent: bool,
     /// A PM leg's cancel is still settling: the next step waits for this timer.
     waiting: Option<TimerId>,
+}
+
+/// One order of a batch cancel that failed over some order. Binance's refusal rows name
+/// no order, so a refusal is this order's only when every other row is accounted for.
+#[derive(Clone, Copy, PartialEq)]
+enum BatchEnd {
+    Cancelled,
+    Refused,
+    Unknown,
 }
 
 /// An entry cancelled with zero fill takes its standalone TP/SL legs with it.
@@ -797,6 +811,8 @@ struct PlacementReport {
     journal: WritePlan,
     next: usize,
     failure: Option<VenueError>,
+    /// The orders a cancel names, in the order it sends them. A cascade's own leg has no row.
+    cancels: Vec<String>,
 }
 
 impl PlacementReport {
@@ -824,11 +840,63 @@ impl PlacementReport {
             journal: WritePlan::new(elements),
             next: 0,
             failure: None,
+            cancels: Vec::new(),
         }
     }
 
+    fn of_cancel(steps: &VecDeque<Vec<Planned>>) -> Self {
+        let ids = steps.iter().flatten().filter_map(|step| match &step.call {
+            Call::Cancel { ids, .. } => Some(ids),
+            _ => None,
+        });
+        Self {
+            cancels: ids.flatten().cloned().collect(),
+            ..Self::new(steps)
+        }
+    }
+
+    fn cancel_row(&self, id: &str) -> Option<usize> {
+        self.cancels.iter().position(|own| own == id)
+    }
+
+    /// `error` with the row of each order. What a cancel left open beside its named orders
+    /// gets a row after theirs when one of them failed too.
+    fn attach(&self, error: VenueError, beside: Option<String>) -> VenueError {
+        let mut error = self.journal.attach(error);
+        let failed = |row: &ElementOutcome| !matches!(row.result, ElementResult::Applied { .. });
+        if !self.cancels.is_empty()
+            && let (Some(text), Some(rows)) = (beside, error.elements.as_mut())
+            && rows.0.iter().any(failed)
+        {
+            let own = VenueError {
+                presents: true,
+                ..VenueError::new(text)
+            };
+            rows.0.push(ElementOutcome {
+                element: Element {
+                    index: rows.0.len(),
+                    client_order_id: None,
+                    role: None,
+                },
+                result: ElementResult::Unknown {
+                    error: Box::new(own),
+                },
+            });
+        }
+        error
+    }
+
     fn begin(&mut self, call: &Call) -> Range<usize> {
-        let elements = self.next..self.next + reporting_count(call);
+        let start = match call {
+            Call::Cancel { ids, .. } if !self.cancels.is_empty() => {
+                let Some(row) = ids.first().and_then(|id| self.cancel_row(id)) else {
+                    return 0..0;
+                };
+                row
+            }
+            _ => self.next,
+        };
+        let elements = start..start + reporting_count(call);
         self.next = elements.end;
         for index in elements.clone() {
             self.journal
@@ -849,7 +917,8 @@ impl PlacementReport {
         rows: Vec<ElementResult>,
         error: Option<VenueError>,
     ) {
-        if let Some(error) = error {
+        // A cascade's own leg has no row: the cascade's text names it.
+        if let Some(error) = error.filter(|_| self.cancels.is_empty() || !elements.is_empty()) {
             self.failure.get_or_insert(error);
         }
         for (index, row) in elements.zip(rows) {
@@ -863,12 +932,37 @@ impl PlacementReport {
 fn reporting_count(call: &Call) -> usize {
     match call {
         Call::PlaceBatch { expected } => *expected,
+        Call::Cancel {
+            proof: Some(CancelProof::Batch(targets)),
+            ..
+        } => targets.len(),
         Call::VerifyPmAlgo { .. }
         | Call::BandReference(_)
         | Call::BookQuote(_)
         | Call::CascadeEntry(_)
         | Call::CascadeLeg(..) => 0,
         _ => 1,
+    }
+}
+
+fn cancelled_row(id: &str) -> ElementResult {
+    ElementResult::Applied {
+        effect: AppliedEffect::Cancel,
+        target_order_id: Some(id.to_owned()),
+        position_key: None,
+    }
+}
+
+fn batch_cancel_row(id: &str, end: BatchEnd, error: &VenueError) -> ElementResult {
+    let error = |outcome| Box::new(error.clone().outcome(outcome));
+    match end {
+        BatchEnd::Cancelled => cancelled_row(id),
+        BatchEnd::Refused => ElementResult::NotSent {
+            error: Some(error(Outcome::Rejected)),
+        },
+        BatchEnd::Unknown => ElementResult::Unknown {
+            error: error(Outcome::Unknown),
+        },
     }
 }
 
@@ -1520,7 +1614,7 @@ impl BinanceFutures {
                     })
                     .collect::<Result<Vec<Order>, String>>();
                 let plan = orders.map(|orders| {
-                    self.with_cascade(self.plan_cancel(&orders), &orders, &[], lapsed)
+                    self.with_cascade(self.reported_cancel(&orders), &orders, &[], lapsed)
                 });
                 (command, plan)
             }
@@ -1553,7 +1647,7 @@ impl BinanceFutures {
                     })
                     .collect::<Result<Vec<Order>, String>>();
                 let plan = orders.map(|orders| {
-                    self.with_cascade(self.plan_cancel(&orders), &orders, &stand_ins, lapsed)
+                    self.with_cascade(self.reported_cancel(&orders), &orders, &stand_ins, lapsed)
                 });
                 (command, plan)
             }
@@ -1877,7 +1971,9 @@ impl BinanceFutures {
                     .and_then(|report| report.failure.clone())
             });
             // A cascade's unresolved legs end the command by name (TEAL-19).
-            let error = match (error, job.cascade_detail(Vec::new())) {
+            let detail = job.cascade_detail(Vec::new());
+            let beside = detail.clone();
+            let error = match (error, detail) {
                 (error, None) => error,
                 (Some(mut error), Some(detail)) => {
                     error.message = with_cascade_detail(&error.message, &detail);
@@ -1893,7 +1989,7 @@ impl BinanceFutures {
                 Some(error) => {
                     let error = job.report.as_ref().map_or_else(
                         || error.clone(),
-                        |report| report.journal.attach(error.clone()),
+                        |report| report.attach(error.clone(), beside),
                     );
                     cx.fail_context(&context, error)
                 }
@@ -2102,8 +2198,9 @@ impl BinanceFutures {
                     .then_some(safe_cex_engine::error::Protection::Unprotected);
             }
         }
-        if let Some(detail) = job.as_ref().and_then(|job| job.cascade_detail(Vec::new())) {
-            error.message = with_cascade_detail(&error.message, &detail);
+        let detail = job.as_ref().and_then(|job| job.cascade_detail(Vec::new()));
+        if let Some(detail) = &detail {
+            error.message = with_cascade_detail(&error.message, detail);
             error.presents = true;
         }
         let Some(mut report) = job.and_then(|job| job.report) else {
@@ -2118,7 +2215,7 @@ impl BinanceFutures {
             ];
             report.record(elements, rows, Some(error.clone()));
         }
-        report.journal.attach(error)
+        report.attach(error, detail)
     }
 
     /// Sign and send one write leg; false when the engine refuses it.
@@ -3024,6 +3121,22 @@ impl BinanceFutures {
                         error: Box::new(closed_unconfirmed("", GONE_ORDER_TEXT, false)),
                     },
                     None => match &reporting_call {
+                        Call::Cancel {
+                            ids,
+                            proof: Some(CancelProof::Batch(_)),
+                        } => {
+                            reported_rows = ids.iter().map(|id| cancelled_row(id)).collect();
+                            cancelled_row("")
+                        }
+                        // Its own read decides whether it is gone.
+                        Call::Cancel {
+                            proof: Some(CancelProof::Strategy(_)),
+                            ..
+                        } => ElementResult::Unknown {
+                            error: Box::new(
+                                VenueError::new(UNKNOWN_TEXT).outcome(Outcome::Unknown),
+                            ),
+                        },
                         Call::Cancel { ids, .. } => ElementResult::Applied {
                             effect: AppliedEffect::Cancel,
                             target_order_id: (ids.len() == 1).then(|| ids[0].clone()),
@@ -3034,7 +3147,14 @@ impl BinanceFutures {
                         },
                     },
                 };
-                reported_rows = vec![row; resend.elements.len()];
+                if let (Some(error), Call::Cancel { ids, .. }) = (&error, &reporting_call) {
+                    reported_rows = (ids.iter().zip(std::mem::take(&mut job.batch_cancel)))
+                        .map(|(id, end)| batch_cancel_row(id, end, error))
+                        .collect();
+                }
+                if reported_rows.is_empty() {
+                    reported_rows = vec![row; resend.elements.len()];
+                }
             }
             report.record(resend.elements, reported_rows, error);
             // The refused stop's row says what is in force now, not what was before the put-back.
@@ -3447,6 +3567,11 @@ impl BinanceFutures {
         }
         if valid {
             job.pm_cancel_ack = None;
+            if let Some(report) = &mut job.report
+                && let Some(row) = report.cancel_row(&target_id)
+            {
+                report.record(row..row + 1, vec![cancelled_row(&target_id)], None);
+            }
         } else {
             job.inherit_pm_cancel_uncertainty(cx);
             job.stop = true;
@@ -5143,6 +5268,34 @@ impl BinanceFutures {
             ));
         }
         Ok(named.limit_stand_in())
+    }
+
+    /// Which cancels one job holds: one symbol's plain orders on a futures market, then its
+    /// stops and take-profits. It cancels every entry before a leg.
+    pub(crate) fn shared_cancel(&self, order: &Order) -> CancelGroup {
+        let leg = matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit);
+        if self.is_options() || self.is_spot() || self.order_uses_strategy(order) && !leg {
+            return CancelGroup::ALONE;
+        }
+        CancelGroup {
+            key: 1,
+            max: usize::MAX,
+            one_symbol: true,
+        }
+    }
+
+    /// What a linked entry's client ID shares with its stop-loss's and take-profit's.
+    pub(crate) fn bracket_stem(&self, order: &Order) -> Option<String> {
+        let link = self.link()?;
+        let id = order.client_order_id.as_deref().unwrap_or(&order.id);
+        (id.is_ascii() && link.reserved(id) && !link.unsealed(id))
+            .then(|| id[..id.len() - 1].to_owned())
+    }
+
+    fn reported_cancel(&self, orders: &[Order]) -> Job {
+        let mut job = self.plan_cancel(orders);
+        job.report = Some(PlacementReport::of_cancel(&job.steps));
+        job
     }
 
     fn plan_cancel(&self, orders: &[Order]) -> Job {
@@ -7125,6 +7278,8 @@ impl BinanceFutures {
                 });
                 let mut seen = std::collections::HashSet::new();
                 let mut unknown_rows = 0;
+                let mut cancelled = std::collections::HashSet::new();
+                let mut codes = std::collections::HashSet::new();
                 for row in rows {
                     match row {
                         CancelRow::Order(ack) => {
@@ -7144,7 +7299,11 @@ impl BinanceFutures {
                             }
                             if self.apply_cancel_ack(cx, target, &ack) {
                                 *known_effects = true;
-                                *found_gone |= self.cancel_ack_filled(cx, command, target, &ack);
+                                if self.cancel_ack_filled(cx, command, target, &ack) {
+                                    *found_gone = true;
+                                } else {
+                                    cancelled.insert(ack.order_id);
+                                }
                             } else {
                                 *unproven = true;
                                 error.get_or_insert_with(|| invalid().unwrap());
@@ -7157,12 +7316,30 @@ impl BinanceFutures {
                         }
                         CancelRow::Error { code, msg } => {
                             *unproven |= item_unknown(code);
+                            codes.insert(code);
                             error.get_or_insert((code, msg));
                         }
                     }
                 }
                 if seen.len() + unknown_rows != targets.len() && error.is_none() {
                     return invalid();
+                }
+                if error.is_some()
+                    && let Some(job) = self.trading.jobs.get_mut(&command)
+                {
+                    let refused = !*unproven && unknown_rows == 0 && codes.len() == 1;
+                    let end = |native: &u64| {
+                        if cancelled.contains(native) {
+                            BatchEnd::Cancelled
+                        } else if refused && !seen.contains(native) {
+                            BatchEnd::Refused
+                        } else {
+                            BatchEnd::Unknown
+                        }
+                    };
+                    job.batch_cancel = (targets.iter())
+                        .map(|target| target.native.as_ref().map_or(BatchEnd::Unknown, end))
+                        .collect();
                 }
                 if error.is_none() && unknown_rows > 0 {
                     let gone: Vec<_> = targets

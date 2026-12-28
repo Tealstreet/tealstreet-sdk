@@ -945,6 +945,16 @@ impl Venue for BitgetFutures {
         true
     }
 
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        self.shared_cancel(order)
+    }
+
     /// `minTradeUSDT`. Coin-margined sizes are not dollar contracts, so it is not applied there.
     fn order_minimum(
         &self,
