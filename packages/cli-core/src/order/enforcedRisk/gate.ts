@@ -319,7 +319,7 @@ const autoStopTriggers = (
   }
   const { bitgetAccountMode } = exchange;
   const slTriggerType = resolveEnforcedRiskStopTrigger(
-    getExchangeMetadata(exchange.name as ExchangeName, { bitgetAccountMode }),
+    getExchangeMetadata(exchange.name as ExchangeName, { bitgetAccountMode, symbol: order.symbol }),
   );
   return slTriggerType ? { slTriggerType } : {};
 };

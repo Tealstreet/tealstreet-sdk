@@ -1149,6 +1149,92 @@ describe('frame-fed main-thread mirror', () => {
     }
   });
 
+  /** `original` with a server's capabilities record; `enums` and `options` are its second and third words. */
+  const withCapabilities = (original: ArrayBuffer, enums: number, options: number) => {
+    const bytes = new Uint8Array(original.byteLength + 24);
+    bytes.set(new Uint8Array(original));
+    const view = new DataView(bytes.buffer);
+    view.setUint16(6, view.getUint16(6, true) + 1, true);
+    view.setUint16(original.byteLength, SECTION.CAPABILITIES, true);
+    view.setUint32(original.byteLength + 4, 16, true);
+    // Fill, order and income history, and options.
+    view.setUint32(original.byteLength + 8, (0b111 << 1) | (1 << 10), true);
+    view.setUint32(original.byteLength + 12, enums, true);
+    view.setUint32(original.byteLength + 16, options, true);
+    return bytes.buffer;
+  };
+
+  // The outage (TEAL-1299): one value newer than the app refused the whole snapshot, so nothing loaded.
+  it.each([
+    ['without an engine of its own', false],
+    ['with an engine of its own', true],
+  ])('loads the account of a page %s when the server is newer than the app', async (_, supported) => {
+    const fake = fakeEngine({ supported });
+    const mirror = mirrorWith(fake);
+    exchange = mirror.exchange;
+    await exchange.frameFedReady;
+    const rejected = vi.fn();
+    const logged = vi.fn();
+    for (const event of ['workerBookFrameRejected', 'workerCandleFrameRejected', 'frameFed:needsSnapshot'])
+      exchange.on(event, rejected);
+    exchange.on('log', logged);
+    const loaded = { markets: true, tickers: true, balance: true, orders: true, positions: true };
+    const position = { id: 'held', symbol: 'BTCUSDT', side: PositionSide.Long, entryPrice: 1, notional: 2, leverage: 3 };
+    const facts = {
+      markets: [
+        {
+          ...{ id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', active: true, contractSize: 1 },
+          precision: { amount: 0.001, price: 0.01 },
+          limits: { amount: { min: 0.001, max: 100 }, leverage: { min: 1, max: 100 } },
+        },
+      ],
+      balance: { used: 0, free: 1, total: 100, upnl: 0 },
+      orders: [restingOrder],
+      positions: [{ ...position, unrealizedPnl: 0, contracts: 1, liquidationPrice: 0.5 }],
+      loaded: { ...loaded, positionsComplete: true },
+    } as never;
+    // positionHistory, closedPositionFormat and fillHistoryTime; then the greeks source and the RFQ role.
+    const newer = withCapabilities(consumerFrame(facts), 0xfff00000, (1 << 0) | (15 << 12) | (15 << 16));
+    expect(exchange.ingestSourceFrame(newer, true)).toBe(true);
+    expect(exchange.ingestSourceFrame(newer, true)).toBe(true);
+    expect(rejected).not.toHaveBeenCalled();
+    const { store } = exchange;
+    expect(store.markets.map(({ symbol }) => symbol)).toEqual(['BTCUSDT']);
+    expect(store.balance.total).toBe(100);
+    expect(store.orders.map(({ id }) => id)).toEqual([restingOrder.id]);
+    expect(store.positions.map(({ symbol }) => symbol)).toEqual(['BTCUSDT']);
+    const notices = logged.mock.calls.map(([text]) => String(text)).filter((text) => text.includes('newer than'));
+    if (supported) {
+      // Its own engine reads its history, and is never newer than the page.
+      expect(notices).toEqual([]);
+      return;
+    }
+
+    expect(exchange.engineCapabilities).toMatchObject({
+      ...{ positionHistory: 'unsupported', closedPositionFormat: 'unsupported', fillHistoryTime: 'unknown' },
+      optionCapabilities: { chain: true, accountGreeks: 'none', rfq: 'none' },
+    });
+    expect(exchange.capabilities).toMatchObject({ fillHistory: true, optionChain: true, accountGreeks: false });
+    // Once, though two snapshots came: the field and its number, nothing of the account.
+    expect(notices).toEqual(
+      ['positionHistory', 'closedPositionFormat', 'fillHistoryTime', 'accountGreeks', 'rfq'].map(
+        (field) => `[bybit] The server's ${field} (15) is newer than this app, which can't use it`,
+      ),
+    );
+    mirror.calls.length = 0;
+    const refusal = { outcome: 'notSent', message: expect.stringContaining('this app is older than the server') };
+    await expect(exchange.fetchAccountGreeks()).rejects.toMatchObject(refusal);
+    expect(mirror.calls).toEqual([]);
+    // The server converts the window by its own rule, so the read goes to it as it was asked.
+    const asked = vi.fn();
+    exchange.on('callMethod', asked);
+    await expect(exchange.fetchHistoricalFills({ from: 1, to: 2 })).resolves.toEqual([]);
+    expect(asked).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ method: 'fetchHistoricalFills', args: [{ from: 1, to: 2 }] }),
+    );
+    expect(fake.commands).toEqual([]);
+  });
+
   it.each([
     ['stream', 'malformed capabilities'],
     ['recovery', 'malformed capabilities'],

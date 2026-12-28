@@ -24,13 +24,19 @@ concurrency:
   group: cosigned-client-package-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # A fetch that goes silent ends after a minute, and actions/checkout then tries again.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1
+  GIT_HTTP_LOW_SPEED_TIME: 60
+
 jobs:
   package:
     name: Pack and install outside the repo
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - timeout-minutes: 5
+        uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22

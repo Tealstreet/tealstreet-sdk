@@ -2530,3 +2530,43 @@ fn a_spot_amend_obtains_full_precision_depth_without_a_ui_book() {
         1
     );
 }
+
+/// TEAL-566: a sale over a size cap counts only coins read, or streamed whole, since the gap.
+#[test]
+fn currency_balances_are_current_again_once_listed_after_a_reconnect() {
+    const STATE: &str = r#"{"balances":[{"coin":"PURR","token":1,"hold":"10","total":"2000"}]}"#;
+    let (mut e, private) = ready(true);
+    safe_cex_engine::test_support::balances_are_read_again_after_a_reconnect(
+        &mut e,
+        1000.,
+        private,
+        |r| support::kind(r) == "spotClearinghouseState",
+        |_| None,
+        |r| (support::kind(r) == "spotClearinghouseState").then(|| STATE.into()),
+    );
+
+    let (mut e, socket) = ready(true);
+    e.drain_plain().for_each(drop);
+    e.handle(2000., Event::WsClosed { socket, code: 1006 });
+    let (mut timers, mut next) = (vec![], None);
+    while next.is_none() {
+        for action in e.drain_plain().collect::<Vec<_>>() {
+            match action {
+                Action::SetTimer { timer, at_ms } => timers.push((at_ms, timer)),
+                Action::WsConnect { socket, .. } => next = Some(socket),
+                _ => {}
+            }
+        }
+        if next.is_none() {
+            timers.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let (at, timer) = timers.pop().unwrap();
+            e.handle(at, Event::TimerFired { timer });
+        }
+    }
+    let socket = next.unwrap();
+    e.handle(9000., Event::WsOpened { socket });
+    assert!(!e.store().currency_balances_current());
+    let frame = format!(r#"{{"channel":"spotState","data":{{"spotState":{STATE}}}}}"#);
+    support::message(&mut e, socket, 9001., &frame);
+    assert!(e.store().currency_balances_current(), "streamed whole");
+}

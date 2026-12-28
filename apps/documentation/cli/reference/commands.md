@@ -141,8 +141,11 @@ command says so: on a long, `stop 1%` prints `Placing a take profit order, not a
 | `stop at 18400 trigger 18500`    | **Limit** stop — trigger ≠ limit price       |
 
 Bare negative offsets such as `stop -1%` are
-[refused for now](./sizing-and-prices.md#negative-offsets). On Bybit a limit stop
-currently rests as a market stop at the trigger.
+[refused for now](./sizing-and-prices.md#negative-offsets).
+
+A limit stop with no size covers the position's size when you place it and does
+not grow with the position. OKX, Phemex and Bitget hold limit stops; on other
+exchanges the command is refused and nothing is placed.
 
 Source: `StopCommand.ts`.
 
@@ -278,11 +281,10 @@ Source: `TrailCommand.ts`.
 | `close 50%` / `close $100` | Partial close of focused             |
 | `close longs 50%`          | Partial close of every long globally |
 
-In the CLI on your own computer, a full close (`close 100%` included) reports
-success only once the exchange shows the position is gone. If part of it is still
-open, or that isn't confirmed yet, the command fails and says so. When your
-resting close orders reduce the size of a close, the command prints the reduced
-size.
+A full close (`close 100%` included) reports success only once the exchange
+shows the position is gone. If part of it is still open, or that isn't confirmed
+yet, the command fails and says so. When your resting close orders reduce the
+size of a close, the command prints the reduced size.
 
 **When nothing is open, `close` says so and exits 0**: "No open position on X", or
 "No open positions" for the global variants. With several symbols, it closes the ones
@@ -290,15 +292,13 @@ that are open and names the rest.
 
 **If a position might be missing from the list, `close` checks before it calls anything
 closed.** That is when the one you name isn't listed, when only one side is listed in hedge
-mode, and always for the global variants. It closes what is listed first (a partial close checks
-first), asks the exchange again where it can, and closes what that shows too. If the list
+mode, always for the global variants, and whenever the list is out of date after a dropped
+connection. It closes what is listed first (a partial close checks
+first, and isn't sent if your position can't be read while the list is out of date), asks the exchange again where it can, and closes what that shows too. If the list
 can't be confirmed, `close` says a position may still be open and exits 1, even when it closed
 others.
 
 Plain `close` closes both legs in hedge mode.
-
-In the web terminal, `close` reports success when the exchange accepts the order.
-Check your positions to see that it filled.
 
 Global variants (`longs`, `shorts`, `all`, `allpos`) honor the
 [whitelist](./safety.md#whitelist). Source: `CloseCommand.ts`.
@@ -1059,7 +1059,7 @@ seeded `tsconfig.json` + `types.d.ts`. Full layout in
 
 | Form                                         | Result                                                                                                                                                                                                                                                 |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `script:<name>` &nbsp; (e.g. `script:hello`) | Run the loaded script. The `script:` prefix is required — bare `<name>` is never resolved to a script. Args after the name are parsed and handed to the script as `args`. Composes with `retry N`, `@<x> = `, `set ec`, chain operators, and webhooks. |
+| `script:<name>` &nbsp; (e.g. `script:hello`) | Run the loaded script. The `script:` prefix is required — bare `<name>` is never resolved to a script. Args after the name are parsed and handed to the script as `args`. Composes with [`retry N`](./workflow.md#retry) (idempotent scripts only, and only when nothing was sent), `@<x> = `, `set ec`, chain operators, and webhooks. |
 | `script reload` &nbsp; (or `scripts reload`) | Re-scan `~/.tealstreet/scripts/` and rebuild the in-memory registry. Edits to script files don't auto-reload — run this after saving.                                                                                                                  |
 
 **Grammar:** `script:<name>` with no space after the colon. `script: foo` is a parse error. `script:` with no name is a parse error. Invoking a name the loader didn't find errors loudly — it does NOT fall through to the regular command dispatcher.
