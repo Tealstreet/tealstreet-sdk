@@ -147,6 +147,31 @@ describe('a counted order that leaves the list', () => {
     expect(reads()).toBe(before + 1);
   });
 
+  it('is read for when it was filled, not cancelled, and the read holds the position it made', async () => {
+    await rest('v1');
+    contracts = 2;
+    show();
+    await vi.advanceTimersByTimeAsync(1_600);
+    expect(reads()).toBe(1);
+    expect(ops.find(({ op }) => op === 'applyVenueRead')).toMatchObject({
+      read: { orders: [], positions: { net: 2 } },
+    });
+  });
+
+  it('that keeps coming and going brings no read forward while reads fail', async () => {
+    await rest('v1');
+    readPositions.mockRejectedValue(new Error('refused'));
+    // gone for 2 s, back for half a second, for two minutes
+    for (let i = 0; i < 48; i++) {
+      show();
+      await vi.advanceTimersByTimeAsync(2_000);
+      show(row('v1'));
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    expect(readPositions.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(readPositions.mock.calls.length).toBeLessThanOrEqual(8);
+  });
+
   it('starts no read when an order nobody counts leaves', async () => {
     await rest('v1');
     show(row('v1'), row('other'));
