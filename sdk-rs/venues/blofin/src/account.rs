@@ -924,7 +924,11 @@ impl Blofin {
     }
     pub(crate) fn refresh_account(&mut self, cx: &mut Cx<'_, Pending>) {
         // Frame-fed: positions and balance arrive as frames.
-        if cx.frame_fed() || self.account.account_busy || !self.signed() {
+        if cx.frame_fed()
+            || self.account.account_busy
+            || self.account.startup_rejected
+            || !self.signed()
+        {
             return;
         }
         self.account.account_busy = true;
@@ -1000,7 +1004,11 @@ impl Blofin {
     }
     pub(crate) fn refresh_orders(&mut self, cx: &mut Cx<'_, Pending>, attempt: u32) {
         // Frame-fed: the data source's ORDERS frames are the reconcile.
-        if cx.frame_fed() || self.account.orders_busy || !self.signed() {
+        if cx.frame_fed()
+            || self.account.orders_busy
+            || self.account.startup_rejected
+            || !self.signed()
+        {
             return;
         }
         let Some(snapshot) = cx.store.begin_orders_snapshot() else {
