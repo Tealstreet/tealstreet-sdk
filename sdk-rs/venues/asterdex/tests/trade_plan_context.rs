@@ -343,7 +343,7 @@ fn a_placement_is_one_managed_plan_leg_with_its_native_result() {
 }
 
 #[test]
-fn a_cancel_is_a_managed_plan_leg_and_an_unknown_order_stays_idempotent() {
+fn a_cancel_is_a_managed_plan_leg_and_an_unknown_order_ends_as_its_own_status_says() {
     let mut e = engine();
     let sent = command(&mut e, cancel());
     managed(&sent, 1);
@@ -354,6 +354,14 @@ fn a_cancel_is_a_managed_plan_leg_and_an_unknown_order_stays_idempotent() {
         400,
         r#"{"code":-2011,"msg":"Unknown order sent."}"#,
     );
+    assert!(terminal(&done).is_none(), "held until the order's status");
+    let read = write(&done, Method::Get, "/order").clone();
+    let id = query(&delete.url, "orderId").unwrap();
+    assert_eq!(query(&read.url, "orderId"), Some(id));
+    let row = format!(
+        r#"{{"orderId":{id},"symbol":"BTCUSDT","status":"CANCELED","executedQty":"0","origQty":"1","price":"1","type":"LIMIT","side":"BUY"}}"#
+    );
+    let done = answer(&mut e, &read, 200, &row);
     assert!(terminal(&done).expect("one terminal").is_ok());
 }
 
