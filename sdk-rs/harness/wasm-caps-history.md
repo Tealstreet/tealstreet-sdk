@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4750 raises combined for the gone-order proofs
+
+A plain cancel now waits for proof of how an already gone order ended, with each venue's own read and parser (#4740, #4742,
+#4746, #4750). CI measured `3da4d338` (master `6dc7cbd0` merged in) at the size below, 40957 B over. The cap is rule 17 on
+that: plus the 131072 B reserve, rounded up to a KiB. Every family fit its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [23613437](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52230235160/job/161523743242) | 23572480 | 23744512 |
+
 ## 2026-12-28 — #4752 with #4847's 128 KiB reserve
 
 #4752 (with #4717) merged with #4747 and #4847. Each family cap is the larger of #4847's and rule 17 on the size CI measured at
