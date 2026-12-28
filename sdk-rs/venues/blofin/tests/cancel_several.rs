@@ -274,7 +274,10 @@ fn an_order_already_gone_stops_no_other_kind() {
     let mut h = mixed();
     cancel(&mut h, &MIXED);
     let sent = settle(&mut h, |id| match id {
-        "12" => ("1000", "order does not exist"),
+        "12" => (
+            "1000",
+            "Order has been filled, triggered, canceled or does not exist",
+        ),
         "81" => REFUSED,
         _ => ACCEPTED,
     });

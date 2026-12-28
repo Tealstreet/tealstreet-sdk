@@ -208,11 +208,8 @@ fn a_refused_cancel_in_any_place_stops_no_other() {
         let mut expected = ["applied"; 3];
         expected[at] = "notSent";
         assert_eq!(statuses(error), expected);
-        assert!(
-            error.message.contains("may still be open"),
-            "{}",
-            error.message
-        );
+        let left = format!("OKX left 1 of 3 orders open: {}", IDS[at]);
+        assert!(error.message.contains(&left), "{}", error.message);
     }
 }
 

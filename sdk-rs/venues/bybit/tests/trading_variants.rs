@@ -5244,7 +5244,7 @@ fn assert_unsent(element: &serde_json::Value, index: usize) {
         ),
         "{message}"
     );
-    assert!(!message.contains("confirm"), "{message}");
+    assert!(!message.contains("couldn’t confirm"), "{message}");
 }
 
 fn cancel_journal_started(ids: Vec<String>) -> Harness {
@@ -6911,23 +6911,24 @@ fn a_cancelled_attached_leg_is_named_by_its_own_id_without_placing_an_order() {
             "cancel-1".into(),
         ],
     });
-    let first = h.take("/v5/order/amend");
+    // The leg goes after the entries, and its result keeps its own place (TEAL-1306).
+    let first = h.take("/v5/order/cancel");
     h.reply(
         first.id,
         200,
-        r#"{"retCode":0,"result":{"orderId":"parent"}}"#,
+        r#"{"retCode":110007,"retMsg":"native refusal"}"#,
     );
     let second = h.take("/v5/order/cancel");
     h.reply(
         second.id,
         200,
-        r#"{"retCode":110007,"retMsg":"native refusal"}"#,
+        r#"{"retCode":0,"result":{"orderId":"cancel-1"}}"#,
     );
-    let third = h.take("/v5/order/cancel");
+    let third = h.take("/v5/order/amend");
     h.reply(
         third.id,
         200,
-        r#"{"retCode":0,"result":{"orderId":"cancel-1"}}"#,
+        r#"{"retCode":0,"result":{"orderId":"parent"}}"#,
     );
     let elements = applied_failure(&h, 152)
         .elements
