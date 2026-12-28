@@ -1,6 +1,7 @@
 //! TS: enforcedRisk.ts, from `scaleLegs` through `enforceOpeningRisk`: the admission decision, the
 //! exact-world opening check, the cap solve, the sends, and every refusal and advice text.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use safe_cex_num::{
@@ -126,6 +127,9 @@ pub(crate) fn refusal_base_text(reason: Refusal) -> &'static str {
         }
         Refusal::PastMarket => {
             "A stop loss on this side is past the market and fires at once. Retry when the position updates."
+        }
+        Refusal::OwnStopWrongSide => {
+            "Your stop loss is on the wrong side of the entry price, so it doesn't protect this trade."
         }
     }
 }
@@ -295,6 +299,7 @@ pub(crate) fn decide_with_bracket_only(
     mode: GateMode,
     verdict_only: bool,
 ) -> BracketedDecision {
+    let candidate = &*with_planned_at_fill(book, candidate);
     let decision = exact_opening(
         book,
         candidate,
@@ -396,6 +401,7 @@ pub(crate) fn decide_with_bracket(
     mode: GateMode,
     check_adds: bool,
 ) -> BracketedDecision {
+    let candidate = &*with_planned_at_fill(book, candidate);
     let outcome = decide_with_bracket_only(book, candidate, mode, false);
     if outcome.refusal_advice.is_some() {
         return outcome;
@@ -561,6 +567,72 @@ pub(crate) fn checked_warning(
             ..decision
         },
         None => decision,
+    }
+}
+
+/// TS: fillNearestStop. Where the leg fills: at the market or its trigger, or at its limit where that is nearer the
+/// stop.
+fn fill_nearest_stop(leg: &Leg, reference: f64, is_long: bool) -> f64 {
+    let from = leg.trigger.unwrap_or(reference);
+    match (leg.market_filled, is_long) {
+        (true, _) => from,
+        (false, true) => math_min(from, leg.price),
+        (false, false) => math_max(from, leg.price),
+    }
+}
+
+/// TS: isOnLossSide. Whether `stop` sits strictly on the loss side of the market, as a planned stop must: one at or
+/// past it fires at once and protects nothing (TEAL-1281). A trigger ahead of the market is judged where it fills.
+fn is_on_loss_side(stop: f64, reference: f64, legs: &[Leg], is_long: bool) -> bool {
+    legs.iter().all(|leg| {
+        let fill = fill_nearest_stop(leg, reference, is_long);
+        if is_long {
+            stop < math_max(reference, fill)
+        } else {
+            stop > math_min(reference, fill)
+        }
+    })
+}
+
+/// TS: fillsPastOwnStop. Whether a leg fills only at or past the order's own stop. The walk sees that flat; beside an
+/// open position's stop it prices the leg at the farther of the two, though the order's own stop closes nothing.
+fn fills_past_own_stop(stop: f64, reference: f64, legs: &[Leg], is_long: bool) -> bool {
+    legs.iter().any(|leg| {
+        let fill = fill_nearest_stop(leg, reference, is_long);
+        leg.native_size != 0.0 && if is_long { fill <= stop } else { fill >= stop }
+    })
+}
+
+/// TS: plannedAtFill. Flat, the planned stop of an entry whose trigger is ahead of the market, where it sits past the
+/// market yet on the loss side of the fill: nothing is held at the market before the entry fills.
+fn planned_at_fill(book: &Book, candidate: &Candidate) -> Option<f64> {
+    let side = side_of_order(candidate.side);
+    let is_long = side == PositionSide::Long;
+    let planned = per_side(book.planned_stops.as_ref(), side)?;
+    let reference = book.reference_price?;
+    if valid_price(candidate.attached_stop)
+        || !valid_price(Some(planned))
+        || !valid_price(Some(reference))
+        || side_position(book, side).is_none_or(|position| position.native_size != 0.0)
+    {
+        return None;
+    }
+    let at_market = if is_long {
+        planned < reference
+    } else {
+        planned > reference
+    };
+    (!at_market && is_on_loss_side(planned, reference, &candidate.legs, is_long)).then_some(planned)
+}
+
+/// TS: withPlannedAtFill. Such a plan is sent attached to the order, so it is decided as the order's own stop.
+fn with_planned_at_fill<'a>(book: &Book, candidate: &'a Candidate) -> Cow<'a, Candidate> {
+    match planned_at_fill(book, candidate) {
+        Some(planned) if book.attached_stop_on_resting => Cow::Owned(Candidate {
+            attached_stop: Some(planned),
+            ..candidate.clone()
+        }),
+        _ => Cow::Borrowed(candidate),
     }
 }
 
@@ -750,7 +822,18 @@ pub(crate) fn decide_opening(
     // flat, an order bringing its own stop is priced with every entry at the farthest bracket among them
     if before.stop_state == StopState::None && !(has_attached && before.committed_loss.is_finite())
     {
-        return refused(Refusal::NoStop, sizes, None, None);
+        // the venue, not the stop, is what refuses a plan that is valid where the entry fills
+        let reason = match planned_at_fill(book, candidate) {
+            Some(_) => Refusal::RestingNeedsStop,
+            None => Refusal::NoStop,
+        };
+        return refused(reason, sizes, None, None);
+    }
+    if let (true, Some(stop), Some(reference)) =
+        (has_attached, candidate.attached_stop, book.reference_price)
+        && !is_on_loss_side(stop, reference, &candidate.legs, side == PositionSide::Long)
+    {
+        return refused(Refusal::OwnStopWrongSide, sizes, None, None);
     }
     if before.stop_state == StopState::Partially {
         return refused(Refusal::NotFullyStopped, sizes, None, None);
@@ -760,8 +843,14 @@ pub(crate) fn decide_opening(
     }
     // a resting order with no stop of its own is sent with a bracket the host attaches; where it cannot attach one,
     // only an at-once order may go without its own
-    let carry_bracket = !has_attached && !executes_at_once(candidate);
-    if carry_bracket && !book.attached_stop_on_resting {
+    let rests = !executes_at_once(candidate);
+    let carry_bracket = !has_attached && rests;
+    if (carry_bracket && !book.attached_stop_on_resting)
+        || (rests
+            && book
+                .entry_stop_refused
+                .is_some_and(|refused| refused.resting))
+    {
         return refused(Refusal::RestingNeedsStop, sizes, Some(before_read), None);
     }
 
@@ -778,6 +867,7 @@ pub(crate) fn decide_opening(
             &ModelOptions {
                 candidate_legs: Some(legs),
                 attached_stop: candidate.attached_stop,
+                own_stop: candidate.own_stop,
                 carry_bracket,
                 ..ModelOptions::default()
             },
@@ -792,6 +882,12 @@ pub(crate) fn decide_opening(
             Some(before_read),
             after.unknown_bracket_entries.as_deref(),
         );
+    }
+    if let (true, Some(stop), Some(reference)) =
+        (has_attached, candidate.attached_stop, book.reference_price)
+        && fills_past_own_stop(stop, reference, &candidate.legs, side == PositionSide::Long)
+    {
+        return refused(Refusal::OwnStopWrongSide, sizes, Some(before_read), None);
     }
     // the candidate's own bracket may also leave a resting entry with nothing to close it
     if after.candidate_beyond_last_stop || after.entries_beyond_last_stop > 0 {
@@ -1565,8 +1661,9 @@ pub(crate) fn covering_whole_stop(book: &Book, side: PositionSide) -> Option<Rc<
     }))
 }
 
-/// TS: restingNeedsStopAdvice. What a `restingNeedsStop` refusal offers instead (TEAL-482).
-pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> Message {
+/// TS: restingNeedsStopAdvice. What a `restingNeedsStop` refusal offers instead (TEAL-482). `None` where the gate admits
+/// the market order with a stop the venue refuses on it (`entry_stop_refused`): the refusal then stands alone.
+pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> Option<Message> {
     let size = sum_sizes(&candidate.legs);
     let at_market = |on: &Book| {
         let market = Candidate {
@@ -1587,6 +1684,13 @@ pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> M
     };
     let market_result = at_market(book);
     let Decision::Refuse(market) = &market_result.decision else {
+        if book
+            .entry_stop_refused
+            .is_some_and(|refused| refused.market)
+            && valid_price(market_result.bracket_stop.flatten())
+        {
+            return None;
+        }
         let fits = fitting(&market_result.decision);
         let text = match &fits {
             None => "Send it as a market order instead.".to_string(),
@@ -1594,10 +1698,10 @@ pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> M
                 "Send a market order of {fits} instead; that size fits within the max loss."
             ),
         };
-        return risk_message(
+        return Some(risk_message(
             MessageInfo::MarketAlternative(MarketAlternativeParams { size: fits }),
             text,
-        );
+        ));
     };
     // under auto stop loss the trader is never offered a stop to add
     let stop = if market.reason == Refusal::NeedsAttachedStop && !book.auto_stop_loss {
@@ -1619,7 +1723,7 @@ pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> M
                 None => "it as a market order".to_string(),
                 Some(fits) => format!("a market order of {fits}"),
             };
-            return risk_message(
+            return Some(risk_message(
                 MessageInfo::MarketAlternativeWithStop(MarketAlternativeWithStopParams {
                     stop_price: stop.price,
                     size: fits,
@@ -1628,7 +1732,7 @@ pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> M
                     "A market order needs a stop loss for the whole position: add one at {}, then send {send}.",
                     js_number_string(stop.price)
                 ),
-            );
+            ));
         }
     }
     let why = match &market_result.refusal_advice {
@@ -1642,12 +1746,12 @@ pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> M
             advice.clone(),
         ),
     };
-    risk_message(
+    Some(risk_message(
         MessageInfo::MarketAlternativeRefused(WhyParams {
             why: Box::new(why.message_info),
         }),
         format!("A market order would not be sent either. {}", why.message),
-    )
+    ))
 }
 
 /// TS: openingRefusalMessage. `decision` is always `Cap` or `Refuse`. TS default: `holdsPosition` false.
@@ -2388,7 +2492,7 @@ pub fn enforce_opening_risk(book: &Book, candidate: &Candidate, mode: GateMode) 
     let not_sent = || {
         let resting_advice = match decision {
             Decision::Refuse(refuse) if refuse.reason == Refusal::RestingNeedsStop => {
-                Some(resting_needs_stop_advice(book, candidate))
+                resting_needs_stop_advice(book, candidate)
             }
             _ => None,
         };

@@ -1453,7 +1453,8 @@ impl Venue for Polymarket {
             }
             Command::SetTickerSymbols { .. }
             | Command::SetTickerReceipts { .. }
-            | Command::SetTickerInterest { .. } => {}
+            | Command::SetTickerInterest { .. }
+            | Command::SetBuilderFee { .. } => {}
             Command::Venue { command, .. } => {
                 safe_cex_engine::unsupported_venue_action(cx, command)
             }
@@ -1560,6 +1561,7 @@ impl Venue for Polymarket {
             }
             command @ (Command::PlaceOrders { .. }
             | Command::CancelOrders { .. }
+            | Command::CancelOrdersWithoutStop { .. }
             | Command::AmendOrder { .. }
             | Command::CancelSymbolOrders { .. }) => self.trading_command(cx, command),
             command @ (Command::Query { .. }

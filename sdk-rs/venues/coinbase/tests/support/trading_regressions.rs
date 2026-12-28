@@ -166,6 +166,66 @@ fn protective_row() -> Value {
     row
 }
 #[test]
+fn a_standalone_exit_takes_the_source_named_for_its_leg() {
+    use StopTriggerType::{IndexPrice, LastPrice, MarkPrice};
+    for (kind, sl, tp, plain, sent) in [
+        (
+            OrderType::StopLoss,
+            Some(MarkPrice),
+            None,
+            None,
+            "mark_price",
+        ),
+        (
+            OrderType::StopLoss,
+            Some(MarkPrice),
+            Some(LastPrice),
+            None,
+            "mark_price",
+        ),
+        (
+            OrderType::StopLoss,
+            Some(MarkPrice),
+            None,
+            Some(IndexPrice),
+            "mark_price",
+        ),
+        (
+            OrderType::StopLoss,
+            None,
+            None,
+            Some(MarkPrice),
+            "mark_price",
+        ),
+        (OrderType::StopLoss, None, None, None, "last_price"),
+        (
+            OrderType::TakeProfit,
+            Some(MarkPrice),
+            None,
+            None,
+            "last_price",
+        ),
+        (
+            OrderType::TakeProfit,
+            None,
+            Some(MarkPrice),
+            None,
+            "mark_price",
+        ),
+    ] {
+        let mut o = protection();
+        o.kind = kind;
+        o.sl_trigger_type = sl;
+        o.tp_trigger_type = tp;
+        o.trigger_type = plain;
+        let p = packet(&place(&mut engine(), o));
+        assert_eq!(
+            p["params"]["trigger"], sent,
+            "{kind:?} {sl:?} {tp:?} {plain:?}"
+        );
+    }
+}
+#[test]
 fn protective_ack_and_readback_must_match_trigger_price_and_basis() {
     for (field, value) in [
         ("trigger_price", json!(70000.)),

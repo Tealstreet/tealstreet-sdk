@@ -1315,11 +1315,19 @@ fn frame_fed_cancel_and_settings_use_the_engine_reporter_once() {
                 "{operation} {status:?}: {actions:?}"
             );
             assert!(actions.iter().any(|action| matches!(action, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 7, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))));
-            assert!(
-                !actions
-                    .iter()
-                    .any(|action| matches!(action, Action::Http(_)))
-            );
+            // Nothing is sent again; only the unknown setting is read back.
+            let next: Vec<_> = actions
+                .iter()
+                .filter_map(|action| match action {
+                    Action::Http(request) => Some(kind(request)),
+                    _ => None,
+                })
+                .collect();
+            let reads: &[&str] = match operation {
+                "leverage" => &["activeAssetData"],
+                _ => &[],
+            };
+            assert_eq!(next, reads, "{operation} {status:?}");
         }
     }
 }

@@ -160,6 +160,21 @@ fn a_tpsl_size_edit_sends_only_the_new_size() {
 
 /// A limit entry carrying both attached legs, from the open-orders census.
 fn attached(h: &mut Harness, filled: &str, state: &str) {
+    attached_level(h, filled, state, "level-1");
+}
+/// The same entry, whose one attached level BloFin names `level`.
+fn attached_level(h: &mut Harness, filled: &str, state: &str, level: &str) {
+    attached_levels(
+        h,
+        filled,
+        state,
+        &format!(
+            r#"[{{"attachTpslId":"{level}","clientTpslId":null,"size":null,"tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}}]"#
+        ),
+    );
+}
+/// The same entry listing `levels` as its `attachAlgoOrders`, its own leg fields empty.
+fn attached_levels(h: &mut Harness, filled: &str, state: &str, levels: &str) {
     h.open_private();
     h.modes();
     h.reply(
@@ -170,7 +185,7 @@ fn attached(h: &mut Harness, filled: &str, state: &str) {
         "balances",
         r#"{"code":"0","data":[{"currency":"USDT","balance":"1010","available":"1000","frozen":"10"}]}"#,
     );
-    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}}]}}"#));
+    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}","attachAlgoOrders":{levels}}}]}}"#));
     // The census pages on until an empty page.
     h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
     for path in ["orders-tpsl-pending", "orders-algo-pending"] {
@@ -186,7 +201,7 @@ fn an_attached_stop_on_an_open_limit_is_edited_in_place_and_read_back() {
     let r = h.take("amend-order");
     assert_eq!(
         body(&r),
-        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newSlTriggerPrice":"56000"})
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","attachAlgoOrders":[{"attachTpslId":"level-1","newSlTriggerPrice":"56000"}]})
     );
     assert!(!destructive(&h), "the entry is never cancelled");
     h.respond(
@@ -203,6 +218,348 @@ fn an_attached_stop_on_an_open_limit_is_edited_in_place_and_read_back() {
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
 }
 
+/// TEAL-1252: a page fed by a hosted server holds no level ids, so the order is read first.
+#[test]
+fn an_attached_stop_whose_level_is_unknown_is_read_and_then_edited() {
+    let mut h = Harness::new();
+    attached_level(&mut h, "0", "live", "");
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    assert!(!h.pending.iter().any(|r| r.url.contains("amend-order")));
+    let read = h.take("order-detail");
+    assert!(
+        read.url.ends_with("instId=BTC-USDT&orderId=12"),
+        "{}",
+        read.url
+    );
+    h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"55000","state":"live","attachAlgoOrders":[{"attachTpslId":"tp-9","clientTpslId":null,"size":"10","tpTriggerPrice":"65000","slTriggerPrice":""},{"attachTpslId":"sl-9","clientTpslId":null,"size":"10","tpTriggerPrice":"","slTriggerPrice":"55000"}]}}"#);
+    let r = h.take("amend-order");
+    assert_eq!(
+        body(&r),
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","attachAlgoOrders":[{"attachTpslId":"sl-9","newSlTriggerPrice":"56000"}]})
+    );
+    h.respond(
+        r,
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+}
+
+#[test]
+fn an_attached_stop_whose_level_cannot_be_named_is_not_edited() {
+    for (detail, why) in [
+        (
+            r#"{"code":"0","data":{"orderId":"12","state":"filled","attachAlgoOrders":[{"attachTpslId":"a","slTriggerPrice":"55000"}]}}"#,
+            "no longer waiting",
+        ),
+        (
+            r#"{"code":"0","data":{"orderId":"12","state":"live","attachAlgoOrders":[]}}"#,
+            "no single",
+        ),
+        (
+            r#"{"code":"0","data":{"orderId":"99","state":"live"}}"#,
+            "does not list",
+        ),
+        (
+            r#"{"code":"500","msg":"busy","data":null}"#,
+            "could not be read",
+        ),
+    ] {
+        let mut h = Harness::new();
+        attached_level(&mut h, "0", "live", "");
+        amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+        h.reply("order-detail", detail);
+        let error = failure(&h).expect(why);
+        assert!(error.message.contains(why), "{}", error.message);
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert!(!h.pending.iter().any(|r| r.url.contains("amend-order")));
+        assert!(!destructive(&h));
+    }
+}
+
+/// Both replies are live (TEAL-1252), and the stop read back unmoved after each.
+#[test]
+fn a_refused_attached_stop_edit_says_the_stop_is_unchanged() {
+    for (code, message, said) in [
+        (
+            "102136",
+            "Please update the app to the latest version.",
+            "is unchanged",
+        ),
+        (
+            "102067",
+            "Order modification failed as the order has been filled, triggered, canceled or does not exist.",
+            "already filled, triggered or canceled",
+        ),
+    ] {
+        let mut h = Harness::new();
+        attached(&mut h, "0", "live");
+        amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+        h.reply(
+            "amend-order",
+            &format!(r#"{{"code":"{code}","msg":"{message}"}}"#),
+        );
+        let error = failure(&h).expect("refused");
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Rejected),
+            "{code}"
+        );
+        assert!(error.message.contains(said), "{}", error.message);
+        assert!(!destructive(&h), "{code}");
+    }
+}
+
+/// BloFin may list an entry's TP and SL as separate levels: each leg, its type included, is read
+/// from its own level, and the level edit must read back each leg's type unchanged.
+const SPLIT_MARK_LEVELS: &str = r#"[{"attachTpslId":"tp-9","size":"10","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"index","slTriggerPrice":null},{"attachTpslId":"sl-9","size":"10","tpTriggerPrice":null,"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark"}]"#;
+
+#[test]
+fn an_attached_stop_on_its_own_level_is_edited_there_and_keeps_its_type() {
+    let mut h = Harness::new();
+    attached_levels(&mut h, "0", "live", SPLIT_MARK_LEVELS);
+    let stop =
+        h.e.store()
+            .orders()
+            .iter()
+            .find(|o| o.kind == OrderType::StopLoss)
+            .cloned();
+    assert_eq!(
+        stop.and_then(|o| o.extra).and_then(|e| e.sl_trigger_type),
+        Some(safe_cex_engine::model::StopTriggerType::MarkPrice),
+        "the stop's type is read from the level holding it"
+    );
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    let r = h.take("amend-order");
+    assert_eq!(
+        body(&r),
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","attachAlgoOrders":[{"attachTpslId":"sl-9","newSlTriggerPrice":"56000"}]})
+    );
+    h.respond(r, MOVE_ACK);
+    let moved = SPLIT_MARK_LEVELS.replace(r#""55000""#, r#""56000""#);
+    h.reply(
+        "order-detail",
+        &format!(r#"{{"code":"0","data":{{"orderId":"12","price":"60000","size":"10","state":"live","attachAlgoOrders":{moved}}}}}"#),
+    );
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+}
+
+#[test]
+fn an_attached_stop_edit_that_reads_back_on_another_trigger_type_is_unconfirmed() {
+    let mut h = Harness::new();
+    attached_levels(&mut h, "0", "live", SPLIT_MARK_LEVELS);
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply("amend-order", MOVE_ACK);
+    let last = SPLIT_MARK_LEVELS
+        .replace(r#""55000""#, r#""56000""#)
+        .replace(
+            r#""slTriggerPriceType":"mark""#,
+            r#""slTriggerPriceType":"last""#,
+        );
+    every_read(
+        &mut h,
+        "order-detail",
+        200,
+        &format!(
+            r#"{{"code":"0","data":{{"orderId":"12","price":"60000","size":"10","state":"live","attachAlgoOrders":{last}}}}}"#
+        ),
+    );
+    let error = failure(&h).expect("the stop follows another price");
+    assert!(
+        error.message.contains("slTriggerPriceType"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        h.requests
+            .iter()
+            .filter(|(_, url)| url.contains("amend-order"))
+            .count(),
+        1
+    );
+}
+
+/// A level read that never answers ends the edit with no edit sent.
+#[test]
+fn a_level_read_that_times_out_sends_no_edit() {
+    let mut h = Harness::new();
+    attached_level(&mut h, "0", "live", "");
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    let read = h.take("order-detail");
+    h.handle(
+        h.now,
+        Event::HttpFailed {
+            request: read.id,
+            error: "timed out",
+        },
+    );
+    h.collect();
+    let error = failure(&h).expect("the edit ends");
+    assert_ne!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Unknown),
+        "{error:?}"
+    );
+    assert!(
+        !h.requests
+            .iter()
+            .any(|(_, url)| url.contains("amend-order")),
+        "{:?}",
+        h.requests
+    );
+    assert!(!destructive(&h));
+}
+
+/// A level edit whose answer is lost may have moved the stop: Unknown, and never sent again.
+#[test]
+fn a_level_edit_that_times_out_is_unknown_and_never_resent() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    let r = h.take("amend-order");
+    h.handle(
+        h.now,
+        Event::HttpFailed {
+            request: r.id,
+            error: "timed out",
+        },
+    );
+    h.collect();
+    let error = failure(&h).expect("the edit ends");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    for _ in 0..3 {
+        let timers: Vec<_> = h
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .collect();
+        h.actions.clear();
+        for (timer, at) in timers {
+            h.handle(at.max(h.now), Event::TimerFired { timer });
+            h.collect();
+        }
+    }
+    assert_eq!(
+        h.requests
+            .iter()
+            .filter(|(_, url)| url.contains("amend-order"))
+            .count(),
+        1,
+        "{:?}",
+        h.requests
+    );
+    assert!(!destructive(&h));
+}
+
+/// 102067 is a refusal for an attached-level edit only; any other edit's 102067 proves nothing.
+#[test]
+fn a_limit_move_answered_102067_is_unknown() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"102067","msg":"Order modification failed as the order has been filled, triggered, canceled or does not exist."}"#,
+    );
+    let error = failure(&h).expect("ended");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(
+        h.requests
+            .iter()
+            .filter(|(_, url)| url.contains("amend-order"))
+            .count(),
+        1
+    );
+}
+
+/// BloFin puts every leg whose trigger type an `amend-tpsl` omits on `last`, and refuses a type
+/// for a leg the order lacks (live, TEAL-1252).
+#[test]
+fn a_tpsl_edit_restates_the_trigger_type_of_each_leg_it_has() {
+    let tpsl = |tp: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net",{tp},"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"}}]}}"#
+        )
+    };
+    let both = r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"mark""#;
+    let lone = r#""tpTriggerPrice":null,"tpOrderPrice":null,"tpTriggerPriceType":null"#;
+    for (legs, price, amount, sent) in [
+        (
+            both,
+            Some(56000.0),
+            None,
+            serde_json::json!({"instId":"BTC-USDT","tpslId":"500","newSlTriggerPrice":"56000","newTpTriggerPriceType":"mark","newSlTriggerPriceType":"mark"}),
+        ),
+        (
+            both,
+            None,
+            Some(3.0),
+            serde_json::json!({"instId":"BTC-USDT","tpslId":"500","newSize":"3","newTpTriggerPriceType":"mark","newSlTriggerPriceType":"mark"}),
+        ),
+        (
+            lone,
+            Some(56000.0),
+            None,
+            serde_json::json!({"instId":"BTC-USDT","tpslId":"500","newSlTriggerPrice":"56000","newSlTriggerPriceType":"mark"}),
+        ),
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        h.ws(&tpsl(legs));
+        amend(&mut h, OrderType::StopLoss, price, amount);
+        assert_eq!(body(&h.take("amend-tpsl")), sent);
+    }
+}
+
+#[test]
+fn a_tpsl_edit_that_reads_back_on_another_trigger_type_is_unconfirmed() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"}]}"#);
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
+    );
+    every_read(
+        &mut h,
+        "orders-tpsl-pending",
+        200,
+        r#"{"code":"0","data":[{"tpslId":"500","slTriggerPrice":"56000","slTriggerPriceType":"last","size":"4","state":"live"}]}"#,
+    );
+    let error = failure(&h).expect("the stop follows another price");
+    assert!(
+        error.message.contains("slTriggerPriceType"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn dropping_one_leg_restates_the_kept_legs_trigger_type() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"mark","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"}]}"#);
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["500__take_profit".into()],
+        }),
+    );
+    h.collect();
+    assert_eq!(
+        body(&h.take("amend-tpsl")),
+        serde_json::json!({"instId":"BTC-USDT","tpslId":"500","newTpTriggerPrice":"0","newSlTriggerPriceType":"mark"})
+    );
+}
+
 #[test]
 fn an_attached_edit_that_moved_the_entry_is_a_typed_error() {
     let mut h = Harness::new();
@@ -211,7 +568,7 @@ fn an_attached_edit_that_moved_the_entry_is_a_typed_error() {
     let r = h.take("amend-order");
     assert_eq!(
         body(&r),
-        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newTpTriggerPrice":"66000"})
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","attachAlgoOrders":[{"attachTpslId":"level-1","newTpTriggerPrice":"66000"}]})
     );
     h.respond(
         r,

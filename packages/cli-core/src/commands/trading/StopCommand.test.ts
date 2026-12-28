@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { StopCommand } from './StopCommand';
 import { setCliEnforcedRiskHost } from '../../order/enforcedRisk/host';
+import { MemoryPreprocessStore } from '../../preprocess/memoryStore';
 import type { CommandContext } from '../Command';
 import {
   OrderSide,
@@ -246,6 +247,74 @@ describe('StopCommand — `at` is optional', () => {
     const r = await cmd.execute(ctx(['stop', '49000', 'trigger', '49100'], ex));
     expect(r.success).toBe(true);
     expect(placed(ex)).toMatchObject({ price: 49_000, triggerPrice: 49_100 });
+  });
+});
+
+describe('StopCommand — a stop sell on a spot market', () => {
+  const spot = (name: string) => {
+    const exchange = makeExchange();
+    (exchange as { name: string }).name = name;
+    exchange.store!.markets = exchange.store!.markets!.map((market) => ({ ...market, isSpot: true }));
+    return exchange;
+  };
+
+  const refusal = (example: string, symbol = 'BTCUSDT') =>
+    `stop: ${symbol} is a spot market, so a stop sell needs a size, e.g. \`${example}\`; nothing was placed`;
+
+  it.each(['bybitspot', 'binancespot', 'kucoinspot', 'hyperliquidspot', 'hyperliquid'])(
+    'asks for a size on %s, and sends nothing',
+    async (name) => {
+      const ex = spot(name);
+      const r = await new StopCommand().execute(ctx(['stop', 'sell', 'at', '49000'], ex));
+      expect(r.success).toBe(false);
+      expect(r.error).toBe(refusal('stop sell $500 at 49000'));
+      expect(ex.placeOrder).not.toHaveBeenCalled();
+    },
+  );
+
+  // Copied as it stands, the example must be the order the trader asked for, on their market.
+  it.each([
+    ['stop 49000', 'stop sell $500 at 49000', 'BTCUSDT', OrderType.StopLoss],
+    ['stop sell at 1%', 'stop sell $500 at 1%', 'BTCUSDT', OrderType.TakeProfit],
+    [
+      'stop sell at 48900 trigger 49000',
+      'stop sell $500 at 48900 trigger 49000',
+      'BTCUSDT',
+      OrderType.StopLoss,
+    ],
+    ['stop sell at 2900 ETHUSDT', 'stop sell $500 at 2900 ETHUSDT', 'ETHUSDT', OrderType.StopLoss],
+  ])('suggests %s with a size', async (typed, example, symbol, type) => {
+    const ex = spot('bybitspot');
+    ex.store!.positions = [pos()];
+    const r = await new StopCommand().execute(ctx(typed.split(' '), ex));
+    expect(r.error).toBe(refusal(example, symbol));
+    expect(ex.placeOrder).not.toHaveBeenCalled();
+    expect((await new StopCommand().execute(ctx(example.split(' '), ex))).success).toBe(true);
+    expect(lastOrder(ex)).toMatchObject({ symbol, side: OrderSide.Sell, type });
+  });
+
+  it.each(['bybitspot', 'kucoinspot', 'hyperliquidspot'])('never sends a stop buy without a size on %s', async (name) => {
+    const ex = spot(name);
+    const run = async () => {
+      const r = await new StopCommand().execute(ctx(['stop', 'buy', 'at', '51000'], ex));
+      if (!r.success) throw new Error(r.error);
+    };
+    await expect(run()).rejects.toThrow(/does not support Full|is a spot market/);
+    expect(ex.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('still sends one with a size', async () => {
+    const ex = spot('bybitspot');
+    const r = await new StopCommand().execute(ctx(['stop', 'sell', '$500', 'at', '49000'], ex));
+    expect(r.success).toBe(true);
+    expect(lastOrder(ex)).toMatchObject({ side: OrderSide.Sell, type: OrderType.StopLoss });
+    expect(lastOrder(ex).amount).toBeGreaterThan(0);
+  });
+
+  it('still covers the whole position on a perp', async () => {
+    const ex = makeExchange([pos()]);
+    await new StopCommand().execute(ctx(['stop', 'sell', 'at', '49000'], ex));
+    expect(lastOrder(ex).amount).toBe(0);
   });
 });
 
@@ -505,6 +574,34 @@ describe('StopCommand — Phase 3: limit stops via `trigger <abs>`', () => {
     expect(order.triggerPrice).toBe(49000);
   });
 
+  it('sizes a limit stop with no typed size to the position it closes', async () => {
+    const ex = makeExchange([
+      pos({ id: 'l', side: PositionSide.Long, contracts: 1 }),
+      pos({ id: 's', side: PositionSide.Short, contracts: 0.5 }),
+    ]);
+    await cmd.execute(ctx(['stop', 'sell', 'at', '48900', 'trigger', '49000'], ex));
+    expect(lastOrder(ex)).toMatchObject({ side: OrderSide.Sell, amount: 1, price: 48_900, triggerPrice: 49_000 });
+    await cmd.execute(ctx(['stop', 'buy', 'at', '51100', 'trigger', '51000'], ex));
+    expect(lastOrder(ex)).toMatchObject({ side: OrderSide.Buy, amount: 0.5, price: 51_100, triggerPrice: 51_000 });
+    // one price is still a market stop over the whole position
+    await cmd.execute(ctx(['stop', 'sell', 'at', '49000', 'trigger', '49000'], ex));
+    expect(lastOrder(ex)).toMatchObject({ amount: 0, price: 49_000, triggerPrice: 49_000 });
+  });
+
+  it('keeps a market stop typed off the tick over the whole position', async () => {
+    const ex = makeExchange([pos({ side: PositionSide.Long, contracts: 1 })]);
+    await cmd.execute(ctx(['stop', 'at', '48999.1234'], ex));
+    expect(lastOrder(ex)).toMatchObject({ amount: 0, price: 48_999.12, triggerPrice: 48_999.12 });
+  });
+
+  it('refuses an unsized limit stop when the side it closes is not open', async () => {
+    const ex = makeExchange([pos({ side: PositionSide.Long })]);
+    const r = await cmd.execute(ctx(['stop', 'buy', 'at', '51100', 'trigger', '51000'], ex));
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/No open short/);
+    expect(ex.placeOrder).not.toHaveBeenCalled();
+  });
+
   it('hedge mode trigger stop on the long side', async () => {
     const ex = makeExchange([
       pos({ id: 'l', side: PositionSide.Long, contracts: 1 }),
@@ -608,11 +705,15 @@ describe('StopCommand — says what it placed (TEAL-1175)', () => {
     [['stop', '49000'], PositionSide.Long, 'Placing a stop order'],
     [['stop', '1%'], PositionSide.Long, 'Placing a take profit order, not a stop: 50500 is above the market'],
     [['stop', '49000'], PositionSide.Short, 'Placing a take profit order, not a stop: 49000 is at or below the market'],
-    [['stop', '48900', 'trigger', '49000'], PositionSide.Long, 'Placing a limit stop order'],
+    [
+      ['stop', '48900', 'trigger', '49000'],
+      PositionSide.Long,
+      'Placing a limit stop order. It covers the 1 you hold now. If you add to the position, set the stop again.',
+    ],
     [
       ['stop', '51000', 'trigger', '50900'],
       PositionSide.Long,
-      'Placing a limit take profit order, not a stop: 50900 is above the market',
+      'Placing a limit take profit order, not a stop: 50900 is above the market. It covers the 1 you hold now. If you add to the position, set the stop again.',
     ],
   ])('%j on a %s', async (args, side, message) => {
     const c = ctx(args, makeExchange([pos({ side })]));
@@ -638,5 +739,111 @@ describe('StopCommand — says what it placed (TEAL-1175)', () => {
       triggerPrice: 50_000,
     });
     expect(vi.mocked(c.adapter.printSuccess).mock.calls).toEqual([[message]]);
+  });
+});
+
+describe('StopCommand — spot markets (TEAL-1255)', () => {
+  const spot = (positions: Position[] = []) => {
+    const exchange = makeExchange(positions);
+    (exchange as { name: string }).name = 'binancespot';
+    exchange.store!.markets = exchange.store!.markets!.map((market) => ({ ...market, isSpot: true }));
+    return exchange;
+  };
+
+  it.each([
+    ['above the market', '51000', OrderType.StopLoss],
+    ['below the market', '49000', OrderType.TakeProfit],
+  ])('sends a sized stop buy %s as an ordinary buy', async (_where, price, type) => {
+    const ex = spot();
+    const r = await new StopCommand().execute(ctx(['stop', 'buy', '$500', 'at', price], ex));
+    expect(r.success).toBe(true);
+    expect(ex.placeOrder).toHaveBeenCalledTimes(1);
+    expect(lastOrder(ex)).toMatchObject({ side: OrderSide.Buy, type, reduceOnly: false });
+    expect(lastOrder(ex).amount).toBeGreaterThan(0);
+  });
+
+  it('refuses a stop buy with no size, and sends nothing', async () => {
+    const ex = spot([pos()]);
+    const r = await new StopCommand().execute(ctx(['stop', 'buy', 'at', '51000'], ex));
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/spot market.*no position for a stop buy to close.*nothing was placed/);
+    expect(ex.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('refuses the same buy when the side comes from a listed short', async () => {
+    const ex = spot([pos({ side: PositionSide.Short })]);
+    const r = await new StopCommand().execute(ctx(['stop', 'at', '51000'], ex));
+    expect(r.error).toMatch(/no position for a stop buy to close/);
+    expect(ex.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('keeps a stop sell reduce-only', async () => {
+    const ex = spot([pos()]);
+    const r = await new StopCommand().execute(ctx(['stop', 'sell', '$500', 'at', '49000'], ex));
+    expect(r.success).toBe(true);
+    expect(lastOrder(ex)).toMatchObject({ side: OrderSide.Sell, type: OrderType.StopLoss, reduceOnly: true });
+  });
+
+  it('holds a stop buy to the fatfinger limit, as any other buy', async () => {
+    const ex = spot();
+    const context = ctx(['stop', 'buy', '$500', 'at', '51000'], ex);
+    const store = new MemoryPreprocessStore();
+    store.setFatfinger('BTCUSDT', 0.001);
+    context.preprocessStore = store;
+    await expect(new StopCommand().execute(context)).rejects.toThrow(/fatfinger/);
+    expect(ex.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('holds a stop buy to the session budget, and charges it only once accepted', async () => {
+    const run = async (size: string, placeOrder = vi.fn().mockResolvedValue(['stop-1'])) => {
+      const ex = { ...spot(), placeOrder } as unknown as ExchangeLike;
+      const context = ctx(['stop', 'buy', size, 'at', '50000.01'], ex);
+      const store = new MemoryPreprocessStore();
+      store.setBudget(1_000);
+      context.preprocessStore = store;
+      const error = await new StopCommand().execute(context).then(
+        () => undefined,
+        (e: Error) => e.message,
+      );
+      return { error, placeOrder, spent: store.getBudgetSpent() };
+    };
+    const over = await run('$5000');
+    expect(over.error).toMatch(/budget: .*exceeds the \$1000\.00 cap/);
+    expect(over.placeOrder).not.toHaveBeenCalled();
+    expect(over.spent).toBe(0);
+
+    const placed = await run('$500');
+    expect(placed.error).toBeUndefined();
+    expect(placed.spent).toBeCloseTo(500, 1);
+
+    const rejected = await run('$500', vi.fn().mockRejectedValue(new Error('venue said no')));
+    expect(rejected.error).toMatch(/venue said no/);
+    expect(rejected.spent).toBe(0);
+  });
+
+  it('leaves a stop sell out of the budget', async () => {
+    const ex = spot([pos()]);
+    const context = ctx(['stop', 'sell', '$5000', 'at', '49000'], ex);
+    const store = new MemoryPreprocessStore();
+    store.setBudget(1_000);
+    context.preprocessStore = store;
+    expect((await new StopCommand().execute(context)).success).toBe(true);
+    expect(store.getBudgetSpent()).toBe(0);
+  });
+
+  it('refuses a stop buy while the account data is stale, but still sends a stop sell', async () => {
+    const ex = spot([pos()]);
+    ex.store!.socketHealth = { privateInitialized: true, privateHealthy: false } as never;
+    const buy = new StopCommand().execute(ctx(['stop', 'buy', '$500', 'at', '51000'], ex));
+    await expect(buy).rejects.toThrow(/degraded/);
+    expect(ex.placeOrder).not.toHaveBeenCalled();
+    const sell = await new StopCommand().execute(ctx(['stop', 'sell', '$500', 'at', '49000'], ex));
+    expect(sell.success).toBe(true);
+  });
+
+  it('leaves a perp stop buy reduce-only', async () => {
+    const ex = makeExchange([pos({ side: PositionSide.Short })]);
+    await new StopCommand().execute(ctx(['stop', 'buy', '$500', 'at', '51000'], ex));
+    expect(lastOrder(ex)).toMatchObject({ side: OrderSide.Buy, reduceOnly: true });
   });
 });

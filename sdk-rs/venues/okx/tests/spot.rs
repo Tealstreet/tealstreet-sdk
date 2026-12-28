@@ -774,6 +774,7 @@ fn cancel_all_on_a_stale_list_leaves_margin_orders_alone() {
 #[test]
 fn a_stream_gap_leaves_the_empty_positions_current() {
     let (mut engine, [private, _]) = streaming_account();
+    assert!(engine.store().positions_complete());
     engine.handle(
         6.0,
         Event::WsClosed {
@@ -784,6 +785,8 @@ fn a_stream_gap_leaves_the_empty_positions_current() {
     prepared(&mut engine, 6.0);
     assert!(engine.store().loaded().orders_stale, "the gap was noticed");
     assert!(engine.store().loaded().positions && !engine.store().loaded().positions_stale);
+    // Nor unproven: Spot never reads positions again, so nothing would prove them (TEAL-1252).
+    assert!(engine.store().positions_complete());
 }
 
 fn push_account(engine: &mut Engine<Okx>, socket: safe_cex_engine::SocketId, details: &str) {

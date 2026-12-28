@@ -7,6 +7,7 @@ use safe_cex_engine::coverage::{RowReports, SnapshotBuilder};
 use safe_cex_engine::credential_selection::{
     CredentialRole, CredentialUnavailable, PrimaryReason, SlotPolicy, Slots,
 };
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::execution::{
     Arithmetic, CumulativePrice, Cursor, ExecutionRounding, Rejection, Report,
 };
@@ -89,6 +90,22 @@ pub struct Source {
     /// Whether the TP and SL types were carried over a row that omitted them: a carried type
     /// is never read-back proof, as master stored none there (TEAL-755).
     pub carried: [bool; 2],
+    /// The attached TP and SL levels' native ids; empty where the source did not carry them.
+    pub levels: [String; 2],
+}
+impl Source {
+    /// Drops the leg of `kind` from a row that no longer has it.
+    pub(crate) fn clear_leg(&mut self, kind: OrderType) {
+        if kind == OrderType::TakeProfit {
+            (self.tp, self.tp_order_price) = (0.0, 0.0);
+            self.tp_type.clear();
+            self.carried[0] = false;
+        } else {
+            (self.sl, self.sl_order_price) = (0.0, 0.0);
+            self.sl_type.clear();
+            self.carried[1] = false;
+        }
+    }
 }
 // BloFin reports cumulative quantities/value, not individual execution IDs.
 // Keep early observations until the first complete REST census proves a prefix.
@@ -322,6 +339,14 @@ pub struct Leverage {
     positions_revision: u64,
 }
 pub enum Request {
+    /// How an order a cancel found gone ended (`Venue::read_gone_order`).
+    GoneOrder {
+        token: u64,
+        family: u8,
+        id: String,
+        /// The order asked about is a leg attached to `id`.
+        attached: bool,
+    },
     Margin {
         revision: u64,
     },
@@ -659,7 +684,7 @@ impl Blofin {
     /// One Background read per account leg, signed by the #2084 recipe; the
     /// native revision checks stay the join. A refused selection, admission or
     /// queue settles the leg through `account_failed` before any send.
-    fn private_read(
+    pub(crate) fn private_read(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         path: &str,
@@ -1052,14 +1077,14 @@ impl Blofin {
         };
         // A TP/SL leg's source is only its per-leg field: a TP/SL row's generic
         // `triggerPriceType` read "last" for a mark stop (live, 2026-12-18).
-        let attached = o.attach_algo_orders.first();
+        let attached = |sl| crate::wire::attached_leg(&o.attach_algo_orders, sl);
         let tp_trigger_type = Self::reported_trigger(
             &o.tp_trigger_price_type,
-            attached.map(|leg| leg.tp_trigger_price_type.as_ref()),
+            attached(false).map(|leg| leg.tp_trigger_price_type.as_ref()),
         );
         let sl_trigger_type = Self::reported_trigger(
             &o.sl_trigger_price_type,
-            attached.map(|leg| leg.sl_trigger_price_type.as_ref()),
+            attached(true).map(|leg| leg.sl_trigger_price_type.as_ref()),
         );
         let base = Order {
             id: o.order_id.to_string(),
@@ -1213,17 +1238,23 @@ impl Blofin {
         }
     }
     fn source(o: &OrderRow<'_>) -> Source {
-        let attached = o.attach_algo_orders.first();
-        let (tp, sl, tp_order_price, sl_order_price, tp_type, sl_type) =
-            attached.map_or((0.0, 0.0, 0.0, 0.0, "", ""), |a| {
-                (
-                    a.tp_trigger_price.0,
-                    a.sl_trigger_price.0,
-                    a.tp_order_price.0,
-                    a.sl_order_price.0,
-                    a.tp_trigger_price_type.as_ref(),
-                    a.sl_trigger_price_type.as_ref(),
-                )
+        let [(tp, tp_order_price, tp_type), (sl, sl_order_price, sl_type)] =
+            [false, true].map(|sl| {
+                crate::wire::attached_leg(&o.attach_algo_orders, sl).map_or((0.0, 0.0, ""), |a| {
+                    if sl {
+                        (
+                            a.sl_trigger_price.0,
+                            a.sl_order_price.0,
+                            a.sl_trigger_price_type.as_ref(),
+                        )
+                    } else {
+                        (
+                            a.tp_trigger_price.0,
+                            a.tp_order_price.0,
+                            a.tp_trigger_price_type.as_ref(),
+                        )
+                    }
+                })
             });
         Source {
             execution_baseline: (
@@ -1270,6 +1301,11 @@ impl Blofin {
                 sl_order_price
             },
             carried: [false; 2],
+            levels: [false, true].map(|sl| {
+                crate::wire::attached_level(&o.attach_algo_orders, sl)
+                    .unwrap_or_default()
+                    .to_owned()
+            }),
         }
     }
     fn map_position(&self, cx: &Cx<'_, Pending>, p: &PositionRow<'_>) -> Option<Position> {
@@ -1724,6 +1760,15 @@ impl Blofin {
         }
         self.account.auth_failures = 0;
         match request {
+            Request::GoneOrder {
+                token,
+                family,
+                id,
+                attached,
+            } => {
+                let end = crate::gone_order::order_end(response.body, family, &id, attached);
+                cx.gone_order_read(token, end);
+            }
             Request::Margin { revision } => {
                 if let Ok(Data { data: m }) =
                     serde_json::from_str::<Data<ModeRow<'_>>>(response.body)
@@ -1851,7 +1896,7 @@ impl Blofin {
                 if positions_revision == self.account.positions_revision {
                     self.account.position_skips.clear();
                     self.commit_positions(cx, positions.commit([], |p| p.id.clone()));
-                    cx.store.reconcile_positions(unlisted.is_empty());
+                    cx.store.reconcile_positions_except(true, &unlisted);
                     self.account
                         .fresh_positions
                         .committed(cx, 0, read, &unlisted);
@@ -2230,6 +2275,7 @@ impl Blofin {
                 self.account.fresh_positions.failed(cx, 0, read, &fresh);
                 self.read_fresh_positions_again(cx, read);
             }
+            Request::GoneOrder { token, .. } => return cx.gone_order_read(token, None),
             Request::Margin { .. } => self.setting_unsettled(cx, StartupRead::Margin),
             Request::Mode { .. } => self.setting_unsettled(cx, StartupRead::Mode),
         }
@@ -2331,6 +2377,19 @@ impl Blofin {
                         }
                         let mut source = Self::source(&row);
                         self.keep_omitted_sources(&mut orders, &mut source);
+                        // A frame sent before a leg's proven removal still shows it: the
+                        // ended row stays ended, and the kept leg does not name it (TEAL-868).
+                        for order in &orders {
+                            if !row.tpsl_id.is_empty()
+                                && order.status == OrderStatus::Open
+                                && cx.store.order(&order.id).is_some_and(|ended| {
+                                    ended.status == OrderStatus::Canceled
+                                        && near(order.price, ended.price)
+                                })
+                            {
+                                source.clear_leg(order.kind);
+                            }
+                        }
                         // A row sent before a proven edit keeps no price, size or source;
                         // only its fill progress, which never runs backwards, is taken.
                         if orders.iter().any(|order| {
@@ -2460,11 +2519,17 @@ impl Blofin {
                                             cancelled("")
                                         ))
                                     };
-                                    cx.order_rejected(
+                                    let reason = if refused.reduce_only {
+                                        CancelReason::ReduceOnly
+                                    } else {
+                                        CancelReason::of(&error)
+                                    };
+                                    cx.exchange_cancelled(
                                         &Order {
                                             id: placed_id.clone(),
                                             ..refused
                                         },
+                                        reason,
                                         &error.venue_message(row.state.as_ref()),
                                     );
                                 }
@@ -2984,6 +3049,7 @@ impl Request {
             Self::Positions { .. } => S::BALANCE.union(S::POSITIONS),
             Self::Orders { .. } => S::ORDERS,
             Self::Margin { .. } | Self::Mode { .. } => S::ACCOUNT,
+            Self::GoneOrder { .. } => S::NONE,
         }
     }
 }

@@ -132,7 +132,7 @@ fn result_ids(json: &str) -> Option<Vec<String>> {
 
 fn named_ids(command: &Command) -> &[String] {
     match command {
-        Command::CancelOrders { ids, .. } => ids,
+        Command::CancelOrders { ids, .. } | Command::CancelOrdersWithoutStop { ids, .. } => ids,
         Command::AmendOrder { id, .. } => std::slice::from_ref(id),
         _ => &[],
     }
@@ -151,7 +151,9 @@ pub(crate) fn resolve_client_ids(store: &Store, command: &mut Command) {
         }
     };
     match command {
-        Command::CancelOrders { ids, .. } => ids.iter_mut().for_each(resolve),
+        Command::CancelOrders { ids, .. } | Command::CancelOrdersWithoutStop { ids, .. } => {
+            ids.iter_mut().for_each(resolve);
+        }
         Command::CancelOrdersWithSymbols { orders, .. } => {
             orders
                 .iter_mut()

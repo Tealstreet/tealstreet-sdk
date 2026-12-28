@@ -37,6 +37,27 @@ const ticker: Ticker = {
   quoteVolume: 0,
 };
 
+it('a price seen again unchanged is for the engine alone: the store keeps its state and wakes nobody', () => {
+  const store = new FrameStore();
+  store.apply(
+    nativeFixture(
+      { tickers: [ticker] },
+      store.markets.map((row) => row.symbol),
+    ),
+  );
+  const { data, versions } = store;
+  const listener = vi.fn();
+  store.subscribe(listener);
+  // TICKER_REFERENCES (40): [symbol ref, pad, last/mark/index ages].
+  const { buffer } = observationFrame([0, 0, 0]);
+  new DataView(buffer).setUint16(16, 40, true);
+  store.apply(new Frame(buffer));
+  expect(store.data).toBe(data);
+  expect(store.versions).toEqual(versions);
+  expect(store.snapshotRequired).toBe(false);
+  expect(listener).not.toHaveBeenCalled();
+});
+
 it('observation-only packed frames keep independent source times through store serialization and worker objects', () => {
   const store = new FrameStore();
   store.apply(

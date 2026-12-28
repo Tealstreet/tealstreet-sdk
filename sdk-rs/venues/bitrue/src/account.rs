@@ -2057,8 +2057,8 @@ impl Bitrue {
                     );
                     // A rejected row cannot prove its position flat; keep the stored copy.
                     // An admitted stale snapshot updates rows but never proves absence.
-                    let complete =
-                        current && data.positions.rejected() == 0 && data.uncatalogued.is_empty();
+                    let mut missing = data.uncatalogued;
+                    missing.extend_from_slice(data.positions.unproven());
                     let positions = data
                         .positions
                         .commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
@@ -2087,7 +2087,7 @@ impl Bitrue {
                     cx.store.set_balance(balance);
                     cx.store.set_currency_balances(currencies);
                     cx.store.set_positions(positions);
-                    cx.store.reconcile_positions(complete);
+                    cx.store.reconcile_positions_except(current, &missing);
                     cx.store.set_hedged(false);
                     self.account.loaded = true;
                     self.account.settings_revision += 1;

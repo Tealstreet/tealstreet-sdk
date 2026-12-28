@@ -71,7 +71,9 @@ order's whole quantity and price). Aster documents that a modify failing
 PRICE_FILTER, PERCENT_PRICE or LOT_SIZE "will be rejected and the original order
 will remain", so a refusal reports `Your <symbol> order was not changed: <venue
 text>` and the order stays resting; a cancel-replace there lost the order to the
-mark-price band (Sentry TEALSTREET-NEXT-ENF). A modify answer whose status is
+mark-price band (Sentry TEALSTREET-NEXT-ENF). A modify that asks for the price and size the
+order already has, once rounded, is done when Aster answers `-2033` ("invalid order
+modification", undocumented); any other `-2033` is a refusal. A modify answer whose status is
 CANCELED/EXPIRED/REJECTED reports that the order ended instead of moving; an
 unreadable answer or a 408/5xx stays Unknown and is never resent. A V1 limit
 amend is refused `notSent` before any write: Aster retired the V1 order routes,
@@ -241,9 +243,14 @@ including those only their cancel reply linked, ending in "and N more". The casc
 Entries placed before this change and split entries (above the lot maximum)
 have no link and keep today's behaviour.
 
+**Already gone.** `-2011` "Unknown order" does not say whether the order filled, so a plain
+cancel ends as the order's own status says (`GET order`, weight 1; TEAL-1262, "A cancel that finds its order already gone" in `sdk-rs/README.md`). A linked
+entry's read-back above serves as that read.
+
 **Residual.** An unfilled linked entry whose store row carries no client ID,
 cancelled elsewhere first, answers `-2011` with no row to read the link from,
-so the command succeeds without naming its legs, as BingX's ruling 5 accepts.
+so a command whose entry proves cancelled succeeds without naming its legs, as BingX's
+ruling 5 accepts.
 Aster's order rows always carry `clientOrderId`, so this needs a row that lost
 it. Software outside this SDK that places a reduce-only conditional order on
 the opposite side with the exact linked leg ID would have that order cancelled;
@@ -315,3 +322,9 @@ they are outside this read; this SDK places none.
 
 The cover speaks only for markets the client carries: an order on any other market neither blocks
 it nor is claimed absent. A row naming no market leaves the read without one.
+
+## Hedge leg on order rows (TEAL-487)
+
+Hedge rows report `reduceOnly: false`, so every open-order and stream row carries Aster's own
+`positionSide` / `ps` as `Order.positionSide`: `LONG` or `SHORT` only, else unset. Contract and
+frame bits: `sdk-rs/venues/binance/README.md` "Hedge leg on order rows".

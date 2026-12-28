@@ -107,6 +107,15 @@ impl AlgoNotify {
         self.outbox.push(self.build(draft), epoch.as_deref());
     }
 
+    /// A fill re-derived from the venue's history (§10.4): no device showed it.
+    fn emit_replayed(&self, draft: Draft) {
+        let epoch = self.epoch(Some(Vec::new()));
+        let mut event = self.build(draft);
+        event.meta.replayed = true;
+        event.meta.client_present = None;
+        self.outbox.push(event, epoch.as_deref());
+    }
+
     /// The running jobs, as `epoch` lists them; unchanged lists send nothing.
     fn list(&self, jobs: Vec<EpochJob>) {
         if let Some(epoch) = self.epoch(Some(jobs.clone())) {
@@ -135,6 +144,11 @@ impl AlgoNotify {
             self.held.load(Ordering::Relaxed),
             self.now_ms(),
         )
+    }
+
+    /// Tells the hub which stops the account's resident places (TEAL-1248).
+    pub(crate) fn cover_teller(&self, owner: &str) -> crate::event_link::CoverTeller {
+        crate::event_link::CoverTeller::new(self.outbox.clone(), owner)
     }
 
     /// A resident's `risk.*` event (TEAL-984), in the same outbox and under the same
@@ -306,6 +320,7 @@ fn algo_name(algo: AlgoType) -> &'static str {
         AlgoType::Chase => "chase",
         AlgoType::Twap => "twap",
         AlgoType::Exec => "exec",
+        AlgoType::Grid => "grid",
     }
 }
 
@@ -351,6 +366,28 @@ impl Tap {
             client_stopped: RefCell::default(),
             rejected: RefCell::default(),
             chases: RefCell::default(),
+        }
+    }
+
+    /// §10.4: one replayed `fill` per execution the venue still serves for a
+    /// window an abnormal end lost, with the live fill's AGT-196 claim. A
+    /// restarted resident's ledger is new, so `placedHere` is usually false.
+    pub(crate) fn replay_fills(&self, fills: Vec<crate::event_link::replay::ReplayedFill>) {
+        if !self.delegated() {
+            return;
+        }
+        for fill in fills {
+            let placed_here = safe_cex_native::own_placements::lock(&self.placements)
+                .placed(&fill.symbol, &fill.order_id);
+            let fill_key =
+                crate::host_notify::fill_key(&self.notify.scope, &fill.symbol, &fill.order_id);
+            let mut draft = Draft::new(
+                fill.body(fill.symbol.clone(), fill_key, placed_here),
+                fill.natural_key(),
+                Source::Venue,
+            );
+            draft.occurred_at = Some(fill.occurred_at);
+            self.notify.emit_replayed(draft);
         }
     }
 
@@ -902,6 +939,10 @@ impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
     fn command(&self, command: Command) -> CommandFuture {
         let target = placement_target(&command);
         self.tap_rejection(target, self.port.command(command))
+    }
+    fn place(&self, command: Command) -> CommandFuture {
+        let target = placement_target(&command);
+        self.tap_rejection(target, self.port.place(command))
     }
     fn command_with_authority(
         &self,

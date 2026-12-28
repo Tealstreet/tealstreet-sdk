@@ -74,8 +74,11 @@ pub struct AccountState {
     pub terminal: HashMap<String, (f64, Order)>,
     canceled_ids: HashMap<String, f64>,
     native_order_times: HashMap<String, f64>,
-    balances: HashMap<String, (f64, f64)>,
     known_assets: HashSet<String>,
+    /// Each currency's PnL in the last full `/account` read.
+    read_pnl: HashMap<String, f64>,
+    /// The last position list had no row skipped, so the stored positions are all of them.
+    positions_clean: bool,
     currencies: HashMap<String, Balance>,
     mode: ModeLoad,
     mode_timer: Option<TimerId>,
@@ -215,6 +218,23 @@ struct RestAsset<'a> {
     asset: Cow<'a, str>,
     #[serde(default, borrow)]
     wallet_balance: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    available_balance: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    initial_margin: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    unrealized_profit: Option<Cow<'a, str>>,
+}
+impl RestAsset<'_> {
+    fn balance(&self) -> Option<Balance> {
+        let number = |text: &Option<Cow<'_, str>>| parse_decimal(text.as_deref()?);
+        Some(Balance {
+            total: number(&self.wallet_balance)?,
+            free: number(&self.available_balance)?,
+            used: number(&self.initial_margin)?,
+            upnl: number(&self.unrealized_profit)?,
+        })
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -311,8 +331,12 @@ fn reject_position(
         if stored { Level::Warn } else { Level::Error },
         format!("Aster skipped malformed position row {label}"),
     );
+    let missing = match cx.store.market(symbol) {
+        Some(_) => "",
+        None => symbol,
+    };
     for id in ids {
-        rows.reject(Some(id));
+        rows.reject_in(Some(id), missing);
     }
 }
 /// Logs a skipped position once per `key` until it maps again; polls would otherwise repeat it.
@@ -331,6 +355,13 @@ fn hedge_side(text: Option<&str>) -> Option<PositionSide> {
         Some("SHORT") => Some(PositionSide::Short),
         _ => None,
     }
+}
+/// The hedge leg a row names (TEAL-487): Aster never marks a hedge closer reduce-only.
+fn leg_extra(position_side: Option<PositionSide>) -> Option<OrderExtra> {
+    position_side.map(|side| OrderExtra {
+        position_side: Some(side),
+        ..OrderExtra::default()
+    })
 }
 fn status(text: &str) -> Option<OrderStatus> {
     Some(match text {
@@ -389,7 +420,7 @@ pub(crate) fn order_from_wire(row: &OrderRow<'_>) -> Option<Order> {
         trigger_type: trigger(kind, o.working_type.as_deref()),
         take_profit: None,
         stop_loss: None,
-        extra: None,
+        extra: leg_extra(hedge_side(row.position_side.as_deref())),
     })
 }
 pub(crate) fn venue_error(response: &Response<'_>) -> Option<(i64, String)> {
@@ -1163,12 +1194,14 @@ impl AsterDex {
                                 })
                                 .map(|a| a.asset.to_string()),
                         );
-                        cx.store.set_balance(Balance {
+                        let root = Balance {
                             total,
                             free,
                             used: initial + open,
                             upnl,
-                        });
+                        };
+                        cx.store.set_balance(root.clone());
+                        self.on_full_balance(cx, root, &r.assets);
                     }
                 }
                 if version != self.account.balance_version && self.account.balance_timer.is_none() {
@@ -1185,19 +1218,21 @@ impl AsterDex {
                 self.account.last_positions = cx.now;
                 if valid && version == self.account.position_version {
                     let rejected = rows.rejected() != 0;
+                    let missing = rows.unproven().to_vec();
+                    self.account.positions_clean = !rejected;
                     if !rejected {
                         self.account.skip_logged.clear();
                     }
                     // A skipped row cannot prove its leg flat; keep what the store knows.
                     let rows = rows.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     cx.store.set_positions(rows);
-                    cx.store.reconcile_positions(!rejected);
+                    cx.store.reconcile_positions_except(true, &missing);
                     for (symbol, setting) in settings {
                         cx.store.update_setting(&symbol, |s| *s = setting);
                     }
                     if rejected {
                         let error = VenueError::new("Aster positions: a row could not be mapped");
-                        self.account.fresh_positions.failed(cx, 0, read, &error);
+                        self.account.fresh_positions.unmapped(cx, 0, read, &error);
                     } else {
                         self.account.fresh_positions.committed(cx, 0, read, &[]);
                     }
@@ -1734,7 +1769,7 @@ impl AsterDex {
             trigger_type: trigger(kind, o.wt.as_deref()),
             take_profit: None,
             stop_loss: None,
-            extra: None,
+            extra: leg_extra(position_side),
         };
         #[derive(Deserialize)]
         struct ProtectionEvent {
@@ -1813,8 +1848,6 @@ impl AsterDex {
         }
         self.account.last_event = event.time;
         self.account.balance_version += 1;
-        let mut delta = 0.0;
-        let mut asset_deltas = HashMap::<String, f64>::new();
         let mut positions = cx.store.positions().to_vec();
         if !event.a.positions.is_empty() {
             self.account.position_version += 1;
@@ -1829,21 +1862,6 @@ impl AsterDex {
             };
             let id = position_id(&p.s, side, mode);
             let previous = positions.iter().find(|old| old.id == id).cloned();
-            let change =
-                num::parse(&p.up) - previous.as_ref().map_or(0.0, |old| old.unrealized_pnl);
-            let asset = self
-                .account
-                .currencies
-                .keys()
-                .find(|a| p.s.ends_with(a.as_str()))
-                .cloned()
-                .or_else(|| p.s.ends_with("USDT").then(|| "USDT".to_string()));
-            if let Some(asset) = asset {
-                *asset_deltas.entry(asset).or_default() += change;
-            }
-            if p.s.ends_with("USDT") {
-                delta += change;
-            }
             positions.retain(|old| {
                 if mode == PositionMode::Oneway {
                     old.symbol != p.s
@@ -1881,37 +1899,102 @@ impl AsterDex {
             }
         }
         cx.store.set_positions(positions);
-        let multi = event.a.balances.iter().any(|b| b.a != "USDT")
-            || self.account.balances.keys().any(|a| a != "USDT")
-            || self.account.known_assets.iter().any(|a| a != "USDT");
-        let mut root = cx.store.balance().clone();
-        for b in event.a.balances {
-            let total = num::parse(&b.wb);
-            let free = num::parse(&b.cw);
-            self.account.balances.insert(b.a.to_string(), (total, free));
-            let bucket = self.account.currencies.entry(b.a.to_string()).or_default();
-            bucket.total = total;
-            bucket.free = free;
-            bucket.used = total - free;
-            bucket.upnl += asset_deltas.get(b.a.as_ref()).copied().unwrap_or(0.0);
-            if b.a == "USDT" && !multi {
-                root.total = total;
-                root.free = free;
-                root.used = total - free;
-            }
-        }
-        // Only what changed: the first balance is the full read's, asked again below (TEAL-1133).
-        let unread = !cx.store.loaded().balance;
-        if !multi && !unread {
-            root.upnl += delta;
-            cx.store.set_balance(root);
-        }
-        self.commit_currencies(cx);
+        let wallets = event.a.balances.iter().map(|b| {
+            let (total, free) = (num::parse(&b.wb), num::parse(&b.cw));
+            (&*b.a, total, free, total - free)
+        });
+        let (multi, unread) = self.on_pushed_wallets(cx, wallets);
         if (multi || unread) && self.account.balance_timer.is_none() {
             self.account.balance_timer = Some(cx.set_timer(1_000.0));
         }
         if self.account.positions_timer.is_none() {
             self.account.positions_timer = Some(cx.set_timer(1_000.0));
+        }
+    }
+    /// Any collateral besides USDT: the account's total is then no one currency's.
+    fn multi_asset(&self) -> bool {
+        let pushed = self.account.currencies.keys();
+        pushed
+            .chain(&self.account.known_assets)
+            .any(|a| a != "USDT")
+    }
+    /// The whole PnL of the positions settled in `asset`: the stored ones when they are all of
+    /// them, else the last full read's.
+    fn asset_pnl(&self, cx: &Cx<'_, Pending>, asset: &str) -> f64 {
+        if !self.account.positions_clean {
+            return self.account.read_pnl.get(asset).copied().unwrap_or(0.0);
+        }
+        let settled = |symbol: &str| match cx.store.market(symbol) {
+            Some(market) => market.quote == asset,
+            None => symbol.ends_with(asset),
+        };
+        let positions = cx.store.positions().iter();
+        positions
+            .filter(|p| settled(&p.symbol))
+            .map(|p| p.unrealized_pnl)
+            .sum()
+    }
+    /// Applies pushed `(asset, total, free, used)` wallets, then every listed currency's PnL: a
+    /// push may move a position whose wallet it leaves out. Says whether the account holds other
+    /// collateral, and whether its balance is still unread; both need the full read.
+    fn on_pushed_wallets<'a>(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        wallets: impl Iterator<Item = (&'a str, f64, f64, f64)>,
+    ) -> (bool, bool) {
+        let mut usdt = None;
+        for (asset, total, free, used) in wallets {
+            let row = self.account.currencies.entry(asset.to_owned()).or_default();
+            (row.total, row.free, row.used) = (total, free, used);
+            if asset == "USDT" {
+                usdt = Some((total, free, used));
+            }
+        }
+        let assets: Vec<_> = self.account.currencies.keys().cloned().collect();
+        for asset in assets {
+            let upnl = self.asset_pnl(cx, &asset);
+            self.account.currencies.entry(asset).or_default().upnl = upnl;
+        }
+        let (multi, unread) = (self.multi_asset(), !cx.store.loaded().balance);
+        // Only what changed: the first balance is the full read's (TEAL-1133).
+        if !multi && !unread {
+            let mut root = cx.store.balance().clone();
+            if let Some((total, free, used)) = usdt {
+                (root.total, root.free, root.used) = (total, free, used);
+            }
+            root.upnl = self.asset_pnl(cx, "USDT");
+            cx.store.set_balance(root);
+        }
+        self.commit_currencies(cx);
+        (multi, unread)
+    }
+    /// A full read refreshes the currencies pushes have listed; it lists none itself.
+    fn on_full_balance(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        root: Balance,
+        assets: &[RestAsset<'_>],
+    ) {
+        self.account.read_pnl.clear();
+        for asset in assets {
+            let Some(balance) = asset.balance() else {
+                continue;
+            };
+            let name = asset.asset.to_string();
+            self.account.read_pnl.insert(name.clone(), balance.upnl);
+            if let Some(row) = self.account.currencies.get_mut(&name) {
+                *row = balance;
+            }
+        }
+        // A USDT-only account's row is the account's own balance.
+        if !self.multi_asset() {
+            self.account.read_pnl.insert("USDT".into(), root.upnl);
+            if let Some(row) = self.account.currencies.get_mut("USDT") {
+                *row = root;
+            }
+        }
+        if !self.account.currencies.is_empty() {
+            self.commit_currencies(cx);
         }
     }
     fn commit_currencies(&self, cx: &mut Cx<'_, Pending>) {
@@ -1940,34 +2023,11 @@ impl AsterDex {
             return;
         }
         self.account.balance_version += 1;
-        for b in event.balances {
-            let free = num::parse(&b.f);
-            let used = num::parse(&b.l);
-            let total = free + used;
-            self.account.balances.insert(b.a.to_string(), (total, free));
-            let bucket = self.account.currencies.entry(b.a.to_string()).or_default();
-            bucket.total = total;
-            bucket.free = free;
-            bucket.used = used;
-        }
-        self.commit_currencies(cx);
-        let multi = self
-            .account
-            .balances
-            .keys()
-            .chain(self.account.known_assets.iter())
-            .any(|a| a != "USDT");
-        let unread = !cx.store.loaded().balance;
-        if !multi
-            && !unread
-            && let Some((total, free)) = self.account.balances.get("USDT")
-        {
-            let mut balance = cx.store.balance().clone();
-            balance.total = *total;
-            balance.free = *free;
-            balance.used = total - free;
-            cx.store.set_balance(balance);
-        }
+        let wallets = event.balances.iter().map(|b| {
+            let (free, used) = (num::parse(&b.f), num::parse(&b.l));
+            (&*b.a, free + used, free, used)
+        });
+        let (multi, unread) = self.on_pushed_wallets(cx, wallets);
         if (multi || unread) && self.account.balance_timer.is_none() {
             self.account.balance_timer = Some(cx.set_timer(1000.0));
         }
