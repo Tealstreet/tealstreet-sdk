@@ -4,11 +4,13 @@
 //! answers may come in any order. A dropped socket fails its in-flight requests with
 //! a transport error (the engine retries them); the next request reopens it, after a
 //! jittered backoff when opening failed. Opens are capped per process, so a stalled
-//! edge or a mass reconnect cannot turn into an upgrade storm.
+//! edge or a mass reconnect cannot turn into an upgrade storm. A socket whose token is
+//! about to end signs in again in place (`how_sign_in`), and no request is sent twice for it.
 use crate::Events;
+use crate::how_sign_in::SignIn;
 use crate::routing::{
     ProxyTokenProvider, Socket, TunnelMessage, authenticate_how, decode_binary, http_response,
-    ping, report_response,
+    ping, report_response, send_token,
 };
 use crate::transport::{SendFailure, SendRefusal};
 use futures_util::{SinkExt, StreamExt};
@@ -123,6 +125,8 @@ struct Job {
     events: Events,
     done: oneshot::Sender<Result<(), SendFailure>>,
     guard: Option<crate::transport::IoGuard>,
+    /// The sign-in it was sent under (`SignIn::epoch`).
+    epoch: u64,
 }
 
 enum Command {
@@ -165,6 +169,7 @@ impl HowConnection {
             events,
             done,
             guard,
+            epoch: 0,
         };
         self.commands
             .send(Command::Send(job))
@@ -245,16 +250,16 @@ impl Route {
         Ok(url.into())
     }
 
-    async fn open(&self) -> Result<Socket, String> {
+    async fn open(&self) -> Result<(Socket, SignIn), String> {
         self.cap.acquire(&self.url).await;
         let url = self.dial_url()?;
         let opening = async {
             let mut socket = crate::transport::open_socket(&url, self.headers.clone()).await?;
-            authenticate_how(&mut socket, &self.tokens).await?;
-            Ok::<_, String>(socket)
+            let token = authenticate_how(&mut socket, &self.tokens).await?;
+            Ok::<_, String>((socket, SignIn::new(self.tokens.clone(), token)))
         };
         match tokio::time::timeout(OPEN_TIMEOUT, opening).await {
-            Ok(Ok(socket)) => Ok(socket),
+            Ok(Ok(opened)) => Ok(opened),
             Ok(Err(error)) => {
                 crate::transport::log_open_failure(&url, &error, None, None);
                 Err(error)
@@ -297,6 +302,8 @@ fn fail_all(in_flight: &mut HashMap<String, Job>, error: &str) {
 
 async fn run(route: Route, mut commands: mpsc::UnboundedReceiver<Command>) {
     let mut socket: Option<Socket> = None;
+    // The open socket's; it means nothing while there is none.
+    let mut sign_in = SignIn::new(route.tokens.clone(), None);
     let mut opened_at = Instant::now();
     let mut waiting: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
     let mut in_flight: HashMap<String, Job> = HashMap::new();
@@ -326,8 +333,9 @@ async fn run(route: Route, mut commands: mpsc::UnboundedReceiver<Command>) {
                 }
             };
             match opened {
-                Ok(opened) => {
+                Ok((opened, signed_in)) => {
                     socket = Some(opened);
+                    sign_in = signed_in;
                     opened_at = Instant::now();
                     for waiter in waiting.drain(..) {
                         let _ = waiter.send(Ok(()));
@@ -345,16 +353,17 @@ async fn run(route: Route, mut commands: mpsc::UnboundedReceiver<Command>) {
             continue;
         }
         tokio::select! {
-            command = commands.recv() => match command {
+            // What waits here goes out, in order, once the tunnel has answered a sign-in.
+            command = commands.recv(), if socket.is_none() || !sign_in.settling() => match command {
                 None => break,
                 Some(Command::Ready(waiter)) => {
-                    if socket.is_some() {
+                    if socket.is_some() && sign_in.signed_in() {
                         let _ = waiter.send(Ok(()));
                     } else {
                         waiting.push(waiter);
                     }
                 }
-                Some(Command::Send(job)) => {
+                Some(Command::Send(mut job)) => {
                     if job.done.is_closed() { continue; }
                     if !job.guard.as_ref().is_none_or(|guard| guard()) {
                         let _ = job.done.send(Err(SendFailure::NotSent(SendRefusal::AccountAuthority)));
@@ -364,6 +373,11 @@ async fn run(route: Route, mut commands: mpsc::UnboundedReceiver<Command>) {
                         let _ = job.done.send(Err(SendFailure::NotSent(SendRefusal::Tunnel)));
                         continue;
                     };
+                    if !sign_in.signed_in() {
+                        let _ = job.done.send(Err(SendFailure::NotSent(SendRefusal::TunnelSignIn)));
+                        continue;
+                    }
+                    job.epoch = sign_in.epoch;
                     let deadline = Instant::now() + WRITE_TIMEOUT;
                     let ready = std::future::poll_fn(|cx| open.poll_ready_unpin(cx));
                     let ready = tokio::time::timeout_at(deadline, ready).await;
@@ -397,6 +411,17 @@ async fn run(route: Route, mut commands: mpsc::UnboundedReceiver<Command>) {
                     }
                 }
             },
+            token = sign_in.next_token(), if socket.is_some() => {
+                if let Some(open) = socket.as_mut() {
+                    if send_token(open, &token).await.is_ok() {
+                        sign_in.sent(token);
+                    } else {
+                        socket = None;
+                        after_drop(opened_at, &mut failures, &mut next_open, route.base_backoff);
+                        fail_all(&mut in_flight, "HTTP tunnel closed");
+                    }
+                }
+            }
             frame = next_frame(&mut socket) => {
                 let message = match frame {
                     Some(Ok(Message::Text(text))) => serde_json::from_str::<TunnelMessage>(&text)
@@ -429,12 +454,26 @@ async fn run(route: Route, mut commands: mpsc::UnboundedReceiver<Command>) {
                             }
                             continue;
                         }
+                        if message.kind == "rpc.auth" {
+                            sign_in.answered(message.accepts_sign_in());
+                            if sign_in.signed_in() {
+                                for waiter in waiting.drain(..) {
+                                    let _ = waiter.send(Ok(()));
+                                }
+                            }
+                            continue;
+                        }
                         if message.kind != "rpc.http" {
                             continue;
                         }
                         let Some(job) = message.nonce.as_ref().and_then(|nonce| in_flight.remove(nonce)) else {
                             continue;
                         };
+                        if message.refused_for_sign_in() {
+                            sign_in.request_refused(job.epoch);
+                            let _ = job.done.send(Err(SendFailure::NotSent(SendRefusal::TunnelSignIn)));
+                            continue;
+                        }
                         let result = http_response(message, binary).map(|(status, headers, body)| {
                             report_response(job.request, status, headers, &body, &job.events);
                         }).map_err(SendFailure::Unconfirmed);
@@ -453,6 +492,11 @@ async fn run(route: Route, mut commands: mpsc::UnboundedReceiver<Command>) {
             _ = prune.tick() => {
                 // A request past its own deadline gave up; its answer, if any, goes nowhere.
                 in_flight.retain(|_, job| !job.done.is_closed());
+                waiting.retain(|waiter| !waiter.is_closed());
+                if sign_in.overdue() && in_flight.is_empty() && let Some(mut open) = socket.take() {
+                    let _ = tokio::time::timeout(WRITE_TIMEOUT, open.close(None)).await;
+                    after_drop(opened_at, &mut failures, &mut next_open, route.base_backoff);
+                }
             }
         }
     }
@@ -465,6 +509,7 @@ async fn run(route: Route, mut commands: mpsc::UnboundedReceiver<Command>) {
 mod tests {
     use super::*;
     use crate::HostEvent;
+    use crate::how_sign_in::RENEWAL_POLL;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
 
@@ -989,6 +1034,329 @@ mod tests {
         assert_eq!(answered, Ok(()));
         assert_eq!(http_body(&mut received, 1), "body native-1");
         assert_eq!(attempts.lock().unwrap().len(), opens.len() + 1);
+    }
+
+    /// A relay session as the real one runs it: it asks for a new token on `ask`, refuses
+    /// requests unforwarded once `ended`, and a token it refuses ends the session.
+    struct Relay {
+        url: String,
+        opened: Arc<AtomicUsize>,
+        /// What it was sent after opening, in order: `auth <token>` and `http <nonce>`.
+        seen: Arc<Mutex<Vec<String>>>,
+        ask: Arc<tokio::sync::Notify>,
+        ended: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    async fn say(socket: &mut ServerSocket, text: impl Into<String>) {
+        let text = Message::text(text.into());
+        let _ = tokio::time::timeout(WRITE_TIMEOUT, socket.send(text)).await;
+    }
+
+    async fn relay(refused: &'static [&'static str]) -> Relay {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let ask = Arc::new(tokio::sync::Notify::new());
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (log, asks, over) = (seen.clone(), ask.clone(), ended.clone());
+        let (url, opened) = tunnel(move |mut socket| {
+            let (log, asks, over) = (log.clone(), asks.clone(), over.clone());
+            async move {
+                let mut signed_in = true;
+                let mut held = Vec::new();
+                loop {
+                    let frame = tokio::select! {
+                        () = asks.notified() => {
+                            let ask = r#"{"type":"rpc.auth","error":"ExpiredSignature"}"#;
+                            say(&mut socket, ask).await;
+                            continue;
+                        }
+                        frame = socket.next() => frame,
+                    };
+                    let Some(Ok(Message::Text(text))) = frame else {
+                        return;
+                    };
+                    let packet: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if packet["type"] == "rpc.auth" {
+                        let token = packet["token"].as_str().unwrap().to_owned();
+                        signed_in = !refused.contains(&token.as_str());
+                        log.lock().unwrap().push(format!("auth {token}"));
+                        let reply = if signed_in {
+                            over.store(false, Ordering::SeqCst);
+                            r#"{"type":"rpc.auth","status":"success"}"#
+                        } else {
+                            r#"{"type":"rpc.auth","error":"InvalidSignature"}"#
+                        };
+                        say(&mut socket, reply).await;
+                        for reply in held.drain(..) {
+                            say(&mut socket, reply).await;
+                        }
+                        continue;
+                    }
+                    let nonce = packet["nonce"].as_str().unwrap().to_owned();
+                    log.lock().unwrap().push(format!("http {nonce}"));
+                    let reply = if signed_in && !over.load(Ordering::SeqCst) {
+                        answer(&nonce, &format!("body {nonce}"))
+                    } else {
+                        let error = "Unauthorized: Please authenticate first";
+                        serde_json::json!({"type": "rpc.http", "nonce": nonce,
+                            "error": error, "data": {"error": error}})
+                        .to_string()
+                    };
+                    // Slow: this one is answered only after the next sign-in.
+                    if packet["hold"] == true {
+                        held.push(reply);
+                    } else {
+                        say(&mut socket, reply).await;
+                    }
+                }
+            }
+        })
+        .await;
+        Relay {
+            url,
+            opened,
+            seen,
+            ask,
+            ended,
+        }
+    }
+
+    impl Relay {
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        async fn until_seen(&self, entry: &str) {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !self.seen().iter().any(|seen| seen == entry) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("never saw {entry}: {:?}", self.seen()));
+        }
+    }
+
+    /// An account's token as the server keeps it: replaced in place, an error once it ended.
+    #[derive(Clone)]
+    struct Current(Arc<Mutex<Result<String, String>>>);
+
+    impl Current {
+        fn new(token: &str) -> Self {
+            Self(Arc::new(Mutex::new(Ok(token.to_owned()))))
+        }
+
+        fn set(&self, token: Result<&str, &str>) {
+            *self.0.lock().unwrap() = token.map(str::to_owned).map_err(str::to_owned);
+        }
+
+        fn provider(&self) -> ProxyTokenProvider {
+            let current = self.0.clone();
+            Arc::new(move || {
+                let token = current.lock().unwrap().clone();
+                Box::pin(async move { token })
+            })
+        }
+    }
+
+    fn connect(pool: &HowPool, relay: &Relay, current: &Current) -> HowConnection {
+        pool.connection_with(
+            &relay.url,
+            vec![],
+            current.provider(),
+            Arc::new(OpenCap::new(10.0, 10.0)),
+            BASE_BACKOFF,
+        )
+    }
+
+    /// One request as the transport makes it: ready first, then sent once.
+    async fn ask_venue(connection: &HowConnection, id: u64, hold: bool) -> Result<(), SendFailure> {
+        let (events, _received) = mpsc::unbounded_channel();
+        tokio::time::timeout(Duration::from_secs(5), connection.ready())
+            .await
+            .expect("the route becomes ready")
+            .unwrap();
+        let packet = serde_json::json!({"type": "rpc.http",
+            "nonce": format!("native-{id}"), "hold": hold})
+        .to_string();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            connection.request(RequestId(id), packet, events, None),
+        )
+        .await
+        .expect("the request ends")
+    }
+
+    #[tokio::test]
+    async fn a_token_about_to_end_is_replaced_on_the_same_socket() {
+        let relay = relay(&[]).await;
+        let current = Current::new("old");
+        let pool = HowPool::default();
+        let connection = connect(&pool, &relay, &current);
+        assert_eq!(ask_venue(&connection, 1, false).await, Ok(()));
+        current.set(Ok("new"));
+        relay.ask.notify_one();
+        relay.until_seen("auth new").await;
+        assert_eq!(ask_venue(&connection, 2, false).await, Ok(()));
+        assert_eq!(relay.seen(), ["http native-1", "auth new", "http native-2"]);
+        assert_eq!(relay.opened.load(Ordering::SeqCst), 1, "the same socket");
+    }
+
+    #[tokio::test]
+    async fn the_old_token_serves_until_a_newer_one_arrives() {
+        let relay = relay(&[]).await;
+        let current = Current::new("old");
+        let pool = HowPool::default();
+        let connection = connect(&pool, &relay, &current);
+        connection.ready().await.unwrap();
+        relay.ask.notify_one();
+        tokio::time::sleep(RENEWAL_POLL * 2).await;
+        assert_eq!(ask_venue(&connection, 1, false).await, Ok(()));
+        assert_eq!(
+            relay.seen(),
+            ["http native-1"],
+            "the old token is not re-sent"
+        );
+
+        // It ends first: one request is refused unforwarded, then the rest wait.
+        relay.ended.store(true, Ordering::SeqCst);
+        current.set(Err("expired"));
+        assert_eq!(
+            ask_venue(&connection, 2, false).await,
+            Err(SendFailure::NotSent(SendRefusal::TunnelSignIn))
+        );
+        let waiting = tokio::spawn({
+            let connection = connection.clone();
+            async move { ask_venue(&connection, 3, false).await }
+        });
+        tokio::time::sleep(RENEWAL_POLL * 2).await;
+        assert!(!waiting.is_finished());
+        current.set(Ok("new"));
+        assert_eq!(waiting.await.unwrap(), Ok(()));
+        assert_eq!(
+            relay.seen(),
+            [
+                "http native-1",
+                "http native-2",
+                "auth new",
+                "http native-3"
+            ],
+            "each request once"
+        );
+        assert_eq!(relay.opened.load(Ordering::SeqCst), 1, "the same socket");
+    }
+
+    #[tokio::test]
+    async fn a_refused_new_token_leaves_the_old_one_serving_and_the_next_is_tried() {
+        let relay = relay(&["bad"]).await;
+        let current = Current::new("old");
+        let pool = HowPool::default();
+        let connection = connect(&pool, &relay, &current);
+        connection.ready().await.unwrap();
+        current.set(Ok("bad"));
+        relay.ask.notify_one();
+        relay.until_seen("auth old").await;
+        assert_eq!(ask_venue(&connection, 1, false).await, Ok(()));
+        tokio::time::sleep(RENEWAL_POLL * 2).await;
+        current.set(Ok("good"));
+        relay.until_seen("auth good").await;
+        assert_eq!(ask_venue(&connection, 2, false).await, Ok(()));
+        assert_eq!(
+            relay.seen(),
+            [
+                "auth bad",
+                "auth old",
+                "http native-1",
+                "auth good",
+                "http native-2"
+            ],
+            "a refused token is tried once"
+        );
+        assert_eq!(relay.opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_in_flight_keeps_its_answer_across_a_renewal() {
+        let relay = relay(&[]).await;
+        let current = Current::new("old");
+        let pool = HowPool::default();
+        let connection = connect(&pool, &relay, &current);
+        let in_flight = tokio::spawn({
+            let connection = connection.clone();
+            async move { ask_venue(&connection, 1, true).await }
+        });
+        relay.until_seen("http native-1").await;
+        current.set(Ok("new"));
+        relay.ask.notify_one();
+        assert_eq!(in_flight.await.unwrap(), Ok(()));
+        assert_eq!(relay.seen(), ["http native-1", "auth new"], "sent once");
+    }
+
+    /// The old session's refusal can come in after the new sign-in; it says nothing about it.
+    #[tokio::test]
+    async fn a_late_refusal_of_the_old_session_does_not_end_the_new_one() {
+        let relay = relay(&[]).await;
+        let current = Current::new("old");
+        let pool = HowPool::default();
+        let connection = connect(&pool, &relay, &current);
+        connection.ready().await.unwrap();
+        relay.ended.store(true, Ordering::SeqCst);
+        let refused = tokio::spawn({
+            let connection = connection.clone();
+            async move { ask_venue(&connection, 1, true).await }
+        });
+        relay.until_seen("http native-1").await;
+        current.set(Ok("new"));
+        relay.ask.notify_one();
+        assert_eq!(
+            refused.await.unwrap(),
+            Err(SendFailure::NotSent(SendRefusal::TunnelSignIn))
+        );
+        assert_eq!(ask_venue(&connection, 2, false).await, Ok(()));
+        assert_eq!(relay.seen(), ["http native-1", "auth new", "http native-2"]);
+    }
+
+    #[tokio::test]
+    async fn accounts_on_one_relay_each_renew_with_their_own_token() {
+        let relay = relay(&[]).await;
+        let (first, second) = (Current::new("first-1"), Current::new("second-1"));
+        let (one, two) = (HowPool::default(), HowPool::default());
+        let (a, b) = (
+            connect(&one, &relay, &first),
+            connect(&two, &relay, &second),
+        );
+        assert_eq!(ask_venue(&a, 1, false).await, Ok(()));
+        assert_eq!(ask_venue(&b, 2, false).await, Ok(()));
+        assert_eq!(relay.opened.load(Ordering::SeqCst), 2, "a socket each");
+        // Both sockets have served a request, so both are listening for this.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        relay.ask.notify_waiters();
+        first.set(Ok("first-2"));
+        relay.until_seen("auth first-2").await;
+        tokio::time::sleep(RENEWAL_POLL * 2).await;
+        assert_eq!(
+            relay.seen()[2..],
+            ["auth first-2"],
+            "the second waits for its own"
+        );
+        second.set(Ok("second-2"));
+        relay.until_seen("auth second-2").await;
+        assert_eq!(ask_venue(&a, 3, false).await, Ok(()));
+        assert_eq!(ask_venue(&b, 4, false).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_account_stops_looking_for_a_token() {
+        let relay = relay(&[]).await;
+        let current = Current::new("old");
+        let pool = HowPool::default();
+        let connection = connect(&pool, &relay, &current);
+        connection.ready().await.unwrap();
+        relay.ask.notify_one();
+        tokio::time::sleep(RENEWAL_POLL).await;
+        drop((connection, pool));
+        current.set(Ok("new"));
+        tokio::time::sleep(RENEWAL_POLL * 3).await;
+        assert!(relay.seen().is_empty(), "{:?}", relay.seen());
     }
 
     #[test]
