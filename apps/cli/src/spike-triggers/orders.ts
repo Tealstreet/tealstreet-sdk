@@ -3,7 +3,11 @@ import type { ExchangeName, Market, OrderSide, PlaceOrderOpts } from '@tealstree
 import type { SpikeAction } from '@tealstreet/script-api-core/src/order/spikeTriggers/engine';
 import type { SpikeOrders, SpikeSent } from '@tealstreet/script-api-core/src/order/spikeTriggers/execute';
 
-import { cliOrderAsSent, mayHaveTakenEffect } from '@tealstreet/cli-core/src/order/enforcedRisk/gate';
+import {
+  checkCliOrderAtSend,
+  cliOrderAsSent,
+  mayHaveTakenEffect,
+} from '@tealstreet/cli-core/src/order/enforcedRisk/gate';
 import { accountHealthRefusal, checkBudget, enforceFatfinger } from '@tealstreet/cli-core/src/order/openingGuards';
 import { prepareCliOrder, prepareRuleClose } from '@tealstreet/cli-core/src/order/prepareCliOrder';
 import { startCliChase } from '@tealstreet/cli-core/src/order/startCliChase';
@@ -51,7 +55,7 @@ export const createCliSpikeOrders = ({
     if (simulating()) throw notSent(new Error('Simulation is on, so nothing is sent'));
   };
 
-  /** The web's order path asks this at every send, so a rule armed under it is asked again as it fires. */
+  /** The web's order path asks this at every send. Asked before Auto SL's wait, and again as the order goes out. */
   const enforceCeiling = ({ symbol, amount, price }: PlaceOrderOpts) => {
     const ceiling = fatFingerCeiling();
     if (!(ceiling > 0)) return;
@@ -91,6 +95,15 @@ export const createCliSpikeOrders = ({
     } catch (error) {
       throw notSent(error);
     }
+    if (!opts.reduceOnly)
+      checkCliOrderAtSend(prepared, (sent) => {
+        refuseSimulated();
+        try {
+          enforceCeiling(sent);
+        } catch (error) {
+          throw notSent(error);
+        }
+      });
     if (!exchange.placeOrder) throw notSent(new Error('This exchange takes no orders here'));
     const ids = (await exchange.placeOrder(prepared)) ?? [];
     if (notional > 0) limits.addBudgetSpent(notional);

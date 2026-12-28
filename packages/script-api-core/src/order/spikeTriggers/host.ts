@@ -33,6 +33,16 @@ export type SpikeSettings = {
   readonly revision: number | null;
 };
 
+/** What a host knows of one firing beyond the server's record that it was claimed. */
+export type SpikeOutcome = {
+  readonly id: string;
+  readonly ruleId: string;
+  /** False until its first order is handed over, so a firing whose claim was never answered reads as unsent. */
+  readonly sent: boolean;
+  /** Its steps as sent, not confirmed and not sent, once it stopped partway. */
+  readonly stopped?: SpikeMessage;
+};
+
 export interface SpikeHostDeps {
   readonly engine: SpikeEngine;
   readonly createExecutor: (answer: SpikeAnswer) => SpikeExecutor;
@@ -47,6 +57,11 @@ export interface SpikeHostDeps {
   readonly readFirings: () => Promise<SpikeFirings | undefined>;
   readonly onFirings: (firings: SpikeFirings) => void;
   readonly onEvent: (event: SpikeEventStep) => void;
+  /** Keeps how far a firing got, before the step that takes it there. */
+  readonly noteOutcome: (
+    firing: Pick<SpikeOutcome, 'id' | 'ruleId'>,
+    change: Partial<Pick<SpikeOutcome, 'sent' | 'stopped'>>,
+  ) => void;
   /** Keeps what this page would leave behind if it closed now. */
   readonly saveUnfinished: (rows: readonly SpikeUnfinished[]) => void;
   /** Reports what an earlier page of this browser left behind; false while the account's orders are not read. */
@@ -92,6 +107,27 @@ const namingPositions = (step: SpikeEventStep): SpikeEventStep => ({
   },
 });
 
+const english = (param: SpikeMessageParam | undefined): string => {
+  if (typeof param !== 'object') return String(param ?? '');
+  if (!('parenthesized' in param)) return param.text;
+  const inner = english(param.parenthesized);
+  return inner ? ` (${inner})` : '';
+};
+/** The stop with the firing's steps as they were just before it: the engine's own stop only counts what was placed. */
+const namingSteps = (stopped: SpikeEventStep, before: SpikeMessage | null | undefined): SpikeEventStep => {
+  if (!before || !('unsent' in before.params)) return stopped;
+  const { sent, unconfirmed, unsent } = before.params;
+  const { reason } = stopped.message.params;
+  return {
+    ...stopped,
+    message: {
+      key: 'trade.spike-trigger-stopped-steps',
+      params: { reason: reason ?? '', sent, unconfirmed, unsent },
+      text: `Spike rule stopped${english(reason)}. Sent: ${english(sent)}. Not confirmed: ${english(unconfirmed)}. Not sent: ${english(unsent)}`,
+    },
+  };
+};
+
 /**
  * Runs one account's spike engine in this process: feeds it prices, the account and the settings, and carries out its
  * steps. It decides nothing itself: when a rule fires, what it sends and what the trader hears are all the engine's.
@@ -109,6 +145,7 @@ export const createSpikeHost = (deps: SpikeHostDeps) => {
   let firingsKnown = false;
   let leftBehindReported = false;
   let saved = '[]';
+  let unfinished: readonly SpikeUnfinished[] = [];
   const startedAt = deps.now();
   let standing = '';
   let watched = '';
@@ -129,14 +166,30 @@ export const createSpikeHost = (deps: SpikeHostDeps) => {
     const text = JSON.stringify(rows);
     if (text === saved) return;
     saved = text;
+    unfinished = rows;
     deps.saveUnfinished(rows);
   };
 
+  const report = (step: SpikeEventStep, before: readonly SpikeUnfinished[]) => {
+    const named = deps.positionsCurrent() ? step : namingPositions(step);
+    const event =
+      step.kind === 'stopped'
+        ? namingSteps(named, before.find((row) => row.firingId === step.firingId)?.message)
+        : named;
+    // the panel keeps saying it after the notice is gone
+    if (step.firingId && step.ruleId && (event !== named || step.kind === 'partlySent'))
+      deps.noteOutcome({ id: step.firingId, ruleId: step.ruleId }, { stopped: event.message });
+    deps.onEvent(event);
+  };
+
   const run = (steps: readonly SpikeStep[]) => {
+    const before = unfinished;
     // before anything is sent: the page may close at any point after
     if (steps.length > 0) keepUnfinished();
     for (const step of steps) {
-      if (step.step === 'event') deps.onEvent(deps.positionsCurrent() ? step : namingPositions(step));
+      if (step.step === 'record') deps.noteOutcome(step, {});
+      if (step.step === 'send') deps.noteOutcome({ id: step.firingId, ruleId: step.ruleId }, { sent: true });
+      if (step.step === 'event') report(step, before);
       else if (step.step === 'send') void executor.send(step);
       else if (step.step === 'cancel') void executor.cancel(step);
       else void recordFiring(step);
@@ -197,6 +250,8 @@ export const createSpikeHost = (deps: SpikeHostDeps) => {
     run(engine.setSettingsCurrent(current, settings.revision ?? 0, view(), now));
     if (!settings.current) deps.requestSettingsRead();
 
+    // last: a firing already claimed here may send its next step in the call that learns the lease went, as no other
+    // host continues it and nothing goes out twice
     const election = deps.election.read();
     if (election.standing !== standing || election.takeover) {
       standing = election.standing;

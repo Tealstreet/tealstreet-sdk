@@ -11,6 +11,7 @@ import { prepareCliOrder } from '../prepareCliOrder';
 import { cliTradeSpec } from './book';
 import {
   admitCliOpeningOrders,
+  checkCliOrderAtSend,
   asAutoStopSend,
   editTraderStop,
   EnforcedRiskRefusalError,
@@ -844,6 +845,26 @@ describe('an Auto SL opening is admitted at its send, after the tighten', () => 
     );
     expect(placeOrder).not.toHaveBeenCalled();
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
+  it('asks the caller’s last check of the admitted order, and gives the reservation back when it refuses', async () => {
+    autoStopHost(async ({ input }) => admitting(0.4)(input as never));
+    const placeOrder = vi.fn(async () => ['venue-1']);
+    const exchange = exchangeWith(placeOrder);
+    const late = prepareCliOrder(exchange, marketBuy(1));
+    const refusal = Object.assign(new Error('over the ceiling'), { outcome: 'notSent' });
+    checkCliOrderAtSend(late, (sent) => {
+      expect(sent.amount).toBe(0.4);
+      expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+      throw refusal;
+    });
+    await expect(exchange.placeOrder!(late)).rejects.toBe(refusal);
+    expect(placeOrder).not.toHaveBeenCalled();
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+
+    const fine = prepareCliOrder(exchange, marketBuy(1));
+    checkCliOrderAtSend(fine, () => undefined);
+    await expect(exchange.placeOrder!(fine)).resolves.toEqual(['venue-1']);
   });
 
   it('admits synchronously where Auto SL is not active for the side, and never defers a close', () => {

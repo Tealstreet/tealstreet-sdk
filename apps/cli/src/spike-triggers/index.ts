@@ -183,6 +183,8 @@ const runAccount = (
           claim: claimSpikeFiring,
           readFirings: readSpikeFirings,
           onFirings: () => undefined,
+          // each step is printed and audited as it happens
+          noteOutcome: () => undefined,
           onEvent: ({ kind, feed, firingId, message }) => {
             if (!feed) return;
             const { severity } = SPIKE_EVENT_WEIGHT[kind];

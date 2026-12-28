@@ -75,6 +75,7 @@ const setup = async (over: Partial<SpikeHostDeps> = {}) => {
     readFirings: vi.fn(async () => ({})),
     onFirings: vi.fn(),
     onEvent: vi.fn(),
+    noteOutcome: vi.fn(),
     saveUnfinished: vi.fn(),
     reportLeftBehind: vi.fn(() => true),
     watch: vi.fn(),
@@ -176,6 +177,80 @@ describe('a firing', () => {
     expect(executor.send).not.toHaveBeenCalled();
   });
 
+  it('is noted as unsent before its claim goes out, and as sent before its first order does', async () => {
+    const order: string[] = [];
+    const { host, engine, executor } = await setup({
+      claim: async () => {
+        order.push('claim');
+        return 'landed';
+      },
+      noteOutcome: ({ id, ruleId }, change) => void order.push(`${ruleId} ${id} ${JSON.stringify(change)}`),
+    });
+    executor.send.mockImplementation(async () => void order.push('send'));
+    engine.observe.mockReturnValueOnce([record]);
+    engine.recordResult.mockReturnValueOnce([send]);
+    host.onPrices([price(100)]);
+    await flush();
+    expect(order).toEqual(['r1 f1 {}', 'claim', 'r1 f1 {"sent":true}', 'send']);
+  });
+
+  it('says which steps went and which did not when a fill proof comes too late, and sends no later step', async () => {
+    const say = (text: string) => ({ key: `trade.${text}`, params: {}, text });
+    const { host, engine, executor, deps, answer } = await setup();
+    const params = { symbol: 'BTCUSDT', sent: say('nothing'), unconfirmed: say('buy 1'), unsent: say('sell 2') };
+    engine.unfinished.mockReturnValue([
+      { firingId: 'f1', claimed: true, message: { key: 'closed', params, text: 'closed' }, resting: [] },
+    ]);
+    engine.observe.mockReturnValueOnce([send]);
+    host.onPrices([price(100)]);
+    // the engine gave up waiting for the order's answer
+    engine.unfinished.mockReturnValue([]);
+    engine.tick.mockReturnValueOnce([
+      {
+        step: 'event',
+        kind: 'stopped',
+        feed: true,
+        ruleId: 'r1',
+        firingId: 'f1',
+        message: { key: 'k', params: { sent: 0, total: 2, reason: { parenthesized: say('late') } }, text: 'counts' },
+      },
+    ]);
+    vi.advanceTimersByTime(SPIKE_TICK_MAX_MS);
+    const message = {
+      key: 'trade.spike-trigger-stopped-steps',
+      params: {
+        reason: { parenthesized: say('late') },
+        sent: params.sent,
+        unconfirmed: params.unconfirmed,
+        unsent: params.unsent,
+      },
+      text: 'Spike rule stopped (late). Sent: nothing. Not confirmed: buy 1. Not sent: sell 2',
+    };
+    expect(deps.onEvent).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'stopped', message }));
+    expect(deps.noteOutcome).toHaveBeenLastCalledWith({ id: 'f1', ruleId: 'r1' }, { stopped: message });
+    answer(1, { kind: 'placed', orderIds: ['o1'], sent: 1, filled: 1 });
+    await flush();
+    expect(executor.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the engine’s own stop when no step was left', async () => {
+    const { host, engine, deps } = await setup();
+    const stopped = {
+      step: 'event',
+      kind: 'stopped',
+      feed: true,
+      ruleId: 'r1',
+      firingId: 'f1',
+      message: { key: 'k', params: {}, text: 't' },
+    };
+    engine.unfinished.mockReturnValue([{ firingId: 'f1', claimed: true, message: null, resting: [] }]);
+    host.onPrices([price(100)]);
+    engine.observe.mockReturnValueOnce([stopped]);
+    host.onPrices([price(100)]);
+    expect(deps.onEvent).toHaveBeenLastCalledWith(stopped);
+    expect(deps.noteOutcome).not.toHaveBeenCalled();
+  });
+
   it('reports what the engine says and returns each order outcome to it', async () => {
     const { host, engine, deps, answer } = await setup();
     const event = {
@@ -252,6 +327,25 @@ it('tells the engine its standing on a change, and ticks on a quiet account', as
   state.election = { standing: 'standby' as never, takeover: false };
   vi.advanceTimersByTime(SPIKE_TICK_MAX_MS);
   expect(engine.setStanding).toHaveBeenLastCalledWith('standby', false, expect.any(Number));
+});
+
+it('may finish a running firing’s next step in the call that learns the lease is lost, and sends nothing twice', async () => {
+  const { host, engine, executor, state, deps } = await setup();
+  engine.observe.mockReturnValueOnce([record]);
+  host.onPrices([price(100)]);
+  await flush();
+  engine.setStanding.mockClear();
+  state.election = { standing: 'standby' as never, takeover: false };
+  engine.setSettingsCurrent.mockReturnValueOnce([send]);
+  host.onSettingsChanged();
+  expect(executor.send).toHaveBeenCalledExactlyOnceWith(send);
+  expect(engine.setStanding).toHaveBeenCalledExactlyOnceWith('standby', false, expect.any(Number));
+  expect(executor.send.mock.invocationCallOrder[0]).toBeLessThan(engine.setStanding.mock.invocationCallOrder[0]);
+  vi.advanceTimersByTime(5 * SPIKE_TICK_MAX_MS);
+  host.onPrices([price(500)]);
+  await flush();
+  expect(executor.send).toHaveBeenCalledTimes(1);
+  expect(deps.claim).toHaveBeenCalledTimes(1);
 });
 
 it('cancels what it left working when it goes, then never acts again', async () => {

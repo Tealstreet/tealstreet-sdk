@@ -99,6 +99,7 @@ const factsOf = (name: string, symbol: string, exchange: ExchangeLike | null | u
     stopsRestingEntries: attachesStopOnResting(venue, false),
     stopStartsWhenWhole: stopStartsOnlyWhenWhole(venue),
     publishesLastTrade: publishesLastTrade(venue),
+    provesFills: exchange?.capabilities?.fillHistory !== false,
     autoStopOn: Boolean(
       exchange &&
       market &&

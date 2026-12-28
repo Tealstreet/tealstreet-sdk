@@ -90,6 +90,17 @@ describe('spike add', () => {
     expect(text).toContain(message);
   });
 
+  it('allows one action where the exchange cannot confirm fills', async () => {
+    Object.assign(exchange, { capabilities: { fillHistory: false } });
+    try {
+      expect((await run(`${ADD} then close 100%`)).text).toContain('only one action');
+      expect(server.saves).toBe(0);
+      expect((await run(ADD)).ok).toBe(true);
+    } finally {
+      Object.assign(exchange, { capabilities: undefined });
+    }
+  });
+
   it('stops at the most rules an account may have, and keeps rules it cannot read', async () => {
     const newer = { id: 'newer', futureField: true };
     server.rules = [newer];

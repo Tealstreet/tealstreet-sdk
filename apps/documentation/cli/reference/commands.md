@@ -1015,7 +1015,8 @@ spike add <symbol> move <300|1.5%> in <30s|5m> [up|down] [once|every <5m>]
 
 Sizes are in coins. Each action is sent as a market order; add `limit` for a
 limit at the trigger price (`limit 30s` cancels what is left after 30 seconds),
-or `chase` to chase the price, which cannot open a position.
+or `chase` to chase the price, which cannot open a position. An exchange that
+cannot confirm order fills allows one action per rule.
 
 ```bash
 spike add BTC move 1% in 30s down name dip do close 50%
