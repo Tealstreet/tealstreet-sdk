@@ -6,6 +6,7 @@ use safe_cex_engine::fresh_positions;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
+use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::store::MarketSetting;
 use safe_cex_engine::{
     Cx, ErrorKind, Fill, FillFinancials, Method, Response, TimerId, VenueError, json,
@@ -559,7 +560,8 @@ impl Hyperliquid {
         streamed: bool,
     ) {
         // Frame-fed: account state arrives as frames; only the builder approval
-        // a cancel-then-replace amend needs, and that amend's own reads, are read.
+        // a cancel-then-replace amend needs, that amend's own reads, and the settings of a
+        // coin whose change got no answer are read.
         if cx.frame_fed() {
             match &account_request {
                 Request::Builder { .. }
@@ -570,7 +572,8 @@ impl Hyperliquid {
                 | Request::AmendOpen { .. }
                 | Request::AmendFinal { .. }
                 | Request::CancelCheck { .. }
-                | Request::AmendMark { .. } => {}
+                | Request::AmendMark { .. }
+                | Request::Asset { .. } => {}
                 _ => return,
             }
         }
@@ -2309,6 +2312,9 @@ impl Hyperliquid {
                     && self.symbol(&row.coin) == Some(symbol.as_str())
                 {
                     self.apply_asset_setting(cx, &symbol, &row);
+                    // Frame-fed: the source's older rails must not come back over these.
+                    cx.hold_setting(SettingKey::Leverage(symbol.clone()));
+                    cx.hold_setting(SettingKey::MarginType(symbol));
                 } else {
                     self.account_failed(
                         cx,
@@ -2794,6 +2800,12 @@ impl Hyperliquid {
         );
     }
     pub(crate) fn refresh_uncertain_settings(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
+        if cx.frame_fed() {
+            if self.user().is_some() {
+                self.refresh_asset_setting(cx, symbol);
+            }
+            return;
+        }
         let dex = self.dex_of(cx, symbol).to_owned();
         self.account.state_dirty.insert(dex);
         if self.account.state_refresh_timer.is_none() {

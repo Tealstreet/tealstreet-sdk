@@ -41,6 +41,20 @@ order filled. The amend's cancel row is `notSent` (rejected, HL's text), never a
 applied cancel. A failed replacement says the original "was already closed (filled or
 cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
 
+**A sent leverage or margin change holds only the orders that could open its coin**
+(`trading/setting_slot.rs`, TEAL-1338). Once sent it leaves the queue's one active place and waits
+beside it. Other coins, closes, reduce-only orders, cancels, stops and targets go out at once; before,
+all of them waited up to 20 s for its answer. An order that may open or grow a position in the same
+coin, or an amend of one, waits for every change asked for before it. A confirmed change lets it go,
+and so does a proven refusal, since the old setting is then still in force. A change that ends Unknown
+(20 s, or a 5xx) ends it `NotSent`: nobody knows which setting it would have opened with. An order sent
+after that goes out. One change is out at a time, none is ever resent, and a late answer finds no job.
+HL takes leverage and margin mode in one action, so sending one needs the other known. After an Unknown
+change the engine reads the coin's settings back (`activeAssetData`), a frame-fed page too, which also
+asks its source. Until that read lands, an engine that reads its own account refuses the coin's next
+change. A page refuses only the other kind, however long it takes, because it may have no address to
+read with; setting the unknown one again ends that. A proven refusal leaves a page as it was before.
+
 **A plain cancel never reports "cancelled" for an order that filled** (`trading/cancel_check.rs`,
 TEAL-1262). For the same answer it reads each such order's final `orderStatus` (a fence read,
 bounded by `AMEND_READ_MS`, asked again while it still says open) before the command ends:

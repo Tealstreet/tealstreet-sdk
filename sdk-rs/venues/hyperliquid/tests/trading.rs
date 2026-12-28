@@ -1116,11 +1116,11 @@ fn queued_amend_reserves_source_and_rechecks_terminal_order_before_cancel() {
         open_order(&mut e, socket, 1900.0);
         e.handle(
             2000.0,
-            Event::Command(Command::SetLeverage {
+            Event::Command(Command::PlaceOrders {
                 command: 1,
-                symbol: "ETH-PERP".into(),
-                leverage: 5.0,
-                side: None,
+                orders: vec![opts(
+                    r#"{"symbol":"ETH-PERP","type":"limit","side":"buy","price":190,"amount":1}"#,
+                )],
             }),
         );
         let earlier = write(&mut e);
@@ -1159,7 +1159,7 @@ fn queued_amend_reserves_source_and_rechecks_terminal_order_before_cancel() {
             &mut e,
             &earlier,
             2004.0,
-            r#"{"status":"ok","response":{"type":"default"}}"#,
+            r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":77}}]}}}"#,
         );
         let actions = fire_timers(&mut e);
         if terminal_before_cancel {
@@ -1996,11 +1996,11 @@ fn schedule_control_shares_ordinary_write_queue_and_nonce_without_settings_mutat
     let (mut e, _) = ready("disabled");
     e.handle(
         2000.0,
-        Event::Command(Command::SetLeverage {
+        Event::Command(Command::PlaceOrders {
             command: 71,
-            symbol: "BTC-PERP".into(),
-            leverage: 5.0,
-            side: None,
+            orders: vec![opts(
+                r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+            )],
         }),
     );
     let first = write(&mut e);
@@ -2018,7 +2018,7 @@ fn schedule_control_shares_ordinary_write_queue_and_nonce_without_settings_mutat
         &mut e,
         &first,
         200,
-        r#"{"status":"ok","response":{"type":"default"}}"#,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":77}}]}}}"#,
     );
     let control = write(&mut e);
     let control_body = body(&control);
