@@ -16,10 +16,10 @@ import type { EnforcedRiskAccountPolicy } from '@tealstreet/script-api-core/src/
 import type { OpeningOrderSizing } from '@tealstreet/script-api-core/src/api/CoreApi.types';
 import type { HostOpeningAdmission } from '@tealstreet/script-api-core/src/adapter/HostBindings';
 
-import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
-import { enforceOpeningRisk } from '@tealstreet/script-api-core/src/order/enforcedRisk';
+import { enforceOpeningRisk, readEnforcedRiskBudget } from '@tealstreet/script-api-core/src/order/enforcedRisk';
 import {
   EnforcedRiskReservationError,
   reserveRestingEntries,
@@ -121,18 +121,27 @@ const plannedStopsOf = () => {
   return read?.status === 'known' ? read.plannedStops : {};
 };
 
-/** The market's minimum order size in native units, or 0 (web's `nativeMinimumOf`; MEXC publishes base coins). */
-const nativeMinimumOf = (market: Market, exchangeName: string): number => {
-  const min = market.limits?.amount?.min;
-  if (!positive(min)) return 0;
-  if (exchangeName !== 'mexc') return min;
-  return positive(market.contractSize) ? min / market.contractSize : 0;
-};
+/** The smallest order the venue takes, in order units, as its engine states it. */
+const nativeMinimumOf = (exchange: ExchangeLike, symbol: string): number =>
+  exchange.sliceMinimum?.(symbol, { reduceOnly: true })?.minimum ?? 0;
 
 interface ReadBook {
   readonly book: EnforcedRiskBook;
   readonly hedged: boolean;
 }
+
+/**
+ * Whether an outcome rests on a balance still to be read (web's `planOpening`): under a percentage max loss, everything
+ * but an order that only closes. A fixed max loss never waits.
+ */
+const waitsForBalance = (
+  book: EnforcedRiskBook,
+  policy: Extract<EnforcedRiskAccountPolicy, { kind: 'enforced' }>,
+  outcome: EnforcedRiskOutcome,
+): boolean =>
+  policy.maxLoss.kind === 'percentOfAdjustedBalance' &&
+  !Number.isFinite(book.adjustedBalance) &&
+  (!outcome.send || outcome.capped || outcome.sends.some((part) => !part.reduceOnly));
 
 /** A TWAP admitted at its gate that its manager does not show yet: its reservation stands in for it. */
 interface PendingAlgoStart {
@@ -225,6 +234,29 @@ const withOwnStop = (book: EnforcedRiskBook, side: OrderSide, own: number | unde
   };
 };
 
+/**
+ * The core reads a planned stop only while flat, so beside a position whose stops are all sized an order's own stop goes
+ * in as its attached one; the fold alone left it without a stop, and it was refused.
+ */
+const openingWithOwnStop = (book: EnforcedRiskBook, candidate: EnforcedRiskCandidate, own: number | undefined) => {
+  const folded = withOwnStop(book, candidate.side, own);
+  const outcome = enforceOpeningRisk(folded, candidate, 'cap');
+  const sentWithIt =
+    outcome.send && !outcome.capped && outcome.sends.every((part) => part.reduceOnly || part.bracketStop === own);
+  const atOnce = candidate.legs.every((leg) => leg.marketFilled && leg.trigger === undefined);
+  const attachable = atOnce || book.attachedStopOnResting === true;
+  const side = candidate.side === OrderSide.Buy ? PositionSide.Long : PositionSide.Short;
+  if (
+    own === undefined ||
+    sentWithIt ||
+    !attachable ||
+    readEnforcedRiskBudget(book, side)?.stopState !== 'sizedLadder'
+  )
+    return { decisionBook: folded, candidate, outcome };
+  const attached: EnforcedRiskCandidate = { ...candidate, attachedStop: own };
+  return { decisionBook: book, candidate: attached, outcome: enforceOpeningRisk(book, attached, 'cap') };
+};
+
 interface Sizing {
   readonly requested: number;
   readonly sent: number;
@@ -261,9 +293,9 @@ const sizingOf = (
   return { requested, sent, reason, currency, ...(maxLoss !== undefined ? { maxLoss } : {}) };
 };
 
-const assertAboveMinimum = (sizing: Sizing | undefined, market: Market, exchangeName: string): void => {
+const assertAboveMinimum = (sizing: Sizing | undefined, exchange: ExchangeLike, symbol: string): void => {
   if (!sizing || !(sizing.sent > 0)) return;
-  const minimum = nativeMinimumOf(market, exchangeName);
+  const minimum = nativeMinimumOf(exchange, symbol);
   if (sizing.sent < minimum * (1 - 1e-9))
     refuse(
       cliRiskMessages.belowMinimum(
@@ -329,10 +361,9 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   const { account, policy, host } = governed;
   const { book, hedged } = readBook(exchange, account, market, policy);
   const own = positive(order.stopLoss) ? order.stopLoss : undefined;
-  const decisionBook = withOwnStop(book, order.side, own);
   const leg = legOf(exchange, order);
-  const candidate: EnforcedRiskCandidate = { side: order.side, legs: [leg] };
-  const outcome = enforceOpeningRisk(decisionBook, candidate, 'cap');
+  const { decisionBook, candidate, outcome } = openingWithOwnStop(book, { side: order.side, legs: [leg] }, own);
+  if (waitsForBalance(book, policy, outcome)) return refuse(cliRiskMessages.accountNotLoaded());
   if (!outcome.send) return refuse(refusalText(outcome.message));
   // one order in, one order out: a flip the core would split into a close and a new order is refused, as on web
   if (outcome.sends.length !== 1) return refuse(cliRiskMessages.flipRefused());
@@ -344,7 +375,7 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
     stopLoss = part.bracketStop;
   }
   const sizing = sizingOf(decisionBook, candidate, outcome, outcome.sends);
-  assertAboveMinimum(sizing, market, exchange.name);
+  assertAboveMinimum(sizing, exchange, market.symbol);
 
   const sent: PlaceOrderOpts = {
     ...order,
@@ -580,6 +611,7 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
     );
   let decisionBook = algoBook;
   let outcome = enforceOpeningRisk(decisionBook, candidate, 'cap');
+  if (waitsForBalance(book, policy, outcome)) return refuse(cliRiskMessages.accountNotLoaded());
   if (!outcome.send) return refuseAlgo(outcome);
   // an algo that wholly closes a one-way position carries no risk and starts as it is
   const closing = outcome.sends.reduce((total, part) => total + (part.reduceOnly ? part.nativeSize : 0), 0);
@@ -595,7 +627,7 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
   const [part] = outcome.sends;
   if (typeof part.bracketStop === 'number') return refuse(cliRiskMessages.algoNeedsStop(input.kind));
   const sizing = sizingOf(decisionBook, candidate, outcome, outcome.sends);
-  assertAboveMinimum(sizing, market, exchange.name);
+  assertAboveMinimum(sizing, exchange, market.symbol);
   // a TWAP starts after the command returns; its reservation stands in for it until its manager shows it
   if (input.kind === 'TWAP') {
     const sendId = `cli-algo:${++sendSeq}`;

@@ -49,6 +49,10 @@ mod legacy {
             #[serde(default)]
             all: bool,
         },
+        #[cfg(feature = "command-builder-fee")]
+        SetBuilderFee {
+            bps: crate::builder_fee::BuilderFee,
+        },
         SubscribeOrderBook {
             symbol: String,
         },
@@ -313,6 +317,8 @@ mod legacy {
                         }
                     },
                 },
+                #[cfg(feature = "command-builder-fee")]
+                CommandIn::SetBuilderFee { bps } => Self::SetBuilderFee { fee: bps },
                 CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
                 CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
                 CommandIn::SubscribeCandles { symbol, interval } => {
@@ -764,6 +770,11 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("symbols", r#"["BTCUSDT"]"#),
             ("all", "true"),
         ],
+    ]);
+    #[cfg(feature = "command-builder-fee")]
+    all.extend([
+        vec![("op", r#""setBuilderFee""#), ("bps", "null")],
+        vec![("op", r#""setBuilderFee""#), ("bps", "1.5")],
     ]);
     #[cfg(feature = "command-options")]
     all.extend([

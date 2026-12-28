@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use safe_cex_crypto::signer::{LocalIdentity, LocalSetup, LocalSigner, Secret};
-use safe_cex_engine::{Engine, ReadCredentials};
+use safe_cex_engine::{Action, Command, Engine, Event, ReadCredentials, Response};
 use safe_cex_venue_bingx::{Bingx, Options as NativeOptions};
 #[derive(Clone, Default)]
 pub struct Options {
@@ -44,4 +44,36 @@ pub fn engine(options: Options) -> Engine<Bingx> {
     let mut engine = safe_cex_engine::test_support::seeded_engine(venue);
     engine.set_signer(Some(local)).unwrap();
     engine
+}
+
+/// Has an unstarted engine read a one-way account: an order below the market minimum
+/// reads the mode first and is then refused unsent.
+pub fn read_one_way(engine: &mut Engine<Bingx>, now: f64) {
+    let order = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0,"price":1}"#;
+    engine.handle(
+        now,
+        Event::Command(Command::PlaceOrders {
+            command: 9_999,
+            orders: vec![serde_json::from_str(order).unwrap()],
+        }),
+    );
+    let read = safe_cex_engine::test_support::prepared_actions(engine, now)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Http(request) if request.url.contains("/positionSide/dual") => Some(request.id),
+            _ => None,
+        })
+        .expect("position mode read");
+    engine.handle(
+        now,
+        Event::HttpResponse {
+            request: read,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: r#"{"code":0,"msg":"","data":{"dualSidePosition":"false"}}"#,
+            },
+        },
+    );
+    safe_cex_engine::test_support::prepared_actions(engine, now);
 }

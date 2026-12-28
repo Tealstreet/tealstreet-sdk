@@ -41,7 +41,10 @@ ws(0,{type:'update/market_stats',channel:'market_stats:all',market_stats:Object.
 ws(1,{type:'subscribed/account_all',channel:'account_all:42'});
 ws(1,{type:'subscribed/account_all_orders',channel:'account_all_orders:42'});
 ws(1,{type:'update/account_all_orders',channel:'account_all_orders:42',orders:{1:[row(7001)]}});
-command({op:'cancelOrders',ids:['7001']}); cancel(7001,7);open([],1);
+command({op:'cancelOrders',ids:['7001']}); cancel(7001,7);
+// Rust reports a cancel only once Lighter's rows show how the order ended (TEAL-1303).
+http('GET','/api/v1/accountOrders?account_index=42&client_order_indexes=7001',{code:200,orders:[row(7001,{status:'canceled'})]},undefined,{afterCommand:1,impl:'rust'});
+open([],1);
 command({op:'placeOrders',orders:[{symbol:'ETH',type:'limit',side:'buy',price:90,amount:0.25,timeInForce:'PostOnly'}]});write(14,orderInfo(9000,250,0,2),8);proven(2,1);
 command({op:'setLeverage',symbol:'ETH',leverage:5});setting(2000,0,9);http('GET','/api/v1/account?by=index&value=42',account(5,0),undefined,{afterCommand:3});
 command({op:'setMarginType',symbol:'ETH',isolated:true});setting(2000,1,10);http('GET','/api/v1/account?by=index&value=42',account(5,1),undefined,{afterCommand:4});

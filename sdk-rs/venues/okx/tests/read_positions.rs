@@ -317,7 +317,8 @@ fn a_read_a_newer_stream_frame_held_is_not_a_commit() {
 
 fn push(h: &mut H, private: SocketId, channel: &str, rows: &str) {
     let frame = format!(r#"{{"arg":{{"channel":"{channel}"}},"data":[{rows}]}}"#);
-    ws(&mut h.e, private, &frame);
+    let (socket, text) = (private, frame.as_str());
+    h.e.handle(h.now, Event::WsMessage { socket, text });
     h.pump();
 }
 
@@ -347,19 +348,28 @@ fn a_push_with_an_unreadable_row_has_the_list_read_again() {
     assert!(h.e.store().positions_complete());
 }
 
+/// #4738's merge with #4805 changed this test: a clean push during a read no longer ends a proof the
+/// list already had (`positions_complete.rs`), so it starts from an unproven list.
 #[test]
 fn a_list_a_push_overtook_is_read_again_until_it_is_complete() {
     const ACCOUNT: &str =
         r#"{"totalEq":"5000","details":[{"ccy":"USDT","eq":"5000","availEq":"5000"}]}"#;
-    for (channel, row) in [("account", ACCOUNT), ("positions", POSITION)] {
+    const UNREADABLE: &str = r#"{"instId":"BTC-USDT-SWAP","pos":"bad"}"#;
+    // A balance push says nothing about positions, so the read it overtook still proves the list.
+    for (channel, row, proven) in [("account", ACCOUNT, true), ("positions", POSITION, false)] {
         let (mut h, private) = streaming();
-        h.read(48);
-        push(&mut h, private, channel, row);
-        h.read_all(POSITION);
+        push(&mut h, private, "positions", UNREADABLE);
         assert!(!h.e.store().positions_complete(), "{channel}");
         h.advance(h.now + 500.0);
+        assert!(h.has(POSITIONS), "{channel}: the unproven list is read");
+        push(&mut h, private, channel, row);
         h.read_all(POSITION);
-        assert!(h.e.store().positions_complete(), "{channel}");
+        assert_eq!(h.e.store().positions_complete(), proven, "{channel}");
+        if !proven {
+            h.advance(h.now + 500.0);
+            h.read_all(POSITION);
+            assert!(h.e.store().positions_complete(), "{channel}");
+        }
     }
 }
 
