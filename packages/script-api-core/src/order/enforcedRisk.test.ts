@@ -8332,24 +8332,187 @@ describe('fail-closed inputs', () => {
     expect(decide(book, marketBuy(60_000, 0.001))).toMatchObject({ kind: 'refuse', reason: 'noStop' });
   });
 
-  it('an attached stop already through a market fill exits at the market, so its loss is the buffer and fees', () => {
-    // a market buy at 60,000 with a stop at 65,000: it fills at up to 60,030 and the stop fires at about 59,970
-    const decision = decide(enforcedRiskBook(), marketBuy(60_000, 900, { attachedStop: 65_000 }));
-    // 60 slippage + 0.0005 × (60,030 + 59,970) fees = 120 per BTC
-    expect(decision).toMatchObject({ kind: 'cap', availableSize: 0.833 });
-    const fits = decide(enforcedRiskBook(), marketBuy(60_000, 0.833, { attachedStop: 65_000 }));
-    expect(fits.kind === 'fits' && fits.committedLoss).toBeCloseTo(0.833 * 120, 4);
-    // the book prices its reservation the same way on the next read (round 13, review B N2)
+  it('a reserved entry whose stop is already through its fill exits at the market: its loss is the buffer and fees', () => {
+    // filled at up to 60,030, stopped at about 59,970: 60 slippage + 0.0005 × (60,030 + 59,970) fees = 120 per BTC
+    // (round 13, review B N2)
     const reserved = enforcedRiskBook({
       extraEntries: [{ side: OrderSide.Buy, price: 60_000, nativeSize: 0.833, marketFilled: true, stop: 65_000 }],
     });
     expect(readEnforcedRiskBudget(reserved, LONG)?.committedLoss).toBeCloseTo(0.833 * 120, 4);
   });
 
+  describe('an attached stop at or past the market on the wrong side (TEAL-1281)', () => {
+    describe.each([
+      [LONG, 'buy'],
+      [SHORT, 'sell'],
+    ] as const)('%s', (side) => {
+      const isLong = side === LONG;
+      // every price mirrored around the 60,000 market
+      const at = (price: number) => (isLong ? price : 120_000 - price);
+      const planned = (stop: number) => enforcedRiskBook({ plannedStops: isLong ? { long: stop } : { short: stop } });
+      const order = (leg: Partial<EnforcedRiskLeg>, attachedStop?: number): EnforcedRiskCandidate => ({
+        side: isLong ? OrderSide.Buy : OrderSide.Sell,
+        legs: [{ price: 60_000, nativeSize: 5, marketFilled: false, ...leg }],
+        ...(attachedStop === undefined ? {} : { attachedStop }),
+      });
+      const legs = {
+        market: { marketFilled: true },
+        restingLimit: { price: at(58_000) },
+        crossingLimit: { price: at(62_000) },
+      };
+
+      it.each([
+        ['market', 60_000],
+        ['market', 61_000],
+        ['market', 65_000],
+        ['restingLimit', 60_000],
+        ['restingLimit', 61_000],
+        ['crossingLimit', 60_000],
+        ['crossingLimit', 61_000],
+        ['crossingLimit', 63_000],
+      ] as const)('%s with a stop at %s is refused, as a planned stop there is', (kind, stop) => {
+        const attached = decide(enforcedRiskBook(), order(legs[kind], at(stop)));
+        const off = decide(planned(at(stop)), order(legs[kind]));
+        expect(off.kind).toBe('refuse');
+        expect(attached).toMatchObject({ kind: 'refuse', reason: 'ownStopWrongSide' });
+      });
+
+      it.each([
+        ['market', 59_000],
+        ['restingLimit', 57_000],
+        ['crossingLimit', 59_000],
+      ] as const)('%s with a valid stop at %s is sized as the planned stop sizes it', (kind, stop) => {
+        const attached = decide(enforcedRiskBook(), order(legs[kind], at(stop)));
+        expect(attached.kind).toBe('cap');
+        expect(attached).toEqual(decide(planned(at(stop)), order(legs[kind])));
+      });
+
+      it('refuses it on an open, fully stopped position too, and on any rung of a ladder', () => {
+        const open = enforcedRiskBook({
+          positions: [openPosition(side, 0.01, 60_000)],
+          orders: [stopOrder(side, at(59_000))],
+        });
+        expect(decide(open, order(legs.market, at(61_000)))).toMatchObject({
+          kind: 'refuse',
+          reason: 'ownStopWrongSide',
+        });
+        expect(decide(open, order(legs.market, at(59_500))).kind).toBe('cap');
+        const rungs = [58_000, 59_000].map((price) => ({ price: at(price), nativeSize: 0.01, marketFilled: false }));
+        const ladder = (attachedStop: number) => ({ ...order({}, attachedStop), legs: rungs });
+        expect(decide(enforcedRiskBook(), ladder(at(61_000))).kind).toBe('refuse');
+        expect(decide(enforcedRiskBook(), ladder(at(57_000))).kind).toBe('fits');
+      });
+
+      it.each([
+        // [trigger, limit, stop, the answer with the stop planned (Auto SL off)]
+        [65_000, undefined, 61_000, 'fits'],
+        [65_000, undefined, 60_000, 'fits'],
+        [65_000, undefined, 59_000, 'fits'],
+        [65_000, undefined, 65_000, 'noStop'],
+        [65_000, undefined, 66_000, 'noStop'],
+        // the nearer of the trigger and the limit to the stop
+        [65_000, 65_500, 64_900, 'fits'],
+        [65_000, 65_500, 65_200, 'noStop'],
+        [65_000, 64_000, 63_000, 'fits'],
+        [65_000, 64_000, 64_500, 'noStop'],
+        // the trigger is already past the market
+        [59_500, undefined, 60_000, 'noStop'],
+        [59_500, undefined, 61_000, 'noStop'],
+        [59_500, undefined, 59_000, 'fits'],
+      ] as const)('trigger %s, limit %s, stop %s: %s, with Auto SL on and off', (trigger, limit, stop, answer) => {
+        const entry = {
+          price: at(limit ?? trigger),
+          trigger: at(trigger),
+          marketFilled: limit === undefined,
+          nativeSize: 0.01,
+        };
+        const on = enforceOpeningRisk(enforcedRiskBook(), order(entry, at(stop)), 'cap');
+        const off = enforceOpeningRisk(planned(at(stop)), order(entry), 'cap');
+        expect(on.decision.kind === 'refuse' ? on.decision.reason : on.decision.kind).toBe(
+          answer === 'noStop' ? 'ownStopWrongSide' : answer,
+        );
+        if (answer === 'noStop') expect(off).toMatchObject({ send: false, decision: { kind: 'refuse', reason: answer } });
+        else expect(off).toEqual(on);
+        if (on.send) expect(on.sends[0].bracketStop).toBe(at(stop));
+      });
+
+      describe.each([
+        ['no position', []],
+        ['an open position fully stopped', [openPosition(side, 0.01, 60_000)], [stopOrder(side, at(57_500))]],
+      ] as const)('%s', (_name, positions, orders: readonly Order[] = []) => {
+        const held = enforcedRiskBook({ positions: [...positions], orders: [...orders] });
+        const leg = (price: number, extra: Partial<EnforcedRiskLeg> = {}) => ({ price: at(price), ...extra });
+        const trigger = (price: number, limit?: number) =>
+          leg(limit ?? price, { trigger: at(price), marketFilled: limit === undefined });
+
+        it.each([
+          ['a limit past its stop', leg(58_000), 59_000],
+          ['a limit at its stop', leg(58_000), 58_000],
+          ['a limit with its stop past the market', leg(58_000), 61_000],
+          ['a crossing limit', leg(62_000), 61_000],
+          ['a market order', leg(60_000, { marketFilled: true }), 61_000],
+          ['a market order with its stop at the market', leg(60_000, { marketFilled: true }), 60_000],
+          ['a stop entry', trigger(65_000), 65_500],
+          ['a stop limit past its stop', trigger(65_000, 59_000), 59_500],
+          ['a trigger already past the market', trigger(58_000), 59_000],
+        ] as const)('refuses %s', (_kind, entry, stop) => {
+          const decision = decide(held, order({ ...entry, nativeSize: 5 }, at(stop)));
+          expect(decision).toMatchObject({ kind: 'refuse', reason: 'ownStopWrongSide' });
+        });
+
+        it.each([
+          ['a limit', leg(58_000), 57_000],
+          ['a limit one tick before its stop', leg(58_000), 57_999.9],
+          ['a crossing limit', leg(62_000), 59_000],
+          ['a market order', leg(60_000, { marketFilled: true }), 59_000],
+          ['a stop entry', trigger(65_000), 61_000],
+        ] as const)('still sends %s with a valid stop', (_kind, entry, stop) => {
+          expect(decide(held, order({ ...entry, nativeSize: 0.001 }, at(stop))).kind).toBe('fits');
+        });
+      });
+
+      it('refuses a ladder with one rung past its stop, and leaves an add with no typed stop as it was', () => {
+        const legs = [59_500, 58_000].map((price) => ({ price: at(price), nativeSize: 0.01, marketFilled: false }));
+        const open = enforcedRiskBook({ positions: [openPosition(side, 0.01, 60_000)] });
+        const stopped = { ...open, orders: [stopOrder(side, at(57_000))] };
+        const ladder = (attachedStop: number) => ({ ...order({}, at(attachedStop)), legs });
+        expect(decide(stopped, ladder(59_000))).toMatchObject({ kind: 'refuse', reason: 'ownStopWrongSide' });
+        expect(decide(stopped, ladder(57_500)).kind).toBe('fits');
+        expect(decide(stopped, { ...order({}), legs }).kind).toBe('fits');
+        expect(decide(open, { ...order({}), legs })).toMatchObject({ kind: 'refuse', reason: 'noStop' });
+      });
+
+      it('names the venue, not the stop, where it cannot attach one to a trigger order', () => {
+        const entry = { price: at(65_000), marketFilled: true, trigger: at(65_000), nativeSize: 0.01 };
+        for (const stop of [61_000, 59_000]) {
+          const book = { ...planned(at(stop)), attachedStopOnResting: false };
+          expect(decide(book, order(entry))).toMatchObject({ kind: 'refuse', reason: 'restingNeedsStop' });
+        }
+      });
+
+      it('judges a trigger ahead of the market where its order fills', () => {
+        const entry = { price: at(65_000), marketFilled: true, trigger: at(65_000), nativeSize: 0.01 };
+        expect(decide(enforcedRiskBook(), order(entry, at(61_000))).kind).toBe('fits');
+        for (const stop of [65_000, 66_000])
+          expect(decide(enforcedRiskBook(), order(entry, at(stop)))).toMatchObject({ reason: 'ownStopWrongSide' });
+        const limited = { ...entry, marketFilled: false, price: at(64_000) };
+        expect(decide(enforcedRiskBook(), order(limited, at(63_000))).kind).toBe('fits');
+        expect(decide(enforcedRiskBook(), order(limited, at(64_500)))).toMatchObject({ reason: 'ownStopWrongSide' });
+      });
+
+      it('never holds back a reduce-only order, and no price stays no price', () => {
+        const wrong = order(legs.market, at(61_000));
+        expect(decide(enforcedRiskBook(), { ...wrong, reduceOnly: true }).kind).toBe('allow');
+        const unpriced = { ...enforcedRiskBook(), referencePrice: undefined };
+        expect(decide(unpriced, wrong)).toMatchObject({ kind: 'refuse', reason: 'noPrice' });
+      });
+    });
+  });
+
   it('a resting entry that fills only past its own attached stop refuses, as the book reads it once reserved', () => {
     // a 50,000 buy limit with a stop at 55,000 (a venue refuses such a stop): nothing is sure to close it
     const candidate = limitBuy(50_000, 1, { attachedStop: 55_000 });
-    expect(decide(enforcedRiskBook(), candidate)).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+    expect(decide(enforcedRiskBook(), candidate)).toMatchObject({ kind: 'refuse', reason: 'ownStopWrongSide' });
     const reserved = enforcedRiskBook({
       extraEntries: [{ side: OrderSide.Buy, price: 50_000, nativeSize: 1, marketFilled: false, stop: 55_000 }],
     });
@@ -16785,6 +16948,513 @@ describe('TEAL-695: independent venue worlds for newly modelled closer edits', (
       expect(worlds(after, [pending, bare], 'perOrder', false)).toBe(Infinity);
     });
   }
+});
+
+describe('TEAL-801: sends landing late, after price crossed their level', () => {
+  const MODES = ['perOrder', 'wholeStops', 'everyStop'] as const;
+  const DROPS = [false, 'brackets', 'all'] as const;
+  type LateWorld = {
+    isLong: boolean;
+    held: readonly VenueLot[];
+    stops: readonly VenueStop[];
+    /** Rows rest at the venue: price reaches them in the matching engine's order, never late. */
+    rows: readonly VenueEntry[];
+    /** Sends in flight: each lands at its own walk point or after any later event, then fills at its own terms. */
+    sends: readonly VenueEntry[];
+    /** Where a send may land: every stop and bracket price either book of a comparison holds. */
+    points: readonly number[];
+    lossLimit?: number;
+  };
+  /**
+   * The venue's worst loss where every send in flight may land late (TEAL-801). A late limit fills at its terms or
+   * better, so it is walked filling at its own price once the walk has passed any later stop or bracket, or every one
+   * of them; its own bracket attaches at the fill and fires at once where price already passed it (the rebound world,
+   * which bounds the marketable fill). Each send may still never fill, as in the in-time worlds.
+   */
+  const lateWorst = ({ isLong, held, stops, rows, sends, points, lossLimit }: LateWorld, late = true) => {
+    const after = (a: number, b: number) => (isLong ? a < b : a > b);
+    const prices = [...points, ...sends.map((send) => send.price)];
+    const beyond = isLong ? Math.min(...prices) - 1 : Math.max(...prices) + 1;
+    const landings = sends.map((send) => {
+      const own = send.at ?? send.price;
+      return late ? [own, ...new Set(points.filter((point) => after(point, own))), beyond] : [own];
+    });
+    let worst = -Infinity;
+    const settled = () => worst === Infinity || (lossLimit !== undefined && worst > lossLimit);
+    const choose = (i: number, chosen: VenueEntry[]): void => {
+      if (settled()) return;
+      if (i < sends.length) {
+        for (const at of landings[i]) choose(i + 1, [...chosen, { ...sends[i], at }]);
+        return;
+      }
+      for (const mode of MODES)
+        for (const dropOnFlat of DROPS) {
+          if (settled()) return;
+          const entries = [...rows, ...chosen];
+          worst = Math.max(
+            worst,
+            walkVenue({
+              isLong,
+              fee: 0,
+              buffer: 0,
+              held,
+              stops,
+              entries,
+              mode,
+              dropOnFlat,
+              partial: 0.5,
+              cancellable: true,
+              lossOnly: true,
+              lossLimit,
+            }).loss,
+          );
+        }
+    };
+    choose(0, []);
+    return worst;
+  };
+
+  const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 0.5, price: 0.5 } };
+
+  for (const side of [LONG, SHORT]) {
+    const isLong = side === LONG;
+    const at = (price: number) => (isLong ? price : 200 - price);
+    const entrySide = isLong ? OrderSide.Buy : OrderSide.Sell;
+    const venueStop = (price: number, size: number | 'whole'): VenueStop => ({
+      price: at(price),
+      exit: at(price),
+      size,
+    });
+    const held = [{ id: 'held', size: 1, price: 100 }];
+    const book = () =>
+      enforcedRiskBook({
+        market,
+        bufferBps: 0,
+        referencePrice: 100,
+        maxLoss: { kind: 'amount', value: 30 },
+        positions: [openPosition(side, 1, 100, market)],
+        orders: [stopOrder(side, at(90), 0, { id: 'stop' })],
+      });
+
+    it(`${side}: a stopless send landing after the stop that covered it fired is stranded; its own stop bounds it`, () => {
+      // long 1 @ 100, whole stop at 90, a buy for 1 at 95 in flight: in time the stop closes both (15)
+      const world = (bracket?: number): LateWorld => ({
+        isLong,
+        held,
+        stops: [venueStop(90, 'whole')],
+        rows: [],
+        sends: [{ id: 'send', size: 1, price: at(95), ...(bracket === undefined ? {} : { bracket: at(bracket) }) }],
+        points: [at(90)],
+      });
+      expect(lateWorst(world(), false)).toBe(15);
+      expect(lateWorst(world())).toBe(Infinity);
+      // its bracket attaches at the fill, so it loses no more late than in time (35 replacing every stop)
+      expect(lateWorst(world(80), false)).toBe(35);
+      expect(lateWorst(world(80))).toBe(35);
+    });
+
+    it(`${side}: the gate sends every resting opening with its own stop, so no landing strands it`, () => {
+      const resting = { side: entrySide, legs: [{ price: at(95), nativeSize: 1, marketFilled: false }] };
+      expect(enforceOpeningRisk(book(), resting, 'refuse')).toMatchObject({
+        send: true,
+        sends: [{ nativeSize: 1, bracketStop: at(90) }],
+      });
+      // where the host cannot attach one, the resting opening is refused rather than sent stopless
+      expect(decideEnforcedRisk({ ...book(), attachedStopOnResting: false }, resting)).toMatchObject({
+        kind: 'refuse',
+        reason: 'restingNeedsStop',
+      });
+      const world: LateWorld = {
+        isLong,
+        held,
+        stops: [venueStop(90, 'whole')],
+        rows: [],
+        sends: [{ id: 'send', size: 1, price: at(95), bracket: at(90) }],
+        points: [at(90)],
+      };
+      expect(lateWorst(world, false)).toBe(15);
+      expect(lateWorst(world)).toBe(15);
+    });
+
+    it(`${side}: a stopless market send riding the position's stops relies on landing before they fire`, () => {
+      // the documented at-once premise: the gate admits it with no stop, part of the position before anything fires
+      const add = { side: entrySide, legs: [{ price: 100, nativeSize: 1, marketFilled: true }] };
+      expect(enforceOpeningRisk(book(), add, 'refuse')).toMatchObject({
+        send: true,
+        sends: [{ nativeSize: 1, bracketStop: null }],
+      });
+      const world = (bracket?: number): LateWorld => ({
+        isLong,
+        held,
+        stops: [venueStop(90, 'whole')],
+        rows: [],
+        sends: [
+          { id: 'add', size: 1, price: 100, at: 100, ...(bracket === undefined ? {} : { bracket: at(bracket) }) },
+        ],
+        points: [at(90)],
+      });
+      expect(lateWorst(world(), false)).toBe(20);
+      // landing after the stop fired, it holds the position with nothing to close it: a premise, not a listed world
+      expect(lateWorst(world())).toBe(Infinity);
+      // sent with its own stop, it is bounded wherever it lands
+      expect(decideEnforcedRisk(book(), { ...add, attachedStop: at(90) }).kind).toBe('fits');
+      expect(lateWorst(world(90))).toBe(20);
+    });
+  }
+
+  for (const side of [LONG, SHORT]) {
+    const isLong = side === LONG;
+    const at = (price: number) => (isLong ? price : 200 - price);
+    it(`${side}: TEAL-695's crossing beside an immediate stop and an at-once fill holds late where the fill has a stop`, () => {
+      // the TEAL-695 book: a whole stop past the market, the edited whole stop 90 -> 96 across a bracketed row at 95,
+      // and a market fill for 0.5 in flight
+      const crossing = (riderStop: number | null) => {
+        const book = enforcedRiskBook({
+          market,
+          bufferBps: 0,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 20 },
+          positions: [openPosition(side, 1, 100, market)],
+          orders: [
+            stopOrder(side, at(101), 0, { id: 'immediate' }),
+            stopOrder(side, at(90), 0, { id: 'edit' }),
+            limitEntry(side, at(95), 0.5, { id: 'entry', stopLoss: at(80) }),
+          ],
+          extraEntries: [
+            {
+              side: isLong ? OrderSide.Buy : OrderSide.Sell,
+              price: 100,
+              nativeSize: 0.5,
+              marketFilled: true,
+              stop: riderStop,
+            },
+          ],
+        });
+        return { ...book, bracketStopOf: () => at(80) };
+      };
+      const world = (edit: number, riderStop: number | null): LateWorld => ({
+        isLong,
+        held: [{ id: 'held', size: 1, price: 100 }],
+        stops: [
+          { price: at(100), exit: at(100), size: 'whole' },
+          { price: at(edit), exit: at(edit), size: 'whole' },
+        ],
+        rows: [{ id: 'entry', size: 0.5, price: at(95), bracket: at(80) }],
+        sends: [{ id: 'rider', size: 0.5, price: 100, at: 100, ...(riderStop === null ? {} : { bracket: riderStop }) }],
+        points: [at(90), at(96), at(80)],
+      });
+      const edit = { orderId: 'edit', fromPrice: at(90), toPrice: at(96), reduceOnly: true };
+      // stopless, as the gate sends a market rider: the edit is admitted on the at-once premise, and a late landing
+      // strands the rider before the edit as after it, so the edit raises no late worst case
+      expect(decideStopEdit(crossing(null), side, edit, 'refuse').kind).toBe('allow');
+      expect(lateWorst(world(90, null))).toBe(Infinity);
+      expect(lateWorst(world(96, null))).toBe(Infinity);
+      // with its own stop, every late landing stays within the larger of the max loss and the worst before
+      expect(decideStopEdit(crossing(at(80)), side, edit, 'refuse').kind).toBe('allow');
+      const before = lateWorst(world(90, at(80)));
+      expect(Number.isFinite(before)).toBe(true);
+      expect(lateWorst(world(96, at(80)))).toBeLessThanOrEqual(Math.max(20, before));
+    });
+  }
+
+  // Landing fixtures from #4396, replayed on this oracle: long 1 @ 100, whole stop 70 -> 85, a send for 0.5 in flight.
+  for (const side of [LONG, SHORT]) {
+    const isLong = side === LONG;
+    const at = (price: number) => (isLong ? price : 200 - price);
+    for (const { name, price, marketFilled, own, fallback, losses } of [
+      // losses are [before, after] the edit, landing in time, between the two triggers, and past both
+      { name: 'limit', price: 90, marketFilled: false, losses: [[40, 17.5], [40, Infinity], [Infinity, Infinity]] },
+      { name: 'limit', price: 90, marketFilled: false, fallback: 20, losses: [[40, 17.5], [40, 50], [65, 50]] },
+      { name: 'limit', price: 90, marketFilled: false, own: 60, losses: [[40, 17.5], [40, 30], [45, 30]] },
+      { name: 'market', price: 100, marketFilled: true, losses: [[45, 22.5], [45, Infinity], [Infinity, Infinity]] },
+      { name: 'market', price: 100, marketFilled: true, fallback: 20, losses: [[45, 22.5], [45, 55], [70, 55]] },
+      { name: 'market', price: 100, marketFilled: true, own: 60, losses: [[45, 22.5], [45, 35], [50, 35]] },
+    ] as { name: string; price: number; marketFilled: boolean; own?: number; fallback?: number; losses: number[][] }[]) {
+      const protection = own ? 'its own stop' : fallback ? 'a standing fallback stop' : 'no other stop';
+      it(`${side}: a ${name} send with ${protection} can miss the closer stop, never raising the worst landing`, () => {
+        const loss = (stop: number, landing: number) =>
+          walkVenue({
+            isLong,
+            fee: 0,
+            buffer: 0,
+            held: [{ id: 'held', size: 1, price: 100 }],
+            stops: [stop, ...(fallback ? [fallback] : [])].map((trigger) => ({
+              price: at(trigger),
+              exit: at(trigger),
+              size: 'whole',
+            })),
+            entries: [
+              { id: 'send', size: 0.5, price: at(price), at: at(landing), ...(own ? { bracket: at(own) } : {}) },
+            ],
+            mode: 'perOrder',
+            partial: 0.5,
+          }).loss;
+        const landed = [price, 80, 60].map((landing) => [loss(70, landing), loss(85, landing)]);
+        expect(landed).toEqual(losses);
+        // stopless, the landing between the triggers loses more after the edit; with its own stop none does
+        expect(landed[1][1] > landed[1][0]).toBe(own === undefined);
+        const worst = (i: number) => Math.max(...landed.map((pair) => pair[i]));
+        expect(worst(1)).toBeLessThanOrEqual(worst(0));
+
+        const book = enforcedRiskBook({
+          market,
+          bufferBps: 0,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 100 },
+          positions: [openPosition(side, 1, 100, market)],
+          orders: [
+            stopOrder(side, at(70), 0, { id: 'edit' }),
+            ...(fallback ? [stopOrder(side, at(fallback), 0, { id: 'fallback' })] : []),
+          ],
+          extraEntries: [
+            {
+              id: 'send',
+              side: isLong ? OrderSide.Buy : OrderSide.Sell,
+              price: at(price),
+              nativeSize: 0.5,
+              marketFilled,
+              stop: own ? at(own) : null,
+            },
+          ],
+        });
+        const edit = { orderId: 'edit', fromPrice: at(70), toPrice: at(85), reduceOnly: true };
+        for (const mode of ['refuse', 'snap'] as const) expect(decideStopEdit(book, side, edit, mode).kind).toBe('allow');
+      });
+    }
+  }
+
+  // Long-space books mirrored by `at`; every size is one indivisible lot or two.
+  const generate = (run: number, seed: number) => {
+    const random = seededRandom(run + seed);
+    const pick = (n: number) => Math.floor(random() * n);
+    const isLong = random() < 0.5;
+    const at = (price: number) => (isLong ? price : 200 - price);
+    const bracketPast = (price: number) => price - (1 + pick(40)) * 0.5;
+    const entryAt = (id: string, size: number) => {
+      const price = 60 + pick(79) * 0.5;
+      return { id, price, size, bracket: bracketPast(price) };
+    };
+    return {
+      random,
+      pick,
+      isLong,
+      side: isLong ? LONG : SHORT,
+      at,
+      entrySide: isLong ? OrderSide.Buy : OrderSide.Sell,
+      maxLoss: [5, 10, 20, 40][pick(4)],
+      heldSize: [0.5, 1, 1.5][pick(3)],
+      editSize: random() < 0.5 ? 0 : [0.5, 1, 1.5, 2][pick(4)],
+      from: 70 + pick(50) * 0.5,
+      far: random() < 0.5 ? 50 + pick(30) * 0.5 : undefined,
+      sized: random() < 0.3 ? { price: 60 + pick(70) * 0.5, size: [0.5, 1][pick(2)] } : undefined,
+      immediate: random() < 0.15,
+      reservations: Array.from({ length: 1 + pick(2) }, (_, i) => entryAt(`r${i}`, random() < 0.8 ? 0.5 : 1)),
+      row: random() < 0.3 ? entryAt('row', 0.5) : undefined,
+      rider: random() < 0.25 ? { id: 'rider', price: 100, size: 0.5, bracket: bracketPast(100) } : undefined,
+    };
+  };
+  type Generated = ReturnType<typeof generate>;
+  const bookOf = (g: Generated, edit: number) =>
+    enforcedRiskBook({
+      market,
+      bufferBps: 0,
+      referencePrice: 100,
+      maxLoss: { kind: 'amount', value: g.maxLoss },
+      positions: [openPosition(g.side, g.heldSize, 100, market)],
+      orders: [
+        stopOrder(g.side, g.at(edit), g.editSize, { id: 'edit' }),
+        ...(g.far === undefined ? [] : [stopOrder(g.side, g.at(g.far), 0, { id: 'far' })]),
+        ...(g.sized ? [stopOrder(g.side, g.at(g.sized.price), g.sized.size, { id: 'sized' })] : []),
+        ...(g.immediate ? [stopOrder(g.side, g.at(101), 0, { id: 'immediate' })] : []),
+        ...(g.row
+          ? [limitEntry(g.side, g.at(g.row.price), g.row.size, { id: 'row', stopLoss: g.at(g.row.bracket) })]
+          : []),
+      ],
+      extraEntries: [
+        ...g.reservations.map((entry) => ({
+          id: entry.id,
+          side: g.entrySide,
+          price: g.at(entry.price),
+          nativeSize: entry.size,
+          marketFilled: false,
+          stop: g.at(entry.bracket),
+        })),
+        ...(g.rider
+          ? [
+              {
+                id: g.rider.id,
+                side: g.entrySide,
+                price: 100,
+                nativeSize: g.rider.size,
+                marketFilled: true,
+                stop: g.at(g.rider.bracket),
+              },
+            ]
+          : []),
+      ],
+    });
+  const worldOf = (g: Generated, edit: number, points: readonly number[], extra: readonly VenueEntry[] = []) => {
+    const stop = (price: number, size: number | 'whole'): VenueStop => ({
+      price: g.at(price),
+      exit: g.at(price),
+      size,
+    });
+    const entry = ({ id, price, size, bracket }: { id: string; price: number; size: number; bracket: number }) => ({
+      id,
+      price: g.at(price),
+      size,
+      bracket: g.at(bracket),
+    });
+    return {
+      isLong: g.isLong,
+      held: [{ id: 'held', size: g.heldSize, price: 100 }],
+      stops: [
+        stop(edit, g.editSize === 0 ? 'whole' : g.editSize),
+        ...(g.far === undefined ? [] : [stop(g.far, 'whole')]),
+        ...(g.sized ? [stop(g.sized.price, g.sized.size)] : []),
+        // past the market it fires at once, at the market
+        ...(g.immediate ? [stop(100, 'whole')] : []),
+      ],
+      rows: g.row ? [entry(g.row)] : [],
+      sends: [...g.reservations.map(entry), ...(g.rider ? [{ ...entry(g.rider), at: 100 }] : []), ...extra],
+      points,
+    } satisfies LateWorld;
+  };
+  const pointsOf = (g: Generated, ...extra: number[]) =>
+    [
+      ...extra,
+      g.far,
+      g.sized?.price,
+      g.immediate ? 100 : undefined,
+      g.row?.bracket,
+      g.rider?.bracket,
+      ...g.reservations.map((entry) => entry.bracket),
+    ].flatMap((price) => (price === undefined ? [] : [g.at(price)]));
+  const longSpace = (g: Generated, price: number) => (g.isLong ? price : 200 - price);
+
+  const EDIT_RUNS = Number(process.env.TEAL_801_EDIT_RUNS ?? 100);
+  it(
+    'property: an admitted stop edit beside sends landing late keeps the venue within the larger of the max loss and its loss before',
+    {
+      timeout: process.env.TEAL_801_EDIT_RUNS ? 1_800_000 : 60_000,
+      meta: {
+        testBudget: {
+          runsEnv: 'TEAL_801_EDIT_RUNS',
+          reason: 'Late-landing stop-edit venue-world sweep beyond the routine 100 books.',
+        },
+      },
+    },
+    () => {
+      // Closer edits beside independent single-term resting reservations (TEAL-695), market riders with their own
+      // stop, rows, sized ladders and stops past the market; farther edits too. Every send in flight carries its own
+      // stop, as the gate sends them. In time and late, an admitted edit keeps the venue within the larger of the max
+      // loss and the worst before it.
+      const SEED = Number(process.env.TEAL_801_EDIT_SEED ?? 8_010_001);
+      let admittedCloser = 0;
+      let checkedLate = 0;
+      for (let run = 0; run < EDIT_RUNS; run++) {
+        const g = generate(run, SEED);
+        const closer = g.random() < 0.75;
+        const to = closer
+          ? g.from + (1 + g.pick(Math.round((99.5 - g.from) / 0.5))) * 0.5
+          : g.from - (1 + g.pick(20)) * 0.5;
+        const book = bookOf(g, g.from);
+        for (const mode of ['refuse', 'snap'] as const) {
+          const decision = decideStopEdit(
+            book,
+            g.side,
+            { orderId: 'edit', fromPrice: g.at(g.from), toPrice: g.at(to), reduceOnly: true },
+            mode,
+          );
+          if (decision.kind === 'refuse') continue;
+          if (decision.kind === 'snap' && decision.nativeSize !== undefined && decision.nativeSize !== g.editSize)
+            continue;
+          const landed = decision.kind === 'snap' ? longSpace(g, decision.price) : to;
+          if (landed > g.from) admittedCloser++;
+          const points = pointsOf(g, g.from, landed);
+          const label = `run ${run} ${g.side} ${mode} ${g.from} -> ${landed}: ${JSON.stringify(g)}`;
+          for (const late of [false, true]) {
+            const before = lateWorst(worldOf(g, g.from, points), late);
+            if (before === Infinity) continue;
+            if (late) checkedLate++;
+            const limit = Math.max(g.maxLoss, before) + 1e-9;
+            const worst = lateWorst({ ...worldOf(g, landed, points), lossLimit: limit }, late);
+            expect(worst, `${late ? 'late' : 'in time'} ${label}`).toBeLessThanOrEqual(limit);
+          }
+        }
+      }
+      expect(admittedCloser).toBeGreaterThan(EDIT_RUNS / 10);
+      expect(checkedLate).toBeGreaterThan(EDIT_RUNS / 5);
+    },
+  );
+
+  const OPEN_RUNS = Number(process.env.TEAL_801_OPEN_RUNS ?? 300);
+  it(
+    'property: an admitted opening beside sends landing late, itself landing late, stays within the max loss',
+    {
+      timeout: process.env.TEAL_801_OPEN_RUNS ? 1_800_000 : 60_000,
+      meta: {
+        testBudget: {
+          runsEnv: 'TEAL_801_OPEN_RUNS',
+          reason: 'Late-landing opening venue-world sweep beyond the routine 300 books.',
+        },
+      },
+    },
+    () => {
+      // A resting opening (with the stop the host attaches, or the trader's own) or a market opening with its own
+      // stop, beside the same books, sized by the gate. In time and late, the admitted size keeps the venue within the
+      // larger of the max loss and the worst before it.
+      const SEED = Number(process.env.TEAL_801_OPEN_SEED ?? 8_010_501);
+      let resting = 0;
+      let atOnce = 0;
+      for (let run = 0; run < OPEN_RUNS; run++) {
+        const generated = generate(run, SEED);
+        // headroom past what the book before already commits, so most openings reach the walk
+        const committed = readEnforcedRiskBudget(
+          bookOf({ ...generated, maxLoss: 1e9 }, generated.from),
+          generated.side,
+        );
+        if (!committed || !Number.isFinite(committed.committedLoss)) continue;
+        const g = { ...generated, maxLoss: committed.committedLoss + [0.5, 2, 5, 10, 20][generated.pick(5)] };
+        const book = bookOf(g, g.from);
+        const marketOrder = g.random() < 0.35;
+        const price = marketOrder ? 100 : 70 + g.pick(59) * 0.5;
+        const own = marketOrder || g.random() < 0.5 ? price - (1 + g.pick(40)) * 0.5 : undefined;
+        const candidate = {
+          side: g.entrySide,
+          legs: [{ price: g.at(price), nativeSize: [0.5, 1][g.pick(2)], marketFilled: marketOrder }],
+          ...(own === undefined ? {} : { attachedStop: g.at(own) }),
+        };
+        const outcome = enforceOpeningRisk(book, candidate, 'cap');
+        if (!outcome.send) continue;
+        const sent = outcome.sends.find((part) => part.reserve === 'send');
+        if (!sent || sent.nativeSize <= 0) continue;
+        // every part the gate sends here carries its own stop
+        expect(typeof sent.bracketStop).toBe('number');
+        if (typeof sent.bracketStop !== 'number') continue;
+        if (marketOrder) atOnce++;
+        else resting++;
+        const bracket = longSpace(g, sent.bracketStop);
+        const send: VenueEntry = {
+          id: 'candidate',
+          price: g.at(price),
+          size: sent.nativeSize,
+          bracket: g.at(bracket),
+          ...(marketOrder ? { at: 100 } : {}),
+        };
+        const points = pointsOf(g, g.from, bracket);
+        const label = `run ${run} ${g.side} ${JSON.stringify(candidate)} ${JSON.stringify(sent)}: ${JSON.stringify(g)}`;
+        for (const late of [false, true]) {
+          // a book already over may stay so; the opening is held to the larger
+          const limit = Math.max(g.maxLoss, lateWorst(worldOf(g, g.from, points), false)) + 1e-9;
+          const worst = lateWorst({ ...worldOf(g, g.from, points, [send]), lossLimit: limit }, late);
+          expect(worst, `${late ? 'late' : 'in time'} ${label}`).toBeLessThanOrEqual(limit);
+        }
+      }
+      expect(resting).toBeGreaterThan(OPEN_RUNS / 10);
+      expect(atOnce).toBeGreaterThan(0);
+    },
+  );
 });
 
 describe('TEAL-551: the unbounded trade warning', () => {

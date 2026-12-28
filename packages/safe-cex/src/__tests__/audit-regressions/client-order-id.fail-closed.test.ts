@@ -234,9 +234,10 @@ describe('clientOrderId fails closed before any write', () => {
 
     // Paradex takes a bracket only on an entry that cannot rest (TEAL-1181); a resting one is the next case
     const timeInForce = name === 'paradex' ? OrderTimeInForce.ImmediateOrCancel : undefined;
-    await expect(exchange.placeOrder(order({ clientOrderId: '12345', stopLoss: 49_000, timeInForce }))).rejects.toThrow(
-      /clientOrderId cannot be honored for this order shape/,
-    );
+    // Binance Spot takes one on a market order only (TEAL-1285)
+    const type = name === 'binancespot' ? OrderType.Market : OrderType.Limit;
+    const bracket = order({ clientOrderId: '12345', stopLoss: 49_000, timeInForce, type });
+    await expect(exchange.placeOrder(bracket)).rejects.toThrow(/clientOrderId cannot be honored for this order shape/);
     expect(emitted).toEqual([expect.stringMatching(/clientOrderId cannot be honored/)]);
     expect(transportCalls).not.toHaveBeenCalled();
   });

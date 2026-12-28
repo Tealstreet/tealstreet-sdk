@@ -66,6 +66,13 @@ pub enum Action {
     },
     CancelOrders {
         orders: Vec<Target>,
+        /// The trader's own "cancel anyway" after a held cancel; only ever `true` (TEAL-1267).
+        #[serde(
+            default,
+            rename = "withoutStop",
+            skip_serializing_if = "Option::is_none"
+        )]
+        without_stop: Option<bool>,
     },
     CancelSymbol {
         symbol: String,
@@ -219,12 +226,22 @@ impl Action {
                 }
                 Ok(("placeOrder", vec![order.clone()]))
             }
-            Self::CancelOrders { orders } => {
-                if orders.is_empty() || orders.len() > 32 || orders.iter().any(|v| !valid_target(v))
+            Self::CancelOrders {
+                orders,
+                without_stop,
+            } => {
+                if orders.is_empty()
+                    || orders.len() > 32
+                    || orders.iter().any(|v| !valid_target(v))
+                    || *without_stop == Some(false)
                 {
                     return Err("not sent: invalid cancellation batch");
                 }
-                Ok(("cancelOrders", vec![json!(orders)]))
+                let mut args = vec![json!(orders)];
+                if without_stop.is_some() {
+                    args.extend([Value::Null, json!({"withoutStop": true})]);
+                }
+                Ok(("cancelOrders", args))
             }
             Self::CancelSymbol { symbol } => {
                 if !crate::full_writes::text(symbol) {
@@ -478,6 +495,7 @@ pub fn settle(
             data["error"] =
                 json!({"message":message,"outcome":if not_sent {"notSent"} else {"unknown"}});
             crate::order_contract::copy_error_classification(&error, &mut data["error"]);
+            crate::order_contract::copy_refusal_code(&error, &mut data);
         }
     }
     if dispatched {
@@ -944,15 +962,31 @@ mod tests {
                 "unknown",
             ),
         ] {
+            let code = answer
+                .as_ref()
+                .err()
+                .and_then(|error: &Value| error["venueCode"].as_str())
+                .map(str::to_owned);
+            let code = code.as_deref();
             let (out, mut sent, _) = Out::channel(4);
             settle(&out, "main", &json!("intent"), 1, kind, answer);
             let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
             assert_eq!(frame["d"]["outcome"], expected, "{kind}: {frame}");
             if expected == "refused" {
                 assert_eq!(frame["d"]["error"]["outcome"], "notSent", "{frame}");
-                assert_eq!(frame["d"]["error"]["message"], reason);
+                // TEAL-1273: beside `error`, whose keys an older router or page checks exactly.
+                assert_eq!(
+                    frame["d"]["error"],
+                    json!({"message":reason,"outcome":"notSent"})
+                );
                 assert!(frame["d"]["result"].is_null());
             }
+            let code = (expected == "refused").then_some(code).flatten();
+            assert_eq!(
+                frame["d"].get("venueCode").and_then(Value::as_str),
+                code,
+                "{kind}: {frame}"
+            );
         }
     }
 

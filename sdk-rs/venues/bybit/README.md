@@ -56,34 +56,28 @@ server-held credential lifecycle are outside v1.
 
 ## Setup
 
-Keep the simulator address in deployment/local environment configuration. Never
-commit the deployment IP or credentials. The browser SDK reads these public
-endpoint variables:
+HyroTrader has two hosts, fixed in
+`packages/safe-cex/src/exchanges/bybit/hyrotrader-hosts.json` with no build override, so a
+key can never be sent anywhere else. Never commit credentials.
 
-- `NEXT_PUBLIC_HYROTRADER_SIMULATOR_REST_URL`
-- `NEXT_PUBLIC_HYROTRADER_SIMULATOR_PUBLIC_WS_URL`
-- `NEXT_PUBLIC_HYROTRADER_SIMULATOR_PRIVATE_WS_URL`
-- `NEXT_PUBLIC_HYROTRADER_PROD_REST_URL`
-- `NEXT_PUBLIC_HYROTRADER_PROD_PUBLIC_WS_URL`
-- `NEXT_PUBLIC_HYROTRADER_PROD_PRIVATE_WS_URL`
+- Production, for every real (challenge) account: `https://sim-bybit.hyro.trade`.
+- Shared demo simulator, only for accounts marked `hyrotraderDemo`:
+  `https://sim-tealstreet.hyro.site`. It does not know challenge keys.
 
-Public/private WS overrides are optional when the deployment uses the matching
-`/v5/public/linear` and `/v5/private` paths on the REST authority; the SDK derives
-those URLs. Ordinary browser accounts default production/challenge REST to
-`https://sim-tealstreet.hyro.site`; `NEXT_PUBLIC_HYROTRADER_PROD_*` values override
-that default. Explicit demo accounts still need their separate simulator map.
-All three final URLs must be present and valid before native startup.
-The `NEXT_PUBLIC_*` origins are browser-visible; real challenge keys and secrets
-come from the user's account, never a production build-time credential variable.
+The sockets are `/v5/public/linear` and `/v5/private` on the same host. Real challenge
+keys and secrets come from the user's account, never a build-time credential variable.
 The shared demo account's disposable credentials belong only to its separate
 web-owned configuration.
 
-`extra.hyrotraderMode: 'demo'` selects the simulator map. Explicit `production`
-selects only production origins on the requested network; a missing selected
-endpoint refuses with typed `invalidInput` / `notSent` before I/O. Configured
-production testnet does not require livenet URLs. Omitted mode defaults to
-production; only `demo` selects simulator. Neither mode falls back to Bybit
-live, testnet or demo hosts. Native callers can instead supply `Options.endpoints`
+`extra.hyrotraderMode: 'demo'` selects the demo host; omitted or `production` selects
+the production host. Neither mode falls back to the other or to a Bybit host: both hosts
+refuse an unknown key with the same answer, so a retry could not tell the two apart.
+A missing selected endpoint refuses with typed `invalidInput` / `notSent` before I/O.
+Hosted engines use the same two hosts (`sdk-rs/hosts/native/src/routing/resolve.rs`),
+pinned to that file by `routing_hyrotrader.rs`. The hosted init carries
+`extra: { hyrotraderMode: 'demo' }` for a demo account only; the server picks one of its
+own two constants from that mark, never a URL from the client, and anything else is production.
+Native callers can instead supply `Options.endpoints`
 with `Variant::Hyrotrader` through the normal signing-provider setup.
 
 ## Supported contract and limitations
@@ -125,9 +119,14 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   resting (terminal, Triggered, PendingCancel) are never edited and need
   neither; one with no price keeps the stored order's price, or zero. Before this, one such row made the whole orders snapshot malformed and
   froze every write (TEAL-21).
-- A native `110001` cancel answer satisfies the cancellation intent without a
-  resend. Existing fresh-read, fill-retention and unknown-outcome protections
+- A native `110001`/`170213` cancel answer is never resent, and does not say whether the
+  order filled: a plain cancel ends as the order's own status says (TEAL-1262, "A cancel that finds its order already gone" in `sdk-rs/README.md`). Existing fresh-read, fill-retention and unknown-outcome protections
   remain authoritative; it does not invent a cancellation or fill event.
+  That answer for a whole batch, without naming its orders, has each of them read
+  (TEAL-1306).
+- A cancel of several orders goes out in parts of up to ten orders of one category, or one
+  order each without a batch endpoint, and a refused part or row stops no other; see
+  [Cancelling several orders at once](../../README.md#cancelling-several-orders-at-once-teal-1306).
 - `CancelOrdersWithSymbols` cancels an id the store holds no row for only when
   the command carries `own_orders`: the chaser or a TWAP naming an order it placed,
   so the symbol is proven. Any other caller's rowless id is refused NotSent before
@@ -573,6 +572,12 @@ the add moved the first entry's stop. With `Partial` the same pair left two `Par
 orders, 150 at 0.044 and 150 at 0.046 (BTCUSD inverse alike). A resting entry gets its leg
 only on fill, and a fill's leg is a Partial position stop, so later edits take the Partial
 stop path (`plan_partial_stop_amend`; TEAL-159).
+
+A trigger entry carrying a stop is listed with `stopOrderType: Stop` and the leg's own `tpslMode`
+(live 2026-12-27, TEAL-1286). `map_order` keeps it an opening `Conditional` with the stop as its
+leg; only a closing row's `tpslMode` marks a position TP/SL. Its fill creates a `PartialStopLoss`
+for the filled size, and a part-filled limit entry has one for the filled part. The position's own
+`stopLoss` stays empty. HyroTrader's rows were not measured and keep their earlier reading.
 
 Spot keeps its own attached-leg fields, and HyroTrader keeps first-and-remainder Full legs:
 the Hyro simulator ignores `tpslMode` and still replaced the first stop with a 300 one at 0.046.

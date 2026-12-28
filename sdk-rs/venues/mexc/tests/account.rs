@@ -27,6 +27,7 @@ fn completeness_rejected_first_position_never_proves_flat() {
     assert!(e.store().loaded().positions);
     assert!(e.store().positions().is_empty());
     assert!(!e.store().positions_complete());
+    assert_eq!(e.store().positions_complete_except().join(","), "");
 }
 
 #[test]
@@ -812,6 +813,7 @@ fn owned_position_on_filtered_market_is_skipped_and_the_snapshot_commits() {
     let positions = e.store().positions();
     assert_eq!(positions.len(), 1);
     assert_eq!(positions[0].symbol, "BTCUSDT");
+    assert_eq!(e.store().positions_complete_except().join(","), "HIDE_USDT");
     assert!(e.store().order("739113577038255617").is_some());
     assert!(e.drain_actions().any(|action| matches!(action,
         Action::Notice(safe_cex_engine::Notice::Event(safe_cex_engine::LogEvent { message, .. })) if message.contains("uncatalogued market HIDEUSDT"))));
@@ -2139,6 +2141,48 @@ fn startup_key_refusal_notice_carries_the_venue_code_and_kind() {
         };
         assert_eq!(field("venueCode"), Some(&Value::from(code)), "{body}");
         assert_eq!(field("kind"), Some(&Value::from(kind)), "{body}");
+    }
+}
+
+#[test]
+fn an_order_mexc_cancels_with_an_error_code_is_told_once_with_its_order() {
+    for (code, reason, why) in [
+        (2, "margin", " (not enough balance)"),
+        (3, "reduceOnly", " (there is no position to reduce)"),
+        (4, "largerThanPosition", " (it is larger than the position)"),
+        (7, "other", " (it is over the risk limit)"),
+        (99, "other", ""),
+    ] {
+        let (mut e, socket, _, _) = private_started();
+        let row = ORDER
+            .replace("\"state\":2", &format!("\"state\":4,\"errorCode\":{code}"))
+            .replace("\"dealVol\":10", "\"dealVol\":0");
+        let frame = format!(r#"{{"channel":"push.personal.order","data":{row}}}"#);
+        ws(&mut e, socket, &frame);
+        ws(&mut e, socket, &frame);
+        let told: Vec<_> = e
+            .drain_actions()
+            .filter_map(|action| match action {
+                Action::Notice(safe_cex_engine::Notice::Event(event))
+                    if event.code == "order.rejected" =>
+                {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(
+            told[0].message,
+            format!("MEXC canceled order 739113577038255617: errorCode {code}{why}")
+        );
+        for field in [
+            ("exchangeCancel", reason.into()),
+            ("orderId", "739113577038255617".into()),
+            ("venueMessage", format!("errorCode {code}").into()),
+        ] {
+            assert!(told[0].fields.contains(&field), "{field:?} {told:?}");
+        }
     }
 }
 

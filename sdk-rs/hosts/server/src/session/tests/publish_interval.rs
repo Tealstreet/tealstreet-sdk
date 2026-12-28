@@ -447,6 +447,7 @@ async fn resnapshot_keeps_rate_and_stops_the_old_pending_publication() {
                         incomplete: None,
                         audit: None,
                         whole_orders: None,
+                        legs: Default::default(),
                     },
                 );
             assert!(session.resnapshot("acct", None).await);
@@ -570,6 +571,7 @@ async fn a_negotiated_pump_patches_native_sections_against_its_own_last_send() {
                 Arc::default(),
                 None,
                 rate_rx,
+                LateDecisions::new("testvenue"),
             ));
             let rows = |pnl: f64| {
                 encode(&json!([{"id": "p1", "symbol": "BTCUSDT", "pnl": pnl}, {"id": "p2", "symbol": "ETHUSDT", "pnl": 0.0}]))
@@ -641,6 +643,7 @@ async fn saturated_pump(change_interval: bool) {
         Arc::default(),
         None,
         rate_rx,
+        LateDecisions::new("testvenue"),
     ));
     input
         .send(Outgoing::Frame(bytes(&snapshot).into()))

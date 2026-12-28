@@ -20,8 +20,8 @@ entry (the book's `attachedStopOnResting`). It replaces NX's local `ATTACHED_STO
 measured atomic **and** order-scoped below; anything else keeps refusing `restingNeedsStop`.
 Admitted for resting LIMIT entries (NX #11356, TEAL-478): hyperliquid, bitunix, blofin, kucoin,
 mexc, lighter, and bybit and bybitinverse since 2026-12-13, when every engine that sends Bybit orders carried this
-change. `attachedStopHeldBy` beside it lists where auto stop loss cannot move such a stop later (TEAL-1004). No trigger (stop-entry) kind is
-admitted; see "A stop on a trigger entry" below.
+change. `attachedStopHeldBy` beside it lists where auto stop loss cannot move such a stop later (TEAL-1004). A trigger (stop) entry is
+admitted on Bybit linear only; see "A stop on a trigger entry" below.
 
 Not admitted although order-scoped: Bitget (one venue name for UTA and classic accounts; classic
 `presetStopLossPrice` is untested), ApexOmni (`GET /v3/open-orders`, which the SDK reads, does not
@@ -65,18 +65,20 @@ Not live-tested:
 ## A stop on a trigger entry (TEAL-1286)
 
 A trigger entry waits for a price and then opens a position. Live on mainnet 2026-12-27 with team
-test keys on ADA perpetuals, cleaned up to no position and no orders. A venue is admitted only if the
-stop is atomic, order-scoped and covers a part fill; no venue is proven to do all three.
+test keys, cleaned up to no position and no orders of the test. A venue is admitted only if the
+stop is atomic, order-scoped and covers a part fill. **Bybit linear is the only one admitted**, with
+Auto SL on and off.
 
-| Venue | Live result | Why it is not admitted |
+| Venue | Live result | Admitted? |
 | --- | --- | --- |
+| Bybit linear | listed as `stopLoss` on the entry's row; kept through edits of the trigger and the size; on the fill, a reduce-only `PartialStopLoss` for the filled size, created in the same millisecond | yes |
 | BloFin | stop listed on the first read after the fill; an entry of 0.2 on top of 0.1 got a stop of 0.2 | BloFin documents that attached TP/SL are not in effect while an order is partly filled, and are cancelled if the rest is cancelled |
 | OKX (isolated margin) | the same: an entry of 0.2 on top of 0.1 got a reduce-only stop of 0.2 | OKX documents that the stop is placed once the order is filled completely; our adapter also refuses the shape before sending |
 | Phemex | stop listed on the first read after the fill, quantity 0 | whole position, as with its limit entries; our adapter refuses opening triggers |
 | Bitget (UTA) | order accepted, `stopLoss` stored empty, position left without a stop | the venue drops the stop without an error, so the adapter's refusal must stay |
 | Hyperliquid | refused: "Main order cannot be trigger order." | the venue does not support it |
 
-On BloFin, OKX and Phemex, cancelling the entry before it fired removed its stop too. The BloFin run
+On Bybit, BloFin, OKX and Phemex, cancelling the entry before it fired removed its stop too. The BloFin run
 used our adapter; the others were direct API calls. No trigger entry was run through a part fill, so
 those two rows rest on the venues' documentation. BloFin's limit entries follow the same rule, measured
 below.
@@ -98,9 +100,24 @@ OKX, from its documentation only, not tested: `attachAlgoOrds` on a limit entry 
 is filled completely, the same rule. Our adapter does not send it for limits; it places separate
 reduce-only legs, which are not atomic, so OKX is not in the table either way.
 
-Not tested: Bybit (an entry with its stop was accepted on 2026-11-21 but cancelled before a fill),
-Bitget classic accounts, and every other venue. Bitunix, Lighter, MEXC and KuCoin are refused by our
+Not tested, so not admitted: Bybit inverse, HyroTrader, Bitget classic accounts, and every other venue. Bitunix, Lighter, MEXC and KuCoin are refused by our
 adapters (`stop_entry_legs_refusal`, KuCoin's own refusal).
+
+### Bybit linear: how the stop is listed
+
+- **Waiting:** no stop row, and the position's own `stopLoss` stays empty throughout. The entry's row
+  has `stopOrderType: Stop` and, because of the stop it carries, `tpslMode: Partial`. The engine reads
+  that row as an opening order with the stop as its leg, never as a position's stop.
+- **Filled:** the entry ends and the stop gets its own row, `parentOrderLinkId` naming the entry. One
+  read in the millisecond of the fill had the position but not the stop row yet; the next one had it.
+- **Limit entry, half filled:** a `PartialStopLoss` for exactly the filled half, while the rest went on
+  resting with its own. Cancelling the rest left that stop in place.
+- **More of it filled:** the same stop row, same `orderId`, grew to everything filled so far; no second
+  stop appeared.
+- **Position closed:** the stop went with it.
+
+A trigger entry's own part fill was not seen; it uses the same `tpslMode: Partial` legs as the limit
+entry. The rows are `sdk-rs/venues/bybit/src/wire_rows/live-entry-stops.jsonl`.
 
 ## A resting entry after a take profit flattens the position (round 16)
 
@@ -113,10 +130,11 @@ Hyperliquid, mainnet 2026-12-11 (MEGA, `normalTpsl`, team account), each run cle
 position and no orders.
 
 - **Partial fill:** a limit buy of 1323 at the best ask (962 resting there) filled 962 at once and
-  rested 361. The SL child went live immediately as a reduce-only Stop Market of **1323** (the
-  order's full size, not the filled part), still listed as the resting remainder's child.
+  rested 361. The SL child was listed as a reduce-only Stop Market of **1323** (the order's full
+  size, not the filled part), still the resting remainder's child. **Listed is not working
+  (corrected by TEAL-1267, below):** this run did not test whether the stop fires.
 - **Flatten, then the remainder:** after the remainder was moved below the bid (price-only modify,
-  child kept) and the 962 position closed with a reduce-only IOC, the child stayed live (1323,
+  child kept) and the 962 position closed with a reduce-only IOC, the child stayed listed (1323,
   reduce-only) and stayed linked to the remainder. No seller filled the remainder in the next 5
   minutes, so its fill was not observed.
 - **Unfilled entry, then a flatten:** an unrelated 310 position was closed reduce-only while a 373
@@ -127,6 +145,22 @@ position and no orders.
 
 Not run on the other admitted venues: partial fills need a book thin enough to fill part of one
 order, and the Bybit/BloFin keys need the Tealstreet proxy (its CLI token had expired).
+
+### Correction: Hyperliquid's attached stop starts only once the entry has filled whole (TEAL-1267)
+
+Mainnet 2026-12-27 (XRP, team account), ended flat with no orders:
+
+- With the entry partly filled, the mark stayed past the attached stop's trigger for about six
+  seconds and the stop did not fire. Once the entry had filled whole it fired within two seconds.
+- Cancelling a partly filled entry cancelled its attached stop too (seen twice), so the filled part was left
+  with no stop at all.
+- The list shows the attached stop as `open` from placement on, so a listing cannot tell the two
+  states apart.
+- A separate reduce-only stop worth less than $10 was accepted and listed (seen twice).
+
+The capability `attachedStopStartsWhenWhole` says so to hosts, and a cancel gives the filled part a
+stop of its own first (`sdk-rs/venues/hyperliquid/README.md`, "Cancelling a partly filled entry").
+No other venue is proven to behave this way; partial fills remain untested there.
 
 ## A real full-position stop while flat (TEAL-465, design Q8)
 
