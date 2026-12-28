@@ -7,6 +7,15 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4797 raises the Paradex ceiling
+
+fix(spot): stop offering whole-position and trailing stops Spot can't take, and ask for a size on a stop sell (TEAL-1290) CI measured `65a269e785` at the size below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| paradex | [2673134](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52183329999/job/161376996178) | 2672640 | 2683904 |
+
 ## 2026-12-27 — combined ceiling for #4789 from CI's measurement on master
 
 CI measured the combined module at 22992259 B at `514e976c74`, this PR merged with master `774cb20944` (which
