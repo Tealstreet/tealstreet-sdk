@@ -94,8 +94,6 @@ pub enum Request {
     Positions {
         rows: SnapshotBuilder<String, Position>,
         invalid: bool,
-        /// Skipped rows whose market is not in the catalogue.
-        unlisted: Vec<String>,
         read_revision: u64,
     },
     Orders(Box<Orders>),
@@ -1245,7 +1243,6 @@ impl Coinbase {
             Request::Positions {
                 rows: SnapshotBuilder::default(),
                 invalid: false,
-                unlisted: Vec::new(),
                 read_revision: self.account.revision,
             },
         )
@@ -1352,7 +1349,7 @@ impl Coinbase {
     ) {
         let result: Result<(), String> = (|| {
             match req {
-                Request::Positions { rows, unlisted, .. } => {
+                Request::Positions { rows, .. } => {
                     cx.store.invalidate_positions();
                     if rows.rows().len() >= MAX_ROWS {
                         return Err("Coinbase positions exceed limit".into());
@@ -1379,12 +1376,10 @@ impl Coinbase {
                             let level = if stored { Level::Warn } else { Level::Error };
                             let key = format!("position:{}", symbol.as_deref().unwrap_or(""));
                             self.account.skip_logged.report(cx, key, level, message);
-                            if let Some(symbol) = &symbol
-                                && cx.store.market(symbol).is_none()
-                            {
-                                unlisted.push(symbol.clone());
-                            }
-                            rows.reject(symbol);
+                            let missing = symbol
+                                .clone()
+                                .filter(|symbol| cx.store.market(symbol).is_none());
+                            rows.reject_in(symbol, missing.as_deref().unwrap_or_default());
                             return Ok(());
                         }
                     };
@@ -1977,7 +1972,6 @@ impl Coinbase {
                 Request::Positions {
                     rows: builder,
                     invalid,
-                    unlisted,
                     read_revision,
                 } => {
                     self.account.inflight[2] = false;
@@ -2029,8 +2023,9 @@ impl Coinbase {
                         builder.rejected() == 0,
                         builder.rows().iter().map(|p| p.symbol.as_str()),
                     );
-                    let complete = builder.rejected() == 0;
-                    let unmapped = builder.rejected() as usize != unlisted.len();
+                    // Symbols on no listed market; "" is any other row that did not map.
+                    let missing = builder.unproven().to_vec();
+                    let unmapped = missing.iter().any(String::is_empty);
                     let mut rows =
                         builder.commit(cx.store.positions().iter().cloned(), |p| p.symbol.clone());
                     rows.extend(flat);
@@ -2040,12 +2035,12 @@ impl Coinbase {
                             s.margin_type = Some(MarginType::Cross)
                         });
                     }
-                    let kept_old = rows.iter().any(|p| unlisted.contains(&p.symbol));
+                    let kept_old = rows.iter().any(|p| missing.contains(&p.symbol));
                     cx.store.set_positions(rows);
                     // Reconciling ends "out of date", so never while an old row stands in for one
                     // this read could not map: a close would be sized from it (TEAL-1180).
                     if !unmapped && !kept_old {
-                        cx.store.reconcile_positions(complete);
+                        cx.store.reconcile_positions_except(true, &missing);
                     }
                     self.account.position_read_revision = Some(read_revision);
                     self.account.position_generation =
@@ -2059,7 +2054,7 @@ impl Coinbase {
                     if unmapped {
                         return Err("Coinbase positions: a row could not be mapped".into());
                     }
-                    self.positions_landed(cx, Ok(unlisted));
+                    self.positions_landed(cx, Ok(missing));
                 }
                 Request::Orders(mut s) => {
                     if s.invalid {

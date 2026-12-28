@@ -1748,8 +1748,7 @@ impl BinanceFutures {
                     }
                 }
                 cx.store.set_positions(positions);
-                cx.store
-                    .reconcile_positions(!rejected && unlisted.is_empty());
+                cx.store.reconcile_positions_except(!rejected, &unlisted);
             } else {
                 // A stream event landed after these reads were issued.
                 self.account.pending_position_events = true;

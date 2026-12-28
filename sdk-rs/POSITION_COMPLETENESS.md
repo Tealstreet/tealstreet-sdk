@@ -19,6 +19,11 @@ including when no position identity has ever been admitted. Held censuses cannot
 restore proof. Known unlisted symbols reject only their own scope, so they do
 not retain unrelated positions that a clean census proves closed.
 
+A list missing only positions on markets the SDK doesn't list stays incomplete, and names those
+symbols (`Store::positions_complete_except`, `positionsCompleteExcept`, TEAL-1258), so a missing
+row still proves any other listed symbol flat. The rules are in `README.md`; the audit below says
+where each family rejects a row, and the name goes with it when its market lookup found nothing.
+
 Zero contracts **and** zero notional close a row. A zero-contract row carrying
 notional, including an unknown/non-finite notional, remains visible and prevents
 completeness. Explicit closure code must clear both values. Completeness says

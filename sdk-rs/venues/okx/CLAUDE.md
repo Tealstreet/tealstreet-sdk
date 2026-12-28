@@ -73,6 +73,8 @@ OKX's `positions` channel sends two kinds of push: `event_update` holds only wha
 `snapshot`, first and then about every 5 s while anything is open, lists everything, in pages (docs, and recorded live
 2026-12-27). Clean pushes change rows in place and leave the mark alone. An unreadable push, a lost or renewed private
 stream, or a snapshot without a held position ends it, and a read follows within 500 ms (`reread_positions`, TEAL-1258).
+A list that misses only named markets (`positions_complete_except`) counts as proven here: a push of such a position keeps
+it while the position is open, and its end asks for a new read.
 Reads are ordered against position pushes by `positions_heard`, never `revision`, which every order event moves too; a
 clean push during a read keeps a list that was already proven. Clearing the mark on every push left it off for up to the
 30 s config poll, so a flat account's first entry counted twice in the web app. Spot is left out of the stream-gap rule:
