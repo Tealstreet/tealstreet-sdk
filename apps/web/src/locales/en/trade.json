@@ -3386,7 +3386,9 @@
     "tpsl-refused-title": "TP/SL order refused",
     "tpsl-refused-on-trigger": "{{exchange}} refused your {{symbol}} TP/SL order when it triggered.",
     "tpsl-refused-too-small": "It was worth less than {{minimum}}.",
-    "tpsl-refused-check-position": "Your position may still be open. Check your position."
+    "tpsl-refused-check-position": "Your position may still be open. Check your position.",
+    "stop-loss-refused-on-trigger": "{{exchange}} refused your {{symbol}} stop loss when it triggered.",
+    "take-profit-refused-on-trigger": "{{exchange}} refused your {{symbol}} take profit when it triggered."
   },
   "module-draft-marker": "(draft)",
   "module-draft-uncommitted": "A connected app has uncommitted changes to this module. They are not live on any device until it commits them.",
