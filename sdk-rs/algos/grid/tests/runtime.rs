@@ -1,0 +1,1075 @@
+//! The grid against a simulated exchange: one case for each row of the contract's section 7
+//! and the cases of section 13 that need no live venue.
+#![cfg(not(target_arch = "wasm32"))]
+
+mod support;
+
+use safe_cex_algo_grid::GridParams;
+use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome};
+use safe_cex_engine::model::{OrderSide, OrderType, TimeInForce};
+use serde_json::json;
+use support::*;
+
+const ALL: [f64; 5] = [900.0, 925.0, 950.0, 975.0, 1_000.0];
+
+fn rejected() -> Fault {
+    Fault::Refuse(Outcome::Rejected, Some(ErrorKind::Rejected), None)
+}
+
+fn busy() -> Fault {
+    Fault::Refuse(Outcome::NotSent, Some(ErrorKind::RateLimited), None)
+}
+
+/// A running grid above its range, every level resting with its stop confirmed.
+async fn resting() -> Grid {
+    let grid = Grid::at(1_010.0);
+    grid.start();
+    wait(3_000).await;
+    assert_eq!(grid.level_prices(), ALL);
+    grid
+}
+
+fn status(grid: &Grid, status: &str, reason: &str) {
+    assert_eq!(
+        grid.status(),
+        (status.to_owned(), reason.to_owned()),
+        "{}",
+        grid.state()["detail"]
+    );
+}
+
+// ---- trading ----
+
+#[tokio::test(start_paused = true)]
+async fn every_level_is_post_only_with_its_own_stop_and_marker() {
+    run(async {
+        let grid = resting().await;
+        status(&grid, "running", "");
+        let sent = grid.sim.sent.borrow();
+        assert_eq!(sent.len(), 5, "no market order at the start");
+        let prices: Vec<_> = sent.iter().map(|order| order.price.unwrap()).collect();
+        assert_eq!(prices, [1_000.0, 975.0, 950.0, 925.0, 900.0]);
+        for order in &*sent {
+            assert_eq!(order.time_in_force, Some(TimeInForce::PostOnly));
+            assert_eq!((order.side, order.amount), (OrderSide::Buy, 1.0));
+            assert_eq!(order.stop_loss, sent[0].stop_loss);
+            let id = order.client_order_id.as_ref().unwrap();
+            assert!(id.starts_with("0x74736764") && id.len() == 34, "{id}");
+        }
+        assert_eq!(grid.sim.open(Kind::Stop).len(), 5);
+        assert_eq!(grid.state()["stopOrderIds"].as_array().unwrap().len(), 5);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_level_waits_for_the_last_ones_stop() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.lookups_fail.set(true);
+        grid.start();
+        wait(900).await;
+        assert_eq!(grid.sim.sent(Kind::Level), 1);
+        grid.sim.lookups_fail.set(false);
+        wait(4_000).await;
+        assert_eq!(grid.level_prices(), ALL);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_levels_below_the_market_rest() {
+    run(async {
+        let grid = Grid::at(960.0);
+        grid.start();
+        wait(2_000).await;
+        assert_eq!(grid.level_prices(), [900.0, 925.0, 950.0]);
+        grid.sim.quote(980.0);
+        wait(1_000).await;
+        assert_eq!(grid.level_prices(), [900.0, 925.0, 950.0, 975.0]);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_trip_removes_the_stop_before_the_level_goes_back() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.trade_to(1_000.0);
+        wait(500).await;
+        let closes = grid.sim.open(Kind::Close);
+        assert_eq!((closes.len(), closes[0].1.price), (1, 1_025.0));
+        assert_eq!(grid.state()["inventory"], 1.0);
+
+        grid.sim.writes.borrow_mut().clear();
+        grid.sim.trade_to(1_030.0);
+        wait(2_000).await;
+        let writes = grid.sim.writes.borrow();
+        let writes: Vec<_> = writes.iter().map(|(_, what)| what.as_str()).collect();
+        assert_eq!(writes, ["cancel Stop", "Level"]);
+        assert_eq!(grid.level_prices(), ALL);
+        let state = grid.state();
+        assert_eq!(state["inventory"], 0.0);
+        // 25 on one unit, less the maker fee on 1,000 and 1,025.
+        let pnl = state["realizedPnl"].as_f64().unwrap();
+        assert!((pnl - 24.595).abs() < 1e-9, "{pnl}");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_grid_mirrors_a_long_one() {
+    run(async {
+        let grid = Grid::at(890.0);
+        let short = GridParams {
+            side: safe_cex_algo_grid::GridSide::Short,
+            ..params()
+        };
+        grid.op("grid:start", grid.start_json(short)).unwrap();
+        wait(3_000).await;
+        assert_eq!(grid.level_prices(), ALL);
+        assert_eq!(grid.sim.sent.borrow()[0].price, Some(900.0));
+        grid.sim.trade_to(900.0);
+        wait(500).await;
+        let closes = grid.sim.open(Kind::Close);
+        assert_eq!((closes.len(), closes[0].1.price), (1, 875.0));
+        grid.sim.trade_to(870.0);
+        wait(2_000).await;
+        assert_eq!(grid.level_prices(), ALL);
+        assert!(grid.state()["realizedPnl"].as_f64().unwrap() > 24.0);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partial_fill_closes_once_it_reaches_the_minimum() {
+    run(async {
+        let grid = resting().await;
+        let level = grid.sim.level_at(1_000.0);
+        grid.sim.execute(level, 0.005);
+        wait(500).await;
+        assert_eq!(grid.sim.open(Kind::Close).len(), 0, "worth 5, minimum 10");
+        grid.sim.execute(level, 0.4);
+        wait(500).await;
+        let closes = grid.sim.open(Kind::Close);
+        assert_eq!((closes.len(), closes[0].1.amount), (1, 0.405));
+        grid.sim.execute(level, 1.0);
+        wait(500).await;
+        let total: f64 = grid
+            .sim
+            .open(Kind::Close)
+            .iter()
+            .map(|(_, r)| r.amount)
+            .sum();
+        assert!((total - 1.0).abs() < 1e-9);
+        assert_eq!(grid.sim.sent(Kind::Level), 5, "not bought again");
+    })
+    .await;
+}
+
+/// Section 13, case 2.
+#[tokio::test(start_paused = true)]
+async fn a_trend_through_the_range_ends_at_the_ceiling() {
+    run(async {
+        let grid = resting().await;
+        for mark in [990.0, 1_002.0, 960.0, 940.0, 955.0, 910.0, 895.0, 880.0] {
+            grid.sim.trade_to(mark);
+            wait(1_500).await;
+        }
+        assert_eq!(grid.state()["inventory"], 5.0);
+        assert_eq!(grid.sim.position.get(), 5.0);
+        assert!(grid.sim.peak.get() <= 5.0 + 1e-9, "{}", grid.sim.peak.get());
+        status(&grid, "running", "");
+    })
+    .await;
+}
+
+// ---- section 7, level placements ----
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_level_is_looked_up_and_never_resent() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::Lose { landed: true }]);
+        grid.start();
+        wait(500).await;
+        status(&grid, "paused", "unknownOutcome");
+        assert_eq!(grid.sim.sent(Kind::Level), 1);
+        assert_eq!(
+            grid.sim.lookups.get(),
+            0,
+            "the first read is after a second"
+        );
+        wait(10_000).await;
+        assert_eq!(grid.sim.sent(Kind::Level), 1);
+        assert_eq!(grid.level_prices(), [] as [f64; 0], "found, then cancelled");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_level_that_is_never_found_blocks_a_resume() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::Lose { landed: false }]);
+        grid.start();
+        wait(30_000).await;
+        assert_eq!(grid.sim.lookups.get(), 4, "after 1, 2, 4 and 8 seconds");
+        grid.op("grid:resume", json!({"id": "g"})).unwrap();
+        wait(30_000).await;
+        status(&grid, "paused", "unknownOutcome");
+        assert_eq!(grid.sim.sent(Kind::Level), 1);
+        assert_eq!(grid.state()["unresolved"].as_array().unwrap().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_exchange_is_retried_and_pauses_after_five_in_a_row() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [busy(), busy()]);
+        grid.start();
+        wait(20_000).await;
+        assert_eq!(grid.level_prices(), ALL);
+
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, vec![busy(); 200]);
+        grid.start();
+        wait(60_000).await;
+        status(&grid, "paused", "refusedRepeatedly");
+        let sent = grid.sim.sent(Kind::Level);
+        wait(60_000).await;
+        assert_eq!(grid.sim.sent(Kind::Level), sent, "a paused grid sends none");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn refusals_name_who_refused() {
+    run(async {
+        for (fault, reason) in [
+            (Fault::Refuse(Outcome::NotSent, None, None), "notSent"),
+            (rejected(), "venueRejected"),
+        ] {
+            let grid = resting().await;
+            grid.sim.fail(Kind::Level, [fault]);
+            grid.sim.trade_to(1_000.0);
+            wait(500).await;
+            grid.sim.trade_to(1_030.0);
+            wait(3_000).await;
+            status(&grid, "paused", reason);
+            assert_eq!(grid.level_prices(), [] as [f64; 0]);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_post_only_cross_waits_and_never_pauses() {
+    run(async {
+        let cross = Fault::Refuse(
+            Outcome::Rejected,
+            Some(ErrorKind::Rejected),
+            Some(ErrorCause::PostOnlyWouldTake),
+        );
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, vec![cross; 12]);
+        grid.start();
+        wait(30_000).await;
+        status(&grid, "running", "");
+        assert_eq!(grid.level_prices(), ALL);
+    })
+    .await;
+}
+
+// ---- section 7, stops ----
+
+/// Section 13, case 13.
+#[tokio::test(start_paused = true)]
+async fn a_level_whose_stop_is_refused_is_cancelled_at_once() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+        grid.start();
+        wait(100).await;
+        let writes = grid.sim.writes.borrow().clone();
+        assert_eq!((&*writes[0].1, &*writes[1].1), ("Level", "cancel Level"));
+        wait(5_000).await;
+        assert_eq!(grid.level_prices(), ALL, "tried again after a pause");
+        assert_eq!(grid.sim.sent(Kind::Stop), 0);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stops_refused_every_time_pause_the_grid() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, vec![Fault::RefuseStop; 200]);
+        grid.start();
+        wait(120_000).await;
+        status(&grid, "paused", "refusedRepeatedly");
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fill_of_a_level_with_no_stop_gets_a_separate_one() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang]);
+        grid.start();
+        wait(50).await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(100).await;
+        let stops = grid.sim.open(Kind::Stop);
+        assert_eq!((stops.len(), stops[0].1.amount), (1, 0.3));
+        assert_eq!(grid.sim.sent(Kind::Market), 0);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_cannot_be_found_cancels_its_level_and_places_none() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::MissStop]);
+        grid.start();
+        wait(14_000).await;
+        assert_eq!(grid.level_prices(), [1_000.0], "still reading");
+        wait(6_000).await;
+        status(&grid, "paused", "stopUnconfirmed");
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+        assert_eq!(grid.sim.sent(Kind::Stop), 0);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unprotected_level_whose_cancel_is_unknown_is_shown() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang]);
+        grid.start();
+        wait(7_900).await;
+        status(&grid, "running", "");
+        wait(300).await;
+        status(&grid, "paused", "stopUnconfirmed");
+        assert!(
+            grid.sim
+                .told("The level at 1000 may still be open with no stop")
+        );
+        wait(5_000).await;
+        assert_eq!(
+            grid.level_prices(),
+            [] as [f64; 0],
+            "read as still open, then cancelled again"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_filled_level_whose_stop_is_gone_gets_a_separate_one() {
+    run(async {
+        let grid = resting().await;
+        let level = grid.sim.level_at(1_000.0);
+        // It vanishes with the fill.
+        grid.sim
+            .rows
+            .borrow_mut()
+            .get_mut(&(level + 1))
+            .unwrap()
+            .open = false;
+        grid.sim.trade_to(1_000.0);
+        wait(500).await;
+        let sent = grid.sim.sent.borrow();
+        let stop = sent.iter().find(|order| order.kind == OrderType::StopLoss);
+        let stop = stop.expect("a separate stop");
+        assert_eq!((stop.amount, stop.reduce_only), (1.0, Some(true)));
+        assert_eq!(stop.price, sent[0].stop_loss);
+        drop(sent);
+        status(&grid, "running", "");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_gone_while_its_level_rests_stops_the_fill_then_cancels_the_level() {
+    run(async {
+        let grid = resting().await;
+        let level = grid.sim.level_at(1_000.0);
+        grid.sim.execute(level, 0.4);
+        wait(500).await;
+        grid.sim.writes.borrow_mut().clear();
+        grid.sim.remove(level + 1);
+        grid.sim.publish(safe_cex_algos::Change {
+            orders: true,
+            ..Default::default()
+        });
+        wait(1_000).await;
+        let writes = grid.sim.writes.borrow();
+        let writes: Vec<_> = writes.iter().map(|(_, what)| what.as_str()).collect();
+        assert_eq!(writes, ["Stop", "cancel Level"]);
+        assert!(grid.sim.told("The level at 1000 lost its stop"));
+    })
+    .await;
+}
+
+/// Section 13, case 15.
+#[tokio::test(start_paused = true)]
+async fn a_refused_separate_stop_closes_the_fill_and_pauses() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+        grid.sim.fail(Kind::Stop, vec![busy(); 4]);
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang]);
+        grid.start();
+        wait(50).await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(700).await;
+        assert_eq!(grid.sim.sent(Kind::Market), 0, "retried first");
+        wait(1_000).await;
+        assert_eq!(grid.sim.sent(Kind::Stop), 4, "one and three retries");
+        let sent = grid.sim.sent.borrow();
+        let close = sent.iter().find(|order| kind(order) == Kind::Market);
+        let close = close.expect("a market close");
+        assert_eq!((close.amount, close.reduce_only), (0.3, Some(true)));
+        status(&grid, "paused", "stopUnconfirmed");
+        assert_eq!(grid.sim.position.get(), 0.0);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_the_venue_judged_is_not_retried() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+        grid.sim.fail(Kind::Stop, [rejected()]);
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang]);
+        grid.start();
+        wait(50).await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(200).await;
+        assert_eq!(grid.sim.sent(Kind::Stop), 1);
+        assert_eq!(grid.sim.sent(Kind::Market), 1);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_separate_stop_never_leads_to_a_close() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+        grid.sim.fail(Kind::Stop, [Fault::Lose { landed: false }]);
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang]);
+        grid.start();
+        wait(50).await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(40_000).await;
+        assert_eq!(grid.sim.sent(Kind::Stop), 1);
+        assert_eq!(grid.sim.sent(Kind::Market), 0);
+        status(&grid, "paused", "stopUnconfirmed");
+        assert!(grid.sim.told("Your position may have no stop"));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn when_the_close_is_refused_too_the_user_sees_the_size_then_both_reasons() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+        grid.sim.fail(Kind::Stop, [rejected()]);
+        grid.sim.fail(Kind::Market, vec![rejected(); 4]);
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang]);
+        grid.start();
+        wait(50).await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(5_000).await;
+        assert_eq!(grid.sim.sent(Kind::Market), 4);
+        let detail = grid.state()["detail"].as_str().unwrap().to_owned();
+        assert!(detail.starts_with("0.3 has no stop. Stop: "), "{detail}");
+        assert!(detail.contains("Close: "), "{detail}");
+        status(&grid, "paused", "stopUnconfirmed");
+    })
+    .await;
+}
+
+/// The lead's note on step 2: an unanswered close must not leave its level without an
+/// automatic stop for good.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_close_is_looked_up_and_then_the_rest_is_protected() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+        grid.sim.fail(Kind::Stop, [rejected()]);
+        grid.sim.fail(Kind::Market, [Fault::Lose { landed: true }]);
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Lose]);
+        grid.start();
+        wait(50).await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(30_000).await;
+        assert_eq!(grid.sim.sent(Kind::Market), 1, "never sent twice");
+        assert_eq!(grid.sim.position.get(), 0.0);
+        assert_eq!(grid.state()["unresolved"], json!([]));
+        assert_eq!(grid.state()["inventory"], 0.0);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_old_stop_whose_cancel_is_unknown_pauses_until_settled() {
+    run(async {
+        // Another level still holds, so the venue does not remove the stop by itself.
+        let grid = holding().await;
+        grid.sim.fail_cancel(Kind::Stop, [CancelFault::Lose]);
+        grid.sim.trade_to(1_000.0);
+        wait(500).await;
+        status(&grid, "paused", "stopUnconfirmed");
+        assert_eq!(grid.sim.sent(Kind::Level), 5, "the level does not go back");
+        let live = |grid: &Grid| {
+            let stops = grid.sim.open(Kind::Stop);
+            stops.iter().filter(|(_, row)| !row.waiting).count()
+        };
+        assert_eq!(live(&grid), 2);
+        wait(3_000).await;
+        assert_eq!(live(&grid), 1, "read as still open, then cancelled again");
+        assert_eq!(grid.sim.sent(Kind::Stop), 0);
+    })
+    .await;
+}
+
+// ---- pause, resume, stop ----
+
+/// Section 13, case 8, without the enforced-risk arm.
+#[tokio::test(start_paused = true)]
+async fn a_pause_keeps_the_position_and_its_stop_and_a_resume_carries_on() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.trade_to(1_000.0);
+        wait(500).await;
+        grid.op("grid:pause", json!({"id": "g"})).unwrap();
+        wait(1_000).await;
+        status(&grid, "paused", "user");
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+        assert_eq!(grid.sim.open(Kind::Close).len(), 0);
+        assert_eq!(grid.sim.open(Kind::Stop).len(), 1);
+        assert_eq!(grid.sim.position.get(), 1.0);
+
+        assert_eq!(grid.sim.sent(Kind::Stop), 0, "its own stop is enough");
+
+        grid.op("grid:resume", json!({"id": "g"})).unwrap();
+        wait(3_000).await;
+        status(&grid, "running", "");
+        assert_eq!(grid.level_prices(), ALL[..4]);
+        assert_eq!(grid.sim.open(Kind::Close).len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partly_filled_level_gets_its_own_stop_before_it_is_cancelled() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.4);
+        wait(500).await;
+        grid.sim.writes.borrow_mut().clear();
+        grid.op("grid:pause", json!({"id": "g"})).unwrap();
+        wait(3_000).await;
+        let writes = grid.sim.writes.borrow().clone();
+        let at = |what: &str| {
+            let at = writes.iter().rposition(|(_, write)| write == what);
+            at.unwrap_or_else(|| panic!("no {what} in {writes:?}"))
+        };
+        assert!(at("Stop") < at("cancel Level"));
+        // The level's own stop survived here, so the extra one goes again.
+        assert_eq!(grid.sim.open(Kind::Stop).len(), 1);
+        assert_eq!(grid.sim.position.get(), 0.4);
+        status(&grid, "paused", "user");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partly_filled_level_stays_when_its_separate_stop_fails() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.4);
+        wait(500).await;
+        grid.sim.fail(Kind::Stop, [rejected()]);
+        grid.op("grid:pause", json!({"id": "g"})).unwrap();
+        wait(3_000).await;
+        assert_eq!(grid.level_prices(), [1_000.0]);
+        assert_eq!(grid.sim.sent(Kind::Market), 0, "its own stop covers it");
+        status(&grid, "paused", "stopUnconfirmed");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_level_that_fills_while_it_is_cancelled_is_read_and_kept() {
+    run(async {
+        let grid = resting().await;
+        let level = grid.sim.level_at(1_000.0);
+        grid.sim.silent.set(true);
+        grid.sim.execute(level, 1.0);
+        grid.sim.silent.set(false);
+        grid.op("grid:pause", json!({"id": "g"})).unwrap();
+        wait(1_000).await;
+        assert_eq!(grid.state()["inventory"], 1.0);
+        assert_eq!(grid.sim.open(Kind::Stop).len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_level_cancel_pauses_and_is_not_replaced() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Lose]);
+        grid.op("grid:pause", json!({"id": "g"})).unwrap();
+        wait(500).await;
+        assert_eq!(grid.level_prices().len(), 1);
+        assert!(grid.sim.told("couldn’t confirm that a level was cancelled"));
+        assert_eq!(grid.sim.sent(Kind::Level), 5);
+        wait(3_000).await;
+        assert_eq!(grid.level_prices(), [] as [f64; 0], "still open, so again");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_keeps_the_position_unless_the_user_says_close() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.trade_to(1_000.0);
+        wait(500).await;
+        grid.op("grid:stop", json!({"id": "g"})).unwrap();
+        wait(2_000).await;
+        status(&grid, "stopped", "user");
+        assert_eq!(grid.sim.position.get(), 1.0);
+        assert_eq!(grid.sim.open(Kind::Stop).len(), 1, "its stop stays");
+        assert!(grid.factory.active_grids().is_empty());
+
+        let grid = resting().await;
+        grid.sim.trade_to(1_000.0);
+        wait(500).await;
+        grid.op("grid:stop", json!({"id": "g", "close": true}))
+            .unwrap();
+        wait(2_000).await;
+        status(&grid, "stopped", "user");
+        assert_eq!(grid.sim.position.get(), 0.0);
+        assert!(grid.sim.rows.borrow().values().all(|row| !row.open));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_duration_ends_the_grid_as_the_user_chose() {
+    run(async {
+        for (ending, left) in [("keep", 1.0), ("close", 0.0)] {
+            let grid = Grid::at(1_010.0);
+            let mut start = grid.start_json(params());
+            start["durationMs"] = json!(60_000);
+            start["onDuration"] = json!(ending);
+            grid.op("grid:start", start).unwrap();
+            wait(3_000).await;
+            grid.sim.trade_to(1_000.0);
+            wait(55_000).await;
+            status(&grid, "running", "");
+            wait(5_000).await;
+            status(&grid, "stopped", "duration");
+            assert_eq!(grid.sim.position.get(), left);
+        }
+    })
+    .await;
+}
+
+// ---- section 6, the loss limit ----
+
+/// A grid holding two levels, with 180 a unit still to lose before its venue stops.
+async fn holding() -> Grid {
+    let grid = resting().await;
+    grid.sim.trade_to(975.0);
+    wait(1_000).await;
+    assert_eq!(grid.sim.position.get(), 2.0);
+    grid
+}
+
+/// Section 13, cases 3 and 11: the host closes first when no venue stop can.
+#[tokio::test(start_paused = true)]
+async fn at_the_loss_limit_the_close_does_not_wait_for_the_cancels() {
+    run(async {
+        let grid = holding().await;
+        grid.sim.writes.borrow_mut().clear();
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang]);
+        // Mark falls through the stops without the simulated venue firing any.
+        grid.sim.quote(480.0);
+        wait(100).await;
+        let writes = grid.sim.writes.borrow().clone();
+        assert_eq!(writes[0].1, "Market", "{writes:?}");
+        assert_eq!(writes[0].0, writes[1].0, "in the same moment");
+        assert!(writes[1..].iter().any(|(_, what)| what == "cancel Level"));
+        assert_eq!(grid.sim.position.get(), 0.0);
+        status(&grid, "stopping", "maxLoss");
+
+        // A late fill of the level whose cancel is unanswered is closed the same way.
+        let left = grid.sim.open(Kind::Level);
+        assert_eq!(left.len(), 1);
+        grid.sim.execute(left[0].0, 1.0);
+        wait(3_000).await;
+        assert_eq!(grid.sim.sent(Kind::Market), 2);
+        wait(12_000).await;
+        status(&grid, "stopped", "maxLoss");
+        assert_eq!(grid.sim.position.get(), 0.0);
+        assert!(grid.sim.rows.borrow().values().all(|row| !row.open));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_venue_stop_that_fires_ends_the_grid_as_max_loss() {
+    run(async {
+        let grid = holding().await;
+        let stop = grid.sim.open(Kind::Stop);
+        let live = stop.iter().find(|(_, row)| !row.waiting).unwrap();
+        grid.sim.execute(live.0, 1.0);
+        wait(3_000).await;
+        status(&grid, "stopped", "maxLoss");
+        assert_eq!(grid.sim.position.get(), 0.0);
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unsent_loss_close_is_retried_three_times_and_the_stops_stay() {
+    run(async {
+        let grid = holding().await;
+        grid.sim.fail(Kind::Market, vec![busy(); 20]);
+        grid.sim.quote(480.0);
+        wait(30_000).await;
+        assert_eq!(grid.sim.sent(Kind::Market), 4);
+        assert_eq!(grid.sim.open(Kind::Stop).len(), 2);
+        assert!(grid.sim.told("Check your position"));
+        status(&grid, "stopping", "maxLoss");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_loss_close_is_never_resent() {
+    run(async {
+        let grid = holding().await;
+        grid.sim.fail(Kind::Market, [Fault::Lose { landed: false }]);
+        grid.sim.quote(480.0);
+        wait(60_000).await;
+        assert_eq!(grid.sim.sent(Kind::Market), 1);
+        assert_eq!(grid.sim.open(Kind::Stop).len(), 2);
+        assert!(grid.sim.told("Check your position"));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loss_close_refused_for_resting_closes_waits_for_them_to_go() {
+    run(async {
+        let grid = holding().await;
+        grid.sim.fail(Kind::Market, [rejected()]);
+        grid.sim.quote(480.0);
+        wait(5_000).await;
+        let writes = grid.sim.writes.borrow().clone();
+        let last_close = writes
+            .iter()
+            .rposition(|(_, w)| w == "cancel Close")
+            .unwrap();
+        let retry = writes.iter().rposition(|(_, w)| w == "Market").unwrap();
+        assert!(last_close < retry);
+        status(&grid, "stopped", "maxLoss");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_loss_limit_still_works_while_paused() {
+    run(async {
+        let grid = holding().await;
+        grid.op("grid:pause", json!({"id": "g"})).unwrap();
+        wait(1_000).await;
+        grid.sim.quote(480.0);
+        wait(3_000).await;
+        status(&grid, "stopped", "maxLoss");
+        assert_eq!(grid.sim.position.get(), 0.0);
+    })
+    .await;
+}
+
+// ---- uncertain fills and the live position ----
+
+#[tokio::test(start_paused = true)]
+async fn fills_missed_while_the_feed_was_down_are_read_back() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.silent.set(true);
+        grid.sim.trade_to(975.0);
+        wait(1_000).await;
+        assert_eq!(grid.state()["inventory"], 0.0);
+        grid.sim.reconnect();
+        wait(2_000).await;
+        assert_eq!(grid.state()["inventory"], 2.0);
+        assert_eq!(grid.sim.open(Kind::Close).len(), 2);
+        status(&grid, "running", "");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_but_protection_is_placed_while_fills_are_uncertain() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.silent.set(true);
+        grid.sim.trade_to(1_000.0);
+        grid.sim.lookups_fail.set(true);
+        grid.sim.reconnect();
+        wait(5_000).await;
+        assert_eq!(grid.sim.sent(Kind::Close), 0);
+        assert_eq!(grid.sim.sent(Kind::Market), 0);
+        wait(20_000).await;
+        assert_eq!(grid.status().0, "paused");
+        assert_eq!(grid.sim.sent(Kind::Market), 0);
+        assert!(!grid.sim.open(Kind::Stop).is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_position_the_user_changed_pauses_the_grid() {
+    run(async {
+        let grid = holding().await;
+        grid.sim.position.set(3.5);
+        grid.sim.publish(safe_cex_algos::Change {
+            positions: true,
+            ..Default::default()
+        });
+        wait(4_000).await;
+        status(&grid, "running", "");
+        wait(2_000).await;
+        status(&grid, "paused", "positionMismatch");
+        assert_eq!(grid.sim.position.get(), 3.5, "it does not guess");
+    })
+    .await;
+}
+
+/// The lead's note on step 2: a close must not come out a lot too big.
+#[tokio::test(start_paused = true)]
+async fn a_close_never_exceeds_the_live_position() {
+    run(async {
+        let grid = holding().await;
+        grid.sim.position.set(1.2004);
+        grid.sim.publish(safe_cex_algos::Change {
+            positions: true,
+            ..Default::default()
+        });
+        grid.op("grid:stop", json!({"id": "g", "close": true}))
+            .unwrap();
+        wait(20).await;
+        let sent = grid.sim.sent.borrow();
+        let close = sent.iter().find(|order| kind(order) == Kind::Market);
+        assert_eq!(close.unwrap().amount, 1.2);
+    })
+    .await;
+}
+
+// ---- re-anchor ----
+
+async fn anchored(min_notional: f64) -> Grid {
+    let grid = Grid::at(1_010.0);
+    let mut start = grid.start_json(params());
+    start["reanchor"] = json!(true);
+    grid.op("grid:start", start).unwrap();
+    wait(3_000).await;
+    grid.host.min_notional.set(min_notional);
+    grid
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flat_grid_moves_only_after_every_old_level_is_gone() {
+    run(async {
+        let grid = anchored(10.0).await;
+        grid.sim.writes.borrow_mut().clear();
+        grid.sim.quote(1_055.0);
+        wait(5_000).await;
+        assert_eq!(
+            grid.level_prices(),
+            [950.0, 975.0, 1_000.0, 1_025.0, 1_050.0]
+        );
+        let writes = grid.sim.writes.borrow().clone();
+        let first = writes.iter().position(|(_, what)| what == "Level").unwrap();
+        let cancels = writes.iter().filter(|(_, what)| what == "cancel Level");
+        assert_eq!((first, cancels.count()), (5, 5));
+        for pair in writes.windows(2) {
+            assert!(pair[1].0 - pair[0].0 >= 124.0, "at most 8 a second");
+        }
+        grid.sim.quote(1_105.0);
+        wait(5_000).await;
+        assert_eq!(grid.level_prices()[4], 1_050.0, "once a minute at most");
+        wait(60_000).await;
+        grid.sim.quote(1_105.1);
+        wait(5_000).await;
+        assert_eq!(grid.level_prices()[4], 1_100.0);
+    })
+    .await;
+}
+
+/// Section 13, case 14.
+#[tokio::test(start_paused = true)]
+async fn a_fill_in_the_middle_of_a_move_ends_it() {
+    run(async {
+        let grid = anchored(10.0).await;
+        grid.sim.quote(1_055.0);
+        wait(200).await;
+        let left = grid.level_prices();
+        assert!((1..5).contains(&left.len()), "{left:?}");
+        grid.sim
+            .execute(grid.sim.level_at(left[left.len() - 1]), 1.0);
+        wait(5_000).await;
+        let sent = grid.sim.sent.borrow();
+        let levels = sent.iter().filter(|order| kind(order) == Kind::Level);
+        for order in levels {
+            assert!(ALL.contains(&order.price.unwrap()));
+            assert_eq!(order.stop_loss, sent[0].stop_loss);
+        }
+        drop(sent);
+        assert_eq!(grid.level_prices().len(), 4, "the others are back");
+        assert_eq!(grid.state()["shift"], 0);
+        status(&grid, "running", "");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_below_the_venue_minimum_pauses() {
+    run(async {
+        let grid = anchored(990.0).await;
+        grid.sim.quote(1_055.0);
+        wait(3_000).await;
+        status(&grid, "paused", "belowMinimum");
+    })
+    .await;
+}
+
+// ---- starts and updates ----
+
+/// Section 13, cases 6 and 12.
+#[tokio::test(start_paused = true)]
+async fn starts_are_refused_before_anything_is_sent() {
+    run(async {
+        let refused = |change: &dyn Fn(&Grid) -> serde_json::Value, text: &str| {
+            let grid = Grid::at(1_010.0);
+            let start = change(&grid);
+            let error = grid.op("grid:start", start).unwrap_err();
+            assert!(error.contains(text), "{error}");
+            assert!(grid.sim.sent.borrow().is_empty());
+            assert!(grid.factory.active_grids().is_empty());
+        };
+        let with = |params| move |grid: &Grid| grid.start_json(params);
+        let small = GridParams {
+            size: 0.05,
+            max_loss: 10.0,
+            ..params()
+        };
+        refused(&with(small), "BelowMinimum");
+        let tight = GridParams {
+            max_loss: 100.0,
+            ..params()
+        };
+        refused(&with(tight), "StopInsideRange");
+        let narrow = GridParams {
+            lower: 999.0,
+            ..params()
+        };
+        refused(&with(narrow), "SpacingBelowFees");
+        let changed = |grid: &Grid| {
+            let mut start = grid.start_json(params());
+            start["plan"]["stopPrice"] = json!(700.0);
+            start
+        };
+        refused(&changed, "plan changed");
+        let holding = |grid: &Grid| {
+            grid.sim.position.set(-0.5);
+            grid.sim.publish(Default::default());
+            grid.start_json(params())
+        };
+        refused(&holding, "Close your BTC position first");
+        let busy = |grid: &Grid| {
+            grid.host.refusal.replace(Some("A chase is running".into()));
+            grid.start_json(params())
+        };
+        refused(&busy, "A chase is running");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_grid_a_symbol_and_one_use_of_an_id() {
+    run(async {
+        let grid = resting().await;
+        let again = grid
+            .op("grid:start", grid.start_json(params()))
+            .unwrap_err();
+        assert!(again.contains("already running"), "{again}");
+        let mut other = grid.start_json(params());
+        other["id"] = json!("other");
+        let error = grid.op("grid:start", other).unwrap_err();
+        assert!(error.contains("already running on BTC"), "{error}");
+        assert!(grid.op("grid:pause", json!({"id": "missing"})).is_err());
+    })
+    .await;
+}
+
+/// Section 13, case 7.
+#[tokio::test(start_paused = true)]
+async fn an_update_during_an_unanswered_command_is_refused() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.start();
+        let update = || json!({"id": "g", "reanchor": true});
+        let error = grid.op("grid:update", update()).unwrap_err();
+        assert!(error.contains("waiting for the exchange"), "{error}");
+        assert_eq!(grid.state()["reanchor"], false);
+        wait(3_000).await;
+        grid.op("grid:update", update()).unwrap();
+        assert_eq!(grid.state()["reanchor"], true);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_range_changes_only_while_paused_and_empty() {
+    run(async {
+        let grid = resting().await;
+        let wider = GridParams {
+            lower: 880.0,
+            max_loss: 1_100.0,
+            ..params()
+        };
+        let mut update = json!({"id": "g", "range": grid.start_json(wider)});
+        update["plan"] = update["range"]["plan"].clone();
+        let error = grid.op("grid:update", update.clone()).unwrap_err();
+        assert!(error.contains("Pause the grid"), "{error}");
+        grid.op("grid:pause", json!({"id": "g"})).unwrap();
+        wait(1_000).await;
+        grid.op("grid:update", update).unwrap();
+        grid.op("grid:resume", json!({"id": "g"})).unwrap();
+        wait(3_000).await;
+        assert_eq!(grid.level_prices(), [880.0, 910.0, 940.0, 970.0, 1_000.0]);
+    })
+    .await;
+}

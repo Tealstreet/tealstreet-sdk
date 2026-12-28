@@ -1,0 +1,1797 @@
+//! One grid's state, and what it does next. Pure: events go in, [`Effect`]s come out, and
+//! the factory runs them. Every rule about an answer comes from `outcome.rs`; this file
+//! decides when to ask.
+//!
+//! [`GridBook::step`] derives each level's next write from what is known now, so a late
+//! fill, a refused order and a resume all take the same path.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use safe_cex_engine::engine::Fill;
+use safe_cex_engine::model::{OrderSide, OrderType, PlaceOrderOpts, TimeInForce};
+use serde_json::{Value, json};
+
+use crate::answer::{AttachedRow, Found, Placed, Status, StopLeg};
+use crate::ledger::Ledger;
+use crate::outcome::*;
+use crate::plan::{Fees, GridParams, GridPlan, GridSide, MarketRules, PlanContext, Quote};
+use crate::reanchor::{Reanchor, ReanchorInput, reanchor};
+use crate::rounding::{Round, steps, to_step};
+
+pub(crate) type Key = u64;
+
+/// The grid's own pace for writes that protect nothing: 8 a second.
+const PACE_MS: f64 = 125.0;
+/// Between a stop or close proven unsent and its next try.
+const PROTECTION_RETRY_MS: f64 = 250.0;
+/// A fill and the position it changes arrive in different frames.
+const POSITION_GRACE_MS: f64 = 5_000.0;
+const POSITION_REREAD_MS: f64 = 2_000.0;
+const POST_ONLY_RETRY_MS: f64 = 1_000.0;
+const KEPT_ENDED_ORDERS: usize = 512;
+const KEPT_STRAY_FILLS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    Open(usize),
+    /// The stop the venue made with the level.
+    Attached(usize),
+    /// A separate stop.
+    Stop(usize),
+    Close(usize),
+    /// A market close: of one level's unprotected fill, or of everything.
+    Market(Option<usize>),
+}
+
+impl Role {
+    fn is_stop(self) -> bool {
+        matches!(self, Self::Attached(_) | Self::Stop(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Sending,
+    /// May exist. Counted as live, never resent.
+    Unknown,
+    Live,
+    Ended,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cancel {
+    No,
+    Sent,
+    /// Accepted: the order is read for what filled first.
+    Answered,
+    Lost,
+}
+
+#[derive(Clone, Debug)]
+struct Order {
+    role: Role,
+    client_id: Option<String>,
+    id: Option<String>,
+    /// The limit or trigger price.
+    price: f64,
+    amount: f64,
+    /// The most any source has reported.
+    filled: f64,
+    /// What fill events alone add up to, so a fill read before its event counts once.
+    from_events: f64,
+    state: State,
+    cancel: Cancel,
+    checks: usize,
+    check_at: Option<f64>,
+    reading: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Level {
+    open: Option<Key>,
+    attached: Option<Key>,
+    stops: Vec<Key>,
+    closes: Vec<Key>,
+    markets: Vec<Key>,
+    filled: f64,
+    closed: f64,
+    refusals: u32,
+    retry_at: f64,
+    /// Its opening order must go: the stop is refused, gone or unconfirmed.
+    condemned: bool,
+    stop_refused: bool,
+    stop_retries: u32,
+    protect_at: f64,
+    /// No separate stop could be placed, and why.
+    stop_failed: Option<String>,
+    close_due: bool,
+    close_retries: u32,
+    cancel_closes: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnDuration {
+    Keep,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Running,
+    Paused,
+    Stopping { close: bool },
+    Stopped,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Effect {
+    Place {
+        key: Key,
+        order: Box<PlaceOrderOpts>,
+    },
+    Cancel {
+        key: Key,
+        id: String,
+        /// It can only reduce the position.
+        reduces: bool,
+    },
+    LookUp {
+        key: Key,
+        client_id: String,
+    },
+    ReadPositions,
+    Tell {
+        message: String,
+    },
+}
+
+/// What the grid sees when it decides.
+pub(crate) struct View<'a> {
+    pub now: f64,
+    pub quote: Option<Quote>,
+    /// The account's position on the symbol, positive on the grid's side.
+    pub live: f64,
+    pub context: &'a dyn Fn() -> Result<PlanContext, String>,
+    pub mint: &'a dyn Fn() -> String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Settings {
+    pub reanchor: bool,
+    pub on_duration: OnDuration,
+    pub duration_ms: Option<f64>,
+}
+
+pub(crate) struct GridBook {
+    pub(crate) id: String,
+    pub(crate) symbol: String,
+    params: GridParams,
+    settings: Settings,
+    market: MarketRules,
+    fees: Fees,
+    /// The admitted plan, whose size and notional cap every later one.
+    start: GridPlan,
+    plan: GridPlan,
+    moving: Option<GridPlan>,
+    moved_at: Option<f64>,
+    move_refused: Option<String>,
+    levels: Vec<Level>,
+    orders: BTreeMap<Key, Order>,
+    ended: VecDeque<Order>,
+    strays: VecDeque<Fill>,
+    next_key: Key,
+    ledger: Ledger,
+    mode: Mode,
+    reason: Option<StopReason>,
+    detail: String,
+    started_at: f64,
+    paced_until: f64,
+    /// Fills may have been missed: place only protection until the venue is read again.
+    uncertain: bool,
+    mismatch_since: Option<f64>,
+    reading_positions: bool,
+    read_positions_at: f64,
+    /// A position read that began after the last change to what the grid holds.
+    positions_fresh: bool,
+    /// Something filled while the position was being read, so that read proves nothing.
+    read_outdated: bool,
+    close_retries: u32,
+    close_retry_at: f64,
+    close_after_closes: bool,
+    close_given_up: bool,
+    effects: Vec<Effect>,
+}
+
+impl GridBook {
+    pub(crate) fn new(
+        id: String,
+        symbol: String,
+        params: GridParams,
+        settings: Settings,
+        context: &PlanContext,
+        plan: GridPlan,
+        now: f64,
+    ) -> Self {
+        Self {
+            id,
+            symbol,
+            params,
+            settings,
+            market: context.market,
+            fees: context.fees,
+            moving: None,
+            moved_at: None,
+            move_refused: None,
+            levels: vec![Level::default(); plan.levels.len()],
+            orders: BTreeMap::new(),
+            ended: VecDeque::new(),
+            strays: VecDeque::new(),
+            next_key: 1,
+            ledger: Ledger::new(params.side, context.market.contract_size),
+            start: plan.clone(),
+            plan,
+            mode: Mode::Running,
+            reason: None,
+            detail: String::new(),
+            started_at: now,
+            paced_until: 0.0,
+            uncertain: false,
+            mismatch_since: None,
+            reading_positions: false,
+            read_positions_at: 0.0,
+            positions_fresh: false,
+            read_outdated: false,
+            close_retries: 0,
+            close_retry_at: 0.0,
+            close_after_closes: false,
+            close_given_up: false,
+            effects: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.mode == Mode::Stopped
+    }
+
+    pub(crate) fn side(&self) -> GridSide {
+        self.params.side
+    }
+
+    // ---- user controls ----
+
+    pub(crate) fn pause(&mut self, view: &View<'_>) -> Result<Vec<Effect>, String> {
+        if self.mode != Mode::Running {
+            return Err("The grid isn’t running".into());
+        }
+        self.mode = Mode::Paused;
+        self.reason = Some(StopReason::User);
+        self.detail.clear();
+        self.moving = None;
+        Ok(self.step(view))
+    }
+
+    /// Runs again once every order and the position have been read back and agree.
+    pub(crate) fn resume(&mut self, view: &View<'_>) -> Result<Vec<Effect>, String> {
+        if self.mode != Mode::Paused {
+            return Err("The grid isn’t paused".into());
+        }
+        self.mode = Mode::Running;
+        self.reason = None;
+        self.detail.clear();
+        for level in &mut self.levels {
+            level.refusals = 0;
+            level.retry_at = 0.0;
+            level.stop_retries = 0;
+            level.stop_failed = None;
+            level.close_due = false;
+            level.close_retries = 0;
+            level.cancel_closes = false;
+        }
+        self.reconcile(view.now);
+        Ok(self.step(view))
+    }
+
+    pub(crate) fn stop(&mut self, close: bool, view: &View<'_>) -> Result<Vec<Effect>, String> {
+        match self.mode {
+            Mode::Stopped => return Err("The grid has already stopped".into()),
+            Mode::Stopping { close: true } => return Ok(Vec::new()),
+            _ => {}
+        }
+        self.end(close, StopReason::User);
+        Ok(self.step(view))
+    }
+
+    /// `settings` may change at any time, `replan` only while paused and empty.
+    pub(crate) fn update(
+        &mut self,
+        settings: Settings,
+        replan: Option<(GridParams, PlanContext, GridPlan)>,
+        view: &View<'_>,
+    ) -> Result<Vec<Effect>, String> {
+        if !matches!(self.mode, Mode::Running | Mode::Paused) {
+            return Err("The grid is stopping".into());
+        }
+        if self.unanswered() {
+            return Err(
+                "The grid is waiting for the exchange to answer an order. Try again in a moment."
+                    .into(),
+            );
+        }
+        if let Some((params, context, plan)) = replan {
+            if self.mode != Mode::Paused {
+                return Err("Pause the grid before changing its range, size or loss limit".into());
+            }
+            if !self.flat() || !self.orders.is_empty() {
+                return Err("The grid still holds a position or open orders. Its range, size and loss limit can change once it has none.".into());
+            }
+            self.params = params;
+            self.market = context.market;
+            self.fees = context.fees;
+            self.levels = vec![Level::default(); plan.levels.len()];
+            self.start = plan.clone();
+            self.plan = plan;
+            self.moved_at = None;
+        }
+        self.settings = settings;
+        Ok(self.step(view))
+    }
+
+    pub(crate) fn settings(&self) -> Settings {
+        self.settings
+    }
+
+    // ---- events ----
+
+    /// The feed was down, so fills may be missing.
+    pub(crate) fn reconcile(&mut self, now: f64) {
+        self.uncertain = true;
+        self.outdate_positions();
+        self.read_positions_at = now;
+        self.mismatch_since = None;
+        let keys: Vec<Key> = self
+            .orders
+            .iter()
+            .filter(|(_, order)| !matches!(order.state, State::Sending | State::Ended))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in keys {
+            self.check(key, now, true);
+        }
+    }
+
+    pub(crate) fn fill(&mut self, fill: &Fill, now: f64) {
+        if fill.symbol != self.symbol {
+            return;
+        }
+        let named = |order: &Order| order.id.as_deref() == Some(&fill.order_id);
+        if let Some((&key, _)) = self.orders.iter().find(|(_, order)| named(order)) {
+            let order = self.orders.get_mut(&key).expect("just found");
+            order.from_events += fill.amount;
+            let total = order.from_events;
+            self.filled(key, total, Some(fill.price), now);
+        } else if !self.ended.iter().any(named) {
+            // Its placement may not have been answered yet, or it is the user's own order.
+            if self.strays.len() == KEPT_STRAY_FILLS {
+                self.strays.pop_front();
+            }
+            self.strays.push_back(fill.clone());
+        }
+    }
+
+    /// The account's open orders changed: `rows` are `(id, filled)`.
+    pub(crate) fn rows(&mut self, filled: impl Fn(&str) -> Option<f64>, now: f64) {
+        let seen: Vec<(Key, f64)> = self
+            .orders
+            .iter()
+            .filter(|(_, order)| order.state != State::Ended)
+            .filter_map(|(key, order)| Some((*key, filled(order.id.as_deref()?)?)))
+            .collect();
+        for (key, total) in seen {
+            self.filled(key, total, None, now);
+        }
+    }
+
+    /// Orders the venue no longer lists. A waiting stop is not always listed, so absence
+    /// only asks for a read.
+    pub(crate) fn unlisted(&mut self, ids: &[String], now: f64) {
+        let keys: Vec<Key> = self
+            .orders
+            .iter()
+            .filter(|(_, order)| {
+                order.state == State::Live
+                    && order.check_at.is_none()
+                    && !order.reading
+                    && order.cancel == Cancel::No
+                    && order.id.as_ref().is_some_and(|id| ids.contains(id))
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in keys {
+            self.check(key, now, true);
+        }
+    }
+
+    pub(crate) fn live_ids(&self) -> Vec<String> {
+        self.orders
+            .values()
+            .filter(|order| order.state != State::Ended)
+            .filter_map(|order| order.id.clone())
+            .collect()
+    }
+
+    pub(crate) fn placed(&mut self, key: Key, answer: Placed, now: f64) {
+        let Some(role) = self.orders.get(&key).map(|order| order.role) else {
+            return;
+        };
+        match answer {
+            Placed::Accepted { id, stop, reason } => {
+                self.order(key).state = State::Live;
+                match id {
+                    Some(id) => self.named(key, id, now),
+                    None => self.check(key, now, true),
+                }
+                match role {
+                    Role::Open(index) => self.level_accepted(index, stop, &reason, now),
+                    Role::Market(_) => {
+                        // It fills at once or not at all, so an answer without a fill is read.
+                        if self.order(key).state == State::Live {
+                            self.check(key, now, false);
+                        }
+                        self.outdate_positions();
+                    }
+                    Role::Stop(index) => self.levels[index].stop_retries = 0,
+                    Role::Close(index) => self.levels[index].refusals = 0,
+                    Role::Attached(_) => {}
+                }
+            }
+            Placed::Failed { placement, reason } => {
+                if placement == Placement::Unknown {
+                    self.order(key).state = State::Unknown;
+                    self.check(key, now, false);
+                } else {
+                    self.forget(key);
+                }
+                match role {
+                    Role::Open(index) | Role::Close(index) => {
+                        self.level_failed(index, role, placement, &reason, now)
+                    }
+                    Role::Stop(index) => self.stop_failed(index, placement, reason, now),
+                    Role::Market(index) => self.market_failed(index, placement, &reason, now),
+                    Role::Attached(_) => {}
+                }
+            }
+        }
+    }
+
+    fn level_accepted(&mut self, index: usize, stop: StopLeg, reason: &str, now: f64) {
+        if stop == StopLeg::Refused {
+            // `attached_stop_absent`: cancel the level now, and `protect` stops whatever has
+            // filled. Neither write waits for the other.
+            let level = &mut self.levels[index];
+            level.condemned = true;
+            level.stop_refused = true;
+            let action = self.refused(index, Placement::NotSent { retryable: true }, now);
+            if let LevelAction::Pause(why) = action {
+                self.halt(
+                    why,
+                    format!("The exchange refused a level’s stop: {reason}"),
+                );
+            }
+            return;
+        }
+        let key = self.add(Order {
+            role: Role::Attached(index),
+            client_id: None,
+            id: None,
+            price: self.plan.stop_price,
+            amount: self.plan.level_size,
+            filled: 0.0,
+            from_events: 0.0,
+            state: State::Unknown,
+            cancel: Cancel::No,
+            checks: 0,
+            check_at: None,
+            reading: false,
+        });
+        self.levels[index].attached = Some(key);
+        self.check(key, now, true);
+    }
+
+    fn refused(&mut self, index: usize, placement: Placement, now: f64) -> LevelAction {
+        let level = &mut self.levels[index];
+        level.refusals += 1;
+        let action = level_placement(placement, level.refusals);
+        level.retry_at = now
+            + match action {
+                LevelAction::RetryAfter { ms } => ms as f64,
+                _ => POST_ONLY_RETRY_MS,
+            };
+        if action == LevelAction::WaitForMarket {
+            level.refusals = 0;
+        }
+        action
+    }
+
+    fn level_failed(
+        &mut self,
+        index: usize,
+        role: Role,
+        placement: Placement,
+        reason: &str,
+        now: f64,
+    ) {
+        match self.refused(index, placement, now) {
+            LevelAction::RetryAfter { .. } | LevelAction::WaitForMarket => {}
+            LevelAction::Pause(why) | LevelAction::Stop(why) => {
+                let what = if matches!(role, Role::Close(_)) {
+                    "closing order"
+                } else {
+                    "level"
+                };
+                let result = if placement == Placement::Unknown {
+                    "We couldn’t confirm"
+                } else {
+                    "The exchange didn’t accept"
+                };
+                self.halt(why, format!("{result} a grid {what}: {reason}"));
+            }
+        }
+    }
+
+    fn stop_failed(&mut self, index: usize, placement: Placement, reason: String, now: f64) {
+        let bare = self.bare(index);
+        // A level's own live stop still covers a fill whose separate stop failed.
+        let bare = if self.attached_covers(index) {
+            Some(0.0)
+        } else {
+            bare
+        };
+        let level = &mut self.levels[index];
+        match separate_stop(placement, level.stop_retries, bare) {
+            StopAction::Retry => {
+                level.stop_retries += 1;
+                level.protect_at = now + PROTECTION_RETRY_MS;
+            }
+            StopAction::PauseUnconfirmed { look_up, warn } => {
+                if !look_up {
+                    level.stop_failed = Some(reason.clone());
+                }
+                let message = if warn {
+                    format!("Your position may have no stop. We couldn’t confirm it: {reason}")
+                } else {
+                    format!("A separate stop wasn’t placed: {reason}")
+                };
+                self.halt(StopReason::StopUnconfirmed, message);
+            }
+            StopAction::CloseThenPause { size } => {
+                level.stop_failed = Some(reason.clone());
+                level.close_due = true;
+                level.close_retries = 0;
+                level.protect_at = 0.0;
+                let message = format!(
+                    "The exchange refused a stop, so {size} is being closed at market: {reason}"
+                );
+                self.halt(StopReason::StopUnconfirmed, message);
+            }
+        }
+    }
+
+    fn market_failed(
+        &mut self,
+        index: Option<usize>,
+        placement: Placement,
+        reason: &str,
+        now: f64,
+    ) {
+        let closes_rest = self
+            .orders
+            .values()
+            .any(|order| matches!(order.role, Role::Close(_)) && order.state != State::Ended);
+        let retries = index.map_or(self.close_retries, |at| self.levels[at].close_retries);
+        let action = market_close(placement, retries, closes_rest);
+        let retry_at = now + PROTECTION_RETRY_MS;
+        match (action, index) {
+            (CloseAction::KeepStopsAndTellUser, Some(at)) => {
+                self.levels[at].close_due = false;
+                if placement != Placement::Unknown {
+                    let size = self.bare(at).unwrap_or(self.levels[at].filled);
+                    let stop = self.levels[at].stop_failed.clone().unwrap_or_default();
+                    self.halt(
+                        StopReason::StopUnconfirmed,
+                        format!("{size} has no stop. Stop: {stop}. Close: {reason}"),
+                    );
+                    return;
+                }
+                self.halt(
+                    StopReason::StopUnconfirmed,
+                    format!("We couldn’t confirm the close. Check your position: {reason}"),
+                );
+            }
+            (CloseAction::KeepStopsAndTellUser, None) => {
+                self.close_given_up = placement != Placement::Unknown;
+                self.tell(format!(
+                    "The grid couldn’t close your position. Its stops stay. Check your position: {reason}"
+                ));
+            }
+            (action, Some(at)) => {
+                let level = &mut self.levels[at];
+                level.close_retries += 1;
+                level.protect_at = retry_at;
+                level.cancel_closes |= action == CloseAction::CancelClosingLevelsThenRetry;
+            }
+            (action, None) => {
+                self.close_retries += 1;
+                self.close_retry_at = retry_at;
+                self.close_after_closes = action == CloseAction::CancelClosingLevelsThenRetry;
+            }
+        }
+    }
+
+    pub(crate) fn cancelled(&mut self, key: Key, outcome: CancelOutcome, now: f64) {
+        let Some(order) = self.orders.get_mut(&key) else {
+            return;
+        };
+        if order.state == State::Ended {
+            return;
+        }
+        let role = order.role;
+        if outcome != CancelOutcome::Unconfirmed {
+            order.cancel = Cancel::Answered;
+            self.check(key, now, true);
+            return;
+        }
+        order.cancel = Cancel::Lost;
+        self.check(key, now, false);
+        self.cancel_unconfirmed(role);
+    }
+
+    fn cancel_unconfirmed(&mut self, role: Role) {
+        let closing = self.closing();
+        match role {
+            Role::Open(index) => {
+                let has_stop = self.attached_covers(index);
+                match level_cancel(CancelOutcome::Unconfirmed, closing, has_stop) {
+                    CancelAction::Pause(why) => {
+                        self.halt(why, "We couldn’t confirm that a level was cancelled".into())
+                    }
+                    CancelAction::PauseUnprotected => self.halt(
+                        StopReason::StopUnconfirmed,
+                        format!(
+                            "The level at {} may still be open with no stop",
+                            self.plan.levels[index].open
+                        ),
+                    ),
+                    CancelAction::Ended | CancelAction::ReadOrder | CancelAction::KeepWatching => {}
+                }
+            }
+            _ if closing => {}
+            Role::Attached(_) | Role::Stop(_) => self.halt(
+                StopReason::StopUnconfirmed,
+                "We couldn’t confirm that an old stop was cancelled".into(),
+            ),
+            Role::Close(_) | Role::Market(_) => self.halt(
+                StopReason::UnknownOutcome,
+                "We couldn’t confirm that a closing order was cancelled".into(),
+            ),
+        }
+    }
+
+    pub(crate) fn looked_up(&mut self, key: Key, found: Option<Found>, now: f64) {
+        let Some(order) = self.orders.get_mut(&key) else {
+            return;
+        };
+        order.reading = false;
+        if order.state == State::Ended {
+            return;
+        }
+        let Some(found) = found else {
+            self.still_unsettled(key, now);
+            return;
+        };
+        // A level's stop has no ID of its own until the level names it.
+        if let (Role::Attached(index), None) = (order.role, &order.client_id) {
+            let attached = found.attached.clone();
+            if let Some(open) = self.levels[index].open {
+                self.observe(open, found, now);
+            }
+            self.adopt_attached(key, &attached, now);
+            return;
+        }
+        self.observe(key, found, now);
+    }
+
+    fn adopt_attached(&mut self, key: Key, rows: &[AttachedRow], now: f64) {
+        let half = self.market.amount_step / 2.0;
+        let Some(order) = self.orders.get_mut(&key) else {
+            return;
+        };
+        if order.state == State::Ended {
+            return;
+        }
+        let ours = rows.iter().find(|row| {
+            row.price == order.price
+                && (row.amount - order.amount).abs() < half
+                && row.client_order_id.is_some()
+                && !row.id.is_empty()
+        });
+        let Some(row) = ours else {
+            self.still_unsettled(key, now);
+            return;
+        };
+        order.client_id = row.client_order_id.clone();
+        order.state = State::Live;
+        order.check_at = None;
+        let Role::Attached(index) = order.role else {
+            return;
+        };
+        self.levels[index].refusals = 0;
+        self.named(key, row.id.clone(), now);
+    }
+
+    fn observe(&mut self, key: Key, found: Found, now: f64) {
+        self.named(key, found.id, now);
+        self.filled(key, found.filled, None, now);
+        let Some(order) = self.orders.get_mut(&key) else {
+            return;
+        };
+        if order.state == State::Ended {
+            return;
+        }
+        match (found.status, order.cancel) {
+            (Status::Ended, _) => self.ended(key, now),
+            // The read is older than the cancel it should show.
+            (Status::Open, Cancel::Answered) => self.still_unsettled(key, now),
+            (Status::Open, cancel) => {
+                order.state = State::Live;
+                order.check_at = None;
+                order.checks = 0;
+                if cancel == Cancel::Lost {
+                    // Proven still open, so cancelling again is not a blind resend.
+                    order.cancel = Cancel::No;
+                }
+            }
+        }
+    }
+
+    fn still_unsettled(&mut self, key: Key, now: f64) {
+        let order = self.order(key);
+        let next = next_settle_check(order.checks);
+        order.checks += 1;
+        order.check_at = next.map(|ms| now + ms as f64);
+        if next.is_some() {
+            return;
+        }
+        let (role, state, cancel, checks) = (order.role, order.state, order.cancel, order.checks);
+        if cancel == Cancel::Answered {
+            self.order(key).cancel = Cancel::Lost;
+            self.cancel_unconfirmed(role);
+            return;
+        }
+        match role {
+            Role::Attached(index) => {
+                let filled = self.levels[index].filled;
+                if let AttachedStop::CancelLevelAndPause { warn } =
+                    attached_stop_unconfirmed(checks, Some(filled))
+                {
+                    self.order(key).state = State::Unknown;
+                    self.levels[index].condemned = true;
+                    let open = self.plan.levels[index].open;
+                    self.halt(
+                        StopReason::StopUnconfirmed,
+                        if warn {
+                            format!(
+                                "Your position may have no stop: we couldn’t find the one for the level at {open}"
+                            )
+                        } else {
+                            format!("We couldn’t find the stop for the level at {open}")
+                        },
+                    );
+                }
+            }
+            _ => {
+                let why = if role.is_stop() {
+                    StopReason::StopUnconfirmed
+                } else {
+                    StopReason::UnknownOutcome
+                };
+                self.halt(
+                    why,
+                    match state {
+                        State::Live => "We couldn’t read one of the grid’s orders".into(),
+                        _ => "We couldn’t confirm one of the grid’s orders".to_owned(),
+                    },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn positions_read(&mut self, ok: bool, now: f64) {
+        self.reading_positions = false;
+        self.positions_fresh = ok && !self.read_outdated;
+        if ok {
+            self.read_positions_at = now;
+        } else {
+            self.read_positions_at = now + POSITION_REREAD_MS;
+        }
+    }
+
+    // ---- records ----
+
+    fn order(&mut self, key: Key) -> &mut Order {
+        self.orders.get_mut(&key).expect("the caller holds its key")
+    }
+
+    fn add(&mut self, order: Order) -> Key {
+        let key = self.next_key;
+        self.next_key += 1;
+        self.orders.insert(key, order);
+        key
+    }
+
+    /// Reads the order now, or first after a second for one whose answer was lost.
+    fn check(&mut self, key: Key, now: f64, at_once: bool) {
+        let order = self.order(key);
+        order.checks = usize::from(!at_once);
+        order.check_at = Some(if at_once {
+            now
+        } else {
+            now + SETTLE_CHECKS_MS[0] as f64
+        });
+    }
+
+    /// An order proven never placed.
+    fn forget(&mut self, key: Key) {
+        self.orders.remove(&key);
+        for level in &mut self.levels {
+            for slot in [&mut level.open, &mut level.attached] {
+                if *slot == Some(key) {
+                    *slot = None;
+                }
+            }
+            for list in [&mut level.stops, &mut level.closes, &mut level.markets] {
+                list.retain(|other| *other != key);
+            }
+        }
+    }
+
+    fn named(&mut self, key: Key, id: String, now: f64) {
+        let order = self.order(key);
+        if order.id.is_some() {
+            return;
+        }
+        order.id = Some(id.clone());
+        let (mine, others): (Vec<_>, Vec<_>) =
+            self.strays.drain(..).partition(|fill| fill.order_id == id);
+        self.strays = others.into();
+        for fill in mine {
+            self.fill(&fill, now);
+        }
+    }
+
+    /// `total` is the order's whole fill so far. Without a price it is booked at the
+    /// order's own, which is what a resting limit fills at.
+    fn filled(&mut self, key: Key, total: f64, price: Option<f64>, now: f64) {
+        let half = self.market.amount_step / 2.0;
+        let order = self.order(key);
+        let total = total.min(order.amount);
+        let amount = total - order.filled;
+        if amount < half {
+            return;
+        }
+        order.filled = total;
+        let whole = order.amount - total < half;
+        let (role, price) = (order.role, price.unwrap_or(order.price));
+        self.outdate_positions();
+        match role {
+            Role::Open(index) => {
+                self.ledger.open(price, amount, self.fees.maker);
+                self.levels[index].filled += amount;
+                self.moving = None;
+            }
+            Role::Close(index) => {
+                self.ledger.close(price, amount, self.fees.maker);
+                self.levels[index].closed += amount;
+            }
+            Role::Attached(index) | Role::Stop(index) => {
+                self.ledger.close(price, amount, self.fees.taker);
+                self.levels[index].closed += amount;
+                self.end(true, StopReason::MaxLoss);
+            }
+            Role::Market(index) => {
+                self.ledger.close(price, amount, self.fees.taker);
+                self.share_close(index, amount);
+            }
+        }
+        if whole {
+            self.ended(key, now);
+        }
+    }
+
+    /// Counts a market close against the level it was for, then against any other fill.
+    fn share_close(&mut self, first: Option<usize>, mut amount: f64) {
+        for index in first.into_iter().chain(0..self.levels.len()) {
+            let level = &mut self.levels[index];
+            let part = amount.min((level.filled - level.closed).max(0.0));
+            level.closed += part;
+            amount -= part;
+        }
+    }
+
+    fn ended(&mut self, key: Key, now: f64) {
+        let order = self.order(key);
+        order.state = State::Ended;
+        order.check_at = None;
+        let (role, unfilled) = (order.role, order.filled == 0.0);
+        if let (Role::Market(index), true) = (role, unfilled) {
+            // Counted as a try, so a close that never fills is not sent for ever.
+            let retry = Placement::NotSent { retryable: true };
+            self.market_failed(index, retry, "it didn’t fill", now);
+        }
+        let Role::Open(index) = role else {
+            return;
+        };
+        let Some(attached) = self.levels[index].attached else {
+            return;
+        };
+        if self.order(attached).state == State::Ended {
+            return;
+        }
+        if unfilled {
+            // The venue removes a waiting stop with its level (step 1, run 1).
+            self.order(attached).state = State::Ended;
+            self.order(attached).check_at = None;
+        } else {
+            // It must now be live. A cancel of the remainder may have taken it away.
+            self.order(attached).state = State::Unknown;
+            self.check(attached, now, true);
+        }
+    }
+
+    fn tell(&mut self, message: String) {
+        self.effects.push(Effect::Tell { message });
+    }
+
+    /// Pauses, keeping the position and its stops. A grid already ending keeps ending.
+    fn halt(&mut self, reason: StopReason, message: String) {
+        self.moving = None;
+        if self.mode == Mode::Running {
+            self.mode = Mode::Paused;
+            self.reason = Some(reason);
+            self.detail = message.clone();
+        } else if self.mode == Mode::Paused && reason == StopReason::StopUnconfirmed {
+            // The user must see a missing stop before any earlier reason.
+            self.reason = Some(reason);
+            self.detail = message.clone();
+        }
+        self.tell(message);
+    }
+
+    fn end(&mut self, close: bool, reason: StopReason) {
+        if matches!(self.mode, Mode::Stopping { close: true } | Mode::Stopped) {
+            return;
+        }
+        self.mode = Mode::Stopping { close };
+        self.reason = Some(reason);
+        self.moving = None;
+        self.outdate_positions();
+        self.close_retries = 0;
+        self.close_given_up = false;
+    }
+
+    // ---- facts ----
+
+    fn closing(&self) -> bool {
+        self.mode == Mode::Stopping { close: true }
+    }
+
+    fn flat(&self) -> bool {
+        self.ledger.size < self.market.amount_step / 2.0
+    }
+
+    fn any(&self, test: impl FnMut(&Order) -> bool) -> bool {
+        self.orders.values().any(test)
+    }
+
+    /// A command without an answer, or an order whose state is not known.
+    fn unanswered(&self) -> bool {
+        self.any(|order| {
+            order.state != State::Ended
+                && (order.state != State::Live || order.cancel != Cancel::No)
+        })
+    }
+
+    fn attached_covers(&self, index: usize) -> bool {
+        self.levels[index]
+            .attached
+            .is_some_and(|key| self.orders[&key].state == State::Live)
+    }
+
+    fn level_state(&self, index: usize) -> LevelState {
+        match self.levels[index].open.map(|key| self.orders[&key].state) {
+            None | Some(State::Ended) => LevelState::Ended,
+            Some(State::Live) => LevelState::Resting,
+            Some(State::Sending | State::Unknown) => LevelState::Unknown,
+        }
+    }
+
+    /// The part of a level's fill that no separate stop and no close covers.
+    fn bare(&self, index: usize) -> Option<f64> {
+        let level = &self.levels[index];
+        let stops: f64 = level
+            .stops
+            .iter()
+            .map(|key| &self.orders[key])
+            .filter(|order| order.state == State::Live)
+            .map(|order| order.amount - order.filled)
+            .sum();
+        // A close counts from the moment it is sent. One for everything covers every level.
+        if self.any(|order| order.role == Role::Market(None) && order.state != State::Ended) {
+            return Some(0.0);
+        }
+        let closing: f64 = level
+            .markets
+            .iter()
+            .map(|key| &self.orders[key])
+            .filter(|order| order.state != State::Ended)
+            .map(|order| order.amount - order.filled)
+            .sum();
+        uncovered(
+            level.filled,
+            level.closed + stops + closing,
+            self.market.amount_step,
+        )
+    }
+
+    fn held(&self, index: usize) -> Option<f64> {
+        let level = &self.levels[index];
+        uncovered(level.filled, level.closed, self.market.amount_step)
+    }
+
+    fn protection(&self, index: usize, state: State) -> bool {
+        let level = &self.levels[index];
+        level
+            .stops
+            .iter()
+            .chain(&level.markets)
+            .any(|key| self.orders[key].state == state)
+    }
+
+    /// Whole lots within both the grid's inventory and the live position, rounded down: a
+    /// reduce-only order never takes a lot that is not there.
+    fn closable(&self, wanted: f64, live: f64) -> f64 {
+        to_step(
+            wanted.min(self.ledger.size).min(live).max(0.0),
+            self.market.amount_step,
+            Round::Down,
+        )
+    }
+
+    fn least(&self, price: f64) -> f64 {
+        let market = &self.market;
+        let least = market
+            .min_amount
+            .max(market.min_notional / (price * market.contract_size));
+        to_step(least, market.amount_step, Round::Up).max(market.amount_step)
+    }
+
+    fn sides(&self) -> (OrderSide, OrderSide) {
+        match self.params.side {
+            GridSide::Long => (OrderSide::Buy, OrderSide::Sell),
+            GridSide::Short => (OrderSide::Sell, OrderSide::Buy),
+        }
+    }
+
+    // ---- decisions ----
+
+    pub(crate) fn step(&mut self, view: &View<'_>) -> Vec<Effect> {
+        if self.mode != Mode::Stopped {
+            self.run_checks(view.now);
+            self.check_limits(view);
+            self.check_position(view);
+            for index in 0..self.levels.len() {
+                self.protect(index, view);
+                self.cancel_level(index, view);
+                self.clear(index, view.live);
+            }
+            if self.closing() {
+                self.close_all(view);
+            } else if self.mode == Mode::Running && !self.uncertain {
+                for index in 0..self.levels.len() {
+                    self.place_close(index, view);
+                }
+                self.move_range(view);
+                self.place_open(view);
+            }
+            self.finish(view);
+        }
+        std::mem::take(&mut self.effects)
+    }
+
+    fn run_checks(&mut self, now: f64) {
+        let due: Vec<Key> = self
+            .orders
+            .iter()
+            .filter(|(_, order)| !order.reading && order.check_at.is_some_and(|at| at <= now))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in due {
+            let order = &self.orders[&key];
+            let client_id = match (&order.client_id, order.role) {
+                (Some(id), _) => Some(id.clone()),
+                (None, Role::Attached(index)) => self.levels[index]
+                    .open
+                    .and_then(|open| self.orders[&open].client_id.clone()),
+                _ => None,
+            };
+            let order = self.order(key);
+            order.check_at = None;
+            if let Some(client_id) = client_id {
+                order.reading = true;
+                self.effects.push(Effect::LookUp { key, client_id });
+            }
+        }
+        if self.uncertain
+            && !self.positions_fresh
+            && !self.reading_positions
+            && self.read_positions_at <= now
+        {
+            self.read_positions();
+        }
+    }
+
+    fn outdate_positions(&mut self) {
+        self.positions_fresh = false;
+        self.read_outdated = true;
+    }
+
+    fn read_positions(&mut self) {
+        self.reading_positions = true;
+        self.read_outdated = false;
+        self.effects.push(Effect::ReadPositions);
+    }
+
+    fn check_limits(&mut self, view: &View<'_>) {
+        // While fills may be missing the venue's own stops are the protection.
+        if let Some(quote) = view.quote
+            && quote.mark > 0.0
+            && !self.uncertain
+            && self.ledger.total(quote.mark) <= -self.params.max_loss
+        {
+            self.end(true, StopReason::MaxLoss);
+        }
+        if let Some(duration) = self.settings.duration_ms
+            && view.now >= self.started_at + duration
+            && matches!(self.mode, Mode::Running | Mode::Paused)
+        {
+            self.end(
+                self.settings.on_duration == OnDuration::Close,
+                StopReason::Duration,
+            );
+        }
+    }
+
+    fn check_position(&mut self, view: &View<'_>) {
+        let agrees = (view.live - self.ledger.size).abs() < self.market.amount_step / 2.0;
+        if self.uncertain {
+            let reading = self.any(|order| order.reading || order.check_at.is_some());
+            if reading || !self.positions_fresh {
+                return;
+            }
+            self.uncertain = false;
+            if agrees {
+                return;
+            }
+            self.mismatch(view.live);
+            return;
+        }
+        if agrees {
+            self.mismatch_since = None;
+            return;
+        }
+        if self.mode != Mode::Running && !self.closing() {
+            return;
+        }
+        let since = *self.mismatch_since.get_or_insert(view.now);
+        if view.now < since + POSITION_GRACE_MS || self.reading_positions {
+            return;
+        }
+        if !self.positions_fresh {
+            if self.read_positions_at <= view.now {
+                self.read_positions();
+            }
+        } else if self.mode == Mode::Running {
+            self.mismatch(view.live);
+        }
+    }
+
+    fn mismatch(&mut self, live: f64) {
+        let held = to_step(self.ledger.size, self.market.amount_step, Round::Nearest);
+        self.halt(
+            StopReason::PositionMismatch,
+            format!("Your position ({live}) doesn’t match what the grid holds ({held})"),
+        );
+    }
+
+    /// Gives every fill without a live stop one of its own.
+    fn protect(&mut self, index: usize, view: &View<'_>) {
+        if self.closing() {
+            return;
+        }
+        let level = &self.levels[index];
+        let gone = match level.attached {
+            Some(key) => self.orders[&key].state == State::Ended,
+            None => level.stop_refused,
+        };
+        if !gone {
+            return;
+        }
+        let bare = self.bare(index);
+        match stop_gone(self.level_state(index), bare) {
+            MissingStop::ConfirmedCancel => {}
+            MissingStop::CancelUnprotectedLevel => {
+                if !self.levels[index].condemned {
+                    self.levels[index].condemned = true;
+                    let open = self.plan.levels[index].open;
+                    self.tell(format!(
+                        "The level at {open} lost its stop, so it is being cancelled"
+                    ));
+                }
+            }
+            MissingStop::PlaceStop | MissingStop::PlaceStopThenCancelLevel => {
+                self.stop_separately(index, bare, view);
+                // A stop that cannot be placed must not keep the bare remainder resting.
+                self.levels[index].condemned |= self.levels[index].stop_failed.is_some();
+            }
+        }
+    }
+
+    fn stop_separately(&mut self, index: usize, bare: Option<f64>, view: &View<'_>) {
+        if self.protection(index, State::Sending) || view.now < self.levels[index].protect_at {
+            return;
+        }
+        if self.levels[index].stop_failed.is_some() {
+            self.close_bare(index, view);
+            return;
+        }
+        match protect_after_cancel(bare, self.protection(index, State::Unknown)) {
+            AfterCancel::Covered => {}
+            AfterCancel::PlaceStop { size } => {
+                let key = self.send(Role::Stop(index), self.plan.stop_price, size, view);
+                self.levels[index].stops.push(key);
+            }
+            AfterCancel::PauseAndWarn => {
+                if self.reason != Some(StopReason::StopUnconfirmed) {
+                    self.halt(
+                        StopReason::StopUnconfirmed,
+                        "Your position may have no stop: an earlier stop or close has no answer yet"
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// A stop was refused, so this much of the fill is closed instead.
+    fn close_bare(&mut self, index: usize, view: &View<'_>) {
+        let level = &self.levels[index];
+        let closes_rest = level
+            .closes
+            .iter()
+            .any(|key| self.orders[key].state != State::Ended);
+        if !level.close_due
+            || self.protection(index, State::Unknown)
+            || (level.cancel_closes && closes_rest)
+        {
+            return;
+        }
+        let size = self.closable(self.bare(index).unwrap_or(0.0), view.live);
+        if size > 0.0 {
+            let key = self.send(Role::Market(Some(index)), self.price(view), size, view);
+            self.levels[index].markets.push(key);
+        }
+    }
+
+    fn price(&self, view: &View<'_>) -> f64 {
+        view.quote.map_or(self.plan.stop_price, |quote| quote.mark)
+    }
+
+    fn cancel_level(&mut self, index: usize, view: &View<'_>) {
+        let running = self.mode == Mode::Running;
+        let level = &self.levels[index];
+        if !running || level.cancel_closes {
+            for key in level.closes.clone() {
+                self.cancel(key);
+            }
+        }
+        let level = &self.levels[index];
+        let Some(open) = level.open else {
+            return;
+        };
+        let moving = running && self.moving.is_some();
+        if !(level.condemned || !running || moving)
+            || self.orders[&open].state == State::Ended
+            || self.orders[&open].cancel != Cancel::No
+        {
+            return;
+        }
+        // Cancelling a partly filled level may take its stop away, so the filled part gets
+        // one of its own first. A loss close does not wait for it.
+        if !self.closing() && self.attached_covers(index) && self.held(index) != Some(0.0) {
+            let bare = self.bare(index);
+            if bare != Some(0.0) {
+                if self.levels[index].stop_failed.is_none() {
+                    self.stop_separately(index, bare, view);
+                }
+                return;
+            }
+        }
+        if moving && !self.levels[index].condemned {
+            if view.now < self.paced_until {
+                return;
+            }
+            self.paced_until = view.now + PACE_MS;
+        }
+        self.cancel(open);
+    }
+
+    fn cancel(&mut self, key: Key) {
+        let order = self.order(key);
+        if order.state != State::Live || order.cancel != Cancel::No {
+            return;
+        }
+        let Some(id) = order.id.clone() else {
+            return;
+        };
+        order.cancel = Cancel::Sent;
+        let reduces = !matches!(order.role, Role::Open(_));
+        self.effects.push(Effect::Cancel { key, id, reduces });
+    }
+
+    /// Removes the stops of a level that holds nothing, then frees it to open again.
+    fn clear(&mut self, index: usize, live: f64) {
+        if self.uncertain {
+            return;
+        }
+        let level = &self.levels[index];
+        if level.open.is_none() || self.level_state(index) != LevelState::Ended {
+            return;
+        }
+        let stops: Vec<Key> = level.attached.iter().chain(&level.stops).copied().collect();
+        if self.held(index) != Some(0.0) {
+            // The level's own stop survived, so the separate one is one too many.
+            if self.attached_covers(index) && !self.closing() {
+                for key in self.levels[index].stops.clone() {
+                    self.cancel(key);
+                }
+            }
+            return;
+        }
+        if level
+            .closes
+            .iter()
+            .chain(&level.markets)
+            .any(|key| self.orders[key].state != State::Ended)
+        {
+            return;
+        }
+        if self.closing() && !self.proven_flat(live) && self.levels[index].filled > 0.0 {
+            // Only a fresh flat read lets a loss close remove a stop.
+            return;
+        }
+        for key in &stops {
+            self.cancel(*key);
+        }
+        if stops
+            .iter()
+            .any(|key| self.orders[key].state != State::Ended)
+        {
+            return;
+        }
+        let level = &mut self.levels[index];
+        let done = std::mem::replace(
+            level,
+            Level {
+                refusals: level.refusals,
+                retry_at: level.retry_at,
+                ..Level::default()
+            },
+        );
+        for key in done
+            .open
+            .into_iter()
+            .chain(stops)
+            .chain(done.closes)
+            .chain(done.markets)
+        {
+            if let Some(order) = self.orders.remove(&key) {
+                if self.ended.len() == KEPT_ENDED_ORDERS {
+                    self.ended.pop_front();
+                }
+                self.ended.push_back(order);
+            }
+        }
+    }
+
+    fn place_close(&mut self, index: usize, view: &View<'_>) {
+        let level = &self.levels[index];
+        if view.now < level.retry_at || level.cancel_closes {
+            return;
+        }
+        let resting = |keys: &[Key]| -> f64 {
+            keys.iter()
+                .map(|key| &self.orders[key])
+                .filter(|order| order.state != State::Ended)
+                .map(|order| order.amount - order.filled)
+                .sum()
+        };
+        let wanted = level.filled - level.closed - resting(&level.closes) - resting(&level.markets);
+        if wanted < self.market.amount_step / 2.0 {
+            return;
+        }
+        let taken: f64 = self
+            .levels
+            .iter()
+            .map(|level| resting(&level.closes) + resting(&level.markets))
+            .sum();
+        let price = self.plan.levels[index].close;
+        let size = self.closable(wanted, view.live - taken);
+        let least = self.least(price);
+        // What is still to fill must not end up too small to close on its own.
+        let rest = match self.level_state(index) {
+            LevelState::Ended => 0.0,
+            _ => self.plan.level_size - level.filled,
+        };
+        let strands = rest > self.market.amount_step / 2.0
+            && steps(rest, self.market.amount_step, Round::Nearest)
+                < steps(least, self.market.amount_step, Round::Nearest);
+        if size < least || strands {
+            return;
+        }
+        let key = self.send(Role::Close(index), price, size, view);
+        self.levels[index].closes.push(key);
+    }
+
+    /// Opens one level at a time, nearest the market first: the next waits until this one's
+    /// stop is confirmed.
+    fn place_open(&mut self, view: &View<'_>) {
+        let (Some(quote), None) = (view.quote, &self.moving) else {
+            return;
+        };
+        if view.now < self.paced_until || self.unanswered() || self.mode != Mode::Running {
+            return;
+        }
+        let bare = (0..self.levels.len())
+            .any(|index| !self.attached_covers(index) && self.bare(index) != Some(0.0));
+        if bare {
+            return;
+        }
+        let resting: f64 = self
+            .orders
+            .values()
+            .filter(|order| matches!(order.role, Role::Open(_)) && order.state != State::Ended)
+            .map(|order| order.amount - order.filled)
+            .sum();
+        let size = self.plan.level_size;
+        let ceiling = self.start.total_size() + self.market.amount_step / 2.0;
+        if self.ledger.size + resting + size > ceiling {
+            return;
+        }
+        let ready = |index: &usize| {
+            let level = &self.levels[*index];
+            level.open.is_none()
+                && view.now >= level.retry_at
+                && self.plan.may_rest(self.plan.levels[*index].open, quote)
+        };
+        let count = self.levels.len();
+        let next = match self.params.side {
+            GridSide::Long => (0..count).rev().find(ready),
+            GridSide::Short => (0..count).find(ready),
+        };
+        if let Some(index) = next {
+            self.paced_until = view.now + PACE_MS;
+            let key = self.send(Role::Open(index), self.plan.levels[index].open, size, view);
+            self.levels[index].open = Some(key);
+        }
+    }
+
+    fn move_range(&mut self, view: &View<'_>) {
+        if !self.settings.reanchor {
+            self.moving = None;
+            return;
+        }
+        if self.moving.is_some() {
+            if self.orders.is_empty() {
+                self.plan = self.moving.take().expect("just checked");
+                self.moved_at = Some(view.now);
+                for level in &mut self.levels {
+                    *level = Level::default();
+                }
+            }
+            return;
+        }
+        let Some(quote) = view.quote else {
+            return;
+        };
+        let input = ReanchorInput {
+            price: quote.mark,
+            flat: self.flat() && self.levels.iter().all(|level| level.filled == 0.0),
+            unanswered_command: self.unanswered(),
+            since_last_ms: self.moved_at.map(|at| view.now - at),
+        };
+        // The account is read only when the price could move the range.
+        let beyond = match self.params.side {
+            GridSide::Long => quote.mark > self.plan.levels.last().map_or(f64::MAX, |l| l.open),
+            GridSide::Short => quote.mark < self.plan.levels[0].open,
+        };
+        if !beyond || !input.flat || input.unanswered_command {
+            return;
+        }
+        let Ok(context) = (view.context)() else {
+            return;
+        };
+        match reanchor(&self.params, &context, &self.start, &self.plan, input) {
+            Reanchor::Move(plan) => {
+                self.move_refused = None;
+                self.moving = Some(plan);
+                // Nothing else may happen to a quiet grid, so the first cancel goes now.
+                for index in 0..self.levels.len() {
+                    self.cancel_level(index, view);
+                }
+            }
+            Reanchor::PauseBelowMinimum => self.halt(
+                StopReason::BelowMinimum,
+                "At this price a level would be smaller than the exchange accepts".into(),
+            ),
+            Reanchor::Stay(crate::StayReason::Refused(refusal)) => {
+                let refusal = format!("{refusal:?}");
+                if self.move_refused.as_ref() != Some(&refusal) {
+                    self.tell(format!("The grid kept its range: {refusal}"));
+                    self.move_refused = Some(refusal);
+                }
+            }
+            Reanchor::Stay(_) => {}
+        }
+    }
+
+    fn close_all(&mut self, view: &View<'_>) {
+        let closes_rest =
+            self.any(|order| matches!(order.role, Role::Close(_)) && order.state != State::Ended);
+        // One close at a time, and none after one whose outcome is unknown.
+        if self.any(|order| matches!(order.role, Role::Market(_)) && order.state != State::Ended)
+            || self.close_given_up
+            || view.now < self.close_retry_at
+            || (self.close_after_closes && closes_rest)
+        {
+            return;
+        }
+        let size = self.closable(self.ledger.size, view.live);
+        if size > 0.0 {
+            self.close_after_closes = false;
+            let key = self.send(Role::Market(None), self.price(view), size, view);
+            // It goes out ahead of the cancels, which it does not wait for.
+            let place = self.effects.pop().expect("just sent");
+            self.effects.insert(0, place);
+            debug_assert!(self.orders.contains_key(&key));
+        }
+    }
+
+    fn finish(&mut self, view: &View<'_>) {
+        let Mode::Stopping { close } = self.mode else {
+            return;
+        };
+        let resting = self.any(|order| !order.role.is_stop() && order.state != State::Ended);
+        let settling = self.any(|order| {
+            order.state != State::Ended
+                && (order.state != State::Live || order.reading || order.check_at.is_some())
+        });
+        if resting {
+            return;
+        }
+        if !close {
+            if !settling {
+                self.mode = Mode::Stopped;
+            }
+            return;
+        }
+        if !self.flat() {
+            if self.proven_flat(view.live) {
+                self.tell("Your position closed outside the grid".into());
+                self.ledger.size = 0.0;
+                for level in &mut self.levels {
+                    level.closed = level.filled;
+                }
+                self.finish_flat(view.live);
+            }
+            return;
+        }
+        if !self.positions_fresh {
+            if !self.reading_positions && self.read_positions_at <= view.now {
+                self.read_positions();
+            }
+            return;
+        }
+        if !self.proven_flat(view.live) {
+            self.tell(format!(
+                "A position of {} is still open that the grid didn’t open. The grid’s stops stay.",
+                view.live
+            ));
+            self.mode = Mode::Stopped;
+            return;
+        }
+        if self
+            .orders
+            .values()
+            .all(|order| order.state == State::Ended)
+        {
+            self.mode = Mode::Stopped;
+        }
+    }
+
+    /// The stops go in the same step that proved the position gone.
+    fn finish_flat(&mut self, live: f64) {
+        for index in 0..self.levels.len() {
+            self.clear(index, live);
+        }
+    }
+
+    fn proven_flat(&self, live: f64) -> bool {
+        self.positions_fresh && live.abs() < self.market.amount_step / 2.0
+    }
+
+    fn send(&mut self, role: Role, price: f64, amount: f64, view: &View<'_>) -> Key {
+        let client_id = (view.mint)();
+        let (opening, reducing) = self.sides();
+        let open = matches!(role, Role::Open(_));
+        let kind = match role {
+            Role::Open(_) | Role::Close(_) => OrderType::Limit,
+            Role::Attached(_) | Role::Stop(_) => OrderType::StopLoss,
+            Role::Market(_) => OrderType::Market,
+        };
+        let order = PlaceOrderOpts {
+            symbol: self.symbol.clone(),
+            kind,
+            side: if open { opening } else { reducing },
+            amount,
+            price: (kind != OrderType::Market).then_some(price),
+            trigger_price: None,
+            max_slippage_pct: None,
+            stop_loss: open.then_some(self.plan.stop_price),
+            take_profit: None,
+            reduce_only: Some(!open),
+            time_in_force: open.then_some(TimeInForce::PostOnly),
+            trigger_type: None,
+            tp_trigger_type: None,
+            sl_trigger_type: None,
+            client_order_id: Some(client_id.clone()),
+            close: None,
+            stp_mode: None,
+            bybit_bbo: None,
+            bybit_slippage_tolerance_ticks: None,
+            implied_volatility: None,
+            attached_stop_scope: None,
+            replaces_order_id: None,
+        };
+        let key = self.add(Order {
+            role,
+            client_id: Some(client_id),
+            id: None,
+            price,
+            amount,
+            filled: 0.0,
+            from_events: 0.0,
+            state: State::Sending,
+            cancel: Cancel::No,
+            checks: 0,
+            check_at: None,
+            reading: false,
+        });
+        self.effects.push(Effect::Place {
+            key,
+            order: Box::new(order),
+        });
+        key
+    }
+
+    /// When something is due with no event to bring it.
+    pub(crate) fn wake_at(&self, now: f64) -> Option<f64> {
+        if self.mode == Mode::Stopped {
+            return None;
+        }
+        let checks = self
+            .orders
+            .values()
+            .filter(|order| !order.reading)
+            .filter_map(|order| order.check_at);
+        let levels = self
+            .levels
+            .iter()
+            .flat_map(|level| [level.retry_at, level.protect_at]);
+        let duration = self
+            .settings
+            .duration_ms
+            .map(|duration| self.started_at + duration);
+        let grace = self.mismatch_since.map(|since| since + POSITION_GRACE_MS);
+        checks
+            .chain(levels)
+            .chain([
+                self.paced_until,
+                self.close_retry_at,
+                self.read_positions_at,
+            ])
+            .chain(duration)
+            .chain(grace)
+            .filter(|at| *at > now)
+            .min_by(f64::total_cmp)
+    }
+
+    pub(crate) fn state(&self, mark: Option<f64>) -> Value {
+        let status = match self.mode {
+            Mode::Running => "running",
+            Mode::Paused => "paused",
+            Mode::Stopping { .. } => "stopping",
+            Mode::Stopped => "stopped",
+        };
+        let levels: Vec<Value> = self
+            .plan
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(index, prices)| {
+                let level = &self.levels[index];
+                let state = match self.level_state(index) {
+                    LevelState::Unknown => "unknown",
+                    LevelState::Resting => "resting",
+                    LevelState::Ended if self.held(index) != Some(0.0) => "holding",
+                    LevelState::Ended => "waiting",
+                };
+                let bare = !self.attached_covers(index) && self.bare(index) != Some(0.0);
+                json!({
+                    "open": prices.open,
+                    "close": prices.close,
+                    "state": state,
+                    "filled": level.filled,
+                    "closed": level.closed,
+                    "unprotected": bare || (level.condemned && state != "waiting"),
+                })
+            })
+            .collect();
+        let ids = |test: &dyn Fn(&Order) -> bool| -> Vec<&str> {
+            self.orders
+                .values()
+                .filter(|order| order.state != State::Ended && test(order))
+                .filter_map(|order| order.client_id.as_deref())
+                .collect()
+        };
+        let stop_ids: Vec<&str> = self
+            .orders
+            .values()
+            .filter(|order| order.role.is_stop() && order.state == State::Live)
+            .filter_map(|order| order.id.as_deref())
+            .collect();
+        json!({
+            "id": self.id,
+            "symbol": self.symbol,
+            "side": match self.params.side { GridSide::Long => "long", GridSide::Short => "short" },
+            "status": status,
+            "reason": self.reason.map(StopReason::as_str),
+            "detail": self.detail,
+            "lower": self.params.lower,
+            "upper": self.params.upper,
+            "size": self.params.size,
+            "maxLoss": self.params.max_loss,
+            "reanchor": self.settings.reanchor,
+            "onDuration": match self.settings.on_duration { OnDuration::Keep => "keep", OnDuration::Close => "close" },
+            "durationMs": self.settings.duration_ms,
+            "shift": self.plan.shift,
+            "levels": levels,
+            "inventory": to_step(self.ledger.size, self.market.amount_step, Round::Nearest),
+            "averageEntry": (!self.flat()).then_some(self.ledger.average),
+            "realizedPnl": self.ledger.realised - self.ledger.fees,
+            "unrealizedPnl": mark.map(|mark| self.ledger.unrealised(mark)),
+            "stopPrice": self.plan.stop_price,
+            "stopOrderIds": stop_ids,
+            "inFlight": ids(&|order| order.state == State::Sending),
+            "unresolved": ids(&|order| order.state == State::Unknown),
+        })
+    }
+}
