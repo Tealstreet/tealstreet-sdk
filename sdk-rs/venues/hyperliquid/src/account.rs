@@ -312,6 +312,15 @@ pub(crate) struct AttachedOrder {
     amount: f64,
 }
 
+impl Account {
+    pub(crate) fn minted_stop(&mut self, entry: &str, stop: &str) {
+        self.minted_stops.push_back((entry.into(), stop.into()));
+        if self.minted_stops.len() > KEPT_ATTACHED_ENTRIES {
+            self.minted_stops.pop_front();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Account {
     pub started: bool,
@@ -389,6 +398,8 @@ pub struct Account {
     /// The attached orders last listed under each entry, by the entry's oid. A waiting stop
     /// has no row of its own, so this is what names it to a client-ID lookup.
     attached: BTreeMap<u64, Vec<AttachedOrder>>,
+    /// The client IDs of recent entries and of the stop sent with each, oldest first.
+    minted_stops: VecDeque<(String, String)>,
     inflight: HashSet<String>,
     orders_refresh_due: HashSet<String>,
     pub suppressed: HashMap<String, f64>,
@@ -3597,6 +3608,15 @@ impl Hyperliquid {
                 self.account.attached.pop_first();
             }
         }
+    }
+    /// The client ID of the stop sent with the entry `client_id`. It does not say the venue
+    /// took it.
+    pub(crate) fn attached_stop_client_id(&self, client_id: &str) -> Option<&str> {
+        let minted = self.account.minted_stops.iter();
+        minted
+            .rev()
+            .find(|(entry, _)| entry == client_id)
+            .map(|(_, stop)| stop.as_str())
     }
     /// The TP/SL orders last listed under the entry `id`; empty when none was seen.
     pub(crate) fn attached_orders(&self, id: &str) -> &[AttachedOrder] {

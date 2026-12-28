@@ -15,6 +15,8 @@ can still proceed to replacement.
 
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486), like the frontend's own position TP/SL frames.
+A sized reduce-only stop at least as large as the position goes out as one too, unless it
+says `attachedStopScope: "order"`, which keeps its size.
 
 A cancel-then-replace amend's replacement and its put-back are placements: their
 legs and journal rows classify as `Place`, so HL's documented place refusals
@@ -302,7 +304,9 @@ by cloid. Every check is keyed by oid, and a client-ID lookup is answered from t
 held successor. The answer also carries `attached`: the TP/SL orders last listed under
 that entry's `children`, each with its ID, client ID, trigger price and size. A waiting stop
 has no row of its own and its client ID is minted here, so this is how an algo finds it. It
-says the stop was placed, not that it is still there. HL also accepts a cloid already on a live order, which would leave
+says the stop was placed, not that it is still there. Until a list has shown it, the answer
+carries `attachedStopClientId` instead: the ID minted for the stop sent with that entry, which
+does not say HL took it, only what to look up. HL also accepts a cloid already on a live order, which would leave
 two live orders sharing it. So a caller client ID is held, account-wide, by a stored
 order or by the record of a sent placement, and a placement carrying a held or
 queued cloid is refused `notSent` (TEAL-48). The check runs when the placement is
