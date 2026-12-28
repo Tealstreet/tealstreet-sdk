@@ -797,6 +797,8 @@
     "cannot-place-order-missing-last-price-data": "Cannot place order without a last price data",
     "cannot-place-order-missing-mark-price-data": "Cannot place order without a mark price data",
     "cannot-place-order-size-too-small": "Cannot place order, size too small. Ensure that the Order Form Size is set correctly.",
+    "order-size-below-minimum": "Size too small. The minimum here is {{minimum}}.",
+    "order-size-below-minimum-usd": "Size too small. The minimum here is {{minimum}} (about {{usd}}).",
     "no-chart-found-for-symbol": "No chart found for symbol",
     "track": "Track",
     "trackPriceOffset": "Track Price Offset",
