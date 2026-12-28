@@ -456,6 +456,50 @@ fn a_crossing_kept_while_settling_still_waits_for_stale_settings() {
 }
 
 #[test]
+fn a_move_that_reversed_while_a_settled_crossing_waited_for_settings_never_fires() {
+    let mut host = crossed_while_settling();
+    host.engine
+        .set_settings_current(false, 0, &host.view, 11_500.0);
+    assert!(host.engine.tick(&host.view, 12_000.0).is_empty());
+    assert!(host.price(12_500.0, 42_000.0).is_empty());
+    let steps = host
+        .engine
+        .set_settings_current(true, 1, &host.view, 13_000.0);
+    assert!(records(&steps).is_empty());
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::Settling]);
+    assert!(events(&steps)[0].feed);
+}
+
+#[test]
+fn a_second_settings_move_ends_a_crossing_that_waited_out_a_settle_between() {
+    let mut host = Host::new(&[up_rule()], 1.0);
+    host.price(0.0, 42_000.0);
+    let first = records(&host.price(1_000.0, 42_400.0))[0].clone();
+    host.engine
+        .record_result(&first.id, RecordResult::SettingsMoved, &host.view, 1_100.0);
+    host.engine.set_standing(Standing::Holder, true, 1_200.0);
+    host.engine
+        .set_settings_current(true, 1, &host.view, 1_300.0);
+    host.engine
+        .set_settings_current(false, 1, &host.view, 1_400.0);
+    assert!(host.engine.tick(&host.view, 3_200.0).is_empty());
+    let second = records(
+        &host
+            .engine
+            .set_settings_current(true, 1, &host.view, 3_300.0),
+    )[0]
+    .clone();
+    let steps =
+        host.engine
+            .record_result(&second.id, RecordResult::SettingsMoved, &host.view, 3_400.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::StaleSettings]);
+    let steps = host
+        .engine
+        .set_settings_current(true, 2, &host.view, 3_500.0);
+    assert!(records(&steps).is_empty(), "no third claim");
+}
+
+#[test]
 fn a_crossing_kept_while_settling_is_not_claimed_once_the_rule_fired_elsewhere() {
     let mut host = crossed_while_settling();
     let mut firings = Firings::new();

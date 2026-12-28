@@ -614,6 +614,15 @@ impl ActiveFiring {
     }
 }
 
+/// A crossing waiting for a settings read, until `until`.
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    crossing: Crossing,
+    until: f64,
+    /// Kept from a takeover's settle before: judged again on the prices when the read lands.
+    from_settle: bool,
+}
+
 #[derive(Clone, Debug)]
 struct RuleState {
     rule: SpikeRule,
@@ -626,7 +635,7 @@ struct RuleState {
     /// A claim said the stored rule changed: this copy fires nothing until a new one is read.
     stale: bool,
     /// A crossing refused only because settings were stale, waiting for them until `until`.
-    held: Option<(Crossing, f64)>,
+    held: Option<Held>,
     /// A crossing seen while the takeover settles, judged again when that ends.
     settling: Option<Crossing>,
     /// The held crossing comes from a `settingsMoved` claim: its next claim is the last.
@@ -788,8 +797,13 @@ impl SpikeEngine {
                     NotFiredReason::ClaimedElsewhere,
                     &mut steps,
                 );
-            } else if let Some((crossing, _)) = self.rules[index].held.take() {
-                self.on_crossing(index, crossing, now, &mut steps);
+            } else if let Some(held) = self.rules[index].held.take() {
+                if held.from_settle {
+                    // `advance` judges it again
+                    self.rules[index].settling = Some(held.crossing);
+                } else {
+                    self.on_crossing(index, held.crossing, now, &mut steps);
+                }
             }
             self.advance(index, view, now, &mut steps);
         }
@@ -1276,25 +1290,27 @@ impl SpikeEngine {
         };
         if eligible == Err(NotFiredReason::Settling) {
             let state = &mut self.rules[index];
-            // a newer crossing replaces a kept one, which is recorded; with none kept,
-            // `held_after_move` stays for the crossing it was set for
-            if state.settling.is_some() || state.held.is_some() {
-                drop_held(state, NotFiredReason::Settling, steps);
-            }
+            // a newer crossing replaces a kept one, which is recorded
+            drop_held(state, NotFiredReason::Settling, steps);
             state.settling = Some(crossing);
             return;
         }
         // this crossing is the later word on one kept from the settle
-        self.rules[index].settling = None;
+        let from_settle = self.rules[index].settling.take().is_some();
         if let Err(reason) = eligible {
             let state = &mut self.rules[index];
             if reason == NotFiredReason::StaleSettings {
                 // the read is under way: fire if it lands in time, else report the miss then;
                 // a newer crossing replaces a held one, which is recorded
                 drop_held(state, NotFiredReason::StaleSettings, steps);
-                state.held = Some((crossing, now + SETTINGS_WAIT_MS));
+                state.held = Some(Held {
+                    crossing,
+                    until: now + SETTINGS_WAIT_MS,
+                    from_settle,
+                });
                 return;
             }
+            state.held_after_move = false;
             let mut event = SpikeEvent::new(
                 SpikeEventKind::NotFired,
                 messages::not_fired(&state.rule.symbol, reason),
@@ -1453,7 +1469,11 @@ impl SpikeEngine {
                     steps.push(Step::Event(event));
                 } else {
                     // the crossing waits for the re-read, then is claimed once more
-                    state.held = Some((firing.firing.crossing, now + SETTINGS_WAIT_MS));
+                    state.held = Some(Held {
+                        crossing: firing.firing.crossing,
+                        until: now + SETTINGS_WAIT_MS,
+                        from_settle: false,
+                    });
                     state.held_after_move = true;
                 }
                 self.settings_current = false;
@@ -2084,7 +2104,9 @@ impl SpikeEngine {
         let settings_current = self.settings_current;
         for index in 0..self.rules.len() {
             let state = &mut self.rules[index];
-            if let Some((crossing, until)) = state.held
+            if let Some(Held {
+                crossing, until, ..
+            }) = state.held
                 && now >= until
             {
                 state.held = None;
@@ -2253,7 +2275,7 @@ impl SpikeEngine {
     pub fn next_wake(&self) -> Option<f64> {
         let held = self.rules.iter().filter_map(|state| {
             let settled = state.settling.map(|_| self.settle_until);
-            state.held.map(|(_, until)| until).or(settled)
+            state.held.map(|held| held.until).or(settled)
         });
         let stalls = self.watches.iter().filter_map(|(key, watch)| {
             if self.standing != Standing::Holder || watch.reported {
@@ -2374,11 +2396,12 @@ fn same_run(a: &SpikeRule, b: &SpikeRule) -> bool {
 /// A held crossing that will not be claimed: never silently lost. It reaches the feed when
 /// no host can act on the account, or prices were lost (§7).
 fn drop_held(state: &mut RuleState, reason: NotFiredReason, steps: &mut Vec<Step>) {
-    state.held_after_move = false;
     let settling = state.settling.take();
-    let Some(crossing) = state.held.take().map(|(crossing, _)| crossing).or(settling) else {
+    let Some(crossing) = state.held.take().map(|held| held.crossing).or(settling) else {
         return;
     };
+    // it belonged to the crossing dropped here; one still on its way to a claim keeps it
+    state.held_after_move = false;
     let feed = matches!(
         reason,
         NotFiredReason::Fallback | NotFiredReason::NoElection
