@@ -153,6 +153,57 @@ fn a_stop_hyperliquid_would_carry_out_is_sent() {
     }
 }
 
+fn scoped(amount: f64) -> Value {
+    let mut order = stop(amount);
+    order["attachedStopScope"] = json!("order");
+    order
+}
+
+/// Hyperliquid is sent a scoped stop's size even when that is the whole position.
+#[test]
+fn a_stop_scoped_to_its_order_keeps_its_size_and_so_its_minimum() {
+    for (held, amount) in [(2., 2.), (0.125, 0.125), (0.5, 1.)] {
+        let mut engine = holding(held);
+        let command = Command::PlaceOrders {
+            command: 77,
+            orders: serde_json::from_value(json!([scoped(amount)])).unwrap(),
+        };
+        engine.handle(2000., Event::Command(command));
+        let actions = prepared_now(&mut engine);
+        let write = actions.iter().find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("/exchange") => r.body.as_deref(),
+            _ => None,
+        });
+        let body: Value = serde_json::from_str(write.expect("a write")).unwrap();
+        assert_eq!(body["action"]["grouping"], "na", "{amount} of {held}");
+        assert_eq!(body["action"]["orders"][0]["s"], json!(amount.to_string()));
+    }
+    for (name, held, orders, worth) in [
+        ("part", 2., json!([scoped(0.04)]), "$3.20"),
+        ("all of it", 0.04, json!([scoped(0.04)]), "$3.20"),
+        (
+            "all of it once the market entry fills",
+            0.04,
+            json!([market(0.04), scoped(0.08)]),
+            "$6.40",
+        ),
+    ] {
+        let sent = place(&mut holding(held), orders);
+        assert!(!sent.write, "{name}");
+        let refusal = sent.refusal.expect(name);
+        assert_eq!(refusal.outcome, Some(Outcome::NotSent), "{name}");
+        assert!(
+            refusal.message.contains(worth),
+            "{name}: {}",
+            refusal.message
+        );
+    }
+    // An entry's own legs always keep their size, so its scope changes nothing.
+    let mut order = entry("ETH-PERP", 0.06, 190., 150.);
+    order["attachedStopScope"] = json!("order");
+    assert!(place(&mut holding(2.), json!([order])).write);
+}
+
 /// The stop's wire after the orders before it are answered, their fill streamed first or not.
 fn stop_wire(held: f64, first: Value, stop_size: f64, is_fill_seen: bool) -> (Value, Value) {
     let mut engine = holding(held);

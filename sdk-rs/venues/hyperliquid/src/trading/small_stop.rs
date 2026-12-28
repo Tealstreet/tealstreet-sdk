@@ -88,15 +88,18 @@ pub(super) fn mark_whole(store: &Store, orders: &mut [PlaceOrderOpts]) {
             continue;
         }
         let whole = closable(store, orders, &order.symbol, order.side, step);
-        if closes_whole(num::adjust(order.amount, step), whole) {
+        if closes_whole(order, num::adjust(order.amount, step), whole) {
             orders[index].amount = 0.;
         }
     }
 }
 
-/// The one test of "whole", for the check and for the wire.
-fn closes_whole(size: f64, closable: f64) -> bool {
-    closable > 0. && size >= closable * (1. - 1e-9)
+/// The one test of "whole", for the check and for the wire. A stop scoped to its order keeps its
+/// size, so it is never whole; an entry's own legs keep theirs whatever its scope.
+fn closes_whole(order: &PlaceOrderOpts, size: f64, closable: f64) -> bool {
+    let is_scoped = matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+        && order.attached_stop_scope == Some(AttachedStopScope::Order);
+    !is_scoped && closable > 0. && size >= closable * (1. - 1e-9)
 }
 
 fn is_known(store: &Store) -> bool {
@@ -163,7 +166,7 @@ pub(super) fn small_stop(store: &Store, orders: &[PlaceOrderOpts]) -> Option<Sma
             // it a part.
             let whole = closable(store, orders, &order.symbol, side, step)
                 + resting_adds(orders, &order.symbol, side, step);
-            let is_part = whole > 0. && !closes_whole(size, whole);
+            let is_part = whole > 0. && !closes_whole(order, size, whole);
             (worth > 0. && worth < MIN_ORDER_VALUE && is_part).then_some(SmallStop {
                 kind,
                 worth,
