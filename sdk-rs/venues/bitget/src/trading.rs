@@ -2390,6 +2390,13 @@ impl BitgetFutures {
         // Recheck the detected route after queued work or an account-mode change.
         for order in orders {
             self.tpsl_trigger_selection(order)?;
+            // Refuses the whole command: an entry must not go out without its stop.
+            if matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit) {
+                let m = cx.store.market(&order.symbol).ok_or("unknown market")?;
+                if let Some(refusal) = stop_below_lot(m, order.amount) {
+                    return Ok((vec![], Some(refusal)));
+                }
+            }
         }
         let mut calls = vec![];
         let mut groups: Vec<(String, Vec<Payload>)> = vec![];
@@ -2401,16 +2408,7 @@ impl BitgetFutures {
             // refused visibly while the rest of the batch is sent. Explicit caller
             // ids were rejected in preflight because a dropped row cannot honor them.
             if total <= 0.0 {
-                below_lot.get_or_insert_with(|| {
-                    VenueError::new(format!(
-                        "Order size {} {base} is below Bitget's smallest order step of {} {base}.",
-                        num::format(o.amount),
-                        num::format(m.precision.amount),
-                        base = m.base,
-                    ))
-                    .kind(ErrorKind::InvalidInput)
-                    .outcome(Outcome::NotSent)
-                });
+                below_lot.get_or_insert_with(|| below_lot_refusal(m, o.amount));
                 continue;
             }
             let cap = self
@@ -2599,6 +2597,10 @@ impl BitgetFutures {
         } else {
             0.0
         };
+        // Only a typed 0 means the whole position.
+        if let Some(refusal) = stop_below_lot(m, o.amount) {
+            return Err(refusal.message);
+        }
         let requested = num::adjust(o.amount, m.precision.amount);
         // No position seen yet keeps the typed size: an entry sent just before can fill first, and a
         // whole-position stop would then close all of it. Bitget refuses either while flat (31008).
@@ -3208,6 +3210,11 @@ impl BitgetFutures {
             || next_amount < 0.0
         {
             return Err("invalid Bitget amendment".into());
+        }
+        if is_algo(order.kind)
+            && let Some(refusal) = amount.and_then(|amount| stop_below_lot(m, amount))
+        {
+            return Err(refusal);
         }
         let linked: Vec<_> = cx
             .store
@@ -5647,6 +5654,21 @@ pub(crate) fn is_whole_tag(client: &str) -> bool {
 }
 fn whole_slot(payload: &Payload) -> Option<(String, &'static str)> {
     Some((payload.symbol.clone()?, payload.pos_side?))
+}
+fn below_lot_refusal(m: &Market, amount: f64) -> VenueError {
+    VenueError::new(format!(
+        "Order size {} {base} is below Bitget's smallest order step of {} {base}.",
+        num::format(amount),
+        num::format(m.precision.amount),
+        base = m.base,
+    ))
+    .kind(ErrorKind::InvalidInput)
+    .outcome(Outcome::NotSent)
+}
+/// A typed stop size that rounds to 0, which Bitget would read as the whole position.
+fn stop_below_lot(m: &Market, amount: f64) -> Option<VenueError> {
+    (amount != 0.0 && num::adjust(amount, m.precision.amount) == 0.0)
+        .then(|| below_lot_refusal(m, amount))
 }
 /// Only the caller's mark asks for one. Without it, or under Auto SL's own ID, an amount of 0
 /// keeps the size held now: an unmarked stop may be Auto SL's, which must stay a separate order.

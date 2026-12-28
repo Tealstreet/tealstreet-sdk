@@ -147,6 +147,25 @@ fn classic_tp_blank_market_execution_matches_sized_take_profit() {
 }
 
 #[test]
+fn an_edit_below_half_a_lot_is_refused_and_leaves_the_stop() {
+    let mut h = ingest(&row("sl", Some(json!("")), Some("market")), false);
+    h.command(Command::AmendOrder {
+        command: 701,
+        id: "alias-stop".into(),
+        price: None,
+        amount: Some(0.0004),
+    });
+    assert!(h.requests.iter().all(|r| r.method == Method::Get));
+    let error = h.failures.last().unwrap();
+    assert!(
+        error.message.contains("smallest order step"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+}
+
+#[test]
 fn short_aliases_still_require_explicit_market_and_unambiguous_execution() {
     for alias in ["psl", "ptp", "sl", "tp"] {
         for rest in [false, true] {

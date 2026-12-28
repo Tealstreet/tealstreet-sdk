@@ -267,6 +267,21 @@ const SIZE_UNCONFIRMED: &str = "Bitget accepted your BTCUSDT stop or take profit
 const EDITED: &str = r#"{"code":"00000","data":{"orderId":"stop"}}"#;
 
 #[test]
+fn a_whole_position_stop_edited_below_half_a_lot_is_refused_not_kept_whole() {
+    let mut h = uta();
+    full_stop(&mut h);
+    h.command(edit("full", Some(85.0), Some(0.0004)));
+    assert!(h.requests.iter().all(|r| r.method == Method::Get));
+    let error = h.failures.last().unwrap();
+    assert!(
+        error.message.contains("smallest order step"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+}
+
+#[test]
 fn a_size_bitget_kept_on_a_moved_stop_is_reported_not_claimed() {
     let mut h = uta();
     h.private_message(LISTED_STOP);

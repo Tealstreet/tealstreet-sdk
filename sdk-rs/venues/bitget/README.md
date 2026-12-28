@@ -406,7 +406,11 @@ band check narrows that before the write.
 ## A sized stop before its position is seen (TEAL-1165)
 
 A stop or take profit with a size is sent with that size even when the SDK sees no position
-yet, or one under a lot. An entry sent just before it can fill first, and a whole-position stop
-would then close all of it. While the side is flat Bitget refuses both kinds with `31008`.
+yet, or one under a lot. Only a typed 0 means the whole position. A size that rounds to 0
+is refused as below the smallest order step, together with the rest of its command, so an
+entry never goes out without its stop. The same goes for editing a stop's size.
+
+The typed size is kept because an entry sent just before the stop can fill first, and a
+whole-position stop would then close all of it. While the side is flat Bitget refuses both kinds with `31008`.
 Checked live on a unified account on 2026-12-24: right after an entry of 16, a whole-position
 stop covered all 16 and one of size 4 stayed at 4. No Classic account was available to check.
