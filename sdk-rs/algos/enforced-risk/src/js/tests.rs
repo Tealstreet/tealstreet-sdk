@@ -56,7 +56,7 @@ fn host_ops_answer_in_the_ts_shapes() {
     );
     assert_eq!(
         legs,
-        json!({ "hedged": false, "legs": { "long": 1.0, "short": 0.0, "net": 1.0 } })
+        json!({ "legs": { "long": 1.0, "short": 0.0, "net": 1.0 } })
     );
 
     let tagged = ok(
@@ -1377,12 +1377,405 @@ fn a_filled_entry_the_position_holds_counts_once_in_the_live_book() {
     );
     let mut scene = view("okx", vec![], vec![position(1.0)]);
     scene["ledger"] = ledger;
-    let first = begin(&mut maintainer(), scene, T0 + 2.0);
+    let first = begin(&mut maintainer(), scene.clone(), T0 + 2.0);
     assert_eq!(
         first["send"]["price"].as_f64(),
         Some(auto_price()),
         "{first}"
     );
+    // an out-of-date list does not prove it holds the lot: both count, and the stop comes nearer (TEAL-1180)
+    scene["trades"]["BTCUSDT"]["positionsStale"] = json!(true);
+    let stale = begin(&mut maintainer(), scene, T0 + 2.0);
+    assert!(
+        stale["send"]["price"].as_f64().unwrap() > auto_price(),
+        "{stale}"
+    );
+}
+
+/// TEAL-1266 (web `isHedgedTrade`, TEAL-1252): a listed hedge row, else the leg the ledger holds on the symbol, else a
+/// listed one-way row, else the mode the account reports.
+#[test]
+fn the_leg_of_a_trade_is_read_in_one_order() {
+    let row = |mode: &str, symbol: &str| {
+        let mut row = position(1.0);
+        row["positionMode"] = json!(mode);
+        row["symbol"] = json!(symbol);
+        row
+    };
+    let ledger = |leg: &str, symbol: &str| {
+        let send = json!({
+            "sendId": "s1", "clientIds": [], "account": "main", "symbol": symbol, "side": "buy", "leg": leg,
+            "price": 60_000.0, "nativeSize": 0.1, "marketFilled": true,
+        });
+        ok(
+            "reservationOp",
+            json!({ "state": null, "op": { "op": "reserveSend", "send": send } }),
+        )["state"]
+            .clone()
+    };
+    let hedged = |rows: Vec<Value>, ledger: Value, reported: bool| {
+        ok(
+            "isHedgedTrade",
+            json!({
+                "positions": rows, "symbol": "BTCUSDT", "ledger": ledger, "accountHedged": reported,
+            }),
+        )
+    };
+    let none = Value::Null;
+    assert_eq!(hedged(vec![], none.clone(), true), true);
+    assert_eq!(hedged(vec![], none.clone(), false), false);
+    assert_eq!(
+        hedged(vec![row("oneway", "BTCUSDT")], none.clone(), true),
+        false
+    );
+    assert_eq!(
+        hedged(vec![row("hedged", "BTCUSDT")], none.clone(), false),
+        true
+    );
+    // what is held outranks a one-way row and the report, never a hedge row
+    let (net, long) = (ledger("net", "BTCUSDT"), ledger("long", "BTCUSDT"));
+    assert_eq!(
+        hedged(vec![row("oneway", "BTCUSDT")], long.clone(), false),
+        true
+    );
+    assert_eq!(hedged(vec![], long, false), true);
+    assert_eq!(hedged(vec![], net.clone(), true), false);
+    assert_eq!(hedged(vec![row("hedged", "BTCUSDT")], net, false), true);
+    // another symbol's row or send says nothing
+    assert_eq!(hedged(vec![row("hedged", "ETHUSDT")], none, false), false);
+    assert_eq!(hedged(vec![], ledger("net", "ETHUSDT"), true), true);
+}
+
+/// The order's leg is that same rule's.
+#[test]
+fn a_flat_hedge_accounts_order_is_held_on_its_hedge_leg() {
+    let leg = |side: &str, reported: bool| {
+        let mut input = admit_input(
+            json!({ "symbol": "BTCUSDT", "side": side, "type": "market", "amount": 0.1 }),
+            vec![],
+        );
+        input["trade"]["positions"] = json!([]);
+        input["trade"]["accountHedged"] = json!(reported);
+        let admitted: Value =
+            serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap();
+        assert_eq!(admitted["kind"], "admitted", "{admitted}");
+        admitted["ledger"]["sends"][0]["leg"].clone()
+    };
+    assert_eq!(leg("buy", true), "long");
+    assert_eq!(leg("sell", true), "short");
+    assert_eq!(leg("buy", false), "net");
+}
+
+/// The maintainer's live book reads a resting entry with the leg the gate would give it.
+#[test]
+fn a_flat_hedge_accounts_entry_counts_once_in_the_live_book() {
+    let mut send = json!({
+        "sendId": "cli-send:1", "clientIds": [], "account": "main", "symbol": "BTCUSDT", "side": "buy",
+        "leg": "long", "price": 60_000.0, "nativeSize": 1.0, "marketFilled": true, "bracketStop": null,
+    });
+    let price = |send: &Value| {
+        let step = |state: Value, op: Value| {
+            ok("reservationOp", json!({ "state": state, "op": op }))["state"].clone()
+        };
+        let leg = send["leg"].clone();
+        let state = step(Value::Null, json!({ "op": "reserveSend", "send": send }));
+        let state = step(
+            state,
+            json!({ "op": "openFillJournal", "baseline": {
+                "account": "main", "symbol": "BTCUSDT", "leg": leg, "position": 0.0, "at": T0,
+            } }),
+        );
+        let state = step(
+            state,
+            json!({ "op": "acknowledgeSend", "id": "cli-send:1", "ack": { "venueOrderIds": ["v1"], "readAfter": T0 } }),
+        );
+        let ledger = step(
+            state,
+            json!({ "op": "recordFill", "positionBefore": 1.0, "event": {
+                "account": "main", "symbol": "BTCUSDT", "leg": "long", "side": "buy", "nativeSize": 1.0,
+                "price": 60_000.0, "orderId": "v1", "heardAt": T0 + 1.0,
+            } }),
+        );
+        let mut held = position(1.0);
+        held["positionMode"] = json!("hedged");
+        let mut scene = view("okx", vec![], vec![held]);
+        scene["ledger"] = ledger;
+        begin(&mut maintainer(), scene, T0 + 2.0)["send"]["price"].as_f64()
+    };
+    assert_eq!(price(&send), Some(auto_price()));
+    // on two legs neither explains the other, so the stop comes nearer: the bug this pins
+    send["leg"] = json!("net");
+    assert!(price(&send).unwrap() > auto_price());
+}
+
+/// The ledger the next order's gate leaves on a trade listing `held` contracts, whether it admits the order or refuses
+/// it for what is still counted.
+fn ledger_after_gate(ledger: &Value, send_id: &str, held: f64, stale: bool) -> Value {
+    let order = json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.05 });
+    let (rows, stops) = if held > 0.0 {
+        (vec![position(held)], vec![own_stop("own", 59_800.0, 0.0)])
+    } else {
+        (vec![], vec![])
+    };
+    let mut input = admit_input(order, stops);
+    input["trade"]["positions"] = json!(rows);
+    input["trade"]["positionsComplete"] = json!(true);
+    input["trade"]["positionsStale"] = json!(stale);
+    input["ledger"] = ledger.clone();
+    input["sendId"] = json!(send_id);
+    let answer: Value =
+        serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap();
+    answer["ledger"].clone()
+}
+
+/// `send-1` answered and its whole fill heard, with no position known at the fill.
+fn first_send_filled(ledger: Value) -> Value {
+    assert!(counts_first_send(&ledger), "never admitted: {ledger}");
+    let size = ledger["sends"][0]["nativeSize"].clone();
+    let step = |state: Value, op: Value| {
+        ok("reservationOp", json!({ "state": state, "op": op }))["state"].clone()
+    };
+    let state = step(
+        ledger,
+        json!({ "op": "acknowledgeSend", "id": "send-1", "ack": { "venueOrderIds": ["v1"], "readAfter": T0 } }),
+    );
+    step(
+        state,
+        json!({ "op": "recordFill", "positionBefore": null, "event": {
+            "account": "main", "symbol": "BTCUSDT", "leg": "net", "side": "buy", "nativeSize": size,
+            "price": 60_000.0, "orderId": "v1", "heardAt": T0 + 1.0,
+        } }),
+    )
+}
+
+fn counts_first_send(ledger: &Value) -> bool {
+    let sends = ledger["sends"].as_array().unwrap();
+    sends.iter().any(|send| send["sendId"] == "send-1")
+}
+
+/// TEAL-1180: the engine keeps `positionsComplete` through a stream gap, so only `positionsStale` says the rows are old.
+#[test]
+fn an_out_of_date_list_is_never_the_position_before_a_send() {
+    for held in [0.02, 0.0] {
+        let sent = first_send_filled(ledger_after_gate(&Value::Null, "send-1", held, true));
+        // listed again, as it was before our fill: the size grew in the gap, not from our order
+        let next = ledger_after_gate(&sent, "send-2", held + 0.05, false);
+        assert!(counts_first_send(&next), "held {held}: {next}");
+    }
+}
+
+#[test]
+fn an_out_of_date_list_never_releases_a_send_and_a_current_one_does() {
+    for held in [0.02, 0.0] {
+        let sent = first_send_filled(ledger_after_gate(&Value::Null, "send-1", held, false));
+        let next = ledger_after_gate(&sent, "send-2", held + 0.05, true);
+        assert!(counts_first_send(&next), "held {held}: {next}");
+        let next = ledger_after_gate(&sent, "send-2", held + 0.05, false);
+        assert!(!counts_first_send(&next), "held {held}: {next}");
+    }
+}
+
+fn ledger_step(state: &Value, op: Value) -> Value {
+    ok("reservationOp", json!({ "state": state, "op": op }))["state"].clone()
+}
+
+fn journaled(ledger: &Value, leg: &str, side: &str, size: f64, before: f64, at: f64) -> Value {
+    ledger_step(
+        ledger,
+        json!({ "op": "recordFill", "positionBefore": before, "event": {
+            "account": "main", "symbol": "BTCUSDT", "leg": leg, "side": side, "nativeSize": size,
+            "price": 60_000.0, "orderId": "other", "heardAt": at,
+        } }),
+    )
+}
+
+fn current_list(ledger: &Value, as_of: f64, positions: Value, held: Vec<&str>) -> Value {
+    ledger_step(
+        ledger,
+        json!({
+            "op": "currentList", "account": "main", "symbol": "BTCUSDT", "asOf": as_of,
+            "positions": positions, "held": held,
+        }),
+    )
+}
+
+/// The opening rows of `before` that `now` no longer lists, reserved.
+fn hold_unlisted(ledger: &Value, before: Vec<Value>, now: Vec<Value>, hedged: bool) -> Value {
+    let held: Vec<Value> = ledger["sends"]
+        .as_array()
+        .map(|sends| sends.iter().map(|send| send["sendId"].clone()).collect())
+        .unwrap_or_default();
+    let spec = |orders: Vec<Value>| {
+        let mut spec = trade(true);
+        spec["exchangeName"] = json!("binance");
+        spec["nativeRemaining"] = orders
+            .iter()
+            .map(|o| {
+                (
+                    o["id"].as_str().unwrap().to_string(),
+                    o["remaining"].clone(),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        spec["orders"] = json!(orders);
+        spec["positions"] = json!([]);
+        spec["accountHedged"] = json!(hedged);
+        spec
+    };
+    ledger_step(
+        ledger,
+        json!({
+            "op": "holdUnlisted", "account": "main", "trade": spec(now), "before": spec(before),
+            "held": held, "at": T0,
+        }),
+    )
+}
+
+fn sizes(ledger: &Value) -> Vec<(String, f64)> {
+    let sends = ledger["sends"].as_array().unwrap().iter();
+    sends
+        .map(|r| {
+            (
+                r["leg"].as_str().unwrap().into(),
+                r["nativeSize"].as_f64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// TEAL-1099: the size grew by our fill in the gap, but another order may have grown it.
+#[test]
+fn a_move_across_a_gap_settles_no_fill_heard_in_it() {
+    let sent = first_send_filled(ledger_after_gate(&Value::Null, "send-1", 0.02, false));
+    let gap = ledger_step(&sent, json!({ "op": "positionsGap", "account": "main" }));
+    let legs = json!({ "long": 0.07, "short": 0.0, "net": 0.07 });
+    // heard at T0 + 1, after the last current list
+    let later = current_list(&gap, T0, legs.clone(), vec![]);
+    assert!(counts_first_send(&later), "{later}");
+    // heard before it: a list asked for afterwards holds it
+    let earlier = current_list(&gap, T0 + 1.0, legs, vec![]);
+    assert!(!counts_first_send(&earlier), "{earlier}");
+    // a leg the list says nothing about settles nothing
+    let unread = json!({ "long": null, "short": null, "net": null });
+    assert!(counts_first_send(&current_list(
+        &gap,
+        T0 + 1.0,
+        unread,
+        vec![]
+    )));
+}
+
+#[test]
+fn a_gap_forgets_only_its_own_accounts_baselines() {
+    let ledger = journaled(
+        &json!({ "sends": [], "journals": [] }),
+        "net",
+        "buy",
+        1.0,
+        0.0,
+        T0,
+    );
+    assert_eq!(ledger["journals"][0]["baseline"], 0.0);
+    let other = ledger_step(&ledger, json!({ "op": "positionsGap", "account": "other" }));
+    assert_eq!(other["journals"][0]["baseline"], 0.0);
+    let own = ledger_step(&ledger, json!({ "op": "positionsGap", "account": "main" }));
+    assert_eq!(own["journals"][0]["baseline"], Value::Null);
+}
+
+#[test]
+fn a_row_that_leaves_in_a_gap_counts_its_unfilled_part_until_its_own_leg_is_listed() {
+    let empty = json!({ "sends": [], "journals": [] });
+    let mut long = order("e1", "limit", "buy", 59_000.0, 0.1, false);
+    long["filled"] = json!(0.04);
+    long["remaining"] = json!(0.06);
+    let short = order("e2", "limit", "sell", 61_000.0, 0.2, false);
+    let stop = own_stop("own", 58_000.0, 0.1);
+    let before = vec![long, short, stop];
+
+    let held = hold_unlisted(&empty, before.clone(), vec![], true);
+    assert_eq!(sizes(&held), [("long".into(), 0.06), ("short".into(), 0.2)]);
+    let ids: Vec<&str> = held["sends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["sendId"].as_str().unwrap())
+        .collect();
+    // a second look at the same rows counts nothing twice
+    assert_eq!(
+        sizes(&hold_unlisted(&held, before.clone(), vec![], true)).len(),
+        2
+    );
+    let only_long = json!({ "long": 0.1, "short": null, "net": null });
+    let next = current_list(&held, T0, only_long, ids.clone());
+    assert_eq!(sizes(&next), [("short".into(), 0.2)]);
+    let both = json!({ "long": 0.1, "short": 0.0, "net": null });
+    assert!(sizes(&current_list(&held, T0, both, ids)).is_empty());
+
+    let one_way = hold_unlisted(&empty, before, vec![], false);
+    assert_eq!(sizes(&one_way), [("net".into(), 0.06), ("net".into(), 0.2)]);
+}
+
+#[test]
+fn a_row_that_is_back_or_amended_speaks_for_itself() {
+    let empty = json!({ "sends": [], "journals": [] });
+    let mut row = order("e1", "limit", "buy", 59_000.0, 0.1, false);
+    row["clientOrderId"] = json!("mine");
+    let held = hold_unlisted(&empty, vec![row.clone()], vec![], false);
+    assert_eq!(sizes(&held).len(), 1);
+    let mut amended = row.clone();
+    amended["id"] = json!("e2");
+    for back in [row.clone(), amended.clone()] {
+        assert!(sizes(&hold_unlisted(&held, vec![], vec![back], false)).is_empty());
+    }
+    // amended in the same look: never left
+    assert!(sizes(&hold_unlisted(&empty, vec![row], vec![amended], false)).is_empty());
+}
+
+/// TEAL-1099: an order held through a lost connection is named only where it is the reason.
+#[test]
+fn an_answer_a_held_order_caused_names_it() {
+    let empty = json!({ "sends": [], "journals": [] });
+    let held_of = |stop: Option<f64>| {
+        let mut row = order("e1", "limit", "buy", 60_000.0, 0.05, false);
+        if let Some(stop) = stop {
+            row["stopLoss"] = json!(stop);
+        }
+        hold_unlisted(&empty, vec![row], vec![], false)
+    };
+    let (stopped, bare) = (held_of(Some(58_000.0)), held_of(None));
+    let held = json!([bare["sends"][0]["sendId"]]);
+    let answer = |ledger: &Value, amount: f64, held: &Value| {
+        let order =
+            json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": amount });
+        let mut input = admit_input(order, vec![]);
+        input["trade"]["positions"] = json!([]);
+        input["ledger"] = ledger.clone();
+        input["held"] = held.clone();
+        let answer: Value =
+            serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap();
+        answer
+    };
+    let named = |answer: &Value| {
+        answer
+            .to_string()
+            .contains("disappeared while the connection")
+    };
+    // no stop is known for it, so nothing can be sized: refused, naming it
+    let refused = answer(&bare, 0.001, &held);
+    assert_eq!(refused["kind"], "refused", "{refused}");
+    assert!(named(&refused), "{refused}");
+    // the same refusal where the host names no held send
+    assert!(!named(&answer(&bare, 0.001, &json!([]))));
+    // a cut it caused
+    let cut = answer(&stopped, 10.0, &held);
+    assert_eq!(cut["kind"], "admitted", "{cut}");
+    assert!(cut["amount"].as_f64().unwrap() < 10.0, "{cut}");
+    assert!(named(&cut), "{cut}");
+    // it goes whole: nothing to explain
+    let whole = answer(&stopped, 0.001, &held);
+    assert_eq!(whole["amount"].as_f64(), Some(0.001), "{whole}");
+    assert!(!named(&whole), "{whole}");
 }
 
 /// A whole firing through the spike engine's one entry, as a page drives it (TEAL-750).
