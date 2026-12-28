@@ -92,6 +92,16 @@ where they are parsed. Conflicting side selectors such as
 conflicting modifiers and numeric operands with trailing text are refused. `po` requires `at PRICE` or `best`; it cannot be
 applied to a market order.
 
+On OKX an attached stop or target on the wrong side of the price is refused and
+nothing is sent, as long as the CLI has a price from the last five seconds to
+check it against. Without one, the entry can go in and OKX then refuses its stop
+or target. When an entry goes in but its stop or target is refused, on any exchange
+that places them separately, the error says what is open without a stop and
+names the order ID. Do not send the order again. If the position is open, add the
+stop with `stop PRICE`. If the entry is still waiting to fill, `stop` has no
+position to protect: cancel it with `cancel ORDER_ID` and place it again with a
+valid stop.
+
 Use `stop PRICE` for an attached stop loss and `tp PRICE` for an attached
 take-profit on `buy`/`sell` (market, limit, or `best`). Relative prices use the
 current ticker, just like `at`. `sl=PRICE` and `tp=PRICE` are not supported:
@@ -149,6 +159,11 @@ Bare negative offsets such as `stop -1%` are
 A limit stop with no size covers the position's size when you place it and does
 not grow with the position. OKX, Phemex and Bitget hold limit stops; on other
 exchanges the command is refused and nothing is placed.
+
+On a spot market `stop buy` closes nothing, so it is an ordinary buy that waits
+for its trigger, not a reduce-only one: it needs a size (`stop buy $500 at 1%`)
+and follows the same [fatfinger](./safety.md#fatfinger) and
+[budget](./safety.md#budget) limits as `buy`. Without a size it is refused. `stop sell` works as it does elsewhere.
 
 Source: `StopCommand.ts`.
 

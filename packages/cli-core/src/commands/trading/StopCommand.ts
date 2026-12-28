@@ -3,6 +3,7 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 import { nativeCloseSize, prepareCliAmendPrice, prepareCliOrder } from '../../order/prepareCliOrder';
 import { hasOnlySizedMarketStops, sizedStopNote, wholeStopAmount } from '../../order/wholeStop';
 import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { isSpotBuy } from '@tealstreet/script-api-core/src/order/spotBuy';
 
 /**
  * Stop command - creates stop orders
@@ -141,6 +142,9 @@ export class StopCommand extends TradingBaseCommand {
       const mark = ticker?.mark ?? currentPrice;
 
       const hasExplicitSize = sizePosition !== -1 && sizePosition < args.length;
+      const targetMarket = exchange.store?.markets?.find((market) => market.symbol === targetSymbol);
+      const unsizedSpotBuy = `stop: ${targetSymbol} is a spot market, so there is no position for a stop buy to close. Give it a size, e.g. \`stop buy $500 at 1%\`; nothing was placed`;
+      if (side && isSpotBuy(targetMarket, side) && !hasExplicitSize) return this.error(unsizedSpotBuy);
       const positionSides: { side: PositionSide; contracts?: number }[] = [];
       if (side) {
         const closes = side === OrderSide.Buy ? PositionSide.Short : PositionSide.Long;
@@ -204,6 +208,8 @@ export class StopCommand extends TradingBaseCommand {
       const placed: string[] = [];
       for (const { side, contracts = 0 } of positionSides) {
         const isLong = side === PositionSide.Long;
+        const reduceOnly = !isSpotBuy(targetMarket, isLong ? OrderSide.Sell : OrderSide.Buy);
+        if (!reduceOnly && !hasExplicitSize) return this.error(unsizedSpotBuy);
         const amount = sizedAmount ?? wholeStopAmount(exchange, { contracts });
         // TP vs SL is decided by trigger vs mark — that's when the
         // order fires, regardless of what limit price it routes to.
@@ -218,14 +224,13 @@ export class StopCommand extends TradingBaseCommand {
               ? OrderType.TakeProfit
               : OrderType.StopLoss,
           // No timeInForce: every venue then uses its own for a stop, and Derive refuses good-till-cancelled.
-          reduceOnly: true,
+          reduceOnly,
           price: limitPrice,
           triggerPrice,
           amount,
         };
-        // read `placeOrder` after preparing: a size-less stop installs the wrapper that hands Auto SL's Full slot over
         const prepared = prepareCliOrder(exchange, stopOrder, this.cutNotice(ctx));
-        await exchange.placeOrder(prepared);
+        await this.submitPreparedOrders(ctx, [prepared]);
         const kind = triggerIdx !== -1 ? 'limit ' : '';
         const note = hasExplicitSize ? '' : sizedStopNote(prepared.amount);
         const message =

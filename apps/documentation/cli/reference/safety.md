@@ -57,6 +57,7 @@ before `placeOrder` on:
 - `scale`, `swarm`
 - `chase`
 - `twap`
+- `stop`, when it buys on a spot market
 
 Reduce-only orders are skipped — closing a position cannot blow it up.
 
@@ -116,7 +117,8 @@ budget reset            # zero the spent accumulator, keep the cap
 The **cap persists** across sessions (`~/.tealstreet/budget.json`); the
 **spent total is per-session** and resets on restart, on `budget reset`,
 and whenever you change the cap. Each exposure-increasing order
-(`buy`/`sell`/`scale`/`swarm`) charges its USD notional against the total
+(`buy`/`sell`/`scale`/`swarm`, and a `stop` that buys on a spot market)
+charges its USD notional against the total
 and is blocked once `spent + order > cap`. **Reduce-only / `close` /
 `cancel` never count** — the budget gates new exposure, not exits. _Known
 limitation:_ `twap` / `chase` task-spawners are not yet budget-counted
@@ -223,7 +225,8 @@ A bare `stop <price>` with no size means "cover the whole position", which is
 sent as a zero-size stop. Most venues read that as a Full stop; twelve do not
 — Weex, Backpack, Crypto.com, Bitrue, GRVT, Apex Omni, Coinbase, Kraken,
 Kraken Spot, Paradex, Polymarket and Lighter. Give the stop an explicit size
-there.
+there. A `stop buy` on a spot market also needs a size: there is no position to
+cover, so it is an ordinary buy, held to the fatfinger and budget limits.
 
 An order for a symbol whose market has not loaded yet is also refused rather
 than sent unrounded, and a `chase` does not start: `Markets have not loaded yet,

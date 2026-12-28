@@ -7,6 +7,7 @@ mod protective;
 mod referrer;
 mod schedule;
 mod setting_slot;
+mod small_order;
 pub(crate) mod small_stop;
 mod stop_move;
 mod unknown_telemetry;
@@ -646,6 +647,14 @@ impl Hyperliquid {
                 }
                 if !self.spot {
                     small_stop::mark_whole(cx.store, &mut orders);
+                    let minimum = |market: &Market, kind| {
+                        safe_cex_engine::Venue::order_minimum(self, market, kind)
+                    };
+                    if let Some(reason) = small_order::refusal(cx.store, &orders, minimum) {
+                        let error = safe_cex_engine::order_minimum::refused(reason);
+                        cx.refuse_command(Operation::Mutation, error);
+                        return;
+                    }
                 }
                 if !self.spot
                     && let Some(small) = small_stop::small_stop(cx.store, &orders)
@@ -2831,14 +2840,18 @@ impl Hyperliquid {
             if opts.amount > 0. && (remaining < min || remaining <= 0.) {
                 return Err("Hyperliquid replacement remainder is below the lot minimum; the order was not changed".into());
             }
-            // A trigger that is not reduce-only is a stop entry, held to the minimum like a limit.
-            if opts.reduce_only == Some(true)
-                && matches!(opts.kind, OrderType::StopLoss | OrderType::TakeProfit)
-            {
+            let trigger = matches!(opts.kind, OrderType::StopLoss | OrderType::TakeProfit);
+            // A trigger that is not reduce-only is a stop entry, held to the minimum as when placed.
+            let too_small = if trigger {
+                small_order::worth_too_little(cx.store, opts).is_some()
+            } else {
+                opts.amount > 0. && value < MIN_ORDER_VALUE
+            };
+            if trigger && opts.reduce_only == Some(true) {
                 if let Some(small) = small_stop::small_move(cx.store, opts, (old_price, left)) {
                     return Err(small.refusal("the old one was kept"));
                 }
-            } else if opts.amount > 0. && value < MIN_ORDER_VALUE {
+            } else if too_small {
                 return Err(format!("Hyperliquid would refuse the replacement: {} left is worth under ${MIN_ORDER_VALUE}; the order was not changed", opts.amount));
             }
             job.count_fills(filled);

@@ -70,7 +70,7 @@ describe('normal CLI worker command failure attribution', () => {
     expect(result).toMatchObject({
       reqId: 'partial',
       success: false,
-      error: 'second leg rejected',
+      error: 'second leg rejected. Placed: ID venue-1.',
       errorDetails: {
         code: 'ORDER_REJECTED',
         partialOrderIds: ['venue-1'],
