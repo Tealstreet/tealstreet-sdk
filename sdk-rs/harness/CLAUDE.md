@@ -73,6 +73,18 @@ the reader of the phone app people have today, and fails naming the exchange, fi
 - Not covered: values that only live exchange data produces, and the server's JSON messages.
 - Run it from `sdk-rs/` with the two commands of that row in `.github/workflows/rust.yml`.
 
+`released-server.mjs` checks ONE running server the same way, from the repository root:
+`node --import tsx sdk-rs/harness/released-server.mjs <server url> <account file>`. It joins with a
+test account as the released app does and prints a line each for balance, positions, orders and
+candles, or stops at the first one missing within 60 s and exits 1.
+
+- The account file holds `exchange`, `apiKey`, `secret`, optional `passphrase`, and `proxyToken`:
+  the server admits only a user token signed by the web app. Keep it 0600 and delete it afterwards.
+- A server that enforces router ownership also needs the router's lease for that token's user on
+  that server; without it the socket closes with 4100, as it does while draining.
+- It sends no order, cancel or setting. At the end it removes the account from the server, which
+  erases the key, unless a chase or TWAP runs there: removing that account would stop it.
+
 ## Binance replay isolation (Lever 9)
 
 The former eleven-case Binance suite is partitioned across `binance`,

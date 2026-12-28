@@ -123,6 +123,8 @@ test('harness files that only gate or measure a release leave the fingerprint al
     'sdk-rs/harness/released-app.json',
     'sdk-rs/harness/released-reader.mjs',
     'sdk-rs/harness/released-reader.check.mjs',
+    'sdk-rs/harness/released-server.mjs',
+    'sdk-rs/harness/released-server.check.mjs',
     'sdk-rs/harness/beta-wasm-release-guard.mjs',
     'sdk-rs/harness/ci-result.mjs',
     'sdk-rs/harness/cpu-ci.mjs',
