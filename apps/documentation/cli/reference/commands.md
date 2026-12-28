@@ -150,6 +150,11 @@ A limit stop with no size covers the position's size when you place it and does
 not grow with the position. OKX, Phemex and Bitget hold limit stops; on other
 exchanges the command is refused and nothing is placed.
 
+On a spot market `stop buy` closes nothing, so it is an ordinary buy that waits
+for its trigger, not a reduce-only one: it needs a size (`stop buy $500 at 1%`)
+and follows the same [fatfinger](./safety.md#fatfinger) and
+[budget](./safety.md#budget) limits as `buy`. Without a size it is refused. `stop sell` works as it does elsewhere.
+
 Source: `StopCommand.ts`.
 
 ---
