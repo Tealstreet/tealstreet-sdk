@@ -7,16 +7,190 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-28 — #4714 combined ceiling after #4747
+## 2026-12-28 — #4752 with #4847's 128 KiB reserve
 
-The expected size adds CI figures; it is not a measurement of the merge. This PR's venue stop rule (TEAL-1038)
-adds 7055 B: `d257ae3598` at [23026250](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52199971409/job/161425624269) B
-over its master `5b3024dc21` at 23019195 B. Master with #4747 is expected at 23057825 B. The cap is rule 17 on the sum: plus
-the 10240 B reserve, rounded up to a KiB. No family cap changes.
+#4752 (with #4717) merged with #4747 and #4847. Each family cap is the larger of #4847's and rule 17 on the size CI measured at
+`f69413bf` (links in the #4752 entry below): plus the 131072 B reserve, rounded up to a KiB. Combined is expected, not
+measured: 23402202 B there, plus the 7250 B of #4671 and the 31380 B of #4747, both merged after it.
 
-| module | expected B | cap before | cap after |
+| module | size B | cap before (#4847) | cap after |
 | --- | ---: | ---: | ---: |
-| combined | 23064880 | 23068672 | 23075840 |
+| apexomni | 2751564 | 2564096 | 2883584 |
+| asterdex | 2969930 | 2767872 | 3101696 |
+| backpack | 2801954 | 2599936 | 2933760 |
+| binance | 3116643 | 2911232 | 3248128 |
+| bingx | 2978360 | 2781184 | 3109888 |
+| bitget | 3658982 | 3435520 | 3790848 |
+| bitrue | 2567091 | 2364416 | 2698240 |
+| bitunix | 2729016 | 2513920 | 2861056 |
+| blofin | 2809847 | 2598912 | 2940928 |
+| bybit | 3390322 | 3192832 | 3521536 |
+| coinbase | 2982059 | 2780160 | 3113984 |
+| cryptocom | 2463878 | 2264064 | 2595840 |
+| derive | 2704958 | 2507776 | 2836480 |
+| grvt | 2782407 | 2566144 | 2914304 |
+| hyperliquid | 3067127 | 2853888 | 3198976 |
+| kraken | 2934202 | 2721792 | 3065856 |
+| kucoin | 2527446 | 2323456 | 2659328 |
+| kucoinspot | 3354371 | 3053568 | 3485696 |
+| lighter | 2958067 | 2762752 | 3089408 |
+| mexc | 2600708 | 2405376 | 2732032 |
+| okx | 2816161 | 2609152 | 2948096 |
+| orderly | 2407725 | 2201600 | 2539520 |
+| paradex | 2991272 | 2803712 | 3123200 |
+| phemex | 2820621 | 2610176 | 2952192 |
+| polymarket | 2290224 | 2068480 | 2421760 |
+| txflow | 2798911 | 2587648 | 2930688 |
+| weex | 2652316 | 2465792 | 2784256 |
+| woo | 3621554 | 3320832 | 3752960 |
+| combined (expected) | 23440832 | 23189504 | 23572480 |
+
+## 2026-12-28 — #4752 links the spike rule engine into every build (TEAL-750)
+
+CI measured `f69413bf` (with #4717, on master `6a1c6fb6`) at the sizes below. Each cap is rule 17 on that: plus the 10240 B
+reserve, rounded up to a KiB. Combined also gets the 13312 B its cap rose by with #4671, merged after the measurement.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| apexomni | [2751564](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540235) | 2452480 | 2762752 |
+| asterdex | [2969930](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540225) | 2656256 | 2980864 |
+| backpack | [2801954](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540269) | 2488320 | 2812928 |
+| binance | [3116643](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540282) | 2799616 | 3127296 |
+| bingx | [2978360](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540246) | 2669568 | 2989056 |
+| bitget | [3658982](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540256) | 3332096 | 3670016 |
+| bitrue | [2567091](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540257) | 2252800 | 2577408 |
+| bitunix | [2729016](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540302) | 2393088 | 2740224 |
+| blofin | [2809847](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540245) | 2487296 | 2820096 |
+| bybit | [3390322](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540356) | 3087360 | 3400704 |
+| coinbase | [2982059](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540367) | 2668544 | 2993152 |
+| cryptocom | [2463878](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540420) | 2153472 | 2475008 |
+| derive | [2704958](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540377) | 2396160 | 2715648 |
+| grvt | [2782407](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540370) | 2455552 | 2793472 |
+| hyperliquid | [3067127](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540351) | 2743296 | 3078144 |
+| kraken | [2934202](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540405) | 2612224 | 2945024 |
+| kucoin | [2527446](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540353) | 2211840 | 2538496 |
+| kucoinspot | [3354371](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540293) | 2949120 | 3364864 |
+| lighter | [2958067](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540468) | 2651136 | 2968576 |
+| mexc | [2600708](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540464) | 2293760 | 2611200 |
+| okx | [2816161](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540480) | 2487296 | 2827264 |
+| orderly | [2407725](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540536) | 2091008 | 2418688 |
+| paradex | [2991272](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540426) | 2692096 | 3002368 |
+| phemex | [2820621](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540633) | 2498560 | 2831360 |
+| polymarket | [2290224](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540552) | 1957888 | 2300928 |
+| txflow | [2798911](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540541) | 2476032 | 2809856 |
+| weex | [2652316](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540462) | 2354176 | 2663424 |
+| woo | [3621554](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450540529) | 3216384 | 3632128 |
+| combined | [23402202](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207954865/job/161450539970) | 23068672 | 23426048 |
+
+## 2026-12-28 — #4717 raises the families master left without room
+
+CI measured `f604c369` (master `6a1c6fb6` merged in) at the sizes below. Each cap is rule 17 on that: plus the 10240 B
+reserve, rounded up to a KiB. Families not listed fit the caps in the next entry with the reserve, or passed as they were.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| apexomni | [2442164](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447567965) | 2438144 | 2452480 |
+| asterdex | [2645773](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447567932) | 2642944 | 2656256 |
+| backpack | [2477272](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447567910) | 2468864 | 2488320 |
+| binance | [2789212](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447567870) | 2786304 | 2799616 |
+| bingx | [2659321](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447567898) | 2667520 | 2669568 |
+| bitget | [3321374](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447567919) | 3326976 | 3332096 |
+| bitrue | [2241668](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447567920) | 2238464 | 2252800 |
+| blofin | [2476206](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447568001) | 2469888 | 2487296 |
+| bybit | [3076931](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447568177) | 3080192 | 3087360 |
+| coinbase | [2657529](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447567987) | 2654208 | 2668544 |
+| cryptocom | [2142356](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447568100) | 2139136 | 2153472 |
+| derive | [2385112](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447568087) | 2380800 | 2396160 |
+| grvt | [2444559](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447567926) | 2440192 | 2455552 |
+| hyperliquid | [2733016](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447568021) | 2740224 | 2743296 |
+| kraken | [2601318](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447567905) | 2607104 | 2612224 |
+| kucoin | [2201084](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447567927) | 2196480 | 2211840 |
+| kucoinspot | [2938445](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447568166) | 2944000 | 2949120 |
+| lighter | [2640348](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447568014) | 2633728 | 2651136 |
+| mexc | [2282750](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447568019) | 2276352 | 2293760 |
+| orderly | [2079900](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447568016) | 2084864 | 2091008 |
+| paradex | [2681826](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447568003) | 2672640 | 2692096 |
+| phemex | [2487409](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447567982) | 2492416 | 2498560 |
+| polymarket | [1946916](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447567994) | 1943552 | 1957888 |
+| txflow | [2465441](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447567954) | 2462720 | 2476032 |
+| weex | [2343014](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447568031) | 2337792 | 2354176 |
+| woo | [3205603](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52207814739/job/161447567988) | 3212288 | 3216384 |
+
+## 2026-12-28 — #4717 merged with master: ceilings
+
+Merging master `b317ce4cf4` into #4717, last measured on base `1df925b6`. Each cap is master + PR - base, so the PR keeps the
+raise CI measured for it below. Families not listed are master's.
+
+| module | cap base | cap PR | cap master | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| bingx | 2656256 | 2667520 | 2656256 | 2667520 |
+| bitget | 3308544 | 3326976 | 3308544 | 3326976 |
+| bybit | 3061760 | 3080192 | 3061760 | 3080192 |
+| hyperliquid | 2727936 | 2740224 | 2727936 | 2740224 |
+| kraken | 2595840 | 2607104 | 2595840 | 2607104 |
+| kucoinspot | 2926592 | 2942976 | 2927616 | 2944000 |
+| orderly | 2073600 | 2084864 | 2073600 | 2084864 |
+| phemex | 2471936 | 2483200 | 2481152 | 2492416 |
+| woo | 3195904 | 3210240 | 3197952 | 3212288 |
+| combined | 20242432 | 20274176 | 23036928 | 23068672 |
+
+## 2026-12-27 — #4717 raises the Woo and Orderly and Phemex and Hyperliquid and Bingx and Kraken and Bybit and Kucoinspot and Bitget and combined ceilings
+
+feat(engine): report every delivery of a watched ticker and whether its last is a trade (TEAL-750) CI measured `a85d8192` at the sizes below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| woo | [3197762](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056691005) | 3193856 | 3208192 |
+| orderly | [2071569](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690947) | 2071552 | 2082816 |
+| phemex | [2469993](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690939) | 2469888 | 2481152 |
+| hyperliquid | [2726929](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690912) | 2725888 | 2738176 |
+| bingx | [2653346](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690888) | 2653184 | 2664448 |
+| kraken | [2594675](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690816) | 2593792 | 2605056 |
+| bybit | [3067095](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690797) | 3059712 | 3078144 |
+| kucoinspot | [2930639](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690794) | 2924544 | 2940928 |
+| bitget | [3314458](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690710) | 3306496 | 3324928 |
+| combined | [20254832](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690082) | 20234240 | 20265984 |
+
+## 2026-12-28 — rule-17 reserve raised from 10 KiB to 128 KiB, every cap
+
+Under a 10 KiB reserve almost every engine change needed its own cap raise. Every cap is now the size
+[master CI](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52198732113) measured at `5b3024dc21`, plus the
+131072 B reserve, rounded up to a KiB by `update-wasm-caps.mjs`. The combined size also counts the 7250 B that #4671 adds
+(its row is below): 23019195 B measured, 23026445 B expected. #4747 merged first and adds 31380 B (its row is below), so the combined cap is rule 17 on 23057825 B. From here a PR touches the caps only when CI fails it for
+exceeding one.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined (expected) | 23057825 | 23068672 | 23189504 |
+| apexomni | 2432974 | 2438144 | 2564096 |
+| asterdex | 2636401 | 2642944 | 2767872 |
+| backpack | 2467997 | 2468864 | 2599936 |
+| binance | 2779917 | 2786304 | 2911232 |
+| bingx | 2650053 | 2656256 | 2781184 |
+| bitget | 3304398 | 3308544 | 3435520 |
+| bitrue | 2232338 | 2238464 | 2364416 |
+| bitunix | 2382384 | 2393088 | 2513920 |
+| blofin | 2466882 | 2469888 | 2598912 |
+| bybit | 3060762 | 3061760 | 3192832 |
+| coinbase | 2648275 | 2654208 | 2780160 |
+| cryptocom | 2132959 | 2139136 | 2264064 |
+| derive | 2375994 | 2380800 | 2507776 |
+| grvt | 2435007 | 2440192 | 2566144 |
+| hyperliquid | 2721967 | 2727936 | 2853888 |
+| kraken | 2590354 | 2595840 | 2721792 |
+| kucoin | 2191783 | 2196480 | 2323456 |
+| kucoinspot | 2922164 | 2927616 | 3053568 |
+| lighter | 2631047 | 2633728 | 2762752 |
+| mexc | 2273391 | 2276352 | 2405376 |
+| okx | 2477466 | 2487296 | 2609152 |
+| orderly | 2070522 | 2073600 | 2201600 |
+| paradex | 2672499 | 2672640 | 2803712 |
+| phemex | 2478087 | 2481152 | 2610176 |
+| polymarket | 1937136 | 1943552 | 2068480 |
+| txflow | 2456352 | 2462720 | 2587648 |
+| weex | 2333850 | 2337792 | 2465792 |
+| woo | 3189384 | 3197952 | 3320832 |
 
 ## 2026-12-28 — #4747 combined ceiling after #4671
 
