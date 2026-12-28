@@ -4,8 +4,9 @@ use serde_json::json;
 use tealstreet_events::v1::{
     AccountBody, AccountEventV1, AccountKind, AccountRef, AlgoType, BoxFrame, EpochEnd, EpochJob,
     EventClass, EventMeta, HubFrame, Interest, InterestTarget, Invalid, LinkEpoch, LinkGap,
-    LinkRefusal, MAX_EPOCH_JOBS, OrderSide, PositionRowT0, PositionRowT1, PositionSide,
-    PositionsT0, PositionsT1, ShutdownT0, Source, Stream, T1, Totals, V1, event_id,
+    LinkRefusal, LinkReplay, MAX_EPOCH_JOBS, MAX_REPLAY_WINDOW_MS, OrderSide, PositionRowT0,
+    PositionRowT1, PositionSide, PositionsT0, PositionsT1, ShutdownT0, Source, Stream, T1, Totals,
+    V1, event_id, replayed_fill_key,
 };
 
 const OWNER: &str = "disrupt:auth0|user";
@@ -466,7 +467,7 @@ fn ack_slow_and_unknown_hub_frames() {
         Err(Invalid::Bounds)
     );
     let later: HubFrame =
-        serde_json::from_value(json!({"type":"replay","owner":OWNER,"fromMs":1,"toMs":2})).unwrap();
+        serde_json::from_value(json!({"type":"rewind","owner":OWNER,"fromMs":1})).unwrap();
     assert!(
         later == HubFrame::Unknown,
         "a frame this build does not know is ignored"
@@ -623,5 +624,70 @@ fn a_shutdown_warning_carries_its_deadline() {
     assert_eq!(
         serde_json::to_value(&older).unwrap(),
         json!({"cause":"noClient48h"})
+    );
+}
+
+const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn replay_frame_spelling_and_bounds() {
+    let wire = json!({"type":"replay","owner":OWNER,"account":DIGEST,
+        "fromMs":1_700_000_000_000u64,"toMs":1_700_000_600_000u64});
+    let frame: HubFrame = serde_json::from_value(wire.clone()).unwrap();
+    assert!(
+        frame
+            == HubFrame::Replay(LinkReplay {
+                owner: OWNER.into(),
+                account: DIGEST.into(),
+                from_ms: 1_700_000_000_000,
+                to_ms: 1_700_000_600_000,
+            })
+    );
+    assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    frame.validate().unwrap();
+    let debug = format!("{frame:?}");
+    assert!(!debug.contains(OWNER), "{debug}");
+
+    let invalid = |edit: fn(&mut LinkReplay), why: Invalid| {
+        let mut replay = LinkReplay {
+            owner: OWNER.into(),
+            account: DIGEST.into(),
+            from_ms: 1_000,
+            to_ms: 2_000,
+        };
+        edit(&mut replay);
+        assert_eq!(HubFrame::Replay(replay).validate(), Err(why));
+    };
+    invalid(|r| r.owner = String::new(), Invalid::Owner);
+    invalid(|r| r.account = "*".into(), Invalid::Account);
+    invalid(|r| r.to_ms = r.from_ms, Invalid::Bounds);
+    invalid(|r| r.to_ms = r.from_ms - 1, Invalid::Bounds);
+    invalid(
+        |r| r.to_ms = r.from_ms + MAX_REPLAY_WINDOW_MS + 1,
+        Invalid::Bounds,
+    );
+    let widest = LinkReplay {
+        owner: OWNER.into(),
+        account: DIGEST.into(),
+        from_ms: 1_000,
+        to_ms: 1_000 + MAX_REPLAY_WINDOW_MS,
+    };
+    HubFrame::Replay(widest).validate().unwrap();
+    // Every field is required: a replay without its account names nothing to read.
+    let partial = json!({"type":"replay","owner":OWNER,"fromMs":1,"toMs":2});
+    assert!(serde_json::from_value::<HubFrame>(partial).is_err());
+}
+
+#[test]
+fn replayed_fill_keys_never_meet_live_keys() {
+    let key = replayed_fill_key("BTCUSDT", "o123", "exec-9");
+    assert_eq!(key, "replay\0BTCUSDT\0o123\0exec-9");
+    assert_ne!(key, replayed_fill_key("BTCUSDT", "o123", "exec-10"));
+    assert_ne!(key, replayed_fill_key("BTCUSDT", "o1230", "exec-9"));
+    // A live fill's key starts with its symbol, never with the replay prefix.
+    let live = "BTCUSDT\0o123\0filled";
+    assert_ne!(
+        event_id(OWNER, DIGEST, AccountKind::Fill, &key),
+        event_id(OWNER, DIGEST, AccountKind::Fill, live)
     );
 }

@@ -279,8 +279,14 @@ impl OrderRow<'_> {
     pub fn replaced_out(&self) -> bool {
         self.exec_status == "ReplaceToCanceled"
     }
+    /// A refused replace reports the same id as Rejected/`ReplaceRejected` while the order rests
+    /// on, unchanged (live). A row still in a live status is the order itself.
+    pub fn replace_refused(&self) -> bool {
+        self.exec_status == "ReplaceRejected" && self.status.eq_ignore_ascii_case("rejected")
+    }
     pub fn terminal(&self) -> bool {
         !self.replaced_out()
+            && !self.replace_refused()
             && matches!(
                 self.status.to_ascii_lowercase().as_str(),
                 "filled" | "canceled" | "cancelled" | "rejected" | "deactivated" | "expired"

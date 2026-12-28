@@ -932,7 +932,7 @@ impl TwapInstance {
         if chaser.is_some_and(|chaser| chaser.order_may_be_open) {
             self.halt_unknown(
                 timeout.element_index.saturating_sub(1),
-                VenueError::new("The chase order wasn’t confirmed cancelled"),
+                VenueError::new("The chase order’s result wasn’t confirmed"),
                 effects,
             );
             return;
@@ -1030,7 +1030,7 @@ impl TwapInstance {
         {
             self.halt_unknown(
                 index,
-                VenueError::new("The chase order wasn’t confirmed cancelled"),
+                VenueError::new("The chase order’s result wasn’t confirmed"),
                 effects,
             );
             return;

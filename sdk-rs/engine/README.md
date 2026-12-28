@@ -114,8 +114,15 @@ minimum also gives its currency value ("minimum of 4 contracts (4000 BTC)").
 Orders that pass are sent unchanged.
 
 The rule is to refuse only what the venue would reject, and never valid rows
-with it. A batch that holds a sendable row therefore goes to the venue. The
-venue reports a below-minimum row's own refusal, and the parity pins for those
+with it. A batch that holds a sendable row therefore goes to the venue.
+
+Two kinds of row are the exception and refuse the whole batch, valid rows included
+(TEAL-1165): a stop, take profit or trailing stop whose size rounds to 0, which
+a venue may read as the whole position, and any negative or non-finite size. The
+message names that row and says that none of the orders were sent. An explicit 0
+on such a stop is still the whole position, and `close: true` rows are exempt.
+
+For any other row, the venue reports a below-minimum refusal itself, and the parity pins for those
 rows stand (OKX and BloFin later rows, split tails the venue makes). Bitget
 used to drop a row that rounds below one lot silently. It now reports that row
 in its terminal error (see `venues/bitget/README.md`).
