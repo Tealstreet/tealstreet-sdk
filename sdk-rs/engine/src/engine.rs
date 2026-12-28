@@ -8013,17 +8013,19 @@ impl<V: Venue> Engine<V> {
                     );
                     return;
                 }
-                // TEAL-1181: the entry would fill later with no stop, so nothing is sent.
+                // TEAL-1181, TEAL-1285: the legs are not tied to the entry's fill, so nothing is sent.
+                let capabilities = self.venue.capabilities();
                 if let Command::PlaceOrders { command, orders } = &command
-                    && self.venue.capabilities().refuses_resting_entry_legs
-                    && orders
-                        .iter()
-                        .any(crate::model::PlaceOrderOpts::resting_entry_with_attached_legs)
+                    && capabilities.refuses_resting_entry_legs
+                    && orders.iter().any(|order| {
+                        order.limit_with_untied_legs(capabilities.enforces_reduce_only)
+                    })
                 {
                     cx.refuse_before_entry(
                         *command,
                         VenueError::new(crate::model::resting_entry_legs_refusal(
                             self.venue.display_name(),
+                            capabilities.enforces_reduce_only,
                         ))
                         .outcome(crate::Outcome::NotSent),
                     );

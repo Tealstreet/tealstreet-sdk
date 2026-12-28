@@ -912,6 +912,15 @@ impl PlaceOrderOpts {
             && self.has_attached_legs()
     }
 
+    /// A limit order whose non-zero stop-loss or take-profit can be left without its fill, where
+    /// the venue ties none to the entry. An IOC or FOK that ends unfilled leaves its legs too, unless
+    /// the venue itself refuses a reduce-only order with nothing to reduce (TEAL-1285).
+    pub fn limit_with_untied_legs(&self, venue_enforces_reduce_only: bool) -> bool {
+        self.kind == OrderType::Limit
+            && self.has_attached_legs()
+            && (!venue_enforces_reduce_only || self.resting_entry_with_attached_legs())
+    }
+
     /// A non-zero attached stop-loss or take-profit, which split-bracket venues place as
     /// their own legs (AGT-214 names them in the write plan).
     pub fn has_attached_legs(&self) -> bool {
@@ -926,8 +935,13 @@ impl PlaceOrderOpts {
 pub const REDUCE_ONLY_LEGS_REFUSAL: &str = "A stop-loss or take-profit can't be attached to a reduce-only order. Place it as its own order.";
 
 /// The refusal where [`crate::Capabilities::refuses_resting_entry_legs`] holds (TEAL-1181).
-pub fn resting_entry_legs_refusal(venue: Option<&str>) -> String {
+pub fn resting_entry_legs_refusal(venue: Option<&str>, venue_enforces_reduce_only: bool) -> String {
     let venue = venue.unwrap_or("This exchange");
+    if !venue_enforces_reduce_only {
+        return format!(
+            "{venue} can't attach a stop-loss or take-profit to this limit order. Place it after the order fills."
+        );
+    }
     format!(
         "{venue} can't attach a stop-loss or take-profit to a limit order that may rest. Place it after the order fills, or use a market order."
     )
@@ -1131,8 +1145,24 @@ mod tests {
                 expected,
                 "{kind}{extra}"
             );
+            assert_eq!(
+                order.limit_with_untied_legs(true),
+                expected,
+                "{kind}{extra}"
+            );
+            // Without reduce-only enforcement an unfilled IOC or FOK leaves its legs too (TEAL-1285).
+            assert_eq!(
+                order.limit_with_untied_legs(false),
+                kind == "limit" && order.has_attached_legs(),
+                "{kind}{extra}"
+            );
         }
-        assert!(resting_entry_legs_refusal(None).starts_with("This exchange can't attach"));
+        for enforces_reduce_only in [true, false] {
+            assert!(
+                resting_entry_legs_refusal(None, enforces_reduce_only)
+                    .starts_with("This exchange can't attach")
+            );
+        }
     }
 
     #[test]
