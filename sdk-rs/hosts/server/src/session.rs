@@ -2117,6 +2117,13 @@ impl Session {
         let name = out.account_label(&account.name).to_owned();
         match self.client(&account, out.clone(), interval).await {
             Ok(client) => {
+                Log::info(&format!(
+                    "attached {name} ({}) {admitted_mode:?} client {} socket {} session {}",
+                    account.venue,
+                    client.id,
+                    self.socket,
+                    self.resume_id_prefix()
+                ));
                 if let Some(algos) = &account.algos {
                     let _ = algos.send(crate::algos::AlgoInput::Joined {
                         socket: self.socket,
@@ -4128,6 +4135,9 @@ async fn pump(
                         if !publish_frames(&out, &name, &mut seq, &mut deltas, frames) {
                             break;
                         }
+                        if initial && seq > 0 {
+                            Log::info(&format!("first full data sent {name} client {client}"));
+                        }
                     }
                     Err(_) => {
                         Log::warn("public publication baseline invalid; requesting snapshot");
@@ -5516,6 +5526,43 @@ mod tests {
         })
         .await
         .expect("control account loads before its first snapshot");
+    }
+
+    #[tokio::test]
+    async fn an_attach_and_its_first_full_data_are_each_logged_once() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let init = InitPayload {
+                    key: "synthetic-logged-attach".into(),
+                    ..acct_init()
+                };
+                let account = crate::accounts::testing::trading_account(&registry, "u", &init);
+                callback_account_loaded(&account).await;
+                let (mut session, mut sent) = user_session(registry, "u");
+                let log = crate::state::log_capture::capture();
+                session.init(init).await.unwrap();
+                assert_eq!(callback_snapshot(&mut sent).await, (1, true));
+                let client = session.joined["acct"].client.id;
+                let attached = format!(
+                    "attached acct ({}) Cosigned client {client} socket {} session {}",
+                    account.venue,
+                    session.socket,
+                    session.resume_id_prefix()
+                );
+                let delivered = format!("first full data sent acct client {client}");
+                session.close();
+                let lines = log.finish();
+                for line in [&attached, &delivered] {
+                    assert_eq!(
+                        lines.iter().filter(|l| l.contains(line.as_str())).count(),
+                        1,
+                        "{line}: {lines:?}"
+                    );
+                }
+                assert!(!lines.iter().any(|l| l.contains("synthetic-logged-attach")));
+            })
+            .await;
     }
 
     async fn queued_callback_keeps_its_original_account(held_load: bool) {
