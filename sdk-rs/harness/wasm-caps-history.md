@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4828 Backpack and Phemex ceilings from CI's measurement
+
+Backpack reads its own reason and code from a failed reply (`refusal_text`), and Phemex now uses the engine's text
+cleaner on a plain-text key refusal. Both had under 3.1 KB left. CI measured them at dd85ee3d, 7842 B and 3051 B over;
+the master sizes are from 1206ec87. The caps are rule 17: plus the 10240 B reserve, rounded up to a KiB.
+
+| module | master B | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| backpack | 2467997 | [2476706](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52188569994/job/161389203585) | 2468864 | 2487296 |
+| phemex | 2478087 | [2484203](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52188569994/job/161389203790) | 2481152 | 2494464 |
+
 ## 2026-12-27 — combined ceiling for #4789 from CI's measurement on master
 
 CI measured the combined module at 22992259 B at `514e976c74`, this PR merged with master `774cb20944` (which
