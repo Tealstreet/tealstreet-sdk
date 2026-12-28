@@ -1,5 +1,6 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #![allow(dead_code)]
+use safe_cex_engine::builder_fee::BuilderFee;
 use safe_cex_engine::{Action, Engine, Event, HttpRequest, Response, SocketId, TimerId};
 use safe_cex_venue_lighter::Lighter;
 pub const ENGINE_UNKNOWN_TEXT: &str =
@@ -354,6 +355,7 @@ pub struct Options {
     pub api_key_index: Option<String>,
     pub integrator_account_index: Option<u64>,
     pub skip_builder_fee: bool,
+    pub builder_fee: BuilderFee,
     pub stop_slippage_pct: f64,
     pub ws_routed: bool,
 }
@@ -371,6 +373,7 @@ impl From<Options> for safe_cex_venue_lighter::Options {
             api_key_index: options.api_key_index,
             integrator_account_index: options.integrator_account_index,
             skip_builder_fee: options.skip_builder_fee,
+            builder_fee: options.builder_fee,
             stop_slippage_pct: options.stop_slippage_pct,
             ws_routed: options.ws_routed,
         }
@@ -393,6 +396,7 @@ impl Default for Options {
             api_key_index: None,
             integrator_account_index: None,
             skip_builder_fee: false,
+            builder_fee: BuilderFee::Standard,
             stop_slippage_pct: 1.0,
             ws_routed: false,
         }

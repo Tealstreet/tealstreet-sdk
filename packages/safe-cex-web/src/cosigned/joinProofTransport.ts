@@ -15,6 +15,11 @@ const record = (value: unknown): value is Record<string, unknown> => typeof valu
 const supportsJoinProof = (value: object): value is JoinProofSigner =>
   'signJoinProof' in value && typeof value.signJoinProof === 'function';
 
+/** The engine's own refusals written for the user. Any other failure's text may hold account details. */
+const SHOWN_CAUSES: readonly unknown[] = ['DEVICE_CLOCK', 'SIGNING_KEY_UNREADABLE'];
+const shownReason = (error: unknown): string | undefined =>
+  error instanceof Error && 'causeCode' in error && SHOWN_CAUSES.includes(error.causeCode) ? error.message : undefined;
+
 export const joinProofResponse = (id: string, result: unknown): JoinProofResponse => {
   if (
     record(result) &&
@@ -60,13 +65,17 @@ export const readJoinProofId = (raw: string, target: JoinProofTarget): string | 
   }
 };
 
-/** All authority is captured by the caller; neither engine nor socket is looked up after a deferral. */
+/**
+ * All authority is captured by the caller; neither engine nor socket is looked up after a deferral.
+ * `onRefused` hears a reason to show in place of the server's `unverified` text, which cannot know it.
+ */
 export async function respondToJoinProof(
   raw: string,
   target: JoinProofTarget,
   signer: object | Promise<object>,
   isCurrent: () => boolean,
   send: (response: JoinProofResponse) => void,
+  onRefused?: (message: string) => void,
 ): Promise<void> {
   if (!isCurrent()) return;
   const id = readJoinProofId(raw, target);
@@ -81,7 +90,10 @@ export async function respondToJoinProof(
     const result = await engine.signJoinProof(raw);
     if (!isCurrent()) return;
     send(joinProofResponse(id, result));
-  } catch {
-    if (isCurrent()) send({ id, error: 'Join proof refused' });
+  } catch (error) {
+    if (!isCurrent()) return;
+    const reason = shownReason(error);
+    if (reason) onRefused?.(reason);
+    send({ id, error: 'Join proof refused' });
   }
 }

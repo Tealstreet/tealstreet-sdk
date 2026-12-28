@@ -88,6 +88,8 @@ export type AutoStopSendResult =
       readonly message: string;
       readonly mayHaveTakenEffect: boolean;
       readonly venueCode?: string;
+      /** The write took the position's stop away, so no warning may say it is kept. */
+      readonly unprotected?: boolean;
     }
   | { readonly kind: 'accountChanged' }
   | { readonly kind: 'poll' };

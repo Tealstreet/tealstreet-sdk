@@ -451,6 +451,18 @@ describe("only Auto SL's own stop picks its trigger source (TEAL-755, TEAL-1163)
   });
 
   it.each([
+    ['BTC_USDC-PERPETUAL', MarkPrice],
+    // US futures refuse a named source: the order's own stays
+    ['BIT-26DEC25-CDE', LastPrice],
+  ])("picks the source of Auto SL's own stop on Coinbase by symbol (%s): %s", (symbol, expected) => {
+    admit = autoStopped();
+    const exchange = venue('coinbase');
+    exchange.store.markets = [{ ...MARKET, id: symbol, symbol }];
+    const sent = prepareCliOrder(exchange, marketBuy(0.01, { symbol, slTriggerType: LastPrice }));
+    expect(sent).toMatchObject({ stopLoss: 59_000, slTriggerType: expected });
+  });
+
+  it.each([
     ['bitget', 'uta'],
     ['bitget', 'classic'],
     ['bitgetusdc', 'uta'],
