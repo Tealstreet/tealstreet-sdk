@@ -20,6 +20,19 @@ import {
 } from './maintainer';
 import { setEnforcedRiskPolicy, type CliAdmitOutcome } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
 
+/** Set, the ledger's fill read fails, as when the crate refuses a step. */
+const ledgerFault = vi.hoisted(() => ({ error: undefined as Error | undefined }));
+vi.mock('@tealstreet/cli-core/src/order/enforcedRisk/ledger', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@tealstreet/cli-core/src/order/enforcedRisk/ledger')>();
+  return {
+    ...actual,
+    unprovenCliFills: (...args: Parameters<typeof actual.unprovenCliFills>) => {
+      if (ledgerFault.error) throw ledgerFault.error;
+      return actual.unprovenCliFills(...args);
+    },
+  };
+});
+
 /**
  * TEAL-751: the CLI maintains Auto SL only while it holds the account's news-gateway lease, and hands it to a
  * browser the moment one is seen. The gateway below applies the real grant rule (`maintainer_lease.rs`): no live
@@ -231,6 +244,7 @@ let driver: AutoStopDriver;
 let venue: ReturnType<typeof fakeExchange>;
 let crate: ReturnType<typeof fakeCore>;
 let settingsCurrent: boolean;
+let warned: string[];
 let autoStopLossOn: boolean;
 let accounts: () => { name: string; exchange: ExchangeLike; accountConfig: ExchangeAccountConfig }[];
 /** The core's frozen max loss record, the stored one, when settings were last read, and what was persisted. */
@@ -342,6 +356,7 @@ beforeEach(() => {
   venue = fakeExchange();
   crate = fakeCore();
   settingsCurrent = true;
+  warned = [];
   autoStopLossOn = true;
   accounts = () => [{ name: 'main', exchange: venue.exchange, accountConfig }];
   frozenHeld = {};
@@ -405,11 +420,12 @@ beforeEach(() => {
     owner: () => 'user-1',
     lifetime: () => 1,
     sessionCurrent: () => true,
-    warn: vi.fn(),
+    warn: (message) => warned.push(message),
   });
 });
 
 afterEach(() => {
+  ledgerFault.error = undefined;
   driver.stop();
   leases.dispose();
   vi.useRealTimers();
@@ -591,6 +607,18 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
     expect(leases.standing('main')).toBe('pending');
     await run(1_000);
     expect(leases.standing('main')).toBe('holder');
+  });
+
+  it('a ledger step that fails in the store listener is warned about and ends nothing', async () => {
+    driver.start();
+    await run(3_500);
+    ledgerFault.error = new Error('cliGate: no such leg');
+    expect(() => venue.change()).not.toThrow();
+    expect(warned.join('\n')).toContain('could not follow main: cliGate: no such leg');
+    ledgerFault.error = undefined;
+    await run(1_000);
+    // the round that change asked for still ran
+    expect(venue.exchange.placeOrder).toHaveBeenCalled();
   });
 
   it('a pre-entry tighten runs on the sending device while another holds the lease, then admits', async () => {
