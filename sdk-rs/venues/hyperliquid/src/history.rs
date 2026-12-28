@@ -163,6 +163,21 @@ struct PublicTrade<'a> {
     tid: u64,
 }
 impl Hyperliquid {
+    fn found(&self, order: &safe_cex_engine::model::Order) -> String {
+        #[derive(Serialize)]
+        struct Found<'a> {
+            found: bool,
+            order: &'a safe_cex_engine::model::Order,
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            attached: &'a [crate::account::AttachedOrder],
+        }
+        serde_json::to_string(&Found {
+            found: true,
+            order,
+            attached: self.attached_orders(&order.id),
+        })
+        .unwrap()
+    }
     pub(crate) fn start_query(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -194,16 +209,8 @@ impl Hyperliquid {
                     return;
                 };
                 let result = if let Some(index) = cached {
-                    #[derive(Serialize)]
-                    struct Found<'a> {
-                        found: bool,
-                        order: &'a safe_cex_engine::model::Order,
-                    }
-                    serde_json::to_string(&Found {
-                        found: true,
-                        order: &cx.store.orders()[index],
-                    })
-                    .unwrap()
+                    let order = &cx.store.orders()[index];
+                    self.found(order)
                 } else {
                     "{\"found\":false,\"definitive\":false}".into()
                 };
@@ -656,12 +663,7 @@ impl Hyperliquid {
                         } else {
                             OrderStatus::Canceled
                         };
-                        #[derive(Serialize)]
-                        struct Found {
-                            found: bool,
-                            order: safe_cex_engine::model::Order,
-                        }
-                        Ok(serde_json::to_string(&Found { found: true, order }).unwrap())
+                        Ok(self.found(&order))
                     } else {
                         Ok("{\"found\":false,\"definitive\":false}".into())
                     }

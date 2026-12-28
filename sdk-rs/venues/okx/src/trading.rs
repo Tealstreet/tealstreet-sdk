@@ -263,6 +263,68 @@ pub struct TradingState {
     /// Linked leg `algoClOrdId`s this client proved OKX never created: refused
     /// with a 51xxx, or never sent after the command stopped. Oldest first.
     absent_legs: VecDeque<String>,
+    /// TP/SL orders OKX refused with 51023 for a position the store shows open, by position id (TEAL-1313).
+    unmatched_stops: HashMap<String, UnmatchedStop>,
+}
+/// 51023: "Position doesn't exist". OKX keys a position by margin mode, so a wrong `tdMode` gets it too.
+const NO_POSITION: &str = "51023";
+/// How often OKX refused a TP/SL for one position since it last took one or the position last changed.
+struct UnmatchedStop {
+    held: Held,
+    refusals: u32,
+}
+/// What makes a position the same one for `UnmatchedStop`.
+#[derive(PartialEq)]
+struct Held {
+    side: PositionSide,
+    margin_type: Option<MarginType>,
+    entry_price: f64,
+    /// OKX's own contract count: an inverse row's `contracts` follow the mark price.
+    native_size: Option<f64>,
+}
+impl Held {
+    fn of(cx: &Cx<'_, Pending>, position: &Position) -> Self {
+        Self {
+            side: position.side,
+            margin_type: position.margin_type,
+            entry_price: position.entry_price,
+            native_size: cx.store.market(&position.symbol).and_then(|market| {
+                num::native_position_size(
+                    &num::NativeSizeInputs {
+                        contracts: Some(position.contracts),
+                        notional: Some(position.notional),
+                        contracts_native: None,
+                    },
+                    &num::NativeSizeMarket {
+                        contract_size: market.contract_size,
+                        is_inverse: market.is_inverse,
+                    },
+                )
+            }),
+        }
+    }
+}
+impl UnmatchedStop {
+    /// From the second refusal every other stop names the other margin mode, never the same request for good.
+    fn tries_other_mode(&self) -> bool {
+        self.refusals >= 2 && self.refusals.is_multiple_of(2)
+    }
+}
+/// The open position an order on `side` closes.
+fn closed_position<'a>(
+    cx: &'a Cx<'_, Pending>,
+    symbol: &str,
+    side: OrderSide,
+) -> Option<&'a Position> {
+    let closes = if side == OrderSide::Sell {
+        PositionSide::Long
+    } else {
+        PositionSide::Short
+    };
+    cx.store
+        .positions()
+        .iter()
+        .find(|p| p.symbol == symbol && p.side == closes && p.contracts > 0.0)
 }
 /// Past this an evicted leg reads as possibly in flight again, which fails closed.
 const ABSENT_LEGS_KEPT: usize = 256;
@@ -1425,6 +1487,11 @@ impl Okx {
             .map(|(o, leg, link)| {
                 let mut payload = self.order_payload(cx, &o, o.amount)?;
                 payload.role = leg.then(|| algo_role(&payload));
+                // A leg closes its own entry, never the position held beside it. An opening entry is
+                // cross; a reduce-only entry's leg has nothing of its own to close.
+                if leg && !self.is_spot() {
+                    payload.td_mode = "cross";
+                }
                 if let Some(link) = link {
                     payload.algo_cl_ord_id = Some(format!("{link}{}", leg_mark(o.kind)));
                 }
@@ -1627,6 +1694,73 @@ impl Okx {
         only.id.strip_suffix(suffix).map(str::to_owned)
     }
 
+    /// The margin mode of the position this order closes: OKX refuses an order naming the other one (TEAL-1313).
+    /// `searches`: after repeated refusals it may name the other mode. Only for an order that can never open.
+    fn closing_mode(
+        &self,
+        cx: &Cx<'_, Pending>,
+        o: &PlaceOrderOpts,
+        searches: bool,
+    ) -> &'static str {
+        let Some(position) = closed_position(cx, &o.symbol, o.side) else {
+            return "cross";
+        };
+        let isolated = position.margin_type == Some(MarginType::Isolated);
+        let other = searches
+            && self
+                .trading
+                .unmatched_stops
+                .get(&position.id)
+                .is_some_and(|stop| stop.held == Held::of(cx, position) && stop.tries_other_mode());
+        if isolated != other {
+            "isolated"
+        } else {
+            "cross"
+        }
+    }
+
+    /// The position a standalone TP/SL placement closes.
+    fn tpsl_position<'a>(cx: &'a Cx<'_, Pending>, step: &Step) -> Option<&'a Position> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Stop {
+            inst_id: String,
+            side: OrderSide,
+            ord_type: String,
+        }
+        // A bracket leg names its own entry's margin mode, not the held position's.
+        if step.path != "/api/v5/trade/order-algo" || step.roles.iter().any(Option::is_some) {
+            return None;
+        }
+        let stop = serde_json::from_str::<Stop>(&step.body).ok()?;
+        if !matches!(stop.ord_type.as_str(), "conditional" | "oco") {
+            return None;
+        }
+        let market = cx.store.market_by_id(&stop.inst_id)?;
+        closed_position(cx, &market.symbol, stop.side)
+    }
+
+    /// Counts a TP/SL OKX refused because it found no such position.
+    fn note_unmatched_stop(&mut self, cx: &Cx<'_, Pending>, step: &Step) {
+        let Some(position) = Self::tpsl_position(cx, step) else {
+            return;
+        };
+        let held = Held::of(cx, position);
+        let refusals = self
+            .trading
+            .unmatched_stops
+            .get(&position.id)
+            .filter(|seen| seen.held == held)
+            .map_or(0, |seen| seen.refusals);
+        self.trading.unmatched_stops.insert(
+            position.id.clone(),
+            UnmatchedStop {
+                held,
+                refusals: refusals + 1,
+            },
+        );
+    }
+
     fn order_payload(
         &self,
         cx: &Cx<'_, Pending>,
@@ -1661,10 +1795,18 @@ impl Okx {
         } else {
             None
         };
+        let td_mode = if self.is_spot() {
+            "cash"
+        } else if closing {
+            // A trailing stop keeps the held mode: it must never look for a position to act on.
+            self.closing_mode(cx, o, protective && o.kind != OrderType::TrailingStopLoss)
+        } else {
+            "cross"
+        };
         let mut p = OrderPayload {
             symbol: o.symbol.clone(),
             inst_id: m.id.clone(),
-            td_mode: if self.is_spot() { "cash" } else { "cross" },
+            td_mode,
             tag: self.broker_tag().into(),
             side: o.side,
             ord_type: match o.kind {
@@ -1775,6 +1917,7 @@ impl Okx {
                 }
             }
             OrderType::TrailingStopLoss => {
+                p.reduce_only = Some(true);
                 p.active_px = Some("");
                 p.callback_ratio = Some("");
                 let last = fresh_last(cx, &o.symbol).ok_or(
@@ -3708,6 +3851,11 @@ impl Okx {
                 cx.command_error(request.command, error);
             }
         }
+        let accepted_stop = (self.trading.jobs.get(&request.command))
+            .and_then(|job| Self::tpsl_position(cx, job.steps.front()?));
+        if let Some(position) = accepted_stop {
+            self.trading.unmatched_stops.remove(&position.id);
+        }
         // A gone order's own frame may never come: only a read clears its row.
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
@@ -4041,6 +4189,13 @@ impl Okx {
         let Some(mut job) = self.trading.jobs.remove(&command) else {
             return;
         };
+        if !uncertain
+            && error.outcome == Some(Outcome::Rejected)
+            && error.venue_code.as_deref() == Some(NO_POSITION)
+            && let Some(step) = job.steps.front()
+        {
+            self.note_unmatched_stop(cx, step);
+        }
         // The current leg is absent only when it was never sent, or its own row refused
         // it; read before an earlier effect clears the outcome.
         let current_absent = !uncertain

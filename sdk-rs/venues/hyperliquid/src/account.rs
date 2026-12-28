@@ -11,7 +11,7 @@ use safe_cex_engine::{
     Cx, ErrorKind, Fill, FillFinancials, Method, Response, TimerId, VenueError, json,
 };
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// How soon `readPositions` tries again after a read a newer stream frame held.
 const UNREADABLE_ORDER: &str = "Hyperliquid returned an open order this account cannot read, so a fresh read cannot clear this. Cancel that order on Hyperliquid to resume";
@@ -289,6 +289,19 @@ fn backoff_ms(tries: u32) -> f64 {
 /// USDC: a list without it was not reported, so every coin is unknown.
 type SpotHolding = (String, f64, f64, Option<f64>);
 
+/// Entries whose attached orders are remembered.
+const KEPT_ATTACHED_ENTRIES: usize = 1_000;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AttachedOrder {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_order_id: Option<String>,
+    price: f64,
+    amount: f64,
+}
+
 #[derive(Default)]
 pub struct Account {
     pub started: bool,
@@ -358,6 +371,9 @@ pub struct Account {
     pub native_linked_orders: HashSet<String>,
     /// The entries among `native_linked_orders`, each seen with its own `children`.
     pub native_linked_parents: HashSet<String>,
+    /// The attached orders last listed under each entry, by the entry's oid. A waiting stop
+    /// has no row of its own, so this is what names it to a client-ID lookup.
+    attached: BTreeMap<u64, Vec<AttachedOrder>>,
     inflight: HashSet<String>,
     orders_refresh_due: HashSet<String>,
     pub suppressed: HashMap<String, f64>,
@@ -3507,14 +3523,41 @@ impl Hyperliquid {
             struct Child {
                 oid: u64,
             }
+            let mut attached = Vec::new();
             for child in children {
                 if let Ok(child) = serde_json::from_str::<Child>(child.get()) {
                     self.account
                         .native_linked_orders
                         .insert(child.oid.to_string());
                 }
+                if let Ok(child) = serde_json::from_str::<OrderRow>(child.get())
+                    && let Some(price) = child.trigger_px
+                {
+                    attached.push(AttachedOrder {
+                        id: child.oid.to_string(),
+                        client_order_id: child
+                            .cloid
+                            .as_deref()
+                            .filter(|cloid| valid_cloid(cloid))
+                            .map(str::to_owned),
+                        price,
+                        amount: child.orig_sz,
+                    });
+                }
+            }
+            self.account.attached.insert(row.oid, attached);
+            // Oids only grow, so the first is the oldest.
+            if self.account.attached.len() > KEPT_ATTACHED_ENTRIES {
+                self.account.attached.pop_first();
             }
         }
+    }
+    /// The TP/SL orders last listed under the entry `id`; empty when none was seen.
+    pub(crate) fn attached_orders(&self, id: &str) -> &[AttachedOrder] {
+        id.parse()
+            .ok()
+            .and_then(|oid: u64| self.account.attached.get(&oid))
+            .map_or(&[], Vec::as_slice)
     }
     pub(crate) fn map_order(
         &mut self,

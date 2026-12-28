@@ -84,8 +84,6 @@ const SOCKET: Config = Config {
 /// A book that skipped an update is unsubscribed, then subscribed again for a
 /// fresh snapshot this long after.
 const RESUBSCRIBE_DELAY_MS: f64 = 100.0;
-/// A public feed carrying tickers or books with no data this long has lost its subscriptions.
-const PUBLIC_SILENCE_MS: f64 = 60_000.0;
 /// Bybit closes a public socket that subscribes too fast: ten topics per
 /// message, one message per pace interval.
 const TOPICS_PER_SUBSCRIBE: usize = 10;
@@ -1473,7 +1471,7 @@ impl BybitLinear {
                     close_floors: &[],
                     // Tickers and books stream all session; a socket with only those gone quiet is dead.
                     data_silence: matches!(channel, Channel::Public).then_some(DataSilence {
-                        after_ms: PUBLIC_SILENCE_MS,
+                        after_ms: DataSilence::AFTER_MS,
                         streams: &["tickers.", "orderbook."],
                     }),
                 });
