@@ -100,6 +100,7 @@ struct Book {
     /// Whether the venue holds a reduce-only order to reducing.
     enforced: bool,
     positions_stale: bool,
+    currencies_current: bool,
 }
 
 impl Book {
@@ -124,6 +125,7 @@ impl Book {
             currencies: Vec::new(),
             enforced: true,
             positions_stale: false,
+            currencies_current: true,
         }
     }
 
@@ -139,6 +141,7 @@ impl Book {
             positions_loaded: true,
             positions_stale: self.positions_stale,
             currencies: &self.currencies,
+            currencies_current: self.currencies_current,
             reduce_only_enforced: if self.enforced { &|_| true } else { &|_| false },
         }
     }
@@ -608,6 +611,7 @@ fn a_symbol_refusal_names_a_bounded_list_of_choices() {
         symbol_input: Some("TSLA"),
         market: None,
         choices: &refused.choices,
+        cap: CapRecord::default(),
     }
     .refused(refused.reason);
     assert_eq!(data["error"]["reason"], "ambiguousSymbol");
@@ -797,6 +801,89 @@ fn a_spot_sell_of_held_coins_goes_over_the_cap_and_one_of_more_does_not() {
     book.currencies = vec![coins(1.)];
     let buy = buy_usd("BTCUSDT", 50_000.);
     assert_eq!(refusal(&buy, &book), Some(Reason::OverSizeCap));
+
+    // An out-of-date balance proves neither that the coins are held nor that they are not.
+    book.currencies_current = false;
+    for free in [1., 0.9] {
+        book.currencies = vec![coins(free)];
+        assert_eq!(refusal(&one, &book), Some(Reason::BalancesStale), "{free}");
+    }
+    assert_eq!(refusal(&buy, &book), Some(Reason::OverSizeCap));
+    let within = sell("BTCUSDT", 50., false);
+    assert_eq!(refusal(&within, &book), None, "within the cap");
+}
+
+#[test]
+fn a_plan_records_what_let_it_over_the_cap_and_whether_it_was_cut() {
+    use CapExempt::*;
+    let mut book = Book::new();
+    book.positions = vec![position("BTCUSDT", PositionSide::Long, 1., 50_000.)];
+    let close = |usd: Option<f64>| {
+        let mut close = json!({"kind":"close","target":{"kind":"symbol","symbol":"BTCUSDT"}});
+        if let Some(usd) = usd {
+            close["size"] = json!({"kind":"usd","usd":usd});
+        }
+        action(close)
+    };
+    let record = |action: &Action, book: &Book| {
+        let cap = plan(action, &small(), &book.view("bybit")).unwrap().cap;
+        (cap.exempt, cap.capped)
+    };
+    let reduce = |usd| sell("BTCUSDT", usd, true);
+    // Within the cap nothing is exempt.
+    assert_eq!(record(&reduce(50.), &book), (None, false));
+    assert_eq!(record(&close(Some(50.)), &book), (None, false));
+
+    let enforced = Some(ReduceOnlyEnforced);
+    assert_eq!(record(&reduce(40_000.), &book), (enforced, false));
+    assert_eq!(record(&reduce(100_000.), &book), (enforced, true));
+    let mut chase = chase("sell", true);
+    let Action::Chase { size, .. } = &mut chase else {
+        unreachable!()
+    };
+    *size = OrderSize::Usd { usd: 100_000. };
+    assert_eq!(record(&chase, &book), (enforced, true));
+    let current = Some(CloseCurrentList);
+    assert_eq!(record(&close(None), &book), (current, false));
+    assert_eq!(record(&close(Some(1e6)), &book), (current, true));
+    let longs = action(json!({"kind":"close","target":{"kind":"longs"}}));
+    assert_eq!(record(&longs, &book), (current, false));
+    book.positions_stale = true;
+    assert_eq!(record(&close(None), &book), (Some(CloseEnforced), false));
+    // Not compared with an old size, so not cut to it.
+    assert_eq!(record(&reduce(100_000.), &book), (enforced, false));
+
+    for market in &mut book.markets {
+        market.is_spot = Some(true);
+    }
+    book.currencies = vec![CurrencyBalance {
+        currency: "BTC".into(),
+        balance: Balance {
+            free: 1.,
+            ..Balance::default()
+        },
+    }];
+    let sale = sell("BTCUSDT", 50_000., false);
+    assert_eq!(record(&sale, &book), (Some(SpotHeld), false));
+}
+
+/// Closing a long is measured at the bid; the last price must not let it through or stop it.
+#[test]
+fn a_close_on_an_out_of_date_list_is_measured_against_the_cap_at_the_bid() {
+    let mut book = Book {
+        enforced: false,
+        positions_stale: true,
+        ..Book::new()
+    };
+    book.positions = vec![position("BTCUSDT", PositionSide::Long, 0.002, 50_000.)];
+    let close = action(json!({"kind":"close","target":{"kind":"all"}}));
+    for (bid, last, refused) in [
+        (49_000., 60_000., None),
+        (60_000., 49_000., Some(Reason::PositionsStale)),
+    ] {
+        (book.tickers[0].bid, book.tickers[0].last) = (bid, last);
+        assert_eq!(refusal(&close, &book), refused, "{bid} {last}");
+    }
 }
 
 #[test]
@@ -996,6 +1083,7 @@ fn receipts_carry_the_trigger_input_market_and_a_named_refusal() {
         symbol_input: Some("BYBIT:BTCUSDT.P"),
         market: Some(&market),
         choices: &[],
+        cap: CapRecord::default(),
     };
     let stale = receipt.refused(Reason::RiskPolicyStale);
     assert_eq!(stale["outcome"], "refused");
@@ -1011,6 +1099,7 @@ fn receipts_carry_the_trigger_input_market_and_a_named_refusal() {
         symbol_input: Some("DOGE"),
         market: None,
         choices: &[],
+        cap: CapRecord::default(),
     }
     .refused(Reason::NoMarket);
     assert_eq!(none["market"], Value::Null);
@@ -1024,6 +1113,18 @@ fn receipts_carry_the_trigger_input_market_and_a_named_refusal() {
     );
 
     let fields = receipt.audit_fields();
+    assert_eq!(fields["capExempt"], Value::Null);
+    assert_eq!(fields["capped"], false);
+    let over = Receipt {
+        cap: CapRecord {
+            exempt: Some(CapExempt::ReduceOnlyEnforced),
+            capped: true,
+        },
+        ..receipt
+    }
+    .audit_fields();
+    assert_eq!(over["capExempt"], "reduceOnlyEnforced");
+    assert_eq!(over["capped"], true);
     assert_eq!(fields["source"], "webhook");
     assert_eq!(fields["automationId"], "auto_01");
     assert_eq!(fields["symbolInput"], "BYBIT:BTCUSDT.P");
@@ -1038,6 +1139,7 @@ fn several_closes_are_applied_only_when_every_one_placed() {
         symbol_input: None,
         market: None,
         choices: &[],
+        cap: CapRecord::default(),
     };
     let placed = json!({"outcome":"placed","venueOrderId":"1","error":null});
     let not_sent = json!({"outcome":"refused","venueOrderId":null,
@@ -1205,6 +1307,7 @@ async fn an_unacknowledged_fold_refuses_the_opening_not_sent() {
         symbol_input: Some("BYBIT:BTCUSDT.P"),
         market: None,
         choices: &[],
+        cap: CapRecord::default(),
     }
     .refused(Reason::BracketUnacknowledged);
     assert_eq!(receipt["outcome"], "refused");
@@ -1449,50 +1552,133 @@ async fn an_out_of_date_list_is_read_again_once_before_the_close_is_refused() {
         market: None,
         opening: false,
         work: Work::Nothing,
+        cap: CapRecord::default(),
     };
     let other = || Refusal {
         reason: Reason::NoMarket,
         ..stale()
     };
-    // What each plan answers, whether a read follows, and what the dispatch gets.
-    for (first, second, reads, result) in [
-        (Ok(closed()), Err(other()), 0, Ok(closed())),
-        (Err(other()), Ok(closed()), 0, Err(other())),
-        (Err(stale()), Ok(closed()), 1, Ok(closed())),
-        (Err(stale()), Err(stale()), 1, Err(stale())),
+    let balances = || Refusal {
+        reason: Reason::BalancesStale,
+        ..stale()
+    };
+    let fenced = || Refusal {
+        reason: Reason::Fenced,
+        ..stale()
+    };
+    // What each plan answers, what a read in between is for and how it ends, and the result.
+    let (positions, coins) = (Some(Reason::PositionsStale), Some(Reason::BalancesStale));
+    for (first, second, asked, reread, result) in [
+        (Ok(closed()), Err(other()), None, Ok(()), Ok(closed())),
+        (Err(other()), Ok(closed()), None, Ok(()), Err(other())),
+        (Err(stale()), Ok(closed()), positions, Ok(()), Ok(closed())),
+        (Err(stale()), Err(stale()), positions, Ok(()), Err(stale())),
+        (Err(balances()), Ok(closed()), coins, Ok(()), Ok(closed())),
+        (
+            Err(balances()),
+            Err(balances()),
+            coins,
+            Ok(()),
+            Err(balances()),
+        ),
+        // The fence is the reason, not the list it kept from being read.
+        (
+            Err(stale()),
+            Ok(closed()),
+            positions,
+            Err(Reason::Fenced),
+            Err(fenced()),
+        ),
     ] {
-        let read = std::cell::Cell::new(0);
+        let read = std::cell::Cell::new(None);
         let answers = std::cell::RefCell::new(vec![second, first]);
         let planned = plan_current(
             || std::future::ready(Ok(answers.borrow_mut().pop().unwrap())),
-            || {
-                read.set(read.get() + 1);
-                std::future::ready(())
+            |stale| {
+                assert_eq!(read.replace(Some(stale)), None, "once");
+                std::future::ready(reread)
             },
         )
         .await;
         assert_eq!(planned, Ok(result));
-        assert_eq!(read.get(), reads);
+        assert_eq!(read.get(), asked);
     }
 }
 
-#[tokio::test]
-async fn the_algo_host_answers_a_positions_read() {
+fn synthetic_account(
+    registry: &crate::accounts::Registry,
+) -> std::sync::Arc<crate::accounts::Account> {
+    let init = crate::envelope::InitPayload {
+        account_name: "main".into(),
+        exchange_name: "bybit".into(),
+        key: "synthetic-key".into(),
+        ..Default::default()
+    };
+    crate::accounts::testing::trading_account(registry, "A", &init)
+}
+
+/// Lets the box act for account "A" for the next second.
+fn grant_lease(registry: &crate::accounts::Registry) {
+    let now = crate::accounts::now_ms();
+    registry
+        .router_leases
+        .accept(&crate::router_lease::Heartbeat {
+            r#box: "01".into(),
+            issued_at: now,
+            users: vec![crate::router_lease::Assertion {
+                user_id: "A".into(),
+                owner_epoch: 1,
+                sequence: 1,
+                not_after: now + 1_000,
+            }],
+        })
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_brings_nothing_logs_why_and_only_a_fence_is_the_reason() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let registry = crate::accounts::tests::registry();
-            let init = crate::envelope::InitPayload {
-                account_name: "main".into(),
-                exchange_name: "bybit".into(),
-                key: "synthetic-key".into(),
-                ..Default::default()
-            };
-            let account = crate::accounts::testing::trading_account(&registry, "A", &init);
-            let (reply, answer) = tokio::sync::oneshot::channel();
-            let read = crate::algos::AlgoInput::ReadPositions { reply };
-            account.algos.as_ref().unwrap().send(read).ok().unwrap();
-            let answered = tokio::time::timeout(PLAN_READ, answer).await;
-            assert_eq!(answered, Ok(Ok(())));
+            let registry = std::sync::Arc::into_inner(crate::accounts::tests::registry())
+                .unwrap()
+                .with_router_lease(crate::router_lease::Config {
+                    box_id: Some("01".into()),
+                    enforce: true,
+                    ..Default::default()
+                });
+            grant_lease(&registry);
+            let account = synthetic_account(&registry);
+            let capture = crate::state::log_capture::capture();
+            // The algo host's answer comes back with the venue's own refusal: this one reads none.
+            let refused = reread(&account, Reason::PositionsStale).await;
+            // The lease runs on the paused clock, so the unanswered wait below outlives it.
+            let fenced = reread(&account, Reason::BalancesStale).await;
+            let dropped = reread(&account, Reason::PositionsStale).await;
+            assert_eq!(refused, Ok(()), "the next plan judges the store as it is");
+            assert_eq!(
+                (fenced, dropped),
+                (Err(Reason::Fenced), Err(Reason::Fenced))
+            );
+
+            let unleased = crate::accounts::tests::registry();
+            let account = synthetic_account(&unleased);
+            assert_eq!(reread(&account, Reason::BalancesStale).await, Ok(()));
+            let lines = capture.finish();
+            let logged: Vec<_> = lines
+                .iter()
+                .filter_map(|line| line.split_once("automation re-read for "))
+                .map(|(_, cause)| cause)
+                .collect();
+            let causes = [
+                "positionsStale failed: This action is not supported on this venue",
+                "balancesStale failed: the box no longer holds this account's lease",
+                "positionsStale failed: the box no longer holds this account's lease",
+                "balancesStale failed: no answer within 5 s",
+            ];
+            assert_eq!(logged.len(), causes.len(), "{lines:?}");
+            for (logged, cause) in logged.iter().zip(causes) {
+                assert!(logged.starts_with(cause), "{logged}");
+            }
         })
         .await;
 }

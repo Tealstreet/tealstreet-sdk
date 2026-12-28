@@ -3318,6 +3318,11 @@ impl Hyperliquid {
             }
             cx.store.set_balance(balance);
             cx.store.set_currency_balances(currencies);
+            if ws {
+                cx.store.currency_balances_streamed();
+            } else {
+                cx.store.currency_balances_read();
+            }
             cx.store.set_coin_balances(coins);
             self.account.spot_revision += 1;
             return;

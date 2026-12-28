@@ -54,8 +54,10 @@ pub enum AlgoInput {
     /// A router-signed automation dispatch (TEAL-656): placements on this port, or a chase
     /// start reported with its job.
     Automation(Box<crate::automation::Run>),
-    /// One fresh read of the account's positions; the reply says it is over, however it ended.
-    ReadPositions { reply: oneshot::Sender<()> },
+    /// One fresh read of the account's positions; the reply says why it failed. A fence drops it.
+    ReadPositions {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Revoke local scheduling without canceling exchange orders or replaying work.
     RouterFence { stopped: StopNotice },
     /// A client delivered the account's risk policy (TEAL-835, §14), for the resident's Auto SL.
@@ -2886,12 +2888,10 @@ pub(crate) async fn run_with_identity(
                 }
                 Some(AlgoInput::ReadPositions { reply }) => {
                     if running.io_allowed() {
-                        let (port, name) = (port.clone(), name.clone());
+                        let port = port.clone();
                         cx.spawn(async move {
-                            if let Err(error) = venue_answer(&port, VenueAction::ReadPositions, None).await {
-                                crate::state::Log::warn(&format!("{name}: automation positions read failed: {}", error.message));
-                            }
-                            let _ = reply.send(());
+                            let read = venue_answer(&port, VenueAction::ReadPositions, None).await;
+                            let _ = reply.send(read.map(drop).map_err(|error| error.message.to_string()));
                         });
                     }
                 }

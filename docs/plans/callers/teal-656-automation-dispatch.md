@@ -117,7 +117,7 @@ resident for the owner), `accountNotFound` (residents, none with that digest on 
 (with `choices`, the closest markets, when there are any), `noStockMarket`,
 `ambiguousSymbol` and `contractMultiplier` (with `choices`, at most five of the account's markets),
 `symbolNotAllowed`, `overSizeCap`, `sizeUnavailable`, `invalidSize`, `invalidPrice`,
-`noPosition`, `positionsStale`, `ambiguousClose`, `notLoaded`, `riskPolicyStale` (with `revision`, the DO's),
+`noPosition`, `positionsStale`, `balancesStale`, `ambiguousClose`, `notLoaded`, `riskPolicyStale` (with `revision`, the DO's),
 `enforcedRiskOn`, `bracketUnacknowledged` (a governed opening's farthest-bracket fold, TEAL-837:
 `teal-837-farthest-bracket-fold.md`), `expired` (the envelope or intent aged out during that
 round trip), `draining`, `fenced`, `busy`, `unavailable`.
@@ -148,9 +148,27 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
      position it reduces when the list is current; with an out-of-date list it goes as written and the
      venue holds it to the position;
    - a close leg, which is never more than its position. Where the venue does not enforce reduce-only the
-     list must be current (`loaded.positionsStale` false). The box reads the positions again once, at most
-     5 s, plans again, and refuses `positionsStale` if the list is still out of date;
-   - a spot sell of no more than the account's free balance of the base coin.
+     list must be current (`loaded.positionsStale` false). The box reads the positions again once,
+     plans again, and refuses `positionsStale` if the list is still out of date;
+   - a spot sell of no more than the account's free balance of the base coin, as the exchange reports it
+     (Kraken's includes coins in resting orders; the exchange refuses to sell them twice). The balance must
+     have been read whole since the private stream's last gap (`Store::currency_balances_current`). If not,
+     the box waits for the read every spot venue makes by itself after a reconnect, plans again, and
+     refuses `balancesStale` if there was none. A venue that never reports such a read
+     (`currency_balances_read`) is refused after its first gap.
+
+   Reading again adds at most 10 s: 5 s for the answer and 5 s for the second plan. The deadline of step 6
+   still holds, so a dispatch that waited past it is `expired`, `notSent`. A read that fails or gets no answer
+   is logged with its cause, and the second plan judges what the store holds. If this box lost the account's
+   lease meanwhile, the reason is `fenced`.
+
+   Where the venue does not enforce reduce-only, a close is fitted to the position when it is planned. If the
+   position shrinks before the order lands, the order can overshoot and open the other side, by at most the
+   position's size at planning.
+
+   The audit line of every dispatch and of each of its orders carries `capExempt`, what let it over the cap
+   (`reduceOnlyEnforced`, `closeCurrentList`, `closeEnforced`, `spotHeld`, or `null`), and `capped`, true when
+   an amount was cut to its position. The receipt carries neither.
 
    Everything else keeps the cap, an opposite order without reduce-only and a reduce-only order the venue
    does not enforce included.

@@ -696,7 +696,9 @@ come from `named_account_market` with the store's instrument labels (they tell a
 its ticker), which refuses a tie, another contract multiple or a near miss with the `choices` it names; never `resolve_account_market`, which picks one by volume. Market,
 allowlist, size, cap, then the enforced-risk interim, in that order. Only what the venue holds to reducing, a close
 from a current position list and a spot sell of held coins may exceed the cap (`Sizing::capped`, `check_close`);
-never let a plain opposite order or a stale list through. Placements use the socket's translator and its receipt
+never let a plain opposite order, a stale list or a stale coin balance through. A spot venue calls
+`Store::currency_balances_read` where a whole REST balance lands, never where it revalues old rows, or its
+account stays `balancesStale` after a gap. Every exemption is in the audit (`capExempt`, `capped`). Placements use the socket's translator and its receipt
 builder (`intent_receipt`). Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
 One dispatch runs at a time per account, in arrival order (`src/automation_lanes.rs`). Keep the
 `Turn` with the work in `automation::Run`, not only with the route: the work outlives the route.
