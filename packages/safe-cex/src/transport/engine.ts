@@ -26,6 +26,7 @@ import {
   HiddenTimerLateness,
   maximumTimerLateness,
 } from '@tealstreet/http-over-websocket/src/connectionDiagnostics';
+import { startAnswerWait } from '@tealstreet/http-over-websocket/src/answerWait';
 import { budgetDiagnostic, requestBudgetMs, requestClass } from '@tealstreet/http-over-websocket/src/requestBudget';
 import { stripDiagnosticUrlQueries } from '@tealstreet/http-over-websocket/src/diagnosticUrl';
 import {
@@ -834,6 +835,8 @@ const httpTransport = (
     );
     const started = reroute.rerouted?.startedAt ?? Date.now();
     const kind = requestClass(request.method, request.url, request.requestClass);
+    // A venue's posted reads carry their own class; an old read's answer must not outlive its limit.
+    const isWrite = (request.requestClass ?? kind) === 'orderWrite';
     const deadlineMs = requestBudgetMs(kind, request.timeoutMs);
     const timeoutError = () => Object.assign(new HttpPreparationError('timedOut'), {
       message: `HTTP request timed out (${budgetDiagnostic(kind, deadlineMs, Date.now() - started)})`,
@@ -866,7 +869,7 @@ const httpTransport = (
     const cleanup = () => {
       catalogueRead?.cancel();
       infoRead?.close();
-      clearTimeout(timer);
+      cancelTimeout();
       pending.delete(controller);
       signal.removeEventListener('abort', onAbort);
     };
@@ -896,10 +899,14 @@ const httpTransport = (
       releaseResources();
       cleanup();
     };
-    const timer = setTimeout(() => {
-      settleDeadline(true);
-      controller.abort(timeoutError());
-    }, remaining());
+    const cancelTimeout = startAnswerWait(
+      remaining(),
+      () => {
+        settleDeadline(true);
+        controller.abort(timeoutError());
+      },
+      () => isWrite && physicalRequest,
+    );
     signal.addEventListener('abort', onAbort, { once: true });
     const cancel = () => {
       settleDeadline();
@@ -1000,9 +1007,10 @@ const httpTransport = (
       if (intent !== undefined && prefix === undefined) throw new HttpPreparationError('unsupported');
       const aliases = httpHeaderAliases(exchange, route.proxied, Boolean(tunnelAdapter));
       const hostHeaders = AxiosHeaders.from(venueHeaders(exchange, options));
-      const config: InternalAxiosRequestConfig & { requestClass: typeof kind } = {
+      const config: InternalAxiosRequestConfig & { requestClass: typeof kind; isWrite: boolean } = {
         method: request.method,
         requestClass: kind,
+        isWrite,
         url: target,
         baseURL: request.url,
         headers: AxiosHeaders.from({ ...request.headers, ...venueHeaders(exchange, options) }),
@@ -1245,6 +1253,7 @@ const httpTransport = (
             headers: wireHeaders(headers),
             timeoutMs: remaining(),
             signal,
+            ...(isWrite ? { endsBySignal: true } : {}),
             ...(admission ? { onHttpHandoff: () => { httpHandedOffAt = Date.now(); } } : {}),
           };
           if (intent === undefined) delete network.timeoutMs;
@@ -1819,6 +1828,7 @@ export const createEngineTransport = (
     },
     webSocketHeaders: transport.webSocketHeaders,
     now: () => transport.now(),
+    ...(transport.awaitAnswer ? { awaitAnswer: () => transport.awaitAnswer!() } : {}),
     setTimeout: (fn, ms) => {
       const dueAt = Date.now() + Math.max(0, ms);
       return transport.setTimeout(() => {

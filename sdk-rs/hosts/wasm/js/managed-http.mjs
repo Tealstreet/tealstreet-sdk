@@ -115,7 +115,7 @@ export class ManagedHttp {
     this.assertCurrent(resource);
     const send = resource.sendCheck;
     // A command that has begun must finish: its next request may be the stop of an entry already placed.
-    if (!send || send.wrote) return;
+    if (!send?.check || send.wrote) return;
     try {
       if (send.check() !== undefined) throw new Error('Invalid send check');
     } catch (error) {
@@ -125,7 +125,9 @@ export class ManagedHttp {
   }
 
   noteReleased(resource) {
-    if (resource.sendCheck && resource.requestClass === 'orderWrite') resource.sendCheck.wrote = true;
+    if (resource.requestClass !== 'orderWrite') return;
+    if (resource.sendCheck) resource.sendCheck.wrote = true;
+    resource.answered = this.host.transport.awaitAnswer?.();
   }
 
   cancel(token) {
@@ -133,6 +135,7 @@ export class ManagedHttp {
     const resource = this.resources.get(token);
     if (!resource) return;
     this.resources.delete(token);
+    resource.answered?.();
     this.host.stageCauses.delete(`prepare:${token}`);
     resource.controller.abort(ENGINE_CANCEL_REASON());
     if (resource.wake !== undefined) this.host.transport.clearTimeout(resource.wake);
@@ -269,7 +272,11 @@ export class ManagedHttp {
       const classCode = action.requestClass;
       const requestClass = Number.isInteger(classCode) ? requestClasses[classCode] : undefined;
       if (requestClass) resource.requestClass = requestClass;
-      const prepared = await host.transport.prepareHttp({ ...action.packet, readClass, headers: Object.fromEntries(action.packet.headers), intent: action.intent, onPreparationStage: (stage, route) => this.notePreparation(token, resource, stage, route), ...(requestClass ? { requestClass } : {}), signal: resource.controller.signal });
+      const send = resource.sendCheck;
+      const leftOut = send?.wall !== undefined && !send.wrote && resource.requestClass === 'orderWrite' ? host.leftOut(send) : 0;
+      const timeoutMs = action.packet.timeoutMs - leftOut;
+      if (timeoutMs <= 0) { this.fail(token, resource, 'timedOut'); return; }
+      const prepared = await host.transport.prepareHttp({ ...action.packet, ...(leftOut ? { timeoutMs } : {}), readClass, headers: Object.fromEntries(action.packet.headers), intent: action.intent, onPreparationStage: (stage, route) => this.notePreparation(token, resource, stage, route), ...(requestClass ? { requestClass } : {}), signal: resource.controller.signal });
       if (!this.live(token, resource) || !host.invoke(host.engine.httpPreparationPending, token)) {
         prepared?.cancel?.();
         if (this.live(token, resource)) this.cancel(token);
@@ -412,7 +419,8 @@ export function prepareFetch(request, fetcher = globalThis.fetch) {
       const url = new URL(packet.url);
       if (bound || packet.request !== request.request || packet.method !== request.method
         || url.origin !== original.origin || packet.route !== request.route) throw new Error('HTTP preparation mismatch');
-      const signal = AbortSignal.any([packet.signal, AbortSignal.timeout(Math.max(1, deadline - Date.now()))].filter(Boolean));
+      const limit = packet.endsBySignal && packet.signal ? undefined : AbortSignal.timeout(Math.max(1, deadline - Date.now()));
+      const signal = AbortSignal.any([packet.signal, limit].filter(Boolean));
       const init = { method: packet.method, headers: { ...packet.headers }, body: packet.body, signal, redirect: 'error' };
       new Request(url, init); // Validate the exact immutable dispatch packet now.
       bound = true;
