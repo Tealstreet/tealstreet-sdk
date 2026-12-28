@@ -180,6 +180,7 @@ impl Scene {
             self.positions_complete,
             self.orders_loaded,
             self.orders_stale,
+            self.positions_stale,
             &|symbol, side| symbol == SYMBOL && opening_on_its_way(&book, symbol, side),
             self.now,
         )
@@ -491,23 +492,75 @@ fn the_next_trade_is_priced_from_the_balance_at_its_first_entry() {
     }
 }
 
-// The web round's `ordersRead`: a stale list may miss the entry, so it proves none gone for 15 s
+// TEAL-1099: an out-of-date or unread list proves no entry gone or filled, however long it lasts; the first current
+// ones do.
 #[test]
-fn a_stale_order_list_drops_a_resting_record_only_after_the_wait() {
+fn only_current_lists_drop_a_resting_record() {
     for positions_complete in [true, false] {
-        let mut scene = Scene::new();
-        scene.positions_complete = positions_complete;
-        scene.round();
-        scene.orders.clear();
-        scene.orders_stale = true;
-        scene.begin_round();
-        scene.now += ORDERS_WAIT_MS - 1.0;
-        scene.begin_round();
-        assert_eq!(scene.frozen(true), Some(100.0));
-        scene.now += 1.0;
-        scene.begin_round();
-        assert_eq!(scene.frozen(true), None);
+        for (list, spoil) in [
+            (
+                "orders out of date",
+                (|s| s.orders_stale = true) as fn(&mut Scene),
+            ),
+            ("orders unread", |s| s.orders_loaded = false),
+            ("positions out of date", |s| s.positions_stale = true),
+            ("positions unread", |s| s.positions_loaded = false),
+        ] {
+            let mut scene = Scene::new();
+            scene.positions_complete = positions_complete;
+            scene.round();
+            scene.orders.clear();
+            spoil(&mut scene);
+            for _ in 0..3 {
+                scene.begin_round();
+                let mut pass = SidePass::new(ACCOUNT, SYMBOL, PositionSide::Long, K, M);
+                scene.step(|ctx| pass.begin(ctx));
+                assert_eq!(scene.frozen(true), Some(100.0), "{list}");
+                scene.now += ORDERS_WAIT_MS;
+            }
+            (scene.orders_loaded, scene.orders_stale) = (true, false);
+            (scene.positions_loaded, scene.positions_stale) = (true, false);
+            scene.begin_round();
+            assert_eq!(scene.frozen(true), None, "{list}");
+        }
     }
+}
+
+// TEAL-1099, NX #12522: a position only an out-of-date list shows may be the last trade's. It freezes a side with no
+// record, so a balance tick cannot move its stop, and replaces none a side already has.
+#[test]
+fn a_position_on_an_out_of_date_list_replaces_no_record() {
+    let mut resting = Scene::new();
+    resting.round();
+    let mut bare = Scene::new();
+    bare.orders.clear();
+    for (mut scene, case) in [(resting, "a resting entry's"), (bare, "none")] {
+        let before = scene.frozen(true);
+        scene.positions = vec![long(0.01)];
+        scene.positions_stale = true;
+        scene.balance = 20_000.0;
+        scene.round();
+        assert_eq!(scene.frozen(true), before.or(Some(200.0)), "{case}");
+        scene.balance = 30_000.0;
+        scene.round();
+        assert_eq!(scene.frozen(true), before.or(Some(200.0)), "{case}");
+    }
+}
+
+// What the record is kept for: an entry an out-of-date order list missed still rests at the stop it was placed with
+#[test]
+fn an_entry_back_on_the_list_after_a_long_gap_keeps_its_stop() {
+    let mut scene = Scene::new();
+    scene.round();
+    let entry = std::mem::take(&mut scene.orders);
+    scene.orders_stale = true;
+    scene.round();
+    scene.round();
+    scene.balance = 20_000.0;
+    scene.orders = entry;
+    scene.orders_stale = false;
+    assert!(scene.round().is_empty());
+    assert_eq!(scene.frozen(true), Some(100.0));
 }
 
 // TS staleOrdersWaited: an outage is counted apart, and a long one, or a drop after a steady minute,
@@ -567,12 +620,15 @@ fn a_reconnect_starts_the_wait_on_a_stale_order_list_over() {
         }
         let ends = scene.maintainer.stale_orders_wait_ends(ACCOUNT, scene.now);
         assert_eq!(ends, Some(scene.now + left), "{what}");
+        // read off the wait itself: it no longer drops the entry's record (TEAL-1099)
         scene.now += left - 1.0;
         scene.begin_round();
-        assert_eq!(scene.frozen(true), Some(100.0), "{what}");
+        let ends = scene.maintainer.stale_orders_wait_ends(ACCOUNT, scene.now);
+        assert_eq!(ends, Some(scene.now + 1.0), "{what}");
         scene.now += 1.0;
         scene.begin_round();
-        assert_eq!(scene.frozen(true), None, "{what}");
+        let ends = scene.maintainer.stale_orders_wait_ends(ACCOUNT, scene.now);
+        assert_eq!(ends, None, "{what}");
     }
 }
 

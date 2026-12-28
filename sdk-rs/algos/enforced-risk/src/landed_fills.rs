@@ -11,18 +11,27 @@
 //! are credited first, then the resting ones that lose least, so what still counts is the worst it could be.
 //! As in the reservation ledger, an order whose row and fills have not been heard can hide a like move: while one
 //! may, `count_may_be_low` keeps the side's stop from moving farther. Time alone never ends that.
+//!
+//! **An out-of-date positions list settles nothing (TEAL-1099)**, however long it lasts and though it still reads
+//! complete: a move on it may be a missed fill's. No count goes down and `count_may_be_low` holds every side until the
+//! first current list, which proves what showed before it was asked for. An order gone from the rows until then may
+//! have filled unheard, so its unfilled part counts on its last terms (`unlisted`). A row that reads cancelled is no
+//! exception: a venue's answer to a cancel can mark it so without saying what filled.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use safe_cex_algos::AlgoStore;
 use safe_cex_engine::Fill;
 
+use crate::attached_legs::fold_attached_legs;
 use crate::cli_gate::{FillEventUnits, fill_event_units};
 use crate::core::exposure::WORKING_ENTRY;
 use crate::currency::native_position_size;
+use crate::host::closed_trade::SidePosition;
 use crate::port::{market_of, native_remaining_of, order_of, position_of};
 use crate::reservations::{ReservationLeg, noise, signed_move, valid_price, worse_price};
-use crate::types::{Market, Order, OrderSide, PositionMode, PositionSide};
+use crate::types::{Market, Order, OrderSide, OrderStatus, PositionMode, PositionSide};
 
 /// A move or a fill still unmatched this long after the leg last changed is matched to nothing later. This only ever
 /// drops credit for a resting order's lots: they count until a read proves them.
@@ -131,6 +140,11 @@ struct Leg {
     low: Option<f64>,
     /// The leg showed a position while the count was low, so a flat one is a close.
     open: bool,
+    /// The positions list went out of date since `start`, so the way from there to the next list proves nothing.
+    /// It ends once a current list says what this leg holds: a row does, a missing one only on a complete list.
+    gap: bool,
+    /// The last list said what this leg holds.
+    listed: bool,
 }
 
 impl Leg {
@@ -299,12 +313,27 @@ impl Leg {
     }
 }
 
+/// An opening order as its row last showed it resting, its whole size in native units.
+#[derive(Clone, Debug)]
+struct Rested {
+    order: Rc<Order>,
+    native_size: f64,
+    /// The most of it known filled: kept here, since its leg forgets an order once the position holds its fills.
+    filled: f64,
+}
+
 /// The account's filled lots and the positions they land in. Feed it every store change.
 #[derive(Clone, Debug, Default)]
 pub struct LandedFills {
     legs: BTreeMap<(String, LegKey), Leg>,
+    /// The opening rows resting now, and those that left since the positions list went out of date, by symbol and id.
+    resting: BTreeMap<(String, String), Rested>,
+    unlisted: BTreeMap<(String, String), Rested>,
     /// The last positions seen were complete: a leg absent from them was flat.
     complete: bool,
+    out_of_date: bool,
+    /// Since when the lists have been current; None while they are not.
+    current_since: Option<f64>,
     asked: Option<f64>,
     /// When to ask the exchange what it holds, and how often it was asked, while a count may be low.
     ask: Option<(f64, usize)>,
@@ -337,8 +366,19 @@ impl LegKey {
     }
 }
 
+/// The leg an opening order on `side` fills into; None while the symbol has none.
+fn own_leg<'a>(
+    legs: &'a BTreeMap<(String, LegKey), Leg>,
+    symbol: &str,
+    side: OrderSide,
+) -> Option<&'a Leg> {
+    [true, false]
+        .into_iter()
+        .find_map(|hedged| legs.get(&(symbol.to_owned(), LegKey::of(hedged, side, false))))
+}
+
 struct Row {
-    order: std::rc::Rc<Order>,
+    order: Rc<Order>,
     native_filled: Option<f64>,
 }
 
@@ -363,7 +403,8 @@ impl LandedFills {
     pub fn observe(&mut self, store: &AlgoStore, fills: &[Fill], now: f64) -> bool {
         let before = self.proven();
         let loaded = store.loaded.unwrap_or_default();
-        let complete = loaded.positions && loaded.positions_complete;
+        let stale = loaded.positions_stale;
+        let complete = loaded.positions && loaded.positions_complete && !stale;
         #[cfg(not(target_arch = "wasm32"))]
         let requested_at = store.positions_requested_at;
         // the wasm hosts' store carries no read time: a leg is proven there by its position alone
@@ -381,15 +422,27 @@ impl LandedFills {
         symbols.extend(fills.iter().map(|fill| &*fill.symbol));
         let tracked: Vec<String> = self.legs.keys().map(|(symbol, _)| symbol.clone()).collect();
         symbols.extend(tracked.iter().map(String::as_str));
+        for leg in self.legs.values_mut() {
+            leg.listed = false;
+        }
         for symbol in symbols {
             if let Some(listed) = store.markets.get(symbol) {
                 let market = market_of(listed, false);
                 self.observe_symbol(store, symbol, &market, fills, now);
             }
         }
+        self.note_unlisted(store, stale || !loaded.positions);
         for ((_, key), leg) in &mut self.legs {
-            if leg.position.is_none() {
+            leg.gap |= stale;
+            if stale || leg.position.is_none() || (leg.gap && !leg.listed) {
                 continue;
+            }
+            if std::mem::take(&mut leg.gap) {
+                leg.start = None;
+                leg.changed_at = now;
+                if let Some(asked) = asked {
+                    leg.read(asked);
+                }
             }
             if leg.start.is_none() {
                 leg.restart();
@@ -410,13 +463,30 @@ impl LandedFills {
                     || lots.iter().any(|lot| lot.order == *id)
             });
         }
-        // flat, there is no stop to hold and nothing worth asking for
-        let asks = |leg: &Leg| leg.low.is_some() && leg.position.is_some_and(|at| at != 0.0);
-        if !self.legs.values().any(asks) {
+        let current = loaded.positions && !stale;
+        if current {
+            let legs = &self.legs;
+            self.unlisted.retain(|(symbol, _), gone| {
+                match own_leg(legs, symbol, gone.order.side) {
+                    Some(leg) => leg.gap || leg.position.is_none(),
+                    None => !complete,
+                }
+            });
+            self.current_since.get_or_insert(now);
+        } else {
+            self.current_since = None;
+        }
+        // flat, there is no stop to hold and nothing worth asking for; a current list that leaves out what a gap hid
+        // may never say more by itself
+        let asks = |leg: &Leg| {
+            (leg.low.is_some() || (current && leg.gap)) && leg.position.is_some_and(|at| at != 0.0)
+        };
+        if !self.legs.values().any(asks) && (!current || self.unlisted.is_empty()) {
             self.ask = None;
         } else if self.ask.is_none() {
             self.ask = Some((now + ASK_AFTER_MS[0], 0));
         }
+        self.out_of_date = stale;
         self.legs.retain(|_, leg| {
             !(complete
                 && leg.position == Some(0.0)
@@ -427,10 +497,134 @@ impl LandedFills {
         if loaded.positions {
             self.complete = complete;
         }
-        if asked.is_some() {
+        if asked.is_some() && !stale {
             self.asked = asked;
         }
         before != self.proven()
+    }
+
+    /// Keeps what left the rows while the positions are out of date. A row under the same client id is the same order,
+    /// amended: it speaks for itself.
+    fn note_unlisted(&mut self, store: &AlgoStore, out_of_date: bool) {
+        let mut rows: BTreeMap<&str, Vec<&safe_cex_engine::model::Order>> = BTreeMap::new();
+        for row in &store.orders {
+            rows.entry(&row.symbol).or_default().push(row);
+        }
+        let mut resting = BTreeMap::new();
+        for (symbol, rows) in rows {
+            let remaining = native_remaining_of(&rows);
+            let rows: Vec<_> = rows.iter().map(|row| Rc::new(order_of(row))).collect();
+            for order in fold_attached_legs(&rows) {
+                // a row still being created has no id of the exchange's yet
+                let opens = WORKING_ENTRY.contains(&order.status)
+                    && order.status != OrderStatus::Creating
+                    && !order.reduce_only
+                    && order.close != Some(true);
+                let left = remaining(&order);
+                if !opens || !(left.is_finite() && left > 0.0) {
+                    continue;
+                }
+                let filled = if order.remaining > 0.0 && order.filled > 0.0 {
+                    left * order.filled / order.remaining
+                } else {
+                    0.0
+                };
+                let native_size = left + if filled.is_finite() { filled } else { 0.0 };
+                let key = (symbol.to_owned(), order.id.clone());
+                let filled = native_size - left;
+                resting.insert(
+                    key,
+                    Rested {
+                        order,
+                        native_size,
+                        filled,
+                    },
+                );
+            }
+        }
+        let before = std::mem::replace(&mut self.resting, resting);
+        if out_of_date {
+            self.unlisted.extend(before);
+        }
+        let resting = &self.resting;
+        self.unlisted.retain(|key, gone| {
+            !resting.contains_key(key)
+                && !resting.iter().any(|((symbol, _), row)| {
+                    *symbol == key.0
+                        && gone.order.client_order_id.is_some()
+                        && row.order.client_order_id == gone.order.client_order_id
+                })
+        });
+        for ((symbol, id), gone) in &mut self.unlisted {
+            for ((of, _), leg) in &self.legs {
+                if let Some(seen) = leg.orders.get(id).filter(|_| of == symbol) {
+                    gone.filled = gone.filled.max(seen.filled());
+                }
+            }
+        }
+    }
+
+    /// The opening orders that left the rows while the positions are out of date, as rows of what is not known to have
+    /// filled: any of it may have, unheard. What did fill counts through `heard_lots`.
+    pub(crate) fn unlisted(&self, symbol: &str) -> Vec<Rc<Order>> {
+        self.unlisted
+            .iter()
+            .filter(|((of, _), _)| of == symbol)
+            .filter_map(|(_, gone)| {
+                let left = gone.native_size - gone.filled;
+                (left > noise(gone.native_size)).then(|| {
+                    Rc::new(Order {
+                        status: OrderStatus::Open,
+                        amount: left,
+                        filled: 0.0,
+                        remaining: left,
+                        ..(*gone.order).clone()
+                    })
+                })
+            })
+            .collect()
+    }
+
+    /// The exchange's own answer to a positions read sent at `asked_at` (`take_ask`): a side it shows flat is proven so
+    /// where the list leaves it out. One sent before the lists were current again may be older than what they hid.
+    /// Call `observe` after it.
+    pub fn note_read(
+        &mut self,
+        asked_at: f64,
+        answer: &dyn Fn(&str, PositionSide) -> SidePosition,
+    ) {
+        if self.current_since.is_none_or(|since| asked_at < since) {
+            return;
+        }
+        let flat = |symbol: &str, sides: &[PositionSide]| {
+            sides
+                .iter()
+                .all(|side| answer(symbol, *side) == SidePosition::Flat)
+        };
+        let both = [PositionSide::Long, PositionSide::Short];
+        for ((symbol, key), leg) in &mut self.legs {
+            let sides = match key {
+                LegKey::Net => &both[..],
+                LegKey::Long => &both[..1],
+                LegKey::Short => &both[1..],
+            };
+            if leg.gap && flat(symbol, sides) {
+                leg.gap = false;
+                leg.position = Some(0.0);
+                leg.changed_at = asked_at;
+                leg.read(asked_at);
+            }
+        }
+        let legs = &self.legs;
+        self.unlisted.retain(|(symbol, _), gone| {
+            own_leg(legs, symbol, gone.order.side).is_some() || !flat(symbol, &both)
+        });
+    }
+
+    /// Whether the positions list last seen was out of date. That can change with no row changed, and a gap no
+    /// `observe` saw is taken for a move: call it then too.
+    pub fn out_of_date(&self) -> bool {
+        self.out_of_date
     }
 
     /// The private feed was down: fills may have been missed, so moves prove nothing about what shows now.
@@ -469,9 +663,9 @@ impl LandedFills {
                 return None;
             }
             let mut rows = positions.iter().filter(|p| p.side == side).peekable();
-            // a missing row is flat only on a complete list
+            // a missing row is flat only on a complete list that is current
             if rows.peek().is_none()
-                && !loaded.positions_complete
+                && (!loaded.positions_complete || loaded.positions_stale)
                 && (hedged || positions.is_empty())
             {
                 return None;
@@ -502,6 +696,7 @@ impl LandedFills {
                     changed_at: now,
                     ..Leg::default()
                 });
+            leg.listed = position.is_some();
             if position.is_some() && leg.position != *position {
                 leg.position = *position;
                 leg.changed_at = now;
@@ -513,7 +708,7 @@ impl LandedFills {
         let rows: Vec<Row> = engine_rows
             .iter()
             .map(|row| {
-                let order = std::rc::Rc::new(order_of(row));
+                let order = Rc::new(order_of(row));
                 // native units scale with the row's own, as `reserve_resting_entries` converts them
                 let native_filled = (order.remaining > 0.0 && order.filled > 0.0)
                     .then(|| remaining(&order) * order.filled / order.remaining)
@@ -527,9 +722,14 @@ impl LandedFills {
         for ((of, _), leg) in &mut self.legs {
             if of == symbol {
                 for (id, seen) in &mut leg.orders {
-                    seen.resting = rows.iter().any(|row| {
+                    let rests = rows.iter().any(|row| {
                         row.order.id == *id && WORKING_ENTRY.contains(&row.order.status)
                     });
+                    if loaded.positions_stale && seen.resting && !rests {
+                        // it leaves with what it filled still counting: only a current list may end that
+                        seen.matched = seen.matched.min(seen.landed);
+                    }
+                    seen.resting = rests;
                 }
             }
         }
@@ -635,6 +835,7 @@ impl LandedFills {
                     .or_insert_with(|| Leg {
                         start,
                         changed_at: old.changed_at,
+                        gap: old.gap,
                         ..Leg::default()
                     });
                 leg.lots
@@ -645,15 +846,16 @@ impl LandedFills {
     }
 
     /// TS: countMayBeLow. The side's count may leave out an order the exchange holds: its stop may move nearer,
-    /// never farther.
+    /// never farther. So it is on every side while the positions list is out of date: an order gone from the rows may
+    /// have filled unheard.
     pub fn count_may_be_low(&self, symbol: &str, side: PositionSide) -> bool {
         let long = side == PositionSide::Long;
         self.legs.iter().any(|((of, key), leg)| {
             of == symbol
                 && match key {
-                    LegKey::Net => leg.low == Some(if long { 1.0 } else { -1.0 }),
-                    LegKey::Long => long && leg.low == Some(1.0),
-                    LegKey::Short => !long && leg.low == Some(1.0),
+                    LegKey::Net => leg.gap || leg.low == Some(if long { 1.0 } else { -1.0 }),
+                    LegKey::Long => long && (leg.gap || leg.low == Some(1.0)),
+                    LegKey::Short => !long && (leg.gap || leg.low == Some(1.0)),
                 }
         })
     }
@@ -707,17 +909,19 @@ impl LandedFills {
     }
 
     #[allow(clippy::type_complexity)] // compared, never read
-    fn proven(&self) -> Vec<(Option<f64>, Vec<(String, f64, f64)>)> {
-        self.legs
+    fn proven(&self) -> (usize, Vec<(bool, Option<f64>, Vec<(String, f64, f64)>)>) {
+        let legs = self
+            .legs
             .values()
             .map(|leg| {
                 let orders = leg
                     .orders
                     .iter()
                     .map(|(id, seen)| (id.clone(), seen.landed + seen.credit, seen.waiting()));
-                (leg.low, orders.collect())
+                (leg.gap, leg.low, orders.collect())
             })
-            .collect()
+            .collect();
+        (self.unlisted.len(), legs)
     }
 }
 

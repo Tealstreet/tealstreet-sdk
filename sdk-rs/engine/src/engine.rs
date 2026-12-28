@@ -5583,6 +5583,11 @@ pub trait Venue {
     fn cancel_needs_stored_order(&self) -> bool {
         false
     }
+    /// A placement may answer with its client id, so a cancel or amend may name one. It is
+    /// swapped for the listed row's id before any check, lock or venue sees it (TEAL-1124).
+    fn orders_named_by_client_id(&self) -> bool {
+        false
+    }
     /// The venue judges this stop or take profit edit's trigger itself: it may turn
     /// the order into the other kind by where the new price lies, or check a native
     /// kind the stored one does not show. The engine then keeps only its implausible-price guard.
@@ -7465,6 +7470,11 @@ impl<V: Venue> Engine<V> {
                 }
             }
         }
+        if self.venue.orders_named_by_client_id()
+            && let Event::Command(command) = &mut event
+        {
+            crate::placement_acks::resolve_client_ids(&self.store, command);
+        }
         if self.public_feed_policy() != PublicFeedPolicy::Direct
             && matches!(&event, Event::WsOpened { socket } | Event::WsBinary { socket, .. }
             | Event::WsMessage { socket, .. } | Event::WsClosed { socket, .. }
@@ -7943,6 +7953,34 @@ impl<V: Venue> Engine<V> {
                     cx.refuse_before_entry(
                         *command,
                         VenueError::new(crate::model::REDUCE_ONLY_LEGS_REFUSAL)
+                            .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
+                // TEAL-1255: Spot has no short, so such a buy would spend cash; nothing is sent.
+                if let Command::PlaceOrders { command, orders } = &command
+                    && let Some((index, order, reason)) =
+                        orders.iter().enumerate().find_map(|(index, order)| {
+                            let spot = cx.store.market(&order.symbol)?.is_spot == Some(true);
+                            let reason = order.position_only_buy().filter(|_| spot)?;
+                            Some((index, order, reason))
+                        })
+                {
+                    // The whole batch is refused, so say which order caused it.
+                    let message = if orders.len() == 1 {
+                        reason.to_owned()
+                    } else {
+                        format!(
+                            "Order {} of {} ({} buy): {reason}",
+                            index + 1,
+                            orders.len(),
+                            order.symbol
+                        )
+                    };
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(message)
+                            .kind(ErrorKind::InvalidInput)
                             .outcome(crate::Outcome::NotSent),
                     );
                     return;

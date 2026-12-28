@@ -18,6 +18,9 @@ impl Venue for Held {
     fn guard_order_mutations(&self) -> bool {
         true
     }
+    fn orders_named_by_client_id(&self) -> bool {
+        true
+    }
     fn start(&mut self, _: &mut Cx<'_, ()>) {}
     fn on_command(&mut self, cx: &mut Cx<'_, ()>, command: Command) {
         if let Command::FetchCandles { command, .. } = command {

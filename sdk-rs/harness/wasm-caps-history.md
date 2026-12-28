@@ -7,6 +7,67 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4747 combined ceiling after #4671
+
+The expected size adds CI figures; it is not a measurement of the merge. This PR (TEAL-1266, TEAL-1163, TEAL-1099)
+adds 31380 B: `a09eebb11a` at [23050575](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52202792085/job/161436569356) B
+over its master `5b3024dc21` at 23019195 B. Master with #4671 is expected at 23026445 B. The cap is rule 17 on the sum: plus
+the 10240 B reserve, rounded up to a KiB. No family cap changes.
+
+| module | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 23057825 | 23036928 | 23068672 |
+
+## 2026-12-28 — #4671 raises the combined ceiling after #4728
+
+The expected size adds two CI figures; it is not a measurement of the merge. Master `5b3024dc21` has the same tree as
+#4728's `8a4919ee67`, measured at [23019195](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52190372287/job/161397472338) B.
+SDK #4671 (TEAL-1205) adds 7,250 B: `c28a214c1a` at [23007758](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52186786397/job/161387315119) B
+over its master `ca78efd16e` at [23000508](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180861878/job/161360870922) B.
+The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
+
+| module | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 23026445 | 23023616 | 23036928 |
+
+## 2026-12-27 — #4728 raises the combined ceiling
+
+SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [23012403](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52175441413/job/161342068858) | 23003136 | 23023616 |
+
+## 2026-12-27 — combined ceiling for #4789 from CI's measurement on master
+
+CI measured the combined module at 22992259 B at `514e976c74`, this PR merged with master `774cb20944` (which
+includes #4715, #4803, #4779, #4782 and #4588). It replaces the earlier estimate of 22987829 B. Rule 17 adds the
+10240 B reserve and rounds up to a KiB. No family cap changes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 22992259 | 22986752 | 23003136 |
+
+## 2026-12-27 — #4789 combined ceiling from CI's measurement
+
+CI measured 22978138 B at 8eb1c254. Master `7aebf06472` was already 22966033 B, over its own cap (#4790 raises it to
+22976512), and the Spot buy refusal adds 12105 B, 1626 B more than that raise leaves room for. The cap is rule 17:
+plus the 10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [22978138](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52140450119/job/161228529856) | 22942720 | 22988800 |
+
+## 2026-12-27 — #4789 Bitunix ceiling from CI's measurement
+
+The engine's Spot buy refusal (TEAL-1255) is compiled into every venue; only Bitunix had less room left than it needs.
+CI measured 2382384 B at 8eb1c254, 560 B over. The cap is rule 17: plus the 10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitunix | [2382384](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52140450119/job/161228530606) | 2381824 | 2393088 |
+
 ## 2026-12-27 — combined module for #4715 on master with #4489
 
 CI measured `112218919192` on master `7aebf06472` (#4361, #4489) at 22975724 B. Web and Node modules are
