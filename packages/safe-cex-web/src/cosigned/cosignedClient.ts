@@ -47,6 +47,7 @@ import { forgetSigningAccount, isSignRequestFrame, keepSignerForStop, registerSi
 import { algosRunning, createSentAlgoStarts, createSigningStops, type AlgoStopReport } from './signingStops';
 import { createSignRequestResponder, type SignResponderAccount } from './signRequestResponder';
 import { createTokenRenewal } from './tokenRenewal';
+import { createUnansweredCalls } from './unansweredCalls';
 
 /** Engine events the server acts on. Order calls are not among them: the page sends those itself. */
 const FORWARDED_OPS = [
@@ -93,8 +94,6 @@ const FIRST_SNAPSHOT_MS = 5_000;
 const UNFED_MS = 5_000;
 /** A call to the server unanswered for this long no longer holds the change of connection back. */
 const CALL_ANSWER_MS = 15_000;
-/** Calls whose answer comes back on the connection they were sent on. */
-const ANSWERED_OPS: ReadonlySet<string> = new Set(['callMethod', 'updatePositions']);
 
 /** What became of the algos of an account that was removed while they ran. */
 export interface RemovedAlgosReport extends AlgoStopReport {
@@ -253,8 +252,7 @@ export function createCosignedClient({
   let old: { connection: Connection; since: number; giveUpAt: number; timer?: Timer } | undefined;
   /** Commands for the server that wait while the connection changes. */
   let held: Array<{ entry: Entry; op: string; data: unknown }> = [];
-  /** When each call still unanswered was sent, by its request id. */
-  const unanswered = new Map<unknown, number>();
+  const unanswered = createUnansweredCalls<Connection>();
   let problem: ConnectionProblem | undefined;
 
   const orders = createOrderRoute(
@@ -416,10 +414,12 @@ export function createCosignedClient({
     main.responder.connectionChanged();
     dropNext();
     dropOld();
-    unanswered.clear();
     stops.connectionLost();
     // A closing client's frame state already belongs to the next one.
-    if (closing) return;
+    if (closing) {
+      unanswered.connectionReplaced();
+      return;
+    }
     resetAllFrameState();
     for (const entry of accounts.values()) {
       entry.admissionRevision++;
@@ -429,6 +429,7 @@ export function createCosignedClient({
       entry.exchange.store.invalidateOrdersReadProof();
       updateCurrent(entry);
     }
+    unanswered.connectionReplaced();
     releaseHeld();
   }
 
@@ -482,7 +483,7 @@ export function createCosignedClient({
     if (next?.openedAt === undefined || next.awaitedPong !== undefined || stops.size > 0) return;
     const now = performance.now();
     if (now - next.openedAt < NEW_SOCKET_PROOF_MS) return;
-    if ([...unanswered.values()].some((sentAt) => now - sentAt < CALL_ANSWER_MS)) return;
+    if (unanswered.hasSince(CALL_ANSWER_MS)) return;
     if (!ping()) return;
     clearTimeout(next.timer);
     next.awaitedPong = main.pings;
@@ -580,9 +581,7 @@ export function createCosignedClient({
   function finishMove(): void {
     if (!old || !main.sessionKnown || [...accounts.values()].some(({ moving }) => moving)) return;
     dropOld();
-    // An answer that was lost with the old connection is not waited for any more.
-    const now = performance.now();
-    for (const [requestId, sentAt] of unanswered) if (now - sentAt >= CALL_ANSWER_MS) unanswered.delete(requestId);
+    unanswered.connectionReplaced(main);
     releaseHeld();
   }
 
@@ -661,6 +660,8 @@ export function createCosignedClient({
         renewIfDue();
         moveWhenQuiet();
       }
+      // After the silence check, whose reason says more.
+      unanswered.checkLimits();
       if (!closed) scheduleTick();
     }, PING_INTERVAL_MS);
   }
@@ -709,7 +710,7 @@ export function createCosignedClient({
     } else if (op === 'frame:gap') {
       lostData(entry);
     } else if (VALUE_EVENTS.has(op)) {
-      if (isRecord(data)) unanswered.delete(data.requestId);
+      unanswered.answered(data);
       exchange.emitter.emit(op as string, data);
     } else if (op === 'engine-event') {
       const [event] = Array.isArray(data) ? data : [data];
@@ -810,6 +811,7 @@ export function createCosignedClient({
     if (isMain) {
       renewIfDue();
       moveWhenQuiet();
+      unanswered.checkLimits();
       orders.retryRenewal();
     }
     if (answerEcho(raw, (message) => sendOn(connection, message))) return;
@@ -873,7 +875,7 @@ export function createCosignedClient({
       return;
     }
     if (known && send({ t: 'msg', d: { op, data, instanceId, accountName } })) {
-      if (ANSWERED_OPS.has(op) && isRecord(data)) unanswered.set(data.requestId, performance.now());
+      unanswered.sent(op, data, main, (event, reply) => exchange.emitter.emit(event, reply));
       entry.algoStarts.noteSent(op, data, exchange.store);
       return;
     }
