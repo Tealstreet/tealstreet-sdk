@@ -50,6 +50,9 @@ const LINK: Layout = Layout { len: 36 };
 const PM_LINK: Layout = Layout { len: 32 };
 /// Each write leg takes at most two 20 s attempts (one re-signed resend).
 const WRITE_BOUND_MS: f64 = 40_000.0;
+/// A Spot order in a Binance order list (OCO, OTO, OTOCO) cannot be moved alone.
+const LINKED_AMEND: &str = "This order was not changed. It is linked to another order on Binance, and moving it would cancel both. To move it, cancel both orders and place them again";
+
 /// Binance refuses a request stamped more than 1 s ahead of its clock, so an
 /// accepted read's reader is at most that far ahead; the rest is margin.
 const CLOCK_TOLERANCE_MS: f64 = 5_000.0;
@@ -1396,6 +1399,17 @@ impl BinanceFutures {
                 operation,
                 not_sent("Binance Spot does not support derivative settings")
                     .kind(ErrorKind::Unsupported),
+            );
+            return;
+        }
+        // A Spot amend cancels first, which ends the whole list: the other side would be
+        // gone with nothing placed for it (TEAL-1285).
+        if let Command::AmendOrder { id, .. } = &command
+            && self.account.linked.contains(id)
+        {
+            cx.refuse_command(
+                operation,
+                not_sent(LINKED_AMEND).kind(ErrorKind::Unsupported),
             );
             return;
         }

@@ -413,6 +413,17 @@ PM keeps cancel-replace for limits, although Binance publishes `PUT /papi/v1/um/
 Spot and Options have no modify. Every stop, take-profit and trailing stop is an algo
 order, which the modify endpoint does not accept.
 
+### Linked Spot orders (TEAL-1285)
+
+Orders placed as a Binance order list (OCO, OTO, OTOCO, OPO, OPOCO), for example on
+Binance's own site, share an `orderListId`. Binance: "Canceling an individual order from an order
+list will cancel the entire order list" (`DELETE /api/v3/orderList` notes). A Spot amend cancels
+first, so it would lose the other side with nothing placed for it. An amend, of price or
+size, of any order in a list is therefore refused NotSent, and both orders keep resting.
+Membership comes from `orderListId` in `openOrders` and `g` in `executionReport`; -1 or an
+absent field means no list. The last order left of an OTO is still refused, because the row
+does not say whether its partner has finished. Cancelling is unchanged.
+
 ### Price band before a cancel-replace
 
 A PM or Spot LIMIT amend checks the replacement's price against the symbol's
