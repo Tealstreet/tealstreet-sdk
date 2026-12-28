@@ -742,6 +742,8 @@ same command ID. The caller still hears one terminal, with every order's result 
 - Every order that can still be cancelled gets its cancel. An order missing from the open orders
   list, or refused by the exchange, stops no other. A row a list read dropped still counts as
   known through its kept copy (`Store::last_known_order`).
+- A standalone stop is an order of its own, whatever entry its `parent_id` names: stops left by one
+  filled entry never share a refusal (`Order::attached_to`, TEAL-1252).
 - A rate limit, a login, key or signing problem, or no answer from the exchange stops the rest:
   those orders are `notSent`. An unknown cancel is never sent again.
 - The whole request is `unknown` when one order can't be proven, `notSent` when nothing was sent,
