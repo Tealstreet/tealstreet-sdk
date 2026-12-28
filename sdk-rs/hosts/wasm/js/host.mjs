@@ -139,8 +139,8 @@ const socketStats = () => ({
 /** Commands the engine takes without an id, so it can never answer them: waiting for one only times out.
  * `the_host_waits_only_for_commands_the_engine_can_answer` (engine) compares this with every command. */
 const UNANSWERED_OPS = new Set([
-  'publicFeedUpdate', 'setPollScale', 'networkRestored', 'setTickerSymbols', 'setTickerInterest', 'subscribeOrderBook',
-  'unsubscribeOrderBook', 'subscribeCandles', 'unsubscribeCandles', 'repairSubscription',
+  'publicFeedUpdate', 'setPollScale', 'networkRestored', 'setTickerSymbols', 'setTickerInterest', 'setTickerReceipts',
+  'subscribeOrderBook', 'unsubscribeOrderBook', 'subscribeCandles', 'unsubscribeCandles', 'repairSubscription',
 ]);
 
 const CHUNK_BYTES = 16 * 1024;

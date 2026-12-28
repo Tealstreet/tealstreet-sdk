@@ -1610,3 +1610,50 @@ fn a_page_engine_prices_the_minimum_order_value_from_the_source_ticker() {
         (10.0 / price).max(minimum.step)
     );
 }
+
+/// TEAL-1129: a page's engine keeps no account reads, but this amend's open-orders read is its own.
+#[test]
+fn a_frame_fed_amend_reads_the_open_orders_when_the_lookup_does_not_know_its_order() {
+    let row = serde_json::json!({"coin":"BTC","oid":9,"side":"A","limitPx":"120",
+        "triggerPx":"120","origSz":"0","sz":"0","reduceOnly":true,"children":[],
+        "orderType":"Take Profit Market","isTrigger":true,"isPositionTpsl":true});
+    let (mut source, socket) = ready_custom("disabled", false, None, "30");
+    let frame =
+        serde_json::json!({"channel":"orderUpdates","data":[{"order":row,"status":"open"}]});
+    message(&mut source, socket, 1200., &frame.to_string());
+    let frame = source.snapshot_frame(1500.).to_vec();
+    let (mut e, _) = page_engine_for(None);
+    e.apply_frame(1500., &frame, true).unwrap();
+    let command = Command::AmendOrder {
+        command: 90,
+        id: "9".into(),
+        price: Some(125.),
+        amount: None,
+    };
+    e.handle(2000., Event::Command(command));
+    let role = format!(r#"{{"role":"agent","data":{{"user":"{ACCOUNT}"}}}}"#);
+    let list = serde_json::Value::from(vec![row]).to_string();
+    for (wanted, answer) in [
+        ("userRole", role.as_str()),
+        ("orderStatus", r#"{"status":"unknownOid"}"#),
+        ("frontendOpenOrders", list.as_str()),
+    ] {
+        let actions = prepared_now(&mut e);
+        let read = actions.iter().find_map(|a| match a {
+            Action::Http(r) if kind(r) == wanted => Some(r.clone()),
+            _ => None,
+        });
+        reply(&mut e, &read.expect(wanted), 200, answer);
+    }
+    let actions = prepared_now(&mut e);
+    let cancel = actions.iter().find_map(|a| match a {
+        Action::Http(r) if r.url.ends_with("/exchange") => r.body.clone(),
+        // No fresh mark on a page: the amend reads one before it cancels.
+        Action::Http(r) if kind(r) == "activeAssetData" => r.body.clone(),
+        _ => None,
+    });
+    assert!(
+        cancel.is_some(),
+        "the listed row sized the amend: {actions:?}"
+    );
+}

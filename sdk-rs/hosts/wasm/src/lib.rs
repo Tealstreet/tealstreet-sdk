@@ -1932,6 +1932,9 @@ mod algos;
 #[cfg(feature = "enforced-risk")]
 mod enforced_risk;
 
+#[cfg(feature = "spike-triggers")]
+mod spike_triggers;
+
 #[cfg(feature = "algos")]
 impl WasmEngine {
     /// A taken frame also reaches the algos: its fills and the store it left.
