@@ -149,6 +149,9 @@ pub struct Account {
     positions_reads: u32,
     /// A position update was lost and no list since has replaced it.
     positions_lost: bool,
+    lost_positions_timer: Option<TimerId>,
+    /// Reads sent for lost updates since the last push that could be read.
+    lost_positions_reads: u32,
     pub(crate) fresh_positions: FreshPositions,
     /// The typed cause of the read failure being delivered, for its waiters.
     pub(crate) read_error: Option<VenueError>,
@@ -1013,7 +1016,14 @@ impl Kraken {
     }
     fn account_lost_position_update(&mut self, cx: &mut Cx<'_, Pending>) {
         self.account.positions_lost = true;
-        self.account_schedule_heal(cx);
+        self.account_read_lost_positions(cx);
+    }
+    fn account_read_lost_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.positions_lost && self.account.lost_positions_timer.is_none() {
+            // Up to the regular read's own pace: accounts on one address share its rate limit.
+            let delay = Backoff::new(1_000.0, 3, 5_000.0).delay(self.account.lost_positions_reads);
+            self.account.lost_positions_timer = Some(cx.set_timer(delay));
+        }
     }
     fn account_schedule_heal(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.heal.is_none() {
@@ -1145,6 +1155,15 @@ impl Kraken {
         if self.account.heal == Some(timer) {
             self.account.heal = None;
             self.account_refresh(cx);
+            return true;
+        }
+        if self.account.lost_positions_timer == Some(timer) {
+            self.account.lost_positions_timer = None;
+            let busy = self.account.inflight.contains(&(Scope::Positions as u8));
+            if self.account.positions_lost && !busy {
+                self.account.lost_positions_reads += 1;
+                self.account_refresh(cx);
+            }
             return true;
         }
         false
@@ -1375,8 +1394,10 @@ impl Kraken {
                             .payloads
                             .insert("open_positions".into(), cx.now);
                         let builder = request.positions;
-                        self.account.positions_lost = false;
-                        if builder.rejected() != 0 {
+                        if builder.rejected() == 0 {
+                            self.account.positions_lost = false;
+                            self.account.lost_positions_reads = 0;
+                        } else {
                             self.account_lost_position_update(cx);
                         }
                         let mapped = recovered(&builder, |p| (&p.id, &p.symbol));
@@ -1907,8 +1928,8 @@ impl Kraken {
                             .fresh_positions
                             .committed(cx, 0, read, &request.unlisted);
                     }
-                } else if self.account.positions_lost {
-                    self.account_schedule_heal(cx);
+                } else {
+                    self.account_read_lost_positions(cx);
                 }
                 self.read_fresh_positions_again(cx, read);
             }

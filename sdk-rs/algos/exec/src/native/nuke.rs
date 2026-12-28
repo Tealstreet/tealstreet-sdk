@@ -126,6 +126,7 @@ impl Adapter {
             };
             let fresh_read = self.cx.port.capabilities().fresh_positions;
             let mut skipped = Vec::new();
+            let mut refused: Vec<Value> = Vec::new();
             let mut positions = self.open_closable();
             for attempt in 0..=NUKE_CLOSE_RETRIES {
                 let mut failed = Vec::new();
@@ -235,6 +236,7 @@ impl Adapter {
                     continue;
                 }
                 if failed.is_empty() {
+                    refused.clear();
                     close_failures.clear();
                     break;
                 }
@@ -257,21 +259,34 @@ impl Adapter {
                         })
                     })
                     .collect();
-                close_failures = failed.into_iter().map(|(_, failure)| failure).collect();
+                (refused, close_failures) = failed.into_iter().unzip();
                 if positions.is_empty() {
                     break;
                 }
             }
             if !fresh_read {
+                // A refused close is reported by its own failure.
+                let left_open = || {
+                    let mut open = self.open_closable();
+                    open.retain(|row| {
+                        !refused.iter().any(|position| {
+                            row["symbol"] == position["symbol"] && row["side"] == position["side"]
+                        })
+                    });
+                    open
+                };
                 let complete = || self.snapshot()["loaded"]["positionsComplete"] == true;
                 // The venue may still be reading the list that the close moved.
                 for _ in 0..NUKE_FLAT_SETTLE_MS / NUKE_CLOSE_RETRY_MS {
-                    if complete() {
+                    if complete() && left_open().is_empty() {
                         break;
                     }
                     safe_cex_algos::executor::sleep_ms(NUKE_CLOSE_RETRY_MS).await;
                 }
-                if !complete() {
+                let left = describe_open(&left_open());
+                if !left.is_empty() {
+                    failures.push(json!({"message": format!("{NUKE_NOT_CONFIRMED}: These positions may still be open: {left}")}));
+                } else if !complete() {
                     failures.push(json!({"message": NUKE_NOT_CONFIRMED}));
                 }
             }

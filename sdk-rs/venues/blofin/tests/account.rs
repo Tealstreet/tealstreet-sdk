@@ -3120,15 +3120,17 @@ fn every_order_decision_names_the_placed_order() {
 
 const FLAT: &str = r#"{"code":"0","data":[]}"#;
 
-/// The re-read timer a lost position update arms, 500 ms from now.
-fn fire_reread(h: &mut Harness) {
-    let due = h.now + 500.0;
+const LOST: &str = r#"{"arg":{"channel":"positions"},"action":1,"data":[]}"#;
+
+/// Fires the re-read a lost position update arms, `delay` from now.
+fn fire_reread(h: &mut Harness, delay: f64) {
+    let due = h.now + delay;
     let timer = (h.actions.iter())
         .find_map(|action| match action {
             Action::SetTimer { timer, at_ms } if *at_ms == due => Some(*timer),
             _ => None,
         })
-        .expect("read again");
+        .unwrap_or_else(|| panic!("read again after {delay}"));
     h.actions.clear();
     h.handle(due, Event::TimerFired { timer });
     h.collect();
@@ -3150,7 +3152,7 @@ fn a_position_push_that_cannot_be_read_has_the_list_read_again() {
         h.actions.clear();
         h.ws(lost);
         assert!(!h.e.store().positions_complete(), "{lost}");
-        fire_reread(&mut h);
+        fire_reread(&mut h, 500.0);
         h.reply("account/positions", FLAT);
         h.reply("balances", BALANCES);
         assert!(h.e.store().positions().is_empty() && h.e.store().positions_complete());
@@ -3160,16 +3162,15 @@ fn a_position_push_that_cannot_be_read_has_the_list_read_again() {
 /// TEAL-1296: the read already out cannot answer for the lost update, so another follows it.
 #[test]
 fn a_position_update_lost_while_a_read_is_out_is_read_after_it() {
-    const LOST: &str = r#"{"arg":{"channel":"positions"},"action":1,"data":[]}"#;
     let mut h = Harness::new();
     h.open_private();
     h.seed();
     h.actions.clear();
     h.ws(LOST);
-    fire_reread(&mut h);
+    fire_reread(&mut h, 500.0);
     let older = h.take("account/positions");
     h.ws(LOST);
-    fire_reread(&mut h);
+    fire_reread(&mut h, 1_000.0);
     assert!(
         !h.pending
             .iter()
@@ -3179,7 +3180,7 @@ fn a_position_update_lost_while_a_read_is_out_is_read_after_it() {
     h.respond(older, FLAT);
     h.reply("balances", BALANCES);
     assert!(!h.e.store().positions_complete() && !h.e.store().positions().is_empty());
-    fire_reread(&mut h);
+    fire_reread(&mut h, 1_000.0);
     h.reply("account/positions", FLAT);
     h.reply("balances", BALANCES);
     assert!(h.e.store().positions().is_empty() && h.e.store().positions_complete());
@@ -3189,4 +3190,30 @@ fn a_position_update_lost_while_a_read_is_out_is_read_after_it() {
         !(h.actions.iter()).any(|a| matches!(a, Action::SetTimer { .. })),
         "a push that was read asks for nothing"
     );
+}
+
+/// TEAL-1296: accounts share an address and its rate limit, so pushes that keep failing are read
+/// after ever longer, up to the regular 10 s, until one can be read.
+#[test]
+fn position_pushes_that_keep_failing_are_read_after_ever_longer() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    for delays in [
+        &[
+            500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 10_000.0, 10_000.0,
+        ][..],
+        &[500.0, 1_000.0],
+    ] {
+        for delay in delays {
+            h.actions.clear();
+            h.ws(LOST);
+            h.ws(LOST);
+            fire_reread(&mut h, *delay);
+            h.reply("account/positions", FLAT);
+            h.reply("balances", BALANCES);
+            assert!(h.e.store().positions_complete());
+        }
+        h.ws(r#"{"arg":{"channel":"positions"},"data":[]}"#);
+    }
 }

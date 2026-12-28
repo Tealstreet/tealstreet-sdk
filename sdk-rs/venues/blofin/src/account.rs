@@ -193,6 +193,9 @@ pub(crate) struct Account {
     fresh_positions_timer: Option<TimerId>,
     /// A position update was lost and no read since has replaced it.
     positions_lost: bool,
+    lost_positions_timer: Option<TimerId>,
+    /// Reads sent for lost updates since the last push that could be read.
+    lost_positions_reads: u32,
     /// The typed cause of the read failure being delivered, for its waiters.
     pub(crate) read_error: Option<VenueError>,
     pub sources: HashMap<String, Source>,
@@ -946,8 +949,11 @@ impl Blofin {
         self.read_lost_positions(cx);
     }
     fn read_lost_positions(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.account.positions_lost && self.account.fresh_positions_timer.is_none() {
-            self.account.fresh_positions_timer = Some(cx.set_timer(FRESH_POSITIONS_RETRY_MS));
+        if self.account.positions_lost && self.account.lost_positions_timer.is_none() {
+            // Up to the regular read's own pace: accounts on one address share its rate limit.
+            let delay = Backoff::new(FRESH_POSITIONS_RETRY_MS, 5, 10_000.0)
+                .delay(self.account.lost_positions_reads);
+            self.account.lost_positions_timer = Some(cx.set_timer(delay));
         }
     }
     pub(crate) fn reconcile_uncertain_orders(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -2592,6 +2598,9 @@ impl Blofin {
                             }
                         }
                     }
+                    if malformed.is_empty() {
+                        self.account.lost_positions_reads = 0;
+                    }
                     // Preserve the complete affected symbol, including both hedge legs.
                     positions.retain(|position| !malformed.contains(&position.symbol));
                     positions.extend(
@@ -2904,7 +2913,15 @@ impl Blofin {
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
         if self.account.fresh_positions_timer == Some(timer) {
             self.account.fresh_positions_timer = None;
-            if self.account.fresh_positions.owed(0) || self.account.positions_lost {
+            if self.account.fresh_positions.owed(0) {
+                self.refresh_account(cx);
+            }
+            return true;
+        }
+        if self.account.lost_positions_timer == Some(timer) {
+            self.account.lost_positions_timer = None;
+            if self.account.positions_lost && !self.account.account_busy {
+                self.account.lost_positions_reads += 1;
                 self.refresh_account(cx);
             }
             return true;
