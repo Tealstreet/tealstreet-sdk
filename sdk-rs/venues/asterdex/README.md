@@ -315,3 +315,9 @@ they are outside this read; this SDK places none.
 
 The cover speaks only for markets the client carries: an order on any other market neither blocks
 it nor is claimed absent. A row naming no market leaves the read without one.
+
+## Hedge leg on order rows (TEAL-487)
+
+Hedge rows report `reduceOnly: false`, so every open-order and stream row carries Aster's own
+`positionSide` / `ps` as `Order.positionSide`: `LONG` or `SHORT` only, else unset. Contract and
+frame bits: `sdk-rs/venues/binance/README.md` "Hedge leg on order rows".

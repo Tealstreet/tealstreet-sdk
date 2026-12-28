@@ -4552,6 +4552,7 @@ fn a_stop_entry_with_attached_legs_is_refused_before_any_write() {
                 let mut stop = order();
                 stop.kind = kind;
                 stop.amount = amount;
+                stop.price = Some(61000.0);
                 stop.trigger_price = Some(61000.0);
                 stop.stop_loss = stop_loss;
                 stop.take_profit = take_profit;

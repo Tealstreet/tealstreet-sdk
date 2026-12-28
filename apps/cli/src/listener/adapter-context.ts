@@ -52,3 +52,11 @@ export function getAdapterContext(): AdapterContext | undefined {
 export function runWithAdapterContext<T>(ctx: AdapterContext, fn: () => Promise<T>): Promise<T> {
   return runInStorageSession(() => als.run(ctx, fn));
 }
+
+/**
+ * Runs `fn` as if no command had asked for it. For work that outlives a command, such as a connection: its sockets keep
+ * the context they were opened in, so its later fills would print to a web tab's finished command.
+ */
+export function runOutsideAdapterContext<T>(fn: () => T): T {
+  return als.exit(fn);
+}

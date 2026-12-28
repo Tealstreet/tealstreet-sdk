@@ -528,6 +528,8 @@ impl Venue for KrakenSpot {
         safe_cex_engine::Capabilities {
             nuke_account_cancel: true,
             symbol_cancel_misses_unseen: true,
+            // The legs are orders of their own, sent without waiting for the fill (TEAL-1285).
+            refuses_resting_entry_legs: true,
             ..safe_cex_engine::Capabilities::NO_HISTORY
         }
     }

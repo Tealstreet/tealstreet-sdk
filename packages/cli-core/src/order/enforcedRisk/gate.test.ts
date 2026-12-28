@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OrderSide, OrderStopTriggerType, OrderType } from '@tealstreet/safe-cex/src/types';
 import { prepareCliOrder } from '../prepareCliOrder';
+import { cliTradeSpec } from './book';
 import {
   admitCliOpeningOrders,
   asAutoStopSend,
@@ -52,6 +53,7 @@ const exchangeWith = (placeOrder: ExchangeLike['placeOrder'] = vi.fn(async () =>
       orders: [],
       loaded: { positions: true },
     },
+    sliceMinimum: () => ({ step: 0.001, minimum: 0.001, contracts: false }),
     placeOrder,
   }) as unknown as ExchangeLike;
 
@@ -336,6 +338,55 @@ describe('the host sends the store as data and applies the answer', () => {
     expect((input.trade as { adjustedBalance: number }).adjustedBalance).toBeNaN();
   });
 
+  it("hands the crate the engine's smallest order, never the published amount, which OKX states in coins", () => {
+    const exchange = Object.assign(exchangeWith(), {
+      sliceMinimum: (_symbol: string, order?: { market?: boolean; reduceOnly?: boolean }) =>
+        order?.reduceOnly ? { step: 0.01, minimum: order.market ? 0.02 : 0.01, contracts: true } : undefined,
+    });
+    exchange.store!.markets = [{ ...MARKET, limits: { ...MARKET.limits, amount: { min: 10, max: 1_000 } } }];
+    prepareCliOrder(exchange, marketBuy(0.06));
+    const input = calls.find((c) => c.op === 'cliAdmitOrder')!.input as Record<string, never>;
+    expect(input.trade).toMatchObject({ minimumAmount: 0.01 });
+  });
+
+  // TEAL-1136, web's rule (TEAL-1132): the account's total is other currencies' money
+  describe('the balance a trade is priced from', () => {
+    const row = (total: number) => ({ total, free: total, used: 0, upnl: 0 });
+    const INVERSE: Market = { ...MARKET, quote: 'USD', isInverse: true };
+    const COIN_QUOTED: Market = { ...MARKET, base: 'ETH', quote: 'BTC' };
+    const dollarsOnly = { ...row(10_000), currencies: { USDT: row(10_000) } };
+    const adjusted = (market: Market, balance: unknown) => {
+      const exchange = exchangeWith();
+      Object.assign(exchange.store!, { markets: [market], balance });
+      return cliTradeSpec(exchange, market).adjustedBalance;
+    };
+
+    it.each([
+      ['margined in its base coin', INVERSE],
+      ['quoted in a coin', COIN_QUOTED],
+    ])('is unread where the venue lists currencies but not the coin of a market %s', (_name, market) => {
+      expect(adjusted(market, dollarsOnly)).toBeNaN();
+    });
+
+    it.each([10_000, NaN])('is the coin’s own row once it arrives, with an account total of %d', (total) => {
+      const balance = { ...row(total), currencies: { USDT: row(10_000), BTC: row(0.5) } };
+      expect(adjusted(INVERSE, balance)).toBe(0.5);
+    });
+
+    it.each([
+      ['no currency is listed at all', INVERSE, row(10_000)],
+      ['the list is empty', INVERSE, { ...row(10_000), currencies: {} }],
+      ['the missing currency is USDT', MARKET, { ...row(10_000), currencies: { USDC: row(10_000) } }],
+      ['the missing currency is USDC', { ...MARKET, quote: 'USDC' }, dollarsOnly],
+    ])('is the account total where %s', (_name, market, balance) => {
+      expect(adjusted(market, balance)).toBe(10_000);
+    });
+
+    it('is a real 0 for Binance COIN-M’s missing coin', () => {
+      expect(adjusted(INVERSE, { ...dollarsOnly, info: { coinMargined: true } })).toBe(0);
+    });
+  });
+
   it('sends the size and stop the crate admitted, holds its ledger and prints its sizing line', () => {
     admit = admitting(0.25, {
       stopLoss: 59_000,
@@ -408,6 +459,18 @@ describe("only Auto SL's own stop picks its trigger source (TEAL-755, TEAL-1163)
     admit = autoStopped();
     const slTriggerType = name === 'kucoin' ? MarkPrice : LastPrice;
     const sent = prepareCliOrder(venue(name, { bitgetAccountMode }), marketBuy(0.01, { slTriggerType }));
+    expect(sent).toMatchObject({ stopLoss: 59_000, slTriggerType: expected });
+  });
+
+  it.each([
+    ['BTC_USDC-PERPETUAL', MarkPrice],
+    // US futures refuse a named source: the order's own stays
+    ['BIT-26DEC25-CDE', LastPrice],
+  ])("picks the source of Auto SL's own stop on Coinbase by symbol (%s): %s", (symbol, expected) => {
+    admit = autoStopped();
+    const exchange = venue('coinbase');
+    exchange.store.markets = [{ ...MARKET, id: symbol, symbol }];
+    const sent = prepareCliOrder(exchange, marketBuy(0.01, { symbol, slTriggerType: LastPrice }));
     expect(sent).toMatchObject({ stopLoss: 59_000, slTriggerType: expected });
   });
 

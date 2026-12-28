@@ -3,6 +3,8 @@
 //! https://github.com/asterdex/api-docs/blob/master/V3(Recommended)/EN/aster-finance-futures-api-v3.md
 use safe_cex_engine::model::{OrderStatus, PositionSide};
 use safe_cex_engine::{Action, Engine, Event, HttpRequest, Notice, Response, SocketId, TimerId};
+#[path = "../../../algos/enforced-risk/tests/support/hedge_closer.rs"]
+mod hedge_closer;
 mod support;
 use safe_cex_venue_asterdex::AsterDex;
 use serde_json::{Value, json};
@@ -70,6 +72,9 @@ impl H {
     }
     /// Streaming, with the first `/account` read still out.
     fn unread_balance() -> Self {
+        Self::unread_balance_on(MARKETS)
+    }
+    fn unread_balance_on(markets: &str) -> Self {
         let mut h = Self::bare(Options {
             key: Some("documented-key".into()),
             secret: Some("synthetic-secret".into()),
@@ -78,7 +83,7 @@ impl H {
         h.engine.start(h.now);
         h.collect();
         h.reply("/time", r#"{"serverTime":1700000000000}"#);
-        h.reply("/exchangeInfo", MARKETS);
+        h.reply("/exchangeInfo", markets);
         h.reply("/listenKey", r#"{"listenKey":"private-contract"}"#);
         let socket = h.socket();
         h.event(Event::WsOpened { socket });
@@ -380,6 +385,113 @@ fn non_usdt_and_known_multiasset_preserve_root_until_authoritative_read() {
     h.fire_after(1000.0);
     h.reply("/account",r#"{"totalWalletBalance":"5000","availableBalance":"4000","totalInitialMargin":"500","totalOpenOrderInitialMargin":"100","totalUnrealizedProfit":"15"}"#);
     assert_eq!(h.engine.store().balance().total, 5000.0);
+}
+fn row<'a>(h: &'a H, currency: &str) -> &'a safe_cex_engine::model::Balance {
+    let rows = h.engine.store().currency_balances().unwrap();
+    let row = rows.iter().find(|row| row.currency == currency);
+    &row.unwrap_or_else(|| panic!("no {currency}: {rows:?}"))
+        .balance
+}
+const TWO_MARKETS: &str = r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","pricePrecision":2,"quantityPrecision":3,"filters":[{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"1000"}]},{"symbol":"ETHUSD1","status":"TRADING","baseAsset":"ETH","quoteAsset":"USD1","pricePrecision":2,"quantityPrecision":3,"filters":[{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"1000"}]}]}"#;
+const TWO_ASSETS: &str = r#"{"totalWalletBalance":"1500","availableBalance":"1300","totalInitialMargin":"100","totalOpenOrderInitialMargin":"20","totalUnrealizedProfit":"25","assets":[{"asset":"USDT","walletBalance":"1000","unrealizedProfit":"5","availableBalance":"800","initialMargin":"120"},{"asset":"USD1","walletBalance":"500","unrealizedProfit":"20","availableBalance":"480","initialMargin":"10"}]}"#;
+fn leg(symbol: &str, upnl: &str) -> Value {
+    json!({"symbol":symbol,"positionSide":"BOTH","positionAmt":"1","entryPrice":"100","unRealizedProfit":upnl,"liquidationPrice":"20","notional":"100","leverage":"10","marginType":"cross"})
+}
+/// USDT and USD1 collateral, each with a position; `positions` answers the position read.
+fn two_assets(positions: Option<Value>) -> H {
+    let mut h = H::unread_balance_on(TWO_MARKETS);
+    h.reply("/account", TWO_ASSETS);
+    if let Some(positions) = positions {
+        for _ in 0..2 {
+            if h.requests.iter().any(|r| r.url.contains("/positionRisk")) {
+                h.reply("/positionRisk", &positions.to_string());
+            }
+        }
+    }
+    h
+}
+fn push(time: u64, balances: Value, positions: Value) -> Value {
+    json!({"e":"ACCOUNT_UPDATE","E":time,"a":{"B":balances,"P":positions}})
+}
+fn moved(symbol: &str, upnl: &str) -> Value {
+    json!({"s":symbol,"pa":"1","ep":"100","up":upnl,"ps":"BOTH","cr":"0"})
+}
+
+/// TEAL-1270: on a USDT-only account the USDT row is the account's own balance, through
+/// pushes, a price move seen only by the position poll, and the next full read.
+#[test]
+fn the_usdt_row_is_the_account_total_after_a_push() {
+    let mut h = H::new();
+    assert_eq!(h.engine.store().balance().upnl, 5.0);
+    h.ws(account(json!(10), "1", "BOTH"));
+    assert_eq!(h.engine.store().balance().upnl, 7.0);
+    assert_eq!(row(&h, "USDT"), h.engine.store().balance());
+
+    h.fire_after(27000.0);
+    let late = h.take("/account");
+    h.reply("/positionRisk", &json!([leg("BTCUSDT", "50")]).to_string());
+    h.ws(push(11, json!([]), json!([moved("BTCUSDT", "51")])));
+    assert_eq!(h.engine.store().balance().upnl, 51.0);
+    assert_eq!(row(&h, "USDT"), h.engine.store().balance());
+
+    h.respond(late, BALANCE);
+    h.fire_after(1000.0);
+    h.reply("/account", BALANCE);
+    assert_eq!(h.engine.store().balance().total, 1000.0);
+    assert_eq!(row(&h, "USDT"), h.engine.store().balance());
+
+    h.ws(json!({"e":"outboundAccountPosition","B":[{"a":"USDT","f":"950","l":"50"}]}));
+    assert_eq!(row(&h, "USDT"), h.engine.store().balance());
+}
+
+/// A push names only the currencies whose wallet moved. The others keep their wallet, and
+/// each row carries the whole PnL of its own positions.
+#[test]
+fn a_push_moves_only_what_it_carries() {
+    let mut h = two_assets(Some(json!([leg("BTCUSDT", "5"), leg("ETHUSD1", "20")])));
+    h.ws(push(
+        10,
+        json!([{"a":"USDT","wb":"1010","cw":"900"},{"a":"USD1","wb":"500","cw":"490"}]),
+        json!([moved("BTCUSDT", "7")]),
+    ));
+    let usd1 = row(&h, "USD1").clone();
+    assert_eq!((row(&h, "USDT").total, row(&h, "USDT").upnl), (1010.0, 7.0));
+    assert_eq!((usd1.total, usd1.upnl), (500.0, 20.0));
+    // USD1 is left out: a fee paid in USDT.
+    h.ws(push(
+        11,
+        json!([{"a":"USDT","wb":"1009","cw":"899"}]),
+        json!([]),
+    ));
+    assert_eq!((row(&h, "USDT").total, row(&h, "USDT").upnl), (1009.0, 7.0));
+    assert_eq!(row(&h, "USD1"), &usd1);
+    // Its position moves while its wallet does not.
+    h.ws(push(12, json!([]), json!([moved("ETHUSD1", "30")])));
+    assert_eq!((row(&h, "USD1").total, row(&h, "USD1").upnl), (500.0, 30.0));
+    assert_eq!(row(&h, "USDT").upnl, 7.0);
+    // The account's own total waits for the full read, which refreshes both rows.
+    assert_eq!(h.engine.store().balance().total, 1500.0);
+    h.fire_after(1000.0);
+    h.reply("/account", TWO_ASSETS);
+    assert_eq!((row(&h, "USDT").total, row(&h, "USDT").upnl), (1000.0, 5.0));
+    assert_eq!((row(&h, "USDT").free, row(&h, "USDT").used), (800.0, 120.0));
+    assert_eq!((row(&h, "USD1").total, row(&h, "USD1").upnl), (500.0, 20.0));
+}
+
+/// Without a clean position list the stored positions may miss some, so the PnL stays the
+/// last full read's.
+#[test]
+fn a_push_without_a_clean_position_list_keeps_the_read_pnl() {
+    let unmapped = json!([leg("BTCUSDT", "5"), {"symbol":"ETHUSD1","positionAmt":"1"}]);
+    for positions in [None, Some(unmapped)] {
+        let mut h = two_assets(positions);
+        h.ws(push(
+            10,
+            json!([{"a":"USD1","wb":"510","cw":"490"}]),
+            json!([moved("BTCUSDT", "7")]),
+        ));
+        assert_eq!((row(&h, "USD1").total, row(&h, "USD1").upnl), (510.0, 20.0));
+    }
 }
 #[test]
 fn order_terminal_and_cumulative_guards_survive_stale_ws_and_rest() {
@@ -3042,5 +3154,65 @@ fn an_uncarried_market_leaves_the_carried_ones_covered_and_an_unnamed_one_does_n
         h.reply("/openOrders", &format!("[{COVER_LIMIT},{other}]"));
         assert_eq!(covered(&mut h), proves, "{symbol}");
         assert!(h.engine.store().order("200").is_some());
+    }
+}
+
+/// Native side, `positionSide`, and the leg the row must name (TEAL-487).
+const LEG_CASES: [(&str, Option<&str>, Option<PositionSide>); 5] = [
+    ("SELL", Some("LONG"), Some(PositionSide::Long)),
+    ("BUY", Some("SHORT"), Some(PositionSide::Short)),
+    ("SELL", Some("BOTH"), None),
+    ("SELL", Some("SIDEWAYS"), None),
+    ("SELL", None, None),
+];
+fn named_leg(h: &H, id: &str) -> Option<PositionSide> {
+    let order = h.engine.store().order(id).unwrap_or_else(|| panic!("{id}"));
+    order.extra.as_ref().and_then(|extra| extra.position_side)
+}
+
+#[test]
+fn a_hedge_closer_names_its_leg_and_does_not_block_the_other_legs_stop() {
+    let price = |side: &str| if side == "SELL" { "60500" } else { "59500" };
+    let mut listed = Vec::new();
+    for (i, (side, leg, _)) in LEG_CASES.into_iter().enumerate() {
+        for (id, kind, limit, trigger) in [
+            (700 + i, "LIMIT", price(side), "0"),
+            (720 + i, "STOP_MARKET", "0", "58000"),
+        ] {
+            let mut row = json!({"orderId":id,"symbol":"BTCUSDT","type":kind,"side":side,"price":limit,"stopPrice":trigger,"origQty":"0.05","executedQty":"0","reduceOnly":false,"closePosition":false,"workingType":"MARK_PRICE","timeInForce":"GTC","status":"NEW"});
+            if let Some(leg) = leg {
+                row["positionSide"] = leg.into();
+            }
+            listed.push(row);
+        }
+    }
+    let mut h = H::pending_mode_with_orders(&Value::from(listed).to_string());
+    h.reply("/positionSide/dual", r#"{"dualSidePosition":true}"#);
+    for (i, (side, leg, _)) in LEG_CASES.into_iter().enumerate() {
+        for (id, kind, limit, trigger) in [
+            (740 + i, "LIMIT", price(side), "0"),
+            (760 + i, "STOP_MARKET", "0", "58000"),
+        ] {
+            let mut row = json!({"i":id,"s":"BTCUSDT","S":side,"o":kind,"ot":kind,"x":"NEW","X":"NEW","p":limit,"sp":trigger,"q":"0.05","z":"0","l":"0","L":"0","ap":"0","t":0,"R":false,"cp":false,"f":"GTC","c":"closer","wt":"MARK_PRICE"});
+            if let Some(leg) = leg {
+                row["ps"] = leg.into();
+            }
+            h.ws(json!({"e":"ORDER_TRADE_UPDATE","E":1700000000500_u64,"T":1700000000500_u64,"o":row}));
+        }
+    }
+    for (i, (_, _, expected)) in LEG_CASES.into_iter().enumerate() {
+        for base in [700, 720, 740, 760] {
+            assert_eq!(
+                named_leg(&h, &(base + i).to_string()),
+                expected,
+                "{base}+{i}"
+            );
+        }
+    }
+    for id in ["700", "740"] {
+        hedge_closer::assert_leg_unblocks_the_other_stop(h.engine.store(), id, PositionSide::Long);
+    }
+    for id in ["701", "741"] {
+        hedge_closer::assert_leg_unblocks_the_other_stop(h.engine.store(), id, PositionSide::Short);
     }
 }
