@@ -7,33 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-28 — #4714 combined ceiling from CI's measurement
+## 2026-12-28 — #4671 raises the combined ceiling after #4728
 
-CI measured `d257ae3598`, this PR merged with master `5b3024dc21` (#4728 included), at the size below. It replaces the two
-derived #4714 rows that follow. Rule 17 adds the 10240 B reserve and rounds up to a KiB. No family cap changes.
+The expected size adds two CI figures; it is not a measurement of the merge. Master `5b3024dc21` has the same tree as
+#4728's `8a4919ee67`, measured at [23019195](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52190372287/job/161397472338) B.
+SDK #4671 (TEAL-1205) adds 7,250 B: `c28a214c1a` at [23007758](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52186786397/job/161387315119) B
+over its master `ca78efd16e` at [23000508](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180861878/job/161360870922) B.
+The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
 
-| module | PR B | cap before | cap after |
+| module | expected B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | [23026250](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52199971409/job/161425624269) | 23023616 | 23036928 |
-
-## 2026-12-27 — #4714 merged with master `af9d20b7ee`: combined ceiling
-
-Derived, not measured: master's cap plus this PR's own growth over its old base `e3eebb617c`
-(22942720 + 22921216 - 22906880). Families are master's. CI's combined measurement supersedes this if it differs.
-
-| module | master cap | PR growth B | cap after |
-| --- | ---: | ---: | ---: |
-| combined | 22942720 | 14336 | 22957056 |
-
-## 2026-12-27 — #4714 merged with master `e3eebb617c`: combined ceiling
-
-Measured on a local combined build of `b247516a1305` (binaryen 132): the enforced-risk crate gains the venue stop rule
-(TEAL-1038), and master's cap was derived rather than measured. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
-Families are unchanged. CI's combined measurement supersedes this if it differs.
-
-| module | measured B | cap before | cap after | reserve B | SHA-256 |
-| --- | ---: | ---: | ---: | ---: | --- |
-| combined | 22910442 | 22906880 | 22921216 | 10774 | `a416bb043a42c921fde6a13db9cd6333c5e2b8087574c24e0dba5c09c8ea0276` |
+| combined | 23026445 | 23023616 | 23036928 |
 
 ## 2026-12-27 — #4728 raises the combined ceiling
 
