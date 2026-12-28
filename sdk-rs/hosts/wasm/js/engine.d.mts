@@ -210,8 +210,9 @@ export function enforcedRiskCall(op: string, input: string): string;
  * `tagAutoStopClientOrderId`) | `{kind:'cancel', orders}` | `{kind:'pause', delayMs}` (no write:
  * answer `done` after it) | `{kind:'readOrders', symbol}` (no write: `done` only once the store holds
  * a read of the symbol's orders sent after this ask, else `failed`).
- * A result: `{kind:'done', ids?}` | `{kind:'failed', message, mayHaveTakenEffect, venueCode?}` (false only for
- * a definitive notSent/rejected) | `{kind:'accountChanged'}` | `{kind:'poll'}`.
+ * A result: `{kind:'done', ids?}` | `{kind:'failed', message, mayHaveTakenEffect, venueCode?, unprotected?}`
+ * (`mayHaveTakenEffect` false only for a definitive notSent/rejected; `unprotected` where the error's `protection`
+ * says so) | `{kind:'accountChanged'}` | `{kind:'poll'}`.
  * `RuntimeMessage`: `{key, params, text}`, the web's i18n key and its English text.
  */
 export class AutoStopMaintainer {
