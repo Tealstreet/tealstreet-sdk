@@ -300,6 +300,10 @@ pub struct RiskPolicy {
     pub excluded: Value,
     #[serde(default)]
     pub owned: Value,
+    /// The opaque key this client's pages know the account by between devices (TEAL-1248). An
+    /// older client leaves it out, and then no page is told that the resident writes.
+    #[serde(default)]
+    pub lease: Option<String>,
 }
 
 impl RiskPolicy {
@@ -341,6 +345,10 @@ impl RiskPolicy {
             owned: Value::Object(owned.collect()),
             mode_only,
             unsendable: self.unsendable,
+            lease: self
+                .lease
+                .clone()
+                .filter(|key| tealstreet_events::v1::valid_lease_key(key)),
             transit: None,
         }
     }
@@ -1231,6 +1239,24 @@ pub fn pong(accounts: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TEAL-1248: a key that is no short token is dropped, never the report.
+    #[test]
+    fn a_risk_policy_names_the_accounts_key_only_as_a_short_token() {
+        let lease = |key: serde_json::Value| {
+            let policy = json!({
+                "accountName": "a", "revision": 1, "mode": {"enabled": false},
+                "plannedStops": {}, "frozen": {}, "excluded": {}, "owned": {}, "lease": key,
+            });
+            let policy: RiskPolicy = serde_json::from_value(policy).unwrap();
+            let delivery = policy.delivery("a");
+            assert!(!delivery.mode_only);
+            delivery.lease
+        };
+        assert_eq!(lease(json!("asl:0123")).as_deref(), Some("asl:0123"));
+        assert_eq!(lease(json!(null)), None);
+        assert_eq!(lease(json!("has space")), None);
+    }
 
     /// The dropped-frame warning names only a short, plain `t` (TEAL-1264).
     #[test]
