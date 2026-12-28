@@ -748,8 +748,24 @@ same command ID. The caller still hears one terminal, with every order's result 
   those orders are `notSent`. An unknown cancel is never sent again.
 - The whole request is `unknown` when one order can't be proven, `notSent` when nothing was sent,
   and has no outcome when each order's end is proven but they differ.
-- `Venue::cancel_group` says which orders may share one request. The default sends each alone; an
-  entry and its own stop-loss and take-profit always stay together.
+- `Venue::cancel_group` says which orders may share one part, up to how many, and whether they must be
+  one symbol's. The default sends each alone. A venue that batches and paces inside its own job
+  (BloFin) takes any number in one part.
+- An entry and its own stop-loss and take-profit always stay together, entry first. They are known by
+  `parent_id` or the ID they share; a venue that links them by client ID names the link in
+  `Venue::cancel_family`.
+- A row of a part's failure is found by its order's ID, never by the order things were sent in: its
+  `index` is that order's place in the part. A venue that sends a part in batches or in its own order
+  names the order of each row and lets `cancel_split::rows_by_order` place them. An order without a row
+  is unknown. A cancelled row that names another order than its place says makes the whole part unknown.
+  A row that is `notSent` without an error was never begun, and goes out in a further part unless
+  something stops the rest.
+- A named stop-loss or take-profit whose own entry's cancel was refused is not sent (`HELD_LEG`), so a
+  live entry keeps it.
+- BloFin also stops after an unclear answer (`Venue::unclear_cancel_stops_the_rest`); the others go on.
+- Entries go before stops and take-profits, so a cancel cut short leaves no live entry without its
+  stop. What a venue left open besides the named orders gets a row after theirs, and its text is
+  told too.
 - With `gone-orders`, a part that found an order already gone ends only with that order's proof (see
   the section above): at most 5 s, or the caller's own deadline if sooner. The next part waits for it,
   and the command keeps its ID, caller wait and send authority meanwhile. A filled order beside a
@@ -759,7 +775,8 @@ same command ID. The caller still hears one terminal, with every order's result 
   host that takes it back between two parts leaves the rest `notSent`.
 
 Only a venue that refuses with `notSent` before anything went out may turn it on: a part refused
-that way is tried again order by order. Bybit and Derive have it.
+that way is tried again order by order. Binance, BingX, Bitget, BloFin, Bybit, Derive and OKX
+have it.
 
 ## Stop sizes that round to zero (TEAL-1165)
 

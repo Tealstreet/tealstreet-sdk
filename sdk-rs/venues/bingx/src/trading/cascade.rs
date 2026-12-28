@@ -267,6 +267,14 @@ impl Links {
             .find(|(known, _)| known == id)
             .and_then(|(_, client)| client.as_deref())
     }
+    /// The stem `order` was placed with, by its own client ID or its native ID here.
+    pub(super) fn stem(&self, order: &Order) -> Option<String> {
+        [order.client_order_id.as_deref(), self.get(&order.id)]
+            .into_iter()
+            .flatten()
+            .map(|id| id.trim().to_ascii_lowercase())
+            .find_map(|id| split_stem(&id).map(|(stem, _)| stem.to_owned()))
+    }
     fn unknown(&self, id: &str) -> bool {
         self.placed
             .iter()

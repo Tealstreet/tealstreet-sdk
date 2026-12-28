@@ -976,6 +976,19 @@ impl Venue for Bingx {
         true
     }
 
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        _order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        trading::shared_cancel()
+    }
+    fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
+        self.trading.bracket_stem(order)
+    }
+
     /// `tradeMinUSDT`, as `trading.rs` refuses a manual order below it.
     fn order_minimum(
         &self,

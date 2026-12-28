@@ -11574,7 +11574,7 @@
     {
       "venue": "bitgetinverse",
       "tape": "sdk-rs/harness/tapes/bitgetinverse-private.jsonl",
-      "tapeSha256": "20bed551d2e369ef2b3e21c9b40f1e4add8c2a0a7c2bf5b36d2c3e04493fa28a",
+      "tapeSha256": "7a97dc30487def6c0f367ddf3560235a72b7b9b787f63c70f4915ded853aa24d",
       "diagnostics": [
         {
           "failures": [

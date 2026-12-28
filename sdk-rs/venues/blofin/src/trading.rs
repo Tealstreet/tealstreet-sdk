@@ -3,6 +3,7 @@
 use super::*;
 mod effects;
 use effects::{EffectRow, EffectWrite};
+use safe_cex_engine::cancel_split::{CancelGroup, rows_by_order, stops_the_rest};
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Row, SatisfiedIntent, Verdict,
     WriteFact, decode_int,
@@ -16,7 +17,9 @@ use safe_cex_engine::request_context::{
     HttpOwnerRetirement, Plan, Preflight, PreflightPolicy, PreflightPurpose, ReconciliationData,
 };
 use safe_cex_engine::setting_holds::SettingKey;
-use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePlan};
+use safe_cex_engine::write_plan::{
+    AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult, WritePlan,
+};
 use safe_cex_engine::{CommandWait, ErrorKind, Outcome, VenueError};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -299,6 +302,16 @@ struct Job {
 }
 #[derive(Default)]
 struct Owed {
+    /// The first row is a leg removal and the second its fallback cancel.
+    leg_fallback: bool,
+    /// The orders a cancel names, in the command's order.
+    named: Vec<String>,
+    /// The order each journal row cancels, by its native ID.
+    cancels: Vec<Option<String>>,
+    /// A replaced order's successors, each with the order the command names for it.
+    successors: Vec<(String, String)>,
+    /// Journal rows of orders BloFin found gone without saying how they ended.
+    gone: Vec<usize>,
     /// Put-backs by client order id, with the held legs whose cancel they follow.
     put_backs: HashMap<String, Vec<String>>,
     /// Held legs whose cancel BloFin acknowledged.
@@ -1082,6 +1095,9 @@ impl Job {
     }
     fn prepare_writes(&mut self) {
         let mut elements = Vec::new();
+        // A leg removed by an amend, whose refusal falls back to cancelling the order.
+        let removes_leg = self.intent == Intent::Cancel
+            && (self.steps.front()).is_some_and(|step| matches!(step.effect, Effect::AmendTpsl));
         for step in self
             .steps
             .iter_mut()
@@ -1105,6 +1121,17 @@ impl Job {
                     _ => Named::Other,
                 };
                 self.owed.rows.push(row);
+                let own = match &step.effect {
+                    Effect::Cancel(targets) => targets.get(offset).map(|target| &target.id),
+                    Effect::AmendTpsl if removes_leg => self.owed.named.first(),
+                    _ => None,
+                };
+                let named = own.map(|id| {
+                    let successor = |(new, _): &&(String, String)| new == id;
+                    let old = self.owed.successors.iter().find(successor);
+                    old.map_or(id, |(_, old)| old).clone()
+                });
+                self.owed.cancels.push(named);
                 elements.push(Element {
                     index: elements.len(),
                     client_order_id: step
@@ -1115,11 +1142,38 @@ impl Job {
                 });
             }
         }
+        self.owed.leg_fallback = removes_leg;
         self.writes = Some(WritePlan::new(elements));
+    }
+
+    /// The journal, a named cancel's rows by the orders the command names.
+    fn rows(&self) -> Option<Vec<ElementOutcome>> {
+        let mut rows = self.writes.as_ref()?.outcomes();
+        // Seen only when the command failed over another order: nothing read how these ended.
+        for row in &mut rows {
+            if self.owed.gone.contains(&row.element.index)
+                && matches!(row.result, ElementResult::Applied { .. })
+            {
+                row.result = ElementResult::Unknown {
+                    error: Box::new(closed_unconfirmed("", GONE_ORDER_TEXT, false)),
+                };
+            }
+        }
+        if self.owed.named.is_empty() {
+            return Some(rows);
+        }
+        let ids = self.owed.cancels.iter().cloned();
+        Some(rows_by_order(&self.owed.named, ids.zip(rows)))
     }
 
     fn settle_write(&mut self, index: Option<usize>, results: Vec<ElementResult>) {
         if let (Some(writes), Some(index)) = (&mut self.writes, index) {
+            // The first row is the named order's: how its fallback cancel ended is its result.
+            if let (true, 1, [own]) = (self.owed.leg_fallback, index, results.as_slice())
+                && !matches!(own, ElementResult::NotSent { .. })
+            {
+                let _ = writes.record(0, own.clone());
+            }
             for (offset, result) in results.into_iter().enumerate() {
                 let recorded = writes.record(index + offset, result);
                 debug_assert!(recorded.is_ok(), "BloFin reporting index missing");
@@ -1155,10 +1209,10 @@ impl Job {
     }
     fn failure(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) -> VenueError {
         self.settle_pending(&error);
-        let mut error = self
-            .writes
-            .as_ref()
-            .map_or(error.clone(), |writes| writes.attach(error));
+        let mut error = error;
+        if let Some(rows) = self.rows() {
+            error.elements = Some(Box::new(ElementOutcomes(rows)));
+        }
         let uncertain = error.outcome == Some(Outcome::Unknown)
             || error.elements.as_ref().is_some_and(|rows| {
                 rows.iter()
@@ -1590,9 +1644,9 @@ impl Blofin {
     ) {
         if let Some(active) = self.trading.active.as_ref()
             && active.job.command == request.command
-            && let Some(writes) = active.job.writes.as_ref()
+            && let Some(rows) = active.job.rows()
         {
-            evidence.write_plan(writes);
+            evidence.write_plan(&WritePlan::from(rows));
         }
     }
 
@@ -2234,6 +2288,27 @@ impl Blofin {
             None => inline_leg_of(store, id).map(str::to_owned),
         };
         entry.filter(|entry| !ids.contains(entry))
+    }
+    /// Which cancels one part can hold: the job batches BloFin's plain, TP/SL and trigger orders
+    /// apart, with its pause between two requests.
+    pub(crate) fn shared_cancel(&self, order: &Order) -> CancelGroup {
+        let native = order.id.split("__").next().unwrap_or(&order.id);
+        let replaced = |(old, ..): &(String, _, _)| old.as_str() == native;
+        let source = self.account.sources.get(&order.id);
+        let inline = source.is_none_or(|s| s.tpsl_id.is_empty());
+        // A leg attached to its entry goes by that entry's cancel, and a replaced order
+        // cancels its successors: calls and results of that order alone.
+        if native != order.id && inline
+            || matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+            || self.trading.restored.iter().any(replaced)
+        {
+            return CancelGroup::ALONE;
+        }
+        CancelGroup {
+            key: 1,
+            max: usize::MAX,
+            one_symbol: false,
+        }
     }
     fn cancel_targets(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Result<Vec<Target>, String> {
         let mut out = Vec::new();
@@ -3459,11 +3534,15 @@ impl Blofin {
                     )?;
                 }
                 Command::CancelOrders { mut ids, .. } => {
+                    job.owed.named.clone_from(&ids);
                     for (old, new, _) in &self.trading.restored {
                         if ids
                             .iter()
                             .any(|id| id.split("__").next() == Some(old.as_str()))
                         {
+                            let added = new.iter().filter(|n| !ids.contains(n));
+                            let added = added.map(|new| (new.clone(), old.clone()));
+                            job.owed.successors.extend(added);
                             ids.extend(
                                 new.iter()
                                     .filter(|n| !ids.contains(n))
@@ -4750,7 +4829,8 @@ impl Blofin {
             let goes_on = active.job.names_cancels
                 && !active.job.found_gone
                 && request.step.is_cancel()
-                && definite_refusal(&error);
+                && definite_refusal(&error)
+                && !stops_the_rest(&error);
             if !goes_on && !(definite_refusal(&error) && active.job.salvage(&error)) {
                 active.job.report.answered(response.status);
                 return self.end(cx, active, current, error);
@@ -5172,6 +5252,8 @@ impl Blofin {
                         // doesn't say how the order ended.
                         let canceled = row.code == "1000" && !says_gone(row.message());
                         found_gone.push((index, canceled));
+                        let row = request.write_index.filter(|_| !canceled);
+                        job.owed.gone.extend(row.map(|first| first + index));
                         let end = canceled.then_some(OrderEnd::Cancelled);
                         self.cancel_found_gone(cx, request.command, target, end);
                     }

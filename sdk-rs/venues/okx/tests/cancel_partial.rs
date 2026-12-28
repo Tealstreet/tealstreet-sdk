@@ -185,7 +185,8 @@ fn an_already_gone_row_in_a_partial_batch_still_cancels_the_algo_orders() {
         .iter()
         .map(|r| r["algoId"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(algo_ids, ["4114011563", "4114014928"]);
+    // The trigger entry comes before the stop (TEAL-1306).
+    assert_eq!(algo_ids, ["4114014928", "4114011563"]);
     let out = answer(&mut e, sent[0], "0", &[], 7.);
     assert!(writes(&out).is_empty());
     let out = read_backs(&mut e, out, 7.);
