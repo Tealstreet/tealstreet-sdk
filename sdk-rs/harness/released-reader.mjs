@@ -10,7 +10,7 @@ const SOURCES = [
   'packages/safe-cex/src', 'packages/safe-cex/package.json',
   'sdk-rs/hosts/wasm/js', 'sdk-rs/hosts/wasm/package.json',
 ];
-const git = (...args) => execFileSync('git', args, { cwd: ROOT, stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 1 << 28 });
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 1 << 28 });
 
 // Capability enums, four bits each, in the record's second word (`Capabilities::write`).
 const ENUM_FIELDS = [
@@ -20,22 +20,35 @@ const ENUM_FIELDS = [
 const OPTION_FIELDS = { accountGreeks: 12, rfq: 16 };
 const CAPABILITIES = 19;
 
+function hasCommit(commit) {
+  try {
+    execFileSync('git', ['cat-file', '-e', `${commit}^{commit}`], { cwd: ROOT, stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Unpacks the reader's sources under `out/`, where only the reader itself resolves to that commit. */
 function sources(commit) {
   if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error(`Not a full SDK commit: ${commit}`);
   const directory = `${OUT}${commit}`;
   if (existsSync(directory)) return directory;
-  try {
-    execFileSync('git', ['cat-file', '-e', `${commit}^{commit}`], { cwd: ROOT, stdio: 'ignore' });
-  } catch {
-    // Only CI's shallow checkout lacks it; a depth would cut a full clone's history.
-    const shallow = git('rev-parse', '--is-shallow-repository').toString().trim() === 'true';
-    git('fetch', '--no-tags', ...(shallow ? ['--depth=1'] : []), 'origin', commit);
-  }
   const partial = `${directory}.${process.pid}`;
-  mkdirSync(`${partial}/node_modules/@tealstreet`, { recursive: true });
+  mkdirSync(partial, { recursive: true });
   try {
-    execFileSync('tar', ['-x', '-C', partial], { input: git('archive', commit, ...SOURCES) });
+    if (hasCommit(commit)) {
+      execFileSync('tar', ['-x', '-C', partial], { input: git(ROOT, 'archive', commit, ...SOURCES) });
+    } else {
+      // CI's shallow checkout: download these files only, without touching the checkout itself.
+      const origin = git(ROOT, 'remote', 'get-url', 'origin').toString().trim();
+      git(partial, 'init', '--quiet');
+      git(partial, 'remote', 'add', 'origin', origin);
+      git(partial, 'sparse-checkout', 'set', '--no-cone', ...SOURCES.map((path) => `/${path}`));
+      git(partial, 'fetch', '--quiet', '--no-tags', '--depth=1', '--filter=blob:none', 'origin', commit);
+      git(partial, 'checkout', '--quiet', 'FETCH_HEAD');
+    }
+    mkdirSync(`${partial}/node_modules/@tealstreet`, { recursive: true });
     symlinkSync('../../sdk-rs/hosts/wasm', `${partial}/node_modules/@tealstreet/safe-cex-wasm`);
     renameSync(partial, directory);
   } finally {
