@@ -55,6 +55,8 @@ pub struct Request {
 struct Skipped {
     ids: Vec<String>,
     unidentified: bool,
+    /// Symbols of position rows on no listed market; "" is any other one skipped.
+    missing: Vec<String>,
 }
 /// WEEX's documented key refusals, on a read answer.
 pub(crate) fn key_refusal(body: &str) -> Option<safe_cex_engine::VenueError> {
@@ -77,9 +79,14 @@ pub(crate) fn key_refusal(body: &str) -> Option<safe_cex_engine::VenueError> {
         Code::Text(text) => text.parse().ok()?,
     };
     matches!(code, 40006 | 40009 | 40012 | 40014 | 40018).then(|| {
-        safe_cex_engine::VenueError::new(format!("WEEX refused the API key: {}", evidence.msg))
-            .kind(safe_cex_engine::ErrorKind::AuthInvalid)
-            .venue_code(code.to_string())
+        safe_cex_engine::VenueError::new(format!(
+            "WEEX refused the API key{}",
+            safe_cex_engine::diagnostic::bracketed(&safe_cex_engine::diagnostic::venue_reason(
+                &evidence.msg
+            ))
+        ))
+        .kind(safe_cex_engine::ErrorKind::AuthInvalid)
+        .venue_code(code.to_string())
     })
 }
 impl Skipped {
@@ -89,6 +96,7 @@ impl Skipped {
     fn extend(&mut self, other: Skipped) {
         self.ids.extend(other.ids);
         self.unidentified |= other.unidentified;
+        self.missing.extend(other.missing);
     }
     fn is_empty(&self) -> bool {
         !self.unidentified && self.ids.is_empty()
@@ -267,6 +275,19 @@ impl State {
                 .is_none_or(|id| !self.tombstones.contains_key(id)))
         .then_some(order)
     }
+}
+/// The symbol of a position row on no listed market, else "".
+fn missing_position(item: &str, store: &Store) -> String {
+    #[derive(Deserialize)]
+    struct Row<'a> {
+        #[serde(borrow)]
+        symbol: crate::wire::Str<'a>,
+    }
+    serde_json::from_str::<Row<'_>>(item)
+        .ok()
+        .filter(|row| store.market(&row.symbol).is_none())
+        .map(|row| row.symbol.into_owned())
+        .unwrap_or_default()
 }
 /// The store ID a malformed row would have produced, when it can be known.
 fn row_identity(kind: Kind, item: &str, account: &State, store: &Store) -> Option<String> {
@@ -614,6 +635,10 @@ impl WeexFutures {
             Kind::Metadata => return false,
         };
         if parsed.is_none() {
+            if matches!(request.kind, Kind::Positions) {
+                let missing = missing_position(item, cx.store);
+                request.skipped.missing.push(missing);
+            }
             // Balance and config rows need no identity: a malformed USDT row
             // fails the read, and a skipped config keeps its previous entry.
             match (
@@ -908,7 +933,7 @@ impl WeexFutures {
                 );
                 cx.store.set_positions(positions);
                 cx.store
-                    .reconcile_positions(skipped.is_empty() && !self.account.failed);
+                    .reconcile_positions_except(!self.account.failed, &skipped.missing);
             }
             if self.account.failed {
                 self.account.failures += 1;
@@ -1263,6 +1288,18 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_key_refusal_shows_the_cleaned_reason() {
+        let body = r#"{"code":"40009","msg":"sign error\nfor https://example.test/x?made=up"}"#;
+        assert_eq!(
+            key_refusal(body).unwrap().message,
+            "WEEX refused the API key (sign error for https://example.test/x?[redacted])"
+        );
+        assert_eq!(
+            key_refusal(r#"{"code":"40009","msg":""}"#).unwrap().message,
+            "WEEX refused the API key"
+        );
+    }
     #[test]
     fn bounded_terminal_memory_keeps_ws_floor_but_accepts_old_authoritative_active_rows() {
         let mut state = State::new();

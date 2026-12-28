@@ -46,7 +46,7 @@ pub(super) struct ModifyTarget {
 }
 /// What a row's status can prove depends on how the order executes.
 #[derive(Clone, Copy)]
-pub(super) struct Shape {
+pub(crate) struct Shape {
     /// Market or IOC limit: it either fills at once or ends with no effect.
     pub immediate: bool,
     /// Stop or take-profit: it waits untriggered as `pending`.
@@ -68,13 +68,22 @@ enum Verdict {
     Refused(String),
 }
 pub enum ProofRead {
-    Orders { token: u64 },
-    Tx { token: u64, id: String },
+    Orders {
+        token: u64,
+    },
+    Tx {
+        token: u64,
+        id: String,
+    },
+    /// A plain cancel's orders (`cancel.rs`).
+    Cancels {
+        token: u64,
+    },
 }
 impl ProofRead {
     fn token(&self) -> u64 {
         match self {
-            Self::Orders { token } | Self::Tx { token, .. } => *token,
+            Self::Orders { token } | Self::Tx { token, .. } | Self::Cancels { token } => *token,
         }
     }
 }
@@ -184,16 +193,19 @@ impl TxTime {
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Amount {
+pub(super) enum Amount {
     Text(String),
     Number(f64),
 }
 impl Amount {
-    fn positive(&self) -> bool {
+    pub(super) fn value(&self) -> f64 {
         match self {
-            Self::Text(text) => text.parse::<f64>().is_ok_and(|n| n > 0.0),
-            Self::Number(n) => *n > 0.0,
+            Self::Text(text) => text.parse().unwrap_or(0.0),
+            Self::Number(n) => *n,
         }
+    }
+    fn positive(&self) -> bool {
+        self.value() > 0.0
     }
 }
 #[derive(Deserialize)]
@@ -275,6 +287,48 @@ fn verdict(row: &OrderRow, shape: Shape) -> Option<Verdict> {
         _ if later_cancel => Some(Verdict::Live),
         _ => None,
     }
+}
+const CHILD_STATUS: &str = "canceled-child";
+/// Whether a [`leg_decision`] refusal only followed the entry's own end.
+pub(crate) fn ended_with_its_entry(refusal: &VenueError) -> bool {
+    refusal.venue_message.as_deref() == Some(CHILD_STATUS)
+}
+/// The venue's decision on one order of a group, its entry included, from the order's row: the
+/// status rules of an ordinary placement of that `shape`. `canceled-child` ends a leg whose entry
+/// was refused.
+pub(crate) fn leg_decision(
+    raw: &serde_json::value::RawValue,
+    shape: Shape,
+) -> Option<Result<(), VenueError>> {
+    #[derive(Deserialize)]
+    struct Nested<'a> {
+        #[serde(default, borrow)]
+        order: Option<&'a serde_json::value::RawValue>,
+    }
+    let nested = serde_json::from_str::<Nested<'_>>(raw.get()).ok()?;
+    let row = serde_json::from_str::<OrderRow>(nested.order.unwrap_or(raw).get()).ok()?;
+    match verdict(&row, shape)? {
+        Verdict::Live if row.status == CHILD_STATUS => Some(Err(refused(CHILD_STATUS))),
+        Verdict::Live => Some(Ok(())),
+        Verdict::Refused(native) => Some(Err(refused(&native))),
+    }
+}
+/// A refused placement in the user's words.
+fn refused(native: &str) -> VenueError {
+    if native == REDUCE_ONLY_STATUS {
+        return VenueError::reduce_only_refused(native);
+    }
+    let message = format!(
+        "Lighter did not place the order: {}",
+        reason_text(native).unwrap_or(native)
+    );
+    if native == POST_ONLY_STATUS {
+        return VenueError::post_only_refused(message, native);
+    }
+    VenueError::new(message)
+        .kind(ErrorKind::Rejected)
+        .outcome(Outcome::Rejected)
+        .venue_message(native.to_owned())
 }
 /// The text fields a failed transaction's `event_info` has been seen to carry.
 #[derive(Deserialize)]
@@ -375,7 +429,7 @@ impl Lighter {
         );
     }
 
-    fn proof_request(
+    pub(super) fn proof_request(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         url: String,
@@ -423,6 +477,15 @@ impl Lighter {
 
     /// The next read follows a short backoff, never past the bound.
     fn proof_schedule(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| job.sweep.is_some())
+        {
+            self.sweep_schedule(cx);
+            return;
+        }
         let Some(proof) = self
             .trading
             .active
@@ -444,6 +507,10 @@ impl Lighter {
         }
         self.trading.proof_timer = None;
         let job = self.trading.active.as_ref();
+        if job.is_some_and(|job| job.sweep.is_some()) {
+            self.sweep_poll(cx);
+            return true;
+        }
         if job
             .and_then(|job| job.proof.as_ref())
             .is_some_and(|p| p.outcome.is_some())
@@ -464,12 +531,17 @@ impl Lighter {
         response: Response<'_>,
     ) {
         let token = read.token();
+        if matches!(read, ProofRead::Cancels { .. }) {
+            self.sweep_response(cx, token, Some(response));
+            return;
+        }
         let Some(proof) = self.proof_mut(token) else {
             return;
         };
         proof.inflight = false;
         let ok = (200..300).contains(&response.status);
         match read {
+            ProofRead::Cancels { .. } => {}
             ProofRead::Orders { .. } => {
                 let reply = serde_json::from_str::<OrdersReply>(response.body)
                     .ok()
@@ -488,6 +560,9 @@ impl Lighter {
                     if !proof.verdicts.contains_key(&id)
                         && let Some(verdict) = verdict(row, shape)
                     {
+                        if matches!(verdict, Verdict::Live) {
+                            cx.order_accepted(&id);
+                        }
                         proof.verdicts.insert(id, verdict);
                     }
                 }
@@ -580,6 +655,10 @@ impl Lighter {
     }
 
     pub(crate) fn proof_failed(&mut self, cx: &mut Cx<'_, Pending>, read: ProofRead) {
+        if let ProofRead::Cancels { token } = read {
+            self.sweep_response(cx, token, None);
+            return;
+        }
         let Some(proof) = self.proof_mut(read.token()) else {
             return;
         };
@@ -683,21 +762,7 @@ impl Lighter {
             }
         } else if refused.len() == ids.len() {
             let (_, native) = &refused[0];
-            let error = if native == REDUCE_ONLY_STATUS {
-                VenueError::reduce_only_refused(native.clone())
-            } else if native == POST_ONLY_STATUS {
-                let reason = reason_text(native).unwrap_or(native);
-                VenueError::post_only_refused(
-                    format!("Lighter did not place the order: {reason}"),
-                    native.clone(),
-                )
-            } else {
-                let reason = reason_text(native).unwrap_or(native);
-                VenueError::new(format!("Lighter did not place the order: {reason}"))
-                    .kind(ErrorKind::Rejected)
-                    .outcome(Outcome::Rejected)
-                    .venue_message(native.clone())
-            };
+            let error = self::refused(native);
             match receipt.map(|r| cx.reject_pending_placement(r, error.clone())) {
                 Some(Ok(())) => Err(error),
                 _ => Err(uncertain("Invalid Lighter placement evidence")),

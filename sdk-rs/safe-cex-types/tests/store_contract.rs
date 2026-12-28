@@ -134,15 +134,34 @@ fn positions_completeness_is_optional_but_cannot_be_null_or_invented() {
 }
 
 #[test]
-fn stale_orders_are_optional_and_absent_from_an_older_source() {
+fn stale_lists_are_optional_and_absent_from_an_older_source() {
     let old = json!({"balance":true,"orders":true,"markets":true,"tickers":true,"positions":true});
     let loaded: StoreDataLoaded = serde_json::from_value(old.clone()).unwrap();
-    assert_eq!(loaded.orders_stale, None);
+    assert_eq!((loaded.orders_stale, loaded.positions_stale), (None, None));
     assert_eq!(serde_json::to_value(&loaded).unwrap(), old);
-    let mut value = old;
+    let mut value = old.clone();
     value["ordersStale"] = json!(true);
-    let loaded: StoreDataLoaded = serde_json::from_value(value.clone()).unwrap();
-    assert_eq!(loaded.orders_stale, Some(true));
-    value["ordersStale"] = Value::Null;
-    assert!(serde_json::from_value::<StoreDataLoaded>(value).is_err());
+    value["positionsStale"] = json!(true);
+    let loaded: StoreDataLoaded = serde_json::from_value(value).unwrap();
+    assert_eq!(
+        (loaded.orders_stale, loaded.positions_stale),
+        (Some(true), Some(true))
+    );
+    for key in ["ordersStale", "positionsStale"] {
+        let mut value = old.clone();
+        value[key] = Value::Null;
+        assert!(serde_json::from_value::<StoreDataLoaded>(value).is_err());
+    }
+}
+
+#[test]
+fn the_symbols_a_position_list_misses_are_optional_and_round_trip() {
+    let old = serde_json::to_value(initial_store_data()).unwrap();
+    assert!(old.get("positionsCompleteExcept").is_none());
+    let store: StoreData = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(store.positions_complete_except, None, "proves nothing");
+    let mut value = old;
+    value["positionsCompleteExcept"] = json!(["NEW-PERP"]);
+    let store: StoreData = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&store).unwrap(), value);
 }

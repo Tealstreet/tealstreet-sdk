@@ -1,6 +1,7 @@
 // Rule 5 (#3726): display pins follow the new copy; outcome and no-send guards remain.
 //! Command contract cases derived from the official exchange endpoint shapes.
 mod support;
+use safe_cex_engine::engine::Query;
 use safe_cex_engine::model::PlaceOrderOpts;
 use safe_cex_engine::{Action, Command, Engine, Event, HttpRequest, Notice, Response};
 use safe_cex_venue_hyperliquid::Hyperliquid;
@@ -349,6 +350,122 @@ fn a_position_stop_is_sent_reduce_only_even_unasked() {
     assert_eq!(b["action"]["orders"][0]["r"], true);
 }
 
+/// A stop for the whole position would also close what the trader adds to it later.
+#[test]
+fn a_stop_scoped_to_its_order_keeps_its_size() {
+    for (scope, grouping, size) in [("position", "positionTpsl", "0"), ("order", "na", "2")] {
+        let (mut e, _) = ready("disabled");
+        e.handle(
+            2000.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts(&format!(
+                    r#"{{"symbol":"BTC-PERP","type":"stop_market","side":"sell","price":80,"amount":2,"reduceOnly":true,"attachedStopScope":"{scope}"}}"#
+                ))],
+            }),
+        );
+        let b = body(&write(&mut e));
+        assert_eq!(b["action"]["grouping"], grouping, "{scope}");
+        assert_eq!(b["action"]["orders"][0]["s"], size, "{scope}");
+        assert_eq!(b["action"]["orders"][0]["r"], true, "{scope}");
+    }
+}
+
+/// A stop never shares an action with another order, whatever its scope, so the entry's
+/// look-up cannot name one sent beside it.
+#[test]
+fn a_stop_asked_for_beside_an_entry_goes_alone_and_is_not_named_as_its_own() {
+    let (mut e, _) = ready("disabled");
+    e.handle(
+        2000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![
+                opts(&format!(
+                    r#"{{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1,"clientOrderId":"{CLOID}"}}"#
+                )),
+                // As large as the position, which only a stop scoped to its order may be here.
+                opts(
+                    r#"{"symbol":"BTC-PERP","type":"stop_market","side":"sell","price":80,"amount":2,"reduceOnly":true,"attachedStopScope":"order","clientOrderId":"0x00000000000000000000000000000002"}"#,
+                ),
+            ],
+        }),
+    );
+    for (oid, size) in [(9, "1"), (10, "2")] {
+        let r = write(&mut e);
+        let action = &body(&r)["action"];
+        assert_eq!(action["orders"].as_array().unwrap().len(), 1, "{action}");
+        assert_eq!(
+            (&action["grouping"], &action["orders"][0]["s"]),
+            (&"na".into(), &size.into())
+        );
+        reply(
+            &mut e,
+            &r,
+            200,
+            &format!(
+                r#"{{"status":"ok","response":{{"type":"order","data":{{"statuses":[{{"resting":{{"oid":{oid}}}}}]}}}}}}"#
+            ),
+        );
+    }
+    let answer = look_up(&mut e);
+    assert_eq!(answer["order"]["id"], "9");
+    assert!(answer.get("attachedStopClientId").is_none(), "{answer}");
+}
+
+/// What a look-up of `CLOID` answers.
+fn look_up(e: &mut Engine<Hyperliquid>) -> Value {
+    e.handle(
+        2100.0,
+        Event::Command(Command::Query {
+            command: 2,
+            query: Query::OrderByClientId {
+                symbol: "BTC-PERP".into(),
+                client_order_id: CLOID.into(),
+            },
+        }),
+    );
+    prepared_now(e)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandDone {
+                command: 2, result, ..
+            }) => Some(serde_json::from_str::<Value>(&result).unwrap()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// The open orders may never list the stop, so the entry's look-up says what to look for.
+#[test]
+fn a_look_up_names_the_stop_sent_with_an_entry_until_a_list_does() {
+    let (mut e, _) = ready("disabled");
+    e.handle(
+        2000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts(&format!(
+                r#"{{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1,"stopLoss":80,"takeProfit":120,"clientOrderId":"{CLOID}"}}"#
+            ))],
+        }),
+    );
+    let r = write(&mut e);
+    let b = body(&r);
+    reply(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":9}},"waitingForFill","waitingForFill"]}}}"#,
+    );
+    let answer = look_up(&mut e);
+    assert_eq!(answer["order"]["id"], "9");
+    assert_eq!(b["action"]["orders"][1]["t"]["trigger"]["tpsl"], "sl");
+    assert_eq!(
+        answer["attachedStopClientId"],
+        b["action"]["orders"][1]["c"]
+    );
+}
+
 #[test]
 fn full_position_stop_without_oid_is_an_accepted_setting() {
     let (mut e, _) = ready("disabled");
@@ -568,9 +685,10 @@ fn queued_leverage_uses_margin_mode_from_preceding_command() {
 }
 // TEAL-950: the (50, approved 30) row used to place without a builder; every
 // configured pair now rides the order and Hyperliquid enforces the approved rate.
+// An explicit 0 is a rate too, never the 1 bp default (TEAL-927).
 #[test]
 fn configured_builder_pair_rides_every_order_whatever_the_approved_rate() {
-    for fee in [30, 50] {
+    for fee in [0, 30, 50] {
         let (mut e, _) = ready_custom(
             "disabled",
             false,
@@ -998,11 +1116,11 @@ fn queued_amend_reserves_source_and_rechecks_terminal_order_before_cancel() {
         open_order(&mut e, socket, 1900.0);
         e.handle(
             2000.0,
-            Event::Command(Command::SetLeverage {
+            Event::Command(Command::PlaceOrders {
                 command: 1,
-                symbol: "ETH-PERP".into(),
-                leverage: 5.0,
-                side: None,
+                orders: vec![opts(
+                    r#"{"symbol":"ETH-PERP","type":"limit","side":"buy","price":190,"amount":1}"#,
+                )],
             }),
         );
         let earlier = write(&mut e);
@@ -1041,7 +1159,7 @@ fn queued_amend_reserves_source_and_rechecks_terminal_order_before_cancel() {
             &mut e,
             &earlier,
             2004.0,
-            r#"{"status":"ok","response":{"type":"default"}}"#,
+            r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":77}}]}}}"#,
         );
         let actions = fire_timers(&mut e);
         if terminal_before_cancel {
@@ -1349,6 +1467,24 @@ fn terminal_cancel_miss_allows_amend_and_regular_cancel_as_ts() {
                 })
                 .collect();
             assert_eq!(writes.len(), usize::from(amend));
+            if !amend {
+                // The order's own final status proves the cancel (TEAL-1262).
+                assert!(!actions.iter().any(|a| matches!(
+                    a,
+                    Action::Notice(
+                        Notice::CommandDone { command: 1, .. }
+                            | Notice::CommandFailed { command: 1, .. }
+                    )
+                )));
+                let read = cancel_after_fill::status_read(&actions).expect("its final status");
+                support::answer_final(&mut e, &read, "canceled", 1., 1.);
+                actions = fire_timers(&mut e);
+                assert!(
+                    !actions
+                        .iter()
+                        .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
+                );
+            }
             if let Some(replacement) = writes.first() {
                 let body: serde_json::Value =
                     serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
@@ -1860,11 +1996,11 @@ fn schedule_control_shares_ordinary_write_queue_and_nonce_without_settings_mutat
     let (mut e, _) = ready("disabled");
     e.handle(
         2000.0,
-        Event::Command(Command::SetLeverage {
+        Event::Command(Command::PlaceOrders {
             command: 71,
-            symbol: "BTC-PERP".into(),
-            leverage: 5.0,
-            side: None,
+            orders: vec![opts(
+                r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+            )],
         }),
     );
     let first = write(&mut e);
@@ -1882,7 +2018,7 @@ fn schedule_control_shares_ordinary_write_queue_and_nonce_without_settings_mutat
         &mut e,
         &first,
         200,
-        r#"{"status":"ok","response":{"type":"default"}}"#,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":77}}]}}}"#,
     );
     let control = write(&mut e);
     let control_body = body(&control);
@@ -2313,5 +2449,7 @@ fn a_rowless_perp_id_an_algo_names_is_cancelled_on_its_asset() {
         serde_json::json!({"a":0,"o":77})
     );
 }
+#[path = "trading/cancel_after_fill.rs"]
+mod cancel_after_fill;
 #[path = "trading/lost_row_cancel.rs"]
 mod lost_row_cancel;

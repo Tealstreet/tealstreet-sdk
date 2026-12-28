@@ -282,7 +282,9 @@ fn a_split_entry_and_a_plain_order_stay_unlinked() {
 fn a_caller_id_in_the_link_namespace_is_refused_before_any_write() {
     // Claude FINDINGS on e50fa2d5: padding must not slip a link past the refusal.
     for id in [
-        "tslkmine".to_owned(),
+        STEM.to_owned(),
+        format!("{STEM}e"),
+        format!("{STEM}mine"),
         format!(" {STEM}eb"),
         format!("{STEM}eb\t"),
     ] {
@@ -293,6 +295,53 @@ fn a_caller_id_in_the_link_namespace_is_refused_before_any_write() {
         }]);
         assert!(h.requests.is_empty(), "{id:?}");
         assert!(h.done[0].is_err(), "{id:?}");
+    }
+}
+
+/// TEAL-1272: `ts` and 21 random characters start with `tslk` once in 961 mints.
+const PLAIN_TSLK: &str = "tslk7n0qv5x2m9d4c8w1zkb";
+
+#[test]
+fn a_plain_caller_id_that_only_starts_like_a_link_is_sent_verbatim() {
+    let almost = format!("{}g", &STEM[..35]);
+    for id in [
+        PLAIN_TSLK,
+        "tslk",
+        "tslkmine",
+        "tslk0123456789abcdef",
+        &almost,
+    ] {
+        let mut h = Harness::new(None);
+        h.place(vec![PlaceOrderOpts {
+            client_order_id: Some(id.into()),
+            ..opts()
+        }]);
+        assert_eq!(h.requests.len(), 1, "{id}: {:?}", h.done);
+        assert!(
+            h.body().contains(&format!("\"clientOrderId\":\"{id}\"")),
+            "{id}: {}",
+            h.body()
+        );
+    }
+}
+
+#[test]
+fn a_plain_id_that_only_starts_like_a_link_cancels_without_a_leg_warning() {
+    for (store, reply) in [
+        (None, PLAIN_TSLK),
+        (Some(PLAIN_TSLK.to_owned()), ""),
+        (Some(PLAIN_TSLK.to_owned()), PLAIN_TSLK),
+    ] {
+        let mut h = harness(vec![Order {
+            client_order_id: store.clone(),
+            ..order()
+        }]);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&order_reply(
+            &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), reply),
+        ));
+        assert!(h.requests.is_empty(), "{store:?} {reply:?}");
+        assert!(h.done[0].is_ok(), "{store:?} {reply:?}: {:?}", h.done);
     }
 }
 
@@ -372,7 +421,7 @@ fn an_entry_already_gone_is_read_back_before_its_legs() {
         &entry_row("FILLED", "1.0000", SETTLED).replace("eb\"", "es\""),
     ));
     assert!(h.requests.is_empty());
-    assert!(h.done[0].is_ok(), "{:?}", h.done);
+    assert!(failure(&h).contains("already filled"), "{}", failure(&h));
 }
 
 #[test]
@@ -2366,11 +2415,13 @@ fn independent_cleanup_survives_a_503_leg_cancel() {
 
 /// TEAL-501: the account scope a host seals restart state for.
 const SCOPE: &str = "bingx:account-a";
+use safe_cex_engine::restart_state::Refusal;
 
 fn restart_links(record: &[u8]) -> serde_json::Value {
     let payload = safe_cex_engine::restart_state::open(SCOPE, record).expect("own scope");
-    assert_eq!(payload[0], 1, "restart record version");
-    serde_json::from_slice(&payload[1..]).unwrap()
+    assert_eq!(payload[0], 2, "restart record version");
+    let record: serde_json::Value = serde_json::from_slice(&payload[1..]).unwrap();
+    record["links"].clone()
 }
 /// A fresh engine, as after a sleep-wake or reload, holding the bracket's entry
 /// with its client ID (BingX keeps it on LIMIT) and no links of its own.
@@ -2410,7 +2461,7 @@ fn a_bracket_placed_before_an_engine_restart_cascades_after_it() {
     assert_open_orders_read(&control);
 
     let mut h = restarted(&stem);
-    assert!(h.engine.restore_restart_state(SCOPE, &record));
+    assert_eq!(h.engine.restore_restart_state(SCOPE, &record), Ok(()));
     cancel_restarted_entry(&mut h, &stem);
     for (mark, id) in [('s', 701), ('t', 702)] {
         assert_eq!(h.requests[0].method, safe_cex_engine::Method::Get);
@@ -2428,7 +2479,10 @@ fn a_bracket_placed_before_an_engine_restart_cascades_after_it() {
 
     // The restored engine exports the links again, so a second restart keeps them.
     let again = h.engine.export_restart_state(SCOPE).unwrap();
-    assert!(restarted(&stem).engine.restore_restart_state(SCOPE, &again));
+    let mut third = restarted(&stem);
+    assert_eq!(third.engine.restart_link_count(), Some(0));
+    assert_eq!(third.engine.restore_restart_state(SCOPE, &again), Ok(()));
+    assert_eq!(third.engine.restart_link_count(), Some(2));
 }
 
 /// A record from another account is refused before any link is read: the
@@ -2439,8 +2493,13 @@ fn restart_links_never_cross_accounts() {
     let record = placed.h.engine.export_restart_state(SCOPE).unwrap();
     let stem = placed.stem.clone();
     let mut h = restarted(&stem);
-    assert!(!h.engine.restore_restart_state("bingx:account-b", &record));
-    assert!(!h.engine.restore_restart_state("", &record));
+    for scope in ["bingx:account-b", ""] {
+        assert_eq!(
+            h.engine.restore_restart_state(scope, &record),
+            Err(Refusal::Account)
+        );
+    }
+    assert_eq!(h.engine.restart_link_count(), Some(0));
     cancel_restarted_entry(&mut h, &stem);
     assert_open_orders_read(&h);
     assert!(
@@ -2460,7 +2519,7 @@ fn a_corrupt_or_old_restart_record_fails_closed() {
     let stem = placed.stem.clone();
     let payload = safe_cex_engine::restart_state::open(SCOPE, &record).unwrap();
     let mut other_version = payload.to_vec();
-    other_version[0] = 2;
+    other_version[0] = 3;
     let mut bad_json = payload.to_vec();
     bad_json.truncate(payload.len() - 1);
     let too_many: Vec<_> = (0..769)
@@ -2482,67 +2541,242 @@ fn a_corrupt_or_old_restart_record_fails_closed() {
             .unwrap(),
         )
         .collect::<Vec<_>>();
-    for (label, bytes) in [
-        ("other version", other_version),
-        ("truncated json", bad_json),
-        ("over the bound", oversized),
-        ("invalid link", invalid_client),
-        ("empty", Vec::new()),
+    for (refusal, bytes) in [
+        (Refusal::Version, other_version),
+        (Refusal::Malformed, bad_json),
+        (Refusal::TooLarge, oversized),
+        (Refusal::Malformed, invalid_client),
+        (Refusal::Malformed, Vec::new()),
     ] {
         let sealed = safe_cex_engine::restart_state::seal(SCOPE, &bytes).unwrap();
         let mut h = restarted(&stem);
-        assert!(!h.engine.restore_restart_state(SCOPE, &sealed), "{label}");
+        assert_eq!(h.engine.restore_restart_state(SCOPE, &sealed), Err(refusal));
         cancel_restarted_entry(&mut h, &stem);
         assert_open_orders_read(&h);
     }
     let mut h = restarted(&stem);
-    assert!(
-        !h.engine
-            .restore_restart_state(SCOPE, &record[..record.len() - 1])
+    assert_eq!(
+        h.engine
+            .restore_restart_state(SCOPE, &record[..record.len() - 1]),
+        Err(Refusal::Malformed)
     );
 }
 
-/// The stored map stays bounded: once the reconciled store shows an entry this
-/// engine saw open has closed, its whole bracket leaves the record. A link
-/// restored for an entry already gone is never followed: only an open entry's
-/// cancel cascades.
+/// The bracket's rows as the source lists them, each with its own status.
+fn bracket_rows(stem: &str, statuses: [OrderStatus; 3]) -> Vec<Order> {
+    let [entry, stop, target] = statuses;
+    let leg = |id: &str, kind, status| Order {
+        id: id.into(),
+        client_order_id: None,
+        kind,
+        status,
+        side: OrderSide::Sell,
+        reduce_only: true,
+        ..order()
+    };
+    vec![
+        Order {
+            client_order_id: Some(format!("{stem}eb")),
+            status: entry,
+            ..order()
+        },
+        leg("701", OrderType::StopLoss, stop),
+        leg("702", OrderType::TakeProfit, target),
+    ]
+}
+fn placed_count(h: &mut Harness) -> usize {
+    let record = h.engine.export_restart_state(SCOPE).unwrap();
+    restart_links(&record)["placed"].as_array().unwrap().len()
+}
+/// A source frame carrying the store's orders beside a complete order read sent at `sent`.
+fn orders_read(h: &mut Harness, now: f64, sent: f64) {
+    h.now = now;
+    h.engine.handle(
+        now,
+        Event::WsMessage {
+            socket: SocketId(0),
+            text: &format!("orders-read:{sent}"),
+        },
+    );
+    h.collect();
+}
+
+/// A bracket leaves the shared record only when its entry and both its legs are
+/// known filled or cancelled: a closed entry's legs may still be open.
 #[test]
-fn a_closed_entry_leaves_the_restart_record_with_its_legs() {
+fn a_bracket_leaves_the_record_only_when_its_entry_and_legs_are_closed() {
+    use OrderStatus::{Canceled, Canceling, Closed, Creating, Open, Updating};
     let mut placed = Placed::new('b');
-    let open = restart_links(&placed.h.engine.export_restart_state(SCOPE).unwrap());
-    assert_eq!(open["placed"].as_array().unwrap().len(), 3, "{open}");
-    assert_eq!(open["incomplete"], false);
-    assert_eq!(open["pending_incomplete"], false);
-
-    // Omitted from a snapshot, mid-cancel or mid-amend is not closed.
-    let row = placed.h.engine.store().order(ENTRY).unwrap().clone();
-    for status in [
-        OrderStatus::Canceling,
-        OrderStatus::Updating,
-        OrderStatus::Creating,
+    let stem = placed.stem.clone();
+    for statuses in [
+        [Open, Open, Open],
+        [Closed, Open, Open],
+        [Closed, Closed, Open],
+        [Closed, Canceling, Canceled],
+        [Closed, Updating, Canceled],
+        [Creating, Canceled, Canceled],
+        [Open, Canceled, Canceled],
     ] {
-        placed.h.engine.store_mut().set_orders(vec![Order {
-            status,
-            ..row.clone()
-        }]);
-        let kept = restart_links(&placed.h.engine.export_restart_state(SCOPE).unwrap());
-        assert_eq!(
-            kept["placed"].as_array().unwrap().len(),
-            3,
-            "{status:?}: {kept}"
-        );
+        placed
+            .h
+            .engine
+            .store_mut()
+            .set_orders(bracket_rows(&stem, statuses));
+        assert_eq!(placed_count(&mut placed.h), 3, "{statuses:?}");
     }
-    placed.h.engine.store_mut().set_orders(vec![]);
-    let omitted = restart_links(&placed.h.engine.export_restart_state(SCOPE).unwrap());
-    assert_eq!(omitted["placed"].as_array().unwrap().len(), 3, "{omitted}");
+    placed
+        .h
+        .engine
+        .store_mut()
+        .set_orders(bracket_rows(&stem, [Closed, Closed, Canceled]));
+    assert_eq!(placed_count(&mut placed.h), 0);
+}
 
-    placed.h.engine.store_mut().set_orders(vec![Order {
-        status: OrderStatus::Canceled,
-        ..row
+/// Missing from the order list is closed only when BingX listed the whole
+/// account after this engine last knew the order, with no stream gap since.
+#[test]
+fn an_order_missing_from_the_list_is_closed_only_by_a_later_complete_read() {
+    let mut placed = Placed::new('b');
+    placed.h.engine.store_mut().set_orders(vec![]);
+    assert_eq!(placed_count(&mut placed.h), 3, "no read says so");
+    let known = placed.h.now;
+    // However long ago, a read sent before the bracket was known proves nothing,
+    // though the store's clock still stands where the placement was sent.
+    orders_read(&mut placed.h, known + 1e9, known - 1.);
+    assert_eq!(placed_count(&mut placed.h), 3);
+    // Its legs are still listed.
+    let stem = placed.stem.clone();
+    let rows = bracket_rows(&stem, [OrderStatus::Open; 3]);
+    placed.h.engine.store_mut().set_orders(rows[1..].to_vec());
+    orders_read(&mut placed.h, known + 2e9, known + 2e9 - 1.);
+    assert_eq!(placed_count(&mut placed.h), 3);
+    placed.h.engine.store_mut().set_orders(vec![]);
+    orders_read(&mut placed.h, known + 3e9, known + 2e9 + 1.);
+    assert_eq!(placed_count(&mut placed.h), 0);
+}
+
+/// Links restored for orders that closed while no engine ran: this one never saw
+/// them listed, and the next complete read after it started proves them closed.
+#[test]
+fn restored_links_of_orders_closed_before_this_engine_leave_the_record() {
+    let mut placed = Placed::new('b');
+    let record = placed.h.engine.export_restart_state(SCOPE).unwrap();
+    let mut h = Harness::new(None);
+    h.engine.store_mut().set_orders(vec![]);
+    assert_eq!(h.engine.restore_restart_state(SCOPE, &record), Ok(()));
+    // The start's own read may have been sent before the links were known.
+    let started = h.now;
+    orders_read(&mut h, started + 100., started);
+    assert_eq!(placed_count(&mut h), 3);
+    orders_read(&mut h, started + 300., started + 200.);
+    assert_eq!(placed_count(&mut h), 0);
+}
+
+/// A second bracket, as another tab of the same account would write it.
+fn other_bracket() -> Harness {
+    let other = Placed::new('b');
+    let stem = format!("tslk{:0>32}", "b0b");
+    let mut source = other.h;
+    let record = source.engine.export_restart_state(SCOPE).unwrap();
+    let payload = safe_cex_engine::restart_state::open(SCOPE, &record).unwrap();
+    let text = String::from_utf8(payload[1..].to_vec())
+        .unwrap()
+        .replace(&format!("\"{ENTRY}\""), "\"800\"")
+        .replace("\"701\"", "\"801\"")
+        .replace("\"702\"", "\"802\"")
+        .replace(&other.stem, &stem);
+    let mut bytes = vec![2];
+    bytes.extend_from_slice(text.as_bytes());
+    let sealed = safe_cex_engine::restart_state::seal(SCOPE, &bytes).unwrap();
+    let mut h = Harness::new(None);
+    assert_eq!(h.engine.restore_restart_state(SCOPE, &sealed), Ok(()));
+    h
+}
+
+/// Two tabs merge per bracket, and then write the same bytes, so neither
+/// rewrites the other's record.
+#[test]
+fn two_tabs_keep_each_others_brackets_and_agree() {
+    let mut a = Placed::new('b');
+    let mut b = other_bracket();
+    let from_a = a.h.engine.export_restart_state(SCOPE).unwrap();
+    assert_eq!(b.engine.restore_restart_state(SCOPE, &from_a), Ok(()));
+    let merged = b.engine.export_restart_state(SCOPE).unwrap();
+    assert_eq!(placed_count(&mut b), 6);
+    assert_eq!(a.h.engine.restore_restart_state(SCOPE, &merged), Ok(()));
+    assert_eq!(a.h.engine.export_restart_state(SCOPE).unwrap(), merged);
+    assert_eq!(b.engine.export_restart_state(SCOPE).unwrap(), merged);
+}
+
+/// A tab that never saw a bracket close cannot bring it back when it writes later.
+#[test]
+fn a_removed_bracket_stays_removed_when_an_old_tab_writes_later() {
+    let mut a = Placed::new('b');
+    let stem = a.stem.clone();
+    let shared = a.h.engine.export_restart_state(SCOPE).unwrap();
+    let mut old = other_bracket();
+    assert_eq!(old.engine.restore_restart_state(SCOPE, &shared), Ok(()));
+    assert_eq!(placed_count(&mut old), 6);
+    a.h.engine.store_mut().set_orders(bracket_rows(
+        &stem,
+        [
+            OrderStatus::Closed,
+            OrderStatus::Closed,
+            OrderStatus::Canceled,
+        ],
+    ));
+    let removed = a.h.engine.export_restart_state(SCOPE).unwrap();
+    // The old tab merges what is stored before it writes.
+    assert_eq!(old.engine.restore_restart_state(SCOPE, &removed), Ok(()));
+    let late = old.engine.export_restart_state(SCOPE).unwrap();
+    let kept = restart_links(&late).to_string();
+    assert!(kept.contains("801") && !kept.contains("701"), "{kept}");
+    // And one that writes without merging is undone by the next to merge.
+    assert_eq!(a.h.engine.restore_restart_state(SCOPE, &shared), Ok(()));
+    assert_eq!(placed_count(&mut a.h), 0);
+}
+
+/// A leg that was still being placed when another tab read the record settles
+/// for both once its order ID is known: a stale copy never fences it again.
+#[test]
+fn a_leg_that_settles_is_not_made_pending_again_by_another_tab() {
+    let mut a = Harness::new(None);
+    a.place(vec![PlaceOrderOpts {
+        stop_loss: Some(90.0),
+        ..opts()
     }]);
-    let closed = restart_links(&placed.h.engine.export_restart_state(SCOPE).unwrap());
-    assert_eq!(closed["placed"], serde_json::json!([]), "{closed}");
-    assert_eq!(closed["pending"], serde_json::json!([]), "{closed}");
+    a.reply(&format!(r#"{{"code":0,"data":{{"orderId":{ENTRY}}}}}"#));
+    let mid = a.engine.export_restart_state(SCOPE).unwrap();
+    let pending = |record: &[u8]| restart_links(record)["pending"].as_array().unwrap().len();
+    assert_eq!(pending(&mid), 1);
+    let mut b = other_bracket();
+    assert_eq!(b.engine.restore_restart_state(SCOPE, &mid), Ok(()));
+    let from_b = b.engine.export_restart_state(SCOPE).unwrap();
+    assert_eq!(pending(&from_b), 1);
+
+    a.reply(r#"{"code":0,"data":{"orderId":701}}"#);
+    assert!(a.done[0].is_ok(), "{:?}", a.done);
+    assert_eq!(pending(&a.engine.export_restart_state(SCOPE).unwrap()), 0);
+    assert_eq!(a.engine.restore_restart_state(SCOPE, &from_b), Ok(()));
+    let settled = a.engine.export_restart_state(SCOPE).unwrap();
+    assert_eq!(pending(&settled), 0);
+    assert_eq!(b.engine.restore_restart_state(SCOPE, &settled), Ok(()));
+    assert_eq!(b.engine.export_restart_state(SCOPE).unwrap(), settled);
+}
+
+/// The record one tab kept for itself, from before tabs shared one.
+#[test]
+fn a_tabs_own_earlier_record_is_taken_in() {
+    let mut placed = Placed::new('b');
+    let links = restart_links(&placed.h.engine.export_restart_state(SCOPE).unwrap());
+    let mut payload = vec![1];
+    payload.extend(serde_json::to_vec(&links).unwrap());
+    let earlier = safe_cex_engine::restart_state::seal(SCOPE, &payload).unwrap();
+    let mut h = restarted(&placed.stem);
+    assert_eq!(h.engine.restore_restart_state(SCOPE, &earlier), Ok(()));
+    assert_eq!(h.engine.restart_link_count(), Some(2));
+    assert_eq!(h.engine.restart_links_dropped(), Some(0));
+    assert_eq!(placed_count(&mut h), 3);
 }
 
 /// A restored link is still only a pointer: a leg BingX reports cancelled since
@@ -2553,7 +2787,7 @@ fn a_stale_restored_leg_is_never_deleted() {
     let record = placed.h.engine.export_restart_state(SCOPE).unwrap();
     let stem = placed.stem.clone();
     let mut h = restarted(&stem);
-    assert!(h.engine.restore_restart_state(SCOPE, &record));
+    assert_eq!(h.engine.restore_restart_state(SCOPE, &record), Ok(()));
     cancel_restarted_entry(&mut h, &stem);
     while let Some(request) = h.requests.first() {
         assert_ne!(
@@ -2590,19 +2824,19 @@ fn a_session_that_lost_pending_evidence_keeps_no_restart_links() {
     let forged = safe_cex_engine::restart_state::seal(SCOPE, &payload).unwrap();
     let stem = placed.stem.clone();
     let mut h = restarted(&stem);
-    assert!(!h.engine.restore_restart_state(SCOPE, &forged));
+    assert_eq!(
+        h.engine.restore_restart_state(SCOPE, &forged),
+        Err(Refusal::LostEvidence)
+    );
     cancel_restarted_entry(&mut h, &stem);
     assert_open_orders_read(&h);
 
     // The same holds for a live session: importing overflowed state fences it,
-    // and its export then carries nothing.
+    // and it writes nothing over what the account's other engines keep.
     import_link_change(&mut placed.h, |links| {
         links["pending_incomplete"] = true.into()
     });
-    let empty = restart_links(&placed.h.engine.export_restart_state(SCOPE).unwrap());
-    assert_eq!(empty["placed"], serde_json::json!([]), "{empty}");
-    assert_eq!(empty["pending"], serde_json::json!([]), "{empty}");
-    assert_eq!(empty["pending_incomplete"], false, "{empty}");
+    assert_eq!(placed.h.engine.export_restart_state(SCOPE), None);
 }
 
 /// An entry this engine has not yet seen open (its row not in the store yet) is
@@ -2643,7 +2877,7 @@ fn a_pending_leg_survives_a_restart_and_is_named() {
     assert!(control.done[0].is_ok(), "{:?}", control.done);
 
     let mut h = restarted(stem);
-    assert!(h.engine.restore_restart_state(SCOPE, &record));
+    assert_eq!(h.engine.restore_restart_state(SCOPE, &record), Ok(()));
     cancel_restarted_entry(&mut h, stem);
     // The unsent take-profit has no ID, so the symbol is read; the pending
     // stop-loss still keeps the warning when that read finds nothing.

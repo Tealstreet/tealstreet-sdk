@@ -148,6 +148,17 @@ impl Journal {
         }
     }
 
+    /// One row of the last write, settled otherwise once its order was read again.
+    pub(super) fn revise_last(&mut self, row: usize, result: ElementResult) {
+        if let Some(write) = self
+            .next
+            .checked_sub(1)
+            .and_then(|i| self.writes.get_mut(i))
+        {
+            let _ = write.record(row, result);
+        }
+    }
+
     pub(super) fn settle(&mut self, results: Vec<ElementResult>) {
         self.record(results);
         self.pending = None;

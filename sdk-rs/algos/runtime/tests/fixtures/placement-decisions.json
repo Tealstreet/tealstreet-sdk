@@ -1,0 +1,92 @@
+[
+  {
+    "name": "an order whose first update is already partly filled and still open",
+    "orders": [{ "type": "limit" }],
+    "ids": ["a"],
+    "heard": [{ "fill": "a" }],
+    "endsWait": true,
+    "live": ["a"],
+    "refused": [],
+    "undecided": []
+  },
+  {
+    "name": "an order whose first update is already completely filled",
+    "orders": [{ "type": "limit" }],
+    "ids": ["a"],
+    "heard": [{ "fill": "a" }, { "accepted": "a" }],
+    "endsWait": true,
+    "live": ["a"],
+    "refused": [],
+    "undecided": []
+  },
+  {
+    "name": "a fill on an entry decides the entry, not its stop",
+    "orders": [{ "type": "market", "stopLoss": 90 }],
+    "ids": ["a", "s"],
+    "heard": [{ "fill": "a" }],
+    "endsWait": false,
+    "live": ["a"],
+    "refused": [],
+    "undecided": ["s"]
+  },
+  {
+    "name": "a fill on an entry's stop does not end the wait",
+    "orders": [{ "type": "market", "stopLoss": 90 }],
+    "ids": ["a", "s"],
+    "heard": [{ "accepted": "a" }, { "fill": "s" }],
+    "endsWait": false,
+    "live": ["a", "s"],
+    "refused": [],
+    "undecided": []
+  },
+  {
+    "name": "an entry's stop refused after part of it filled is refused",
+    "orders": [{ "type": "market", "stopLoss": 90 }],
+    "ids": ["a", "s"],
+    "heard": [{ "accepted": "a" }, { "fill": "s" }, { "refused": "s", "orderType": "stop_market", "filled": 0.4 }],
+    "endsWait": true,
+    "live": ["a"],
+    "refused": ["s"],
+    "undecided": []
+  },
+  {
+    "name": "a fill on a stop sent alone does not end the wait",
+    "orders": [{ "type": "stop_market" }],
+    "ids": ["s"],
+    "heard": [{ "fill": "s" }],
+    "endsWait": false,
+    "live": ["s"],
+    "refused": [],
+    "undecided": []
+  },
+  {
+    "name": "in a batch only the ordinary order's fill decides",
+    "orders": [{ "type": "limit" }, { "type": "take_profit_market" }],
+    "ids": ["a", "t"],
+    "heard": [{ "fill": "a" }, { "fill": "t" }],
+    "endsWait": false,
+    "live": ["a", "t"],
+    "refused": [],
+    "undecided": []
+  },
+  {
+    "name": "an order that filled in part and was then refused took effect",
+    "orders": [{ "type": "limit" }],
+    "ids": ["a"],
+    "heard": [{ "fill": "a" }, { "refused": "a", "orderType": "limit" }],
+    "endsWait": true,
+    "live": ["a"],
+    "refused": [],
+    "undecided": []
+  },
+  {
+    "name": "another order's fill decides nothing here",
+    "orders": [{ "type": "limit" }],
+    "ids": ["a"],
+    "heard": [{ "fill": "other" }],
+    "endsWait": false,
+    "live": [],
+    "refused": [],
+    "undecided": ["a"]
+  }
+]

@@ -135,8 +135,9 @@ describe('createCoreAdapter', () => {
       });
   });
 
-  it('keeps the raw size on a reduce-only market order that rounds to zero', async () => {
-    const { host, placeOrder } = fakeHost();
+  it('keeps the raw size of a reduce-only market order that closes a whole leftover under one lot', async () => {
+    const store = { markets: [market()], tickers: [], positions: [position({ contracts: 0.04 })], orders: [] };
+    const { host, placeOrder } = fakeHost({ getStore: () => store as never });
     await createCoreAdapter(host).placeOrder(
       { symbol: 'BTCUSDT', side: 'sell', type: OrderType.Market, amount: 0.04, reduceOnly: true } as never,
       'main',
@@ -165,6 +166,24 @@ describe('createCoreAdapter', () => {
     expect(writes).toHaveLength(1);
     expect(writes[0]).toMatchObject({ method: 'placeOrder', ok: false });
     expect(writes[0].error).toMatch(/unknown market/);
+  });
+
+  it('says the markets have not loaded, not that the market is unknown, while the list is empty (TEAL-1250)', async () => {
+    const { host, placeOrder } = fakeHost();
+    const store = host.getStore('main');
+    const loading = {
+      ...host,
+      findMarket: undefined,
+      readMarkets: undefined,
+      getStore: () => ({ ...store, markets: [] }),
+    };
+    await expect(
+      createCoreAdapter(loading as never).placeOrder(
+        { symbol: 'BTCUSDT', side: 'buy', type: OrderType.Market, amount: 1 } as never,
+        'main',
+      ),
+    ).rejects.toThrow('Markets have not loaded yet, so an order on BTCUSDT cannot be checked; try again in a moment');
+    expect(placeOrder).not.toHaveBeenCalled();
   });
 
   describe('partial batch failures', () => {
@@ -473,9 +492,9 @@ describe('createCoreAdapter', () => {
     });
 
     it('still sums to itself when named, or when it is the only account on', () => {
-      expect(createCoreAdapter(withAccounts([REAL, DEMO]).host).getCombinedBalance({ accounts: ['Practice'] })).toMatchObject(
-        { totalEquity: 10_000 },
-      );
+      expect(
+        createCoreAdapter(withAccounts([REAL, DEMO]).host).getCombinedBalance({ accounts: ['Practice'] }),
+      ).toMatchObject({ totalEquity: 10_000 });
       const { host } = withAccounts([{ ...REAL, active: false }, DEMO], ['Practice']);
       expect(createCoreAdapter(host).getCombinedBalance({})).toMatchObject({ totalEquity: 10_000 });
     });
@@ -717,7 +736,8 @@ describe('createCoreAdapter', () => {
       async (type, amount) => {
         for (const hosted of [false, true]) {
           const { done, sent } = await resize(type, amount, hosted);
-          await expect(done).rejects.toThrow(`order size ${amount} rounds to `);
+          const why = Number.isFinite(amount) && amount > 0 ? 'below the venue lot step' : 'is not a valid size';
+          await expect(done).rejects.toThrow(why);
           expect(sent).not.toHaveBeenCalled();
         }
       },
@@ -1012,6 +1032,41 @@ describe('position close hook and id-targeted close', () => {
     finish!(['accepted']);
     await expect(result).resolves.toEqual({ orderIds: ['accepted'] });
     expect(f.writes.at(-1)).toMatchObject({ ok: true, orderIds: ['accepted'] });
+  });
+
+  it.each([
+    ['notSent', 'rejected'],
+    ['rejected', 'rejected'],
+    ['unknown', 'unknown'],
+  ])('a later leg that failed as %s never denies the close already sent', async (own, outcome) => {
+    const f = fakeHost({ getStore: book as never });
+    const failure = Object.assign(new Error('no'), { venueCode: '110', outcome: own });
+    f.placeOrder.mockResolvedValueOnce(['accepted']).mockRejectedValueOnce(failure);
+    const error = await createCoreAdapter(f.host)
+      .closePosition({ symbol: 'BTCUSDT' }, 'main')
+      .catch((thrown: unknown) => thrown);
+    expect(error).toMatchObject({
+      message: 'no (Orders already sent: accepted)',
+      partialOrderIds: ['accepted'],
+      partialOrderCount: 1,
+      venueCode: '110',
+      outcome,
+    });
+    expect(error).toBe(failure);
+  });
+
+  it("keeps a host's own error type and words when the close already sent returned no id", async () => {
+    class HostBindingError extends Error {
+      readonly outcome = 'notSent';
+    }
+    const f = fakeHost({ getStore: book as never });
+    const failure = new HostBindingError('account changed');
+    f.placeOrder.mockResolvedValueOnce([]).mockRejectedValueOnce(failure);
+    const error = await createCoreAdapter(f.host)
+      .closePosition({ symbol: 'BTCUSDT' }, 'main')
+      .catch((thrown: unknown) => thrown);
+    expect(error).toBeInstanceOf(HostBindingError);
+    expect(error).toMatchObject({ message: 'account changed', outcome: 'rejected', partialOrderCount: 1 });
   });
 
   it('propagates an unknown send outcome once, retaining earlier ids in the audit', async () => {

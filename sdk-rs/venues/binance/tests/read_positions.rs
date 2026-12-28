@@ -312,6 +312,10 @@ fn an_owned_row_outside_the_coinm_catalogue_is_named_and_a_flat_one_is_not() {
         h.result(70),
         Some(&Ok(r#"{"skipped":["ETHUSD_250926"],"open":[]}"#.to_owned()))
     );
+    assert_eq!(
+        h.engine.store().positions_complete_except().join(","),
+        "ETHUSD_250926"
+    );
 
     let flat = unlisted
         .replace("\"positionAmt\":\"5\"", "\"positionAmt\":\"0\"")

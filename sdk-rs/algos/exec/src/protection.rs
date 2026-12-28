@@ -1,5 +1,7 @@
 //! Close, native protective orders and price-only amendments.
-use crate::placement::{Placement, n, native_position, nearest, number, prepare_order, price};
+use crate::placement::{
+    Placement, n, native_position, nearest, number, prepare_order, prepare_order_and_cut, price,
+};
 use crate::{Action, Evaluation, done, failed, priced, resolve, rows};
 use safe_cex_algos::{AlgoCx, AlgoStore, amend_command, cancel_command};
 use safe_cex_engine::model::{
@@ -14,12 +16,11 @@ fn target(symbol: &str, args: &[String], store: &Value, skip: &[&str]) -> String
         .find_map(|s| resolve(store, s))
         .unwrap_or_else(|| symbol.into())
 }
-fn sequence(actions: Vec<Action>, success: impl Into<String>, attempt_all: bool) -> Evaluation {
+fn sequence(actions: Vec<Action>, success: impl Into<String>) -> Evaluation {
     Evaluation::Sequence {
         actions: actions.into(),
         success: success.into(),
-        attempt_all,
-        failure_summary: None,
+        legs: None,
     }
 }
 fn positions<'a>(store: &'a Value, symbol: &str) -> Vec<&'a Value> {
@@ -35,6 +36,13 @@ fn protective(symbol: &str, side: &str, mark: f64, trigger: f64, limit: f64, amo
         trigger <= mark
     };
     json!({"symbol":symbol,"side":side,"type":if tp{"take_profit_market"}else{"stop_market"},"price":limit,"triggerPrice":trigger,"amount":amount,"reduceOnly":true,"timeInForce":"GoodTillCancel"})
+}
+/// TEAL-1255: Spot holds no short, so a buy there is an ordinary buy, never a reduce-only one.
+fn spot_buy(store: &Value, symbol: &str, side: &str) -> bool {
+    side == "buy"
+        && rows(store, "markets")
+            .iter()
+            .any(|m| m["symbol"] == symbol && m["isSpot"] == true)
 }
 pub(crate) fn evaluate(symbol: &str, args: &[String], store: &Value, raw: &str) -> Evaluation {
     if !matches!(args[0].as_str(), "move" | "mv" | "bump") {
@@ -89,66 +97,93 @@ fn close(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, Str
     if symbols.is_empty() {
         symbols.push(symbol.into());
     }
-    let mut actions = Vec::new();
-    if global {
-        for position in rows(store, "positions").iter().filter(|p| {
-            n(p, "contracts") != 0.
-                && (head != "longs" || p["side"] == "long")
-                && (head != "shorts" || p["side"] == "short")
-        }) {
-            actions.push(Action::Close {
-                position: position.clone(),
-                size: size.clone(),
-            });
+    let side = match head {
+        "longs" => "long",
+        "shorts" => "short",
+        _ if long => "long",
+        _ if short => "short",
+        _ => "",
+    };
+    let mut seen = std::collections::HashSet::new();
+    symbols.retain(|symbol| seen.insert(symbol.clone()));
+    let scope = json!({"symbols":(!global).then_some(symbols), "side":side, "size":size});
+    // Refused before anything is sent, as every other command is.
+    if !global {
+        let listed = close_targets(&scope, store);
+        if let Some(message) = ambiguous_close(&scope, &listed) {
+            return Err(message);
         }
-    } else {
-        for symbol in symbols {
-            let selected: Vec<_> = positions(store, &symbol)
-                .into_iter()
-                .filter(|p| {
-                    (!long && !short)
-                        || (long && p["side"] == "long")
-                        || (short && p["side"] == "short")
-                })
-                .collect();
-            if size.is_some() && selected.len() > 1 {
-                return Err(format!(
-                    "Multiple positions on {symbol} — use 'close long <size>' or 'close short <size>' to disambiguate"
-                ));
-            }
-            for position in selected {
-                actions.push(Action::Close {
-                    position: position.clone(),
-                    size: size.clone(),
-                });
-            }
+        if let Some(Err(message)) = listed
+            .first()
+            .map(|position| prepare_close(position, size.as_deref(), store))
+        {
+            return Ok(Evaluation::Done(json!({
+                "handled":true, "success":false, "error":message,
+                "errorDetails":{"message":message,"outcome":"notSent"}
+            })));
         }
     }
-    let success = if global {
-        let label = if head == "longs" {
-            "long"
-        } else if head == "shorts" {
-            "short"
-        } else {
-            "open"
-        };
-        if size.is_some() {
-            format!("Partial close placed on {{ok}} {label} position(s)")
-        } else {
-            format!("Closing {{ok}} {label} position(s)")
-        }
-    } else if size.is_some() {
-        "Partial close placed".into()
-    } else {
-        "Positions closed".into()
-    };
-    Ok(sequence(actions, success, global))
+    Ok(Evaluation::Call {
+        method: crate::CLOSE_POSITIONS,
+        args: json!([scope]),
+        success: String::new(),
+    })
+}
+/// Whether a close of `scope` (`{symbols, side, size}`, null `symbols` for all) covers this leg.
+pub(crate) fn close_covers(scope: &Value, symbol: &str, side: &str) -> bool {
+    (scope["side"] == "" || scope["side"] == side)
+        && scope["symbols"]
+            .as_array()
+            .is_none_or(|symbols| symbols.iter().any(|named| named == symbol))
+}
+/// The listed positions a close covers, in the order the symbols were named.
+pub(crate) fn close_targets(scope: &Value, store: &Value) -> Vec<Value> {
+    let mut targets: Vec<_> = rows(store, "positions")
+        .iter()
+        .filter(|p| {
+            let text = |field: &str| p[field].as_str().unwrap_or_default();
+            n(p, "contracts") != 0. && close_covers(scope, text("symbol"), text("side"))
+        })
+        .cloned()
+        .collect();
+    if let Some(symbols) = scope["symbols"].as_array() {
+        targets.sort_by_key(|p| symbols.iter().position(|named| *named == p["symbol"]));
+    }
+    targets
+}
+/// A partial close can't choose between two legs of one symbol.
+pub(crate) fn ambiguous_close(scope: &Value, listed: &[Value]) -> Option<String> {
+    if scope["size"].is_null() || scope["symbols"].is_null() {
+        return None;
+    }
+    let twice = listed
+        .windows(2)
+        .find(|p| p[0]["symbol"] == p[1]["symbol"])?;
+    Some(format!(
+        "Multiple positions on {} — use 'close long <size>' or 'close short <size>' to disambiguate",
+        twice[0]["symbol"].as_str().unwrap_or_default()
+    ))
+}
+/// One leg of a close, sized from the store as it is now.
+pub(crate) struct CloseLeg {
+    pub order: Value,
+    /// It asks for the whole position, so it is only done once the position is gone.
+    pub full: bool,
+    pub cut: Option<String>,
+}
+/// What `closePositions` sends for its `args` from this store, leg by leg.
+pub fn close_orders(args: &Value, store: &Value) -> Vec<Result<Value, String>> {
+    let size = args[0]["size"].as_str();
+    close_targets(&args[0], store)
+        .iter()
+        .map(|position| prepare_close(position, size, store).map(|leg| leg.order))
+        .collect()
 }
 pub(crate) fn prepare_close(
     position: &Value,
     size: Option<&str>,
     store: &Value,
-) -> Result<Value, String> {
+) -> Result<CloseLeg, String> {
     let symbol = position["symbol"]
         .as_str()
         .ok_or("Missing position symbol")?;
@@ -162,7 +197,8 @@ pub(crate) fn prepare_close(
     } else {
         "buy"
     };
-    let amount = if let Some(size) = size {
+    // All of it is the position's own size: rounding a percentage first would leave the rest unsaid.
+    let amount = if let Some(size) = size.filter(|size| !whole_position(size)) {
         Placement::sized(symbol, side, size, true)
             .size(
                 store,
@@ -178,10 +214,20 @@ pub(crate) fn prepare_close(
     } else {
         full
     };
-    prepare_order(
+    let (order, cut) = prepare_order_and_cut(
         json!({"symbol":symbol,"side":side,"type":"market","amount":amount,"reduceOnly":true}),
         store,
-    )
+    )?;
+    let full = amount >= full;
+    Ok(CloseLeg { order, full, cut })
+}
+/// `100%` of a position, or more.
+pub(crate) fn whole_position(size: &str) -> bool {
+    let size = size.trim();
+    let percent = size.strip_suffix("%pos").or_else(|| size.strip_suffix('%'));
+    percent
+        .and_then(|percent| number(percent.trim_start_matches('+')))
+        .is_some_and(|percent| percent >= 100.)
 }
 fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evaluation, String> {
     let target = target(symbol, args, store, &["buy", "sell", "at", "trigger"]);
@@ -219,10 +265,10 @@ fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
             && (s.ends_with('$') || price(s, 1.).is_ok())
     }) {
         return Err(format!(
-            "stop: refusing \"{stray}\": it would be ignored and the stop would cover the whole position. A stop size needs a $, e.g. `stop sell $500 at 1%`; nothing was placed"
+            "stop: refusing \"{stray}\": it would be ignored and the stop would cover the whole position. A stop size needs a $, e.g. `stop sell $500 at 18500`; nothing was placed"
         ));
     }
-    let text=index.and_then(|i|args.get(i)).ok_or_else(||format!("stop: could not find a trigger price in \"{raw}\". Expected e.g. `stop 18500`, `stop at 1%`, `stop sell $500 at 1%`."))?;
+    let text=index.and_then(|i|args.get(i)).ok_or_else(||format!("stop: could not find a trigger price in \"{raw}\". Expected e.g. `stop 18500`, `stop sell $500 at 18500`."))?;
     let t = priced(store, &target);
     let last = n(t, "last");
     if last == 0. {
@@ -261,6 +307,13 @@ fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
             "buy"
         }
     };
+    let spot_buy = spot_buy(store, &target, side);
+    if spot_buy && size_index.is_none() {
+        return Err(format!(
+            "stop: {target} is a spot market, so there is no position for a stop buy to close. Give it a size, e.g. `stop buy $500 at 1%`; nothing was placed"
+        ));
+    }
+    crate::algo_commands::health(store, !spot_buy)?;
     let amount = if let Some(i) = size_index {
         let market = rows(store, "markets")
             .iter()
@@ -278,17 +331,35 @@ fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
     } else {
         0.
     };
+    if side == "sell"
+        && size_index.is_none()
+        && rows(store, "markets")
+            .iter()
+            .any(|m| m["symbol"] == target.as_str() && m["isSpot"] == true)
+    {
+        // The trader's own prices and market: a made-up `1%` is above the market, so it would be a take profit.
+        let trigger = trigger_operand
+            .and_then(|i| args.get(i))
+            .map_or(String::new(), |s| format!(" trigger {s}"));
+        let elsewhere = if target == symbol {
+            String::new()
+        } else {
+            format!(" {target}")
+        };
+        return Err(format!(
+            "stop: {target} is a spot market, so a stop sell needs a size, e.g. `stop sell $500 at {text}{trigger}{elsewhere}`; nothing was placed"
+        ));
+    }
     let mark = t.get("mark").and_then(Value::as_f64).unwrap_or(last);
+    let mut order = protective(&target, side, mark, trigger, limit, amount);
+    order["reduceOnly"] = json!(!spot_buy);
     Ok(sequence(
-        vec![Action::Order(protective(
-            &target, side, mark, trigger, limit, amount,
-        ))],
+        vec![Action::Order(order)],
         if args.iter().any(|s| s == "trigger") {
             "Placing a limit stop order"
         } else {
             "Placing a stop order"
         },
-        false,
     ))
 }
 fn breakeven(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, String> {
@@ -359,6 +430,13 @@ fn trail(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Eval
             "More than one position is open on {target}; close one first."
         ));
     }
+    let long = selected[0]["side"] == "long";
+    let side = if long { "sell" } else { "buy" };
+    if spot_buy(store, &target, side) {
+        return Err(format!(
+            "trail: {target} is a spot market, so there is no position for a trailing buy to close; nothing was placed"
+        ));
+    }
     let last = n(priced(store, &target), "last");
     if last == 0. {
         return Err(format!(
@@ -379,7 +457,6 @@ fn trail(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Eval
     if d <= 0. || !d.is_finite() {
         return Err(format!("trail: \"{distance}\" is not a usable distance."));
     }
-    let long = selected[0]["side"] == "long";
     let price = if long { last - d } else { last + d };
     if price <= 0. {
         return Err(format!(
@@ -388,10 +465,9 @@ fn trail(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Eval
     }
     Ok(sequence(
         vec![Action::Order(
-            json!({"symbol":target,"side":if long{"sell"}else{"buy"},"type":"trailing_stop_market","timeInForce":"GoodTillCancel","reduceOnly":true,"price":price,"amount":0}),
+            json!({"symbol":target,"side":side,"type":"trailing_stop_market","timeInForce":"GoodTillCancel","reduceOnly":true,"price":price,"amount":0}),
         )],
         format!("Trailing stop {distance} behind {last} (currently {price})"),
-        false,
     ))
 }
 
@@ -439,7 +515,6 @@ fn move_order(args: &[String], store: &Value) -> Result<Evaluation, String> {
             json!([{"order":order,"update":{"price":rounded}}]),
         )],
         format!("Order moved to {price}"),
-        false,
     ))
 }
 
@@ -534,7 +609,7 @@ impl Target {
                     .orders
                     .iter()
                     .filter(live)
-                    .any(|entry| is_leg_of(o, entry))
+                    .any(|entry| is_leg_of(o, entry) || is_resting_entry_leg(o, entry))
             })
             .map(|o| {
                 // A stop with a limit price can miss a fast move. OKX lists -1 for none.
@@ -671,6 +746,33 @@ pub fn is_leg_of(leg: &Order, entry: &Order) -> bool {
         && entry.symbol == leg.symbol
         && entry.side != leg.side
         && (leg.amount - entry.amount).abs() <= leg.amount.max(entry.amount) * 1e-9
+}
+/// TS: isRestingEntryLeg. The stop or take profit of an entry still waiting protects that entry,
+/// not the position. Bitunix and KuCoin name the entry only in the leg's id, and on Bitunix
+/// cancelling the leg cancels the entry (TEAL-1183).
+fn is_resting_entry_leg(leg: &Order, entry: &Order) -> bool {
+    let child = |o: &Order| o.parent_id.as_ref().is_some_and(|parent| *parent != o.id);
+    let attached = if child(leg) {
+        leg.parent_id.as_ref() == Some(&entry.id)
+    } else {
+        !entry.id.is_empty()
+            && (leg.id.rsplit_once("__")).is_some_and(|(id, _)| id == entry.id.as_str())
+    };
+    let copy = matches!(
+        leg.id.strip_prefix(entry.id.as_str()),
+        Some("__stop_loss" | "__take_profit")
+    );
+    attached
+        && (leg.reduce_only || copy)
+        && !child(entry)
+        && matches!(
+            entry.status,
+            OrderStatus::Open | OrderStatus::Creating | OrderStatus::Updating
+        )
+        && entry.symbol == leg.symbol
+        && entry.side != leg.side
+        && !entry.reduce_only
+        && entry.close != Some(true)
 }
 fn named(stops: &[Row]) -> String {
     let names: Vec<_> = stops

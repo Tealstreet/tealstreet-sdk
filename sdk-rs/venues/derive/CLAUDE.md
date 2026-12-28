@@ -5,9 +5,9 @@ The wire mapping, endpoints, signing and PR sequence live in
 `packages/safe-cex/src/__tests__/reference/derive/` implements the same mapping;
 change the spec, the reference and this crate together.
 
-Only perpetuals are ported. Options will follow a separate design (TEAL-420), so keep
-instrument handling keyed by Derive's `instrument_type` rather than assuming every
-instrument is a perp.
+Derive options are read-only (TEAL-432) and use the existing `enableOptionMarkets`
+account setting. Instrument terms come from `option_details`; keep perps and options
+keyed by `instrument_type`. Keep options out of perp signing and private order paths.
 
 Book listeners are held by symbol. One registered before markets load subscribes when the
 socket opens, after the ticker frame; the instrument id is resolved from the store then.
@@ -17,10 +17,21 @@ The owner wallet arrives as `applicationId`, which is NX's "main wallet address"
 address. The registry's local signer setup must leave `key` in the options; only `secret`
 (the session key) goes to the provider.
 
+An empty position list proves flat only through `reconcile_positions` in `commit_snapshot`; every
+other end of a snapshot goes through `snapshot_ended`, which withdraws the proof. Any sign that a
+position changed sets `positions_moved` and asks for a snapshot. A lost or HTTP 5xx write reply
+never reaches the venue, so `trade_owner_retired` sets it. The list rules are in the port doc's
+"Snapshot".
+
 Order bodies are signed at dispatch: the nonce and expiry exist only once the engine
 releases the request, so tests and tapes compute them from the dispatch clock. The engine
 allows a single Sign operation per step only under a result-header policy, so the order
 step keeps the default policy and adds its login headers itself.
+
+A reduce-only trigger's label starts with `CLOSING_MARK` (`tsro:`), the only sign on any Derive
+row that it closes (TEAL-1145). It counts only on a row with a `trigger_type`. Read labels through
+`read_label`, so callers see their own id. Never
+infer closing from a trigger's side or size.
 
 History walks numbered pages. A page number past `num_pages` returns the last page again,
 so `src/history.rs` stops on `num_pages` and never on an empty page. In a scope where a

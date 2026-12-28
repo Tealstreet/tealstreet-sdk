@@ -56,7 +56,14 @@ function makeExchange(
     name,
     store: {
       markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 }, ...market },
+        {
+          id: 'BTCUSDT',
+          symbol: 'BTCUSDT',
+          base: 'BTC',
+          quote: 'USDT',
+          precision: { amount: 0.001, price: 0.01 },
+          ...market,
+        },
       ],
       tickers: [{ symbol: 'BTCUSDT', last: 51_000, mark: 51_000 }],
       orders,
@@ -384,6 +391,11 @@ describe('BreakevenCommand', () => {
       it.each([
         ["an unfilled entry's stop, with the new id not listed", ['new'], [entry, leg]],
         ["an unfilled entry's stop, with no id returned", [], [entry, leg]],
+        [
+          "an unfilled entry's stop, named only by its id",
+          [],
+          [entry, { ...leg, parentId: undefined, reduceOnly: true }],
+        ],
         ['a stop placed elsewhere, with the new id not listed', ['new'], [own()]],
         ['a larger stop, with no id returned', [], [own({ amount: 3 })]],
         ['two new stops alike, with no id returned', [], [own(), own({ id: 'own2' })]],
@@ -499,6 +511,35 @@ describe('BreakevenCommand', () => {
       expect(success).not.toMatch(/moved|placed/);
     });
 
+    // Cancelling a waiting entry's stop cancels the entry on Bitunix (TEAL-1183).
+    it("never moves or cancels a waiting entry's own stop, named only by its id", async () => {
+      const entry = order({ id: 'e', type: OrderType.Limit, side: OrderSide.Buy, amount: 2, reduceOnly: false });
+      for (const id of ['e__sl', 'e__stop_loss']) {
+        const leg = order({ id, amount: 2 });
+        const run = async (own: Order[]) => {
+          const ex = makeExchange([pos()], [entry, leg, ...own]);
+          expect((await cmd.execute(ctx(['be'], ex))).success).toBe(true);
+          expect(ex.store!.orders).toEqual(expect.arrayContaining([entry, leg]));
+          return ex;
+        };
+
+        const covering = order({ id: 'own' });
+        const edited = await run([covering]);
+        expect(edited.updateOrder).toHaveBeenCalledWith({ order: covering, update: { price: 50_000 } });
+        expect(edited.cancelOrders).not.toHaveBeenCalled();
+
+        const small = sized({ id: 'own' });
+        const replaced = await run([small]);
+        expect(replaced.updateOrder).not.toHaveBeenCalled();
+        expect(replaced.cancelOrders).toHaveBeenCalledWith([small]);
+
+        const bare = await run([]);
+        expect(placed(bare)).toMatchObject({ triggerPrice: 50_000 });
+        expect(bare.updateOrder).not.toHaveBeenCalled();
+        expect(bare.cancelOrders).not.toHaveBeenCalled();
+      }
+    });
+
     it('names an old stop that could not be cancelled', async () => {
       const ex = makeExchange([pos()], [sized({ id: 'a' })]);
       vi.mocked(ex.cancelOrders!).mockRejectedValue(refusal('rejected'));
@@ -572,6 +613,11 @@ describe('BreakevenCommand', () => {
       ['a fresh read shows it flat', { read: 'flat' }, true],
       ['the positions are not loaded and cannot be read', { loaded: {} }, false],
       ['the list is loaded but not proven complete', { loaded: { positions: true, positionsComplete: false } }, false],
+      [
+        'the list is out of date',
+        { loaded: { positions: true, positionsComplete: true, positionsStale: true } },
+        false,
+      ],
       ['the list is proven complete', { loaded: { positions: true, positionsComplete: true } }, true],
     ])(
       'says the position closed only when that is proven: %s',
@@ -647,5 +693,13 @@ describe('BreakevenCommand', () => {
     await expect(cmd.execute(ctx(['be'], ex))).rejects.toThrow();
     expect(ex.cancelOrders).not.toHaveBeenCalled();
     expect(ex.updateOrder).not.toHaveBeenCalled();
+  });
+});
+
+describe('BreakevenCommand on a spot exchange', () => {
+  it.each(['bybitspot', 'kucoinspot', 'hyperliquidspot'])('refuses on %s and touches no order', async (name) => {
+    const ex = makeExchange([pos()], [order({})], name, { isSpot: true });
+    await expect(new BreakevenCommand().execute(ctx(['be'], ex))).rejects.toThrow('does not support Full');
+    for (const send of [ex.placeOrder, ex.updateOrder, ex.cancelOrders]) expect(send).not.toHaveBeenCalled();
   });
 });

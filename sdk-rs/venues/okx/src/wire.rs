@@ -177,6 +177,8 @@ pub struct Message<'a> {
     #[serde(default)]
     pub event: &'a str,
     #[serde(default)]
+    pub channel: &'a str,
+    #[serde(default)]
     pub code: &'a str,
     #[serde(default)]
     pub msg: &'a str,
@@ -184,8 +186,25 @@ pub struct Message<'a> {
     pub arg: Arg<'a>,
     #[serde(default)]
     pub action: &'a str,
+    #[serde(borrow, default, rename = "eventType")]
+    event_type: Option<&'a RawValue>,
+    #[serde(borrow, default, rename = "curPage")]
+    cur_page: Option<&'a RawValue>,
+    #[serde(borrow, default, rename = "lastPage")]
+    last_page: Option<&'a RawValue>,
     #[serde(borrow, default)]
     pub data: Option<&'a RawValue>,
+}
+impl Message<'_> {
+    /// The page number of a push that lists every position, and whether it is the last.
+    pub fn snapshot_page(&self) -> Option<(u64, bool)> {
+        let text =
+            |raw: &Option<&RawValue>| raw.map_or("", |r| r.get().trim_matches('"')).to_owned();
+        (text(&self.event_type) == "snapshot")
+            .then(|| text(&self.cur_page).parse().ok())
+            .flatten()
+            .map(|page| (page, text(&self.last_page) == "true"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -286,6 +305,7 @@ pub struct OrderRow<'a> {
     pub order_px: &'a str,
     pub ord_px: &'a str,
     pub td_mode: &'a str,
+    pub tgt_ccy: &'a str,
     pub pos_side: &'a str,
     pub tag: &'a str,
     pub active_px: &'a str,

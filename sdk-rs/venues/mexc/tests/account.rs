@@ -27,6 +27,7 @@ fn completeness_rejected_first_position_never_proves_flat() {
     assert!(e.store().loaded().positions);
     assert!(e.store().positions().is_empty());
     assert!(!e.store().positions_complete());
+    assert_eq!(e.store().positions_complete_except().join(","), "");
 }
 
 #[test]
@@ -812,6 +813,7 @@ fn owned_position_on_filtered_market_is_skipped_and_the_snapshot_commits() {
     let positions = e.store().positions();
     assert_eq!(positions.len(), 1);
     assert_eq!(positions[0].symbol, "BTCUSDT");
+    assert_eq!(e.store().positions_complete_except().join(","), "HIDE_USDT");
     assert!(e.store().order("739113577038255617").is_some());
     assert!(e.drain_actions().any(|action| matches!(action,
         Action::Notice(safe_cex_engine::Notice::Event(safe_cex_engine::LogEvent { message, .. })) if message.contains("uncatalogued market HIDEUSDT"))));
@@ -2139,5 +2141,140 @@ fn startup_key_refusal_notice_carries_the_venue_code_and_kind() {
         };
         assert_eq!(field("venueCode"), Some(&Value::from(code)), "{body}");
         assert_eq!(field("kind"), Some(&Value::from(kind)), "{body}");
+    }
+}
+
+#[test]
+fn an_order_mexc_cancels_with_an_error_code_is_told_once_with_its_order() {
+    for (code, reason, why) in [
+        (2, "margin", " (not enough balance)"),
+        (3, "reduceOnly", " (there is no position to reduce)"),
+        (4, "largerThanPosition", " (it is larger than the position)"),
+        (7, "other", " (it is over the risk limit)"),
+        (99, "other", ""),
+    ] {
+        let (mut e, socket, _, _) = private_started();
+        let row = ORDER
+            .replace("\"state\":2", &format!("\"state\":4,\"errorCode\":{code}"))
+            .replace("\"dealVol\":10", "\"dealVol\":0");
+        let frame = format!(r#"{{"channel":"push.personal.order","data":{row}}}"#);
+        ws(&mut e, socket, &frame);
+        ws(&mut e, socket, &frame);
+        let told: Vec<_> = e
+            .drain_actions()
+            .filter_map(|action| match action {
+                Action::Notice(safe_cex_engine::Notice::Event(event))
+                    if event.code == "order.rejected" =>
+                {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(
+            told[0].message,
+            format!("MEXC canceled order 739113577038255617: errorCode {code}{why}")
+        );
+        for field in [
+            ("exchangeCancel", reason.into()),
+            ("orderId", "739113577038255617".into()),
+            ("venueMessage", format!("errorCode {code}").into()),
+        ] {
+            assert!(told[0].fields.contains(&field), "{field:?} {told:?}");
+        }
+    }
+}
+
+/// Each order decision the engine reported: its code, order id and message.
+fn order_decisions(actions: Vec<Action>) -> Vec<(&'static str, String, String)> {
+    use safe_cex_engine::log::{Value, code};
+    actions
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if matches!(event.code, code::ORDER_ACCEPTED | code::ORDER_REJECTED) =>
+            {
+                let id = event.fields.iter().find_map(|(name, value)| match value {
+                    Value::Str(id) if *name == "orderId" => Some(id.to_string()),
+                    _ => None,
+                });
+                Some((
+                    event.code,
+                    id.unwrap_or_default(),
+                    event.message.to_string(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// MEXC shows a crossing post-only order as open first and cancels it a millisecond later.
+#[test]
+fn every_order_decision_names_its_order_and_a_refusal_says_why() {
+    let id = "739113577038255617".to_string();
+    let row = |state: u8, error: u8, filled: u8| {
+        ORDER
+            .replace(
+                "\"state\":2",
+                &format!("\"state\":{state},\"errorCode\":{error}"),
+            )
+            .replace("\"dealVol\":10", &format!("\"dealVol\":{filled}"))
+            // Live order pushes name the position side; every row was once dropped for it.
+            .replace(
+                "\"side\":4",
+                "\"side\":4,\"sideType\":\"sell\",\"positionType\":\"long\"",
+            )
+    };
+    let accepted = ("order.accepted", id.clone(), "Order accepted".to_string());
+    let refused = |why: &str| {
+        let message = format!("MEXC canceled order {id}: {why}");
+        ("order.rejected", id.clone(), message)
+    };
+    let post_only = format!(
+        "errorCode 20: {}",
+        safe_cex_engine::error::POST_ONLY_REFUSED
+    );
+    for (channel, rows, expected) in [
+        ("order", vec![row(1, 0, 0)], vec![]),
+        (
+            "order",
+            vec![row(2, 0, 0), row(2, 0, 10)],
+            vec![accepted.clone()],
+        ),
+        ("order", vec![row(3, 0, 30)], vec![accepted.clone()]),
+        ("plan.order", vec![row(1, 0, 0)], vec![accepted.clone()]),
+        (
+            "order",
+            vec![row(2, 0, 0), row(4, 20, 0)],
+            vec![accepted.clone(), refused(&post_only)],
+        ),
+        (
+            "order",
+            vec![row(4, 2, 0)],
+            vec![refused("errorCode 2 (not enough balance)")],
+        ),
+        // The user's own cancel names no error.
+        ("order", vec![row(4, 0, 0)], vec![]),
+        ("order", vec![row(4, 18, 10)], vec![accepted.clone()]),
+    ] {
+        let (mut e, socket, _, _) = private_started();
+        e.drain_actions().for_each(drop);
+        for row in &rows {
+            let row = if channel == "order" {
+                row.clone()
+            } else {
+                row.replace("\"orderId\"", "\"id\"")
+                    .replace("\"price\"", "\"triggerPrice\"")
+            };
+            let text = format!(r#"{{"channel":"push.personal.{channel}","data":{row}}}"#);
+            ws(&mut e, socket, &text);
+        }
+        assert_eq!(
+            order_decisions(e.drain_actions().collect()),
+            expected,
+            "{rows:?}"
+        );
     }
 }

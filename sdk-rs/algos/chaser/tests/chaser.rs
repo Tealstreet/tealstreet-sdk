@@ -22,6 +22,8 @@ use tokio::task::LocalSet;
 mod lost_rows;
 #[path = "chaser/two_owner_deferral.rs"]
 mod two_owner_deferral;
+#[path = "chaser/unread_fills.rs"]
+mod unread_fills;
 
 type Responder = Box<dyn FnMut(&Command) -> Result<String, VenueError>>;
 
@@ -1008,6 +1010,23 @@ async fn a_full_phemex_trading_table_stops_placement_without_retry() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_order_our_own_proxy_refused_is_not_placed_again() {
+    local(async {
+        let port = FakePort::new("okx");
+        let tries = refuse_placements(
+            &port,
+            VenueError::proxy_authorization().outcome(Outcome::NotSent),
+        );
+        let _chase = start(&port, BUY_ONE);
+        settle(30_000).await;
+        assert_eq!(tries.get(), 1);
+        assert_eq!(port.completes().len(), 1);
+        assert_eq!(port.errors().len(), 1, "{:?}", port.errors());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_delayed_capacity_refusal_preserves_the_users_stop() {
     local(async {
         let port = FakePort::new("phemex");
@@ -1403,6 +1422,59 @@ async fn a_retried_stop_the_venue_refuses_because_it_filled_says_filled() {
             "{warnings:?}"
         );
         assert_eq!(port.completes()[0]["outcomeTold"], true);
+    })
+    .await;
+}
+
+/// Hyperliquid proves a gone order filled from its final status and rejects the cancel
+/// `ORDER_GONE` with a NotSent row (TEAL-1262): the chase reads that as the venue's answer
+/// and says it filled, never that the order may still be open.
+#[tokio::test(start_paused = true)]
+async fn a_stop_whose_order_filled_before_the_cancel_says_filled() {
+    use safe_cex_engine::write_plan::{Element, ElementOutcome, ElementOutcomes, ElementResult};
+    local(async {
+        let port = FakePort::new("hyperliquid");
+        accept_with_fills(&port, Ok(r#"[{"orderId":"o1","qty":0.5}]"#));
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        let mut inner = std::mem::replace(
+            &mut *port.responder.borrow_mut(),
+            Box::new(|_| Ok("[]".into())),
+        );
+        *port.responder.borrow_mut() = Box::new(move |command| match command {
+            Command::CancelOrders { .. } | Command::CancelOrdersWithSymbols { .. } => {
+                let mut error = VenueError::new(
+                    "Your BTCUSDT order had already filled (0.5 of 0.5) before the cancel, so it was not cancelled.",
+                )
+                .kind(ErrorKind::Rejected)
+                .outcome(Outcome::Rejected);
+                error.cause_code = Some(ErrorCause::OrderGone);
+                let row = ElementResult::NotSent {
+                    error: Some(Box::new(error.clone())),
+                };
+                error.elements = Some(Box::new(ElementOutcomes(vec![ElementOutcome {
+                    element: Element {
+                        index: 0,
+                        client_order_id: None,
+                        role: None,
+                    },
+                    result: row,
+                }])));
+                Err(error)
+            }
+            other => inner(other),
+        });
+        stop(&factory, &cx);
+        settle(10_000).await;
+        assert!(factory.book().active_chasers().is_empty());
+        assert!(port.errors().is_empty(), "{:?}", port.errors());
+        let warnings = warnings(&port);
+        assert!(
+            warnings
+                .last()
+                .is_some_and(|warning| warning.contains("filled 0.5 before its cancel")),
+            "{warnings:?}"
+        );
     })
     .await;
 }
@@ -2043,6 +2115,55 @@ async fn a_binance_requote_whose_fills_cannot_be_read_places_nothing() {
         );
     })
     .await;
+}
+
+/// A requote whose cancel found the order gone (TEAL-1262), filled or never proven, reads
+/// the venue's fills: a filled order ends the chase, an unfilled one is replaced, and an
+/// unreadable one places nothing.
+#[tokio::test(start_paused = true)]
+async fn a_requote_whose_order_was_gone_reads_its_fills_before_replacing() {
+    use safe_cex_engine::error::{GONE_ORDER_TEXT, already_filled, closed_unconfirmed};
+    let filled = || already_filled("BTCUSDT", Some((1.0, 1.0)));
+    let unknown = || closed_unconfirmed("BTCUSDT", GONE_ORDER_TEXT, false);
+    let errors: [&dyn Fn() -> VenueError; 2] = [&filled, &unknown];
+    for error in errors {
+        for (fills, placed) in [
+            (Ok(r#"[{"orderId":"o1","qty":1}]"#), 1),
+            (Ok("[]"), 2),
+            (Err("read failed"), 1),
+        ] {
+            let error = error();
+            local(async move {
+                let port = FakePort::new("okx");
+                accept_with_fills(&port, fills);
+                let _chase = start(&port, BUY_ONE);
+                settle(1100).await;
+                let mut inner = std::mem::replace(
+                    &mut *port.responder.borrow_mut(),
+                    Box::new(|_| Ok("[]".into())),
+                );
+                let refused = error.clone();
+                *port.responder.borrow_mut() = Box::new(move |command| match command {
+                    Command::CancelOrders { .. } | Command::CancelOrdersWithSymbols { .. } => {
+                        Err(refused.clone())
+                    }
+                    other => inner(other),
+                });
+                port.set_ticker(101.0, 101.5);
+                settle(3_000).await;
+                assert_eq!(port.placements().len(), placed, "{error:?} {fills:?}");
+                assert!(
+                    !port
+                        .errors()
+                        .iter()
+                        .any(|e| e.contains("couldn’t be cancelled")),
+                    "{:?}",
+                    port.errors()
+                );
+            })
+            .await;
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

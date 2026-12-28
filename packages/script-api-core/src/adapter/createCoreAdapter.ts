@@ -40,7 +40,8 @@ import { dispatchAcknowledgedOrders } from './dispatchAcknowledgedOrders';
 import { ownerChangedBeforeSend, ScriptOwnerChangedError } from './ScriptOwnerChangedError';
 
 import { demoNamesOutsideTotal } from '@tealstreet/safe-cex/src/accounts/demoTotals';
-import { OrderStatus } from '@tealstreet/safe-cex/src/types';
+import { serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
+import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 
 import { cutText, type ReduceOrderLock } from '../order/downSizeReduceOrder';
 import { clampReduceOnlyOrder, prepareOrder } from '../order/prepareOrder';
@@ -48,6 +49,7 @@ import {
   assertCloseLikeOrderAmount,
   assertMinimumPrice,
   assertSendableOrderSize,
+  assertWholeSubLotClose,
   roundMarketCloseSize,
   roundPercentageCloseSize,
   roundOrderPrice,
@@ -55,6 +57,7 @@ import {
 } from '../order/orderPricing';
 import { nativePositionSize } from '../order/positionSizing';
 import { attachedStopLegOf } from '../order/attachedLegs';
+import { marketsNotLoadedMessage } from '../order/marketsNotLoaded';
 import { ScriptValidationError } from '../order/ScriptValidationError';
 import { bySymbol } from './HostBindings';
 import { ScriptBatchOrderError } from './ScriptBatchOrderError';
@@ -115,7 +118,12 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     const cached = cache?.get(symbol);
     if (cached) return cached;
     const market = findMarket(symbol, account);
-    if (!market) throw new ScriptValidationError(`unknown market '${symbol}' on account '${account}'`);
+    if (!market) {
+      const listed = host.readMarkets?.(account) ?? host.getStore(account)?.markets;
+      throw new ScriptValidationError(
+        marketsNotLoadedMessage(symbol, listed) ?? `unknown market '${symbol}' on account '${account}'`,
+      );
+    }
     cache?.set(symbol, market);
     return market;
   };
@@ -151,13 +159,16 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
   ): PlaceOrderOpts => {
     const exchange = host.getExchange(account);
     let cut: ReduceOrderLock | undefined;
+    // `getStore` first: the CLI's exchange handle and a mobile bridge do not
+    // both carry a `store`, and an empty position list clamps to nothing at
+    // all rather than failing loudly.
+    const store = host.getStore(account);
+    const listed = store?.positions ? store : exchange?.store;
     const clamped = clampReduceOnlyOrder(order, {
       market,
       exchangeName: exchange?.name,
-      // `getStore` first: the CLI's exchange handle and a mobile bridge do not
-      // both carry a `store`, and an empty position list clamps to nothing at
-      // all rather than failing loudly.
-      positions: host.getStore(account)?.positions ?? exchange?.store?.positions ?? EMPTY,
+      positions: listed?.positions ?? EMPTY,
+      loaded: listed?.loaded,
       // A binding because web holds OPTIMISTIC in-progress rows that exist
       // nowhere else. A host without it clamps against the store, which is
       // correct — just less current.
@@ -206,6 +217,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         },
       },
       ...(batchAdmission ? { batchAdmission } : {}),
+      ...(host.classifyExposure ? { classify: host.classifyExposure } : {}),
       market: (symbol) => requireMarket(symbol, account),
       positions: (symbol) =>
         (host.getStore(account)?.positions ?? exchange.store?.positions ?? EMPTY).filter(
@@ -716,6 +728,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       const exchange = requireExchange(account);
       const summary = `closePosition ${opts.symbol}${opts.side ? ` ${opts.side}` : ''}`;
       const orderIds: string[] = [];
+      let sentLegs = 0;
       try {
         if (opts.amount !== undefined && opts.percent !== undefined) {
           throw new ScriptValidationError('Set only one of close amount and percent');
@@ -728,7 +741,6 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         );
         if (candidates.length === 0) return { orderIds: Object.freeze([]) };
         const market = requireMarket(opts.symbol, account);
-        let sentLegs = 0;
         const pending = new Set(candidates);
         let batchOpen = true;
         let firstFailure: { error: unknown } | undefined;
@@ -761,15 +773,17 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           if (!Number.isFinite(closeAmount) || closeAmount <= 0) {
             throw new ScriptValidationError(`closePosition: non-positive size for '${opts.symbol}'`);
           }
+          const side = position.side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy;
+          const close = { symbol: opts.symbol, side, type: OrderType.Market };
+          const { loaded } = host.getStore(account) ?? {};
+          assertWholeSubLotClose(closeAmount, close, market, { positions: [position], loaded }, exchange.name);
           const placeOrder = requireMethod(exchange, 'placeOrder', account);
           const child = intent
             ? placementLegIntent(intent, JSON.stringify([position.symbol, position.side, position.id]))
             : undefined;
           const ids = await runWithPlacementIntent(child?.id, () =>
             placeOrder({
-              symbol: opts.symbol,
-              side: position.side === 'long' ? 'sell' : 'buy',
-              type: 'market',
+              ...close,
               amount: closeAmount,
               reduceOnly: true,
             } as PlaceOrderOpts),
@@ -807,7 +821,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       } catch (error) {
         // Partial ids matter here: some legs may already be live.
         observe('closePosition', account, summary, false, { orderIds, error: messageOf(error) });
-        throw error;
+        throw sentLegs > 0 ? partlyClosed(error, sentLegs, orderIds) : error;
       }
     },
     setLeverage: async (symbol, leverage, account, side) => {
@@ -879,6 +893,22 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
 
     signer: undefined,
   };
+};
+
+/**
+ * A later leg's classified failure alone would deny the closes already sent. The same error is kept, because hosts
+ * recognise theirs by type; one with no outcome is left as it is.
+ */
+const partlyClosed = (error: unknown, sentLegs: number, orderIds: readonly string[]): unknown => {
+  const { outcome, message, partialOrderIds } = serializeCommandError(error);
+  if (outcome === undefined) return error;
+  const known = [...orderIds, ...(partialOrderIds ?? [])];
+  return Object.assign(error as Error, {
+    message: known.length > 0 ? `${message} (Orders already sent: ${known.join(', ')})` : message,
+    outcome: outcome === 'notSent' ? 'rejected' : outcome,
+    partialOrderIds: known,
+    partialOrderCount: Math.max(sentLegs, known.length),
+  });
 };
 
 const messageOf = (error: unknown): string =>

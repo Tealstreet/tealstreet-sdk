@@ -86,7 +86,7 @@ print a `--tealstreet-*` flag.
 **Release:** `BRAND=disrupt yarn release:patch` pushes `disrupt-cli-vX.Y.Z`.
 `cli-release.yml` derives brand, binary name and repo from the tag prefix and
 skips the npm and Homebrew steps for anything but tealstreet; the Windows smoke
-job skips disrupt tags because its install path is npm. Both brands share
+workflow only tests npm's version, so it never covers disrupt. Both brands share
 `package.json`'s version. The release step publishes with
 `DISRUPT_CLI_RELEASE_TOKEN` for disrupt and `TEALSTREET_CLI_RELEASE_TOKEN`
 for tealstreet: the latter is scoped to the Tealstreet org and 403s on
@@ -110,7 +110,7 @@ compiled binary. They do not prove live routing or authenticated connectivity.
 - **`tealstreet update` replaces the Windows binary by RENAME, in `src/windows-update.ts`.** Windows locks a running `.exe` — it cannot be overwritten or deleted, but it can be renamed and the open handle follows. Hence stage beside, rename current to `.old`, rename the download into place, delete `.old` on the next launch (`cleanupStaleUpdate()`, called from `index.ts` right after `interceptConsole()`). **The rollback in `swapInPlace` is the load-bearing part**: if the second rename fails and the first is not undone, the user is left with no `tealstreet.exe` at all. `windows-update.test.ts` pins that, and it fails without the rollback. A stale `.old` is also cleared before the swap, because Windows `rename` does not overwrite and one leftover would otherwise break every future update.
 - **`detectInstallMethod()`'s probes must not use shell-specific syntax.** They carried `2>/dev/null`, a POSIX redirect that `cmd.exe` reads as a path under a non-existent `/dev`, so both probes threw on Windows and detection fell through to `binary`. Use `stdio: 'pipe'`.
 
-**Windows install paths are smoke-tested; the REPL is not.** `.github/workflows/cli-windows-smoke.yml` runs on a GitHub-hosted `windows-latest` runner after each release — npm install, `--version`, `--help`, `account list`, plus a direct `.exe` download — so the install path is no longer unverified. It is a separate workflow from `cli-release.yml` on purpose: every other job here is `[self-hosted, tealstreet]`, and a hosted-runner outage must not fail a release that already published.
+**Windows install paths are smoke-tested; the REPL is not.** `.github/workflows/cli-windows-smoke.yml` in the public `Tealstreet/tealstreet-sdk` repo runs on a GitHub-hosted `windows-latest` runner: npm install, `--version`, `--help`, `account list`, a direct `.exe` download and the self-update. It checks npm's latest version once a day and skips one that already passed, so a new release is tested within a day; dispatch the workflow with a version to test it at once. It is separate from `cli-release.yml` on purpose: a hosted-runner outage must not fail a release that already published. Its npm install retries only `ETARGET`, for six minutes, because npm's version endpoint can show a release before its install metadata does; `cli-windows-smoke-tests.yml` tests that retry offline.
 
 **The REPL's rendering is still unverified.** It drives DECSTBM scroll regions, a top alert bar and a bottom footer over Node `readline`. That should be fine under Windows Terminal / PowerShell 7 (ConPTY) and is expected to render badly in legacy `cmd.exe`. Nobody has run it — there is no Windows machine on the team and CI has no Windows job, so a `--version` smoke test is the most that can be automated. Treat a Windows REPL bug report as plausible rather than surprising.
 
@@ -180,6 +180,9 @@ src/
 ├── cross-trade-store.ts     # ~/.tealstreet/cross-trade.json persistence (StoredCrossTradeConfig = safe-cex CrossTradeConfig + id/updatedAt/deletedAt; LWW + tombstones, mirrors config.ts:accounts)
 ├── commands/cross-trade.ts  # `tealstreet cross-trade list|add|enable|disable|remove|run` Commander surface
 ├── audit-log.ts             # ~/.tealstreet/audit.log append-only write-op trail (TSBUG-107; off by default, `audit` cmd)
+├── enforced-risk-settings.ts # synced enforced-risk settings read/PATCH (TEAL-471, TEAL-751)
+├── auto-stop/               # Auto SL host: news-gateway socket, maintainer lease, crate-driven driver (REPL), `one-shot.ts`, `autosl`/`risk`
+├── spike-triggers/          # Spike rule host on Auto SL's gateway socket (REPL), claims, orders, the `spike` command (TEAL-1316)
 ├── scripts-store.ts         # ~/.tealstreet/scripts/*.ts file-based loader (SPEC §5.1) + initial-load promise for the dispatcher race-fix
 ├── script-dispatcher.ts     # parseScriptInvocation — pure helper for runStep's `script:<name>` arm (SPEC §6.1)
 ├── bun-transpile.ts         # Bun.Transpiler primitive for `runScriptFromHost` (fn-ref skips it; here for forward-compat)
@@ -297,8 +300,13 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
   (`src/enforced-risk-settings.ts`, TEAL-471), from `GET /api/cli/enforced-risk` with the proxy token. A failed
   read or an expired login keeps it, so an outage never switches an enabled mode off; signed out, nothing is
   enforced. With no stored read, any failure (an expired login, or the 404 of a server without the route) warns
-  once per login that the mode is not enforced. Read at REPL start, every 20 s, and before any command whose last read is older than 30 s.
-  cli-core's `prepareCliOrder` gates with it (see `packages/cli-core/CLAUDE.md`).
+  once per login that the mode is not enforced, or, behind a push or resync, that openings are refused. Read at REPL start, every 20 s, and before any command whose last read is older than 30 s.
+  cli-core's `prepareCliOrder` gates with it (see `packages/cli-core/CLAUDE.md`). The stored values stay raw so the
+  crate applies defaults, exclusions and ownership evidence from one snapshot. A read without the ownership field
+  cannot authorize a maintainer write. Enable Auto SL in web/mobile, whose owner-bound flow prepares exclusions and
+  ownership before saving. `autosl off` PATCHes `{autoStopLoss:false}`
+  with `X-Tealstreet-Critical-Base` from the same login. The companion NX route clears exclusions and returns the
+  committed snapshot. Older in-flight GET responses cannot roll back its revision.
 - `cli-export.json` — Default target for the `export` / `import` REPL
   commands (vars + aliases + reserved `binds`).
 - `listener.json` — Persistent `listenerId` UUID (web clients pin it)
@@ -308,6 +316,181 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
 - `scripts/` — User-authored custom scripts (one `.ts` file per script) plus three seeded files: `tsconfig.json` (only-if-missing), `types.d.ts` (regenerated on every CLI launch so ambient types stay in sync with the running binary's script-API surface — content comes from `@tealstreet/script-authoring`'s `script-types-bundle.ts`, see Phase 6 gotcha below), `hello.ts` (only-if-missing example). Loaded via dynamic `import()` by `src/scripts-store.ts`; the directory IS the registry (no JSON manifest). Invoked via the `script:<name>` REPL prefix — see SPEC §6.1 + `apps/documentation/cli/reference/commands.md#scripts`. REPL `script reload` re-scans. Phase 5's dispatcher arm in `repl.ts:runStep` awaits `awaitScriptsLoaded()` so a cold-REPL `script:foo` doesn't race the fire-and-forget initial load.
 - `cli.log` — User-scoped log file (appended on startup)
 - `market-data.db` — SQLite for market data snapshots
+
+### Auto SL in the REPL (`src/auto-stop/`, TEAL-751)
+
+The CLI HOSTS the enforced-risk crate's `AutoStopMaintainer` (combined wasm engine, registered with the policy
+in `rust-engine.ts`); there is no TS Auto SL policy here. `maintainer.ts` reads the store into the crate's views,
+executes the writes it asks for (reduce-only stop on the trigger source the crate names, `auto_stop_trigger`, TEAL-755,
+whose client id is the venue's `mintClientOrderId` tagged by the crate's `tagAutoStopClientOrderId`, none when it
+returns null; `updateOrder`; `cancelOrders`), schedules its
+rechecks and prints its warnings once (`console.warn`). The crate's view takes the store's positions as they are
+(flat rows with `liquidationPrice`) and one `trades[symbol]` spec per symbol (`maintainer.wasm.test.ts` drives a
+real round). `lease.ts` is the CLI's
+port of the web's `autoStopMaintainerLease.ts`; `gateway.ts` is the one authed news-gateway socket for `lease.*`
+and `settings.*` (a second socket beside the webhook relay's, which cli-core owns).
+
+- **The lease key is web's `autoStopLeaseKey`, byte for byte** (test vector in `maintainer.test.ts`), so the CLI
+  and browsers contend for one lease. The CLI claims `visible: false` every 2 s: a visible browser takes the lease
+  from it at once, and it never takes one from a browser. **The device id is per REPL process**
+  (`autoStopDeviceId`), never per install: the gateway renews any socket naming the holder's device, so two REPLs
+  sharing a persisted id were both holder. Two labels of one venue account contend once (the first label).
+- **The gateway's answers name no claim, so they are credited strictly in order** (`answeredClaimAt`): an answer
+  is never moved to a newer claim than the one it answered, and never falls back to the last claim. A
+  departed contender's claims stay queued, so a late answer to one is never credited to its replacement. A
+  `lease.error` (it answers a claim without naming it), an answer with no claim, or a full claim queue make the
+  order uncertain: every contender goes `pending` and the socket restarts, since no answer to an old socket's
+  claim reaches a new one. A grant credited too late would outlive the gateway's. **A stale-stream release retires
+  every claim still out** (`generation`): they keep their FIFO slots, so later answers still match in order, but a
+  delayed answer to one grants nothing to the same contender after it resumes.
+- **Background rounds write only as `holder` with an unexpired grant, checked before EVERY send step.** Stricter
+  than web: no `fallback` standing. Standby, no answer, a closed or silent socket, `lease.error`, or settings not
+  current (a pushed revision newer than the read, or a read older than 60 s) send nothing. A grant lost mid-round
+  answers the crate `accountChanged` and the round ends.
+- **Simulation sends nothing** (`simulation on`, persisted in `simulation.json`; `repl.ts` passes
+  `preprocessStore.getSimulation`): the driver's sync stands down and releases every lease, and the drive loop checks
+  it again immediately before every place, amend and cancel, so turning it on stops a round already running. A
+  pre-entry tighten under simulation refuses its opening. An unreadable flag counts as on.
+- **The pre-entry tighten runs on the device that sends the order, whatever its standing** (as web, TEAL-648):
+  `tightenThenAdmitAutoStop` (exported from `auto-stop/index.ts` for the gate) runs the crate's tighten to its end,
+  then returns `admitOrder` under this process's Auto SL state; `autoStopActive` says when the gate takes that
+  path. **The admission is read after the tighten and applied in the same synchronous
+  step, inside the driver's queue** (`inputOf`, `apply`): two openings never admit against one budget, and a fill
+  or a lower limit that landed during the tighten is read. A confirmed Auto SL off retires the maintainer at once
+  (`active` reads the settings, not the 5 s sync), and an opening queued under it is refused, never admitted
+  without its stop. It still writes only on current settings, waits up to 5 s for a running round
+  (serialized with rounds; one that waited longer is refused and never runs later).
+- **The frozen max loss record follows the lease** (TEAL-726, as web's `frozenWriter`). The settings read carries
+  `enforcedRiskAutoStopFrozen`, and a route without it reads as not current, so nothing writes. **Settings requests
+  are numbered when sent, and answers are ordered by that number, never by clock**: an older answer never replaces
+  a newer one (frozen writes do not move the critical revision), a pushed revision and a `settings.resync` are
+  tracked apart, and a new grant writes nothing, and admits no opening, until an answer to a request sent after the
+  grant is installed (`requestEnforcedRiskReadAfterNow`, `enforcedRiskSettingsReadSeq`). **Changes are side by
+  side**: each round or tighten diffs the core's record before and after and queues the sides it changed, tagged
+  with the grant it ran under (`send` for a pre-entry tighten). A side whose grant ended is dropped, never sent, so
+  the next holder's freeze is never overwritten. One PATCH (`writeAutoStopFrozen`) is out at a time; sides changed
+  meanwhile go after it settles. **Writes are fenced by the frozen record's write counter** (NX #11883):
+  `enforcedRiskAutoStopFrozenRevision` on every read and PATCH snapshot (0 when absent), and the PATCH body is
+  `{enforcedRiskAutoStopFrozen, enforcedRiskAutoStopFrozenBase: <number>}`; there are no expected sides or per-side
+  ids, and sending the old `Expected` key is a 400. **The base is the higher of the installed
+  read's counter and this process's last taken write's `frozenRevision`** (`frozenBase`), until the read requested
+  after that write's answer is installed: a read sent before the answer never rewinds it, a late answer never names a
+  counter a read already passed, a follow-up queued behind the CLI's own write lands, and a batch split across writes
+  names each previous write's counter in turn. Every change is checked against the installed read first. If the record moved since the base (anyone's write, web's included),
+  the server writes nothing and names every side: they are all dropped, the returned counter is NOT adopted, and no
+  frozen write goes out until the read requested after it is installed (`frozenReadBarrier`). A failed write keeps
+  its changes and recomputes the base when it is retried on the next run, unless a newer read shows the side moved
+  from what the change started from (`movedSince`): then the read decides. A change built on this process's own
+  write is checked from the read after that write landed, and starts from that write's start if it did not land. A
+  write taken with no counter in its answer counts from its base and holds further writes until the read after it; a
+  round over a read that already passed a write still out starts from that read, never from the write; what a
+  run started over is taken with its `before` (`frozenRunStart`), since a change may be sent or answered while it runs. A change
+  queued behind its own write stays over a read that shows that write, and a change made over a read newer than the
+  write's base waits for the read after that write's answer. The core's record is the stored one with
+  the unconfirmed sides over it, so another device's side on the same account stays; an acknowledged side is kept
+  over it until a read sent after the write is installed. No read resets the record while a round or tighten is
+  running. **When the grant's read is installed, an unsent change from before it is checked against the side it
+  adopted** (`changedFrom`, local only): one whose side differs is dropped and the read decides; unsent changes
+  never price a stop over another device's record. **Grant numbers are unique across instances and a round's change
+  is bound to its tracked entry**: a replaced exchange instance under the same name drops the old one's unsent
+  changes, and a round that ends after the replacement captures nothing. Account/symbol maps are null-prototype
+  (`emptyRecord`, `own`), so an account named `constructor` is written like any other.
+- **A grant settles before it writes** (as web's `TAKEOVER_SETTLE_MS`): a round waits 2 s for a write the previous
+  holder had in flight to show, then for an account frame after it (10 s without one), as well as for the post-grant
+  settings read. **Only an account observation ends it early** (`accountObserved`: private stream initialized and
+  healthy, positions and orders loaded); a ticker on a dead private stream does not. No round runs while the book is
+  not loaded (`bookLoaded`), the fallback included. A takeover lost before that read landed clears its barrier, so this device's openings are not
+  refused as "taking over" while it stands by.
+- **The settings link is web's** (`criticalSettingsLink.ts`): `settings.subscribed`, `settings.resync` and
+  `settings.unavailable` each require a fresh read, and while the gateway's link is down a read is current for 15 s
+  (`ENFORCED_RISK_LINK_DOWN_CURRENT_MS`), not 60, with reads every 10 s. A pushed revision or resync no read has caught
+  up with makes `readEnforcedRiskSettings` answer `updating` where the stored read has the mode on: the gate refuses an
+  opening (or algo start) NotSent, naming the failed read's `cause`, until the read lands; closes and fills still use
+  the stored read. **A stored read with the mode off is always `known`**: a user who has it off is never held up, even
+  while the settings service is down (the price is that a push turning it on counts only once it is read). With no
+  stored read it answers `updating` too (closes under the crate's defaults), never `off`: the setting may be on.
+- **The lease renews only while this process can maintain**: a frame notes the lease only when the settings read is
+  current, so with reads failing or the stream down it lapses after its frame window and a device that can maintain
+  takes over.
+- **The gate reaches the maintainer through `cliAutoStopHost`** (`auto-stop/index.ts`, set in `repl.ts`): an answered
+  Auto SL entry and the stop it carried are recorded as Auto SL's (`noteOwnEntry`), a trader's size-less stop takes the
+  side's Full slot before it is sent and hands it back on a definitive refusal (`takeFullSlot` / `restoreFullSlot`),
+  and an opening algo on an Auto SL side is priced at the side's frozen max loss (`algoStart`), refused while settings
+  are behind or a takeover read is out.
+- **Which stops are Auto SL's is sent to the server** (`writeAutoStopOwned`, the crate's `takeOwnedRecord`): a stop
+  the venue cannot tag (Bybit's Full slot) is Auto SL's only by that record, merged as a set. Only what changed since
+  the last call travels, and each change is sent once, in turn; a failed one stays at the head for the next run.
+- **An Auto SL opening carries its stop** (the crate's CLI gate, as web's `applyBracketStop`): the order holds the
+  bracket the reservation priced, so a fill is stopped even if the REPL drops before the maintainer's next round.
+  As on web, an add goes bare where a Full stop already covers its fill.
+- **A stop never moves farther on a count that may be low** (TEAL-1150): the driver gives the maintainer the fills the
+  position has not shown yet (`unprovenCliFills`, cli-core's `ledger.ts`), and a read that proves them schedules a round.
+- **`pause` and `readOrders` steps send nothing**: a pause answers `done` after its wait, and an orders read only once
+  the store holds a read asked for after the step. Of the crate's recheck times for a side, the earliest wins.
+- **What Auto SL waits on is the crate's answer too** (`AutoStopMaintainer.waits`: an unread balance, a side not judged
+  since the turn-on, an out-of-date list, unread data, a stop not shown yet). `waits.ts` only dates and words it, for
+  `autosl status` and one `warn` per wait after 15 s (web's `BALANCE_WAIT_NOTICE_MS`), with all accounts in one line because
+  the terminal drops lines past its rate limit. It is asked after each round and never schedules one. Refusals
+  (past max loss, a rejected stop) are the crate's own warnings, not waits. **An out-of-date or incomplete list proves
+  nothing**: a stop only it shows is `unproven`, a wait it no longer shows goes back to the crate as `kept` and is
+  answered again, and status says `unknown`. For 30 s after a stop is sent no text asks for
+  one's own; past that it does, whatever the lists' state: the stop may never have landed.
+  `storeViewOf` only reads; a run's view goes through `runViewOf`, which first settles the fills the store proves.
+- **`breakeven` on Auto SL's own stop makes it the trader's** (cli-core's `editTraderStop`); `move` and `bump` do not.
+- **An exclusion the crate forgot is scoped to its revision and written back** (TEAL-600): an excluded flat symbol is
+  visited so the crate can forget the mark when it sees the side flat. Each forgotten mark keeps the critical
+  `revision` of the read it was seen under; reads at that revision are applied without it until the stored record
+  drops it, and a read at another revision drops the mark (an off/on cycle may have excluded a new trade there).
+  `writeAutoStopExcludedForget` PATCHes `{enforcedRiskAutoStopExcludedForget: [[account, symbol, side], ...]}` with
+  `X-Tealstreet-Critical-Base`, one revision and at most 32 KiB per write. 200 answers the sides removed; 409
+  `critical_settings_moved` drops that revision's marks and the next read decides; any other failure keeps the mark
+  and retries after the next round. A mark read without a revision stays local.
+- **A script's close/open split is the crate's** (`HostBindings.classifyExposure` -> `cliClassifyExposure`), so the
+  close a script sends first is the one the CLI gate then admits the opening against.
+- **Renews only on private-stream frames** (`privateStreamLive`); 10 s without one releases once and stops
+  claiming until frames resume.
+- **An opening waits for a maintainer still starting** (`awaitReady`, up to 5 s: the engine loading, a settings read,
+  a takeover's read). `active` is true from the moment Auto SL is on, so an early opening is never priced on the path
+  without it; one that cannot be served in time is refused with the real cause. An algo start is synchronous, so it
+  is refused with that cause at once. The driver's loops are self-rescheduling timeouts (`every`), never intervals.
+- **The maintainer is REPL only.** `startAutoStop` is called from `startRepl` alone, before the prompt, and
+  `stopAutoStop` on both exits (it releases every lease first); a login change rebuilds it.
+- **One-shot commands use `one-shot.ts`**: no socket, no lease, and no write to an existing stop. An opening is
+  admitted by the same crate class on the STORED frozen max loss (re-read when not current; refused, saying so, when it
+  cannot be read) with `stopsStay`: the crate also checks it against the stops where they are and refuses what only a
+  moved stop would fit. A side with no frozen record (a new position) uses the setting. The stop it carries is recorded
+  as Auto SL's, and `saveOneShotAutoStop` awaits that write before the process exits. An opening chase or TWAP is
+  refused. Known gap: a one-shot `stop` or `breakeven` does not take Auto SL's Full slot over.
+- **Nothing under `auto-stop/` imports `rust-engine` statically** (it reads the wasm asset at import): the engine
+  registers the maintainer class in `core.ts` when it loads. `terminal-gone.test.ts` runs without a wasm build in CI.
+- `autosl off` is refused from a webhook body or web-tab `cmd:exec` locally in `repl.ts`; cli-core's
+  `webhookRefusal` list should carry `autosl` too.
+
+### Spike rules in the REPL (`src/spike-triggers/`, TEAL-1316)
+
+The CLI HOSTS the crate's `SpikeEngineHost` through the host shared with the web
+(`packages/script-api-core/src/order/spikeTriggers`); there is no rule logic in TypeScript here.
+
+- **It lives and dies with Auto SL's gateway socket** (`onGateway` in `auto-stop/index.ts`), so a login change
+  rebuilds both. Its lease is its own (`spike:<Auto SL's lease key>`), always claimed `visible: false`. No answer from
+  the gateway means nothing fires; there is no fallback standing.
+- **Only a `landed` claim sends** (`claims.ts`). A 4xx is `failed`; a lost or unclear answer returns nothing, and the
+  engine's own 5 s wait ends the firing unsent. Keep the claim timeout under that wait.
+- **Orders take the typed command's path** (`orders.ts`): `prepareCliOrder`, `openingGuards`, `startCliChase`, the
+  audit log. A deferred Auto SL opening is sized as it is sent, so the size told to the engine is `cliOrderAsSent`.
+  `fatFingerCeiling` (USD, synced) is asked before the send and again after Auto SL's wait (`checkCliOrderAtSend`), at
+  the size and price of that moment. A market opening whose price stalled (`priceAge.ts`) is refused at both, limit on
+  or off. A rule's close skips the TradFi preflight (`prepareRuleClose`); a typed close does not. No order id back is
+  audited `sent, not confirmed`.
+- **Simulation is standing `off`**: every send is refused `notSent`, and so is every cancel except of a rule's own limit.
+  Stopping a chase still works.
+- **On exit** `stopAutoStop()` stops the hosts, then `spikeOrdersEnded()` waits up to 5 s for their cancels and chases
+  before the exchanges stop. `left-behind.ts` files name their process, so a CLI still running is not taken for dead.
+- **Rules are saved whole against the critical revision** (`saveSpikeTriggers`); a rule this version cannot read is
+  written back untouched. A server without the field reads as `spikeTriggers: undefined`, never as no rules.
+- `spike add|edit|arm|disarm|remove` are refused from a webhook body or web-tab `cmd:exec`. In the shell, `add`, `edit`
+  and `arm` run through `runSingleCommand` because they need the market and Auto SL's state.
+- `session.wasm.test.ts` fires a rule on the real engine (`SAFE_CEX_WASM_TESTS=1`).
 
 ### `login` / `logout` / `auth` exist as subcommands AND REPL commands
 
@@ -399,7 +582,9 @@ console, not the adapter) through `setConsoleTap`. That tap is load-bearing:
 Bybit answers a rejected key with HTTP 200 and only LOGS it, so without it the
 run printed a zeroed balance and reported `OK`. `connectToAccount` reports a
 failed connect by printing, never throwing, so its code comes from the captured
-line (`connectFailureCode`). Codes live in `oneShotResult.ts`; the docs table in
+line (`connectFailureCode`). Text mode uses the same tap and `summarizeOneShot` for its exit code
+(TEAL-1172). `createExchange` sets `confirmPlacements`, so a venue that decides after its answer
+(list in `placementConfirmation.ts`) is waited for. Codes live in `oneShotResult.ts`; the docs table in
 `reference/commands.md#json` must list every one.
 
 ## Startup checkin (web mount gate)
@@ -576,6 +761,13 @@ still render watch messages while waiting for their first candle.
 
 **Exchange events (`✓ Fill:`, command output, `Exchange error:` / `warning:`) are wired by `setupExchangeListeners`, once per emitter** — `use` on an already enabled account returns the same exchange, and re-wiring it printed every fill once per switch. Add handlers there; never call `exchange.emitter.on(...)` at a call site.
 
+**One account, one connection.** `ExchangeManager.enable` shares a connect that is still running, and
+`account <name>` goes through it (`CLIPlatformAdapter.connectAccount`). It used to open its own, so typing it while
+the startup connect ran left two engines: every fill printed twice, was counted twice by enforced risk, and put Auto
+SL's stop too close. **The manager's `onConnected` attaches the listeners** (`repl.ts`), for every way in: an override run
+(a web tab's `cmd:exec`, a scoped `when`) skips the session update, so wiring there left its fills uncounted. The
+connect runs outside the command's adapter context, or later fills would print to a finished web command. Never pair `createExchange` with `startExchange` outside the manager in the REPL.
+
 **`logger.ts` must add no module-level timers at all.** `src/index.ts` imports
 it at the top, so every subcommand pays for it: a ref'd `setInterval` here meant
 `account add`, `exec` and friends printed their output, finished, and then hung
@@ -704,10 +896,11 @@ name}` footer segment auto-runs the named script ~1×/sec
   `set ec`, blocking waits, and capture writeback all see failures.
   Do not collapse returned failures back into plain `{ handled: true }`.
   `command-outcome.ts` restores allowlisted `errorDetails` (including client IDs,
-  unknown outcomes and partial accepted IDs) before the REPL throws. Its retry
-  loop stops on unknown outcomes or accepted partial members; it must never
-  reissue the whole write in those cases. Fully rejected operations retain the
-  explicit retry count and the already-reported flag.
+  unknown outcomes and partial accepted IDs) before the REPL throws. `retry` repeats a
+  command only when it is proven `notSent` with no effects. A rejection, an unknown
+  outcome or a missing one is never repeated. `retry N script:<name>` follows the same
+  rule over every write the run made, even ones the script caught (`script-runner.ts`
+  `trackWrites`), on top of the idempotent gate.
 - **`FilePreprocessStore` (`src/preprocess-store.ts`).** Subclasses
   `MemoryPreprocessStore` from `cli-core` to persist vars/aliases to
   `~/.tealstreet/vars.json` + `~/.tealstreet/aliases.json` after every

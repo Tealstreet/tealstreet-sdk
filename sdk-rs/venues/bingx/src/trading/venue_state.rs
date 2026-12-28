@@ -1,6 +1,6 @@
 //! BingX's VENUE_STATE section (`Venue::export_venue_state`): what a frame-fed
-//! engine's writes read that the store frames do not carry. Places refuse until
-//! the position mode is known, and amends need each open order's native
+//! engine's writes read that the store frames do not carry. Places, leverage
+//! and price moves read an unknown position mode first, and amends need each open order's native
 //! observation (kind, position side, attached, native status).
 //!
 //! Version 6, little-endian: a version byte; a flags byte (mode known); the
@@ -12,11 +12,14 @@
 //! Versions 1 and 2 cannot prove absence; v1 also omits typed native originals.
 use super::{LINKED_DURING, Observation, Trading, UNKNOWN_DURING, cascade, protection};
 use safe_cex_engine::model::OrderStatus;
+use safe_cex_engine::restart_state::Refusal;
 
 const VERSION: u8 = 6;
 const MODE_KNOWN: u8 = 1;
 /// The restart record's own version, apart from the handoff section's.
-const RESTART_VERSION: u8 = 1;
+const RESTART_VERSION: u8 = 2;
+/// The record one tab kept for itself, taken in once.
+const TAB_RESTART_VERSION: u8 = 1;
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(&(value.len() as u32).to_le_bytes());
@@ -161,27 +164,56 @@ impl Trading {
         out
     }
 
-    /// The bracket links an engine restarted for this account restores
-    /// (TEAL-501): a version byte and the pruned link JSON. Only the links
-    /// travel; observations and fences are re-read by the new engine.
-    pub(crate) fn export_restart_links(&mut self, store: &safe_cex_engine::Store) -> Vec<u8> {
+    /// The bracket links this account's engines share, across restarts and tabs
+    /// (TEAL-501): a version byte and their JSON. Only the links travel;
+    /// observations and fences are re-read by each engine. `None` writes nothing.
+    pub(crate) fn export_restart_links(
+        &mut self,
+        store: &safe_cex_engine::Store,
+    ) -> Option<Vec<u8>> {
         let mut out = vec![RESTART_VERSION];
-        serde_json::to_writer(&mut out, &self.links.restart_snapshot(&self.jobs, store))
+        serde_json::to_writer(&mut out, &self.links.export_shared(&self.jobs, store)?)
             .expect("bracket links");
-        out
+        Some(out)
     }
 
-    /// Restore [`Trading::export_restart_links`]; `false`, applying nothing,
+    /// Merge [`Trading::export_restart_links`] in; refused, applying nothing,
     /// for another version, malformed JSON, links outside their bounds or a
     /// record claiming lost pending evidence.
-    pub(crate) fn restore_restart_links(&mut self, bytes: &[u8]) -> bool {
-        let Some((&RESTART_VERSION, json)) = bytes.split_first() else {
-            return false;
-        };
-        let Ok(links) = serde_json::from_slice::<cascade::LinkState>(json) else {
-            return false;
-        };
-        links.valid() && self.links.restore(links)
+    pub(crate) fn restore_restart_links(&mut self, bytes: &[u8]) -> Result<(), Refusal> {
+        let (&version, json) = bytes.split_first().ok_or(Refusal::Malformed)?;
+        let record = match version {
+            RESTART_VERSION => serde_json::from_slice(json),
+            TAB_RESTART_VERSION => serde_json::from_slice(json).map(cascade::Record::from_links),
+            _ => return Err(Refusal::Version),
+        }
+        .map_err(|_| Refusal::Malformed)?;
+        if !record.bounded() {
+            return Err(Refusal::TooLarge);
+        }
+        if !record.valid() {
+            return Err(Refusal::Malformed);
+        }
+        self.links.merge_shared(record)
+    }
+
+    /// Note what a complete account order read sent at `listed` proves closed.
+    pub(crate) fn observe_restart_links(
+        &mut self,
+        store: &safe_cex_engine::Store,
+        listed: Option<f64>,
+    ) {
+        self.links.observe(store, listed);
+    }
+
+    /// Brackets dropped for room that were not known closed.
+    pub(crate) fn restart_links_dropped(&self) -> u32 {
+        self.links.dropped_open()
+    }
+
+    /// Bracket legs whose exact order ID this engine holds.
+    pub(crate) fn restart_link_count(&self) -> u32 {
+        self.links.leg_count()
     }
 
     /// Replace the observations with a data source's; `false` leaves them as

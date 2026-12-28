@@ -32,8 +32,8 @@ const algoWs = (t, row, extra = {}) => records.push({ t, type: 'ws', url: PRIVAT
 const touch = { success: true, timestamp: EPOCH, asks: [{ price: 60001, quantity: 1 }], bids: [{ price: 59999, quantity: 1 }] };
 const algoPlaced = (ids) => ok({ rows: ids.map((orderId) => ({ orderId })) });
 const algoRequest = (body) => ({ ...body, brokerId: BROKER });
-const positional = (stop = 58500) => algoRequest({ reduceOnly: true, symbol: 'PERP_BTC_USDT', algoType: 'POSITIONAL_TP_SL', childOrders: [
-  { reduceOnly: true, algoType: 'STOP_LOSS', type: 'CLOSE_POSITION', triggerPriceType: 'MARK_PRICE', side: 'SELL', triggerPrice: String(stop) },
+const positional = (stop = 58500, stopSource = 'MARK_PRICE') => algoRequest({ reduceOnly: true, symbol: 'PERP_BTC_USDT', algoType: 'POSITIONAL_TP_SL', childOrders: [
+  { reduceOnly: true, algoType: 'STOP_LOSS', type: 'CLOSE_POSITION', triggerPriceType: stopSource, side: 'SELL', triggerPrice: String(stop) },
   { reduceOnly: true, algoType: 'TAKE_PROFIT', type: 'CLOSE_POSITION', triggerPriceType: 'MARKET_PRICE', side: 'SELL', triggerPrice: '65000' },
 ] });
 const trailing = (callback) => algoRequest({ symbol: 'PERP_BTC_USDT', type: 'MARKET', algoType: 'TRAILING_STOP', callbackValue: String(callback), side: 'SELL', reduceOnly: true, quantity: '0.023', triggerPriceType: 'MARKET_PRICE' });
@@ -90,12 +90,20 @@ command(2400, 'placeOrders', { orders: [{ symbol: 'BTCUSDT', type: 'stop_market'
 pendingAlgo.push(leaf(300, 300, 'STOP', 58000, 0.005, { triggerPriceType: 'MARKET_PRICE' })); pendingSnapshot();
 http('POST', '/v3/algo/order', null, algoPlaced([300]), algoRequest({ symbol: 'PERP_BTC_USDT', type: 'MARKET', algoType: 'STOP', side: 'SELL', triggerPrice: '58000', triggerPriceType: 'MARKET_PRICE', reduceOnly: true, quantity: '0.005' }));
 algoWs(2800, leaf(300, 300, 'STOP', 58000, 0.005, { triggerPriceType: 'MARKET_PRICE' }));
-command(3200, 'placeOrders', { orders: [{ symbol: 'BTCUSDT', type: 'stop_market', side: 'sell', amount: 0, price: 58500 }] });
-pendingAlgo = pendingAlgo.filter((r) => r.rootAlgoOrderId !== 200); pendingAlgo.push(pair(400, 401, 402, 58500)); pendingSnapshot();
+// Another trigger source cannot be edited in place, so both replace the pair. Rust first reads
+// WOO's own word that the old one is cancelled; TS trusts the acknowledgement.
+command(3200, 'placeOrders', { orders: [{ symbol: 'BTCUSDT', type: 'stop_market', side: 'sell', amount: 0, price: 58500, slTriggerType: 'last_price' }] });
+const replaced = pair(400, 401, 402, 58500);
+replaced.childOrders[0].triggerPriceType = 'MARKET_PRICE';
+pendingAlgo = pendingAlgo.filter((r) => r.rootAlgoOrderId !== 200); pendingAlgo.push(replaced); pendingSnapshot();
 http('DELETE', '/v3/algo/order/200', null, { success: true, status: 'CANCEL_SENT' });
-http('POST', '/v3/algo/order', null, algoPlaced([401, 402, 400]), positional());
+const cancelled = pair();
+cancelled.algoStatus = 'CANCELLED';
+for (const child of cancelled.childOrders) child.algoStatus = 'CANCELLED';
+http('GET', '/v3/algo/order/200', null, ok(cancelled), undefined, { impl: 'rust' });
+http('POST', '/v3/algo/order', null, algoPlaced([401, 402, 400]), positional(58500, 'MARKET_PRICE'));
 algoWs(3600, { algoOrderId: 200, algoStatus: 'CANCELLED' });
-algoWs(3750, pair(400, 401, 402, 58500));
+algoWs(3750, replaced);
 command(4200, 'placeOrders', { orders: [{ symbol: 'BTCUSDT', type: 'trailing_stop_market', side: 'sell', amount: 0, price: 59000, slTriggerType: 'last_price' }] });
 pendingAlgo.push(trailingRow(500, 1000)); pendingSnapshot();
 http('POST', '/v3/algo/order', null, algoPlaced([500]), trailing(1000));

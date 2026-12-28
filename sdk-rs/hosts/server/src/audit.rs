@@ -324,6 +324,9 @@ pub fn typed(command: &Command) -> Option<Map<String, Value>> {
     let json = match command {
         Command::PlaceOrders { orders, .. } => json!({"op": "placeOrders", "orders": orders}),
         Command::CancelOrders { ids, .. } => json!({"op": "cancelOrders", "ids": ids}),
+        Command::CancelOrdersWithoutStop { ids, .. } => {
+            json!({"op": "cancelOrders", "ids": ids, "withoutStop": true})
+        }
         Command::CancelOrdersWithSymbols { orders, .. } => {
             let orders: Vec<Value> = orders
                 .iter()
@@ -451,7 +454,11 @@ pub fn line(who: &Who, origin: &str, fields: &Map<String, Value>, result: Value)
 }
 
 pub fn log(who: &Who, origin: &str, fields: &Map<String, Value>, result: Value) {
-    let line = line(who, origin, fields, result).to_string();
+    write(&line(who, origin, fields, result));
+}
+
+pub fn write(line: &Value) {
+    let line = line.to_string();
     #[cfg(test)]
     CAPTURED.with(|lines| {
         if let Some(lines) = lines.borrow_mut().as_mut() {
@@ -469,12 +476,13 @@ thread_local! {
 }
 
 /// Stage names in pipeline order, as they appear under `stages_us`.
-pub const STAGES: [&str; 6] = [
+pub const STAGES: [&str; 7] = [
     "received",
     "admitted",
     "queued",
     "sent",
     "responded",
+    "decided",
     "replied",
 ];
 
@@ -486,6 +494,8 @@ pub struct Stages {
     pub queued: Option<Instant>,
     pub sent: Option<Instant>,
     pub responded: Option<Instant>,
+    /// When a venue that decides after its answer had taken or refused every order (TEAL-1287).
+    pub decided: Option<Instant>,
     pub replied: Option<Instant>,
 }
 
@@ -499,6 +509,7 @@ impl Stages {
             self.queued,
             self.sent,
             self.responded,
+            self.decided,
             self.replied,
         ];
         let origin = stamps.iter().flatten().min()?;
@@ -519,6 +530,7 @@ impl Stages {
 
 static TYPED_SETTLED: AtomicU64 = AtomicU64::new(0);
 static TYPED_UNKNOWN: AtomicU64 = AtomicU64::new(0);
+static TYPED_DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
 /// Counts one typed `order.outcome`/`order.actionOutcome` as it is sent.
 pub(crate) fn note_typed_outcome(outcome: &Value) {
@@ -528,11 +540,19 @@ pub(crate) fn note_typed_outcome(outcome: &Value) {
     }
 }
 
+/// Counts one algo start or edit handed to its job: settled, and dispatched rather than
+/// unknown, since its outcome is the job's own to report (TEAL-1265).
+pub(crate) fn note_typed_dispatch() {
+    TYPED_SETTLED.fetch_add(1, Ordering::Relaxed);
+    TYPED_DISPATCHED.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Process-lifetime typed receipt counts for `/health`.
 pub fn typed_outcomes() -> Value {
     json!({
         "settled": TYPED_SETTLED.load(Ordering::Relaxed),
         "unknown": TYPED_UNKNOWN.load(Ordering::Relaxed),
+        "dispatched": TYPED_DISPATCHED.load(Ordering::Relaxed),
     })
 }
 
@@ -662,12 +682,13 @@ mod tests {
             queued: at(135),
             sent: at(900),
             responded: at(45_000),
+            decided: at(45_050),
             replied: at(45_100),
         };
         let offsets = stages.offsets().expect("a stamped command has offsets");
         assert_eq!(
             offsets,
-            json!({"received":0,"admitted":120,"queued":135,"sent":900,"responded":45000,"replied":45100})
+            json!({"received":0,"admitted":120,"queued":135,"sent":900,"responded":45000,"decided":45050,"replied":45100})
         );
     }
 
@@ -700,6 +721,7 @@ mod tests {
             queued: late,
             sent: late,
             responded: late,
+            decided: late,
             replied: late,
         };
         let mut fields =
@@ -712,7 +734,7 @@ mod tests {
         assert!(offsets.values().all(Value::is_u64));
         fields.remove("stages_us");
         let bare = line(&who(), "socket:1/client:2", &fields, "ok".into()).to_string();
-        assert!(stamped.len() - bare.len() < 160, "stage fields stay small");
+        assert!(stamped.len() - bare.len() < 190, "stage fields stay small");
         assert!(!stamped.contains("secret"));
     }
 
@@ -777,6 +799,17 @@ mod tests {
         // Other tests settle receipts concurrently; this test's own five are a floor.
         assert!(delta("settled") >= 5);
         assert!(delta("unknown") >= 2);
+    }
+
+    /// An algo dispatch settles without reading as unknown (TEAL-1265).
+    #[test]
+    fn an_algo_dispatch_counts_as_dispatched_not_unknown() {
+        let before = typed_outcomes();
+        note_typed_dispatch();
+        let after = typed_outcomes();
+        let delta = |key: &str| after[key].as_u64().unwrap() - before[key].as_u64().unwrap();
+        assert!(delta("settled") >= 1);
+        assert!(delta("dispatched") >= 1);
     }
 
     fn who() -> Who {

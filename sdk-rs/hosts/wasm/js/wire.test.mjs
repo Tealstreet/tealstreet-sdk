@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import { Frame, GREEK_CONVENTIONS, NONE, ORDER_COLUMNS, ORDER_TRIGGER_WORD, SECTION, TICKER_FIELDS, TickerState, marketQuantityUnits, orderEnums, positionEnums } from './wire.mjs';
+import { Frame as ReleasedFrame } from './wire-reference.fixture.mjs';
 
 test('account read markers survive transfer and do not change legacy frames', () => {
   const buffer = new ArrayBuffer(24);
@@ -130,6 +131,29 @@ function numericFrame(sections) {
   }
   return new Frame(structuredClone(buffer, { transfer: [buffer] }));
 }
+
+test('the symbols a position list misses are named, and anything unreadable proves nothing', () => {
+  const kind = SECTION.POSITIONS_COMPLETE_EXCEPT;
+  const words = (section, values, revision) => ({
+    kind: section,
+    revision,
+    length: values.length * 4,
+    write(view, offset) {
+      values.forEach((value, i) => view.setUint32(offset + i * 4, value, true));
+    },
+  });
+  // A one-string table holding "BTC".
+  const strings = words(SECTION.STRINGS, [1, 0, 3, 0x00435442]);
+  const read = (...sections) => numericFrame([strings, ...sections]).positionsCompleteExcept();
+  assert.deepEqual(read(words(kind, [1, 0])), ['BTC']);
+  assert.equal(read(), undefined, 'an older source');
+  for (const [values, revision] of [[[0]], [[0, 0]], [[2, 0]], [[1, 7]], [[1, 0], 1]]) {
+    assert.equal(read(words(kind, values, revision)), undefined);
+  }
+  const many = (count) => words(kind, [count, ...Array(count).fill(0)]);
+  assert.equal(read(many(64))?.length, 64);
+  assert.equal(read(many(65)), undefined, 'more than a list may name');
+});
 
 const tickerTable = (start) => ({
   kind: SECTION.TICKERS,
@@ -835,6 +859,34 @@ test("the venue's no-stop-loss bit (TEAL-963) is additive to triggers and scope"
   assert.equal(frame.orders().slTriggerType(0), 'index_price');
 });
 
+test('the hedge leg (TEAL-487) reads both ways across releases', () => {
+  const frame = withStrings(numericFrame([revisedTable(SECTION.ORDERS)]));
+  const count = 2;
+  const data = Math.ceil((frame.first(SECTION.ORDERS).offset + 4 + count * 20) / 8) * 8;
+  const words = data + count * ORDER_COLUMNS.length * 8 + count * 32;
+  const view = new DataView(frame.buffer);
+  // A reader from before the field, and everything the current one read before it.
+  const older = () => {
+    const table = new ReleasedFrame(frame.buffer).orders();
+    return [0, 1].map((i) => [table.tpTriggerType(i), table.slTriggerType(i), table.enums[i], table.price[i]]);
+  };
+  const others = () => {
+    const table = frame.orders();
+    return [0, 1].map((i) => [table.tpTriggerType(i), table.slTriggerType(i), table.stopScope(i), table.stopLossAbsent(i)]);
+  };
+  // An older server leaves the bits clear: the leg is unknown, never guessed.
+  const original = view.getUint32(words, true) | ORDER_TRIGGER_WORD.STOP_LOSS_ABSENT | (2 << ORDER_TRIGGER_WORD.STOP_SCOPE_SHIFT);
+  view.setUint32(words, original, true);
+  assert.equal(frame.orders().positionSide(0), undefined);
+  const before = [older(), others()];
+  for (const [bits, side] of [[1, 'long'], [2, 'short'], [3, undefined]]) {
+    view.setUint32(words, original | (bits << ORDER_TRIGGER_WORD.POSITION_SIDE_SHIFT), true);
+    assert.equal(frame.orders().positionSide(0), side);
+    assert.equal(frame.orders().positionSide(1), undefined);
+    assert.deepEqual([older(), others()], before);
+  }
+});
+
 test('revised table extensions cannot borrow bytes from a later section', () => {
   const readers = new Map([[SECTION.MARKETS, 'markets'], [SECTION.TICKERS, 'tickers'], [SECTION.ORDERS, 'orders'], [SECTION.POSITIONS, 'positions'], [SECTION.SETTINGS, 'settings'], [SECTION.FILLS, 'fills']]);
   for (const [kind, reader] of readers) {
@@ -1143,11 +1195,12 @@ test('revised fills preserve raw orphan symbols before aligned optional financia
 });
 
 test('capabilities decode the words engine/src/capabilities.rs pins', () => {
-  const capabilities = (flags, enums) =>
+  const frameOf = (flags, enums) =>
     numericFrame([{ kind: SECTION.CAPABILITIES, length: 8, write: (view, at) => {
       view.setUint32(at, flags, true);
       view.setUint32(at + 4, enums, true);
-    } }]).capabilities();
+    } }]);
+  const capabilities = (flags, enums) => frameOf(flags, enums).capabilities();
   assert.deepEqual(capabilities(1 | (1 << 10) | (1 << 12) | (1 << 14), 2 | (1 << 4) | (2 << 8) | (3 << 12) | (4 << 16)), {
     clientOrderLookup: true,
     fillHistory: false,
@@ -1182,6 +1235,7 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
     enforcesReduceOnly: false,
     reduceOnlyMarket: false,
     refusesRestingEntryLegs: false,
+    attachedStopStartsWhenWhole: false,
     referrer: false,
     account: 'afterLoad',
     cancelAll: 'eachPlacedSymbol',
@@ -1222,11 +1276,29 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
   const bitunix = capabilities(0, (7 << 20) | (4 << 24));
   assert.equal(bitunix.positionHistory, 'bitunix');
   assert.equal(bitunix.closedPositionFormat, 'bitunix');
-  assert.throws(() => capabilities(0, 8 << 20), /unknown capability positionHistory/);
-  assert.throws(() => capabilities(0, 5 << 24), /unknown capability closedPositionFormat/);
-  assert.throws(() => capabilities(0, 3 << 28), /unknown capability fillHistoryTime/);
-  assert.throws(() => capabilities(0, 4 << 8), /unknown capability leverageQuery/);
-  assert.throws(() => capabilities(0, 9), /unknown capability account/);
+  assert.equal(capabilities(0, 8 << 20).positionHistory, 'bybitLifecycles');
+  // An unknown history reader leaves the rest of the record readable.
+  const newer = capabilities(1 << 15, (9 << 20) | (5 << 24) | (2 << 28) | 2);
+  assert.deepEqual(newer, capabilities(1 << 15, (2 << 28) | 2));
+  assert.equal(newer.positionHistory, 'unsupported');
+  assert.equal(newer.closedPositionFormat, 'unsupported');
+  assert.equal(capabilities(0, 9 << 20).positionHistory, 'unsupported');
+  assert.equal(capabilities(0, 15 << 24).closedPositionFormat, 'unsupported');
+  // An unknown fills time rule loads the account under its own name, never as a known rule.
+  for (const value of [3, 15]) {
+    const { fillHistoryTime, ...rest } = capabilities(1 << 15, (value << 28) | (1 << 20) | 2);
+    const { fillHistoryTime: known, ...older } = capabilities(1 << 15, (1 << 20) | 2);
+    assert.equal(fillHistoryTime, 'unknown');
+    assert.deepEqual(frameOf(1 << 15, (value << 28) | (1 << 20) | 2).unknownCapabilities(), [{ field: 'fillHistoryTime', value }]);
+    assert.equal(known, 'asProvided');
+    assert.deepEqual(rest, older);
+  }
+  assert.equal(capabilities(0, 1 << 28).fillHistoryTime, 'secondsOrMilliseconds');
+  // Every other unknown value could change sizes, leverage or order rules.
+  for (const [name, word] of [
+    ['account', 3], ['cancelAll', 3 << 4], ['leverageQuery', 4 << 8], ['maxLeverage', 4 << 12],
+    ['quantityUnits', 5 << 16],
+  ]) assert.throws(() => capabilities(0, word | (9 << 20)), new RegExp(`unknown capability ${name}$`));
   assert.equal(numericFrame([]).capabilities(), undefined);
 });
 
@@ -1255,8 +1327,16 @@ test('the option record decodes from the third capabilities word', () => {
   assert.equal(capabilities(0, 0).optionCapabilities, null);
   // An engine that predates the record writes two words: the record is absent, not null.
   assert.equal(Object.hasOwn(capabilities(1 << 10, 0, 8), 'optionCapabilities'), false);
-  assert.throws(() => capabilities(1 << 10, 3 << 12), /optionCapabilities.accountGreeks/);
-  assert.throws(() => capabilities(1 << 10, 2 << 16), /optionCapabilities.rfq/);
+  // An unknown greeks source or RFQ role is not available; the rest of the record is unchanged.
+  const rest = 0x3f | (0xf << 8);
+  for (const value of [3, 15]) {
+    assert.deepEqual(capabilities(1 << 10, rest | (value << 12) | (1 << 16)), capabilities(1 << 10, rest | (1 << 16)));
+    assert.equal(capabilities(1 << 10, value << 12).optionCapabilities.accountGreeks, 'none');
+  }
+  for (const value of [2, 15]) {
+    assert.deepEqual(capabilities(1 << 10, rest | (1 << 12) | (value << 16)), capabilities(1 << 10, rest | (1 << 12)));
+    assert.equal(capabilities(1 << 10, value << 16).optionCapabilities.rfq, 'none');
+  }
 });
 
 test('market flags carry quantity units in bits 8..12', () => {
@@ -1684,6 +1764,7 @@ test('the fourth-word capabilities default false on older frames', () => {
       ]);
       assert.equal(frame.capabilities().reduceOnlyMarket, length >= 16 && (extra & 1) !== 0);
       assert.equal(frame.capabilities().refusesRestingEntryLegs, length >= 16 && (extra & 2) !== 0);
+      assert.equal(frame.capabilities().attachedStopStartsWhenWhole, length >= 16 && (extra & 4) !== 0);
     }
   }
 });
@@ -1712,4 +1793,37 @@ test('VENUE_STATE reads as a copy of its bytes, and as absent when malformed or 
   assert.equal(venueStateFrame([2, 3], { length: 3 }).venueState(), undefined);
   assert.equal(venueStateFrame([2, 3], { revision: 1 }).venueState(), undefined);
   assert.equal(stringFrame(['x']).venueState(), undefined);
+});
+
+test('sparse option tickers decode zero Greeks and missing sides without changing ticker columns', () => {
+  const bytes = new Uint8Array(128);
+  const row = new DataView(bytes.buffer);
+  row.setUint32(0, 4, true);
+  row.setUint32(4, 1, true);
+  row.setUint32(8, 0, true);
+  const values = [0.8, 0.75, NaN, 1.2, NaN, 1300, 1310, 0, 18, 0, 0.003, -2, 0.17, 0.5];
+  values.forEach((value, index) => row.setFloat64(16 + index * 8, value, true));
+  const frame = numericFrame([{
+    kind: SECTION.OPTION_TICKERS,
+    length: bytes.length,
+    write(view, offset) { new Uint8Array(view.buffer, offset, bytes.length).set(bytes); },
+  }]);
+  frame.strings = stringFrame(['USDC Greeks']).strings;
+  assert.deepEqual(frame.optionTickers(), [[4, {
+    markIv: 0.8, bidIv: 0.75, askIv: null, bidSize: 1.2, askSize: null,
+    underlyingPrice: 1300, forwardPrice: 1310, minPrice: 0, maxPrice: 18,
+    greeks: { delta: 0, gamma: 0.003, theta: -2, vega: 0.17, rho: 0.5,
+      convention: 'bsQuote', units: 'USDC Greeks' },
+  }]]);
+  assert.equal(frame.tickerDeltas(), undefined);
+});
+
+test('ticker receipts are row and flag pairs, absent unless asked for', () => {
+  const receipts = { kind: SECTION.TICKER_RECEIPTS, length: 16, write(view, at) {
+    [1, 3, 0, 0].forEach((value, slot) => view.setUint32(at + slot * 4, value, true));
+  } };
+  assert.deepEqual([...numericFrame([tickerTable(100), receipts]).tickerReceipts()], [1, 3, 0, 0]);
+  assert.equal(numericFrame([tickerTable(100)]).tickerReceipts(), undefined);
+  assert.throws(() => numericFrame([{ ...receipts, length: 12, write() {} }]).tickerReceipts(), /receipt length/);
+  assert.throws(() => numericFrame([{ ...receipts, revision: 1 }]), /unsupported section 38 revision 1/);
 });
