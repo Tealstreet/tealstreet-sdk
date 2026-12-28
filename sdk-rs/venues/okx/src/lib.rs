@@ -4,6 +4,7 @@ mod closed;
 /// Opaque canonical recipes signed by the injected dispatch provider.
 #[path = "sign/dispatch.rs"]
 pub mod dispatch_signing;
+mod gone_order;
 mod history;
 mod sign;
 mod socket_codec;
@@ -102,6 +103,7 @@ pub enum Pending {
     History(Box<history::Request>),
     Closed(Box<closed::Request>),
     Trade(trading::Request),
+    GoneOrder(gone_order::Request),
     Markets {
         /// This physical discovery read's Background Context, once admitted.
         context: Option<Context>,
@@ -943,6 +945,8 @@ impl Okx {
             let error =
                 safe_cex_engine::VenueError::new(error).kind(safe_cex_engine::ErrorKind::Network);
             self.account_failed(cx, request, error);
+        } else if let Pending::GoneOrder(request) = pending {
+            Self::gone_order_response(cx, request, None);
         } else if let Pending::Trade(request) = pending {
             self.trade_lost(cx, request, error);
         } else if let Pending::History(request) = pending {
@@ -1189,6 +1193,14 @@ impl Venue for Okx {
         }
     }
     // Every census commits its cover (`commit_orders_read_from`).
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.gone_order_get(cx, read);
+    }
+
     fn refreshes_orders(&self) -> bool {
         true
     }
@@ -1357,7 +1369,7 @@ impl Venue for Okx {
         match pending {
             Pending::SocketRefresh { .. } => (),
             Pending::Account(request) => self.account_item(cx, request, item),
-            Pending::Trade(_) => {}
+            Pending::Trade(_) | Pending::GoneOrder(_) => {}
             Pending::History(request) => self.history_item(cx, request, item),
             Pending::Closed(request) => Self::closed_item(cx, request, item),
             Pending::Markets {
@@ -1665,6 +1677,9 @@ impl Venue for Okx {
         {
             return;
         }
+        if let Pending::GoneOrder(request) = pending {
+            return Self::gone_order_response(cx, request, Some(response));
+        }
         if let Pending::History(read) = &pending
             && !read.valid_delivery(cx)
         {
@@ -1809,6 +1824,7 @@ impl Venue for Okx {
                 self.account_read_again(cx);
             }
             Pending::Trade(request) => self.trade_response(cx, request, response),
+            Pending::GoneOrder(request) => Self::gone_order_response(cx, request, Some(response)),
             Pending::History(request) => self.history_response(cx, *request, response),
             Pending::Closed(request) => self.closed_response(cx, *request),
             Pending::Markets {
@@ -1893,6 +1909,10 @@ impl Venue for Okx {
                     }
                 }
                 cx.store.set_markets(merged);
+                // A position on a market listed only now has no row yet.
+                if cx.store.positions_outlisted() {
+                    self.reread_positions(cx);
+                }
                 // A dropped market's last quote leaves with it.
                 if cx
                     .store

@@ -465,7 +465,8 @@ pub struct BybitLinear {
     wallet_values: Option<HashMap<String, f64>>,
     orders_loaded: HashSet<Category>,
     positions_loaded: HashSet<Category>,
-    positions_clean: HashSet<Category>,
+    /// Each category whose last list was whole, with the symbols it could not show.
+    positions_clean: HashMap<Category, Vec<String>>,
     variant: Variant,
     paths: Paths,
     config_error: Option<String>,
@@ -744,7 +745,7 @@ impl BybitLinear {
             wallet_values: None,
             orders_loaded: HashSet::new(),
             positions_loaded: HashSet::new(),
-            positions_clean: HashSet::new(),
+            positions_clean: HashMap::new(),
             variant: options.variant,
             paths,
             config_error,
@@ -3637,6 +3638,34 @@ impl Venue for BybitLinear {
 
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_ordinary(cx);
+    }
+
+    /// By order id Bybit answers any status, up to the last 500 closed orders
+    /// (docs/v5/order/open-order).
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        // An unnamed symbol maps to linear, which an inverse-only account does not hold.
+        let category = self.category_for(&read.symbol);
+        if read.symbol.is_empty() || !self.category_enabled(category) {
+            cx.gone_order_read(read.token, None);
+            return;
+        }
+        self.select_category(category);
+        let query = sign::Query::new()
+            .str("category", self.paths.category)
+            .str("symbol", &read.symbol)
+            .str("orderId", &read.id);
+        self.send_read(
+            cx,
+            Rest::get("/v5/order/realtime", query).signed(),
+            Then::Account(account::Request::GoneOrder {
+                token: read.token,
+                id: read.id,
+            }),
+        );
     }
 
     fn refreshes_orders(&self) -> bool {

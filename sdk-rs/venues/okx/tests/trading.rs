@@ -1,5 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #![allow(dead_code)]
+#[path = "trading/gone_order.rs"]
+mod gone_order;
 #[path = "trading/lost_row_cancel.rs"]
 mod lost_row_cancel;
 mod support;
@@ -606,6 +608,11 @@ fn an_idempotent_cancel_51400_completes_without_an_error_and_reconciles() {
         );
         let out = prepared(&mut e, 6.);
         assert!(
+            terminals(&out, 2).is_empty(),
+            "held until each order's status"
+        );
+        let out = support::gone_reads(&mut e, out, 6., "canceled");
+        assert!(
             !out.iter().any(|action| matches!(
                 action,
                 Action::Notice(
@@ -668,7 +675,8 @@ fn a_gone_stop_blocks_the_replacement_only_until_orders_are_read_again() {
         r#"{"code":"0","data":[{"algoId":"91","sCode":"51400","sMsg":"gone"},{"algoId":"92","sCode":"0","sMsg":""}]}"#,
         6.,
     );
-    let mut reads = prepared(&mut e, 6.);
+    let reads = prepared(&mut e, 6.);
+    let mut reads = support::gone_reads(&mut e, reads, 6., "canceled");
     assert!(matches!(terminals(&reads, 2)[..], [Ok(_)]), "{reads:?}");
 
     let stop = |command| {
@@ -3025,7 +3033,8 @@ fn review_cancel_two_rows(data: &str) -> Vec<Action> {
         &format!(r#"{{"code":"0","data":{data}}}"#),
         6.,
     );
-    prepared(&mut e, 6.)
+    let out = prepared(&mut e, 6.);
+    support::gone_reads(&mut e, out, 6., "canceled")
 }
 
 #[test]
@@ -3320,12 +3329,9 @@ fn cancel_batch_unknown_reporting_distinguishes_satisfied_and_refused_rows() {
         );
         let elements = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
         if code == "51400" {
-            assert_eq!(
-                elements[0],
-                serde_json::json!({
-                    "index": 0, "status": "applied", "effect": "cancel", "targetOrderId": "1"
-                })
-            );
+            // 51400 covers a fill too, and a failed command asks nothing more (TEAL-1262).
+            assert_eq!(elements[0]["status"], "unknown");
+            assert_eq!(elements[0]["error"]["venueCode"], "51400");
         } else {
             assert_eq!(elements[0]["status"], "notSent");
             assert_eq!(elements[0]["error"]["outcome"], "rejected");

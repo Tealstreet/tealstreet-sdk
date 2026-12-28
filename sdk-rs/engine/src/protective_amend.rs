@@ -152,6 +152,18 @@ pub fn refusal(
     if attached(store, order) {
         return None;
     }
+    replacement_refusal(store, order, price, now, reclassifies)
+}
+
+/// The same for any replacement of `order` at `price`, moved or placed anew. `order`
+/// carries the replacement's own trigger type.
+pub fn replacement_refusal(
+    store: &Store,
+    order: &crate::model::Order,
+    price: Option<f64>,
+    now: f64,
+    reclassifies: impl FnOnce(&Store, &crate::model::Order) -> bool,
+) -> Option<String> {
     let name = match order.kind {
         OrderType::StopLoss => "stop",
         OrderType::TakeProfit => "take profit",

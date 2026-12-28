@@ -674,6 +674,7 @@ Orders are split into **regular** (limit/market) and **algo** (SL/TP/trailing) c
 - Before placing a new closePosition order, **fresh orders are fetched from REST** (not from local store, which may be stale due to throttled WebSocket updates)
 - Filters for existing closePosition orders with matching symbol, type, side, and `close === true && !amount`
 - Cancels any conflicting orders before placing the new one
+- The Rust engine cancels each one right before its own replacement and puts it back if Binance refuses the new one (TEAL-1346; `sdk-rs/venues/binance/README.md`)
 - If `closePosition` requested but no position exists and no amount specified, throws an error
 
 **Bracket orders** (entry + SL + TP):

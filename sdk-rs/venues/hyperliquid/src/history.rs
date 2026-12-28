@@ -179,16 +179,25 @@ struct PublicTrade<'a> {
 impl Hyperliquid {
     fn found(&self, order: &safe_cex_engine::model::Order) -> String {
         #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
         struct Found<'a> {
             found: bool,
             order: &'a safe_cex_engine::model::Order,
             #[serde(skip_serializing_if = "<[_]>::is_empty")]
             attached: &'a [crate::account::AttachedOrder],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            attached_stop_client_id: Option<&'a str>,
         }
+        let attached = self.attached_orders(&order.id);
+        let entry = order.client_order_id.as_deref();
         serde_json::to_string(&Found {
             found: true,
             order,
-            attached: self.attached_orders(&order.id),
+            attached,
+            // Only until the list names it.
+            attached_stop_client_id: entry
+                .filter(|_| attached.is_empty())
+                .and_then(|entry| self.attached_stop_client_id(entry)),
         })
         .unwrap()
     }
