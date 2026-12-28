@@ -81,7 +81,7 @@ import {
   ExchangeError,
   nativeTransport,
 } from '@tealstreet/safe-cex-wasm/host';
-import { Frame, LOADED_FLAG, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
+import { Frame, LOADED_FLAG, TICKER_FIELDS, unknownCapabilityFields } from '@tealstreet/safe-cex-wasm/wire';
 import {
   classifiedError,
   engineEventClassified,
@@ -555,6 +555,12 @@ const PRIVATE_HISTORY_READS: ReadonlySet<string> = new Set([
 
 /** The engine commands behind those reads, refused the same way after the caller's input is checked. */
 const PRIVATE_HISTORY_OPS: ReadonlySet<string> = new Set(['fetchFills', 'fetchOrderHistory', 'fetchIncome']);
+
+/** Said when a server's newer value leaves this build unable to read something. */
+const olderThanServer = (what: string): ExchangeError => {
+  const message = `${what} not read: this app is older than the server. Update the app to read them.`;
+  return new ExchangeError(message, { message, kind: 'unsupported', outcome: 'notSent' });
+};
 
 const notReadOnPublicData = (what: string): ExchangeError => {
   const message = `${what} was not read: this account is on public data`;
@@ -1094,6 +1100,17 @@ export class RustEngineExchange extends BaseExchange {
     return this.capabilityRecord;
   }
   private capabilityRecord?: EngineCapabilities;
+  /** The fields whose value only a newer server knows. */
+  private readonly unknownCapabilities = new Set<string>();
+
+  /** Why `method` can't be read, if the server describes it in a way this build does not know. */
+  private readTooNew(method: string): ExchangeError | undefined {
+    if (method === 'fetchHistoricalFills' && this.unknownCapabilities.has('fillHistoryTime'))
+      return olderThanServer('Past fills were');
+    if (method === 'fetchAccountGreeks' && this.unknownCapabilities.has('accountGreeks'))
+      return olderThanServer('Account greeks were');
+    return undefined;
+  }
 
   override get capabilities() {
     const answers = super.capabilities;
@@ -1178,9 +1195,22 @@ export class RustEngineExchange extends BaseExchange {
   // History axes the engine lacks take the branded base fallbacks, which
   // `exchange.capabilities` reports absent. A main-thread mirror adopts the
   // record from the worker's snapshot frame; the record never changes.
-  protected override adoptEngineCapabilities(capabilities: EngineCapabilities) {
+  protected override adoptEngineCapabilities(
+    capabilities: EngineCapabilities,
+    unknown: ReadonlyArray<{ field: string; value: number }> = [],
+  ) {
     if (this.capabilityRecord) return;
     this.capabilityRecord = capabilities;
+    // A frame numbers what it could not read; a JSON record only names the field.
+    const numbers = new Map(unknown.map(({ field, value }) => [field, value]));
+    for (const field of new Set([...numbers.keys(), ...unknownCapabilityFields(capabilities)])) {
+      this.unknownCapabilities.add(field);
+      const number = numbers.has(field) ? ` (${numbers.get(field)})` : '';
+      this.log(
+        `The server's ${field}${number} is newer than this app, which can't use it`,
+        LogSeverity.Warning,
+      );
+    }
     if (!capabilities.fillHistory)
       this.fetchHistoricalFills = markBaseCapabilityFallback('fetchHistoricalFills', async () => []);
     if (!capabilities.orderHistory)
@@ -1471,6 +1501,8 @@ export class RustEngineExchange extends BaseExchange {
       case 'wooOrders':
         return this.venueJournal(capabilities.positionHistory, opts);
       case 'unsupported':
+      // A newer server's JSON record can carry a reader this build does not know.
+      default:
         return this.defaultHistoricalPositions(opts);
     }
   };
@@ -3003,6 +3035,9 @@ export class RustEngineExchange extends BaseExchange {
         // The explicit flag, not isPublicDataOnly: a keyed account's mirror holds no key and derives public.
         if (this.routesToWorker && this.options.publicDataOnly === true && PRIVATE_HISTORY_READS.has(method))
           return Promise.reject(notReadOnPublicData(method));
+        // Not fills: a server that runs the read converts their window by its own rule.
+        const tooNew = method === 'fetchAccountGreeks' ? this.readTooNew(method) : undefined;
+        if (tooNew) return Promise.reject(tooNew);
         if (
           method === 'fetchOHLCV' &&
           this.routesToWorker &&
@@ -4786,6 +4821,8 @@ export class RustEngineExchange extends BaseExchange {
 
   fetchAccountGreeks = (): Promise<AccountGreeks[]> => {
     this.assertOptionQueries();
+    const tooNew = this.readTooNew('fetchAccountGreeks');
+    if (tooNew) return Promise.reject(tooNew);
     return this.command({ op: 'fetchAccountGreeks' });
   };
 
@@ -4971,6 +5008,8 @@ export class RustEngineExchange extends BaseExchange {
   fetchHistoricalFills = async (opts: ExecutionsOptions) => {
     const ready = this.capabilitiesFor('fetchHistoricalFills');
     const capabilities = ready instanceof Promise ? await ready : ready;
+    const tooNew = this.readTooNew('fetchHistoricalFills');
+    if (tooNew) throw tooNew;
     const nonnegative = capabilities.fillHistoryTime === 'nonnegativeSecondsOrMilliseconds';
     if (
       capabilities.finiteHistoryBounds &&

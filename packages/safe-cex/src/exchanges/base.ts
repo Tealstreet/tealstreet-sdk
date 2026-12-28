@@ -1792,7 +1792,10 @@ export class BaseExchange implements Exchange {
   }
 
   /** Engine-backed venues take the record a snapshot frame carries; others have none. */
-  protected adoptEngineCapabilities(_capabilities: EngineCapabilities): void {}
+  protected adoptEngineCapabilities(
+    _capabilities: EngineCapabilities,
+    _unknown?: ReadonlyArray<{ field: string; value: number }>,
+  ): void {}
   private workerFrameRecoveryPending = false;
   private workerFrameRecoveryQueued = false;
   private workerFrameRecoveryTimer?: ReturnType<typeof setTimeout>;
@@ -1920,7 +1923,7 @@ export class BaseExchange implements Exchange {
       const decoded = (frame = new Frame(buffer));
       this.noteWorkerFrameTime(decoded.time);
       const capabilities = this.validateSourceFrameMetadata(decoded);
-      if (display && capabilities) this.adoptEngineCapabilities(capabilities);
+      if (display && capabilities) this.adoptEngineCapabilities(capabilities, decoded.unknownCapabilities());
       sourceAccepted = true;
     } catch (error) {
       this.invalidateFrameMarketIdentity();
