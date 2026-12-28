@@ -50,7 +50,13 @@ function sources(commit) {
     }
     mkdirSync(`${partial}/node_modules/@tealstreet`, { recursive: true });
     symlinkSync('../../sdk-rs/hosts/wasm', `${partial}/node_modules/@tealstreet/safe-cex-wasm`);
+    // The package's own dependency versions, where they differ from the shared ones.
+    if (existsSync(`${ROOT}packages/safe-cex/node_modules`))
+      symlinkSync(`${ROOT}packages/safe-cex/node_modules`, `${partial}/packages/safe-cex/node_modules`);
     renameSync(partial, directory);
+  } catch (error) {
+    // Another process unpacked the same commit first.
+    if (!existsSync(directory)) throw error;
   } finally {
     rmSync(partial, { recursive: true, force: true });
   }
@@ -125,23 +131,43 @@ function differences(store, expected) {
   return problems;
 }
 
-/** The reader of `commit`: gives every problem an app on it has with a record, or an empty list. */
-export async function readerAt(commit) {
+/** The app at `commit`: its key sealing, and an account that takes frames the way it does. */
+export async function appAt(commit) {
   const load = (path) => import(pathToFileURL(`${sources(commit)}/${path}`));
   const { BaseExchange } = await load('packages/safe-cex/src/exchanges/base.ts');
   const { FrameStore } = await load('packages/safe-cex/src/store/frameStore.ts');
+  const { sealDelegatedHandover } = await load('packages/safe-cex/src/delegatedHandover.ts');
   const { Frame } = await load('sdk-rs/hosts/wasm/js/wire.mjs');
-  return (name, record, expected) => {
+  const account = (name) => {
     const store = new FrameStore();
     const exchange = new BaseExchange(name, {}, store);
+    /** Loads one frame and returns its candles; a refusal says what the app cannot read. */
+    const ingest = (record, snapshot) => {
+      try {
+        // BaseExchange.applyWorkerFrameBuffer runs these steps and only logs what they throw.
+        const frame = new Frame(record.buffer.slice(record.byteOffset, record.byteOffset + record.byteLength));
+        const capabilities = exchange.validateSourceFrameMetadata(frame);
+        if (capabilities) exchange.adoptEngineCapabilities(capabilities);
+        store.ingest(frame, { snapshot });
+        return store.candles(frame);
+      } catch (error) {
+        throw new Error(refusal(record, error));
+      }
+    };
+    return { store, ingest };
+  };
+  return { account, sealDelegatedHandover };
+}
+
+/** The reader of `commit`: gives every problem an app on it has with a record, or an empty list. */
+export async function readerAt(commit) {
+  const { account } = await appAt(commit);
+  return (name, record, expected) => {
+    const { store, ingest } = account(name);
     try {
-      // BaseExchange.applyWorkerFrameBuffer runs these steps and only logs what they throw.
-      const frame = new Frame(record.buffer.slice(record.byteOffset, record.byteOffset + record.byteLength));
-      const capabilities = exchange.validateSourceFrameMetadata(frame);
-      if (capabilities) exchange.adoptEngineCapabilities(capabilities);
-      store.ingest(frame, { snapshot: true });
+      ingest(record, true);
     } catch (error) {
-      return [refusal(record, error)];
+      return [error.message];
     }
     return differences(store, expected);
   };

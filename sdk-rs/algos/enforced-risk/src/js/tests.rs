@@ -1777,3 +1777,141 @@ fn an_answer_a_held_order_caused_names_it() {
     assert_eq!(whole["amount"].as_f64(), Some(0.001), "{whole}");
     assert!(!named(&whole), "{whole}");
 }
+
+/// A whole firing through the spike engine's one entry, as a page drives it (TEAL-750).
+#[test]
+fn a_spike_rule_fires_over_json_and_names_what_a_closing_page_leaves() {
+    let setup = json!({"host": "web-1", "account": "Main", "accountKey": "key"}).to_string();
+    let mut host = super::spike::SpikeHost::new(&setup).unwrap();
+    let view = json!({
+        "venue": "binance",
+        "markets": [serde_json::to_value(crate::spike::plan::fixtures::market("BTCUSDT", 0.001, 0.1, None)).unwrap()],
+        "autoStopLabels": ["Main"],
+    });
+    let mut call = |now: f64, call: Value| -> Value {
+        let input = json!({"now": now, "view": view, "call": call}).to_string();
+        serde_json::from_str(&host.call(&input).unwrap()).unwrap()
+    };
+    let rule = json!({
+        "id": "r1", "account": "Main", "accountKey": "key", "symbol": "BTCUSDT",
+        "armed": true, "armedAt": T0, "updatedAt": T0,
+        "trigger": {"windowMs": 60_000, "threshold": {"kind": "absolute", "value": 300}, "direction": "either"},
+        "repeat": {"mode": "once"},
+        "actions": [{"kind": "open", "side": "buy", "size": 0.5, "execution": {"style": "limit"}}],
+    });
+    call(
+        0.0,
+        json!({"op": "setSettingsCurrent", "current": true, "revision": 7}),
+    );
+    call(
+        0.0,
+        json!({"op": "setStanding", "standing": "holder", "takeover": false}),
+    );
+    let idle = call(
+        0.0,
+        json!({"op": "configure", "rules": [rule], "firings": {}}),
+    );
+    assert_eq!(idle["watchedSymbols"], json!(["BTCUSDT"]));
+    assert_eq!(
+        (&idle["steps"], &idle["unfinished"]),
+        (&json!([]), &json!([]))
+    );
+    call(
+        0.0,
+        json!({"op": "observe", "symbol": "BTCUSDT", "last": 42_400.0}),
+    );
+    let fired = call(
+        1_000.0,
+        json!({"op": "observe", "symbol": "BTCUSDT", "last": 42_000.0}),
+    );
+    assert_eq!(fired["steps"][0]["step"], "record");
+    assert_eq!(fired["steps"][0]["criticalRevision"], 7);
+    assert_eq!(fired["unfinished"][0]["claimed"], false);
+    let firing = fired["steps"][0]["id"].clone();
+    let sent = call(
+        1_000.0,
+        json!({"op": "recordResult", "firing": firing, "result": "landed"}),
+    );
+    let send = sent["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["step"] == "send")
+        .unwrap()
+        .clone();
+    assert_eq!(send["action"]["execution"]["style"], "limit");
+    assert_eq!(
+        sent["unfinished"][0]["message"]["key"],
+        "trade.spike-trigger-page-closed"
+    );
+    let resting = call(
+        1_000.0,
+        json!({"op": "resolve", "id": send["id"], "result":
+        {"kind": "placed", "orderIds": ["o1"], "sent": 0.5}}),
+    );
+    assert_eq!(resting["nextWake"], 61_000.0);
+    assert_eq!(resting["unfinished"][0]["message"], Value::Null);
+    assert_eq!(
+        resting["unfinished"][0]["resting"][0]["orderIds"],
+        json!(["o1"])
+    );
+    let due = call(61_000.0, json!({"op": "tick"}));
+    assert_eq!(due["steps"][0]["target"]["orderIds"], json!(["o1"]));
+    let kept = call(
+        61_000.0,
+        json!({"op": "resolve", "id": send["id"], "result":
+        {"kind": "kept", "filled": 0.2}}),
+    );
+    assert_eq!(kept["steps"][0]["kind"], "kept");
+    assert_eq!(
+        kept["unfinished"][0]["resting"][0]["orderIds"],
+        json!(["o1"])
+    );
+}
+
+#[test]
+fn the_spike_host_refuses_what_it_does_not_know() {
+    let setup = json!({"host": "h", "account": "Main"});
+    let mut host = super::spike::SpikeHost::new(&setup.to_string()).unwrap();
+    let mut misspelt = setup;
+    misspelt["accountkey"] = json!("key");
+    assert!(super::spike::SpikeHost::new(&misspelt.to_string()).is_err());
+
+    let input = |call: Value| json!({"now": 0, "view": {"venue": "x"}, "call": call});
+    let kept = json!({"op": "resolve", "id": 1, "result": {"kind": "kept", "filled": 0.1}});
+    let firings =
+        json!({"op": "configure", "rules": [], "firings": {"r": [{"id": "f", "armedAt": 1}]}});
+    let observe = json!({"op": "observe", "symbol": "A", "last": null});
+    for (call, path) in [
+        (json!({"op": "tick"}), ""),
+        (json!({"op": "tick"}), "/view"),
+        (json!({"op": "tick"}), "/call"),
+        (json!({"op": "onAccount"}), "/call"),
+        (observe.clone(), "/call"),
+        (kept, "/call/result"),
+        (firings, "/call/firings/r/0"),
+    ] {
+        let mut input = input(call);
+        host.call(&input.to_string()).unwrap();
+        input.pointer_mut(path).unwrap()["lockedLegs"] = json!([]);
+        let error = host.call(&input.to_string()).unwrap_err();
+        assert!(
+            error.contains("unknown field `lockedLegs`"),
+            "{path}: {error}"
+        );
+    }
+    let mut leg = input(json!({"op": "tick"}));
+    leg["view"]["locked"] = json!([{"symbol": "A", "side": "long"}]);
+    host.call(&leg.to_string()).unwrap();
+    leg["view"]["locked"][0]["leg"] = json!("long");
+    assert!(host.call(&leg.to_string()).is_err());
+
+    let mut missing = observe;
+    missing.as_object_mut().unwrap().remove("last");
+    let error = host.call(&input(missing).to_string()).unwrap_err();
+    assert!(error.contains("missing field `last`"), "{error}");
+    assert!(
+        host.call(&input(json!({"op": "nope"})).to_string())
+            .is_err()
+    );
+}
