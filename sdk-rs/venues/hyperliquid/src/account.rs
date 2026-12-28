@@ -2744,6 +2744,13 @@ impl Hyperliquid {
         }
         self.settings_reconciled(symbol);
     }
+    /// Whether a list or a fill of one of `dex`'s markets is newer than `time`.
+    fn position_moved_since(&self, cx: &Cx<'_, Pending>, dex: &str, time: f64) -> bool {
+        self.account
+            .position_time
+            .iter()
+            .any(|(symbol, last)| *last > time && self.dex_of(cx, symbol) == dex)
+    }
     fn apply_state(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -2754,11 +2761,20 @@ impl Hyperliquid {
         complete: bool,
         settings_revision: Option<u64>,
     ) -> StateApplied {
-        cx.store.invalidate_positions();
-        self.account.position_clean_dexes.remove(dex);
         if let Some(user) = self.user() {
             cx.record_socket_topic(&["@clearinghouseState|||", user, "|", dex, "|||"]);
         }
+        let source_time = state.server_time.or(state.time);
+        // An answer older than the list already applied is ignored whole, so that list keeps its
+        // proof. A fill the list does not show yet takes the proof away as before.
+        if let (Some(time), Some(&listed)) = (source_time, self.account.state_time.get(dex))
+            && time < listed
+            && !self.position_moved_since(cx, dex, listed)
+        {
+            return StateApplied::Held;
+        }
+        cx.store.invalidate_positions();
+        self.account.position_clean_dexes.remove(dex);
         // While discovery retries, unknown nonzero ownership holds the snapshot; once
         // settled the row is skipped and its stored copy kept. Rows TS hides by
         // design (delisted, unquoted) are skipped, as in TS.
@@ -2823,14 +2839,9 @@ impl Hyperliquid {
             }
             coverage.reject(Some(coin));
         }
-        let source_time = state.server_time.or(state.time);
         if (authoritative || complete || !dex.is_empty())
             && let Some(time) = source_time
-            && self
-                .account
-                .position_time
-                .iter()
-                .any(|(symbol, last)| self.dex_of(cx, symbol) == dex && *last > time)
+            && self.position_moved_since(cx, dex, time)
         {
             return StateApplied::Held;
         }
