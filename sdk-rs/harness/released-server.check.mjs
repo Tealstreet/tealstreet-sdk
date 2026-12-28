@@ -12,6 +12,7 @@ const WALLET = {
   exchange: 'Hyperliquid', apiKey: `0x${'1'.repeat(40)}`, secret: `0x${'2'.repeat(64)}`, proxyToken: 'synthetic-token',
 };
 const PAIR = { exchange: 'bybit', apiKey: 'synthetic-key', secret: 'synthetic-secret', proxyToken: 'synthetic-token' };
+const STILL_THERE = 'THE ACCOUNT IS STILL ON THE SERVER';
 
 /** One candle of the record's first market, appended to the record as section 6. */
 function withCandle(record) {
@@ -39,6 +40,9 @@ async function run(account, onMessage, options = {}) {
       received.push(message);
       const reply = (op, fields) =>
         socket.send(JSON.stringify({ t: 'msg', d: { op, accountName: message.d.accountName, ...fields } }));
+      if (message.t === 'dispose') socket.removed = !options.keepsAccount;
+      if (message.t === 'ping')
+        socket.send(JSON.stringify({ t: 'pong', d: { accounts: socket.removed ? [] : [received[1].d.accountName] } }));
       onMessage(message, reply, socket);
     });
   });
@@ -56,7 +60,7 @@ async function run(account, onMessage, options = {}) {
     server.close();
   }
   const output = lines.join('\n');
-  for (const secret of [account.apiKey, account.secret, account.proxyToken]) assert(!output.includes(secret), output);
+  for (const secret of [account.apiKey, account.secret, account.proxyToken, '://', 'proxyToken']) assert(!output.includes(secret), output);
   return { passed, lines, received };
 }
 
@@ -75,11 +79,12 @@ test('everything arrived: one line per item, only reads sent, the account remove
     const { passed, lines, received } = await run(account, serve(name));
     assert.deepEqual(lines, [
       `ok   ${name} balance`, `ok   ${name} positions`, `ok   ${name} orders`, `ok   ${name} candles (BTCUSDT)`,
+      `ok   ${name} account removed from the server`,
     ]);
     assert(passed);
     const [path, ...messages] = received;
     assert.equal(path, '/account?proxyToken=synthetic-token');
-    assert.deepEqual(messages.map(({ t, d }) => d.op ?? t), ['delegated-key-req', 'init', 'subscribeOHLCV', 'dispose']);
+    assert.deepEqual(messages.map(({ t, d }) => d.op ?? t), ['delegated-key-req', 'init', 'subscribeOHLCV', 'dispose', 'ping']);
     const init = messages[1].d;
     assert(!JSON.stringify(init).includes(account.secret), 'the key leaves only sealed');
     assert.equal(init.signingMode, 'delegated');
@@ -98,13 +103,14 @@ test('a value the released app cannot read fails with the exchange and field', a
   assert.equal(passed, false);
   assert.equal(lines[0], 'FAIL bybit balance: cancelAll = 15 is not readable by the released app');
   assert.equal(received.at(-1).t, 'init', 'an account that may run algos is not removed');
+  assert(lines.at(-1).includes(`${STILL_THERE}: its orders never arrived`), lines.at(-1));
 });
 
 test('a missing item, a refusal and a fenced user each fail with the reason', async () => {
   const answer = serve('bybit');
   const cases = [
     [(message, reply) => message.d.op !== 'subscribeOHLCV' && answer(message, reply),
-      'FAIL bybit candles: nothing arrived within 1 s', { timeoutMs: 1_000 }],
+      'FAIL bybit candles: did not arrive within 1 s', { timeoutMs: 1_000 }],
     [(message, reply) => reply('error', { data: [`bad ${PAIR.apiKey}`, { initRefused: true }] }),
       'FAIL bybit balance: the server refused: ["bad [hidden]",{"initRefused":true}]'],
     [(message, reply, socket) => socket.close(4100, 'draining: reconnect'),
@@ -116,5 +122,60 @@ test('a missing item, a refusal and a fenced user each fail with the reason', as
   results.forEach(({ passed, lines }, i) => {
     assert.equal(passed, false);
     assert.equal(lines.find((line) => line.startsWith('FAIL')), cases[i][1]);
+  });
+});
+
+test('an error after the markets is printed, masked, before the missing item', async () => {
+  const account = { ...PAIR, secret: 'quoted"and/slashed\\key' };
+  const answer = serve('bybit');
+  const detail = {
+    secret: account.secret, url: `wss://host/account?proxyToken=${account.proxyToken}`, other: 'f'.repeat(30) + '1',
+  };
+  const { passed, lines } = await run(account, (message, reply) => {
+    if (message.d.op !== 'subscribeOHLCV') return answer(message, reply);
+    for (let i = 0; i < 2; i++) reply('error', { data: ['candles are not available', detail] });
+  }, { timeoutMs: 1_000 });
+  assert.equal(passed, false);
+  assert.deepEqual(lines.slice(3), [
+    'note bybit: the server said: ["candles are not available",{"secret":"[hidden]","url":"[address]","other":"[hidden]"}]',
+    'FAIL bybit candles: did not arrive within 1 s',
+    'ok   bybit account removed from the server',
+  ]);
+});
+
+test('a failed start fails with the detail', async () => {
+  const { passed, lines, received } = await run(PAIR, ({ t, d }, reply) => {
+    if (d.op === 'delegated-key-req') reply('delegated-key', HANDOVER);
+    if (t === 'init') reply('start-status', { data: { ok: false, detail: { message: `bad ${PAIR.apiKey}` } } });
+  });
+  assert.equal(passed, false);
+  assert.equal(lines[0], 'FAIL bybit balance: the account did not start: {"message":"bad [hidden]"}');
+  assert(lines[1].includes(STILL_THERE), lines[1]);
+  assert.equal(received.at(-1).t, 'init');
+});
+
+test('a running chase or TWAP blocks the removal, and the run says so', async () => {
+  // One row in the running chases (section 27) or TWAPs (28); each is empty in the record.
+  const running = (section) => (record) => {
+    let offset = 16;
+    while (record.readUInt16LE(offset) !== section) offset += 8 + record.readUInt32LE(offset + 4);
+    record.writeUInt32LE(10, offset + 8);
+    record.writeUInt32LE(1, offset + 13);
+    record.writeUInt8(7, offset + 17);
+    return record;
+  };
+  const closing = serve('bybit');
+  const cases = [
+    [serve('bybit', running(27)), 'a chase or TWAP is running'],
+    [serve('bybit', running(28)), 'a chase or TWAP is running'],
+    [serve('bybit'), 'the server did not confirm the removal', { keepsAccount: true }],
+    [(message, reply, socket) => (message.d.op === 'subscribeOHLCV' ? socket.close(1001) : closing(message, reply)),
+      'the connection closed first'],
+  ];
+  const results = await Promise.all(cases.map(([onMessage, , options]) => run(PAIR, onMessage, options)));
+  results.forEach(({ passed, lines, received }, i) => {
+    assert.equal(passed, false);
+    assert(lines.at(-1).includes(`${STILL_THERE}: ${cases[i][1]}. To remove it:`), lines.at(-1));
+    assert.equal(received.some(({ t }) => t === 'dispose'), i === 2);
   });
 });

@@ -9,21 +9,32 @@ import { appAt } from './released-reader.mjs';
 
 const released = JSON.parse(readFileSync(new URL('./released-app.json', import.meta.url), 'utf8'));
 const LISTS = ['balance', 'positions', 'orders'];
+const REMOVE = 'To remove it: stop any chase or TWAP there and run this command again, ' +
+  'or add the account in the app as the same user and delete it there.';
 
-/** Resolves to whether everything arrived; `print` gets one line per item and never a credential. */
-export async function checkServer({ url, account, print, timeoutMs = 60_000 }) {
+/** `text` on one line without the account's values, addresses of servers, or anything as long as a key. */
+function masked(text, values) {
+  const forms = values.filter(Boolean).flatMap((value) => [value, JSON.stringify(value).slice(1, -1), encodeURIComponent(value)]);
+  return forms.sort((a, b) => b.length - a.length)
+    .reduce((line, value) => line.replaceAll(value, '[hidden]'), text)
+    .replace(/\b(?:wss?|https?):\/\/[^\s"]+/gi, '[address]')
+    .replace(/[\w+/=.-]{24,}/g, (run) => (/\d/.test(run) ? '[hidden]' : run))
+    .replace(/\p{Cc}+/gu, ' ');
+}
+
+/** Resolves to whether everything arrived and the account was removed; `print` never gets a credential. */
+export async function checkServer({ url, account, print, timeoutMs = 60_000, signal }) {
   const { apiKey, secret, passphrase, proxyToken } = account;
   for (const field of ['exchange', 'apiKey', 'secret', 'proxyToken']) {
     if (typeof account[field] !== 'string' || !account[field]) throw new Error(`The account file has no ${field}`);
   }
   const exchangeName = account.exchange.toLowerCase();
-  const say = (text) => {
-    const hidden = [secret, proxyToken, passphrase, apiKey].filter(Boolean);
-    print(hidden.reduce((line, value) => line.replaceAll(value, '[hidden]'), text));
-  };
+  const say = (text) => print(masked(text, [secret, proxyToken, passphrase, apiKey]));
   const app = await appAt(released.sdkCommit);
   const { store, ingest } = app.account(exchangeName);
 
+  // The parser's own error carries the address, and this one gets the token.
+  if (!/^(?:ws|http)s?:$/.test(URL.parse(url)?.protocol)) throw new Error('The server URL is not an http or ws address');
   const target = new URL('/account', url);
   target.protocol = target.protocol.replace(/^http/, 'ws');
   target.searchParams.set('proxyToken', proxyToken);
@@ -37,21 +48,38 @@ export async function checkServer({ url, account, print, timeoutMs = 60_000 }) {
     let candleSymbol;
     let candles = false;
     let done = false;
-    const finish = (problem) => {
+    let removalAnswered;
+    const notes = new Set();
+    const note = (text) => !notes.has(text) && notes.add(text) && say(`note ${exchangeName}: the server said: ${text}`);
+
+    /** Removes the account and returns why it may still be there, if so. */
+    const remove = async () => {
+      if (socket.readyState !== WebSocket.OPEN) return 'the connection closed first';
+      // Removing an account also stops its algos, so only one known to run none is removed.
+      if (!store.loaded.orders) return 'its orders never arrived, so a chase or TWAP may be running';
+      if (store.activeChasers.length || store.activeTWAPs.length) return 'a chase or TWAP is running';
+      const answered = new Promise((answer) => { removalAnswered = answer; });
+      const patience = setTimeout(removalAnswered, Math.min(timeoutMs, 10_000), false);
+      send('dispose', {});
+      // The answer lists the accounts this connection still holds.
+      socket.send(JSON.stringify({ t: 'ping', d: {} }));
+      const removed = await answered;
+      clearTimeout(patience);
+      return removed ? undefined : 'the server did not confirm the removal';
+    };
+    const finish = async (problem) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       if (problem) say(`FAIL ${exchangeName} ${waiting[0]}: ${problem}`);
-      if (joining && socket.readyState === WebSocket.OPEN) {
-        // Removing an account also stops its algos, so only one known to run none is removed.
-        const idle = store.loaded.orders && !store.activeChasers.length && !store.activeTWAPs.length;
-        if (idle) send('dispose', {});
-        else say(`note ${exchangeName}: the account stays on the server, which erases its key after 48 h`);
-      }
+      const kept = joining && (await remove());
+      if (kept) say(`!!!! ${exchangeName}: THE ACCOUNT IS STILL ON THE SERVER: ${kept}. ${REMOVE}`);
+      else if (joining) say(`ok   ${exchangeName} account removed from the server`);
       socket.close();
-      resolve(!problem);
+      resolve(!problem && !kept);
     };
-    const timer = setTimeout(() => finish(`nothing arrived within ${timeoutMs / 1000} s`), timeoutMs);
+    const timer = setTimeout(() => finish(`did not arrive within ${timeoutMs / 1000} s`), timeoutMs);
+    signal?.addEventListener('abort', () => finish('stopped by hand'));
 
     const join = ({ publicKey, attemptId, bootId }) => {
       const sealed = app.sealDelegatedHandover({
@@ -81,16 +109,20 @@ export async function checkServer({ url, account, print, timeoutMs = 60_000 }) {
 
     socket.on('open', () => send('msg', { op: 'delegated-key-req', data: { exchangeName } }));
     socket.on('message', (text) => {
-      if (done) return;
       try {
         const { t, d } = JSON.parse(text);
+        if (t === 'pong') removalAnswered?.(!d.accounts.includes(accountName));
         if (t !== 'msg' || d.accountName !== accountName) return;
+        const refused = d.op === 'error' && d.data?.[1]?.initRefused;
+        // A refused account was never added, so there is none to remove.
+        if (refused) joining = false;
+        if (d.op === 'error' && (done || (candleSymbol && !refused))) note(JSON.stringify(d.data));
+        if (done) return;
         if (d.op === 'delegated-key') join(d);
         else if (d.op === 'frame') frame(d);
-        else if (d.op === 'start-status' && d.data?.ok === false) finish(`the account did not start: ${d.data.detail}`);
-        // Once frames arrive, an error is about one read; what is missing decides the result.
-        else if (d.op === 'error' && (!candleSymbol || d.data?.[1]?.initRefused))
-          finish(`the server refused: ${JSON.stringify(d.data)}`);
+        else if (d.op === 'start-status' && d.data?.ok === false)
+          finish(`the account did not start: ${JSON.stringify(d.data.detail)}`);
+        else if (d.op === 'error' && (!candleSymbol || refused)) finish(`the server refused: ${JSON.stringify(d.data)}`);
       } catch (error) {
         finish(error.message);
       }
@@ -100,6 +132,7 @@ export async function checkServer({ url, account, print, timeoutMs = 60_000 }) {
       finish(`the server refused the connection: ${response.statusCode} ${response.statusMessage}`);
     });
     socket.on('close', (code, reason) => {
+      removalAnswered?.(false);
       const why = code === 4100 ? ': it is draining, or the router holds no lease for this user here' : '';
       finish(`the server closed the connection (${code} ${reason})${why}`);
     });
@@ -121,5 +154,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error(`cannot read ${file} as JSON`);
     process.exit(2);
   }
-  process.exitCode = (await checkServer({ url, account, print: console.log })) ? 0 : 1;
+  const stop = new AbortController();
+  process.once('SIGINT', () => stop.abort());
+  try {
+    process.exitCode = (await checkServer({ url, account, print: console.log, signal: stop.signal })) ? 0 : 1;
+  } catch (error) {
+    console.error(masked(`cannot run the check: ${error.message}`, Object.values(account ?? {}).map(String)));
+    process.exitCode = 2;
+  }
 }
