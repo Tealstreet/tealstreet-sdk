@@ -55,7 +55,8 @@ pub struct ChaserProgress {
     pub stopped: bool,
     /// Finished: its cancel has settled and its remainder is final.
     pub ended: bool,
-    /// A placement or cancellation has not proved whether an order remains open.
+    /// A placement or cancellation has not proved whether an order remains open, or how much
+    /// of one filled: `remaining_size` must not be placed again.
     pub order_may_be_open: bool,
 }
 

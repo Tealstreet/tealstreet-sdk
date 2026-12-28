@@ -1676,6 +1676,45 @@ fn the_user_s_own_cancel_is_not_logged_as_a_rejection() {
 }
 
 #[test]
+fn a_trigger_past_the_market_is_reported_in_plain_words() {
+    for (kind, side, name) in [
+        ("STOP_LOSS_MARKET", "SELL", "stop loss"),
+        ("STOP_LOSS_MARKET", "BUY", "stop loss"),
+        ("TAKE_PROFIT_MARKET", "SELL", "take profit"),
+        ("TAKE_PROFIT_MARKET", "BUY", "take profit"),
+    ] {
+        let (mut h, socket) = loaded();
+        authenticate(&mut h, socket);
+        h.now += 5_000.;
+        h.actions.clear();
+        let row = ORDER
+            .replace("\"type\":\"LIMIT\"", &format!("\"type\":\"{kind}\""))
+            .replace("\"side\":\"BUY\"", &format!("\"side\":\"{side}\""))
+            .replace("\"status\":\"OPEN\"", "\"status\":\"CLOSED\"")
+            .replace(
+                "\"instruction\":\"GTC\"",
+                "\"instruction\":\"GTC\",\"flags\":[\"REDUCE_ONLY\"],\"trigger_price\":\"105\",\"cancel_reason\":\"INVALID_TPSL_TRIGGER_PRICE\"",
+            )
+            .replace("1700000000000", "1700000005000");
+        order_update(&mut h, socket, &row);
+        let expected = format!(
+            "Paradex didn’t place your BTC-USD-PERP {name} at 105: that price is already past the market. Check the trigger price before trying again."
+        );
+        let notices: Vec<_> = h
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(safe_cex_engine::Notice::Event(event)) => {
+                    Some(event.message.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices, [expected], "{kind} {side}");
+    }
+}
+
+#[test]
 fn a_post_only_cancel_keeps_its_notice_and_ends_with_the_typed_reason() {
     let (mut h, socket) = loaded();
     authenticate(&mut h, socket);
@@ -1905,4 +1944,72 @@ fn every_order_decision_names_its_order_and_an_undecided_row_reports_none() {
             "{status} {reason} {remaining}"
         );
     }
+}
+
+#[test]
+fn each_refused_order_is_reported_once_and_post_only_keeps_its_typed_reason() {
+    let (mut h, socket) = loaded();
+    authenticate(&mut h, socket);
+    h.now += 5_000.;
+    h.actions.clear();
+    for (id, kind, instruction, reason) in [
+        ("1", "STOP_LOSS_MARKET", "GTC", "INVALID_TPSL_TRIGGER_PRICE"),
+        (
+            "2",
+            "TAKE_PROFIT_MARKET",
+            "GTC",
+            "INVALID_TPSL_TRIGGER_PRICE",
+        ),
+        ("3", "LIMIT", "GTC", "NOT_ENOUGH_MARGIN"),
+        ("4", "LIMIT", "POST_ONLY", "POST_ONLY_WOULD_CROSS"),
+    ] {
+        let row = ORDER
+            .replace("\"id\":\"123\"", &format!("\"id\":\"{id}\""))
+            .replace("\"type\":\"LIMIT\"", &format!("\"type\":\"{kind}\""))
+            .replace("\"status\":\"OPEN\"", "\"status\":\"CLOSED\"")
+            .replace(
+                "\"instruction\":\"GTC\"",
+                &format!("\"instruction\":\"{instruction}\",\"trigger_price\":\"105\",\"cancel_reason\":\"{reason}\""),
+            )
+            .replace("1700000000000", "1700000005000");
+        // Paradex can send the same row again.
+        order_update(&mut h, socket, &row);
+        order_update(&mut h, socket, &row);
+    }
+    let reported: Vec<_> = h
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(event)) => {
+                assert_eq!(event.level, safe_cex_engine::Level::Error);
+                assert_eq!(event.code, safe_cex_engine::log::code::ORDER_REJECTED);
+                let id = event.fields.iter().find(|(name, _)| *name == "orderId");
+                Some((id.unwrap().clone(), event.message.to_string()))
+            }
+            _ => None,
+        })
+        .collect();
+    let past = |name: &str| {
+        format!(
+            "Paradex didn’t place your BTC-USD-PERP {name} at 105: that price is already past the market. Check the trigger price before trying again."
+        )
+    };
+    assert_eq!(
+        reported,
+        [
+            (("orderId", "1".into()), past("stop loss")),
+            (("orderId", "2".into()), past("take profit")),
+            (
+                ("orderId", "3".into()),
+                "Paradex order rejected: NOT_ENOUGH_MARGIN".to_owned()
+            ),
+            (
+                ("orderId", "4".into()),
+                format!(
+                    "Paradex order rejected: POST_ONLY_WOULD_CROSS: {}",
+                    safe_cex_engine::error::POST_ONLY_REFUSED
+                )
+            ),
+        ]
+    );
 }

@@ -250,6 +250,10 @@ the web app would be:
   or for the reasons the web app refuses an order (for example, the trade has
   no stop loss, or it already risks more than the max loss). The refusal says
   why, and nothing is sent.
+- **A percentage max loss waits for your balance.** If the balance of the coin
+  the market is margined in has not arrived yet, an opening order is refused
+  with `Not sent. The account’s data is not loaded yet.` Try again once it has.
+  A fixed max loss does not wait.
 - **An order that would flip your position** is handled in one of two ways. If
   its new position fits nothing, only the closing part is sent, reduce-only,
   and the CLI says so:
@@ -334,6 +338,26 @@ Spot and options are never governed. The last read setting is kept in `enforced-
 The rules themselves come from the same engine the web app uses, so the CLI
 never applies a different version of them.
 
+### After a lost connection {#enforced-risk-lost-connection}
+
+An opening order that disappeared while the CLI was disconnected may have
+filled. Enforced risk keeps counting the part that was not filled, with or
+without Auto SL, so a new order on that market can be made smaller or refused.
+The message then says why.
+
+- The order counts until your orders and your positions have both been read
+  again, and the exchange shows your position on that market or confirms there
+  is none. A positions list that is current but not complete is
+  not enough when it leaves that market out. The order can therefore still count
+  after the [degraded-connection lock](#degraded-connection-lock) has lifted.
+- If this lasts more than about 3 seconds, the CLI prints one line naming the
+  market and side, and another once it is settled. A short reconnect that
+  changes nothing prints nothing.
+- If the exchange does not confirm it, the order keeps counting until you
+  restart the CLI. After a restart it no longer counts, so check your positions
+  first.
+- Closing and reduce-only orders are never held up.
+
 ---
 
 ## Auto SL {#auto-sl}
@@ -381,12 +405,25 @@ so two devices never place a stop for the same position:
 - **Right after you start the CLI, an opening order waits for Auto SL.** It
   waits up to 5 seconds for Auto SL to be ready, then goes as above. If Auto SL
   is not ready by then, the order is refused and the message says why.
+- **Auto SL's stops trigger on mark price where the exchange offers it.** On
+  KuCoin they trigger on last price. Your own stop, or a planned stop sent with
+  your order, keeps the trigger price you chose.
 - **`breakeven` makes the stop yours.** Auto SL no longer moves a stop you set
   with `breakeven` or with `stop` for the whole position. `move` and `bump` do
   not do this: Auto SL moves its own stop back.
 - **It never loosens a stop on a guess.** After a fill, a stop moves farther
   from the market only once the position is seen to include that fill. It can
   still move closer at once.
+- **It says when it is waiting.** Sometimes Auto SL cannot place a stop yet, for
+  example because the exchange has not listed the balance of the coin your max
+  loss is worked out from. After 15 seconds the CLI prints one warning that
+  names each position without a stop and what Auto SL is waiting for, and one
+  line when the wait ends. If the wait does not end, place your own stop. If it
+  says Auto SL sent a stop that is not confirmed yet, don't add a second one. If
+  that stop stays unconfirmed for about a minute, the CLI asks for your own.
+  `autosl status` lists every wait and when it began. While the exchange's lists
+  are out of date, the CLI says it can't tell whether a stop is still there, and
+  shows `unknown` when it may not see all your positions.
 
 Leaving the CLI (`exit`, Ctrl+D), turning Auto SL off, removing the account or
 logging out releases the lease, so another device takes over at once. Auto SL
@@ -410,6 +447,45 @@ stop. With Auto SL on:
   says why.
 - **An opening `chase` or `twap` is refused.** The stop has to move as it fills,
   which only the interactive CLI does. Closing ones start as usual.
+
+---
+
+## Spike rules {#spike-rules}
+
+A spike rule watches one symbol's last traded price and places orders when it
+moves by a set amount within a set time, for example "if BTC falls 1% within
+30 seconds, close half". Write and turn on rules with [`spike`](./commands.md#spike)
+or in the web app. The rules come from the same engine in both.
+
+- **They run while the interactive CLI or the web app is open**, on one device
+  at a time per account. An open web app tab takes over from the CLI at once.
+  With both closed, no rule runs.
+- **A rule fires once per time you turn it on**, or once per cooldown if it
+  repeats. Before any order goes out, the firing is claimed on the server, so
+  the CLI and the web app can never both fire it. If the claim gets no answer,
+  nothing is sent.
+- **A rule turned on places real orders without asking.** New and changed rules
+  are always off until you turn them on.
+- **Opening needs [Auto SL](#auto-sl).** The order is sized down to your max
+  loss and carries its stop. `fatfinger`, `budget` and a degraded connection
+  stop an opening order as they stop one you type; they never stop a close. The
+  web app's Fat Finger Protection limit is also checked when the order is sent.
+- **Locked positions are never closed** by a rule.
+- **After the price connection was interrupted**, a rule that was already
+  running still sends its closing steps, but no opening ones.
+- **An order whose answer is lost is never sent again.** The CLI tells you it
+  may still be open.
+- **Simulation turns rules off here**: `simulation on` gives the account's
+  rules up to another open device, and this CLI places nothing for them. It
+  still cancels a limit a rule left waiting and stops its chase. A partly
+  filled opening limit on Hyperliquid stays open with its own stop, and the CLI
+  says so, because cancelling it would need a new stop.
+- **Closing the CLI** cancels the limits its rules placed and stops their
+  chases. If it ends without doing so, the next start names what may still be
+  open.
+
+Every firing and its orders are printed in the terminal, listed by `spike list`
+and, with [`audit on`](./commands.md#audit), kept in the audit log.
 
 ---
 

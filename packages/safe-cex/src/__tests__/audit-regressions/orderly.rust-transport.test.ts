@@ -278,7 +278,7 @@ describe('Orderly Rust transport boundary', () => {
     const { base } = createBase();
     const transport = createEngineTransport('woofi', options(), base);
     const result = await transport.request(signed());
-    expect(base.request).toHaveBeenCalledExactlyOnceWith({ ...signed(), signal: expect.any(AbortSignal) });
+    expect(base.request).toHaveBeenCalledExactlyOnceWith({ ...signed(), signal: expect.any(AbortSignal), endsBySignal: true });
     const chunks: number[] = [];
     for await (const chunk of result.body) chunks.push(...(typeof chunk === 'number' ? [chunk] : chunk));
     expect(chunks).toEqual([123, 125]);
@@ -304,7 +304,7 @@ describe('Orderly Rust transport boundary', () => {
         ...signed(),
         url: `https://proxy.test/${origin}${query}`,
         headers: { ...signed().headers, Authorization: 'Bearer intermediary' },
-        signal: expect.any(AbortSignal),
+        signal: expect.any(AbortSignal), endsBySignal: true,
       });
       expect(authorize).toHaveBeenCalledOnce();
       expect(rest.mock.calls[0][0].config.baseURL).toBe(origin);
@@ -324,7 +324,7 @@ describe('Orderly Rust transport boundary', () => {
     const transport = createEngineTransport('mode', options(provider({ rest }), { testnet: true }), base);
     const request = { ...signed(), url: signed().url.replace('https://api-', 'https://testnet-api-') };
     await transport.request(request);
-    expect(base.request).toHaveBeenCalledExactlyOnceWith({ ...request, signal: expect.any(AbortSignal) });
+    expect(base.request).toHaveBeenCalledExactlyOnceWith({ ...request, signal: expect.any(AbortSignal), endsBySignal: true });
     expect(rest.mock.calls[0][0].config.baseURL).toBe('https://testnet-api-evm.orderly.org');
     expect(unused).not.toHaveBeenCalled();
     transport.dispose?.();

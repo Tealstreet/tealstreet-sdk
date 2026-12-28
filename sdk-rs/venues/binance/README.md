@@ -75,6 +75,10 @@ quantity. For amount 11/max 5/step 1, the primary entry is `[3,3,3,1]` (sum 10),
 while SL and TP are each `[11]`. The kept entry under-allocation does not change
 attached protection quantities; standalone stops retain the primary split policy.
 
+A Spot limit order, IOC and FOK included, refuses attached SL/TP before anything is sent
+(`refusesRestingEntryLegs`, TEAL-1285): the children are orders of their own, sent without
+waiting for the fill, so one could fill although the entry never did. Market orders keep them.
+
 After a definite native batch item refusal in a successful HTTP response, USD-M
 and COIN-M continue later chunks and attached children, matching the reference's
 per-item logging loop. Returned signature-error rows also continue without
@@ -409,6 +413,17 @@ PM keeps cancel-replace for limits, although Binance publishes `PUT /papi/v1/um/
 Spot and Options have no modify. Every stop, take-profit and trailing stop is an algo
 order, which the modify endpoint does not accept.
 
+### Linked Spot orders (TEAL-1285)
+
+Orders placed as a Binance order list (OCO, OTO, OTOCO, OPO, OPOCO), for example on
+Binance's own site, share an `orderListId`. Binance: "Canceling an individual order from an order
+list will cancel the entire order list" (`DELETE /api/v3/orderList` notes). A Spot amend cancels
+first, so it would lose the other side with nothing placed for it. An amend, of price or
+size, of any order in a list is therefore refused NotSent, and both orders keep resting.
+Membership comes from `orderListId` in `openOrders` and `g` in `executionReport`; -1 or an
+absent field means no list. The last order left of an OTO is still refused, because the row
+does not say whether its partner has finished. Cancelling is unchanged.
+
 ### Price band before a cancel-replace
 
 A PM or Spot LIMIT amend checks the replacement's price against the symbol's
@@ -470,6 +485,19 @@ are preserved, and additional reads occur only when a physical page saturates.
 All pages retain that request's original read root and deadline. The fold
 reconstructs intervals after native draining and refuses an incomplete source.
 Other venues retain their existing fill-read windows.
+
+## Hedge leg on order rows (TEAL-487)
+
+A hedge-mode order closes through its position side, and Binance reports it with
+`reduceOnly: false`. Every USD-M, COIN-M and Portfolio Margin order row, from REST
+lists and private streams, ordinary, conditional and algo alike, therefore keeps the
+venue's own `positionSide` / `ps`: `LONG` or `SHORT` becomes `Order.positionSide`,
+and `BOTH`, a missing or an unknown value leaves it unset. `reduceOnly` still says only
+what Binance said. Spot and Options have no leg.
+
+In the engine it is `OrderExtra::position_side`. It crosses hosts in bits 20-21 of the
+ORDERS trigger word (`order_trigger_word`), which older readers mask off and older
+writers leave zero, so either side of a mixed release reads "no leg", as before.
 
 ## Lost-row cancels
 
