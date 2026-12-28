@@ -2699,3 +2699,22 @@ fn a_portfolio_with_no_futures_account_reads_flat_and_coinbase_spot_has_no_read(
     s.read_positions(78);
     assert!(s.settled(78).expect("answered").is_err());
 }
+
+/// TEAL-566: a sale over a size cap counts only coins read since the stream's gap.
+#[test]
+fn currency_balances_are_current_again_once_read_after_a_reconnect() {
+    let mut s = Session::new("DEFAULT", true).ready();
+    let private = s.private.unwrap();
+    safe_cex_engine::test_support::balances_are_read_again_after_a_reconnect(
+        &mut s.e,
+        s.now,
+        private,
+        |r| r.url.contains("/portfolios/portfolio-one"),
+        |_| None,
+        |r| {
+            let url = &r.url;
+            url.contains("/portfolios/portfolio-one")
+                .then(|| BREAKDOWN.into())
+        },
+    );
+}

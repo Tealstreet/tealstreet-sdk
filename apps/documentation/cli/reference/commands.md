@@ -141,8 +141,11 @@ command says so: on a long, `stop 1%` prints `Placing a take profit order, not a
 | `stop at 18400 trigger 18500`    | **Limit** stop — trigger ≠ limit price       |
 
 Bare negative offsets such as `stop -1%` are
-[refused for now](./sizing-and-prices.md#negative-offsets). On Bybit a limit stop
-currently rests as a market stop at the trigger.
+[refused for now](./sizing-and-prices.md#negative-offsets).
+
+A limit stop with no size covers the position's size when you place it and does
+not grow with the position. OKX, Phemex and Bitget hold limit stops; on other
+exchanges the command is refused and nothing is placed.
 
 Source: `StopCommand.ts`.
 
@@ -293,8 +296,7 @@ mode, always for the global variants, and whenever the list is out of date after
 connection. It closes what is listed first (a partial close checks
 first, and isn't sent if your position can't be read while the list is out of date), asks the exchange again where it can, and closes what that shows too. If the list
 can't be confirmed, `close` says a position may still be open and exits 1, even when it closed
-others. On Derive the list never counts as complete, so every full close there, and any close with
-nothing listed, ends this way.
+others.
 
 On exchanges with no reduce-only close, such as Coinbase US futures, every `close` and `nuke`
 checks the position first while the list is out of date. If it can't be read, or is now on the
@@ -1057,7 +1059,7 @@ seeded `tsconfig.json` + `types.d.ts`. Full layout in
 
 | Form                                         | Result                                                                                                                                                                                                                                                 |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `script:<name>` &nbsp; (e.g. `script:hello`) | Run the loaded script. The `script:` prefix is required — bare `<name>` is never resolved to a script. Args after the name are parsed and handed to the script as `args`. Composes with `retry N`, `@<x> = `, `set ec`, chain operators, and webhooks. |
+| `script:<name>` &nbsp; (e.g. `script:hello`) | Run the loaded script. The `script:` prefix is required — bare `<name>` is never resolved to a script. Args after the name are parsed and handed to the script as `args`. Composes with [`retry N`](./workflow.md#retry) (idempotent scripts only, and only when nothing was sent), `@<x> = `, `set ec`, chain operators, and webhooks. |
 | `script reload` &nbsp; (or `scripts reload`) | Re-scan `~/.tealstreet/scripts/` and rebuild the in-memory registry. Edits to script files don't auto-reload — run this after saving.                                                                                                                  |
 
 **Grammar:** `script:<name>` with no space after the colon. `script: foo` is a parse error. `script:` with no name is a parse error. Invoking a name the loader didn't find errors loudly — it does NOT fall through to the regular command dispatcher.

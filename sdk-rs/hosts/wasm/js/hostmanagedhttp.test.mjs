@@ -55,6 +55,28 @@ test('a write disconnected before claim is preparation failure; loss after hando
   }
 });
 
+// TEALSTREET-NEXT-EJZ: the SDK engine transport's own deadline aborts a sent request with its
+// timed-out preparation error, which has no own `name`; it read as `cause: unknown`.
+test('a sent request whose transport deadline expires fails as a timeout, not an unknown cause', async () => {
+  const expired = () => Object.assign(new HttpPreparationError('timedOut'), { message: 'HTTP request timed out (class=orderWrite budget=20000ms elapsed=20001ms)' });
+  for (const handoff of ['response', 'body']) {
+    const r = rig(() => ({ bind: () => ({
+      ready: () => true,
+      dispatch: () => handoff === 'response' ? Promise.reject(expired())
+        : Promise.resolve({ status: 200, body: (async function* () { throw expired(); })() }),
+    }) }));
+    const losses = [];
+    const events = [];
+    r.host.engine.httpFailed = (_, message) => { losses.push(message); return ''; };
+    r.host.handlers.onEvent = (event) => { if (event.code === 'http.request_failed') events.push(event.fields); };
+    r.host.execute(prepare); await tick();
+    // A body that fails after the headers keeps its separate, unchanged response-body failure.
+    assert.deepEqual(losses, [handoff === 'response' ? 'HTTP transport request failed (cause: timeout)' : 'HTTP response body failed']);
+    if (handoff === 'response') assert.deepEqual(events.map(({ kind, phase }) => [kind, phase]), [['network', 'released']]);
+    r.host.dispose();
+  }
+});
+
 test('a reconciliation event reaches the existing event handler after the Unknown command retired', async () => {
   const r = rig(() => { assert.fail('no transport needed'); });
   let command;
@@ -193,6 +215,109 @@ test('a send check stands until the first write of its command has gone out: wha
     await r.done({ result: '[]' });
     r.host.dispose();
   }
+});
+
+/** A transport whose clock leaves sleep out, as the SDK's own does: `asleep` moves only the wall clock. */
+const sleeper = (t, r) => {
+  const waiting = new Set();
+  let wall = 1_000_000;
+  t.mock.method(Date, 'now', () => wall);
+  r.host.transport.awaitAnswer = () => { const answer = {}; waiting.add(answer); return () => waiting.delete(answer); };
+  return { waiting, asleep(ms) { wall += ms; } };
+};
+const answering = () => ({ bind: () => ({ ready: () => true, dispatch: () => Promise.resolve({ status: 200, body: new Uint8Array() }) }) });
+
+test('an order not yet sent loses the time the clock left out, and is refused when none remains', async (t) => {
+  // The packet allows 1000 ms.
+  for (const [missed, left] of [[0, 1000], [300, 700], [999, 1], [1000, undefined], [60_000, undefined]]) {
+    await t.test(`${missed} ms`, async (t) => {
+      const allowed = [];
+      const r = rig(({ timeoutMs }) => { allowed.push(timeoutMs); return answering(); });
+      const { asleep } = sleeper(t, r);
+      let command;
+      r.host.engine.command = (json) => { command = JSON.parse(json).command; return ''; };
+      r.host.engine.httpCommandOwner = () => command;
+      const result = r.host.command({ op: 'placeOrders', orders: [] });
+      asleep(missed);
+      r.host.execute({ ...prepare, requestClass: 2 });
+      await tick();
+      assert.deepEqual(allowed, left === undefined ? [] : [left]);
+      assert.deepEqual(r.events.filter(([kind]) => kind === 'failed'), left === undefined ? [['failed', token, 'timedOut']] : []);
+      // What follows a write already out, like the stop of an entry, keeps all of its time.
+      if (left !== undefined) {
+        asleep(60_000);
+        r.host.execute({ ...prepare, requestClass: 2 });
+        await tick();
+        assert.deepEqual(allowed, [left, 1000]);
+      }
+      r.host.execute({ op: 'done', command, result: '[]' });
+      await result;
+      r.host.dispose();
+    });
+  }
+});
+
+test('the clock is told of a sent write until its answer is in, and never of a read', async (t) => {
+  for (const [requestClass, expected] of [[2, 1], [4, 0]]) {
+    await t.test(`class ${requestClass}`, async (t) => {
+      let answer;
+      const r = rig(() => ({ bind: () => ({ ready: () => true, dispatch: () => new Promise((resolve) => { answer = resolve; }) }) }));
+      const { waiting } = sleeper(t, r);
+      r.host.execute({ ...prepare, requestClass });
+      await tick();
+      assert.equal(waiting.size, expected);
+      answer({ status: 200, body: new Uint8Array() });
+      await tick();
+      assert.equal(waiting.size, 0);
+      r.host.dispose();
+    });
+  }
+});
+
+test('an older-style request is covered the same way, whatever ends it', async (t) => {
+  const order = 'https://venue.test/order';
+  for (const [method, ending, expected, url] of [
+    ['POST', 'answer', 1, order], ['DELETE', 'failure', 1, order], ['GET', 'answer', 0, order],
+    ['POST', 'answer', 0, 'https://api.kraken.com/0/private/OpenOrders'], ['POST', 'answer', 1, 'https://api.kraken.com/0/private/AddOrder'],
+    ['POST', 'answer', 0, 'https://trades.grvt.io/full/v1/positions'], ['POST', 'answer', 1, 'https://trades.grvt.io/full/v1/create_order'],
+    ['POST', 'answer', 1, 'https://trades.grvt.io/full/v1/set_initial_leverage'], ['POST', 'answer', 1, 'https://api-evm.orderly.org/v1/order'],
+  ]) {
+    await t.test(`${method} ${url} ${ending}`, async (t) => {
+      let settle;
+      const r = rig(answering);
+      const { waiting } = sleeper(t, r);
+      let asked;
+      r.host.transport.request = (packet) => new Promise((resolve, reject) => {
+        asked = packet;
+        settle = () => (ending === 'answer' ? resolve({ status: 200, body: new Uint8Array() }) : reject(new Error('cut off')));
+      });
+      r.host.execute({ op: 'http', request: 9, method, url, headers: [], body: '{}' });
+      await tick();
+      assert.equal(waiting.size, expected);
+      assert.equal(asked.requestClass, method === 'POST' && !expected ? 'read' : undefined);
+      settle();
+      await tick();
+      assert.equal(waiting.size, 0);
+      r.host.dispose();
+    });
+  }
+});
+
+test('an engine timer that a sleep made overdue runs when the engine says, not on waking', async (t) => {
+  const r = rig(answering);
+  sleeper(t, r);
+  const fired = [];
+  r.host.engine.timer = (id, now) => { fired.push([id, now]); return ''; };
+  r.host.execute({ op: 'setTimer', timer: 3, at: 20_000 });
+  const run = () => { const [[id, { fn }]] = r.timers; r.timers.delete(id); fn(); };
+  r.at(2_000);
+  run();
+  assert.deepEqual(fired, []);
+  assert.equal([...r.timers.values()][0].at, 20_000);
+  r.at(20_000);
+  run();
+  assert.deepEqual(fired, [[3, 20_000]]);
+  r.host.dispose();
 });
 
 test('an owner-checked command refuses an older engine without native command metadata', async () => {
@@ -408,6 +533,24 @@ test('throwing post-handoff diagnostics cannot strand a rejected response or bec
   assert.deepEqual(r.events, [['prepared', token, '1'], ['claim', permit, 0], ['send'], ['httpFailed']]);
   assert.equal(r.host.managedHttp.resources.size, 0);
   r.host.dispose();
+});
+
+test('only the marked proxy refusal settles as unsent, once; anything else stays unconfirmed', async () => {
+  const refusal = (code) => Object.assign(new Error('Tealstreet proxy refused our proxy authorization'), code && { code });
+  const getter = Object.defineProperty(refusal(), 'code', { get() { throw new Error('hostile'); } });
+  for (const [error, exported, settled] of [
+    [refusal('PROXY_AUTHORIZATION_REFUSED'), true, 'httpProxyRefused'],
+    [refusal('PROXY_AUTHORIZATION_REFUSED'), false, 'httpFailed'],
+    [refusal(), true, 'httpFailed'],
+    [getter, true, 'httpFailed'],
+  ]) {
+    const r = rig(() => ({ bind: () => ({ ready: () => true, dispatch() { r.events.push(['send']); return Promise.reject(error); } }) }));
+    if (exported) r.host.engine.httpProxyRefused = () => { r.events.push(['httpProxyRefused']); return JSON.stringify([cancel]); };
+    r.host.execute(prepare); await tick();
+    assert.deepEqual(r.events.map(([kind]) => kind), ['prepared', 'claim', 'send', 'drain', settled]);
+    assert.equal(r.host.managedHttp.resources.size, 0);
+    r.host.dispose();
+  }
 });
 
 test('managed retirement aborts the exact primitive provider and ignores its late result', async () => {

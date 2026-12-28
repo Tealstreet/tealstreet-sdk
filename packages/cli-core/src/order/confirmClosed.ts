@@ -8,7 +8,7 @@ import {
 } from '@tealstreet/safe-cex/src/commandOutcome';
 import { hasFreshPositionsRead } from './enforcedRisk/ledger';
 import { currentPositions, positionsComplete, READ_LIMIT_MS } from './positionProof';
-import { callOutcome } from './swarmOutcome';
+import { callOutcome } from './orderOutcome';
 import { formatAmount } from '@tealstreet/script-api-core/src/order/downSizeReduceOrder';
 
 /** A full close the exchange accepted. */
@@ -131,14 +131,14 @@ export const confirmClosed = async (exchange: ExchangeLike, sent: readonly SentC
 export const combineCloseFailures = (
   refused: readonly SerializedCommandError[],
   stillOpen: Error | undefined,
-  placed: number,
+  { placed, orderIds }: { readonly placed: number; readonly orderIds: readonly string[] },
 ): SerializedCommandError | undefined => {
   const open = stillOpen && serializeCommandError(stillOpen);
   const failures = [...refused, ...(open ? [open] : [])];
   if (failures.length === 0) return undefined;
   const outcomes = failures.map(callOutcome);
   const unconfirmed = refused.filter((failure) => callOutcome(failure) === 'unknown').length;
-  const partialOrderIds = failures.flatMap((failure) => failure.partialOrderIds ?? []);
+  const partialOrderIds = [...new Set([...orderIds, ...failures.flatMap((failure) => failure.partialOrderIds ?? [])])];
   return {
     message: [
       ...(refused.length > unconfirmed ? [`${refused.length - unconfirmed} position(s) not closed.`] : []),

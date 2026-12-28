@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OrderSide, OrderStopTriggerType, OrderType } from '@tealstreet/safe-cex/src/types';
 import { prepareCliOrder } from '../prepareCliOrder';
+import { cliTradeSpec } from './book';
 import {
   admitCliOpeningOrders,
   asAutoStopSend,
@@ -19,7 +20,7 @@ import {
   resetCliEnforcedRiskLedgers,
 } from './gate';
 import { setCliEnforcedRiskHost } from './host';
-import { cliLedgerOf } from './ledger';
+import { cliLedgerOf, noteCliPositions } from './ledger';
 import { cliClassifyExposure, decodeWire, encodeWire, EnforcedRiskPolicyError, setEnforcedRiskPolicy } from './policy';
 
 /**
@@ -90,7 +91,9 @@ const fakeCall = (op: string, text: string): string => {
     case 'cliGovernedAccount':
       return ok(governed ? { kind: 'governed', account: governed } : { kind: 'ungoverned' });
     case 'legPositions':
-      return ok({ hedged: false, legs: { net: 0, long: 0, short: 0 } });
+      return ok({ legs: { net: 0, long: 0, short: 0 } });
+    case 'isHedgedTrade':
+      return ok(input.accountHedged);
     case 'isWorkingOpeningRow':
       return ok(false);
     case 'classifyExposure':
@@ -334,19 +337,42 @@ describe('the host sends the store as data and applies the answer', () => {
     expect((input.trade as { adjustedBalance: number }).adjustedBalance).toBeNaN();
   });
 
-  // The engine keeps `positionsComplete` when the private stream drops: only `positionsStale` says the rows are old.
-  it('tells the crate when the position list is out of date (TEAL-1180)', () => {
-    admit = admitting(0.5);
-    const exchange = exchangeWith();
-    Object.assign(exchange.store!.loaded!, { positionsComplete: true });
-    prepareCliOrder(exchange, marketBuy(1));
-    Object.assign(exchange.store!.loaded!, { positionsStale: true });
-    prepareCliOrder(exchange, marketBuy(1));
-    const sent = calls.filter((c) => c.op === 'cliAdmitOrder').map((c) => c.input.trade);
-    expect(sent).toMatchObject([
-      { positionsLoaded: true, positionsComplete: true, positionsStale: false },
-      { positionsLoaded: true, positionsComplete: false, positionsStale: true },
-    ]);
+  // TEAL-1136, web's rule (TEAL-1132): the account's total is other currencies' money
+  describe('the balance a trade is priced from', () => {
+    const row = (total: number) => ({ total, free: total, used: 0, upnl: 0 });
+    const INVERSE: Market = { ...MARKET, quote: 'USD', isInverse: true };
+    const COIN_QUOTED: Market = { ...MARKET, base: 'ETH', quote: 'BTC' };
+    const dollarsOnly = { ...row(10_000), currencies: { USDT: row(10_000) } };
+    const adjusted = (market: Market, balance: unknown) => {
+      const exchange = exchangeWith();
+      Object.assign(exchange.store!, { markets: [market], balance });
+      return cliTradeSpec(exchange, market).adjustedBalance;
+    };
+
+    it.each([
+      ['margined in its base coin', INVERSE],
+      ['quoted in a coin', COIN_QUOTED],
+    ])('is unread where the venue lists currencies but not the coin of a market %s', (_name, market) => {
+      expect(adjusted(market, dollarsOnly)).toBeNaN();
+    });
+
+    it.each([10_000, NaN])('is the coin’s own row once it arrives, with an account total of %d', (total) => {
+      const balance = { ...row(total), currencies: { USDT: row(10_000), BTC: row(0.5) } };
+      expect(adjusted(INVERSE, balance)).toBe(0.5);
+    });
+
+    it.each([
+      ['no currency is listed at all', INVERSE, row(10_000)],
+      ['the list is empty', INVERSE, { ...row(10_000), currencies: {} }],
+      ['the missing currency is USDT', MARKET, { ...row(10_000), currencies: { USDC: row(10_000) } }],
+      ['the missing currency is USDC', { ...MARKET, quote: 'USDC' }, dollarsOnly],
+    ])('is the account total where %s', (_name, market, balance) => {
+      expect(adjusted(market, balance)).toBe(10_000);
+    });
+
+    it('is a real 0 for Binance COIN-M’s missing coin', () => {
+      expect(adjusted(INVERSE, { ...dollarsOnly, info: { coinMargined: true } })).toBe(0);
+    });
   });
 
   it('sends the size and stop the crate admitted, holds its ledger and prints its sizing line', () => {
@@ -380,29 +406,59 @@ describe('the host sends the store as data and applies the answer', () => {
   });
 });
 
-describe("the host sends the crate's stop on the venue's protective trigger (TEAL-755)", () => {
+describe("only Auto SL's own stop picks its trigger source (TEAL-755, TEAL-1163)", () => {
+  const { LastPrice, MarkPrice } = OrderStopTriggerType;
   const stopped = () => admitting(0.01, { stopLoss: 59_000 });
+  const autoStopped = () => admitting(0.01, { stopLoss: 59_000, autoStopLeg: { trigger: 59_000, restless: true } });
   const venue = (name: string, extra: Record<string, unknown> = {}) =>
     ({ ...exchangeWith(), name, ...extra }) as unknown as ExchangeLike;
 
-  it('overrides an explicit Last stop for a governed opening and preserves it outside enforced risk', () => {
+  it.each(['binance', 'bybit', 'okx', 'kucoin'])("keeps the source of the trader's own stop on %s", (name) => {
     admit = stopped();
-    const order = marketBuy(0.01, { stopLoss: 59_000, slTriggerType: OrderStopTriggerType.LastPrice });
-    expect(prepareCliOrder(exchangeWith(), order).slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
-    setCliEnforcedRiskHost(undefined);
-    expect(prepareCliOrder(exchangeWith(), order).slTriggerType).toBe(OrderStopTriggerType.LastPrice);
+    for (const slTriggerType of [LastPrice, MarkPrice]) {
+      const sent = prepareCliOrder(venue(name), marketBuy(0.01, { stopLoss: 59_000, slTriggerType }));
+      expect(sent).toMatchObject({ stopLoss: 59_000, slTriggerType });
+    }
+    // none named: the venue's default, as outside enforced risk
+    expect(prepareCliOrder(venue(name), marketBuy(0.01, { stopLoss: 59_000 }))).not.toHaveProperty('slTriggerType');
+  });
+
+  it.each([['binance'], ['bybit'], ['okx'], ['kucoin'], ['bitget', 'uta'], ['bitget', 'classic']])(
+    'keeps the source on a planned stop the crate attaches on %s %s',
+    (name, bitgetAccountMode) => {
+      admit = stopped();
+      const sent = prepareCliOrder(venue(name, { bitgetAccountMode }), marketBuy(0.01, { slTriggerType: LastPrice }));
+      expect(sent).toMatchObject({ stopLoss: 59_000, slTriggerType: LastPrice });
+    },
+  );
+
+  it.each([
+    ['bybit', undefined, MarkPrice],
+    ['okx', undefined, MarkPrice],
+    ['bitget', 'uta', MarkPrice],
+    // no source of ours where the venue lists none for an entry: the order's own stays
+    ['bitget', 'classic', LastPrice],
+    ['bitget', undefined, LastPrice],
+    ['hyperliquid', undefined, LastPrice],
+    ['apexomni', undefined, OrderStopTriggerType.IndexPrice],
+    // a mark stop there cannot be moved without an open book (the crate's `MARK_UNMAINTAINABLE`)
+    ['kucoin', undefined, LastPrice],
+  ] as const)("picks the source of Auto SL's own stop on %s (%s): %s", (name, bitgetAccountMode, expected) => {
+    admit = autoStopped();
+    const slTriggerType = name === 'kucoin' ? MarkPrice : LastPrice;
+    const sent = prepareCliOrder(venue(name, { bitgetAccountMode }), marketBuy(0.01, { slTriggerType }));
+    expect(sent).toMatchObject({ stopLoss: 59_000, slTriggerType: expected });
   });
 
   it.each([
-    ['uta', OrderStopTriggerType.MarkPrice],
-    ['classic', OrderStopTriggerType.LastPrice],
-    [undefined, OrderStopTriggerType.LastPrice],
-  ] as const)('selects the supported Bitget %s entry stop trigger', (bitgetAccountMode, expected) => {
-    admit = stopped();
-    const sent = prepareCliOrder(
-      venue('bitget', { bitgetAccountMode }),
-      marketBuy(0.01, { slTriggerType: OrderStopTriggerType.LastPrice }),
-    );
+    ['BTC_USDC-PERPETUAL', MarkPrice],
+    // US futures refuse a named source: the order's own stays
+    ['BIT-26DEC25-CDE', LastPrice],
+  ])("picks the source of Auto SL's own stop on Coinbase by symbol (%s): %s", (symbol, expected) => {
+    admit = autoStopped();
+    const exchange = venue('coinbase');
+    exchange.store.markets = [{ ...MARKET, id: symbol, symbol }];
+    const sent = prepareCliOrder(exchange, marketBuy(0.01, { symbol, slTriggerType: LastPrice }));
     expect(sent).toMatchObject({ stopLoss: 59_000, slTriggerType: expected });
   });
 
@@ -423,8 +479,9 @@ describe("the host sends the crate's stop on the venue's protective trigger (TEA
 
   it.each([
     [undefined, undefined],
-    [OrderStopTriggerType.LastPrice, OrderStopTriggerType.LastPrice],
-  ])("leaves a governed KuCoin bracket on the caller's TP/SL sources (%s, %s)", (slTriggerType, tpTriggerType) => {
+    [LastPrice, LastPrice],
+    [MarkPrice, MarkPrice],
+  ])("leaves a trader's KuCoin bracket on their TP/SL sources (%s, %s)", (slTriggerType, tpTriggerType) => {
     admit = stopped();
     const sent = prepareCliOrder(
       venue('kucoin'),
@@ -435,13 +492,34 @@ describe("the host sends the crate's stop on the venue's protective trigger (TEA
     expect(sent.tpTriggerType).toBe(tpTriggerType);
   });
 
-  it('uses Mark for a governed KuCoin stop without a TP, dropping a stray TP source', () => {
-    // KuCoin sends one shared source, the TP's when one is set, so a stray TP source would override Mark
-    admit = stopped();
-    const sent = prepareCliOrder(venue('kucoin'), marketBuy(0.01, { tpTriggerType: OrderStopTriggerType.LastPrice }));
-    expect(sent.slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
-    expect(sent.tpTriggerType).toBeUndefined();
+  it.each([
+    [undefined, LastPrice],
+    [LastPrice, LastPrice],
+    [MarkPrice, MarkPrice],
+  ])("puts Auto SL's stop on KuCoin on the take profit's source (%s): %s", (tpTriggerType, expected) => {
+    // KuCoin sends one source for both attached legs and refuses two different ones
+    admit = autoStopped();
+    const order = marketBuy(0.01, {
+      takeProfit: 62_000,
+      tpTriggerType,
+      slTriggerType: OrderStopTriggerType.IndexPrice,
+    });
+    expect(prepareCliOrder(venue('kucoin'), order)).toMatchObject({ tpTriggerType: expected, slTriggerType: expected });
   });
+
+  it.each([
+    ["the trader's", stopped, MarkPrice],
+    ["Auto SL's", autoStopped, LastPrice],
+  ] as const)(
+    'drops a stray KuCoin TP source beside %s stop with no TP, which it would override',
+    (_, answer, expected) => {
+      admit = answer();
+      const order = marketBuy(0.01, { slTriggerType: MarkPrice, tpTriggerType: OrderStopTriggerType.IndexPrice });
+      const sent = prepareCliOrder(venue('kucoin'), order);
+      expect(sent.slTriggerType).toBe(expected);
+      expect(sent.tpTriggerType).toBeUndefined();
+    },
+  );
 
   it.each(['binance', 'kucoin'])("keeps the caller's sources on a %s buy the crate sends reduce-only", (name) => {
     admit = admitting(0.01, { reduceOnly: true });
@@ -603,7 +681,10 @@ describe('settlement releases a reservation only on evidence', () => {
       }),
     });
     const steps = calls
-      .filter((c) => c.op === 'reservationOp' && (c.input.op as { op: string }).op !== 'absorbFills')
+      // each case above has its own exchange, so moving to this one is a gap in the list
+      .filter(
+        (c) => c.op === 'reservationOp' && !['absorbFills', 'positionsGap'].includes((c.input.op as { op: string }).op),
+      )
       .map((c) => {
         const step = c.input.op as { op: string; ack?: { venueOrderIds?: string[] } };
         return step.op === 'acknowledgeSend' ? [step.op, step.ack?.venueOrderIds] : [step.op];
@@ -627,6 +708,47 @@ describe('settlement releases a reservation only on evidence', () => {
     noteCliEnforcedRiskFill(exchangeWith(), fill as never);
     const recorded = calls.find((c) => c.op === 'reservationOp' && (c.input.op as { op: string }).op === 'recordFill');
     expect(recorded?.input.op).toMatchObject({ event: { account: ACCOUNT, leg: 'net', nativeSize: 0.1 } });
+  });
+
+  it("asks the crate for the trade's mode with the ledger and the account's report, for the order and its fill", () => {
+    governed = ACCOUNT;
+    admit = admitting(0.1);
+    const exchange = exchangeWith();
+    exchange.store!.options = { isHedged: true };
+    prepareCliOrder(exchange, marketBuy(0.1));
+    expect(calls.find((c) => c.op === 'cliAdmitOrder')?.input.trade).toMatchObject({ accountHedged: true });
+    const fill = { symbol: MARKET.symbol, side: OrderSide.Buy, amount: 0.1, price: 60_000, orderId: 'venue-1' };
+    noteCliEnforcedRiskFill(exchange, fill as never);
+    expect(calls.find((c) => c.op === 'isHedgedTrade')?.input).toMatchObject({
+      symbol: MARKET.symbol,
+      accountHedged: true,
+      ledger: { sends: [{ symbol: MARKET.symbol }] },
+    });
+    const recorded = calls.find((c) => c.op === 'reservationOp' && (c.input.op as { op: string }).op === 'recordFill');
+    expect(recorded?.input.op).toMatchObject({ event: { leg: 'long' } });
+  });
+
+  it('hands the crate no position from an out-of-date list, for the order, its fill or its release', () => {
+    governed = ACCOUNT;
+    admit = admitting(0.1);
+    const exchange = exchangeWith();
+    const handed = (stale: boolean) => {
+      calls.length = 0;
+      Object.assign(exchange.store!.loaded!, { positions: true, positionsComplete: true, positionsStale: stale });
+      prepareCliOrder(exchange, marketBuy(0.1));
+      const fill = { symbol: MARKET.symbol, side: OrderSide.Buy, amount: 0.1, price: 60_000, orderId: 'venue-1' };
+      noteCliEnforcedRiskFill(exchange, fill as never);
+      noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+      const step = (op: string) =>
+        calls.find((c) => c.op === 'reservationOp' && (c.input.op as { op: string }).op === op)?.input.op;
+      expect(calls.find((c) => c.op === 'cliAdmitOrder')?.input.trade).toMatchObject({ positionsStale: stale });
+      return [step('recordFill'), step('absorbFills')];
+    };
+    expect(handed(true)).toMatchObject([
+      { positionBefore: null },
+      { positions: { long: null, short: null, net: null } },
+    ]);
+    expect(handed(false)).toMatchObject([{ positionBefore: 0 }, { positions: { long: 0, short: 0, net: 0 } }]);
   });
 });
 
@@ -1208,5 +1330,29 @@ describe('review of #4355: Auto SL ownership, the trader Full stop and algo star
     expect(() => gateCliAlgoStart(exchangeWith(), algo())).toThrow(/^Not started\. .*auto stop loss cannot price it/);
     // a reduce-only algo never waits on it
     expect(gateCliAlgoStart(exchangeWith(), algo(true))).toBe(2);
+  });
+});
+
+describe('a failed ledger step (TEAL-1099)', () => {
+  it('after the order went out is told, and the order still answers its ids', async () => {
+    admit = admitting(0.5);
+    const exchange = exchangeWith();
+    const sent = prepareCliOrder(exchange, marketBuy(1));
+    setEnforcedRiskPolicy(() => {
+      throw new Error('engine gone');
+    });
+    await expect(exchange.placeOrder!(sent)).resolves.toEqual(['venue-1']);
+    expect(report).toHaveBeenCalledWith("Enforced risk mode could not record an order's answer: engine gone");
+  });
+
+  it('never blocks a reduce-only order, whatever failed', () => {
+    const exchange = exchangeWith();
+    Object.defineProperty(exchange.store!, 'socketHealth', {
+      get: () => {
+        throw new TypeError('no store');
+      },
+    });
+    expect(() => prepareCliOrder(exchange, marketBuy(1))).toThrow('no store');
+    expect(() => prepareCliOrder(exchange, marketBuy(1, { reduceOnly: true }))).not.toThrow();
   });
 });
