@@ -802,7 +802,7 @@ impl GridBook {
 
     fn stop_failed(&mut self, index: usize, placement: Placement, reason: String, now: f64) {
         let bare = self.bare(index);
-        // A level's own live stop still covers a fill whose separate stop failed.
+        // A full level's own live stop still covers a fill whose separate stop failed.
         let bare = if self.attached_covers(index) {
             Some(0.0)
         } else {
@@ -911,7 +911,7 @@ impl GridBook {
         let closing = self.closing();
         match role {
             Role::Open(index) => {
-                let has_stop = self.attached_covers(index);
+                let has_stop = self.attached_live(index);
                 match level_cancel(CancelOutcome::Unconfirmed, closing, has_stop) {
                     CancelAction::Pause(why) => {
                         self.halt(why, "We couldn’t confirm that a level was cancelled".into())
@@ -1248,7 +1248,7 @@ impl GridBook {
             self.order(attached).state = State::Ended;
             self.order(attached).check_at = None;
         } else {
-            // It must now be live. A cancel of the remainder may have taken it away.
+            // Live if the level filled completely. A cancelled remainder took it away.
             self.order(attached).state = State::Unknown;
             self.check(attached, now, true);
         }
@@ -1317,10 +1317,33 @@ impl GridBook {
         })
     }
 
-    fn attached_covers(&self, index: usize) -> bool {
+    fn attached_live(&self, index: usize) -> bool {
         self.levels[index]
             .attached
             .is_some_and(|key| self.orders[&key].state == State::Live)
+    }
+
+    /// The level's own stop is confirmed gone, or never went with it.
+    fn attached_gone(&self, index: usize) -> bool {
+        let level = &self.levels[index];
+        match level.attached {
+            Some(key) => self.orders[&key].state == State::Ended,
+            None => level.stop_refused,
+        }
+    }
+
+    /// The level's opening order has traded its whole amount.
+    fn full(&self, index: usize) -> bool {
+        let level = &self.levels[index];
+        level.open.is_some_and(|key| {
+            level.filled >= self.orders[&key].amount - self.market.amount_step / 2.0
+        })
+    }
+
+    /// Hyperliquid lists a level's own stop as open from the start, but it does nothing until
+    /// the level has filled completely, and goes with a cancelled remainder (live, 2026-12-28).
+    fn attached_covers(&self, index: usize) -> bool {
+        self.attached_live(index) && self.full(index)
     }
 
     fn level_state(&self, index: usize) -> LevelState {
@@ -1334,6 +1357,15 @@ impl GridBook {
     /// The part of a level's fill that no separate stop and no close covers.
     fn bare(&self, index: usize) -> Option<f64> {
         let level = &self.levels[index];
+        // Whatever the level fills next is part of the position too.
+        if !self.shared
+            && level.stops.iter().any(|key| {
+                let stop = &self.orders[key];
+                stop.whole_position && stop.state == State::Live
+            })
+        {
+            return Some(0.0);
+        }
         let stops: f64 = level
             .stops
             .iter()
@@ -1565,15 +1597,16 @@ impl GridBook {
         if self.closing() {
             return;
         }
-        let level = &self.levels[index];
-        let gone = match level.attached {
-            Some(key) => self.orders[&key].state == State::Ended,
-            None => level.stop_refused,
-        };
-        if !gone {
+        let bare = self.bare(index);
+        if !self.attached_gone(index) {
+            // Its own stop does nothing for a part fill, so that part gets a separate one. The
+            // level may go on filling: once it is full its own stop takes over.
+            if self.levels[index].filled > 0.0 && !self.full(index) && bare != Some(0.0) {
+                self.stop_separately(index, bare, view);
+                self.levels[index].condemned |= self.levels[index].stop_failed.is_some();
+            }
             return;
         }
-        let bare = self.bare(index);
         match stop_gone(self.level_state(index), bare) {
             MissingStop::ConfirmedCancel => {}
             MissingStop::CancelUnprotectedLevel => {
@@ -1609,13 +1642,10 @@ impl GridBook {
         }
     }
 
-    /// What the grid holds that no stop or close covers, over all its levels. `told` counts
-    /// a reported level too while its own stop is still there: its cancel takes that away.
-    fn unprotected(&self, told: bool) -> f64 {
+    /// What the grid holds that no stop or close covers, over all its levels.
+    fn unprotected(&self) -> f64 {
         let bare = (0..self.levels.len())
-            .filter(|index| {
-                !self.attached_covers(*index) || (told && self.levels[*index].told_bare)
-            })
+            .filter(|index| !self.attached_covers(*index))
             .map(|index| {
                 let level = &self.levels[index];
                 self.bare(index).unwrap_or(level.filled - level.closed)
@@ -1626,7 +1656,7 @@ impl GridBook {
 
     fn tell_bare(&mut self, index: usize) {
         if !std::mem::replace(&mut self.levels[index].told_bare, true) {
-            let bare = self.unprotected(true);
+            let bare = self.unprotected();
             self.tell(format!(
                 "{bare} of the grid’s position has no stop. It is too small for a stop of its own, and one for the whole position would also close what you added"
             ));
@@ -1709,28 +1739,19 @@ impl GridBook {
         {
             return;
         }
-        // While the stop of a filled part is still being read, the read decides what it needs.
-        if !self.closing()
-            && self.held(index) != Some(0.0)
-            && self.levels[index].attached.is_some_and(|key| {
-                let order = &self.orders[&key];
-                order.state == State::Unknown && order.being_read()
-            })
-        {
-            return;
-        }
-        // Cancelling a partly filled level may take its stop away, so the filled part gets
-        // one of its own first. A loss close does not wait for it.
-        if !self.closing() && self.attached_covers(index) && self.held(index) != Some(0.0) {
+        // The filled part gets its separate stop first. A loss close does not wait for it, nor
+        // does a level whose own stop is gone, since filling on would only add to the risk.
+        if !self.closing() && !self.attached_gone(index) && self.held(index) != Some(0.0) {
             let bare = self.bare(index);
+            let given_up = self.levels[index].stop_failed.is_some()
+                || self.levels[index]
+                    .stops
+                    .iter()
+                    .any(|key| self.orders[key].is_lost());
             if self.cannot_stop(bare) {
-                // Its cancel takes the filled part's stop away, but a level that is to go
-                // must not fill further.
                 self.tell_bare(index);
-            } else if bare != Some(0.0) {
-                if self.levels[index].stop_failed.is_none() {
-                    self.stop_separately(index, bare, view);
-                }
+            } else if bare != Some(0.0) && !given_up {
+                self.stop_separately(index, bare, view);
                 return;
             }
         }
@@ -2234,7 +2255,7 @@ impl GridBook {
             "shift": self.plan.shift,
             "levels": levels,
             "inventory": to_step(self.ledger.size, self.market.amount_step, Round::Nearest),
-            "unprotectedSize": self.unprotected(false),
+            "unprotectedSize": self.unprotected(),
             "averageEntry": (!self.flat()).then_some(self.ledger.average),
             "realizedPnl": self.ledger.realised - self.ledger.fees,
             "unrealizedPnl": mark.map(|mark| self.ledger.unrealised(mark)),
