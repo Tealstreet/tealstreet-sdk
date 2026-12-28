@@ -256,7 +256,8 @@ fn unlisted_row_error_is_unknown_only_for_that_row() {
     assert_eq!(elements[0]["status"], "placed");
     assert_eq!(elements[1]["status"], "placed");
     assert_eq!(elements[2]["status"], "unknown");
-    support::assert_unknown_publication(&error, &trace.events, 77);
+    let cause = support::assert_unknown_publication(&error, &trace.events, 77);
+    assert_eq!(cause, "the exchange said \"New undocumented failure\"");
 }
 
 #[test]
@@ -270,7 +271,8 @@ fn one_error_row_for_a_batch_proves_nothing_and_is_never_resent() {
     for element in error["elements"].as_array().expect("rows") {
         assert_eq!(element["status"], "unknown", "{element}");
     }
-    support::assert_unknown_publication(&error, &trace.events, 77);
+    let cause = support::assert_unknown_publication(&error, &trace.events, 77);
+    assert_eq!(cause, "Invalid Hyperliquid command response");
 }
 
 #[test]
@@ -282,7 +284,8 @@ fn lost_batch_reply_is_unknown_for_every_row_and_never_resent() {
     let elements = error["elements"].as_array().expect("rows");
     assert_eq!(elements.len(), 5);
     assert!(elements.iter().all(|row| row["status"] == "unknown"));
-    support::assert_unknown_publication(&error, &trace.events, 77);
+    let cause = support::assert_unknown_publication(&error, &trace.events, 77);
+    assert_eq!(cause, "transport reply lost");
 }
 
 #[test]
@@ -434,7 +437,8 @@ fn an_unproven_row_is_unknown_and_keeps_its_siblings_acknowledged() {
             .map(|row| row["status"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(statuses, ["placed", "unknown", "placed"], "{text}");
-        support::assert_unknown_publication(&error, &trace.events, 77);
+        let cause = support::assert_unknown_publication(&error, &trace.events, 77);
+        assert_eq!(cause, "Unknown Hyperliquid write status");
         for oid in ["11", "13"] {
             assert!(
                 engine.store().order(oid).is_some(),

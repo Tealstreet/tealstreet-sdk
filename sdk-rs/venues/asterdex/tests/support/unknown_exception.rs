@@ -192,10 +192,20 @@ fn check(path: Path, cases: &[Uncertain]) {
         } else {
             ENGINE_UNKNOWN_TEXT
         };
-        assert!(
-            safe_cex_engine::error::carries_guidance(&error.message, terminal_text),
-            "{label}: {}",
-            error.message
+        // An engine-sealed page gives no reason; everything else names what ended the write.
+        let cause = match uncertain {
+            Uncertain::NativeTimeout => {
+                "Timeout waiting for response from backend server. Send status unknown; execution status unknown (-1007)"
+            }
+            Uncertain::RateLimit => "Too many requests (-1003)",
+            Uncertain::Gateway => "",
+            Uncertain::MissingIdentity => "Aster order response did not include orderId",
+            Uncertain::Transport => "connection reset after release",
+        };
+        assert_eq!(
+            safe_cex_engine::test_support::named_cause(&error.message, terminal_text),
+            cause,
+            "{label}"
         );
         if let ElementResult::Unknown { error } = &rows[pending].result {
             let row_text = if engine_sealed {
@@ -203,10 +213,10 @@ fn check(path: Path, cases: &[Uncertain]) {
             } else {
                 ENGINE_UNKNOWN_TEXT
             };
-            assert!(
-                safe_cex_engine::error::carries_guidance(&error.message, row_text),
-                "{label}: {}",
-                error.message
+            assert_eq!(
+                safe_cex_engine::test_support::named_cause(&error.message, row_text),
+                cause,
+                "{label}"
             );
         }
         // Both engine-sealed and venue-decoded Unknowns publish once.
@@ -217,8 +227,9 @@ fn check(path: Path, cases: &[Uncertain]) {
                 .filter(|event| event.code == "order.outcome_unknown")
                 .collect();
             assert_eq!(events.len(), 1, "{label}: {:?}", h.events);
-            assert!(
-                safe_cex_engine::error::carries_guidance(&events[0].message, ENGINE_UNKNOWN_TEXT),
+            assert_eq!(
+                safe_cex_engine::test_support::named_cause(&events[0].message, ENGINE_UNKNOWN_TEXT),
+                cause,
                 "{label}"
             );
             assert!(

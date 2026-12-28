@@ -37,7 +37,8 @@ fn amend_trace_statuses(
         unknown,
     );
     if unknown {
-        support::assert_unknown_publication(&failure.expect("failure"), &events, 77);
+        let cause = support::assert_unknown_publication(&failure.expect("failure"), &events, 77);
+        assert_eq!(cause, "Invalid Hyperliquid response data");
     }
 }
 

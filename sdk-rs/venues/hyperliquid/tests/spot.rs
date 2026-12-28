@@ -2216,11 +2216,12 @@ fn spot_cancel_status_trace(status: serde_json::Value, unknown: bool) {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        support::assert_unknown_publication(
+        let cause = support::assert_unknown_publication(
             &serde_json::to_value(failures[0]).expect("error"),
             &events,
             2,
         );
+        assert_eq!(cause, "Invalid Hyperliquid response data");
     }
 }
 
@@ -2248,6 +2249,9 @@ fn spot_unknown_cancel_reply_keeps_fence_before_replacement() {
 /// replaced the TS serial pins here: each status row settles its own order, a refused row
 /// fails only itself, an unproven reply is Unknown, and nothing is resent.
 fn spot_batch_status_trace(rows: serde_json::Value, expected: &[&str], partial: &[&str]) {
+    let short_reply = rows
+        .as_array()
+        .is_some_and(|rows| rows.len() < expected.len());
     let (mut e, _) = ready(true);
     e.drain_plain().for_each(drop);
     let mut first = order("HFUN/USDC");
@@ -2319,7 +2323,17 @@ fn spot_batch_status_trace(rows: serde_json::Value, expected: &[&str], partial: 
         assert_eq!(error["partial"]["orderIds"], serde_json::json!(partial));
     }
     if expected.contains(&"unknown") {
-        support::assert_unknown_publication(&error, &events, 72);
+        let cause = support::assert_unknown_publication(&error, &events, 72);
+        let expected = if partial.is_empty() {
+            if short_reply {
+                "Invalid Hyperliquid command response"
+            } else {
+                "Invalid Hyperliquid response data"
+            }
+        } else {
+            "Unknown Hyperliquid write status"
+        };
+        assert_eq!(cause, expected);
     }
 }
 

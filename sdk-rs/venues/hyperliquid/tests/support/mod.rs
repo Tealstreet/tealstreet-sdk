@@ -625,11 +625,13 @@ pub const ENGINE_UNKNOWN_TEXT: &str =
 pub const SETTING_UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check the setting before trying again.";
 
+/// Returns the one cause the terminal, its unknown rows and the event all name.
+#[must_use]
 pub fn assert_unknown_publication(
     error: &serde_json::Value,
     events: &[safe_cex_engine::log::LogEvent],
     command: safe_cex_engine::CommandId,
-) {
+) -> String {
     assert_eq!(
         events
             .iter()
@@ -638,8 +640,8 @@ pub fn assert_unknown_publication(
         1,
         "Unknown telemetry must be emitted: {events:?}"
     );
-    let message = error["message"].as_str().unwrap_or_default();
-    let (standard, http) = if message.contains(SETTING_UNKNOWN_TEXT) {
+    let message = error["message"].as_str().expect("terminal message");
+    let (standard, http) = if message.ends_with("Check the setting before trying again.") {
         (
             SETTING_UNKNOWN_TEXT,
             "The exchange reply didn’t confirm this change. Check the setting before trying again.",
@@ -651,13 +653,7 @@ pub fn assert_unknown_publication(
         )
     };
     assert_eq!(error["outcome"], "unknown");
-    assert!(
-        safe_cex_engine::error::carries_guidance(
-            error["message"].as_str().expect("terminal message"),
-            standard
-        ),
-        "{error}"
-    );
+    let cause = safe_cex_engine::test_support::named_cause(message, standard);
     let elements = error["elements"].as_array().expect("published journal");
     let unknown: Vec<_> = elements
         .iter()
@@ -667,9 +663,14 @@ pub fn assert_unknown_publication(
     for row in &unknown {
         let message = row["error"]["message"].as_str().expect("element message");
         // Engine-sealed HTTP rows keep the engine's unproven-envelope guidance.
-        assert!(
-            safe_cex_engine::error::carries_guidance(message, standard)
-                || safe_cex_engine::error::carries_guidance(message, http),
+        let text = if message.starts_with("The exchange reply") {
+            http
+        } else {
+            standard
+        };
+        assert_eq!(
+            safe_cex_engine::test_support::named_cause(message, text),
+            cause,
             "{row}"
         );
     }
@@ -694,9 +695,9 @@ pub fn assert_unknown_publication(
     assert_unknown_projection(event);
     // Telemetry keeps the engine wording, with the cause (TEAL-1221); only the user-facing
     // setting text changes.
-    assert!(
-        safe_cex_engine::error::carries_guidance(&event.message, ENGINE_UNKNOWN_TEXT),
-        "{event:?}"
+    assert_eq!(
+        safe_cex_engine::test_support::named_cause(&event.message, ENGINE_UNKNOWN_TEXT),
+        cause
     );
     let field = |key| {
         event
@@ -712,6 +713,7 @@ pub fn assert_unknown_publication(
     assert_eq!(field("outcome"), Some("unknown"));
     assert_eq!(field("placedOrderIds"), Some(placed.as_str()));
     assert_eq!(field("unknownIndices"), Some(indices.as_str()));
+    cause.to_owned()
 }
 
 pub fn assert_unknown_projection(event: &safe_cex_engine::LogEvent) {

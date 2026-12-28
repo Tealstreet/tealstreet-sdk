@@ -3459,3 +3459,27 @@ fn a_name_that_is_not_a_resting_stop_of_that_side_gets_the_normal_refusal() {
     });
     assert!(s.done(1127).unwrap_err().contains("exceed"));
 }
+
+#[test]
+fn a_lost_writes_log_event_holds_only_cleaned_text() {
+    let (mut s, attempt) = advanced_write(AdvancedWrite::Create);
+    s.e.handle(
+        s.now,
+        Event::HttpFailed {
+            request: attempt.id,
+            error: "connection reset signature=madeupvalue",
+        },
+    );
+    assert!(s.done(501).is_err());
+    assert_eq!(
+        s.failures[&501].message,
+        "We couldn’t confirm this change: connection reset signature=[redacted]. Check your open orders before trying again."
+    );
+    let logged = safe_cex_engine::test_support::logged_without(&s.events, "madeupvalue");
+    assert!(
+        logged
+            .iter()
+            .all(|text| text.ends_with("Check your open orders before trying again.")),
+        "{logged:?}"
+    );
+}

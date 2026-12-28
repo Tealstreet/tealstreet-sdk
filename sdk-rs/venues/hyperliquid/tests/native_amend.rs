@@ -423,9 +423,9 @@ fn any_other_modify_refusal_is_unknown_and_never_resent() {
             Some(Outcome::Unknown),
             "{refusal}: {error:?}"
         );
-        assert!(
-            safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT),
-            "{error:?}"
+        assert_eq!(
+            safe_cex_engine::test_support::named_cause(&error.message, ENGINE_UNKNOWN_TEXT),
+            refusal.split(". asset").next().unwrap()
         );
         assert!(
             matches!(rows(&error).as_slice(), [ElementResult::Unknown { .. }]),
@@ -1821,9 +1821,14 @@ fn late_linkage_warning_survives_unknown_replacement_results() {
                     "lost_reply={lost_reply}: {error:?}"
                 );
             } else {
-                assert!(
-                    safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT),
-                    "{error:?}"
+                let cause = if lost_reply {
+                    "reply lost after replacement release"
+                } else {
+                    ""
+                };
+                assert_eq!(
+                    safe_cex_engine::test_support::named_cause(&error.message, ENGINE_UNKNOWN_TEXT),
+                    cause
                 );
                 assert!(!error.message.contains("TP/SL"), "{error:?}");
             }
@@ -1857,9 +1862,9 @@ fn late_linkage_with_a_lost_cancel_reply_never_releases_a_replacement() {
     let output = fire_timers(&mut e);
     let error = failed(&output).expect("lost cancel remains uncertain");
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
-    assert!(
-        safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT),
-        "{error:?}"
+    assert_eq!(
+        safe_cex_engine::test_support::named_cause(&error.message, ENGINE_UNKNOWN_TEXT),
+        "cancel reply lost"
     );
     assert!(
         matches!(

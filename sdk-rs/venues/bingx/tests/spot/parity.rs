@@ -44,15 +44,21 @@ fn failure(actions: &[Action]) -> &safe_cex_engine::VenueError {
     errors[0]
 }
 
-fn unknown_outcome_and_journal(actions: &[Action], accepted: &[&str]) {
+fn unknown_outcome_and_journal(actions: &[Action], accepted: &[&str], cause: &str) {
     // The terminal's classification and native IDs are the engine journal's
     // public projection. They are separate from the diagnostic below.
     let error = failure(actions);
     assert_eq!(error.outcome, Some(Outcome::Unknown));
-    assert!(
-        safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT),
-        "{}",
-        error.message
+    assert_eq!(
+        safe_cex_engine::test_support::named_cause(&error.message, ENGINE_UNKNOWN_TEXT),
+        cause
+    );
+    assert_eq!(
+        safe_cex_engine::test_support::named_cause(
+            &unknown_event(actions).message,
+            ENGINE_UNKNOWN_TEXT
+        ),
+        cause
     );
     assert_eq!(
         error
@@ -63,6 +69,16 @@ fn unknown_outcome_and_journal(actions: &[Action], accepted: &[&str]) {
         accepted,
         "journal retains only proven native IDs"
     );
+}
+
+/// What the lost, gateway, unreadable and unlisted replies of the mode tables name.
+fn mode_cause(mode: u8, lost: &'static str) -> &'static str {
+    match mode {
+        0 => lost,
+        1 => "",
+        2 => "BingX Spot write not proven",
+        _ => "the exchange said \"unlisted native refusal\" (100500)",
+    }
 }
 
 fn unknown_event(actions: &[Action]) -> &safe_cex_engine::LogEvent {
@@ -89,10 +105,6 @@ fn unknown_event(actions: &[Action]) -> &safe_cex_engine::LogEvent {
     );
     let event = events[0];
     assert_eq!(event.level, safe_cex_engine::Level::Error);
-    assert!(safe_cex_engine::error::carries_guidance(
-        &event.message,
-        ENGINE_UNKNOWN_TEXT
-    ));
     event
 }
 
@@ -387,7 +399,11 @@ fn unknown_middle_payload(modes: &[u8]) {
                 writes(&actions).is_empty(),
                 "{path}: Unknown cannot release the suffix"
             );
-            unknown_outcome_and_journal(&actions, &accepted);
+            unknown_outcome_and_journal(
+                &actions,
+                &accepted,
+                mode_cause(mode, "fixture connection lost"),
+            );
             if mode >= 2 {
                 unknown_telemetry(&actions, "place");
             } else {
@@ -597,7 +613,12 @@ fn assert_indexed_spot_unknown(body: Value) {
         writes(&actions).is_empty(),
         "Unknown must halt before suffix: {body}"
     );
-    unknown_outcome_and_journal(&actions, &["1001"]);
+    let cause = if body["code"] == 0 {
+        "BingX Spot write not proven"
+    } else {
+        "BingX Spot write not proven (100440)"
+    };
+    unknown_outcome_and_journal(&actions, &["1001"], cause);
     let error = failure(&actions);
     let elements = error.elements.as_ref().expect("indexed Spot outcomes");
     assert_eq!(elements.len(), 3);
@@ -614,7 +635,7 @@ fn assert_indexed_spot_unknown(body: Value) {
     assert!(matches!(&elements[1].result,
             safe_cex_engine::write_plan::ElementResult::Unknown { error }
                 if error.outcome == Some(Outcome::Unknown)
-                    && safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT)));
+                    && safe_cex_engine::test_support::named_cause(&error.message, ENGINE_UNKNOWN_TEXT) == cause));
     assert!(matches!(
         &elements[2].result,
         safe_cex_engine::write_plan::ElementResult::NotSent { error: None }
@@ -649,7 +670,7 @@ fn spot_unknown_journal_keeps_an_earlier_refusal_and_later_failed_index() {
     reply(&mut e, &writes(&actions)[0], 200, r#"{"code":0,"data":{}}"#);
     let actions = collect(&mut e);
     assert!(writes(&actions).is_empty());
-    unknown_outcome_and_journal(&actions, &["1001"]);
+    unknown_outcome_and_journal(&actions, &["1001"], "BingX Spot write not proven");
     unknown_telemetry(&actions, "place");
     let error = failure(&actions);
     assert_eq!(error.venue_code.as_deref(), Some("100440"));
@@ -708,7 +729,7 @@ fn engine_sealed_cancel_all_reports_only_bounded_facts_once() {
         }
         let actions = collect(&mut e);
         assert!(writes(&actions).is_empty());
-        unknown_outcome_and_journal(&actions, &[]);
+        unknown_outcome_and_journal(&actions, &[], "");
         engine_unknown_telemetry(&actions, r.id, status);
         late_unknown_ack_is_inert(&mut e, &r);
     }
@@ -779,7 +800,7 @@ fn cancellation_unknown(modes: &[u8]) {
         }
         let actions = collect(&mut e);
         assert!(writes(&actions).is_empty());
-        unknown_outcome_and_journal(&actions, &[]);
+        unknown_outcome_and_journal(&actions, &[], mode_cause(mode, "lost cancel"));
         if mode >= 2 {
             unknown_telemetry(&actions, "cancel");
         } else {
@@ -856,7 +877,15 @@ fn unknown_after_refusal(status: u16, body: &str) {
     reply(&mut e, &third[0], status, body);
     let actions = collect(&mut e);
     assert!(writes(&actions).is_empty());
-    unknown_outcome_and_journal(&actions, &["1001"]);
+    unknown_outcome_and_journal(
+        &actions,
+        &["1001"],
+        if body.contains("100500") {
+            "the exchange said \"unlisted native refusal\" (100500)"
+        } else {
+            ""
+        },
+    );
     if status == 200 {
         unknown_telemetry(&actions, "place");
     } else {

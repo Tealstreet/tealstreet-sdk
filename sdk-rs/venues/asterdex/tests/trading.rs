@@ -1457,14 +1457,19 @@ fn a_refused_cancel_all_sweep_fails_the_command_even_after_row_cancels() {
                     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
                 }
                 if error.outcome == Some(safe_cex_engine::Outcome::Unknown) {
-                    assert!(
-                        safe_cex_engine::error::carries_guidance(
-                            &error.message,
-                            "The exchange reply didn’t confirm this change. Check your open orders before trying again."
-                        ) || safe_cex_engine::error::carries_guidance(
-                            &error.message,
-                            "We couldn’t confirm this change. Check your open orders before trying again."
-                        )
+                    let text = if status == 429 {
+                        safe_cex_engine::UNKNOWN_HTTP_OUTCOME_TEXT
+                    } else {
+                        safe_cex_engine::UNKNOWN_OUTCOME_TEXT
+                    };
+                    let cause = if body == LIMITED {
+                        "Too many requests; current limit of IP(1.2.3.4) is 2400 requests per minute. Please use the websocket for live updates to avoid polling the API (-1003)"
+                    } else {
+                        "the exchange said \"Cancel all open order failed\" (500)"
+                    };
+                    assert_eq!(
+                        safe_cex_engine::test_support::named_cause(&error.message, text),
+                        cause
                     );
                 } else {
                     assert!(message.contains(told), "{v3} {status} {body}: {message}");

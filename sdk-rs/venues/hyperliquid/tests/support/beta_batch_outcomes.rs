@@ -223,10 +223,13 @@ fn cancel_batch_with_unknown_row_retains_applied_and_unknown_journal() {
                     panic!("unconfirmed cancellation must stay Unknown: {row:?}");
                 };
                 assert_eq!(error.outcome, Some(Outcome::Unknown));
-                assert!(safe_cex_engine::error::carries_guidance(
-                    &error.message,
-                    "We couldn’t confirm this change. Check your open orders before trying again."
-                ));
+                assert_eq!(
+                    safe_cex_engine::test_support::named_cause(
+                        &error.message,
+                        safe_cex_engine::UNKNOWN_OUTCOME_TEXT
+                    ),
+                    "unclassified cancel result"
+                );
                 assert_eq!(
                     error.venue_message.as_deref(),
                     Some("unclassified cancel result")
@@ -250,10 +253,13 @@ fn cancel_batch_with_unknown_row_publishes_guidance_and_native_diagnostic() {
     for unknown_index in [1, 0, 2] {
         let actions = unknown_cancel_batch(unknown_index);
         let error = failed(&actions);
-        assert!(safe_cex_engine::error::carries_guidance(
-            &error.message,
-            "We couldn’t confirm this change. Check your open orders before trying again."
-        ));
+        assert_eq!(
+            safe_cex_engine::test_support::named_cause(
+                &error.message,
+                safe_cex_engine::UNKNOWN_OUTCOME_TEXT
+            ),
+            "unclassified cancel result"
+        );
         assert_eq!(
             error.venue_message.as_deref(),
             Some("unclassified cancel result")
@@ -275,10 +281,13 @@ fn cancel_batch_with_unknown_row_emits_one_independent_correlated_diagnostic() {
             })
             .collect();
         assert_eq!(events.len(), 1, "independent Unknown diagnostic");
-        assert!(safe_cex_engine::error::carries_guidance(
-            &events[0].message,
-            "We couldn’t confirm this change. Check your open orders before trying again."
-        ));
+        assert_eq!(
+            safe_cex_engine::test_support::named_cause(
+                &events[0].message,
+                safe_cex_engine::UNKNOWN_OUTCOME_TEXT
+            ),
+            "unclassified cancel result"
+        );
         assert!(
             events[0]
                 .fields

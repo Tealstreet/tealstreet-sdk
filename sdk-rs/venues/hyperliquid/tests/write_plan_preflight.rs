@@ -251,6 +251,16 @@ fn runtime_failure_suffix(
     fenced_suffix: bool,
     recorded_exception: bool,
 ) {
+    let cause = match (status, second_reply) {
+        (0, _) => "transport reply lost",
+        (500.., _) => "",
+        (_, "malformed reply") => "Invalid response from Hyperliquid API",
+        (_, reply) if reply.contains("New undocumented failure") => {
+            "the exchange said \"New undocumented failure\""
+        }
+        (_, reply) if reply.contains("waitingForFill\",") => "Invalid Hyperliquid command response",
+        _ => "Unknown Hyperliquid write status",
+    };
     let rows = |order: &PlaceOrderOpts| {
         1 + [order.stop_loss, order.take_profit]
             .into_iter()
@@ -317,7 +327,10 @@ fn runtime_failure_suffix(
     assert_eq!(writes.len(), 2);
     let error = failure.expect("terminal failure");
     if recorded_exception {
-        support::assert_unknown_publication(&error, &events, 77);
+        assert_eq!(
+            support::assert_unknown_publication(&error, &events, 77),
+            cause
+        );
     }
     if expected == "notSent" {
         assert!(
@@ -326,12 +339,12 @@ fn runtime_failure_suffix(
         );
     } else {
         assert_eq!(error["outcome"], "unknown", "{error}");
-        assert!(
-            safe_cex_engine::error::carries_guidance(
+        assert_eq!(
+            safe_cex_engine::test_support::named_cause(
                 error["message"].as_str().expect("terminal message"),
                 support::ENGINE_UNKNOWN_TEXT
             ),
-            "{error}"
+            cause
         );
     }
     assert_eq!(error["partial"]["orderIds"], json!(["91"]));
@@ -345,8 +358,8 @@ fn runtime_failure_suffix(
     for element in &elements[1..=second_rows] {
         assert_eq!(element["status"], expected);
         if expected == "unknown" {
-            assert!(
-                safe_cex_engine::error::carries_guidance(
+            assert_eq!(
+                safe_cex_engine::test_support::named_cause(
                     element["error"]["message"]
                         .as_str()
                         .expect("element message"),
@@ -356,6 +369,7 @@ fn runtime_failure_suffix(
                         support::ENGINE_UNKNOWN_TEXT
                     }
                 ),
+                cause,
                 "{element}"
             );
         }

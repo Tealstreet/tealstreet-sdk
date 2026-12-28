@@ -18,14 +18,17 @@ fn events(actions: &[Action]) -> Vec<&LogEvent> {
         .collect()
 }
 
-fn check(actions: &[Action], expected: usize, request: RequestId) {
+fn check(actions: &[Action], expected: usize, request: RequestId, cause: &str) {
     let events = events(actions);
     assert_eq!(events.len(), expected);
     for event in events {
-        assert!(safe_cex_engine::error::carries_guidance(
-            &event.message,
-            safe_cex_engine::UNKNOWN_OUTCOME_TEXT
-        ));
+        assert_eq!(
+            safe_cex_engine::test_support::named_cause(
+                &event.message,
+                safe_cex_engine::UNKNOWN_OUTCOME_TEXT
+            ),
+            cause
+        );
         let id = event
             .fields
             .iter()
@@ -78,24 +81,27 @@ fn check(actions: &[Action], expected: usize, request: RequestId) {
 
 #[test]
 fn native_unknown_is_once_and_definite_refusal_is_silent() {
-    for (status, body, count, outcome) in [
+    for (status, body, count, outcome, cause) in [
         (
             200,
             r#"{"result":"success","sendStatus":{"status":"futureStatus"}}"#,
             1,
             Outcome::Unknown,
+            "exchange code futureStatus",
         ),
         (
             503,
             "https://never-log.test/sendorder?signature=signed-payload",
             1,
             Outcome::Unknown,
+            "Invalid Kraken trading response",
         ),
         (
             200,
             r#"{"result":"success","sendStatus":{"status":"invalidSize"}}"#,
             0,
             Outcome::Rejected,
+            "",
         ),
     ] {
         let (mut engine, _) = ready();
@@ -112,7 +118,7 @@ fn native_unknown_is_once_and_definite_refusal_is_silent() {
         support::reply(&mut engine, request, status, body);
         actions.extend(engine.drain_plain());
         assert_eq!(actions.iter().filter(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 7, error }) if error.outcome == Some(outcome))).count(), 1);
-        check(&actions, count, request.id);
+        check(&actions, count, request.id, cause);
     }
 }
 
@@ -158,7 +164,12 @@ fn native_partial_unknown_keeps_proven_ids_and_transport_omits_prior_status() {
             );
         }
         let actions: Vec<_> = engine.drain_plain().collect();
-        check(&actions, 1, second[0].id);
+        let cause = if transport {
+            "https://never-log.test/sendorder?[redacted]"
+        } else {
+            "exchange code futureStatus"
+        };
+        check(&actions, 1, second[0].id, cause);
         let emitted = events(&actions);
         assert!(
             emitted[0]
@@ -330,7 +341,7 @@ fn engine_sealed_unknown_is_once_in_whole_streamed_and_frame_fed_modes() {
                     },
                 );
                 actions.extend(engine.drain_actions());
-                check(&actions, 1, request.id);
+                check(&actions, 1, request.id, "");
                 assert_eq!(actions.iter().filter(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 7, error }) if error.outcome == Some(Outcome::Unknown))).count(), 1);
             }
         }
@@ -376,7 +387,7 @@ fn engine_transport_unknown_has_no_status_or_duplicate_event() {
             );
         }
         let actions: Vec<_> = engine.drain_actions().collect();
-        check(&actions, 1, request);
+        check(&actions, 1, request, "");
         assert!(
             !events(&actions)[0]
                 .fields
@@ -384,4 +395,34 @@ fn engine_transport_unknown_has_no_status_or_duplicate_event() {
                 .any(|(key, _)| *key == "status")
         );
     }
+}
+
+#[test]
+fn a_lost_writes_log_event_names_the_cleaned_cause() {
+    let (mut engine, _) = ready();
+    let order = r#"{"symbol":"PF_XBTUSD","type":"limit","side":"buy","amount":0.123,"price":100}"#;
+    engine.handle(
+        NOW,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![serde_json::from_str(order).unwrap()],
+        }),
+    );
+    let request = support::requests(&mut engine).remove(0);
+    engine.handle(
+        NOW,
+        Event::HttpFailed {
+            request: request.id,
+            error: "connection reset signature=madeupvalue",
+        },
+    );
+    let actions: Vec<_> = engine.drain_plain().collect();
+    let logged = safe_cex_engine::test_support::logged_without(events(&actions), "madeupvalue");
+    assert!(
+        logged.iter().all(
+            |text| text.contains("confirm this change: connection reset")
+                && text.ends_with("Check your open orders before trying again.")
+        ),
+        "{logged:?}"
+    );
 }

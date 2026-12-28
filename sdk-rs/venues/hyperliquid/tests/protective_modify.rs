@@ -1227,13 +1227,17 @@ fn dispatched_ambiguity_replacement_is_uncertain_without_restore_or_resend() {
             );
             assert_eq!(error.outcome, Some(Outcome::Unknown));
             assert_eq!(error.protection, None);
-            assert!(
-                safe_cex_engine::error::carries_guidance(
+            let cause = if text.contains("User or API Wallet") {
+                "User or API Wallet does not exist"
+            } else {
+                ""
+            };
+            assert_eq!(
+                safe_cex_engine::test_support::named_cause(
                     &error.message,
-                    "We couldn’t confirm this change. Check your open orders before trying again."
+                    safe_cex_engine::UNKNOWN_OUTCOME_TEXT
                 ),
-                "{}",
-                error.message
+                cause
             );
             assert!(
                 !error.message.contains("replacement refused"),

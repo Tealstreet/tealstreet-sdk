@@ -118,9 +118,14 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
                 } else {
                     ENGINE_UNKNOWN_TEXT
                 };
-                assert!(
-                    safe_cex_engine::error::carries_guidance(&error.message, standard),
-                    "{error:?}"
+                let cause = if text.contains("User or API Wallet") {
+                    "User or API Wallet does not exist"
+                } else {
+                    ""
+                };
+                assert_eq!(
+                    safe_cex_engine::test_support::named_cause(&error.message, standard),
+                    cause
                 );
                 assert!(!error.message.contains("refused"), "{error:?}");
                 assert!(!error.message.contains("no stop"), "{error:?}");
@@ -1199,11 +1204,15 @@ fn unlisted_settings_error_fences_the_next_queued_command() {
         })
         .collect::<Vec<_>>();
     // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
-    assert!(
-        safe_cex_engine::error::carries_guidance(&error.message, SETTING_UNKNOWN_TEXT),
-        "{error:?}"
+    assert_eq!(
+        assert_unknown_publication(&serde_json::to_value(error).expect("error"), &events, 1),
+        "Cannot switch margin mode with open orders"
     );
-    assert_unknown_publication(&serde_json::to_value(error).expect("error"), &events, 1);
+    assert!(
+        error
+            .message
+            .ends_with("Check the setting before trying again.")
+    );
     assert!(
         !actions
             .iter()

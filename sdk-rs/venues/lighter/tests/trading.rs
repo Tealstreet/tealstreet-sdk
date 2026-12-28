@@ -3075,3 +3075,27 @@ fn a_batch_answered_21104_is_unknown_and_never_resent() {
         "a batch is never resent"
     );
 }
+
+#[test]
+fn a_lost_writes_log_event_holds_only_cleaned_text() {
+    let (mut e, _) = ready_unattributed();
+    let r = begin(&mut e, vec![limit()]);
+    e.handle(
+        NOW,
+        Event::HttpFailed {
+            request: r.id,
+            error: "connection reset signature=madeupvalue",
+        },
+    );
+    let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+    let logged = safe_cex_engine::test_support::logged_without(
+        safe_cex_engine::test_support::log_events(&actions),
+        "madeupvalue",
+    );
+    assert!(
+        logged
+            .iter()
+            .all(|text| text.ends_with("Check your open orders before trying again.")),
+        "{logged:?}"
+    );
+}
