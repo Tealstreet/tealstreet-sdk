@@ -14,6 +14,7 @@ import { executeCommand } from '../CommandExecutor';
 const market = (symbol: string) => ({
   reduceOnlyMarket: false,
   symbol,
+  id: symbol,
   base: symbol.slice(0, -4),
   quote: 'USDT',
   precision: { amount: 1, price: 0.0001 },

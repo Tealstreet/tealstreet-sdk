@@ -2141,3 +2141,96 @@ fn startup_key_refusal_notice_carries_the_venue_code_and_kind() {
         assert_eq!(field("kind"), Some(&Value::from(kind)), "{body}");
     }
 }
+
+/// Each order decision the engine reported: its code, order id and message.
+fn order_decisions(actions: Vec<Action>) -> Vec<(&'static str, String, String)> {
+    use safe_cex_engine::log::{Value, code};
+    actions
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if matches!(event.code, code::ORDER_ACCEPTED | code::ORDER_REJECTED) =>
+            {
+                let id = event.fields.iter().find_map(|(name, value)| match value {
+                    Value::Str(id) if *name == "orderId" => Some(id.to_string()),
+                    _ => None,
+                });
+                Some((
+                    event.code,
+                    id.unwrap_or_default(),
+                    event.message.to_string(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// MEXC shows a crossing post-only order as open first and cancels it a millisecond later.
+#[test]
+fn every_order_decision_names_its_order_and_a_refusal_says_why() {
+    let id = "739113577038255617".to_string();
+    let row = |state: u8, error: u8, filled: u8| {
+        ORDER
+            .replace(
+                "\"state\":2",
+                &format!("\"state\":{state},\"errorCode\":{error}"),
+            )
+            .replace("\"dealVol\":10", &format!("\"dealVol\":{filled}"))
+            // Live order pushes name the position side; every row was once dropped for it.
+            .replace(
+                "\"side\":4",
+                "\"side\":4,\"sideType\":\"sell\",\"positionType\":\"long\"",
+            )
+    };
+    let accepted = ("order.accepted", id.clone(), "Order accepted".to_string());
+    let refused = |why: &str| {
+        let message = format!("MEXC canceled order {id}: {why}");
+        ("order.rejected", id.clone(), message)
+    };
+    let post_only = format!(
+        "errorCode 20: {}",
+        safe_cex_engine::error::POST_ONLY_REFUSED
+    );
+    for (channel, rows, expected) in [
+        ("order", vec![row(1, 0, 0)], vec![]),
+        (
+            "order",
+            vec![row(2, 0, 0), row(2, 0, 10)],
+            vec![accepted.clone()],
+        ),
+        ("order", vec![row(3, 0, 30)], vec![accepted.clone()]),
+        ("plan.order", vec![row(1, 0, 0)], vec![accepted.clone()]),
+        (
+            "order",
+            vec![row(2, 0, 0), row(4, 20, 0)],
+            vec![accepted.clone(), refused(&post_only)],
+        ),
+        (
+            "order",
+            vec![row(4, 2, 0)],
+            vec![refused("errorCode 2 (not enough balance)")],
+        ),
+        // The user's own cancel names no error.
+        ("order", vec![row(4, 0, 0)], vec![]),
+        ("order", vec![row(4, 18, 10)], vec![accepted.clone()]),
+    ] {
+        let (mut e, socket, _, _) = private_started();
+        e.drain_actions().for_each(drop);
+        for row in &rows {
+            let row = if channel == "order" {
+                row.clone()
+            } else {
+                row.replace("\"orderId\"", "\"id\"")
+                    .replace("\"price\"", "\"triggerPrice\"")
+            };
+            let text = format!(r#"{{"channel":"push.personal.{channel}","data":{row}}}"#);
+            ws(&mut e, socket, &text);
+        }
+        assert_eq!(
+            order_decisions(e.drain_actions().collect()),
+            expected,
+            "{rows:?}"
+        );
+    }
+}

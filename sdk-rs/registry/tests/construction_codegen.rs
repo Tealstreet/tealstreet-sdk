@@ -255,7 +255,12 @@ fn seconds_timestamp_wire_requires_exactly_one_declared_method_path_suffix() {
 }
 
 #[test]
-#[cfg(any(feature = "phemex", feature = "okx", feature = "bybit"))]
+#[cfg(any(
+    feature = "phemex",
+    feature = "okx",
+    feature = "bybit",
+    feature = "bitget"
+))]
 fn helper_capabilities_compile_as_one_typed_shared_declaration() {
     for (key, field) in [
         ("resolveLeverageContext", "resolve_leverage_context"),
@@ -284,7 +289,12 @@ fn helper_capability_typos_and_non_boolean_values_fail_closed() {
 }
 
 #[test]
-#[cfg(not(any(feature = "phemex", feature = "okx", feature = "bybit")))]
+#[cfg(not(any(
+    feature = "phemex",
+    feature = "okx",
+    feature = "bybit",
+    feature = "bitget"
+)))]
 fn helper_metadata_is_omitted_without_helper_families() {
     let json = r#"{"default":{"canSign":[],"privateEligible":[]},"venues":{"v":{"bridge":{"helpers":{"resolveLeverageContext":true}}}}}"#;
     let output = build_support::generate_fixture(json).unwrap();

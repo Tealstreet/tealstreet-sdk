@@ -171,6 +171,8 @@ struct Job {
     replaces_cancelled: Option<(String, OrderSide, OrderType)>,
     // A limit's cancelReplace may cancel and then refuse the placement.
     replaces_order: Option<String>,
+    /// What BingX's reply said became of that order; outranks "may still be open".
+    replace_reported: Option<String>,
     guard: Option<protection::Guard>,
     amend_source: Option<String>,
     amend_source_terminal: bool,
@@ -333,6 +335,13 @@ impl Run {
         {
             error.message = if !self.native_ids.is_empty() {
                 self.job.replaced_unconfirmed(None)
+            } else if let (Some(reported), Some(Outcome::Unknown)) =
+                (&self.job.replace_reported, error.outcome)
+            {
+                let (reported, _) = safe_cex_engine::error::split_action(reported);
+                format!(
+                    "{reported}. Attached protection could not be confirmed. Check open orders and TP/SL before placing another order."
+                )
             } else if error.outcome == Some(Outcome::Unknown) {
                 "BingX could not confirm the replacement; an order may still be open. Attached protection could not be confirmed. Check open orders and TP/SL before placing another order.".into()
             } else {
@@ -477,6 +486,11 @@ struct Data<'a> {
     new_order_result: Cow<'a, str>,
     #[serde(default, borrow)]
     replace_result: Cow<'a, str>,
+    // Raw, so an odd reason never makes an accepted reply unreadable.
+    #[serde(default, borrow)]
+    cancel_msg: Option<&'a serde_json::value::RawValue>,
+    #[serde(default, borrow)]
+    replace_msg: Option<&'a serde_json::value::RawValue>,
     #[serde(default)]
     failed: Option<Vec<serde::de::IgnoredAny>>,
 }
@@ -669,6 +683,14 @@ fn parse_envelope(body: &str) -> Result<Envelope<'_>, serde_json::Error> {
 /// The write may have executed; reconcile before resending.
 fn unknown(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(Outcome::Unknown)
+}
+/// BingX's own reason, which a code-0 cancelReplace reply carries beside its results.
+fn replace_reason(data: &Data<'_>) -> Option<String> {
+    [data.replace_msg, data.cancel_msg]
+        .into_iter()
+        .flatten()
+        .filter_map(|raw| serde_json::from_str::<String>(raw.get()).ok())
+        .find(|reason| !reason.trim().is_empty())
 }
 fn present_unknown(mut error: VenueError, note: Option<&str>) -> VenueError {
     if error.venue_message.is_none() {
@@ -1641,9 +1663,16 @@ impl Trading {
             if let Some(note) = &replace_note {
                 message = safe_cex_engine::error::with_detail(note, &message);
             }
+            // Diagnostic only: the table reads the code, and a code-0 reply stays Unknown.
+            let replace_reason = data
+                .filter(|_| matches!(call, Call::Replace { .. }))
+                .and_then(replace_reason);
             let native = envelope.as_ref().ok().map(|e| Native {
                 code: NativeCode::Int(e.code),
-                message: &e.msg,
+                message: replace_reason
+                    .as_deref()
+                    .filter(|_| e.code == 0 && e.msg.is_empty())
+                    .unwrap_or(&e.msg),
             });
             let timestamp = crate::sign::timestamp::refused(response.body);
             let table = if request.write > 0
@@ -1762,6 +1791,9 @@ impl Trading {
                     error = present_unknown(error, note.as_deref());
                     // What the venue reported about the original outranks the generic text.
                     if let Some(note) = replace_note {
+                        if let Some(run) = self.jobs.get_mut(&request.command) {
+                            run.job.replace_reported = Some(note.clone());
+                        }
                         error.message = note;
                     }
                 }
@@ -2096,10 +2128,7 @@ impl Trading {
                 // A caller ID shaped as a bracket link would cascade to foreign legs.
                 // Normalised as links are read, so padding or case can't slip one in.
                 if cascade::reserved(&id.trim().to_ascii_lowercase()) {
-                    return Err(format!(
-                        "BingX client order ids starting with {} are reserved",
-                        cascade::LINK_PREFIX
-                    ));
+                    return Err(cascade::RESERVED_TEXT.into());
                 }
                 if !(1..=40).contains(&id.chars().count()) || id.chars().any(|c| c.is_uppercase()) {
                     return Err(
