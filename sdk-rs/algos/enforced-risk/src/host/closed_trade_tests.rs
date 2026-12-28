@@ -93,6 +93,7 @@ impl Trade {
                 positions: view.positions,
                 positions_loaded: view.positions_loaded,
                 positions_complete: view.positions_complete,
+                positions_stale: view.positions_stale,
                 balance_loaded: view.balance_loaded,
                 live: lists_live(view.private_live, view.orders_stale, view.positions_stale),
                 positions_requested_at: view.positions_requested_at,
@@ -1234,4 +1235,99 @@ fn a_delivery_never_brings_back_a_trade_the_resident_saw_end() {
     newer[ACCOUNT][SYMBOL]["long"]["value"] = json!(70.0);
     trade.scene.state.set_frozen_max_loss(&newer);
     assert_eq!(trade.frozen(), Some(70.0));
+}
+
+// TEAL-1099, NX #12522: a row that left an out-of-date list is no close, and the first current list decides
+fn left_an_out_of_date_list(rows: Vec<HostPosition>) -> Trade {
+    let mut trade = Trade::open(percent(1.0));
+    trade.read_list();
+    trade.frame(vec![long(0.1)], trade_stop(59_000.0));
+    trade.scene.positions_stale = true;
+    trade.scene.balance = 20_000.0;
+    trade.frame(rows, trade_stop(59_000.0));
+    trade
+}
+
+#[test]
+fn a_position_missing_from_an_out_of_date_list_ends_no_trade() {
+    for rows in [Vec::new(), vec![long(0.0)]] {
+        let mut trade = left_an_out_of_date_list(rows.clone());
+        trade.wait(120_000.0);
+        assert_eq!(trade.frozen(), Some(100.0));
+        assert!(
+            trade
+                .scene
+                .state
+                .closed_trade_unsettled(ACCOUNT, SYMBOL, PositionSide::Long)
+        );
+        // back once the list is current: the same trade, whose stop may move farther again
+        trade.scene.positions_stale = false;
+        for moved in trade.frame(vec![long(0.1)], trade_stop(59_000.0)) {
+            near(moved, 59_000.0);
+        }
+        assert_eq!(trade.frozen(), Some(100.0));
+        assert!(
+            !trade
+                .scene
+                .state
+                .may_be_next_trade(ACCOUNT, SYMBOL, PositionSide::Long)
+        );
+
+        // or gone from it: over
+        let mut trade = left_an_out_of_date_list(rows);
+        trade.wait(30_000.0);
+        trade.scene.positions_stale = false;
+        trade.tick(0.0);
+        assert_eq!(trade.frozen(), None);
+    }
+}
+
+#[test]
+fn after_a_gap_a_list_not_complete_ends_no_trade_but_the_exchange_is_asked_at_once() {
+    let mut trade = left_an_out_of_date_list(Vec::new());
+    trade.wait(300_000.0);
+    (trade.scene.positions_stale, trade.scene.positions_complete) = (false, false);
+    trade.answer = Some(SidePosition::Open);
+    let before = trade.reads;
+    trade.tick(10.0);
+    assert_eq!(trade.reads, before + 1);
+    trade.wait(60_000.0);
+    assert_eq!(trade.frozen(), Some(100.0));
+    trade.answer = Some(SidePosition::Flat);
+    trade.wait(120_000.0);
+    assert_eq!(trade.frozen(), None);
+}
+
+#[test]
+fn a_short_missing_from_an_out_of_date_list_ends_only_once_it_is_current() {
+    let mut trade = Trade::open(percent(1.0));
+    trade.read_list();
+    let mut short = long(0.1);
+    short.position.side = PositionSide::Short;
+    let max_loss = percent(1.0);
+    trade.scene.state.note_auto_stop_trade(
+        ACCOUNT,
+        SYMBOL,
+        PositionSide::Short,
+        Some(AutoStopTradeState::Open),
+        &max_loss,
+        Some(100.0),
+        false,
+        "USD",
+    );
+    let of_short = |trade: &Trade| {
+        let state = &trade.scene.state;
+        state
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false, None)
+            .short
+    };
+    trade.frame(vec![long(0.1), short], trade_stop(59_000.0));
+    trade.scene.positions_stale = true;
+    trade.frame(vec![long(0.1)], trade_stop(59_000.0));
+    trade.wait(120_000.0);
+    assert_eq!(of_short(&trade), Some(100.0));
+    trade.scene.positions_stale = false;
+    trade.tick(0.0);
+    assert_eq!(of_short(&trade), None);
+    assert_eq!(trade.frozen(), Some(100.0), "the long is still open");
 }
