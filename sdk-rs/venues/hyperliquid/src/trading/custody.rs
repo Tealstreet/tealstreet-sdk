@@ -571,7 +571,8 @@ impl Hyperliquid {
             (!job.effective).then_some(job.amend_deadline.map_or(custody.intent_deadline, |at| {
                 at.min(custody.intent_deadline)
             }));
-        let cancel_deadline = if matches!(&effect, Effect::Cancel(_)) {
+        // A stop move's cancel follows its listed new stop, not the amend's sizing (TEAL-797).
+        let cancel_deadline = if matches!(&effect, Effect::Cancel(_)) && job.stop_move.is_none() {
             job.amend_deadline
         } else {
             None
