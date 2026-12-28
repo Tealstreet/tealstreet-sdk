@@ -7,6 +7,20 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4826 raises the Bybit and Mexc and Paradex and Blofin and Backpack and combined ceilings
+
+#4826 (undecoded position marks the list out of date) CI measured `d7c4dd1016` at the sizes below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bybit | [3062113](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52199569751/job/161420232783) | 3061760 | 3073024 |
+| mexc | [2276576](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52199569751/job/161420232766) | 2276352 | 2287616 |
+| paradex | [2673790](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52199569751/job/161420232645) | 2672640 | 2684928 |
+| blofin | [2471712](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52199569751/job/161420232405) | 2469888 | 2482176 |
+| backpack | [2469292](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52199569751/job/161420232373) | 2468864 | 2480128 |
+| combined | [23040652](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52199569751/job/161420231742) | 23023616 | 23051264 |
+
 ## 2026-12-27 — #4728 raises the combined ceiling
 
 SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
