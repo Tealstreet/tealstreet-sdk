@@ -540,6 +540,10 @@ impl Venue for Blofin {
     ) -> safe_cex_engine::cancel_split::CancelGroup {
         self.shared_cancel(order)
     }
+    // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS goes on.
+    fn unclear_cancel_stops_the_rest() -> bool {
+        true
+    }
 
     fn read_gone_order(
         &mut self,

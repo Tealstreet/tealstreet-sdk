@@ -752,9 +752,15 @@ same command ID. The caller still hears one terminal, with every order's result 
 - An entry and its own stop-loss and take-profit always stay together, entry first. They are known by
   `parent_id` or the ID they share; a venue that links them by client ID names the link in
   `Venue::cancel_family`.
-- A part's failure needs a row for every order of its own, in the order they were given. Fewer rows
-  prove nothing: the whole part is unknown. A row that is `notSent` without an error was never
-  begun, and goes out in a further part unless something stops the rest.
+- A row of a part's failure is found by its order's ID, never by the order things were sent in: its
+  `index` is that order's place in the part. A venue that sends a part in batches or in its own order
+  names the order of each row and lets `cancel_split::rows_by_order` place them. An order without a row
+  is unknown. A cancelled row that names another order than its place says makes the whole part unknown.
+  A row that is `notSent` without an error was never begun, and goes out in a further part unless
+  something stops the rest.
+- A named stop-loss or take-profit whose own entry's cancel was refused is not sent (`HELD_LEG`), so a
+  live entry keeps it.
+- BloFin also stops after an unclear answer (`Venue::unclear_cancel_stops_the_rest`); the others go on.
 - Entries go before stops and take-profits, so a cancel cut short leaves no live entry without its
   stop. What a venue left open besides the named orders gets a row after theirs, and its text is
   told too.

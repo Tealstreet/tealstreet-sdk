@@ -197,7 +197,7 @@ fn an_unanswered_cancel_still_stops_the_rest_and_names_the_legs() {
     assert_eq!(failure.outcome, Some(Outcome::Unknown));
     assert_eq!(
         failure.message,
-        "The cancel of 2 of your BTCUSDT orders was not sent, so they may still be open: The exchange didn’t answer an earlier cancel. We couldn’t confirm the cancel of your BTCUSDT order, so it may still be open. Check your open orders and fills before trying again."
+        "The cancel of 2 of your BTCUSDT orders was not sent, so they may still be open: The exchange didn’t confirm an earlier cancel. We couldn’t confirm the cancel of your BTCUSDT order, so it may still be open. Check your open orders and fills before trying again."
     );
     all_open(&h);
 }

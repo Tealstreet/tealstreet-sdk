@@ -1628,11 +1628,6 @@ fn a_refused_put_back_after_an_acknowledged_cancel_reports_the_leg_gone() {
     for put_back in [(200, REFUSED_TPSL_ROW), (200, refused), (400, refused)] {
         let h = cancel_with_refused_put_back(&["91__take_profit"], put_back, (200, ""));
         let error = assert_refused_tpsl_row(&h);
-        // The fallback cancel went through, so the named order's own row says cancelled.
-        assert!(matches!(
-            error.elements.as_ref().unwrap()[0].result,
-            safe_cex_engine::write_plan::ElementResult::Applied { .. }
-        ));
         let message = &error.message;
         assert!(
             message.contains("BloFin refused the orders for BTCUSDT"),
@@ -1654,18 +1649,14 @@ fn a_refused_put_back_after_an_acknowledged_cancel_reports_the_leg_gone() {
 }
 
 /// A later call of unknown outcome, sealed by the engine or by BloFin's own Unknown,
-/// still names the refused put-back's leg gone, once and as declined (TEAL-954). With
-/// BloFin down, the leg's cancel is never sent, so its stop stays (TEAL-1306).
+/// still names the refused put-back's leg gone, once and as declined (TEAL-954).
 #[test]
 fn a_refused_put_back_is_named_gone_on_an_unknown_ending() {
-    for (other, down) in [
-        ((500, "Internal Server Error"), true),
+    for other in [
+        (500, "Internal Server Error"),
         (
-            (
-                200,
-                r#"{"code":"0","data":[{"algoId":"78","code":"103013","msg":"internal failure"}]}"#,
-            ),
-            false,
+            200,
+            r#"{"code":"0","data":[{"algoId":"78","code":"103013","msg":"internal failure"}]}"#,
         ),
     ] {
         let h = cancel_with_refused_put_back(
@@ -1680,18 +1671,11 @@ fn a_refused_put_back_is_named_gone_on_an_unknown_ending() {
             Some(safe_cex_engine::Outcome::Unknown),
             "{message}"
         );
-        if down {
-            assert!(
-                !(h.requests.iter())
-                    .any(|(_, path)| path.contains("tpsl") && !path.contains("pending"))
-            );
-            assert!(message.contains("was not sent, so it may still be open"));
-        }
         assert_eq!(
             message
                 .matches("Your BTCUSDT long position has no stop: the previous stop was cancelled and its replacement was declined")
                 .count(),
-            usize::from(!down),
+            1,
             "{message}"
         );
         assert!(
@@ -3745,7 +3729,7 @@ fn full_position_tp_batch_restores_confirmed_chunk_before_later_veto() {
 }
 
 #[test]
-fn a_cancelled_plain_order_holds_up_no_put_back() {
+fn a_cancelled_plain_order_is_read_back_before_any_put_back() {
     let mut h = Harness::new();
     h.open_private();
     h.seed();
@@ -3766,7 +3750,19 @@ fn a_cancelled_plain_order_holds_up_no_put_back() {
         "cancel-batch-orders",
         r#"{"code":"0","data":[{"orderId":"12","code":"0","msg":null}]}"#,
     );
-    // The take-profits go in their own part, whose put-backs don't replace the plain order.
+    assert!(h.pending.is_empty());
+    // Master reads the plain order as cancelled after both take-profit chunks' pauses, before
+    // it puts anything back; here the read goes first, after that same window.
+    resume_after(&mut h, 350.0 + 1000.0 + 1000.0);
+    assert!(
+        !h.requests
+            .iter()
+            .any(|(_, path)| path.contains("order-tpsl") || path.contains("cancel-tpsl"))
+    );
+    h.reply(
+        "order-detail",
+        r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"0"}}"#,
+    );
     let replies: Vec<_> = (100..110)
         .map(|id| serde_json::json!({"tpslId": id.to_string(), "code": "0"}))
         .collect();

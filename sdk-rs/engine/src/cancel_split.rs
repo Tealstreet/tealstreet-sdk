@@ -25,6 +25,41 @@ impl CancelGroup {
     };
 }
 
+/// Why a named stop-loss or take-profit was not cancelled: a live entry keeps it.
+pub const HELD_LEG: &str = "its entry wasn’t cancelled, so it was kept";
+
+/// A cancel's rows by the order each is for, never by the order they were sent in: a row gets
+/// the place in `named` of its own order. A row for an order `named` lacks, or a second one for
+/// the same order, counts on after them.
+pub fn rows_by_order(
+    named: &[String],
+    rows: impl IntoIterator<Item = (Option<String>, ElementOutcome)>,
+) -> Vec<ElementOutcome> {
+    use crate::order_locks::native;
+    let mut placed: Vec<ElementOutcome> = Vec::new();
+    let mut beside = Vec::new();
+    for (own, mut row) in rows {
+        // A leg that is part of an order shares its native ID; the order itself comes first.
+        let at = own.and_then(|own| {
+            (named.iter().position(|id| *id == own))
+                .or_else(|| named.iter().position(|id| native(id) == native(&own)))
+        });
+        match at.filter(|at| placed.iter().all(|row| row.element.index != *at)) {
+            Some(at) => {
+                row.element.index = at;
+                placed.push(row);
+            }
+            None => beside.push(row),
+        }
+    }
+    placed.sort_by_key(|row| row.element.index);
+    for (index, row) in beside.iter_mut().enumerate() {
+        row.element.index = named.len() + index;
+    }
+    placed.append(&mut beside);
+    placed
+}
+
 /// An order whose cancel moves a stop-loss or take-profit along with its entry's.
 fn protective(order: &Order) -> bool {
     use crate::model::OrderType;
@@ -76,6 +111,8 @@ struct Split {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fenced: bool,
     stopped: Option<VenueError>,
+    /// `Venue::unclear_cancel_stops_the_rest`.
+    halts_unclear: bool,
     /// What went wrong beside the orders it names, such as a cancelled entry's stop that may
     /// still be open.
     asides: Vec<VenueError>,
@@ -120,6 +157,7 @@ impl Splits {
         command: &Command,
         store: &Store,
         fenced: bool,
+        halts_unclear: bool,
         group: impl Fn(&Order) -> CancelGroup,
         family: impl Fn(&Order) -> Option<String>,
     ) -> Option<Command> {
@@ -180,7 +218,7 @@ impl Splits {
             }
         }
         let mut parts: Vec<_> = (parts.into_iter())
-            .map(|(_, part)| in_request_order(&targets, part, store))
+            .map(|(_, part)| entries_first(&targets, part, store))
             .collect();
         // Entries before stops: a run that is cut short leaves no live entry without its stop.
         parts.sort_by_key(|part| {
@@ -204,6 +242,7 @@ impl Splits {
             loaded: store.loaded().orders,
             fenced,
             stopped: None,
+            halts_unclear,
             asides: Vec::new(),
             done: None,
         });
@@ -287,22 +326,11 @@ impl Splits {
     }
 }
 
-/// A venue's failure rows count its own orders in the order it sends them: entries, then the
-/// stops and take-profits linked to them. A leg that is part of another row's order has none.
-fn in_request_order(targets: &[Target], part: Vec<usize>, store: &Store) -> Vec<usize> {
-    let native = |at: usize| crate::order_locks::native(&targets[at].id);
-    let place = |(index, at): (usize, &usize)| {
-        let shared = part[..index].iter().any(|own| native(*own) == native(*at));
-        let row = store.last_known_order(&targets[*at].id);
-        (shared, row.is_some_and(protective))
-    };
-    let mut placed: Vec<_> = part
-        .iter()
-        .enumerate()
-        .map(|own| (place(own), *own.1))
-        .collect();
-    placed.sort_by_key(|(place, _)| *place);
-    placed.into_iter().map(|(_, at)| at).collect()
+/// A part names its entries before the stops and take-profits.
+fn entries_first(targets: &[Target], mut part: Vec<usize>, store: &Store) -> Vec<usize> {
+    let row = |at: &usize| store.last_known_order(&targets[*at].id);
+    part.sort_by_key(|at| row(at).is_some_and(protective));
+    part
 }
 
 /// `members` by family, in the caller's order.
@@ -347,6 +375,27 @@ pub fn stops_the_rest(error: &VenueError) -> bool {
         .any(|own| error.message == own.to_string())
 }
 
+/// The exchange said the order is gone, which is an answer.
+fn found_gone(error: &VenueError) -> bool {
+    error.presents && error.message.contains(crate::error::GONE_ORDER_TEXT)
+}
+
+/// A cancelled row says it is another order's than the one `id` has at its index.
+fn names_another<'a>(rows: &[ElementOutcome], id: impl Fn(usize) -> Option<&'a str>) -> bool {
+    use crate::order_locks::native;
+    rows.iter()
+        .any(|row| match (&row.result, id(row.element.index)) {
+            (
+                ElementResult::Applied {
+                    target_order_id: Some(own),
+                    ..
+                },
+                Some(id),
+            ) => id != own && native(id) != native(own),
+            _ => false,
+        })
+}
+
 fn cancelled(result: &ElementResult) -> bool {
     matches!(
         result,
@@ -364,7 +413,7 @@ fn stop_reason(stop: &VenueError) -> String {
         Some(ErrorKind::AuthInvalid | ErrorKind::AuthExpired | ErrorKind::AuthPermission) => {
             "The exchange didn’t accept the API key"
         }
-        _ => "The exchange didn’t answer an earlier cancel",
+        _ => "The exchange didn’t confirm an earlier cancel",
     }
     .to_owned()
 }
@@ -398,6 +447,7 @@ impl Split {
 
     /// The venue had the whole request at once and gave every order's own result itself.
     fn answers_whole(&self, result: &Result<String, VenueError>) -> bool {
+        let id = |at: &usize| &*self.targets[*at].id;
         self.running.len() == self.targets.len()
             && match result {
                 Ok(_) => true,
@@ -408,13 +458,15 @@ impl Split {
                     let unproven =
                         |row: &ElementOutcome| matches!(row.result, ElementResult::Unknown { .. });
                     rows.len() == self.targets.len()
+                        && (rows.iter()).all(|row| row.element.index < self.targets.len())
+                        && !names_another(rows, |index| self.running.get(index).map(id))
                         && !rows.iter().any(unsent)
                         && (error.outcome == Some(Outcome::Unknown) || !rows.iter().any(unproven))
                 }),
             }
     }
 
-    /// The venue's rows count the orders as it sent them, entries first.
+    /// A row's index is its order's place in the part.
     fn in_callers_order(&self, mut error: VenueError) -> VenueError {
         let caller = |index: usize| self.running.get(index).copied().unwrap_or(index);
         if let Some(rows) = &mut error.elements {
@@ -424,7 +476,10 @@ impl Split {
             rows.0.sort_by_key(|row| row.element.index);
         }
         if let Some(partial) = &mut error.partial {
-            partial.failed_index = partial.failed_index.map(caller);
+            let failed = |row: &&ElementOutcome| !cancelled(&row.result);
+            partial.failed_index = (error.elements.as_ref())
+                .and_then(|rows| rows.iter().find(failed))
+                .map(|row| row.element.index);
         }
         error
     }
@@ -443,8 +498,9 @@ impl Split {
         };
         let rows = error.elements.take();
         let mut rows = rows.map_or_else(Vec::new, |rows| rows.0);
-        if !rows.is_empty() && rows.len() < self.own_orders(&part) {
-            // An order without a row shifts the ones after it, so none says whose it is.
+        let id = |index: usize| part.get(index).map(|at| &*self.targets[*at].id);
+        if names_another(&rows, id) {
+            // Rows that are not their orders' own prove nothing about any order.
             rows.clear();
             error.outcome = Some(Outcome::Unknown);
         }
@@ -466,6 +522,16 @@ impl Split {
                 _ => None,
             })
         };
+        let stops = stops.or_else(|| {
+            let unclear = |error: &VenueError| !found_gone(error);
+            let row = rows.iter().find_map(|row| match &row.result {
+                ElementResult::Unknown { error: own } if unclear(own) => Some((**own).clone()),
+                _ => None,
+            });
+            let whole = rows.is_empty() && error.outcome == Some(Outcome::Unknown);
+            let whole = (whole && unclear(&error)).then(|| error.clone());
+            row.or(whole).filter(|_| self.halts_unclear)
+        });
         if error.outcome == Some(Outcome::NotSent) && stops.is_none() {
             // Nothing went out, so the refusal may be about any one of them.
             let families = families(&self.targets, part.iter().copied());
@@ -482,8 +548,9 @@ impl Split {
             Vec::new()
         };
         error.partial = None;
+        let reported = !rows.is_empty();
         // Rows after the part's own are what the venue did besides, for an order it cancelled.
-        let own = self.own_orders(&part);
+        let own = part.len();
         let (rows, beside): (Vec<_>, Vec<_>) =
             (rows.into_iter()).partition(|row| row.element.index < own);
         let same = |own: &VenueError, row: &ElementOutcome| match &row.result {
@@ -510,9 +577,7 @@ impl Split {
             let ending = match row.result {
                 result if cancelled(&result) => Ending::Cancelled,
                 // The exchange said this order is gone, so it is not told as maybe still open.
-                ElementResult::Unknown { error: own }
-                    if own.presents && own.message.contains(crate::error::GONE_ORDER_TEXT) =>
-                {
+                ElementResult::Unknown { error: own } if found_gone(&own) => {
                     Ending::Failed(Why::Gone(own.message.clone()), own)
                 }
                 ElementResult::NotSent { error: Some(own) }
@@ -528,7 +593,8 @@ impl Split {
             };
             self.targets[*at].ending = Some(ending);
         }
-        // A leg that is part of a row's order ends with it, any other like the whole part.
+        // A leg that is part of a row's order ends with it. Any other order without a row is
+        // unproven, or ends like the whole part when that has none.
         for at in &part {
             if self.targets[*at].ending.is_some() || again.contains(at) {
                 continue;
@@ -547,6 +613,7 @@ impl Split {
                 // A fill may have armed the leg of an order found gone.
                 Some(Ending::Failed(Why::Gone(_), own)) => self.failed(*at, (**own).clone()),
                 Some(Ending::Failed(why, own)) => Ending::Failed(why.clone(), own.clone()),
+                None if reported => self.failed(*at, error.clone().outcome(Outcome::Unknown)),
                 None => self.failed(*at, error.clone()),
             };
             self.targets[*at].ending = Some(ending);
@@ -555,14 +622,6 @@ impl Split {
         if !again.is_empty() {
             self.queue.push_front(again);
         }
-    }
-
-    /// How many orders of its own the exchange holds for this part.
-    fn own_orders(&self, part: &[usize]) -> usize {
-        let native = |at: &usize| crate::order_locks::native(&self.targets[*at].id);
-        let own = part.iter().enumerate();
-        own.filter(|(index, at)| !part[..*index].iter().any(|own| native(own) == native(at)))
-            .count()
     }
 
     /// The orders of a failed part its venue sent nothing for, having given up at an earlier

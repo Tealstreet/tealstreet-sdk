@@ -1002,9 +1002,9 @@ impl Venue for Okx {
     }
     fn cancel_group(
         &self,
-        order: &safe_cex_engine::model::Order,
+        _order: &safe_cex_engine::model::Order,
     ) -> safe_cex_engine::cancel_split::CancelGroup {
-        self.shared_cancel(order)
+        trading::SHARED_CANCEL
     }
     fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
         self.bracket_stem(order)

@@ -38,6 +38,10 @@ struct Rig {
 impl Rig {
     /// Orders whose IDs start alike (`a-1`, `a-2`) are one family.
     fn new(rows: Vec<Order>, max: usize, one_symbol: bool) -> Self {
+        Self::halting(rows, max, one_symbol, false)
+    }
+
+    fn halting(rows: Vec<Order>, max: usize, one_symbol: bool, halts_unclear: bool) -> Self {
         let mut store = Store::default();
         let asked: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
         store.set_orders(rows);
@@ -49,6 +53,7 @@ impl Rig {
             },
             &store,
             false,
+            halts_unclear,
             |_| CancelGroup {
                 key: 1,
                 max,
@@ -149,7 +154,7 @@ fn a_request_for_one_symbol_holds_no_other() {
     assert!(own.end(Ok("[]".into())).unwrap().is_ok());
 }
 
-/// The venue's rows count its orders as it sends them: the entry, then its legs.
+/// A part names the entry before its legs.
 #[test]
 fn an_entry_comes_before_its_own_legs_and_each_keeps_its_result() {
     let rows_of = vec![
@@ -205,13 +210,104 @@ fn a_rate_limit_leaves_orders_not_yet_begun_unsent() {
     assert_eq!(ends(&end), "ynn");
 }
 
-/// A short report shifts every row after the gap, so it proves nothing about any order.
+/// An order its venue gave no row for is unproven, and its cancel is not sent again.
 #[test]
-fn a_report_with_too_few_rows_proves_nothing() {
+fn an_order_without_a_row_is_unknown() {
     let mut own = Rig::new(limits(&["1", "2", "3"]), 10, false);
     let end = own.end(Err(rows("yn"))).expect("never sent again");
-    assert_eq!(ends(&end), "???");
+    assert_eq!(ends(&end), "yn?");
     assert_eq!(end.unwrap_err().outcome, Some(Outcome::Unknown));
+}
+
+/// The venue's rows for `sent`, in that order, placed by the orders `own.part` names.
+fn placed(own: &Rig, sent: &[&str], ends: &str) -> VenueError {
+    let mut error = rows(ends);
+    let rows = error.elements.take().unwrap().0;
+    let rows = sent.iter().map(|id| Some((*id).to_owned())).zip(rows);
+    let rows = rows_by_order(&own.part, rows);
+    error.elements = Some(Box::new(ElementOutcomes(rows)));
+    error
+}
+
+/// A venue that sends a part in its own order still answers for each order by name.
+#[test]
+fn rows_belong_to_their_orders_whatever_order_they_were_sent_in() {
+    let mut own = Rig::new(limits(&["1", "2", "3"]), 10, false);
+    let error = placed(&own, &["3", "1", "2"], "yn-");
+    assert!(own.end(Err(error)).is_none());
+    assert_eq!(own.part, ["2"], "only the one never begun goes out again");
+    assert_eq!(ends(&own.end(Ok("[]".into())).unwrap()), "nyy");
+}
+
+/// Rows that name other orders than their places say prove nothing, and nothing is resent.
+#[test]
+fn rows_of_other_orders_prove_nothing() {
+    for ends_of in ["yn", "y-"] {
+        let mut own = Rig::new(limits(&["1", "2"]), 10, false);
+        let mut error = rows(ends_of);
+        let ElementResult::Applied {
+            target_order_id, ..
+        } = &mut error.elements.as_mut().unwrap().0[0].result
+        else {
+            panic!("a cancelled row");
+        };
+        *target_order_id = Some("2".into());
+        let end = own.end(Err(error)).expect("never sent again");
+        assert_eq!(ends(&end), "??");
+    }
+}
+
+/// A leg that is part of its entry's order never takes the entry's row, wherever it is named.
+#[test]
+fn a_leg_named_before_its_entry_leaves_the_entry_its_row() {
+    let rows_of = vec![
+        row("1__stop_loss", "BTCUSDT", OrderType::StopLoss),
+        row("2", "BTCUSDT", OrderType::Limit),
+        row("1", "BTCUSDT", OrderType::Limit),
+    ];
+    let mut own = Rig::new(rows_of, 10, false);
+    let error = placed(&own, &["1", "2"], "yn");
+    assert_eq!(ends(&own.end(Err(error)).unwrap()), "yny");
+    let ids = ["1__stop_loss", "1"].map(str::to_owned);
+    let one = rows("y").elements.unwrap().0;
+    let own = rows_by_order(&ids, one.into_iter().map(|row| (Some("1".into()), row)));
+    assert_eq!(own[0].element.index, 1);
+}
+
+/// What the venue never sent beside a cancelled order is not that order's own leg: the leg
+/// went with it, and gets no second cancel.
+#[test]
+fn a_leg_cancelled_with_its_order_gets_no_second_cancel() {
+    let legs = || ["1_tp", "2_sl", "2_tp"].map(|id| row(id, "BTCUSDT", OrderType::TakeProfit));
+    let mut own = Rig::new(legs().to_vec(), 10, false);
+    assert_eq!(own.part, ["1_tp", "2_sl", "2_tp"]);
+    // The third row is a put-back of order 1's other leg that never went out.
+    let mut error = rows("ny-");
+    let rows = error.elements.take().unwrap().0;
+    let ids = [Some("1".to_owned()), Some("2".to_owned()), None];
+    let rows = rows_by_order(&own.part, ids.into_iter().zip(rows));
+    error.elements = Some(Box::new(ElementOutcomes(rows)));
+    let end = own.end(Err(error)).expect("nothing is sent again");
+    assert_eq!(ends(&end), "nyy");
+}
+
+/// A venue may have an unclear answer stop the rest, in this part and the next.
+#[test]
+fn an_unclear_answer_stops_the_rest_only_where_the_venue_says_so() {
+    for (halts, further) in [(true, false), (false, true)] {
+        let mut own = Rig::halting(limits(&["1", "2", "3"]), 2, false, halts);
+        let mut error = rows("n-").outcome(Outcome::Unknown);
+        error.elements.as_mut().unwrap().0[0].result = ElementResult::Unknown {
+            error: Box::new(refusal().outcome(Outcome::Unknown)),
+        };
+        let end = own.end(Err(error));
+        assert_eq!(end.is_none(), further);
+        if let Some(end) = end {
+            assert_eq!(ends(&end), "?nn");
+        } else {
+            assert_eq!(own.part, ["2"], "never the unclear one");
+        }
+    }
 }
 
 /// A cancelled entry whose own stop, not named here, could not be cancelled: the warning stays.
@@ -258,7 +354,7 @@ fn a_leg_not_yet_begun_follows_only_a_cancelled_entry() {
     assert_eq!(own.part, ["b"]);
 }
 
-/// The venue counts entries first, the caller in the order it named them.
+/// The part names entries first, the caller in the order it chose.
 #[test]
 fn a_whole_requests_own_rows_answer_in_the_callers_order() {
     let mut rig = Rig::new(

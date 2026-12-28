@@ -152,13 +152,13 @@ fn an_unanswered_cancel_stops_the_rest_and_is_not_resent() {
     assert_eq!(statuses(error), ["applied", "unknown", "notSent"]);
 }
 
-/// A linked entry's refusal leaves its own legs alone and stops no other order.
-#[test]
-fn a_linked_entry_that_is_refused_stops_no_other() {
+/// The stop 22 of the linked entry 21, and a plain order.
+fn linked(filled: f64) -> Harness {
     let mut h = Harness::new(None);
     let entry = Order {
         id: "21".into(),
         client_order_id: Some(format!("{STEM}eb")),
+        filled,
         ..order()
     };
     let stop = Order {
@@ -175,8 +175,56 @@ fn a_linked_entry_that_is_refused_stops_no_other() {
         ..order()
     };
     h.engine.store_mut().set_orders(vec![stop, plain, entry]);
-    cancel(&mut h, &["22", "23", "21"]);
-    let sent = settle(&mut h, |id| (id == "21").then_some((200, REFUSED)));
-    assert_eq!(sent, ["21", "23", "22"], "entries go before any leg");
-    assert_eq!(statuses(failure(&h)), ["applied", "applied", "notSent"]);
+    h
+}
+
+/// A refused entry is still live, so its named stop is held back: cancelling it would leave the
+/// entry without one. Every other order still gets its cancel.
+#[test]
+fn a_linked_entry_that_is_refused_keeps_its_stop_and_stops_no_other() {
+    for filled in [0.0, 0.4] {
+        let mut h = linked(filled);
+        cancel(&mut h, &["22", "23", "21"]);
+        let sent = settle(&mut h, |id| (id == "21").then_some((200, REFUSED)));
+        assert_eq!(sent, ["21", "23"], "entries go before any leg");
+        let error = failure(&h);
+        assert_eq!(statuses(error), ["notSent", "applied", "notSent"]);
+        assert!(error.message.contains("its entry"), "{}", error.message);
+        let stop = h.engine.store().order("22").unwrap();
+        assert_eq!(stop.status, OrderStatus::Open);
+    }
+}
+
+/// The same with a linked entry in the request, whose cancel runs as one ordered job.
+#[test]
+fn a_rate_limit_or_a_key_problem_on_a_linked_entry_stops_the_rest_unsent() {
+    for (body, kind) in [
+        (
+            r#"{"code":100410,"msg":"rate limited"}"#,
+            ErrorKind::RateLimited,
+        ),
+        (
+            r#"{"code":100413,"msg":"Incorrect apiKey"}"#,
+            ErrorKind::AuthInvalid,
+        ),
+    ] {
+        for at in ["21", "23"] {
+            let mut h = linked(0.0);
+            cancel(&mut h, &["22", "21", "23"]);
+            let sent = settle(&mut h, |id| (id == at).then_some((200, body)));
+            let all = ["21", "23"];
+            let last = all.iter().position(|id| *id == at).unwrap();
+            assert_eq!(sent, all[..=last], "{kind:?}");
+            let error = failure(&h);
+            assert_eq!(error.kind, Some(kind));
+            let rows = statuses(error);
+            assert_eq!(rows[0], "notSent", "the stop was never sent");
+            assert_eq!(rows[1] == "applied", at == "23");
+            if at == "21" {
+                assert_eq!(rows[2], "notSent");
+            } else {
+                assert_ne!(rows[2], "applied");
+            }
+        }
+    }
 }

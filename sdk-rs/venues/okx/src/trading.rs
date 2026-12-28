@@ -1,7 +1,7 @@
 //! Each command is one Preflight and one streamed serial Plan: ordered,
 //! non-retried writes, each call bounded on its own.
 use crate::{Okx, Pending, sign, wire};
-use safe_cex_engine::cancel_split::CancelGroup;
+use safe_cex_engine::cancel_split::{CancelGroup, HELD_LEG, rows_by_order};
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Released, Row, SatisfiedIntent, Verdict,
     WriteFact,
@@ -251,6 +251,15 @@ impl Step {
                 self.path,
                 "/api/v5/trade/cancel-batch-orders" | "/api/v5/trade/cancel-algos"
             )
+    }
+    /// The orders a cancel request names.
+    fn requested(&self) -> Vec<Requested> {
+        if self.leg_delete {
+            serde_json::from_str(&self.body).map(|row| vec![row])
+        } else {
+            serde_json::from_str(&self.body)
+        }
+        .unwrap_or_default()
     }
 }
 #[derive(Default)]
@@ -664,19 +673,18 @@ struct CancelReport {
     unconfirmed: Vec<String>,
     /// Entries too large to link, whose legs stay: each counts against the budget.
     unlinked: Vec<String>,
-    outcomes: Vec<ElementOutcome>,
+    /// Each row by the native ID of its order.
+    outcomes: Vec<(Option<String>, ElementOutcome)>,
+    /// A named entry's own named stop or take-profit: (entry, algo), by native ID.
+    linked: Vec<(String, String)>,
     left: Vec<String>,
     first_code: Option<String>,
     /// The terminal's "still open" summary, appended to the projected message.
     note: Option<String>,
 }
 impl CancelReport {
-    fn record(&mut self, mut outcomes: ElementOutcomes, acks: &[Ack<'_>], requested: &[Requested]) {
-        let offset = self.outcomes.len();
-        for outcome in &mut outcomes.0 {
-            outcome.element.index += offset;
-        }
-        self.outcomes.extend(outcomes.0);
+    fn record(&mut self, outcomes: ElementOutcomes, acks: &[Ack<'_>], requested: &[Requested]) {
+        self.outcomes.extend(own_rows(requested, outcomes.0));
         for (ack, target) in acks.iter().zip(requested) {
             if matches!(ack.s_code, "" | "0" | "51400") {
                 continue;
@@ -705,7 +713,7 @@ impl CancelReport {
         notes.extend(self.unconfirmed.iter().cloned());
         notes
     }
-    /// The terminal refusal when any target was definitively refused.
+    /// The terminal refusal, whose rows `end` adds, when any target was definitively refused.
     fn refusal(&mut self, status: u16, cascade: &[Cascade]) -> Option<VenueError> {
         if self.left.is_empty() && self.unconfirmed.is_empty() {
             return None;
@@ -726,13 +734,62 @@ impl CancelReport {
         self.left.clear();
         self.unconfirmed.clear();
         self.note = Some(message.clone());
-        let mut error = rejection(message, self.first_code.as_deref(), status);
-        error.elements = Some(Box::new(ElementOutcomes(std::mem::take(
-            &mut self.outcomes,
-        ))));
-        Some(error)
+        Some(rejection(message, self.first_code.as_deref(), status))
+    }
+
+    /// A live entry keeps its stop: takes the legs of the refused `entries` out of the cancels
+    /// still to be sent, and reports each as not sent.
+    fn hold_legs(&mut self, entries: &[&str], steps: &mut VecDeque<Step>) {
+        let linked = std::mem::take(&mut self.linked);
+        let held: Vec<String> = linked
+            .into_iter()
+            .filter(|(entry, _)| entries.contains(&entry.as_str()))
+            .map(|(_, algo)| algo)
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        steps.retain_mut(|step| {
+            if step.cascade.is_some() || !step.cancels() {
+                return true;
+            }
+            let (kept, out): (Vec<Requested>, Vec<Requested>) = (step.requested().into_iter())
+                .partition(|row| !held.iter().any(|id| id == row.id()));
+            if out.is_empty() {
+                return true;
+            }
+            for row in out {
+                self.left.push(format!("{}: {HELD_LEG}", row.id()));
+                let error = VenueError::new(HELD_LEG).outcome(Outcome::NotSent);
+                let result = ElementResult::NotSent {
+                    error: Some(Box::new(error)),
+                };
+                self.outcomes
+                    .push((Some(row.id().to_owned()), cancel_row(result)));
+            }
+            let Ok(body) = serde_json::to_string(&kept) else {
+                return false;
+            };
+            step.body = body;
+            step.expected = kept.len();
+            !kept.is_empty()
+        });
     }
 }
+fn own_rows(
+    requested: &[Requested],
+    rows: Vec<ElementOutcome>,
+) -> impl Iterator<Item = (Option<String>, ElementOutcome)> {
+    let ids = requested.iter().map(|row| Some(row.id().to_owned()));
+    ids.zip(rows)
+}
+/// One job takes every order of a cancel: it batches plain orders, then algos, settles row by
+/// row and cancels every entry before a leg.
+pub(crate) const SHARED_CANCEL: CancelGroup = CancelGroup {
+    key: 1,
+    max: usize::MAX,
+    one_symbol: false,
+};
 /// A cancel that ends early still has a row for each of its orders: the earlier batches', the
 /// failed batch's own or `failed` for each, and those of the batches that were never sent.
 fn cut_cancel_rows(
@@ -740,25 +797,30 @@ fn cut_cancel_rows(
     own: Vec<ElementOutcome>,
     failed: &ElementResult,
 ) -> Vec<ElementOutcome> {
-    let plain = |step: &&Step| step.cascade.is_none();
-    let current = job
-        .steps
-        .front()
-        .filter(plain)
-        .map_or(0, |step| step.expected);
-    let unsent = job.steps.iter().skip(1).filter(plain);
-    let unsent: usize = unsent.map(|step| step.expected).sum();
+    let requested = |step: &Step| match step.cascade {
+        None => step.requested(),
+        Some(_) => Vec::new(),
+    };
+    let all =
+        |ids: &[Requested], result: &ElementResult| vec![cancel_row(result.clone()); ids.len()];
     let mut rows = job.cancel_report.outcomes.clone();
-    if current == 0 || own.len() == current {
-        rows.extend(own);
+    let mut steps = job.steps.iter();
+    let current = steps.next().map(requested).unwrap_or_default();
+    if current.is_empty() {
+        // A cascade's own cancel is for no order the command names.
+        rows.extend(own.into_iter().map(|row| (None, row)));
+    } else if own.len() == current.len() {
+        rows.extend(own_rows(&current, own));
     } else {
-        rows.extend((0..current).map(|_| cancel_row(failed.clone())));
+        rows.extend(own_rows(&current, all(&current, failed)));
     }
-    rows.extend((0..unsent).map(|_| cancel_row(ElementResult::NotSent { error: None })));
-    for (index, row) in rows.iter_mut().enumerate() {
-        row.element.index = index;
+    for ids in steps.map(requested) {
+        rows.extend(own_rows(
+            &ids,
+            all(&ids, &ElementResult::NotSent { error: None }),
+        ));
     }
-    rows
+    rows_by_order(&job.named, rows)
 }
 fn cancel_row(result: ElementResult) -> ElementOutcome {
     ElementOutcome {
@@ -1103,10 +1165,13 @@ struct Cancel<'a> {
     algo_id: Option<&'a str>,
 }
 /// The id a cancel request named.
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct Requested {
+    inst_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     ord_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     algo_id: String,
 }
 impl Requested {
@@ -2013,21 +2078,6 @@ impl Okx {
         Ok(p)
     }
 
-    /// Which cancels one job holds: it batches plain orders, then algos, settles row by row and
-    /// cancels every entry before a leg. Trigger and trailing orders go apart, so that its rows
-    /// keep the order the engine counts them in.
-    pub(crate) fn shared_cancel(&self, order: &Order) -> CancelGroup {
-        CancelGroup {
-            key: match order.kind {
-                OrderType::StopLoss | OrderType::TakeProfit => 1,
-                kind if is_algo(kind) => 2,
-                _ => 1,
-            },
-            max: usize::MAX,
-            one_symbol: false,
-        }
-    }
-
     /// What a linked entry, its sibling lots and their legs share in their client IDs.
     pub(crate) fn bracket_stem(&self, order: &Order) -> Option<String> {
         (self.trading.link(&order.id))
@@ -2279,6 +2329,15 @@ impl Okx {
         result.cascade = cascade;
         result.cancelling_regular = cancelling_regular;
         result.lost = lost;
+        let stem = |id: &String| self.bracket_stem(row(id)?);
+        for entry in &result.cancelling_regular {
+            let Some(own) = stem(entry) else { continue };
+            let legs = ids.iter().filter(|id| {
+                row(id).is_some_and(|o| is_algo(o.kind)) && stem(id).as_ref() == Some(&own)
+            });
+            let legs = legs.map(|leg| (entry.clone(), native_id(leg).to_owned()));
+            result.cancel_report.linked.extend(legs);
+        }
         result.named = ids;
         result.cancel_report.unconfirmed = unlinked;
         result.cancel_report.unlinked = unlinked_entries;
@@ -3093,7 +3152,7 @@ impl Okx {
         }
         let plan = job.plan.clone().expect("admitted Plan");
         if job.steps.is_empty() {
-            if let Some(refusal) = job.cancel_report.refusal(response.status, &job.cascade) {
+            if let Some(refusal) = (job.cancel_report).refusal(response.status, &job.cascade) {
                 let _ = cx.finish_plan_call(&plan, &request.slot, &request.context);
                 return self.end(cx, request.command, None, refusal, false);
             }
@@ -3741,12 +3800,7 @@ impl Okx {
         if step.expected > 0 && acks.len() != step.expected {
             return self.unproven(cx, request, "OKX write response row count mismatch");
         }
-        let requested: Vec<Requested> = if step.leg_delete {
-            serde_json::from_str(&step.body).map(|row| vec![row])
-        } else {
-            serde_json::from_str(&step.body)
-        }
-        .unwrap_or_default();
+        let requested = step.requested();
         if step.cancels()
             && (requested.len() != step.expected
                 || acks.iter().enumerate().any(|(index, ack)| {
@@ -3981,6 +4035,11 @@ impl Okx {
                 &requested,
             );
             job.effective |= acks.iter().any(|a| matches!(a.s_code, "" | "0"));
+            let refused: Vec<&str> = (acks.iter().zip(&requested))
+                .filter(|(ack, _)| !matches!(ack.s_code, "" | "0" | "51400"))
+                .map(|(_, target)| target.id())
+                .collect();
+            job.cancel_report.hold_legs(&refused, &mut job.steps);
             // 51400 covers a fill too: each such order's own status decides (TEAL-1262).
             for (ack, target) in acks.iter().zip(&requested) {
                 if ack.s_code == "51400" {
@@ -4525,11 +4584,7 @@ impl Okx {
                 error: Box::new(unknown),
             };
             let rows = cut_cancel_rows(job, Vec::new(), &unknown);
-            let mut plan = WritePlan::new(rows.iter().map(|row| row.element.clone()).collect());
-            for row in rows {
-                let _ = plan.record(row.element.index, row.result);
-            }
-            evidence.write_plan(&plan);
+            evidence.write_plan(&WritePlan::from(rows));
         }
         if job
             .steps

@@ -120,8 +120,13 @@ fn run_with(
                     }
                 }
                 Action::Http(r) => {
-                    let mut rows: Vec<serde_json::Value> =
+                    let body: serde_json::Value =
                         serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+                    // A leg of a pair goes by an edit that names one algo.
+                    let mut rows = match body {
+                        serde_json::Value::Array(rows) => rows,
+                        one => vec![one],
+                    };
                     let name = |row: &serde_json::Value| {
                         let id = row["ordId"].as_str().or(row["algoId"].as_str());
                         id.unwrap().to_owned()
@@ -290,6 +295,8 @@ fn a_linked_entry_and_its_named_legs_keep_their_own_results() {
         (None, ["applied"; 4]),
         (Some("2"), ["notSent", "applied", "applied", "applied"]),
         (Some("9"), ["applied", "notSent", "applied", "applied"]),
+        // A live entry keeps the stop and take-profit named with it.
+        (Some("1"), ["notSent", "applied", "notSent", "notSent"]),
     ] {
         let mut e = trading_engine();
         e.store_mut().set_orders(
@@ -306,6 +313,9 @@ fn a_linked_entry_and_its_named_legs_keep_their_own_results() {
             }
         });
         assert_eq!(run.sent[0], ["1", "9"], "entries first: {:?}", run.sent);
+        if refused == Some("1") {
+            assert_eq!(run.sent.len(), 1, "{:?}", run.sent);
+        }
         if refused.is_none() {
             assert!(matches!(run.end, Some(Ok(_))));
         } else {
@@ -316,5 +326,92 @@ fn a_linked_entry_and_its_named_legs_keep_their_own_results() {
                 run.sent
             );
         }
+    }
+}
+
+/// One leg of the pair 301 and both of 302: OKX cancels a whole pair before it deletes one leg.
+const PAIRS: [&str; 3] = ["301_sl", "302_sl", "302_tp"];
+
+fn pairs() -> Engine<Okx> {
+    let mut e = trading_engine();
+    let legs = ["301", "302"].iter().flat_map(|pair| {
+        [
+            row(&format!("{pair}_sl"), OrderType::StopLoss, ""),
+            row(&format!("{pair}_tp"), OrderType::TakeProfit, ""),
+        ]
+    });
+    let plain = row("9", OrderType::Limit, "plain");
+    e.store_mut().set_orders(legs.chain([plain]).collect());
+    e
+}
+
+#[test]
+fn a_deleted_leg_and_a_whole_pair_keep_their_own_results() {
+    for (refused, expected) in [
+        ("301", ["notSent", "applied", "applied"]),
+        ("302", ["applied", "notSent", "notSent"]),
+    ] {
+        let mut e = pairs();
+        let run = run(&mut e, &PAIRS, |id| {
+            if id == refused { REFUSED } else { ACCEPTED }
+        });
+        assert_eq!(run.sent, [["302"], ["301"]]);
+        assert_eq!(statuses(failure(&run)), expected, "{refused}");
+    }
+}
+
+#[test]
+fn a_rate_limited_leg_is_not_told_as_cancelled() {
+    let limited = r#"{"code":"50011","msg":"Too Many Requests","data":[]}"#;
+    let mut e = pairs();
+    let run = run_with(
+        &mut e,
+        &PAIRS,
+        |_| ACCEPTED,
+        |at| (at == 1).then_some(limited),
+    );
+    assert_eq!(run.sent, [["302"], ["301"]], "nothing is sent again");
+    let error = failure(&run);
+    assert_eq!(error.kind, Some(ErrorKind::RateLimited));
+    let rows = statuses(error);
+    assert_ne!(rows[0], "applied");
+    assert_eq!(rows[1..], ["applied", "applied"]);
+}
+
+#[test]
+fn an_order_already_gone_beside_a_refused_one_keeps_its_own_result() {
+    let mut e = pairs();
+    let run = run(
+        &mut e,
+        &["301_sl", "302_sl", "302_tp", "9"],
+        |id| match id {
+            "9" => REFUSED,
+            "301" => ("51400", "already gone"),
+            _ => ACCEPTED,
+        },
+    );
+    assert_eq!(run.sent, [["9"], ["302"], ["301"]]);
+    let rows = statuses(failure(&run));
+    assert_eq!(rows, ["unknown", "applied", "applied", "notSent"]);
+}
+
+/// An answer that proves nothing: that cancel is unknown and never goes out again.
+#[test]
+fn an_unclear_cancel_is_never_sent_again() {
+    for (at, expected) in [
+        (0, ["applied", "unknown", "unknown"]),
+        (1, ["unknown", "applied", "applied"]),
+    ] {
+        let mut e = pairs();
+        let run = run_with(
+            &mut e,
+            &PAIRS,
+            |_| ACCEPTED,
+            |sent| (sent == at).then_some(r#"{"code":"0","msg":"","data":[]}"#),
+        );
+        assert_eq!(run.sent, [["302"], ["301"]]);
+        let error = failure(&run);
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+        assert_eq!(statuses(error), expected);
     }
 }

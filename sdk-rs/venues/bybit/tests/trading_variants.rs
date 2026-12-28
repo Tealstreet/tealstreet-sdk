@@ -5367,7 +5367,7 @@ fn cancel_journal_terminal_case(failure: &str) {
         assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Timeout));
         assert_eq!(
             error.message,
-            "We couldn’t confirm the cancel of 10 of your BTCUSDT orders, so they may still be open. Check your open orders and fills before trying again. The cancel of your BTCUSDT order was not sent, so it may still be open: The exchange didn’t answer an earlier cancel."
+            "We couldn’t confirm the cancel of 10 of your BTCUSDT orders, so they may still be open. Check your open orders and fills before trying again. The cancel of your BTCUSDT order was not sent, so it may still be open: The exchange didn’t confirm an earlier cancel."
         );
     }
     let mut states = vec!["applied"; 10];

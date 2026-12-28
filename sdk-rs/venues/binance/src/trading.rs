@@ -8,7 +8,7 @@ use crate::wire::{BatchItem, PlacedOrder};
 use crate::{BinanceFutures, Pending};
 use safe_cex_engine::Level;
 use safe_cex_engine::bracket_link::{self, Layout, Note};
-use safe_cex_engine::cancel_split::CancelGroup;
+use safe_cex_engine::cancel_split::{CancelGroup, rows_by_order};
 use safe_cex_engine::classify::{
     CodeTable, Intent, Key, Native, NativeCode, Row, Verdict, WriteFact,
 };
@@ -27,7 +27,7 @@ use safe_cex_engine::request_context::{
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::write_plan::{
-    AppliedEffect, Element, ElementOutcome, ElementResult, LegRole, WritePlan,
+    AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult, LegRole, WritePlan,
 };
 use safe_cex_engine::{
     Command, CommandId, Cx, ErrorKind, Method, Outcome, RequestId, Response, Store, TimerId,
@@ -813,6 +813,8 @@ struct PlacementReport {
     failure: Option<VenueError>,
     /// The orders a cancel names, in the order it sends them. A cascade's own leg has no row.
     cancels: Vec<String>,
+    /// The same orders as the command names them.
+    named: Vec<String>,
 }
 
 impl PlacementReport {
@@ -841,16 +843,18 @@ impl PlacementReport {
             next: 0,
             failure: None,
             cancels: Vec::new(),
+            named: Vec::new(),
         }
     }
 
-    fn of_cancel(steps: &VecDeque<Vec<Planned>>) -> Self {
+    fn of_cancel(steps: &VecDeque<Vec<Planned>>, orders: &[Order]) -> Self {
         let ids = steps.iter().flatten().filter_map(|step| match &step.call {
             Call::Cancel { ids, .. } => Some(ids),
             _ => None,
         });
         Self {
             cancels: ids.flatten().cloned().collect(),
+            named: orders.iter().map(|order| order.id.clone()).collect(),
             ..Self::new(steps)
         }
     }
@@ -859,22 +863,33 @@ impl PlacementReport {
         self.cancels.iter().position(|own| own == id)
     }
 
+    /// A cancel's rows by the orders it names: a stop on the order endpoint goes out before
+    /// the algo stops named ahead of it.
+    fn rows(&self) -> Vec<ElementOutcome> {
+        let rows = self.journal.outcomes();
+        if self.cancels.is_empty() {
+            return rows;
+        }
+        let ids = self.cancels.iter().cloned().map(Some);
+        rows_by_order(&self.named, ids.zip(rows))
+    }
+
     /// `error` with the row of each order. What a cancel left open beside its named orders
     /// gets a row after theirs when one of them failed too.
-    fn attach(&self, error: VenueError, beside: Option<String>) -> VenueError {
-        let mut error = self.journal.attach(error);
+    fn attach(&self, mut error: VenueError, beside: Option<String>) -> VenueError {
+        let mut rows = self.rows();
         let failed = |row: &ElementOutcome| !matches!(row.result, ElementResult::Applied { .. });
         if !self.cancels.is_empty()
-            && let (Some(text), Some(rows)) = (beside, error.elements.as_mut())
-            && rows.0.iter().any(failed)
+            && let Some(text) = beside
+            && rows.iter().any(failed)
         {
             let own = VenueError {
                 presents: true,
                 ..VenueError::new(text)
             };
-            rows.0.push(ElementOutcome {
+            rows.push(ElementOutcome {
                 element: Element {
-                    index: rows.0.len(),
+                    index: rows.len(),
                     client_order_id: None,
                     role: None,
                 },
@@ -883,6 +898,7 @@ impl PlacementReport {
                 },
             });
         }
+        error.elements = Some(Box::new(ElementOutcomes(rows)));
         error
     }
 
@@ -2298,7 +2314,7 @@ impl BinanceFutures {
             })
             .and_then(|job| job.report.as_ref())
         {
-            evidence.write_plan(&report.journal);
+            evidence.write_plan(&WritePlan::from(report.rows()));
         }
         if let Call::PlaceBatch { .. } = &request.call {
             // A batch-wide native refusal has an object envelope. Preserve its
@@ -5294,7 +5310,7 @@ impl BinanceFutures {
 
     fn reported_cancel(&self, orders: &[Order]) -> Job {
         let mut job = self.plan_cancel(orders);
-        job.report = Some(PlacementReport::of_cancel(&job.steps));
+        job.report = Some(PlacementReport::of_cancel(&job.steps, orders));
         job
     }
 

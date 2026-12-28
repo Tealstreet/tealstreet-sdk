@@ -476,7 +476,7 @@ fn an_unclear_cancel_still_stops_the_rest_and_names_the_legs() {
     assert_eq!(failure.outcome, Some(Outcome::Unknown), "{failure:?}");
     assert!(
         failure.message.contains(
-            "The cancel of 2 of your BTCUSDT orders was not sent, so they may still be open: The exchange didn’t answer an earlier cancel"
+            "The cancel of 2 of your BTCUSDT orders was not sent, so they may still be open: The exchange didn’t confirm an earlier cancel"
         ),
         "{}",
         failure.message

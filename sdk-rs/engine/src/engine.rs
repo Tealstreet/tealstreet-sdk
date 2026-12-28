@@ -5722,6 +5722,14 @@ pub trait Venue {
     fn cancel_group(&self, _order: &crate::model::Order) -> crate::cancel_split::CancelGroup {
         crate::cancel_split::CancelGroup::ALONE
     }
+    /// An unclear answer about one order leaves the cancels after it unsent.
+    #[cfg(feature = "cancel-split")]
+    fn unclear_cancel_stops_the_rest() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
     /// What an entry shares with the stop-loss and take-profit orders its cancel also ends, for
     /// a venue that links them by client ID. They then stay in one part, as `parent_id` rows do.
     #[cfg(feature = "cancel-split")]
@@ -8297,7 +8305,8 @@ impl<V: Venue> Engine<V> {
                     #[cfg(target_arch = "wasm32")]
                     let fenced = false;
                     let splits = &mut cx.io.core.cancel_splits;
-                    let first = splits.begin(&command, cx.store, fenced, group, |order| {
+                    let halts = V::unclear_cancel_stops_the_rest();
+                    let first = splits.begin(&command, cx.store, fenced, halts, group, |order| {
                         venue.cancel_family(order)
                     });
                     first.unwrap_or(command)

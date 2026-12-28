@@ -6265,12 +6265,8 @@ fn batch_cancel_rows(
     accepted: &HashSet<String>,
     failures: &[Failure],
 ) -> Vec<ElementResult> {
-    let named: Vec<&str> = match intent {
-        Command::CancelOrders { ids, .. } => ids.iter().map(String::as_str).collect(),
-        Command::CancelOrdersWithSymbols { orders, .. } => {
-            orders.iter().map(|order| order.id.as_str()).collect()
-        }
-        _ => return Vec::new(),
+    let Command::CancelOrders { ids: named, .. } = intent else {
+        return Vec::new();
     };
     let row = |id: &str| {
         let order = orders.iter().find(|o| o.id == id || native_id(o) == id)?;
@@ -6314,8 +6310,8 @@ fn batch_cancel_rows(
         })
     };
     named
-        .into_iter()
-        .map(row)
+        .iter()
+        .map(|id| row(id))
         .collect::<Option<_>>()
         .unwrap_or_default()
 }

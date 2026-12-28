@@ -30,7 +30,7 @@ pub(crate) const KEY_REFUSALS: [i64; 4] = [100001, 100004, 100413, 100419];
 use crate::sign::{Credentials, Params};
 pub(crate) use cascade::order_end;
 use context::{Entry, SERIAL, TABLE};
-use safe_cex_engine::cancel_split::{CancelGroup, stops_the_rest};
+use safe_cex_engine::cancel_split::{CancelGroup, HELD_LEG, stops_the_rest};
 use safe_cex_engine::classify::{Intent, Native, NativeCode, Verdict, WriteFact};
 use safe_cex_engine::error::{GONE_ORDER_TEXT, closed_unconfirmed};
 use safe_cex_engine::model::{
@@ -332,6 +332,39 @@ impl Run {
         if cx.fail_plan(&request.plan, error.clone()).is_ok() && unknown {
             self.emit_native_unknown(cx, request.command, status, &error);
         }
+    }
+
+    /// A live entry keeps its stop: the named legs of a refused entry are not cancelled.
+    fn hold_legs(
+        &mut self,
+        store: &safe_cex_engine::Store,
+        links: &cascade::Links,
+        ids: &[String],
+    ) {
+        let leg = |order: &Order| matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit);
+        let entry = ids.first().and_then(|id| store.order(id));
+        let Some(stem) = entry.filter(|o| !leg(o)).and_then(|o| links.stem(o)) else {
+            return;
+        };
+        let Job { steps, missed, .. } = &mut self.job;
+        steps.retain(|step| {
+            let Call::Cancel {
+                ids, link: None, ..
+            } = &step.call
+            else {
+                return true;
+            };
+            let own = ids.first().and_then(|id| store.order(id));
+            let Some(own) = own.filter(|o| leg(o) && links.stem(o).as_ref() == Some(&stem)) else {
+                return true;
+            };
+            self.writes.withhold(
+                &own.id,
+                &VenueError::new(HELD_LEG).outcome(Outcome::NotSent),
+            );
+            missed.push(format!("Order {} was not cancelled: {HELD_LEG}.", own.id));
+            false
+        });
     }
 
     /// Every terminal names the legs a cascade left unresolved or unchecked.
@@ -1966,8 +1999,16 @@ impl Trading {
             }
         }
         // A rejected key or a rate limit would answer every later cancel the same way.
-        let halts =
-            uncertain || run.job.continue_on_error && result.as_ref().is_err_and(stops_the_rest);
+        let halts = uncertain
+            || matches!(call, Call::Cancel { .. })
+                && (run.job.continue_on_error || run.job.continue_after_refusal)
+                && result.as_ref().is_err_and(stops_the_rest);
+        if !halts
+            && result.is_err()
+            && let Call::Cancel { ids, .. } = &request.call
+        {
+            run.hold_legs(cx.store, &self.links, ids);
+        }
         let mut leg_refused = false;
         if let (
             Call::Cancel {
@@ -2543,6 +2584,15 @@ impl Trading {
         let unidentified = cascade::unidentified(cx, &self.links, ids);
         cascade::attach(cx, &self.links, &mut job, ids, &unidentified);
         job.unidentified = unidentified;
+        // A named leg waits for its own entry's answer, so the calls go one after another.
+        let stems: Vec<_> = ids
+            .iter()
+            .filter_map(|id| self.links.stem(cx.store.order(id)?))
+            .collect();
+        if (1..stems.len()).any(|at| stems[..at].contains(&stems[at])) {
+            job.continue_on_error = false;
+            job.continue_after_refusal = true;
+        }
         Ok(job)
     }
     fn cancel_all(&self, cx: &Cx<'_, Pending>, symbol: &str) -> Result<Job, String> {
