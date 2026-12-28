@@ -1,13 +1,14 @@
-import type { ExchangeName, Market, OrderType, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import type { ExchangeName, Market, OrderType, PlaceOrderOpts, Position } from '@tealstreet/safe-cex/src/types';
 import type { NativeAmountMarket } from './nativeAmountRules';
 
 import { roundToNearestMultiple, roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
 import { roundCloseSize, roundMarketOrderSize as roundMarketOrderSizeToStep } from './rounding';
 import { exchangeMetadata, getExchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
-import { OrderType as OrderTypes } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType as OrderTypes, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { venueUsesBaseAmountRails } from '@tealstreet/safe-cex/src/utils/nativeAmountRules';
 import { DEFAULT_PRICE_PRECISION } from '@tealstreet/utils/src/currency/currencyUtils';
 import { assertNativeReduceAmount, nativeAmountRules } from './nativeAmountRules';
+import { nativePositionSize } from './positionSizing';
 import { ScriptValidationError } from './ScriptValidationError';
 import { shouldRoundSizeDown } from './shouldRoundSizeDown';
 
@@ -118,6 +119,68 @@ export const roundMarketOrderSize = (
   return roundMarketOrderSizeToStep(rawSize, nativeAmountRules(market, opts.exchangeName).step, {
     reduceOnly: opts.reduceOnly,
   });
+};
+
+/** A store's positions, with whether the list is current. */
+export interface ListedPositions {
+  readonly positions?: readonly Position[];
+  readonly loaded?: { readonly positionsStale?: boolean };
+}
+
+/**
+ * Whether a reduce-only amount covers all of a position `side` closes. An unknown position size proves nothing, and
+ * neither does an out-of-date list.
+ */
+export const coversWholePosition = (
+  amount: number,
+  { symbol, side }: Pick<PlaceOrderOpts, 'symbol' | 'side'>,
+  market: Market,
+  list: ListedPositions | undefined,
+): boolean =>
+  !list?.loaded?.positionsStale &&
+  !!list?.positions?.some((position) => {
+    if (position.symbol !== symbol) return false;
+    if (position.side !== (side === OrderSide.Sell ? PositionSide.Long : PositionSide.Short)) return false;
+    const full = nativePositionSize(position, market);
+    return full !== null && full > 0 && amount >= full * (1 - 1e-9);
+  });
+
+/**
+ * A reduce-only amount that rounds to no lots and would leave part of the position open. The raw-size fallback of
+ * the two close rules above exists only to close a leftover under one lot, so every caller refuses this one.
+ */
+export const isPartialSubLotClose = (
+  amount: number,
+  order: Pick<PlaceOrderOpts, 'symbol' | 'side'>,
+  market: Market,
+  list: ListedPositions | undefined,
+  exchangeName?: string,
+): boolean =>
+  roundToNearestMultiple(amount, nativeAmountRules(market, exchangeName).step) <= 0 &&
+  !coversWholePosition(amount, order, market, list);
+
+/** Why a sound amount can't be proven a whole close: the positions are out of date. */
+export const outOfDateCloseMessage = (
+  amount: number,
+  symbol: string,
+  list: ListedPositions | undefined,
+): string | undefined =>
+  amount > 0 && list?.loaded?.positionsStale
+    ? `Your ${symbol} position is out of date, so this close under one lot wasn’t sent. Try again in a moment.`
+    : undefined;
+
+/** Refuses an `isPartialSubLotClose`, saying so when only an out-of-date list stands in the way. */
+export const assertWholeSubLotClose = (
+  amount: number,
+  order: Pick<PlaceOrderOpts, 'symbol' | 'side' | 'type'>,
+  market: Market,
+  list: ListedPositions | undefined,
+  exchangeName?: string,
+): void => {
+  if (!isPartialSubLotClose(amount, order, market, list, exchangeName)) return;
+  const outOfDate = outOfDateCloseMessage(amount, order.symbol, list);
+  if (outOfDate) throw new ScriptValidationError(outOfDate);
+  assertSendableOrderSize(amount, 0, order);
 };
 
 const STOP_LIKE_ORDER_TYPES: ReadonlySet<OrderType> = new Set([

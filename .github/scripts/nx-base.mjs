@@ -58,14 +58,30 @@ export function selectNxBase({ sdk, nx, prBase, readyRef = READY_REF }) {
     reason: `merged NX master ${master} into staged import ${ready}, which carries SDK ${revision}` };
 }
 
+// The base job resolves the staged import once (`pin` empty) and reports it; later jobs are pinned to that
+// answer, so a branch that moves in between cannot give them another tree.
+export function pinReady(nx, pin = '', readyRef = READY_REF) {
+  if (pin === 'none') run(nx, ['update-ref', '-d', readyRef]);
+  else if (pin) {
+    if (!isSha(pin)) throw new Error('Expected an immutable staged import SHA');
+    // The branch may have been replaced since, which leaves the pinned commit out of this checkout.
+    const moved = !answer(nx, ['show-ref', '--verify', '--quiet', readyRef]) || run(nx, ['rev-parse', readyRef]) !== pin;
+    if (moved) run(nx, ['fetch', '--quiet', '--no-tags', 'origin', pin]);
+    run(nx, ['update-ref', readyRef, run(nx, ['rev-parse', '--verify', `${pin}^{commit}`])]);
+  }
+  return answer(nx, ['show-ref', '--verify', '--quiet', readyRef]) ? run(nx, ['rev-parse', '--verify', `${readyRef}^{commit}`]) : 'none';
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   try {
-    const [sdk, nx, prBase] = process.argv.slice(2);
+    const [sdk, nx, prBase, pin] = process.argv.slice(2);
+    const master = run(nx, ['rev-parse', 'HEAD']);
+    const ready = pinReady(nx, pin);
     const base = selectNxBase({ sdk, nx, prBase });
     const line = `NX base: ${base.kind} ${base.nxSha}, SDK base ${base.sdkBase} (${base.reason})`;
     console.log(line);
     if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${line}\n`);
-    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `sha=${base.nxSha}\nsdk-base=${base.sdkBase}\n`);
+    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `sha=${base.nxSha}\nsdk-base=${base.sdkBase}\nmaster=${master}\nready=${ready}\n`);
   } catch (error) {
     for (const line of (error.stderr?.toString() || error.message).split('\n')) console.error(publicLine(line));
     process.exitCode = 1;
