@@ -187,7 +187,14 @@ import {
   PageCandleSources,
 } from './pageCandleSources';
 import { mapParadexSignerSetup } from './paradexSignerSetup';
-import { decidesAfterAnswer, ORDER_STREAM_WAIT_MS, placementFailure, PlacementWatch } from './placementConfirmation';
+import {
+  confirmsOnPage,
+  decidesAfterAnswer,
+  ORDER_STREAM_WAIT_MS,
+  placementFailure,
+  PlacementWatch,
+  RefusalNotices,
+} from './placementConfirmation';
 import {
   IN_PROCESS_PUBLIC_FEED_TIMEOUT_MS,
   inProcessPortPair,
@@ -2924,8 +2931,9 @@ export class RustEngineExchange extends BaseExchange {
         (method === 'placeOrder' || method === 'placeOrders' || method === 'placeOrderWithClientOrderId');
       if (!callerReports) {
         const requestId = method === 'cancelOrders' ? cancelTelemetryId(args[1]) : undefined;
-        if (requestId) this.reportCommandError(error, undefined, requestId);
-        else this.reportCommandError(error);
+        const report = () => this.reportCommandError(error, undefined, requestId);
+        if (this.refusalNotices) this.refusalNotices.tell(report);
+        else report();
       }
       throw error;
     } finally {
@@ -3619,7 +3627,7 @@ export class RustEngineExchange extends BaseExchange {
     this.emitter.emit('host-diagnostic', diagnostic);
   };
 
-  private readonly placementWatches = new Set<PlacementWatch>();
+  private refusalNotices?: RefusalNotices;
   private isOrderStreamLive = false;
 
   private receiveEvent = (event: EngineEvent) => {
@@ -3682,7 +3690,6 @@ export class RustEngineExchange extends BaseExchange {
       const named = typeof event.fields?.symbols === 'string' ? event.fields.symbols.split(',') : [''];
       this.refreshSourceOrders(named.includes('') ? undefined : named);
     }
-    for (const watch of this.placementWatches) watch.receiveEvent(event);
     this.emitter.emit('engine-event', event);
     // Signals for whoever waits on a placement, not lines for the log.
     if (event.code === 'orders.stream_live') this.isOrderStreamLive = true;
@@ -4212,15 +4219,15 @@ export class RustEngineExchange extends BaseExchange {
     assertCurrent();
     const send = () =>
       this.writeCommand<string[]>(timing, { op: 'placeOrders', orders }, undefined, undefined, assertCurrentData);
-    return this.options.confirmPlacements && decidesAfterAnswer(this.name)
-      ? this.confirmPlaced(orders, send, assertCurrent)
-      : send();
+    const isConfirmed = this.frameFed ? confirmsOnPage(this.name) : this.options.confirmPlacements;
+    return isConfirmed && decidesAfterAnswer(this.name) ? this.confirmPlaced(orders, send, assertCurrent) : send();
   };
 
   /** Resolves once the order stream has connected, or the wait is over: the order is sent either way. */
   private orderStreamReady = () =>
     new Promise<void>((resolve) => {
-      if (this.isOrderStreamLive) return resolve();
+      // A page's source had its stream before the page could write, and said so before it joined.
+      if (this.isOrderStreamLive || this.frameFed) return resolve();
       const done = () => {
         clearTimeout(timer);
         this.emitter.off('engine-event', onEvent);
@@ -4242,8 +4249,12 @@ export class RustEngineExchange extends BaseExchange {
     await this.orderStreamReady();
     assertCurrent();
     const watch = new PlacementWatch(this.name, orders);
-    this.placementWatches.add(watch);
+    // The page hears its source engine's decisions here too; its own engine has no order stream.
+    this.emitter.on('engine-event', watch.receiveEvent);
     this.emitter.on('fill', watch.receiveFill);
+    const notices = this.frameFed ? this.pageRefusalNotices() : undefined;
+    notices?.begin();
+    let told: string[] = [];
     try {
       let failure: unknown;
       const ids = await send().catch((error: unknown) => {
@@ -4255,13 +4266,25 @@ export class RustEngineExchange extends BaseExchange {
         return ids;
       }
       const venue = exchangeMetadata[this.name]?.prettyName ?? this.name;
-      const result = placementFailure(venue, orders, ids, await watch.settle(ids), failure);
+      const decisions = await watch.settle(ids);
+      told = decisions.refused.map(({ id }) => id);
+      const result = placementFailure(venue, orders, ids, decisions, failure);
       if (result) throw result;
       return ids;
     } finally {
-      this.placementWatches.delete(watch);
+      this.emitter.off('engine-event', watch.receiveEvent);
       this.emitter.off('fill', watch.receiveFill);
+      notices?.end(told);
     }
+  };
+
+  private pageRefusalNotices = () => {
+    if (!this.refusalNotices) {
+      this.refusalNotices = new RefusalNotices();
+      this.emitter.on('engine-event', this.refusalNotices.receiveEvent);
+      this.emitter.holdError = this.refusalNotices.hold;
+    }
+    return this.refusalNotices;
   };
 
   placeOrder = async (opts: AsterDEXPlaceOrderOpts) => {

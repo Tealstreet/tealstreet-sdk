@@ -27,7 +27,7 @@ export type SpikeCloseAction = SpikeAction & { readonly kind: 'close' };
 
 /** The host's own order path: every method goes through the gates an order the trader sends goes through. */
 export interface SpikeOrders {
-  readonly market: (action: SpikeAction) => Promise<SpikeSent>;
+  readonly market: (action: SpikeAction, ruleId: string) => Promise<SpikeSent>;
   /** Good-till-cancel. `stopLoss` is the price it carried, its own or the max loss gate's. */
   readonly limit: (action: SpikeAction, price: number) => Promise<SpikeSent>;
   /** A sized reduce-only stop loss. */
@@ -177,7 +177,7 @@ export const createSpikeExecutor = (
   const legOf = (action: SpikeCloseAction) =>
     exchange.store.positions?.find((row) => row.symbol === action.symbol && row.side === action.positionSide);
 
-  const sendMarket = async (id: number, action: SpikeAction) => {
+  const sendMarket = async (id: number, action: SpikeAction, ruleId: string) => {
     const { symbol, size, side } = action;
     const leg = action.kind === 'close' ? legOf(action) : undefined;
     const market = marketOf(symbol);
@@ -185,7 +185,7 @@ export const createSpikeExecutor = (
     const leftover = whole != null && size >= whole ? closeOrdersLeftBy(exchange.store.orders, symbol, side) : [];
     const refused = closeRefusal(action);
     if (refused) return say(id, refused);
-    const { ids, sent } = await orders.market(action);
+    const { ids, sent } = await orders.market(action, ruleId);
     if (ids.length === 0) return say(id, { kind: 'unknown' });
     const filled = await proveMarketFill(symbol, ids, sent);
     say(id, { kind: 'placed', orderIds: ids, sent, ...(filled === undefined ? {} : { filled }) });
@@ -315,7 +315,7 @@ export const createSpikeExecutor = (
   };
 
   return {
-    send: ({ id, action }: SpikeSendStep): Promise<void> => {
+    send: ({ id, ruleId, action }: SpikeSendStep): Promise<void> => {
       const market = marketOf(action.symbol);
       const blocked = market && orders.refusal(action, market);
       if (!market || blocked) {
@@ -328,7 +328,7 @@ export const createSpikeExecutor = (
       const { execution } = action;
       const run =
         execution.style === 'market'
-          ? sendMarket(id, action)
+          ? sendMarket(id, action, ruleId)
           : execution.style === 'chase'
             ? sendChase(id, action)
             : sendLimit(id, action, execution.price);
