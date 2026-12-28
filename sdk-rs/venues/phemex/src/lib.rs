@@ -1090,7 +1090,6 @@ impl Venue for PhemexPerpetuals {
             }
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
     fn on_release_withdrawn(&mut self, request: safe_cex_engine::RequestId, pending: &mut Pending) {
         if let Pending::PlannedTrade(read) = pending {
             self.trade_release_withdrawn(request, &mut read.native);
