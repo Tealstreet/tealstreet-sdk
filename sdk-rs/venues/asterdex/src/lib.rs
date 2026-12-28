@@ -138,6 +138,10 @@ pub enum Pending {
     },
     Account(account::Request),
     Trade(trading::Request),
+    GoneOrder {
+        token: u64,
+        id: String,
+    },
     History(history::Request),
     Signed(Box<request::SignedRequest>),
     Clock(request::ClockRequest),
@@ -1305,6 +1309,13 @@ impl Venue for AsterDex {
             Pending::Clock(req) => self.on_clock_response(cx, req, Ok(response)),
             Pending::Account(req) => self.on_account_response(cx, req, Ok(response)),
             Pending::Trade(req) => self.on_trade_response(cx, req, Ok(response), None, false),
+            Pending::GoneOrder { token, id } => {
+                let end = account::venue_error(&response)
+                    .is_none()
+                    .then(|| trading::order_end(response.body, &id))
+                    .flatten();
+                cx.gone_order_read(token, end);
+            }
             Pending::History(req) => self.on_history_response(cx, req, Ok(response)),
             Pending::ExchangeInfo { rows, skipped } => {
                 log_skipped_rows(cx, "market", &skipped);
@@ -1375,6 +1386,33 @@ impl Venue for AsterDex {
         }
     }
 
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        // Aster refuses an order query without its symbol.
+        if read.symbol.is_empty() {
+            return cx.gone_order_read(read.token, None);
+        }
+        let query = sign::Query::new()
+            .str("symbol", &read.symbol)
+            .str("orderId", &read.id);
+        let pending = Pending::GoneOrder {
+            token: read.token,
+            id: read.id,
+        };
+        let role = CredentialRole::Read { scope: None };
+        self.signed(
+            cx,
+            role,
+            safe_cex_engine::Method::Get,
+            &self.path("order"),
+            query,
+            pending,
+        );
+    }
+
     fn on_item(&mut self, cx: &mut Cx<'_, Pending>, pending: &mut Pending, item: &str) {
         match pending {
             Pending::DepthRead { .. } => {}
@@ -1389,7 +1427,7 @@ impl Venue for AsterDex {
             Pending::Signed(req) => self.on_signed_item(cx, req, item),
             Pending::Account(req) => self.on_account_item(cx, req, item),
             Pending::History(req) => self.on_history_item(cx, req, item),
-            Pending::Clock(_) | Pending::Trade(_) => {}
+            Pending::Clock(_) | Pending::Trade(_) | Pending::GoneOrder { .. } => {}
             Pending::ExchangeInfo { rows, skipped } => {
                 match serde_json::from_str::<SymbolInfo>(item) {
                     Ok(row) if row.status == "TRADING" => {
@@ -1593,6 +1631,7 @@ impl Venue for AsterDex {
                 None,
                 false,
             ),
+            Pending::GoneOrder { token, .. } => cx.gone_order_read(token, None),
             Pending::History(req) => self.on_history_response(cx, req, Err(error)),
             Pending::OpenInterest {
                 initial, single, ..

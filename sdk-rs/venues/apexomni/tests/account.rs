@@ -951,21 +951,23 @@ fn guarded_snapshot_omissions_keep_live_store_order_and_closed_sides_stay_remove
     );
 }
 
+/// Both sides are already listed long first, so a read that lists them short first moves
+/// neither; only rows not listed yet take the provider's order (TEAL-1263).
 #[test]
-fn guarded_rest_rows_keep_the_provider_order_when_both_sides_are_present() {
+fn guarded_rest_rows_keep_their_listed_place_when_the_read_reverses_them() {
     let (mut e, socket) = ready_with_account(&hedged_account(false));
     let stale = begin_position_heal(&mut e, socket, 100.0);
     position_update(&mut e, socket, 1110.0, "LONG", "3");
     position_update(&mut e, socket, 1120.0, "SHORT", "4");
     response(&mut e, &stale, 3000.0, &hedged_account(true));
-    assert_eq!(position_ids(&e), ["BTCUSDT:short", "BTCUSDT:long"]);
+    assert_eq!(position_ids(&e), ["BTCUSDT:long", "BTCUSDT:short"]);
     assert_eq!(
         e.store()
             .positions()
             .iter()
             .map(|position| position.contracts)
             .collect::<Vec<_>>(),
-        [4.0, 3.0]
+        [3.0, 4.0]
     );
 }
 

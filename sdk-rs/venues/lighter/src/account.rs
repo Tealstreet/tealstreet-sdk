@@ -151,6 +151,8 @@ pub struct Account {
     order_revision: HashMap<String, u64>,
     settings_revision: HashMap<String, u64>,
     suppressed: HashSet<String>,
+    /// Orders the venue showed cancelled, not filled.
+    pub(crate) cancelled: HashSet<String>,
     pub snapshot_inflight: bool,
     snapshot_serial: u64,
     pub(crate) fresh_positions: FreshPositions,
@@ -613,6 +615,24 @@ fn client_order_index(raw: &RawValue) -> Option<String> {
         .and_then(|a| index(&a.0))
         .filter(|n| *n > 0)
         .map(|n| n.to_string())
+}
+/// Whether the row's native status is `expired`, which `OrderStatus::Closed` shares with
+/// `filled`.
+fn row_expired(raw: &RawValue) -> bool {
+    #[derive(Deserialize)]
+    struct Row<'a> {
+        #[serde(default, borrow)]
+        order: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        status: Cow<'a, str>,
+    }
+    let Ok(row) = serde_json::from_str::<Row<'_>>(raw.get()) else {
+        return false;
+    };
+    match row.order {
+        Some(order) => row_expired(order),
+        None => normalized(&row.status) == "EXPIRED",
+    }
 }
 fn index(text: &str) -> Option<u64> {
     let n = text.parse::<u64>().ok()?;
@@ -1129,6 +1149,12 @@ impl Lighter {
             },
             Some(sign::AuthPlacement::Query),
         );
+    }
+    pub(crate) fn note_cancelled(&mut self, id: &str) {
+        if self.account.cancelled.len() >= 1_000 {
+            self.account.cancelled.clear();
+        }
+        self.account.cancelled.insert(id.to_owned());
     }
     pub(crate) fn account_order_terminal(&self, id: &str) -> bool {
         self.account.suppressed.contains(id)
@@ -2876,6 +2902,9 @@ impl Lighter {
                         }
                     }
                     let group_leg = group_leg.is_some();
+                    if order.status == OrderStatus::Closed && row_expired(row) {
+                        self.note_cancelled(&order.id);
+                    }
                     self.trade_order_observed(
                         cx,
                         &order.id,

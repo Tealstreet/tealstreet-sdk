@@ -515,11 +515,16 @@ holds only `CancelOrders` and `AmendOrder`, so a stand-in for an acknowledged
 placement whose row has not arrived goes at once, planned as the row would plan it.
 
 A validated cancel ack proves the stand-in cancelled. A -2011 answer means no such
-order is open, filled or cancelled. It is answered as it is for a listed row, and no
+order is open, filled or cancelled. It is answered as it is for a listed row (below), and no
 store row is invented. On USD-M and COIN-M the stand-in carries the numeric id, so
 -2011 records the same native evidence as for a listed row (`note_unknown_cancels`:
 the id counts as gone until later snapshots keep listing it); Spot and PM record
 none. The chaser then reads the venue's fills.
+
+**Already gone.** A plain cancel answered `-2011` (or `-2013` on an algo order) ends as the order's own
+row says (TEAL-1262, `src/gone_order.rs`): the variant's order read by native id, or by client id where
+it has none, and the algo read for a conditional. The entry read a linked bracket already makes serves as
+that row. An accepted cancel whose own row says `FILLED` is "already filled" with no read. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
 
 ## PM algo cancel read-back
 

@@ -196,6 +196,8 @@ pub struct Store {
     /// Parallel to positions. Frame-fed metadata is authoritative, including
     /// absent values; venue-owned rows compute their metadata at output time.
     position_native_extras: Vec<PositionNativeExtras>,
+    /// Ids a reset cleared, in their order, until the next list takes their places.
+    reset_position_ids: Vec<String>,
     position_ids: bool,
     positions_asked: PositionsAsked,
     positions_gap: Option<PositionsGap>,
@@ -343,6 +345,18 @@ pub struct ReadMark {
     catalogue: u64,
     tickers: u64,
     ticker_rows: usize,
+}
+
+/// Order `rows` so one whose id is already in `places` stays there; new ones follow as given.
+fn keep_places<'a, T>(rows: &mut [T], id: fn(&T) -> &str, places: impl Iterator<Item = &'a str>) {
+    if rows.len() < 2 {
+        return;
+    }
+    let mut ranks = HashMap::new();
+    for (rank, id) in places.enumerate() {
+        ranks.entry(id).or_insert(rank);
+    }
+    rows.sort_by_cached_key(|row| ranks.get(id(row)).copied().unwrap_or(usize::MAX));
 }
 
 impl Store {
@@ -1413,6 +1427,7 @@ impl Store {
             .cloned()
             .collect();
         next.extend(rows.into_iter().filter(|order| !kept(order)));
+        keep_places(&mut next, |order| &order.id, self.order_places());
         let written: Vec<String> = candidates
             .into_iter()
             .filter(|symbol| !refused.contains(symbol))
@@ -1485,7 +1500,11 @@ impl Store {
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.orders_freshness = self.orders_freshness.wrapping_add(1);
         self.read_covers.reset();
-        self.positions.clear();
+        for position in std::mem::take(&mut self.positions) {
+            if !self.reset_position_ids.contains(&position.id) {
+                self.reset_position_ids.push(position.id);
+            }
+        }
         self.position_native_extras.clear();
         self.balance = Balance::default();
         self.coin_balances = None;
@@ -1511,7 +1530,15 @@ impl Store {
         self.changes.status = true;
     }
 
-    pub fn set_orders(&mut self, orders: Vec<Order>) {
+    /// The listed orders' ids in place order, led by those a reset cleared.
+    fn order_places(&self) -> impl Iterator<Item = &str> {
+        let cleared = self.reset_orders.iter().map(|(_, order)| order);
+        cleared.chain(&self.orders).map(|order| order.id.as_str())
+    }
+
+    /// Replace the list. An order already listed keeps its place; new ones follow.
+    pub fn set_orders(&mut self, mut orders: Vec<Order>) {
+        keep_places(&mut orders, |order| &order.id, self.order_places());
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.mutated_all();
         let before = std::mem::replace(&mut self.orders, orders);
@@ -1768,10 +1795,27 @@ impl Store {
         }
     }
 
+    /// Replace the list. A position already listed keeps its place, whatever order
+    /// the caller built the list in; new ones follow (TEAL-1263).
     pub fn set_positions(&mut self, positions: Vec<Position>) {
+        self.replace_positions(
+            positions
+                .into_iter()
+                .map(|position| (position, PositionNativeExtras::default()))
+                .collect(),
+        );
+    }
+
+    fn replace_positions(&mut self, mut rows: Vec<(Position, PositionNativeExtras)>) {
         self.invalidate_positions();
-        self.position_native_extras = vec![PositionNativeExtras::default(); positions.len()];
-        self.positions = positions;
+        let cleared = std::mem::take(&mut self.reset_position_ids);
+        let listed = self.positions.iter().map(|position| &position.id);
+        keep_places(
+            &mut rows,
+            |(position, _)| &position.id,
+            cleared.iter().chain(listed).map(String::as_str),
+        );
+        (self.positions, self.position_native_extras) = rows.into_iter().unzip();
         #[cfg(any(test, feature = "product-semantics"))]
         self.prune_position_greeks();
         #[cfg(feature = "prediction")]
@@ -1793,15 +1837,14 @@ impl Store {
     ) {
         assert_eq!(positions.len(), native_extras.len());
         let complete = self.positions_complete();
-        self.set_positions(positions);
-        self.reconcile_positions(complete);
-        self.position_native_extras = native_extras
+        let native_extras = native_extras
             .into_iter()
             .map(|values| PositionNativeExtras {
                 values,
                 imported: [true; 2],
-            })
-            .collect();
+            });
+        self.replace_positions(positions.into_iter().zip(native_extras).collect());
+        self.reconcile_positions(complete);
     }
 
     #[cfg(feature = "prediction")]
@@ -3439,6 +3482,26 @@ mod tests {
                 sent,
                 epoch: 0,
             }
+        }
+
+        #[test]
+        fn orders_keep_their_place_whatever_order_a_read_lists_them_in() {
+            let ids = |store: &Store| -> Vec<String> {
+                store.orders().iter().map(|o| o.id.clone()).collect()
+            };
+            let mut store = Store::default();
+            store.set_orders(vec![row("1", "BTC"), row("2", "ETH"), row("3", "BTC")]);
+            store.set_orders(vec![row("3", "BTC"), row("2", "ETH"), row("1", "BTC")]);
+            assert_eq!(ids(&store), ["1", "2", "3"]);
+            // One symbol's read replaces its rows where they are.
+            let read = release(&store, 1.);
+            let btc = OrderReadScope::Symbols(&["BTC"]);
+            let rows = vec![row("4", "BTC"), row("3", "BTC"), row("1", "BTC")];
+            store.commit_orders_read(read, btc, |_| false, rows, &[]);
+            assert_eq!(ids(&store), ["1", "2", "3", "4"]);
+            store.reset_account();
+            store.set_orders(vec![row("5", "BTC"), row("4", "BTC"), row("2", "ETH")]);
+            assert_eq!(ids(&store), ["2", "4", "5"]);
         }
 
         #[cfg(feature = "order-locks")]
@@ -5290,6 +5353,43 @@ mod tests {
         store.reset_account();
         store.set_balance(Balance::default());
         assert!(store.currency_balances_current());
+    }
+
+    #[test]
+    fn positions_keep_their_place_whatever_order_an_update_lists_them_in() {
+        let mut store = market_position_store();
+        let template = store.positions()[0].clone();
+        let row = |id: &str, contracts: f64| Position {
+            id: id.into(),
+            contracts,
+            notional: contracts,
+            ..template.clone()
+        };
+        let ids = |store: &Store| -> Vec<String> {
+            store.positions().iter().map(|p| p.id.clone()).collect()
+        };
+        store.set_positions(vec![]);
+        store.set_positions(vec![row("B", 1.), row("A", 1.), row("C", 1.)]);
+        assert_eq!(ids(&store), ["B", "A", "C"]);
+        // A fill's rebuilt list, then a venue snapshot in the venue's own order.
+        store.set_positions(vec![row("A", 1.), row("C", 1.), row("B", 2.)]);
+        assert_eq!(ids(&store), ["B", "A", "C"]);
+        assert_eq!(store.positions()[0].contracts, 2.);
+        store.set_positions(vec![row("A", 3.), row("B", 2.), row("C", 1.)]);
+        assert_eq!(ids(&store), ["B", "A", "C"]);
+        store.upsert_position(row("A", 4.));
+        // New rows go last, in the order they came, and a closed row moves nothing else.
+        store.set_positions(vec![row("E", 1.), row("C", 1.), row("D", 1.), row("B", 1.)]);
+        assert_eq!(ids(&store), ["B", "C", "E", "D"]);
+        // A reconnect replaces the account with the source's list; the rows are the same ones.
+        store.reset_account();
+        store.reset_account();
+        store.set_positions(vec![row("D", 1.), row("F", 1.), row("C", 1.), row("B", 1.)]);
+        assert_eq!(ids(&store), ["B", "C", "D", "F"]);
+        // Closed and opened again is a new row.
+        store.set_positions(vec![]);
+        store.set_positions(vec![row("D", 1.), row("B", 1.)]);
+        assert_eq!(ids(&store), ["D", "B"]);
     }
 
     #[test]

@@ -81,6 +81,17 @@ impl Venue for TestVenue {
     ) -> bool {
         true
     }
+    // The venue's own status read is covered in `managed_trading_plan.rs`.
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        cx.gone_order_read(
+            read.token,
+            Some(safe_cex_engine::gone_order::OrderEnd::Cancelled),
+        );
+    }
     fn http_release_veto(
         &self,
         store: &safe_cex_engine::Store,
@@ -4502,6 +4513,28 @@ fn a_stop_changed_locally_before_the_cancel_reply_is_never_replaced() {
     assert_eq!(
         h.failures[0].outcome,
         Some(safe_cex_engine::Outcome::Unknown)
+    );
+}
+
+#[test]
+fn a_gone_order_ends_only_as_its_own_row_says() {
+    use safe_cex_engine::gone_order::OrderEnd;
+    let row = |id: &str, status: &str| {
+        format!(r#"{{"code":0,"data":{{"order":{{"orderId":"{id}","status":"{status}"}}}}}}"#)
+    };
+    for (status, end) in [
+        ("FILLED", Some(OrderEnd::Filled(None))),
+        ("CANCELLED", Some(OrderEnd::Cancelled)),
+        ("EXPIRED", Some(OrderEnd::Cancelled)),
+        ("PARTIALLY_FILLED", None),
+        ("NEW", None),
+    ] {
+        assert_eq!(trading::order_end(&row("7", status), "7"), end, "{status}");
+        assert_eq!(trading::order_end(&row("8", status), "7"), None);
+    }
+    assert_eq!(
+        trading::order_end(r#"{"code":80016,"msg":"order does not exist"}"#, "7"),
+        None
     );
 }
 
