@@ -327,6 +327,9 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
   stand-in also expires after 15 s). The proof is `readPositions` (fresh, only where `capabilities.freshPositions`);
   `refreshAccountOrders` is only a reconcile ask. `fetchPositions` is never evidence. A timed-out send needs a read
   issued 10 s past its timeout. The CLI has no Clear: a restart drops the ledger.
+- **A counted order that leaves the list asks for that read itself** (`countedOrderLeft`, web's TEAL-1096): the reads after
+  its answer stopped while it rested, so a cancelled entry counted until the next opening, which it made refuse. The read
+  goes out 1.5 s later, since one update without a row is no proof; an opening typed within those 2 s still counts it.
 - **The minimum a sized-down order is held to is the engine's** (`cliSmallestOrder` over `exchange.sliceMinimum`; the Rust
   hosts read the same `Venue::order_minimum`). Never `market.limits.amount.min`: OKX, BloFin and MEXC publish it in coins
   and take orders in contracts, so an order far above the minimum was refused. Read it in the gate only, never in
