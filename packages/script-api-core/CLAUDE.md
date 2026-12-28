@@ -2123,6 +2123,12 @@ zero with a visible size/step error; 100% keeps the full native size. CoreAdapte
 and CLI share the rule, and MCP delegates its close tool to CoreAdapter. Explicit
 amounts and amendments keep preserve-or-refuse; unknown native sizes refuse.
 
+**A reduce-only market size under one lot goes out raw only when it is the whole position (TEAL-1044).**
+`assertWholeSubLotClose` refuses any other as too small. On a store marked `positionsStale` nothing proves
+the whole position, so it is refused as out of date until the list is current: read first, or say it was not
+sent. Pass a store's `positions` and `loaded` together. The Rust `prepare_order_and_cut`
+(`sdk-rs/algos/exec/src/placement.rs`, hosted and web terminal closes) does not have this rule yet.
+
 ## Combined exposure requires complete valuation
 
 `getCombinedBalance` refuses when any included position has null or nonfinite

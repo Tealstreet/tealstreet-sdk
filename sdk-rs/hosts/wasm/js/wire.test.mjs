@@ -1222,11 +1222,19 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
   const bitunix = capabilities(0, (7 << 20) | (4 << 24));
   assert.equal(bitunix.positionHistory, 'bitunix');
   assert.equal(bitunix.closedPositionFormat, 'bitunix');
-  assert.throws(() => capabilities(0, 8 << 20), /unknown capability positionHistory/);
-  assert.throws(() => capabilities(0, 5 << 24), /unknown capability closedPositionFormat/);
-  assert.throws(() => capabilities(0, 3 << 28), /unknown capability fillHistoryTime/);
-  assert.throws(() => capabilities(0, 4 << 8), /unknown capability leverageQuery/);
-  assert.throws(() => capabilities(0, 9), /unknown capability account/);
+  assert.equal(capabilities(0, 8 << 20).positionHistory, 'bybitLifecycles');
+  // An unknown history reader leaves the rest of the record readable.
+  const newer = capabilities(1 << 15, (9 << 20) | (5 << 24) | (2 << 28) | 2);
+  assert.deepEqual(newer, capabilities(1 << 15, (2 << 28) | 2));
+  assert.equal(newer.positionHistory, 'unsupported');
+  assert.equal(newer.closedPositionFormat, 'unsupported');
+  assert.equal(capabilities(0, 9 << 20).positionHistory, 'unsupported');
+  assert.equal(capabilities(0, 15 << 24).closedPositionFormat, 'unsupported');
+  // Every other unknown value could change sizes, times or order rules.
+  for (const [name, word] of [
+    ['account', 3], ['cancelAll', 3 << 4], ['leverageQuery', 4 << 8], ['maxLeverage', 4 << 12],
+    ['quantityUnits', 5 << 16], ['fillHistoryTime', 3 << 28],
+  ]) assert.throws(() => capabilities(0, word | (9 << 20)), new RegExp(`unknown capability ${name}$`));
   assert.equal(numericFrame([]).capabilities(), undefined);
 });
 
@@ -1735,4 +1743,14 @@ test('sparse option tickers decode zero Greeks and missing sides without changin
       convention: 'bsQuote', units: 'USDC Greeks' },
   }]]);
   assert.equal(frame.tickerDeltas(), undefined);
+});
+
+test('ticker receipts are row and flag pairs, absent unless asked for', () => {
+  const receipts = { kind: SECTION.TICKER_RECEIPTS, length: 16, write(view, at) {
+    [1, 3, 0, 0].forEach((value, slot) => view.setUint32(at + slot * 4, value, true));
+  } };
+  assert.deepEqual([...numericFrame([tickerTable(100), receipts]).tickerReceipts()], [1, 3, 0, 0]);
+  assert.equal(numericFrame([tickerTable(100)]).tickerReceipts(), undefined);
+  assert.throws(() => numericFrame([{ ...receipts, length: 12, write() {} }]).tickerReceipts(), /receipt length/);
+  assert.throws(() => numericFrame([{ ...receipts, revision: 1 }]), /unsupported section 38 revision 1/);
 });

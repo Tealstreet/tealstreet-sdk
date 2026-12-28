@@ -34,6 +34,10 @@ enum CommandIn {
     SetTickerSymbols {
         symbols: Vec<String>,
     },
+    /// Counts ticker deliveries for these symbols alone (`section::TICKER_RECEIPTS`).
+    SetTickerReceipts {
+        symbols: Vec<String>,
+    },
     #[cfg(feature = "command-ticker-interest")]
     /// `null` streams every ticker; a list, even an empty one, streams only what it names.
     /// `all` beside a list also says a list of every market is open.
@@ -243,6 +247,7 @@ enum Op {
     #[cfg(feature = "command-options")]
     FetchAccountGreeks,
     SetTickerSymbols,
+    SetTickerReceipts,
     #[cfg(feature = "command-ticker-interest")]
     SetTickerInterest,
     SubscribeOrderBook,
@@ -326,6 +331,12 @@ struct FetchAccountGreeksIn {
 #[derive(Deserialize)]
 #[serde(expecting = "struct variant CommandIn::SetTickerSymbols with 1 element")]
 struct SetTickerSymbolsIn {
+    symbols: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::SetTickerReceipts with 1 element")]
+struct SetTickerReceiptsIn {
     symbols: Vec<String>,
 }
 
@@ -727,6 +738,10 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let SetTickerSymbolsIn { symbols } = payload(json)?;
             CommandIn::SetTickerSymbols { symbols }
         }
+        Op::SetTickerReceipts => {
+            let SetTickerReceiptsIn { symbols } = payload(json)?;
+            CommandIn::SetTickerReceipts { symbols }
+        }
         #[cfg(feature = "command-ticker-interest")]
         Op::SetTickerInterest => {
             let SetTickerInterestIn { symbols, all } = payload(json)?;
@@ -1087,6 +1102,7 @@ impl From<CommandIn> for Command {
                 },
             },
             CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
+            CommandIn::SetTickerReceipts { symbols } => Self::SetTickerReceipts { symbols },
             #[cfg(feature = "command-ticker-interest")]
             CommandIn::SetTickerInterest { symbols, all } => Self::SetTickerInterest {
                 interest: match symbols {

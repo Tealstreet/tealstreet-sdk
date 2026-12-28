@@ -30,6 +30,9 @@ function fixture(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const origin = resolve(root, 'origin'); mkdirSync(origin);
   git(origin, 'init', '-q', '-b', 'master'); git(origin, 'config', 'user.name', 'Fixture'); git(origin, 'config', 'user.email', 'fixture@example.invalid');
+  git(origin, 'config', 'uploadpack.allowFilter', 'true');
+  writeFileSync(resolve(origin, 'old'), 'replaced before the branch forked'); git(origin, 'add', '.'); git(origin, 'commit', '-qm', 'old');
+  const oldBlob = git(origin, 'rev-parse', 'HEAD:old'); rmSync(resolve(origin, 'old'));
   writeFileSync(resolve(origin, 'inventory.json'), '{"allowed":1}'); git(origin, 'add', '.'); git(origin, 'commit', '-qm', 'base');
   const base = git(origin, 'rev-parse', 'HEAD'); git(origin, 'tag', 'reachable-tag', base);
   git(origin, 'switch', '-qc', 'feature'); writeFileSync(resolve(origin, 'own'), 'own'); git(origin, 'add', '.'); git(origin, 'commit', '-qm', 'feature');
@@ -53,7 +56,7 @@ function fixture(t) {
     return spawnSync('python3', [script], { cwd: directory, encoding: 'utf8',
       env: { ...process.env, GITHUB_SHA: sha, GITHUB_EVENT_NAME: eventName, GITHUB_EVENT_PATH: eventPath } });
   };
-  return { root, origin, base, head, master, checkout, tree, unrelated, client, run, pull };
+  return { root, origin, base, head, master, checkout, tree, unrelated, oldBlob, client, run, pull };
 }
 
 test('all Rust ancestry jobs use exact-SHA checkout plus targeted history without blanket ref fetches', () => {
@@ -78,8 +81,26 @@ test('a targeted fetch preserves the PR composition, complete parents and immuta
   for (const ref of ['HEAD', 'HEAD^1', 'HEAD^2', x.base, 'refs/remotes/origin/master'])
     assert.equal(git(client, 'show', `${ref}:inventory.json`), '{"allowed":1}');
   assert.deepEqual(git(client, 'for-each-ref', '--format=%(refname)', 'refs/remotes', 'refs/tags').split('\n'), ['refs/remotes/origin/master']);
-  assert.throws(() => git(client, 'cat-file', '-e', `${x.unrelated}^{commit}`), 'unrelated branch object is not downloaded');
+  // asked for by name, git would fetch it now: what counts is that the history step did not
+  assert.notEqual(spawnSync('git', ['cat-file', '-e', `${x.unrelated}^{commit}`],
+    { cwd: client, env: { ...process.env, GIT_NO_LAZY_FETCH: '1' } }).status, 0, 'unrelated branch object is not downloaded');
   assert.equal(x.run(client).status, 0, 'an already complete checkout can fetch again without --unshallow');
+});
+
+test('file contents come for the commits the guards read and for no older one, with no later fetch', t => {
+  const x = fixture(t);
+  // files the checkout itself does not hold: the base's version, the head's, and a landing tip pushed since
+  git(x.origin, 'switch', '-q', 'master');
+  writeFileSync(resolve(x.origin, 'inventory.json'), '{"allowed":2}'); git(x.origin, 'commit', '-qam', 'landing tip');
+  const client = x.client('files-client', x.checkout);
+  const result = x.run(client); assert.equal(result.status, 0, result.stderr);
+  git(client, 'remote', 'set-url', 'origin', pathToFileURL(resolve(x.root, 'gone')).href);
+  assert.equal(git(client, 'show', 'refs/remotes/origin/master:inventory.json'), '{"allowed":2}');
+  for (const ref of ['HEAD', 'HEAD^1', 'HEAD^2', x.base]) assert.equal(git(client, 'show', `${ref}:inventory.json`), '{"allowed":1}');
+  assert.equal(git(client, 'merge-tree', '--write-tree', x.master, x.head), x.tree);
+  assert.equal(git(client, 'diff', '--name-only', `${x.base}...${x.head}`), 'own');
+  assert.equal(git(client, 'rev-parse', `${x.base}^:old`), x.oldBlob, 'the old tree is there');
+  assert.throws(() => git(client, 'cat-file', '-p', x.oldBlob), 'its file was never downloaded');
 });
 
 test('master push history keeps the tested commit when the landing branch advances', t => {
