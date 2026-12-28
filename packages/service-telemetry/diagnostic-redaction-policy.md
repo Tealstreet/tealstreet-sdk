@@ -2,11 +2,14 @@
 
 `redactDiagnosticData` is the single policy for Requests Log, Loki, diagnostic
 console, Sentry events/breadcrumbs, worker diagnostics and exchange-server logs.
-No sink-specific switches are allowed. `diagnosticText` and `diagnosticConsole`
-only format or forward copies produced by that function.
+`diagnosticText` and `diagnosticConsole`
+only format or forward copies produced by that function. It has one option, `dropUrlQueries`,
+which drops every URL's whole query and fragment; safe-cex always sets it. Add no other
+sink-specific switch.
 
 Credential roles use case-insensitive name substrings (sign/signature, hmac,
-proof, auth, JWT, token, key, passphrase, session, challenge, cookie, password, seed and mnemonic)
+proof, auth, JWT, token, key, passphrase, session, challenge, cookie, password, seed and mnemonic),
+the short whole names in `isShortSecretName` (http-over-websocket `diagnosticUrl.ts`; add new ones there)
 and authenticated header families. Independently of field names, remove long
 hex (40+ characters, excluding constant low-entropy runs), signature-length 0x values, PEM blocks, JWTs, and base64 /
 base64url runs of 32+ characters with at least 3 bits/character entropy. UUIDs,
@@ -17,6 +20,20 @@ scrubbed; ambiguous credential text is discarded from its credential role to the
 end (the span rule below). A role in the text before a JSON record drops the whole
 record, even when that role's own value is already a `[REDACTED]` marker; a marker
 is a label's complete value only when no record is glued to it.
+
+**What must stay readable.** Traders and live listeners read these copies. An order id
+named as one stays. In text it follows the whole word `order`, `orders` or `order id(s)`, alone or
+after `client`, `algo`, `parent` or `link`, and is `0x` plus at most 40 hex characters or at most 40
+word characters with a digit. In a field or list its name is one of `orderIdKeys` exactly, and it may
+be `0x` plus at most 64 hex characters. The same run anywhere else, or a longer one, is redacted. A V8, Safari or Firefox frame with
+a source or wasm coordinate (`stack`, or a lone `frame`) is judged per path segment, so a chunk
+path survives; a line whose location holds a label is ordinary text. Error copies keep their `cause`. Snake-case field names are names at any length,
+`parameterNames` is a list of names when every entry is letters, `_` and `-`, and `receiptKey` keeps the host's
+`<uuid>:<instance>:<command>` form. A record after a `[venue]` tag is parsed like any other.
+
+A passphrase or password named in prose loses the quoted value after it, or a next word that
+holds a digit or an inner symbol; plain words (`Passphrase error`) stay. A `bg_` name of 16 or
+more characters after the prefix is redacted.
 
 Absolute and scheme-relative URL userinfo and credential query values are
 scrubbed. Safe query context survives outside Sentry breadcrumb/exception and
@@ -82,7 +99,8 @@ excerpt. Discovery includes non-enumerable Error causes and AggregateError membe
 using the same cycle and serialized-work bounds as enumerable children.
 Fixed parser metadata is stable across repeated passes and carries no
 stack excerpt. Validated source coordinates inside a non-parser stack retain
-frame structure, while their text still crosses value-shape and URL redaction.
+frame structure, while their text still crosses value-shape and URL redaction. A frame whose
+function name repeats a parser's message loses the name and keeps its location.
 
 Serialized parser context is pre-collected before sibling projections, independent
 of property order. Prefix text cannot hide a later valid serialized record.
@@ -108,8 +126,12 @@ label, header tuple or auth operation) is kept only when `isSafeDiagnosticPrefix
 plainly value-free: ASCII words of at most 15 letters, lowercase hyphen- or
 underscore-joined words of at most 3 parts and 32 characters (`private-uninitialized`),
 a lone `-`, numbers of at most 8
-digits and `[tag]` tokens (`[lighter-robinhood]`). Mixed letters and digits
-(`1000PEPEUSDT`), uppercase joined symbols (`BTC-PERP`), decimals, paths,
+digits in all, with or without a decimal point (`0.0123`), a market symbol, a listed
+contraction (`can't`) and `[tag]` tokens (`[lighter-robinhood]`). A market symbol is an optional
+10, 100, 1000… multiplier, 2 to 10 capitals and a `USDT`, `USDC`, `USD` or `PERP` ending
+(`1000PEPEUSDT`, `BTC-PERP`, `BTC-USDT-SWAP`), whose capitals are not themselves a credential word: an
+order's refusal names its market and price, and without them the trader lost the reason.
+Other mixed letters and digits, other uppercase joined words, paths, other
 apostrophes, an assignment, quote, `%` escape, hex/base64 run, JWT, joined header
 name (`X-CH-SIGN`), marker or non-ASCII lookalike redacts the whole string, as before:
 short alphanumeric secrets are exactly what the check cannot tell apart.
@@ -146,7 +168,7 @@ real message readable, and the set stays minimal.
 **Accepted residuals (Review A @4d97f26f).** With no credential word in the prefix,
 these shapes are kept even when they happen to hold a value, because the predicate
 cannot tell them from prose: a lone letters-only word of at most 15 letters; a number
-of at most 8 digits (so a short numeric PIN); a `[tag]` token; a lowercase joined word
+of at most 8 digits (so a short numeric PIN); a word shaped as a market symbol; a `[tag]` token; a lowercase joined word
 of at most 3 parts and 32 characters (`correct-horse-battery`); and any of these with
 trailing `.,:;!?)` stripped (`Hunter!` counts as a word). Also kept: a plain word after
 `Unauthorized`, which is not a credential word (`Unauthorized hunterword apiKey=x`),

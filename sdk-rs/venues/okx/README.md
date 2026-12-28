@@ -226,6 +226,13 @@ The TypeScript reference closes on any size-0 row; no parity case covers that.
 Known limit (TEAL-1317): the store keeps one row per symbol and side, so where OKX holds a cross and an isolated
 position on the same side, only the last one reported is shown and closed.
 
+## Stop-limits (TEAL-1178)
+
+A sized stop whose `price` differs from its `triggerPrice` goes out as a `conditional` algo
+with `slTriggerPx`/`tpTriggerPx` at the trigger and `slOrdPx`/`tpOrdPx` at the limit. An edit
+keeps the limit price from the row. `closeFraction` accepts market execution only (51330), so
+the engine refuses a whole-position stop-limit unsent.
+
 ## Native write refusal diagnostics
 
 One ACK decoder borrows plain messages and owns escaped messages. Owned text

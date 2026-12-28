@@ -3459,3 +3459,195 @@ fn a_name_that_is_not_a_resting_stop_of_that_side_gets_the_normal_refusal() {
     });
     assert!(s.done(1127).unwrap_err().contains("exceed"));
 }
+
+/// Answers reads until `done`; the requests for the open orders list seen meanwhile.
+fn lists_until(s: &mut Session, done: impl Fn(&Session) -> bool) -> usize {
+    let mut lists = 0;
+    for _ in 0..200 {
+        if done(s) {
+            return lists;
+        }
+        let reads = s.collect();
+        for r in &reads {
+            lists += usize::from(r.url.contains("order_status=OPEN"));
+        }
+        let idle = reads.is_empty();
+        for r in reads {
+            s.answer(r);
+        }
+        if idle {
+            s.fire();
+        }
+    }
+    panic!("the list never came")
+}
+
+// TEAL-1122: this engine lists an order as its placement is accepted, so a host needs to know when the exchange did
+#[test]
+fn a_host_learns_when_the_list_that_shows_its_new_stop_was_asked_for() {
+    let mut s = with_resting_auto_stop();
+    let placed = s.now;
+    assert!(s.e.store().order("old-stop").is_some(), "its own row");
+    assert!(
+        s.e.store()
+            .account_orders_listed_at()
+            .is_none_or(|asked| asked < placed)
+    );
+    s.open_orders = r#"{"order_id":"old-stop","client_order_id":"tealstreet-ro-1","product_id":"BTC-CDE","side":"BUY","status":"OPEN","filled_size":"0","order_type":"STOP_LIMIT","order_configuration":{"stop_limit_stop_limit_gtc":{"base_size":"2","limit_price":"111.1","stop_price":"110"}}}"#.into();
+    s.now += 1_000.0;
+    let asked = s.now;
+    s.command(Command::Venue {
+        command: 1130,
+        action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+    });
+    assert!(s.done(1130).is_ok(), "answered before the list is read");
+    lists_until(&mut s, |s| {
+        s.e.store()
+            .account_orders_listed_at()
+            .is_some_and(|at| at >= asked)
+    });
+    assert!(s.e.store().order("old-stop").is_some());
+    // one it does not list is gone from the store by then
+    s.open_orders.clear();
+    s.now += 1_000.0;
+    let asked = s.now;
+    s.command(Command::Venue {
+        command: 1131,
+        action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+    });
+    lists_until(&mut s, |s| {
+        s.e.store()
+            .account_orders_listed_at()
+            .is_some_and(|at| at >= asked)
+    });
+    assert!(s.e.store().order("old-stop").is_none());
+}
+
+// TEAL-1122: what a list leaves out is taken as gone, so a row it skipped must not be one of ours that nobody holds
+#[test]
+fn a_skipped_row_keeps_a_list_from_counting_only_where_it_may_be_ours() {
+    let row = |id: &str, client: &str, product: &str, configuration: &str| {
+        format!(
+            r#"{{"order_id":"{id}","client_order_id":"{client}","product_id":"{product}","side":"BUY","status":"OPEN","filled_size":"0","order_type":"STOP_LIMIT","order_configuration":{{{configuration}}}}}"#
+        )
+    };
+    let bracket =
+        r#""trigger_bracket_gtc":{"base_size":"1","limit_price":"90","stop_trigger_price":"120"}"#;
+    let stop =
+        r#""stop_limit_stop_limit_gtc":{"base_size":"2","limit_price":"111.1","stop_price":"110"}"#;
+    let bad_stop =
+        r#""stop_limit_stop_limit_gtc":{"base_size":"2","limit_price":"111.1","stop_price":"x"}"#;
+    let last_pages = |s: &Session| {
+        let last = |r: &&HttpRequest| {
+            r.url.contains("order_status=EDIT_QUEUED") && !r.url.contains("=FUTURE")
+        };
+        s.requests.iter().filter(last).count()
+    };
+    let known = row("old-stop", "tealstreet-ro-1", "BTC-CDE", stop);
+    for (skipped, counts) in [
+        // the trader's: a bracket, and an order on a product this engine does not list
+        (row("theirs", "made-on-coinbase", "BTC-CDE", bracket), true),
+        (row("theirs", "made-on-coinbase", "OLD-CDE", stop), true),
+        // ours, by its id or as a kind this SDK places, and in no store
+        (row("lost", "tealstreet-ro-2", "BTC-CDE", bracket), false),
+        (row("lost", "tealstreet-ro-2", "OLD-CDE", stop), false),
+        (row("lost", "a-callers-own", "BTC-CDE", bad_stop), false),
+        // no id: it could be any order
+        (row("", "", "BTC-CDE", bracket), false),
+    ] {
+        let mut s = with_resting_auto_stop();
+        s.now += 1_000.0;
+        let asked = s.now;
+        s.open_orders = format!("{known},{skipped}");
+        let before = last_pages(&s);
+        s.command(Command::Venue {
+            command: 1132,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        });
+        // its last page is spot's EDIT_QUEUED one
+        lists_until(&mut s, |s| last_pages(s) > before);
+        let listed = s.e.store().account_orders_listed_at();
+        assert_eq!(listed.is_some_and(|at| at >= asked), counts, "{skipped}");
+        assert!(s.e.store().order("old-stop").is_some());
+    }
+}
+
+#[test]
+fn our_own_row_that_a_list_skips_is_still_there() {
+    let mut s = with_resting_auto_stop();
+    s.now += 1_000.0;
+    let asked = s.now;
+    s.open_orders = r#"{"order_id":"old-stop","client_order_id":"tealstreet-ro-1","product_id":"BTC-CDE","side":"BUY","status":"OPEN","filled_size":"0","order_type":"STOP_LIMIT","order_configuration":{"stop_limit_stop_limit_gtc":{"base_size":"2","limit_price":"111.1","stop_price":"x"}}}"#.into();
+    s.command(Command::Venue {
+        command: 1133,
+        action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+    });
+    lists_until(&mut s, |s| {
+        s.e.store()
+            .account_orders_listed_at()
+            .is_some_and(|at| at >= asked)
+    });
+    assert!(s.e.store().order("old-stop").is_some());
+}
+
+// TEAL-1122: a whole list is ten reads or more, so one begun before a stop was accepted is not waited for
+#[test]
+fn an_older_list_read_gives_way_to_a_hosts_ask_once() {
+    let mut s = with_resting_auto_stop();
+    let refresh = |s: &mut Session, command| {
+        s.command(Command::Venue {
+            command,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        });
+    };
+    let first_page =
+        |r: &HttpRequest| r.url.contains("order_status=PENDING") && r.url.contains("=FUTURE");
+    let begun = |s: &mut Session| loop {
+        let mut reads = s.collect();
+        if let Some(at) = reads.iter().position(first_page) {
+            let page = reads.remove(at);
+            for r in reads {
+                s.answer(r);
+            }
+            return page;
+        }
+        if reads.is_empty() {
+            s.fire();
+        }
+        for r in reads {
+            s.answer(r);
+        }
+    };
+    let older = begun(&mut s);
+    s.now += 10.0;
+    let asked = s.now;
+    refresh(&mut s, 1140);
+    s.answer(older);
+    // the next page asked for is the first of a new list, and a second ask waits for that one
+    let mut next = Vec::new();
+    while next.is_empty() {
+        for r in s.collect() {
+            if r.url.contains("/orders/historical/batch") {
+                next.push(r);
+            } else {
+                s.answer(r);
+            }
+        }
+        if next.is_empty() {
+            s.fire();
+        }
+    }
+    assert!(first_page(&next[0]), "{}", next[0].url);
+    refresh(&mut s, 1141);
+    s.answer(next.remove(0));
+    let listed = |s: &Session| {
+        s.e.store()
+            .account_orders_listed_at()
+            .is_some_and(|at| at >= asked)
+    };
+    assert_eq!(
+        lists_until(&mut s, listed),
+        2,
+        "its own futures and spot pages, and no list after it"
+    );
+}
