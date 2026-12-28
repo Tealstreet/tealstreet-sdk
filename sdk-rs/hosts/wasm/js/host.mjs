@@ -141,6 +141,7 @@ const socketStats = () => ({
 const UNANSWERED_OPS = new Set([
   'publicFeedUpdate', 'setPollScale', 'networkRestored', 'setTickerSymbols', 'setTickerInterest', 'setTickerReceipts',
   'subscribeOrderBook', 'unsubscribeOrderBook', 'subscribeCandles', 'unsubscribeCandles', 'repairSubscription',
+  'setBuilderFee',
 ]);
 
 const CHUNK_BYTES = 16 * 1024;
