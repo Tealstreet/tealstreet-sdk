@@ -427,6 +427,15 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   position has not shown yet (`unprovenCliFills`, cli-core's `ledger.ts`), and a read that proves them schedules a round.
 - **`pause` and `readOrders` steps send nothing**: a pause answers `done` after its wait, and an orders read only once
   the store holds a read asked for after the step. Of the crate's recheck times for a side, the earliest wins.
+- **What Auto SL waits on is the crate's answer too** (`AutoStopMaintainer.waits`: an unread balance, a side not judged
+  since the turn-on, an out-of-date list, unread data, a stop not shown yet). `waits.ts` only dates and words it, for
+  `autosl status` and one `warn` per wait after 15 s (web's `BALANCE_WAIT_NOTICE_MS`), with all accounts in one line because
+  the terminal drops lines past its rate limit. It is asked after each round and never schedules one. Refusals
+  (past max loss, a rejected stop) are the crate's own warnings, not waits. **An out-of-date or incomplete list proves
+  nothing**: a stop only it shows is `unproven`, a wait it no longer shows goes back to the crate as `kept` and is
+  answered again, and status says `unknown`. For 30 s after a stop is sent no text asks for
+  one's own; past that it does, whatever the lists' state: the stop may never have landed.
+  `storeViewOf` only reads; a run's view goes through `runViewOf`, which first settles the fills the store proves.
 - **`breakeven` on Auto SL's own stop makes it the trader's** (cli-core's `editTraderStop`); `move` and `bump` do not.
 - **An exclusion the crate forgot is scoped to its revision and written back** (TEAL-600): an excluded flat symbol is
   visited so the crate can forget the mark when it sees the side flat. Each forgotten mark keeps the critical
@@ -749,6 +758,13 @@ clear/home sequences before measuring or emitting a frame. Empty chart views
 still render watch messages while waiting for their first candle.
 
 **Exchange events (`✓ Fill:`, command output, `Exchange error:` / `warning:`) are wired by `setupExchangeListeners`, once per emitter** — `use` on an already enabled account returns the same exchange, and re-wiring it printed every fill once per switch. Add handlers there; never call `exchange.emitter.on(...)` at a call site.
+
+**One account, one connection.** `ExchangeManager.enable` shares a connect that is still running, and
+`account <name>` goes through it (`CLIPlatformAdapter.connectAccount`). It used to open its own, so typing it while
+the startup connect ran left two engines: every fill printed twice, was counted twice by enforced risk, and put Auto
+SL's stop too close. **The manager's `onConnected` attaches the listeners** (`repl.ts`), for every way in: an override run
+(a web tab's `cmd:exec`, a scoped `when`) skips the session update, so wiring there left its fills uncounted. The
+connect runs outside the command's adapter context, or later fills would print to a finished web command. Never pair `createExchange` with `startExchange` outside the manager in the REPL.
 
 **`logger.ts` must add no module-level timers at all.** `src/index.ts` imports
 it at the top, so every subcommand pays for it: a ref'd `setInterval` here meant

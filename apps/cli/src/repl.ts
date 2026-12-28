@@ -167,7 +167,10 @@ adapter.printError = (message: string) => {
   if (step) step.printed += 1;
   printAdapterError(message);
 };
-const exchangeManager = new ExchangeManager(adapter);
+// Every way in (startup, `account`, a web tab, a fired trigger) connects here, so no connection goes without listeners.
+const exchangeManager = new ExchangeManager(adapter, (exchange, accountName) =>
+  setupExchangeListeners(exchange, exchangeListenerContext, accountName),
+);
 // Set exchange manager reference on adapter for connection status queries
 adapter.setExchangeManager(exchangeManager);
 adapter.setPromptReadline(
@@ -1821,8 +1824,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
         } else {
           try {
             adapter.printInfo(`Enabling account "${name}"...`);
-            const exchange = await exchangeManager.enable(accountConfig);
-            setupExchangeListeners(exchange, exchangeListenerContext, name);
+            await exchangeManager.enable(accountConfig);
             adapter.printSuccess(`Account "${name}" enabled`);
           } catch (error) {
             adapter.printError(
@@ -2436,7 +2438,6 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
           .then((exchange) => {
             if (!isStorageSessionCurrent(startupEpoch)) return;
             connectionStates.set(activeAccount.name, 'connected');
-            setupExchangeListeners(exchange, exchangeListenerContext, activeAccount.name);
             // If this is the primary account, update session
             if (activeAccount.name === session.currentAccountName) {
               session.currentExchange = exchange;
@@ -2457,7 +2458,9 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
             const errorMsg = error instanceof Error ? error.message : String(error);
             const kind = classifyConnectError(errorMsg);
             connectionStates.set(activeAccount.name, kind === 'auth' ? 'auth-failed' : 'failed');
-            if (activeAccount.name === session.currentAccountName) {
+            if (exchangeManager.isToldByCommand(error)) {
+              // the command that joined this connect says why
+            } else if (activeAccount.name === session.currentAccountName) {
               // Primary account failed - show detailed error
               if (kind === 'auth') {
                 adapter.printError('Authentication failed. Your token may have expired.');
@@ -2580,6 +2583,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   startAutoStop({
     accounts: connectedAccounts,
     warn: (text) => console.warn(text),
+    info: (text) => console.info(text),
     // simulation covers every write: Auto SL places, moves and cancels nothing while it is on
     simulating: () => preprocessStore.getSimulation(),
     // the spike rules (TEAL-1316) run for as long as Auto SL's gateway socket does, and end before it
