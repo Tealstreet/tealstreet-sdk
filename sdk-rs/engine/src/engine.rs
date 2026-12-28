@@ -10283,6 +10283,9 @@ fn push_event(
     if event.level < min_level && event.code != log_code::HISTORY_INCOMPLETE {
         return;
     }
+    if crate::unknown_cause::names_cause(event.code) {
+        event.message = crate::diagnostic::clean_message(&event.message);
+    }
     event.message = crate::log::cap(event.message);
     for (_, value) in &mut event.fields {
         match value {

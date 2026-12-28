@@ -928,12 +928,15 @@ impl VenueError {
     /// moves to an empty `venue_message`, so the engine can still name it (TEAL-1221).
     pub fn unconfirmed(mut self, guidance: impl Into<String>) -> Self {
         let said = std::mem::replace(&mut self.message, guidance.into());
-        if self.venue_message.is_none()
+        if self
+            .venue_message
+            .as_deref()
+            .is_none_or(|text| text.trim().is_empty())
             && crate::unknown_cause::generic(&self.message)
             && !said.trim().is_empty()
             && !crate::unknown_cause::generic(&said)
         {
-            self.venue_message = Some(crate::diagnostic::scrub_text(&said).into());
+            self.venue_message = Some(crate::diagnostic::clean_message(&said).into());
         }
         self
     }

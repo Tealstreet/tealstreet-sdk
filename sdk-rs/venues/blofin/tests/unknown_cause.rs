@@ -173,7 +173,7 @@ fn an_unconfirmed_write_is_sent_with_blofins_text_cleaned() {
     );
     let sent = sent_without(unknown(&h), "madeupvalue");
     assert_eq!(sent["venueCode"], "102114");
-    assert!(sent.to_string().contains("already set"));
+    assert!(sent["message"].contains("already set"));
 
     let mut h = resting();
     let request = place(&mut h);
@@ -187,10 +187,16 @@ fn an_unconfirmed_write_is_sent_with_blofins_text_cleaned() {
     h.collect();
     let sent = sent_without(unknown(&h), "madeupvalue");
     assert_eq!(sent["outcome"], "unknown");
+    assert!(sent["message"].as_str().contains("connection reset"));
+    let logged = safe_cex_engine::test_support::logged_without(
+        safe_cex_engine::test_support::log_events(&h.actions),
+        "madeupvalue",
+    );
     assert!(
-        sent["message"]
-            .as_str()
-            .unwrap()
-            .contains("connection reset")
+        logged.iter().all(
+            |text| text.contains("confirm this change: connection reset")
+                && text.ends_with("Check your open orders before trying again.")
+        ),
+        "{logged:?}"
     );
 }

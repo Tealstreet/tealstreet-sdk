@@ -71,7 +71,9 @@ and indices must fit u16.
 Invalid lists are omitted as a whole. Native placement IDs are GRVT's existing
 command-result client identities; native failures have no element journal and
 emit an empty index list. The full caller-visible evidence is unchanged. URLs,
-endpoints, queries, bodies, signed payloads and native error text are excluded.
+endpoints, queries, bodies, signed payloads and native error text are excluded
+from these fields. The event's message is our unconfirmed sentence, into which the
+engine puts GRVT's own reason and code, cleaned and bounded, when it gave one (TEAL-1221).
 
 # Acknowledged amend cancels (TEAL-278)
 

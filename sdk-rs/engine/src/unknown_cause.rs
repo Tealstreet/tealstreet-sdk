@@ -11,6 +11,7 @@ use serde_json::value::RawValue;
 
 const TEXT_CHARS: usize = 160;
 const CODE_CHARS: usize = 64;
+const BODY_CODE_CHARS: usize = 31;
 const ENDINGS: [&str; 3] = [
     "confirm this change",
     "confirm this leverage change",
@@ -76,9 +77,21 @@ fn gap_before_detail(text: &str) -> Option<usize> {
     })
 }
 
-/// `0`, `00000` or `200`: a success code on an unconfirmed write says nothing.
+/// `0`, `00000`, `200`, KuCoin's `200000` or `ok`: a success code on an unconfirmed write
+/// says nothing.
 fn success(code: &str) -> bool {
-    code == "200" || code.bytes().all(|byte| byte == b'0')
+    matches!(code, "200" | "200000")
+        || code.bytes().all(|byte| byte == b'0')
+        || code.eq_ignore_ascii_case("ok")
+        || code.eq_ignore_ascii_case("success")
+}
+
+/// Whether a reply that no venue codec read holds a code here, and not a text.
+fn code_shaped(code: &str) -> bool {
+    (1..=BODY_CODE_CHARS).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
 }
 
 fn cause(error: &VenueError) -> Option<String> {
@@ -119,8 +132,8 @@ fn claims(error: &VenueError, coded: bool, text: &str) -> bool {
     use crate::ErrorKind as K;
     let text = text.to_ascii_lowercase();
     let says = |words: &[&str]| words.iter().any(|word| text.contains(word));
-    let replied = coded || matches!(error.kind, Some(K::RateLimited | K::VenueUnavailable));
-    replied && says(&["fail"])
+    let ours = matches!(error.kind, Some(K::Network | K::Internal));
+    (coded || !ours) && says(&["fail"])
         || (coded || error.kind != Some(K::Network))
             && !text.contains("connection refused")
             && says(&["refus", "reject", "declin", "denied"])
@@ -165,8 +178,8 @@ fn own_facts(error: &VenueError) -> bool {
 }
 
 /// Names the cause in a final Unknown failure and in each of its Unknown legs, and returns
-/// the command's. A leg shows only its own request's reply: without one it keeps the plain
-/// sentence, since the command's facts may be another leg's.
+/// the command's, cleaned. A leg shows only its own request's reply: without one it keeps the
+/// plain sentence, since the command's facts may be another leg's.
 pub(crate) fn present(error: &mut VenueError) -> Option<String> {
     if error.outcome != Some(Outcome::Unknown) {
         return None;
@@ -181,7 +194,8 @@ pub(crate) fn present(error: &mut VenueError) -> Option<String> {
             let cause = cause(leg);
             name(leg, cause.clone());
             // A leg its venue explained otherwise keeps its facts to itself.
-            if from_leg.is_none() && cause.is_some() && says(leg) {
+            let named = |cause: &String| leg.message.contains(cause.as_str()) || says(leg);
+            if from_leg.is_none() && cause.as_ref().is_some_and(named) {
                 from_leg = Some((cause, leg.venue_code.clone(), leg.venue_message.clone()));
             }
         }
@@ -209,9 +223,14 @@ pub(crate) fn present(error: &mut VenueError) -> Option<String> {
         .or_else(|| {
             let body = split_action(&error.message).0;
             let detail = &body[gap_before_detail(body)?..];
-            Some(detail.split(". ").next()?.to_owned())
+            detail.split(". ").next().and_then(readable)
         })
         .map(|cause| cause.split("; ").next().unwrap_or_default().to_owned())
+}
+
+/// The log events whose message can hold the exchange's reason.
+pub(crate) fn names_cause(code: &str) -> bool {
+    [OUTCOME_UNKNOWN, log_code::CHILD_LEG_FAILED].contains(&code)
 }
 
 /// The same cause in this command's queued log events, which its venue wrote before the
@@ -219,10 +238,11 @@ pub(crate) fn present(error: &mut VenueError) -> Option<String> {
 pub(crate) fn log_cause(actions: &mut [Action], command: CommandId, cause: &str) {
     for action in actions {
         if let Action::Notice(Notice::Event(event)) = action
-            && [OUTCOME_UNKNOWN, log_code::CHILD_LEG_FAILED].contains(&event.code)
+            && names_cause(event.code)
             && reported_command(&event.fields) == Some(command)
         {
             insert(&mut event.message, cause);
+            event.message = crate::log::cap(std::mem::take(&mut event.message));
         }
     }
 }
@@ -295,7 +315,10 @@ pub(crate) fn envelope(body: &str) -> (Option<String>, Option<String>) {
             }
         }
     }
-    (code.filter(|code| !success(code)), text)
+    (
+        code.filter(|code| code_shaped(code) && !success(code)),
+        text,
+    )
 }
 
 #[cfg(test)]

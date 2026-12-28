@@ -42,14 +42,28 @@ fn key_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+')
 }
 
+/// `/api/v2/position/getPositionMode`: digits only in a version, so it names an endpoint.
+fn api_path(run: &str) -> bool {
+    run.strip_prefix('/').is_some_and(|path| {
+        path.split('/').all(|part| {
+            let digits = |text: &str| text.bytes().any(|byte| byte.is_ascii_digit());
+            !digits(part)
+                || part.len() <= 3
+                    && part
+                        .strip_prefix('v')
+                        .is_some_and(|version| version.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+    })
+}
+
 /// 32+ characters of unbroken base64/hex is a key or a JWT segment, not prose.
 /// A run with `/` is redacted whole only when it mixes cases and digits, so a
-/// file path stays readable.
+/// file path stays readable, as does an API path.
 fn redact_run(run: &str, out: &mut String) {
     let mixed = run.chars().any(|c| c.is_ascii_lowercase())
         && run.chars().any(|c| c.is_ascii_uppercase())
         && run.chars().any(|c| c.is_ascii_digit());
-    if run.contains('/') && run.len() >= 32 && mixed {
+    if run.contains('/') && run.len() >= 32 && mixed && !api_path(run) {
         out.push_str("[redacted]");
         return;
     }
@@ -142,6 +156,14 @@ fn blank_len(text: &str) -> usize {
         .unwrap_or(text.len())
 }
 
+/// The word after a sentence's "key:" that is no credential: short, and never letters and digits mixed.
+fn plain_word(word: &str) -> bool {
+    let ascii = || word.chars().filter(char::is_ascii_alphanumeric);
+    !word.starts_with(['{', '['])
+        && ascii().count() < 16
+        && !(ascii().any(|c| c.is_ascii_digit()) && ascii().any(|c| c.is_ascii_alphabetic()))
+}
+
 /// A credential named by its key (`api_key = …`, `"secret": "…"`,
 /// `Authorization:\tBearer …`) loses its value. Quotes, spaces and tabs may
 /// surround the `=` or `:`; an auth scheme word needs no separator.
@@ -154,6 +176,7 @@ fn redact_named(text: &str) -> String {
             .map_or(rest.len(), |len| start + len);
         out.push_str(&rest[..end]);
         let named = sensitive_key(&rest[start..end]);
+        let prose = rest[start..end].eq_ignore_ascii_case("key");
         rest = &rest[end..];
         if !named {
             continue;
@@ -180,6 +203,16 @@ fn redact_named(text: &str) -> String {
         let scheme =
             ["bearer", "basic"].contains(&after[..scheme_len].to_ascii_lowercase().as_str());
         if !scheme && !separator {
+            continue;
+        }
+        // "refused the API key: expired" gives a reason, not the key.
+        if prose
+            && !scheme
+            && quoted.is_none()
+            && rest[..gap].starts_with(':')
+            && gap > 1
+            && plain_word(&after[..scheme_len])
+        {
             continue;
         }
         out.push_str(&rest[..gap]);
@@ -212,7 +245,12 @@ fn redact_named(text: &str) -> String {
         } else if rest.starts_with(['{', '[']) {
             nested_len(rest)
         } else {
-            value_len(rest)
+            // A full stop that ends the sentence is not the value's.
+            let value = value_len(rest);
+            match rest[..value].strip_suffix('.') {
+                Some(word) if value < rest.len() => word.len(),
+                _ => value,
+            }
         };
         if value > 0 {
             out.push_str("[redacted]");

@@ -3562,7 +3562,7 @@ mod notification_display_tests {
             safe_cex_engine::test_support::sent_without(&unknown_outcome(error), "madeupvalue");
         assert_eq!(sent["outcome"], "unknown");
         assert_eq!(sent["venueCode"], "10016");
-        let message = sent["message"].as_str().unwrap();
+        let message = sent["message"].as_str();
         assert!(message.contains("lost") && message.contains("Check your open orders"));
     }
     #[test]

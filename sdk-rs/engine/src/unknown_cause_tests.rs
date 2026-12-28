@@ -86,6 +86,12 @@ fn an_unknown_outcome_shows_the_exchange_text_and_code() {
         presented(unknown().venue_code("200")).message,
         unknown().message
     );
+    for code in ["200000", "ok", "SUCCESS"] {
+        assert_eq!(
+            presented(unknown().venue_code(code).venue_message("no order ID")).message,
+            "We couldn’t confirm this change: no order ID. Check your open orders before trying again."
+        );
+    }
     // A venue's own wording gives its reason once, not our sentence inside our sentence.
     for worded in [
         "Coinbase didn’t confirm this change: response lost. Check your open orders before trying again.. We couldn’t confirm this change. Check your open orders before trying again.",
@@ -364,13 +370,16 @@ fn a_reply_that_claims_a_result_is_quoted() {
     assert_eq!(presented(once.clone()), once);
     // A 408 body, or a reply without a code, is still the exchange's.
     for kind in [None, Some(ErrorKind::Timeout)] {
-        let mut error = unknown().venue_message("order refused");
-        error.kind = kind;
-        assert!(
-            presented(error)
-                .message
-                .contains("said \"order refused\". Check")
-        );
+        for said in ["order refused", "Order failed"] {
+            let mut error = unknown().venue_message(said);
+            error.kind = kind;
+            assert_eq!(
+                presented(error).message,
+                format!(
+                    "We couldn’t confirm this change: the exchange said \"{said}\". Check your open orders before trying again."
+                )
+            );
+        }
     }
     // Our own account of a lost connection is not the exchange's.
     let ours = presented(
@@ -521,4 +530,76 @@ fn a_venues_own_wording_gives_the_log_its_reason_alone() {
         .message
         .replace("no identity", "no identity; unknown: [\"caller\"]");
     assert_eq!(present(&mut worded).as_deref(), Some("no identity"));
+}
+
+#[test]
+fn a_body_no_codec_read_gives_only_a_code_that_looks_like_one() {
+    for (code, kept) in [
+        ("\"rate_limited\"", true),
+        ("\"50026\"", true),
+        ("-1003", true),
+        ("\"E.10-2\"", true),
+        ("\"upstream timeout\"", false),
+        ("\"GET/v1?word=madeupvalue\"", false),
+        ("\"0123456789abcdef0123456789abcdef\"", false),
+    ] {
+        let (read, text) = envelope(&format!(r#"{{"code":{code},"message":"busy"}}"#));
+        assert_eq!(read.is_some(), kept, "{code}");
+        assert_eq!(text.as_deref(), Some("busy"));
+        let (read, _) = envelope(&format!(r#"{{"error":{code},"message":"busy"}}"#));
+        assert_eq!(read.is_some(), kept && !code.starts_with('-'), "{code}");
+    }
+}
+
+/// An empty text beside the exchange's code does not hide what the message said.
+#[test]
+fn an_empty_venue_text_takes_what_the_message_said() {
+    let error = VenueError::new("Phemex 100 unlisted")
+        .outcome(Outcome::Unknown)
+        .venue_code("100")
+        .venue_message("")
+        .unconfirmed(UNKNOWN_OUTCOME_TEXT);
+    assert_eq!(
+        presented(error).message,
+        "We couldn’t confirm this change: Phemex 100 unlisted. Check your open orders before trying again."
+    );
+}
+
+/// A cause taken from the message, not from the exchange's fields, is cleaned and bounded too.
+#[test]
+fn a_cause_only_the_message_names_is_cleaned_for_the_log() {
+    let mut error = unknown().kind(ErrorKind::Network);
+    error.message = "Kraken didn’t confirm this change: connection reset signature=madeupvalue. Check your open orders before trying again.".into();
+    let cause = present(&mut error).unwrap();
+    assert!(cause.starts_with("connection reset"), "{cause}");
+    assert!(!cause.contains("madeupvalue"), "{cause}");
+    error.message = format!(
+        "We couldn’t confirm this change: {}. Check your open orders before trying again.",
+        "long words ".repeat(200)
+    );
+    assert!(present(&mut error).unwrap().chars().count() <= TEXT_CHARS + 1);
+}
+
+/// A whole reply body kept as the text shows its own code and text, and its quoted credential
+/// fields are removed wherever the text goes.
+#[test]
+fn a_reply_body_kept_as_text_loses_its_quoted_credentials() {
+    for body in [
+        r#"{"code":"7","msg":"busy","apiKey":"madeupvalue","signature": "madeupvalue"}"#,
+        r#"HTTP 503: {"code":"7","msg":"busy","data":{"secret":"madeupvalue","passphrase":"madeupvalue"}}"#,
+        r#"{"code":"7","msg":"busy signature=madeupvalue","token":"madeupvalue"}"#,
+    ] {
+        for native in [
+            unknown().venue_message(body),
+            unknown().venue_message(crate::diagnostic::scrub_text(body)),
+            VenueError::new(body)
+                .outcome(Outcome::Unknown)
+                .unconfirmed(UNKNOWN_OUTCOME_TEXT),
+        ] {
+            let error = presented(native);
+            let sent = crate::test_support::sent_without(&error, "madeupvalue");
+            assert_eq!(sent["outcome"], "unknown");
+            assert!(!error.message.contains("madeupvalue"), "{}", error.message);
+        }
+    }
 }

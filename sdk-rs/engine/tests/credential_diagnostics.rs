@@ -319,3 +319,62 @@ fn cleaning_twice_is_cleaning_once() {
         );
     }
 }
+
+#[test]
+fn a_reason_after_the_key_keeps_its_first_word_and_a_key_there_does_not() {
+    use safe_cex_engine::diagnostic::{clean_kept, clean_message, scrub, scrub_text};
+    for reason in [
+        "expired",
+        "invalid signature (10003). Check your key",
+        "IP-address isn’t allowed",
+        "10003 invalid",
+        "签名错误，请检查您的配置信息是否正确无误谢谢",
+    ] {
+        let text = format!("BingX refused the API key: {reason}");
+        for clean in [clean_message, clean_kept, scrub_text, scrub] {
+            assert_eq!(clean(&text), text);
+        }
+    }
+    for value in [
+        "madeup1madeup2madeup3",
+        "madeupmadeupmadeup",
+        "123456789012345678",
+        "madeup1",
+        "\"madeup\"",
+    ] {
+        let text = format!("BingX refused the API key: {value} is not valid");
+        for clean in [clean_message, clean_kept, scrub_text, scrub] {
+            let cleaned = clean(&text);
+            assert!(!cleaned.contains(value.trim_matches('"')), "{cleaned}");
+            assert!(cleaned.ends_with("is not valid"), "{cleaned}");
+            assert_eq!(clean(&cleaned), cleaned);
+        }
+    }
+    // Only a sentence's "key:" gives a reason; every other label still loses its value.
+    for text in [
+        "api_key: madeup",
+        "key=madeup",
+        "key:madeup",
+        "secret: madeup",
+    ] {
+        assert!(!clean_message(text).contains("madeup"), "{text}");
+    }
+}
+
+#[test]
+fn an_endpoint_stays_readable_and_a_key_shaped_run_does_not() {
+    use safe_cex_engine::diagnostic::{clean_kept, clean_message, scrub, scrub_text};
+    for clean in [clean_message, clean_kept, scrub_text, scrub] {
+        let text = "Read failed: /api/v2/position/getPositionMode; HTTP=401";
+        assert_eq!(clean(text), text);
+        for run in [
+            "/madeUp/madeUp7/madeUp/madeUp/madeUp",
+            "madeUp/v2/madeUp/madeUp/madeUp/madeUp",
+        ] {
+            assert_eq!(
+                clean(&format!("Read failed: {run}; ")).trim(),
+                "Read failed: [redacted];"
+            );
+        }
+    }
+}

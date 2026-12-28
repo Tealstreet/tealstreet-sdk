@@ -57,7 +57,8 @@ pub struct EngineUnknownOutcome<'a> {
 /// Static telemetry projection: no mutable venue receiver or engine capability.
 pub type UnknownOutcomeTelemetry = fn(&EngineUnknownOutcome<'_>) -> LogEvent;
 
-/// Closed fields for a venue without its own projection: no venue text or URL.
+/// Closed fields for a venue without its own projection: no venue text or URL. The message
+/// is ours too, until the engine adds the exchange's cleaned reason to it (TEAL-1221).
 pub(super) fn closed_event(facts: &EngineUnknownOutcome<'_>) -> LogEvent {
     let mut fields = vec![
         ("command", facts.command.into()),

@@ -1264,7 +1264,7 @@ mod typed_refusal_tests {
         let sent = safe_cex_engine::test_support::sent_without(&error, "madeupvalue");
         assert_eq!(sent["outcome"], "unknown");
         assert_eq!(sent["venueCode"], "40101");
-        let message = sent["message"].as_str().unwrap();
+        let message = sent["message"].as_str();
         assert!(message.contains("lost") && message.contains("Check your open orders"));
     }
     #[test]

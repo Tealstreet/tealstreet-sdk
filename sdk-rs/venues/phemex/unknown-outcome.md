@@ -7,7 +7,7 @@ projection from their response path. Late callbacks publish nothing further;
 definite refusals publish no Unknown event. Reporting changes no dispatch,
 classification, retry, store, reconciliation or protective put-back authority.
 
-The projection matches NX #9262 and emits only these keys:
+The projection matches NX #9262 and emits only these field keys:
 
 | Field | Contract |
 | --- | --- |
@@ -24,4 +24,5 @@ order IDs are omitted from telemetry under NX's decimal-ID rule, while the
 structured error retains its complete native evidence. Unknown indexes come
 only from recorded elements or the existing failed index, never inferred from
 unissued rows. No URL, endpoint, query, body, signature or arbitrary error text
-enters the projection.
+enters these fields. The event's message is our unconfirmed sentence, into which the
+engine puts Phemex's own reason and code, cleaned and bounded, when it gave one (TEAL-1221).

@@ -989,12 +989,21 @@ impl Revocable {
     }
 }
 
-/// What a host sends for `error`, checked to hold none of `word`.
-pub fn sent_without(error: &crate::VenueError, word: &str) -> serde_json::Value {
-    let sent = serde_json::to_value(error).unwrap();
-    assert!(!sent.to_string().contains(word), "{sent}");
+/// The text fields a host sends for `error`, checked whole to hold none of `word`.
+pub fn sent_without(
+    error: &crate::VenueError,
+    word: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let sent = serde_json::to_string(error).unwrap();
+    assert!(!sent.contains(word), "{sent}");
     assert!(!error.host_text().contains(word), "{}", error.host_text());
-    sent
+    serde_json::from_str::<std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>>(
+        &sent,
+    )
+    .unwrap()
+    .into_iter()
+    .filter_map(|(name, value)| Some((name, serde_json::from_str(value.get()).ok()?)))
+    .collect()
 }
 
 /// The native IDs `error` records as cancelled, in its structured rows.
@@ -1013,4 +1022,43 @@ pub fn cancelled_ids(error: &crate::VenueError) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// The messages of the log events that can name the exchange's reason, each checked to be
+/// bounded and to hold none of `word`.
+pub fn logged_without<'a>(
+    events: impl IntoIterator<Item = &'a crate::LogEvent>,
+    word: &str,
+) -> Vec<&'a str> {
+    let messages: Vec<_> = events
+        .into_iter()
+        .filter(|event| crate::unknown_cause::names_cause(event.code))
+        .map(|event| {
+            assert!(!format!("{event:?}").contains(word), "{event:?}");
+            assert!(event.message.len() <= crate::log::MAX_LOG_BYTES);
+            event.message.as_str()
+        })
+        .collect();
+    assert!(!messages.is_empty(), "no event names the outcome");
+    messages
+}
+
+/// Every log event among `actions`.
+pub fn log_events(actions: &[Action]) -> impl Iterator<Item = &crate::LogEvent> {
+    actions.iter().filter_map(|action| match action {
+        Action::Notice(crate::Notice::Event(event)) => Some(event),
+        _ => None,
+    })
+}
+
+/// The cause `message` names inside our unconfirmed sentence `text`, or nothing. The rest of
+/// the message must be `text` exactly.
+#[track_caller]
+pub fn named_cause<'a>(message: &'a str, text: &str) -> &'a str {
+    let (body, _) = crate::error::split_action(message);
+    let cause = body
+        .split_once("confirm this change: ")
+        .map_or("", |(_, cause)| cause.trim_end_matches('.'));
+    assert_eq!(message, crate::error::with_detail(text, cause));
+    cause
 }

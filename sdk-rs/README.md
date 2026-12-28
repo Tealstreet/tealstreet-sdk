@@ -611,7 +611,10 @@ leaves the engine (`finish_sealed_command`), so no venue composes it.
   length limit and keeps its closing action; `venueMessage` is one line of at most 200 characters.
   `VenueError::host_text` is the same for the plain `error` string. Order ids are read from
   `elements`, never from the text, where a long one may be redacted.
-- Tests compare the sentence with `error::carries_guidance`, which allows the cause inside it.
+- A 408, 429 or 5xx reply's code is kept only when it looks like one: at most 31 letters, digits,
+  `_`, `-` or `.`. A log event's message is cleaned the same way.
+- Tests pin the exact cause with `test_support::named_cause`. `error::carries_guidance` only allows
+  one, so use it where the cause is another test's subject.
 
 ### An order the exchange ended by itself (TEAL-1190)
 

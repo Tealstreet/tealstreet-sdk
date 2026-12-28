@@ -1474,6 +1474,6 @@ fn an_unconfirmed_reply_is_sent_with_txflows_text_cleaned() {
         let sent = safe_cex_engine::test_support::sent_without(&error, "madeupvalue");
         assert_eq!(sent["outcome"], "unknown");
         assert_eq!(sent["venueCode"], "7");
-        assert!(sent["venueMessage"].as_str().unwrap().contains("queued"));
+        assert!(sent["venueMessage"].as_str().contains("queued"));
     }
 }
