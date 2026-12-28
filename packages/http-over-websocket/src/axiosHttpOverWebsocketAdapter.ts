@@ -470,6 +470,14 @@ const renewBeforeExpiry = async (howWebSocket: HOWWebSocket, getToken: () => Pro
 const renewOnce = (howWebSocket: HOWWebSocket, getToken: () => Promise<string>): Promise<string> =>
   refreshBadAuthOnce(howWebSocket, () => renewBeforeExpiry(howWebSocket, getToken)).catch(() => '');
 
+/** The tunnel asks once per token, so a renewal that found no newer one is tried again only when told to. */
+const retryRenewal = async (howWebSocket: HOWWebSocket): Promise<void> => {
+  if (howWebSocket.renewal === 'due') await howWebSocket.renew?.();
+  if (howWebSocket.renewal !== 'failed') return;
+  howWebSocket.renewal = 'due';
+  await howWebSocket.renew?.();
+};
+
 function requestPacket(config: InternalAxiosRequestConfig, exact = false) {
   if (exact && (config.params !== undefined || (config.data !== undefined && typeof config.data !== 'string')))
     throw new TradeTunnelPreparationError('HTTP_PREPARATION_UNSUPPORTED');
@@ -549,6 +557,8 @@ export type DisposableAxiosAdapter = AxiosAdapter & {
   /** Opaque TS/legacy requests only; never managed engine release proof. */
   prepareLegacy(config: InternalAxiosRequestConfig): Promise<PreparedTunnelRequest>;
   reconnect(): void;
+  /** Call when a newer token can be had: signs in with it if the tunnel still waits for one. */
+  renew(): void;
   dispose(): void;
 };
 
@@ -840,7 +850,7 @@ const createAxiosHttpOverWebsocketAdapter = (
             }
             if (remainingTime() <= 0) throw createTimeoutError();
             howWebSocket.sendToken(authFrame(token));
-            howWebSocket.renew = () => void renewOnce(howWebSocket, getProxyToken);
+            howWebSocket.renew = () => renewOnce(howWebSocket, getProxyToken);
           } catch (err: any) {
             if (err?.name === 'WebSocketNotReadyError' && retries < MAX_RETRIES) {
               // WebSocket closed between our check and send, wait for reconnect
@@ -1122,6 +1132,9 @@ const createAxiosHttpOverWebsocketAdapter = (
     /** Replaces this adapter's own sockets. A request one already took and nobody answers fails, and is never sent again. */
     reconnect: () => {
       for (const socket of ownedSockets.values()) socket.replaceSocket();
+    },
+    renew: () => {
+      for (const socket of ownedSockets.values()) void retryRenewal(socket);
     },
     dispose: () => {
       if (disposed) return;

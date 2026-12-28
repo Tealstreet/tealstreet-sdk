@@ -80,7 +80,7 @@ export class HOWWebSocket {
   /** The tunnel asked for a new token before the accepted one ends: not tried yet, or tried and failed. */
   renewal?: 'due' | 'failed';
   /** Renews with the token lookup that signed this session in. */
-  renew?: () => void;
+  renew?: () => Promise<unknown>;
   private lastPromptedRenewalAt = 0;
   onState?: (state: HOWConnectionState) => void;
   private reportedState: HOWConnectionState = 'closed';
@@ -507,7 +507,7 @@ export class HOWWebSocket {
             // Tokens too short-lived to stop the asking are not chased: the next request renews instead.
             if (Date.now() - this.lastPromptedRenewalAt >= RENEWAL_LEAD_MS) {
               this.lastPromptedRenewalAt = Date.now();
-              this.renew?.();
+              void this.renew?.();
             }
           } else if (Boolean(json?.error)) {
             this.reportAuthFailure(String(json.error));

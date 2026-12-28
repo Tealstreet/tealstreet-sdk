@@ -97,6 +97,8 @@ export function createOrderRoute(
     },
     /** For a page that slept: the open socket may be dead. An order still waiting for its answer ends unknown. */
     reconnect: tunnel.reconnect,
+    /** For a new token: the tunnel asks for one only once, and there may have been none to give it then. */
+    renew: tunnel.renew,
     dispose: tunnel.dispose,
   };
 }

@@ -454,6 +454,7 @@ export function createCosignedClient({
     void renewal.ask(refusedToken).then((token) => {
       if (!token || closing || next || old || !connected || main !== from || from.generation !== generation) return;
       next = { connection: connect(token) };
+      orders.renew();
     });
   }
 

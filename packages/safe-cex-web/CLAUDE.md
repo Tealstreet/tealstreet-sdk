@@ -96,7 +96,8 @@ Usage is in [`README.md`](README.md).
   only `/info` goes direct. A tunnel out of reach fails the order `notSent` after 20 s: never add a
   fallback to direct or to the HTTP proxy. An order cut off after it was sent is `unknown` and is
   never sent again. Sign-in and renewal ask `getToken` each time, never a kept token: the tunnel
-  asks for a new one 30 s before the old one ends. Other sessions never open the tunnel.
+  asks for a new one once, 30 s before the old one ends, so `renewIfDue` tells the route (`renew`) when
+  a new one came only later. Other sessions never open the tunnel.
 - A Hyperliquid account needs `applicationId`, the wallet holding the funds. With only the API wallet
   the join succeeds and orders go out, but the balance, orders and positions never arrive.
 
