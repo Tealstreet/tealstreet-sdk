@@ -1084,3 +1084,25 @@ async fn an_unconfirmed_slice_shows_cleaned_text() {
         })
         .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_slice_shows_a_long_reason_short_with_its_code() {
+    use safe_cex_engine::error::Outcome;
+    LocalSet::new()
+        .run_until(async {
+            let _clock = ClockGuard::new();
+            let text = unconfirmed_slice_text(
+                VenueError::new(format!("{}(50001)", "busy now ".repeat(60)))
+                    .outcome(Outcome::Unknown)
+                    .venue_code("50001"),
+            )
+            .await;
+            assert!(
+                text.ends_with("busy… (50001). Check your open orders before trying again.")
+                    || text.ends_with("now… (50001). Check your open orders before trying again."),
+                "{text}"
+            );
+            assert!(text.chars().count() < 270, "{text}");
+        })
+        .await;
+}

@@ -139,13 +139,24 @@ fn unknown_outcome(mut error: SliceFailure) -> SliceFailure {
         let message = if split_action(&error.message).1.is_some() {
             error.message
         } else {
-            with_detail(TEXT, &error.message)
+            with_detail(TEXT, &bounded(&error))
         };
         // The log effect carries this text by itself, so it is cleaned here.
         SliceFailure::new(message).host_text()
     };
     error.outcome = Some(safe_cex_engine::error::Outcome::Unknown);
     error
+}
+
+/// A venue's whole sentence as one bounded detail, which never loses the exchange's code.
+fn bounded(error: &SliceFailure) -> String {
+    use safe_cex_engine::diagnostic::{clean_message, short_reason};
+    let said = clean_message(&error.message);
+    let short = short_reason(&said);
+    match error.venue_code.as_deref() {
+        Some(code) if said.contains(code) && !short.contains(code) => format!("{short} ({code})"),
+        _ => short,
+    }
 }
 
 fn has_unknown_outcome(error: &SliceFailure) -> bool {
