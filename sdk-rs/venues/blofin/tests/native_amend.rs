@@ -2251,6 +2251,6 @@ fn a_filled_entrys_stop_edit_keeps_the_price_guard() {
     assert!(failure(&h).is_none());
     assert_eq!(
         body(&h.take("amend-tpsl")),
-        serde_json::json!({"instId":"BTC-USDT","tpslId":"93","newSlTriggerPrice":"56000"})
+        serde_json::json!({"instId":"BTC-USDT","tpslId":"93","newSlTriggerPrice":"56000","newSlTriggerPriceType":"mark"})
     );
 }
