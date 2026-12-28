@@ -2389,6 +2389,8 @@ struct IoCore {
     background_writes: std::collections::HashSet<CommandId>,
     #[cfg(feature = "order-locks")]
     active_commands: std::collections::HashSet<CommandId>,
+    #[cfg(feature = "cancel-split")]
+    cancel_splits: crate::cancel_split::Splits,
     #[cfg(feature = "order-locks")]
     /// Each order read's order-lock epoch and its release (row sequence, send).
     order_read_tokens: crate::IdMap<RequestId, (u64, crate::order_read_cover::OrderReadMark)>,
@@ -2716,6 +2718,8 @@ impl Default for IoCore {
             background_writes: Default::default(),
             #[cfg(feature = "order-locks")]
             active_commands: Default::default(),
+            #[cfg(feature = "cancel-split")]
+            cancel_splits: Default::default(),
             #[cfg(feature = "order-locks")]
             order_read_tokens: Default::default(),
             #[cfg(feature = "order-locks")]
@@ -4474,6 +4478,18 @@ impl crate::engine::CoreCx<'_> {
         command: CommandId,
         result: Result<String, VenueError>,
     ) {
+        #[cfg(feature = "cancel-split")]
+        let result = match self.io.core.cancel_splits.proven(command, result) {
+            crate::cancel_split::Proven::Whole(result) => result,
+            crate::cancel_split::Proven::Part(crate::cancel_split::Terminal::Held) => return,
+            crate::cancel_split::Proven::Part(crate::cancel_split::Terminal::Ends(result)) => {
+                // Kept while the part waited for its proof.
+                self.io.finish_command_wait(command);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.io.core.request_contexts.clear_authority(command);
+                result
+            }
+        };
         let unknown =
             matches!(&result, Err(error) if error.outcome == Some(crate::Outcome::Unknown));
         self.io.core.actions.push(Action::Notice(match result {
@@ -4664,6 +4680,47 @@ impl crate::engine::CoreCx<'_> {
         }
     }
 
+    /// The terminal the caller gets for `command`; `None` when it was one part of a split
+    /// cancel, whose next part keeps the command, its wait and its send authority.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_part_ended(
+        &mut self,
+        command: CommandId,
+        result: Result<String, VenueError>,
+    ) -> Option<Result<String, VenueError>> {
+        match self.io.core.cancel_splits.terminal(command, result) {
+            crate::cancel_split::Terminal::Ends(result) => Some(result),
+            crate::cancel_split::Terminal::Held => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.io.core.request_contexts.unbind_authority(command);
+                None
+            }
+        }
+    }
+
+    /// Whether this part of a split cancel found an order gone: the part then ends with
+    /// that order's proof in `publish_gone_cancel`, and the next one waits for it.
+    #[cfg(all(feature = "cancel-split", feature = "gone-orders"))]
+    fn cancel_part_proves(
+        &mut self,
+        command: CommandId,
+        result: &Result<String, VenueError>,
+    ) -> bool {
+        let core = &mut *self.io.core;
+        if result.is_err() || !core.gone_orders.found(command) || !core.cancel_splits.prove(command)
+        {
+            return false;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        core.request_contexts.unbind_authority(command);
+        true
+    }
+
+    #[cfg(all(feature = "cancel-split", not(feature = "gone-orders")))]
+    fn cancel_part_proves(&mut self, _: CommandId, _: &Result<String, VenueError>) -> bool {
+        false
+    }
+
     // One non-generic seal/retire/publish path, including success conversion.
     #[inline(never)]
     fn finish_command(
@@ -4718,6 +4775,7 @@ impl crate::engine::CoreCx<'_> {
         seal: request_context_registry::Seal,
     ) -> Result<(), crate::request_context::Error> {
         let mut write_sealed = false;
+        let sealed_failure = matches!(seal, request_context_registry::Seal::Failure(..));
         let mut reports = Vec::new();
         let mut result = match seal {
             request_context_registry::Seal::Stale => {
@@ -4742,13 +4800,27 @@ impl crate::engine::CoreCx<'_> {
                     };
                     reports.push(message);
                 }
-                let mut error = error;
-                if let Some(present) = self.io.core.write_failure_text {
-                    error.message = present(&error);
-                }
                 Err(error)
             }
         };
+        // The caller hears only the last part of a split cancel (TEAL-1306).
+        #[cfg(feature = "cancel-split")]
+        let held = if self.cancel_part_proves(command, &result) {
+            true
+        } else if let Some(joined) = self.cancel_part_ended(command, result.clone()) {
+            result = joined;
+            false
+        } else {
+            true
+        };
+        #[cfg(not(feature = "cancel-split"))]
+        let held = false;
+        if sealed_failure
+            && let Err(error) = &mut result
+            && let Some(present) = self.io.core.write_failure_text
+        {
+            error.message = present(error);
+        }
         // Presentation sees the final journal outcome, including engine-owned
         // failures; it cannot change evidence, partial IDs or reconciliation.
         if let Err(error) = &mut result
@@ -4796,7 +4868,9 @@ impl crate::engine::CoreCx<'_> {
             let wait = self.io.core.command_waits.stamp(command);
             wait.map_or(bound, |(_, at)| at.min(bound))
         };
-        self.io.finish_command_wait(command);
+        if !held {
+            self.io.finish_command_wait(command);
+        }
         self.io.retire_http_command(command);
         if !self.io.core.request_contexts.finish(command) {
             self.io.core.http_owner_poison = true;
@@ -4930,7 +5004,9 @@ impl crate::engine::CoreCx<'_> {
             }
             _ => None,
         };
-        self.io.core.actions.push(Action::Notice(notice));
+        if !held {
+            self.io.core.actions.push(Action::Notice(notice));
+        }
         if let Some(event) = event {
             push_event(
                 &mut self.io.core.actions,
@@ -5625,6 +5701,21 @@ pub trait Venue {
     /// a dropped one held the order lock, blocking cancel-all until restart (#3850).
     fn answers_cancel_with_symbols(&self) -> bool {
         self.capabilities().cancel_with_symbols
+    }
+    /// The engine gives this venue a cancel of several orders in parts, so a refusal about
+    /// one order never keeps another from its cancel (TEAL-1306). Only for a venue that
+    /// refuses with `NotSent` before anything went out.
+    #[cfg(feature = "cancel-split")]
+    fn splits_cancels() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    /// Which cancels may share one part. The default sends each order on its own.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_group(&self, _order: &crate::model::Order) -> crate::cancel_split::CancelGroup {
+        crate::cancel_split::CancelGroup::ALONE
     }
     /// `guard_order_mutations` for one command, for a venue that serializes only
     /// the mutations whose own steps (such as a cancel-then-replace) must not overlap.
@@ -6550,6 +6641,10 @@ impl<V: Venue> Engine<V> {
                 return Err(error);
             }
         };
+        self.ingest.frame_written_at = self.source_clock_offset.and_then(|offset| {
+            let stamp = f64::from_le_bytes(frame[8..16].try_into().expect("parsed header"));
+            stamp.is_finite().then_some(stamp - offset)
+        });
         let expired = self.io.core.setting_holds.expire(now);
         let kept = self.io.core.setting_holds.keep(&self.store);
         let applied =
@@ -7581,6 +7676,59 @@ impl<V: Venue> Engine<V> {
         );
     }
 
+    #[cfg(not(feature = "cancel-split"))]
+    fn cancel_split_waits(&self, _: CommandId) -> bool {
+        false
+    }
+
+    #[cfg(feature = "cancel-split")]
+    fn cancel_split_waits(&self, command: CommandId) -> bool {
+        self.io.core.cancel_splits.waits(command)
+    }
+
+    /// Gives a venue the next part of a split cancel: the same command, with the caller
+    /// wait it arrived with. False when none is due.
+    #[cfg(feature = "cancel-split")]
+    fn send_next_cancel_part(&mut self) -> bool {
+        let now = self.io.core.dispatch_now;
+        let Some(command) = self.io.core.cancel_splits.next(&self.store) else {
+            return false;
+        };
+        let id = command.completion_id();
+        // Its host took the command's send authority back between two parts (TEAL-872).
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(id) = id
+            && self.io.core.cancel_splits.fenced(id)
+            && self
+                .io
+                .core
+                .request_contexts
+                .command_authority(id)
+                .is_none()
+        {
+            Cx {
+                now,
+                store: &mut self.store,
+                io: &mut self.io,
+            }
+            .refuse_before_entry(id, crate::cancel_split::withdrawn());
+            self.io.core.cancel_splits.dispatched();
+            return true;
+        }
+        let carried = id.map(|id| {
+            let wait = self.io.core.command_waits.stamp(id);
+            (id, wait.map(|(receipt, _)| receipt))
+        });
+        let outer = self.io.core.command_waits.carry(carried);
+        let was_releasing = std::mem::replace(&mut self.releasing, true);
+        self.handle_received(now, Event::Command(command));
+        self.releasing = was_releasing;
+        self.io.core.command_waits.carry(outer);
+        self.io.core.cancel_splits.dispatched();
+        self.settle_store();
+        true
+    }
+
     fn handle_event_scoped(&mut self, now: f64, mut event: Event<'_>, _physical_timeout: bool) {
         self.store.set_clock(now);
         // A new event cannot borrow an in-flight managed command's generation.
@@ -7589,7 +7737,8 @@ impl<V: Venue> Engine<V> {
         if let Event::Command(command) = &event
             && let Some(id) = command.completion_id()
             && (self.io.core.request_contexts.command_live(id, now)
-                || self.io.core.request_contexts.holds_bound_authority(id))
+                || self.io.core.request_contexts.holds_bound_authority(id)
+                || self.cancel_split_waits(id))
         {
             self.duplicate_command();
             return;
@@ -8113,6 +8262,23 @@ impl<V: Venue> Engine<V> {
                         command,
                         ids: vec![order.id],
                     }
+                } else {
+                    command
+                };
+                #[cfg(feature = "cancel-split")]
+                let command = if V::splits_cancels() {
+                    let venue = &self.venue;
+                    let group = |order: &crate::model::Order| venue.cancel_group(order);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let fenced = command.completion_id().is_some_and(|id| {
+                        let contexts = &cx.io.core.request_contexts;
+                        contexts.command_authority(id).is_some()
+                    });
+                    #[cfg(target_arch = "wasm32")]
+                    let fenced = false;
+                    let splits = &mut cx.io.core.cancel_splits;
+                    let first = splits.begin(&command, cx.store, fenced, group);
+                    first.unwrap_or(command)
                 } else {
                     command
                 };
@@ -9761,6 +9927,15 @@ impl<V: Venue> Engine<V> {
 
     /// Actions produced since the previous drain, in order.
     pub fn drain_actions(&mut self) -> std::vec::Drain<'_, Action> {
+        self.settle_actions();
+        #[cfg(feature = "cancel-split")]
+        while V::splits_cancels() && self.send_next_cancel_part() {
+            self.settle_actions();
+        }
+        self.io.core.actions.drain(..)
+    }
+
+    fn settle_actions(&mut self) {
         self.assert_live();
         // No clock here: the last observed engine time, never a wall clock.
         self.expire_read_roots(self.io.core.dispatch_now);
@@ -9835,7 +10010,6 @@ impl<V: Venue> Engine<V> {
                 }
             }
         }
-        self.io.core.actions.drain(..)
     }
 
     /// Publish each journal-only Unknown its venue did not report, exactly once.
@@ -9852,6 +10026,10 @@ impl<V: Venue> Engine<V> {
     }
 
     pub fn has_actions(&self) -> bool {
+        #[cfg(feature = "cancel-split")]
+        if self.io.core.cancel_splits.ready() {
+            return true;
+        }
         !self.io.core.actions.is_empty()
             || !self.io.core.signing_admission.is_empty()
             || self.has_socket_work()

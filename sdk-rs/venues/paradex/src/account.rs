@@ -1855,9 +1855,8 @@ impl Account {
                         }
                     }
                     cx.store.set_positions(snapshot);
-                    cx.store.reconcile_positions(
-                        coverage.rejected() == 0 && !held && unlisted.is_empty(),
-                    );
+                    cx.store
+                        .reconcile_positions_except(coverage.rejected() == 0 && !held, &unlisted);
                     self.update_upnl(cx);
                     if coverage.rejected() != 0 {
                         let error = VenueError::new("Paradex positions: a row could not be mapped");
@@ -2266,7 +2265,10 @@ impl Account {
         let refused = !row.cancel_reason.is_empty() && row.cancel_reason != "USER_CANCELED";
         // Paradex answers a placement `NEW` and decides afterwards, so the first other row is the
         // decision. Reported before the guards below: a REST read may already hold this version.
+        let protective = matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit);
         if row.status != "NEW"
+            // Part of it filling doesn't make a stop that Paradex then closed one that protects.
+            && !(refused && protective)
             && (order.filled > 0.
                 || order.status != OrderStatus::Canceled
                 || row.cancel_reason == "USER_CANCELED")
@@ -2300,18 +2302,18 @@ impl Account {
         // https://docs.paradex.trade/api/prod/orders/new
         // INVALID_TPSL_TRIGGER_PRICE: accepted, then closed at once; the caller holds a success.
         if refused {
+            let name = match order.kind {
+                OrderType::TakeProfit => "take profit",
+                OrderType::StopLoss => "stop loss",
+                _ => "order",
+            };
             let message = if row.cancel_reason == "INVALID_TPSL_TRIGGER_PRICE" {
-                let name = if order.kind == OrderType::TakeProfit {
-                    "take profit"
-                } else {
-                    "stop loss"
-                };
                 format!(
                     "Paradex didn’t place your {} {name} at {}: that price is already past the market. Check the trigger price before trying again.",
                     row.market, row.trigger_price
                 )
             } else {
-                format!("Paradex order rejected: {}", row.cancel_reason)
+                format!("Paradex {name} rejected: {}", row.cancel_reason)
             };
             let error = if row.cancel_reason == "POST_ONLY_WOULD_CROSS" {
                 VenueError::post_only_refused(message, row.cancel_reason.as_str())

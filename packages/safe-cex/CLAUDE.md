@@ -887,6 +887,10 @@ read committed; the read runs even with no rows in the store, and at least
 `NUKE_READ_SETTLE_MS` after a close round. A nonempty `open` closes again, within the
 rounds, then reports did not leave flat. A failed, timed-out, malformed or old array
 read sends no close and reports not confirmed flat, as do skipped symbols.
+Elsewhere flat needs `loaded.positionsComplete` without `positionsStale`: the engine keeps the first through a
+private-stream gap. The nuke still closes what an out-of-date list shows, then reports not confirmed (TEAL-1180).
+Where the market takes no reduce-only market order (`reduceOnlyMarket` false, such as Coinbase US futures) that close is a
+plain order an old size could turn into an opening one, so it waits for the read (10 s at most) and is not sent when it fails.
 `nuke` and `nukeOrders` first cancel every traded symbol (known orders, open
 positions, attempted placements on either engine), or the venue-wide cancel on a
 `native` venue; a failed cancel is reported and does not block the close. Where a
@@ -1665,6 +1669,11 @@ undecided order is always named in `partialOrderIds` and never leaves the outcom
 The send itself first waits up to 3 s for the order stream to connect (`orders.stream_live`). MEXC
 and BloFin show a refused order as open first, so an unfilled order must stay open for the venue's
 hold time before it counts.
+On Paradex a Local or Cosigned page always waits, using the decisions its worker or exchange server
+relays (`confirmsOnPage`). `RefusalNotices` drops the source's own error for a refusal the placement
+already reports, so it is told once; that error is a separate message, so it is expected for up to 1 s
+after the placement ends. Other orders' refusals are still shown. TWAP, chase and
+DELEGATED placements on Paradex wait in Rust, by the same rules (`sdk-rs/algos/runtime/src/decisions.rs`).
 Venue side: `sdk-rs/README.md`, "Orders decided after the placement answer".
 
 ## Automatic retries are for reads only
@@ -2171,6 +2180,7 @@ really dropped.
 `cause_code: ORDER_FENCED`** (engine `ErrorCause::OrderFenced`, TEAL-929). It is
 always `notSent`, and the same order may be sent again once orders are re-read.
 Match the code, not the message. Only break-even's replacement stop retries on it.
+A plain cancel that finds its order already gone never fences; it only asks for the read (TEAL-1279).
 A blocked placement emits no exchange `error`: its caller gets the rejection and reports it.
 
 **An edit or cancel of an order the venue says is already filled or cancelled carries
@@ -2833,7 +2843,7 @@ number.
   earlier than it looks.** `createStoreWorker` returns the exchange-server port
   _before_ it reaches `applyWorkerConfig`, so the setter is never called on that
   path at all — this is not a question of which ops the server forwards.
-  Independently, `ExchangeServerWorker`'s `INIT_FIELDS` omits `extra`, so the
+  Independently, `ExchangeServerWorker`'s `INIT_FIELDS` sends only the HyroTrader demo mark from `extra`, so the
   hosted server already ticks on raw metadata regardless. If rate limits show up
   in hosted mode the lever has to be built server-side; do not assume this one
   covers it.

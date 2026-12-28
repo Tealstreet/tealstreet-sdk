@@ -82,7 +82,7 @@ describe.each([
   it('is still refused where its stop would trigger at once', () => {
     for (const offset of [0, -10]) {
       const market = add(bookOf(first), 0.01, at(offset), { marketFilled: true });
-      expect(market).toMatchObject({ send: false, decision: { reason: 'needsAttachedStop' } });
+      expect(market).toMatchObject({ send: false, decision: { reason: 'ownStopWrongSide' } });
     }
     // a limit's stop at its own limit, or between the limit and the market
     for (const offset of [100, 50]) expect(add(bookOf(first), 0.01, at(offset)).send).toBe(false);

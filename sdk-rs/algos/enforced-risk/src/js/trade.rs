@@ -17,6 +17,9 @@ struct TradeSpec {
     /// `market.limits.amount.min`, in the venue's published units.
     #[serde(default)]
     minimum_amount: Option<f64>,
+    /// `market.limits.amount.max`; absent or 0 when unpublished.
+    #[serde(default)]
+    maximum_amount: Option<f64>,
     /// `reduceOnlyMarket(market)`.
     #[serde(default)]
     reduce_only_market: bool,
@@ -77,6 +80,7 @@ pub fn trade_of(spec: &Wire, rows: Option<(&[Position], &[Rc<Order>])>) -> Res<T
     let native = spec.native_remaining;
     Ok(TradeRead {
         minimum_amount: spec.minimum_amount.unwrap_or(0.0),
+        maximum_amount: spec.maximum_amount.unwrap_or(0.0),
         reduce_only_market: spec.reduce_only_market,
         balance_in_quote: spec.balance_in_quote,
         adjusted_balance: spec.adjusted_balance.unwrap_or(f64::NAN),
@@ -115,6 +119,7 @@ pub fn spec_of(trade: &TradeRead) -> Wire {
     let mut spec = obj([
         ("market", Wire::of(&trade.market)),
         ("minimumAmount", Wire::Num(trade.minimum_amount)),
+        ("maximumAmount", Wire::Num(trade.maximum_amount)),
         ("reduceOnlyMarket", Wire::Bool(trade.reduce_only_market)),
         ("balanceInQuote", Wire::Bool(trade.balance_in_quote)),
         ("adjustedBalance", Wire::Num(trade.adjusted_balance)),

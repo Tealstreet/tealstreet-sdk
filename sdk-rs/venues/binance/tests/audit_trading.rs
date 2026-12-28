@@ -1303,3 +1303,38 @@ fn a_tiny_or_negative_stop_is_refused_and_never_covers_the_position() {
         assert!(whole.url.contains("closePosition=true"), "{}", whole.url);
     }
 }
+
+/// PM is never cancelled first: Binance refuses the second whole-position stop and keeps the old one.
+#[test]
+fn a_pm_second_whole_stop_names_the_one_still_in_force() {
+    let variant = Variant::PortfolioMargin;
+    let mut h = ready_orders(variant, Some(true));
+    let mut order: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_value(
+        serde_json::json!({"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.0,"price":95.0}),
+    )
+    .unwrap();
+    order.kind = safe_cex_engine::model::OrderType::StopLoss;
+    order.side = safe_cex_engine::model::OrderSide::Sell;
+    order.close = Some(true);
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 12,
+        orders: vec![order],
+    }));
+    let placed = h.take("/papi/v1/um/algo/order");
+    assert_eq!(placed.method, Method::Post);
+    h.reply(
+        placed.id,
+        400,
+        "",
+        r#"{"code":-4130,"msg":"An open stop or take profit order with GTE and closePosition in the direction is existing."}"#,
+    );
+    let [(12, error)] = h.failures.as_slice() else {
+        panic!("{:?}", h.failures);
+    };
+    assert_eq!(
+        error.message,
+        "Your old BTCUSDT stop at 90 is still there: Binance allows one stop for the whole position. Move the old one, or cancel it first."
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("-4130"));
+}

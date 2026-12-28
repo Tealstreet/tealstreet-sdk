@@ -2004,3 +2004,40 @@ fn each_refused_order_is_reported_once_and_post_only_keeps_its_typed_reason() {
         ]
     );
 }
+
+#[test]
+fn a_refused_stop_is_named_and_one_closed_after_a_partial_fill_is_never_reported_accepted() {
+    use safe_cex_engine::log::code::ORDER_REJECTED;
+    for (kind, name) in [
+        ("STOP_LOSS_MARKET", "stop loss"),
+        ("TAKE_PROFIT_MARKET", "take profit"),
+    ] {
+        for remaining in ["2", "1"] {
+            let (mut h, socket) = loaded();
+            authenticate(&mut h, socket);
+            h.now += 5_000.;
+            h.actions.clear();
+            let row = ORDER
+                .replace("\"type\":\"LIMIT\"", &format!("\"type\":\"{kind}\""))
+                .replace("\"status\":\"OPEN\"", "\"status\":\"CLOSED\"")
+                .replace(
+                    "\"remaining_size\":\"2\"",
+                    &format!("\"remaining_size\":\"{remaining}\""),
+                )
+                .replace(
+                    "\"instruction\":\"GTC\"",
+                    "\"instruction\":\"GTC\",\"flags\":[\"REDUCE_ONLY\"],\"trigger_price\":\"90\",\"cancel_reason\":\"REDUCE_ONLY_WILL_INCREASE\"",
+                )
+                .replace("1700000000000", "1700000005000");
+            order_update(&mut h, socket, &row);
+            let decisions = order_decisions(&h);
+            assert_eq!(decisions.len(), 1, "{kind} {remaining}: {decisions:?}");
+            assert_eq!(decisions[0].0, ORDER_REJECTED);
+            let has_fill = decisions[0].1.iter().any(|(field, _)| *field == "filled");
+            assert_eq!(has_fill, remaining == "1");
+            let expected = format!("Paradex {name} rejected: REDUCE_ONLY_WILL_INCREASE");
+            assert!(h.actions.iter().any(|a| matches!(a,
+                Action::Notice(safe_cex_engine::Notice::Event(event)) if event.message == expected)));
+        }
+    }
+}

@@ -5,12 +5,13 @@ use safe_cex_engine::backoff::Backoff;
 use safe_cex_engine::coverage::{RowRepeat, RowReports, SnapshotBuilder};
 use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::execution::{Arithmetic, Cursor};
+use safe_cex_engine::fresh_positions::rate_limited;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
 use safe_cex_engine::socket::{Config, Supervisor, Tick};
 use safe_cex_engine::url::encode;
-use safe_cex_engine::{Cx, Fill, Method, Response, SocketChannel, SocketId, TimerId};
+use safe_cex_engine::{Cx, Fill, Method, Response, SocketChannel, SocketId, TimerId, VenueError};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -987,9 +988,13 @@ impl Coinbase {
             } else if let Some(req) = detail {
                 self.private_failed(cx, req, &e)
             } else {
+                let error = VenueError::new(e.as_str());
                 cx.notice(Level::Warn, code::REQUEST_FAILED, e);
                 if let Some(slot) = slot {
                     self.account.inflight[slot] = false;
+                }
+                if slot == Some(2) {
+                    self.positions_unreadable(cx, &error);
                 }
             }
         }
@@ -1172,15 +1177,7 @@ impl Coinbase {
             if kind == ProductKind::Spot {
                 cx.store.set_no_positions();
             } else {
-                self.account.inflight[2] = true;
-                self.account_read(
-                    cx,
-                    Request::Positions {
-                        rows: SnapshotBuilder::default(),
-                        invalid: false,
-                        read_revision: self.account.revision,
-                    },
-                )
+                self.advanced_read_positions(cx);
             }
         }
         if orders {
@@ -1228,6 +1225,27 @@ impl Coinbase {
                 })),
             )
         }
+    }
+    pub(crate) fn advanced_read_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.inflight[2] {
+            return;
+        }
+        let paused = self.account.backoff_until - cx.now;
+        if paused > 0.0 {
+            let error = rate_limited("Coinbase paused account reads", paused);
+            self.positions_unreadable(cx, &error);
+            return;
+        }
+        self.account.inflight[2] = true;
+        self.reads.issue();
+        self.account_read(
+            cx,
+            Request::Positions {
+                rows: SnapshotBuilder::default(),
+                invalid: false,
+                read_revision: self.account.revision,
+            },
+        )
     }
     pub(crate) fn private_placement_started(&mut self, client_id: &str) -> Result<(), String> {
         if self.account.pending_clients.len() >= 1000 {
@@ -1358,7 +1376,10 @@ impl Coinbase {
                             let level = if stored { Level::Warn } else { Level::Error };
                             let key = format!("position:{}", symbol.as_deref().unwrap_or(""));
                             self.account.skip_logged.report(cx, key, level, message);
-                            rows.reject(symbol);
+                            let missing = symbol
+                                .clone()
+                                .filter(|symbol| cx.store.market(symbol).is_none());
+                            rows.reject_in(symbol, missing.as_deref().unwrap_or_default());
                             return Ok(());
                         }
                     };
@@ -1966,6 +1987,12 @@ impl Coinbase {
                     if !meta.positions.is_empty() {
                         return Err("Coinbase unstreamed positions".into());
                     }
+                    // An account change while the read was out may postdate its rows: drop them.
+                    if read_revision != self.account.revision {
+                        cx.store.invalidate_positions();
+                        self.positions_overtaken(cx);
+                        return Ok(());
+                    }
                     // A flat placeholder may only stand where the snapshot's silence is proof.
                     let mut flat = vec![];
                     for m in cx.store.markets() {
@@ -1996,9 +2023,9 @@ impl Coinbase {
                         builder.rejected() == 0,
                         builder.rows().iter().map(|p| p.symbol.as_str()),
                     );
-                    // An account change while the read was out may postdate its rows.
-                    let complete =
-                        builder.rejected() == 0 && read_revision == self.account.revision;
+                    // Symbols on no listed market; "" is any other row that did not map.
+                    let missing = builder.unproven().to_vec();
+                    let unmapped = missing.iter().any(String::is_empty);
                     let mut rows =
                         builder.commit(cx.store.positions().iter().cloned(), |p| p.symbol.clone());
                     rows.extend(flat);
@@ -2008,8 +2035,13 @@ impl Coinbase {
                             s.margin_type = Some(MarginType::Cross)
                         });
                     }
+                    let kept_old = rows.iter().any(|p| missing.contains(&p.symbol));
                     cx.store.set_positions(rows);
-                    cx.store.reconcile_positions(complete);
+                    // Reconciling ends "out of date", so never while an old row stands in for one
+                    // this read could not map: a close would be sized from it (TEAL-1180).
+                    if !unmapped && !kept_old {
+                        cx.store.reconcile_positions_except(true, &missing);
+                    }
                     self.account.position_read_revision = Some(read_revision);
                     self.account.position_generation =
                         self.account.position_generation.wrapping_add(1);
@@ -2019,6 +2051,10 @@ impl Coinbase {
                         b.upnl = committed_upnl(cx.store);
                         cx.store.set_balance(b);
                     }
+                    if unmapped {
+                        return Err("Coinbase positions: a row could not be mapped".into());
+                    }
+                    self.positions_landed(cx, Ok(missing));
                 }
                 Request::Orders(mut s) => {
                     if s.invalid {
@@ -2086,9 +2122,13 @@ impl Coinbase {
                 cx.notice(Level::Warn, code::REQUEST_FAILED, e);
                 self.fail_details(cx, &id, socket);
             } else {
+                let error = VenueError::new(e.as_str());
                 cx.notice(Level::Warn, code::REQUEST_FAILED, e);
                 if let Some(slot) = slot {
                     self.account.inflight[slot] = false;
+                }
+                if slot == Some(2) {
+                    self.positions_landed(cx, Err(error));
                 }
             }
         }
@@ -2204,6 +2244,13 @@ impl Coinbase {
                 // A failed read cannot keep proving absence.
                 cx.store.invalidate_positions();
                 self.account.inflight[2] = false;
+                let paused = self.account.backoff_until - cx.now;
+                let error = if paused > 0.0 {
+                    rate_limited(error, paused)
+                } else {
+                    VenueError::new(error)
+                };
+                self.positions_landed(cx, Err(error));
             }
             Request::Orders(_) => self.account.inflight[3] = false,
             Request::OrderDetails { id, socket } => self.fail_details(cx, &id, socket),
