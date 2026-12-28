@@ -321,14 +321,13 @@ fn cleaning_twice_is_cleaning_once() {
 }
 
 #[test]
-fn a_reason_after_the_key_keeps_its_first_word_and_a_key_there_does_not() {
+fn a_reason_stays_readable_after_cleaning() {
     use safe_cex_engine::diagnostic::{clean_kept, clean_message, scrub, scrub_text};
     for reason in [
         "expired",
-        "invalid signature (10003). Check your key",
-        "IP-address isn’t allowed",
-        "10003 invalid",
-        "签名错误，请检查您的配置信息是否正确无误谢谢",
+        "Invalid signature (10003). Check your key",
+        "IP isn’t allowed",
+        "expired. Check your key",
     ] {
         let text = format!("BingX refused the API key: {reason}");
         for clean in [clean_message, clean_kept, scrub_text, scrub] {
@@ -340,6 +339,9 @@ fn a_reason_after_the_key_keeps_its_first_word_and_a_key_there_does_not() {
         "madeupmadeupmadeup",
         "123456789012345678",
         "madeup1",
+        "123456",
+        "madeup",
+        "expired-madeup",
         "\"madeup\"",
     ] {
         let text = format!("BingX refused the API key: {value} is not valid");

@@ -156,12 +156,37 @@ fn blank_len(text: &str) -> usize {
         .unwrap_or(text.len())
 }
 
-/// The word after a sentence's "key:" that is no credential: short, and never letters and digits mixed.
-fn plain_word(word: &str) -> bool {
-    let ascii = || word.chars().filter(char::is_ascii_alphanumeric);
-    !word.starts_with(['{', '['])
-        && ascii().count() < 16
-        && !(ascii().any(|c| c.is_ascii_digit()) && ascii().any(|c| c.is_ascii_alphabetic()))
+/// Words that start a reason after a sentence's "key:". Any other word there is a value.
+const REASON_WORDS: &[&str] = &[
+    "access",
+    "account",
+    "deleted",
+    "disabled",
+    "does",
+    "expired",
+    "inactive",
+    "incorrect",
+    "insufficient",
+    "invalid",
+    "ip",
+    "is",
+    "missing",
+    "no",
+    "not",
+    "permission",
+    "revoked",
+    "this",
+    "unauthorized",
+    "unknown",
+    "wrong",
+    "your",
+];
+
+fn reason_word(text: &str) -> bool {
+    let word = text[..value_len(text)].trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
+    REASON_WORDS
+        .iter()
+        .any(|known| word.eq_ignore_ascii_case(known))
 }
 
 /// A credential named by its key (`api_key = …`, `"secret": "…"`,
@@ -211,7 +236,7 @@ fn redact_named(text: &str) -> String {
             && quoted.is_none()
             && rest[..gap].starts_with(':')
             && gap > 1
-            && plain_word(&after[..scheme_len])
+            && reason_word(after)
         {
             continue;
         }
