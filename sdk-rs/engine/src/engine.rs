@@ -4196,6 +4196,7 @@ impl<P> Cx<'_, P> {
     pub fn orders_stream_resumed(&mut self) {
         self.io.core.sockets.orders_stale = true;
         self.io.core.sockets.positions_stale |= self.store.loaded().positions_stale;
+        self.store.renew_currency_balances_gap(self.now);
     }
 
     /// A working order the venue reported but the SDK cannot read: the account's order list
@@ -7083,6 +7084,8 @@ impl<V: Venue> Engine<V> {
         // Frame-fed, the source's STATUS says it, whatever this engine's own sockets do.
         if std::mem::take(&mut self.io.core.sockets.positions_stale) && !self.io.core.frame_fed {
             self.store.mark_positions_stale(self.io.core.dispatch_now);
+            self.store
+                .mark_currency_balances_stale(self.io.core.dispatch_now);
         }
     }
 

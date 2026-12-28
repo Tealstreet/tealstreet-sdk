@@ -1880,9 +1880,13 @@ impl Coinbase {
                         coins.rejected() == 0,
                         coins.rows().iter().map(|c| c.currency.as_str()),
                     );
+                    let whole = coins.rejected() == 0;
                     let current = cx.store.currency_balances().unwrap_or_default().to_vec();
                     cx.store
                         .set_currency_balances(coins.commit(current, |c| c.currency.clone()));
+                    if whole {
+                        cx.store.currency_balances_read();
+                    }
                     if let Some(cash) = cash {
                         cx.store.set_balance(cash);
                     }

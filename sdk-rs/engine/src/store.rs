@@ -198,6 +198,9 @@ pub struct Store {
     positions_gap: Option<PositionsGap>,
     /// `set_no_positions`: a gap hides nothing.
     no_positions: bool,
+    /// When the private stream last closed or reopened, until a whole read of the currency
+    /// balances asked for since lands (`currency_balances_read`).
+    currencies_gap: Option<f64>,
     balance: Balance,
     request_stats: [u32; 5],
     public_message_stats: Option<PublicMessageStats>,
@@ -1467,6 +1470,7 @@ impl Store {
         self.loaded.positions_complete = false;
         self.loaded.positions_stale = false;
         self.positions_gap = None;
+        self.currencies_gap = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.positions_asked.proven = None;
@@ -1647,6 +1651,42 @@ impl Store {
             listed: Vec::new(),
         });
         self.set_loaded(|loaded| loaded.positions_stale = loaded.positions);
+    }
+
+    /// The private stream has a gap: the currency balances may miss changes until read again.
+    pub(crate) fn mark_currency_balances_stale(&mut self, now: f64) {
+        self.currencies_gap = Some(now);
+    }
+
+    /// The stream is only delivering again from now: a gap still open lasts until then.
+    pub(crate) fn renew_currency_balances_gap(&mut self, now: f64) {
+        if self.currencies_gap.is_some() {
+            self.currencies_gap = Some(now);
+        }
+    }
+
+    /// The response being handled listed every currency the account holds, with no row it could
+    /// not read. Only one asked for after the gap ends it; a revaluation never does.
+    pub fn currency_balances_read(&mut self) {
+        let sent = self.positions_asked.landing;
+        if self
+            .currencies_gap
+            .is_some_and(|gap| sent.is_some_and(|sent| sent >= gap))
+        {
+            self.currencies_gap = None;
+        }
+    }
+
+    /// A streamed frame listed every currency the account holds. The stream delivers only once
+    /// reopened, so the frame is newer than the gap.
+    pub fn currency_balances_streamed(&mut self) {
+        self.currencies_gap = None;
+    }
+
+    /// Whether `currency_balances` holds what the account holds now: loaded, and read whole since
+    /// the private stream's last gap. A venue that never reports such a read stays out of date.
+    pub fn currency_balances_current(&self) -> bool {
+        self.loaded.balance && self.currencies_gap.is_none()
     }
 
     /// A private spot account holds no positions: its empty table is complete, and no gap makes it
@@ -5125,6 +5165,42 @@ mod tests {
         assert!(store.positions_complete() && !store.loaded().positions_stale);
         store.mark_positions_stale(10.);
         assert!(!store.loaded().positions_stale);
+    }
+
+    /// TEAL-566: a sale over a size cap counts only coins read since the gap.
+    #[test]
+    fn currency_balances_are_current_only_once_read_whole_after_the_gap() {
+        let mut store = Store::default();
+        assert!(!store.currency_balances_current(), "nothing read yet");
+        store.set_balance(Balance::default());
+        assert!(store.currency_balances_current());
+        let read = |store: &mut Store, sent: Option<f64>| {
+            store.note_read_landing(sent);
+            store.currency_balances_read();
+            store.note_read_landing(None);
+            store.currency_balances_current()
+        };
+        // An account without positions, as a spot one is, has the gap all the same.
+        store.set_no_positions();
+        store.mark_currency_balances_stale(10.);
+        store.set_currency_balances(Vec::new());
+        assert!(!store.currency_balances_current(), "rows prove nothing");
+        assert!(!read(&mut store, None), "a stream lists only what changed");
+        assert!(!read(&mut store, Some(9.)), "asked before the gap");
+        assert!(read(&mut store, Some(10.)));
+        store.mark_currency_balances_stale(11.);
+        store.currency_balances_streamed();
+        // The reopened stream moves the gap on, and only one still open.
+        store.renew_currency_balances_gap(12.);
+        assert!(store.currency_balances_current());
+        store.mark_currency_balances_stale(20.);
+        store.renew_currency_balances_gap(25.);
+        assert!(!read(&mut store, Some(24.)));
+        assert!(read(&mut store, Some(26.)));
+        store.mark_currency_balances_stale(30.);
+        store.reset_account();
+        store.set_balance(Balance::default());
+        assert!(store.currency_balances_current());
     }
 
     #[test]

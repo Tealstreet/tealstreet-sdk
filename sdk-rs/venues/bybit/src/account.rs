@@ -3951,6 +3951,11 @@ impl BybitLinear {
                             self.account.coins = Some(coins);
                             self.account.spot_coins = spot;
                             self.commit_balance(cx);
+                            if self.account.spot_coins.is_some()
+                                && self.category == self.primary_category
+                            {
+                                cx.store.currency_balances_read();
+                            }
                         }
                     }
                     Err(message) => {

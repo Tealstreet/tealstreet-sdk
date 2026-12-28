@@ -1236,6 +1236,7 @@ impl Okx {
                     spot.in_flight = false;
                     spot.replace(rows);
                     spot.publish(cx.store);
+                    cx.store.currency_balances_read();
                     if !cx.store.loaded().positions {
                         cx.store.set_no_positions();
                     }
