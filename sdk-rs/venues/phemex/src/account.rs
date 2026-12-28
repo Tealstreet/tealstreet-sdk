@@ -180,7 +180,9 @@ const AMEND_CONFIRM_MS: f64 = 2_000.;
 const AMEND_UNPROVEN_READS: u32 = 4;
 /// How long an accepted amend may stay unproven, across failed and outrun reads or
 /// frame-fed silence, before it is reported unconfirmed and its wait retires.
-const AMEND_DEADLINE_MS: f64 = 30_000.;
+pub(crate) const AMEND_DEADLINE_MS: f64 = 30_000.;
+/// An open-order read with the rows it listed for amended orders.
+pub(crate) type AmendRead<'a> = (&'a OrdersRead, &'a HashMap<String, (Order, u64)>);
 /// Reads with rows this engine cannot map before giving up on a symbol.
 const INCOMPLETE_READS: u32 = 3;
 const RESTING_ROWS_READ_MS: f64 = 60_000.;
@@ -1683,6 +1685,14 @@ impl PhemexPerpetuals {
         let mut unreadable = Vec::<(String, String)>::new();
         let mut covered_versions = HashMap::<&str, bool>::new();
         for (index, row) in orders.iter().flatten().enumerate() {
+            // A refused replace leaves its order resting: alone, it cannot cover it.
+            if snapshot
+                && row.replace_refused()
+                && !(orders.iter().flatten())
+                    .any(|other| other.order_id == row.order_id && !other.replace_refused())
+            {
+                covered_versions.entry(row.order_id.as_ref()).or_default();
+            }
             if replacement_rows.skipped.contains(&index) {
                 continue;
             }
@@ -2530,7 +2540,7 @@ impl PhemexPerpetuals {
                 foreign = true;
                 continue;
             }
-            if row.terminal() || row.replaced_out() {
+            if row.terminal() || row.replaced_out() || row.replace_refused() {
                 continue;
             }
             listed.insert(row.order_id.to_string());
@@ -2611,6 +2621,7 @@ impl PhemexPerpetuals {
         self.cancel_late_orders(cx, &read, complete);
         if !outran {
             self.apply_amend_census(cx, &read, &amended_prices);
+            self.wake_moved_stops(cx, Some((&read, &amended_prices)));
         } else {
             self.amend_census_outran(cx, &read);
         }
@@ -2630,6 +2641,7 @@ impl PhemexPerpetuals {
             entry.abandoned = true;
             let owed = std::mem::take(&mut entry.amended);
             Self::amend_unconfirmed(cx, &symbol, owed.into_iter().map(|(id, _)| id));
+            self.wake_moved_stops(cx, None);
             cx.notice(Level::Error, code::CHILD_LEG_FAILED,
                 format!(
                     "Phemex {symbol} open orders include rows this engine cannot read; \
@@ -2878,6 +2890,27 @@ impl PhemexPerpetuals {
             Self::amend_unconfirmed(cx, &symbol, std::iter::once(id));
         }
         true
+    }
+    /// Whether a moved stop's command still waits: its row shows neither the new trigger
+    /// nor an end, and no open-order read asked for after the answer has listed it.
+    pub(crate) fn stop_move_unproven(
+        &self,
+        cx: &Cx<'_, Pending>,
+        id: &str,
+        read: Option<AmendRead<'_>>,
+    ) -> bool {
+        let answered = read.is_some_and(|(read, listed)| {
+            listed.contains_key(id)
+                && (self.account.amend_census.get(&read.symbol))
+                    .is_none_or(|burst| burst.census.is_none())
+                && (self.account.reconcile.get(&read.symbol)).is_none_or(|entry| {
+                    !(entry.amended.iter())
+                        .any(|(owed, generation)| owed == id && *generation > read.generation)
+                })
+        });
+        !answered
+            && !Self::amend_ended(cx, id)
+            && (cx.store.order(id)).is_some_and(|order| self.amend_price_unproven(order))
     }
     fn amend_owed(&self, id: &str) -> bool {
         self.account
@@ -3292,6 +3325,7 @@ impl PhemexPerpetuals {
             return true;
         }
         if self.amend_census_due(cx, timer) || self.amend_deadline(cx, timer) {
+            self.wake_moved_stops(cx, None);
             return true;
         }
         if self.account.refresh == Some(timer) {
@@ -3467,6 +3501,8 @@ fn select_replacement_rows(
     now: f64,
 ) -> ReplacementRows {
     let mut selection = ReplacementRows::default();
+    // A refused replace changed nothing, so no successor row follows it.
+    (selection.skipped).extend((0..rows.len()).filter(|&index| rows[index].replace_refused()));
     for (index, row) in rows
         .iter()
         .enumerate()
@@ -3489,7 +3525,7 @@ fn select_replacement_rows(
     }
     let mut groups = HashMap::<&str, Vec<usize>>::new();
     for (index, row) in rows.iter().enumerate() {
-        if replacements.contains_key(row.order_id.as_ref()) {
+        if !row.replace_refused() && replacements.contains_key(row.order_id.as_ref()) {
             groups.entry(row.order_id.as_ref()).or_default().push(index);
         }
     }
