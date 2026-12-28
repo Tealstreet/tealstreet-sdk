@@ -7,6 +7,15 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4729 raises the Paradex ceiling
+
+fix(bingx): share bracket links between tabs and keep them after the browser closes (TEAL-501) CI measured `de5dd4cc48` at the size below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| paradex | [2672694](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52183332015/job/161376384960) | 2672640 | 2683904 |
+
 ## 2026-12-27 — #4729 merged with master `7a11a9ab5a`: combined ceiling
 
 Base `1df925b677` combined cap 20242432; #4729 20286464 (+44032); master 23003136 (+2760704). Both sides grew it, so
