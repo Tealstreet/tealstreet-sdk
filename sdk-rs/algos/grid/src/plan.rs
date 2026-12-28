@@ -9,6 +9,10 @@ pub const MIN_GRID_LEVELS: u32 = 2;
 pub const MAX_GRID_LEVELS: u32 = 50;
 /// A partly filled level can hold its remainder, its live stop and a closing order.
 pub const ORDERS_PER_LEVEL: u32 = 3;
+/// The least gap between the stop and the estimated liquidation price, as a fraction of the
+/// stop price (lead, 2026-12-28). Funding and fees move the estimate, and the stop fills at
+/// market. To be revisited after real fills.
+pub const LIQUIDATION_GAP: f64 = 0.005;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GridSide {
@@ -204,7 +208,8 @@ pub enum StartRefusal {
     },
     /// The full grid cannot lose this much before price reaches zero.
     MaxLossUnreachable,
-    StopPastLiquidation {
+    /// The stop is past the estimated liquidation price, or within [`LIQUIDATION_GAP`] of it.
+    StopTooCloseToLiquidation {
         stop_price: f64,
         liquidation_price: f64,
     },
@@ -432,12 +437,12 @@ pub(crate) fn build(
     };
     if let Some(liquidation_price) = liquidation_price
         && (if long {
-            stop_price <= liquidation_price
+            stop_price * (1.0 - LIQUIDATION_GAP) < liquidation_price
         } else {
-            stop_price >= liquidation_price
+            stop_price * (1.0 + LIQUIDATION_GAP) > liquidation_price
         })
     {
-        return Err(StartRefusal::StopPastLiquidation {
+        return Err(StartRefusal::StopTooCloseToLiquidation {
             stop_price,
             liquidation_price,
         });

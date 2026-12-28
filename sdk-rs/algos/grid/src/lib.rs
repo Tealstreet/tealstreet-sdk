@@ -17,7 +17,8 @@ pub use outcome::{
     stop_gone, uncovered,
 };
 pub use plan::{
-    Fees, GridLevel, GridParams, GridPlan, GridSide, MAX_GRID_LEVELS, MIN_GRID_LEVELS, Margin,
-    MarketRules, ORDERS_PER_LEVEL, PlanContext, Quote, Spacing, StartRefusal, plan,
+    Fees, GridLevel, GridParams, GridPlan, GridSide, LIQUIDATION_GAP, MAX_GRID_LEVELS,
+    MIN_GRID_LEVELS, Margin, MarketRules, ORDERS_PER_LEVEL, PlanContext, Quote, Spacing,
+    StartRefusal, plan,
 };
 pub use reanchor::{REANCHOR_INTERVAL_MS, Reanchor, ReanchorInput, StayReason, reanchor};

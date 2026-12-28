@@ -32,9 +32,11 @@ What the code settles where the contract leaves room:
   cancelled, no stop is placed and the grid pauses (`attached_stop_unconfirmed`).
 - **Every cancel of an unprotected level ends in `protect_after_cancel`**, because the level
   can fill until the cancel settles.
-- **A separate stop refused 3 times over with part of the fill uncovered closes that
-  part** at market, then pauses (`separate_stop`; lead, 2026-12-28). An unknown one is
-  looked up and never leads to a close.
+- **A separate stop proven not placed closes the part of the fill nothing else covers** at
+  market, then pauses (`separate_stop`; lead, 2026-12-28). It is retried first, up to 3
+  times, only where a retry could work. An unknown one is looked up and never leads to a
+  close.
+- **The stop keeps `LIQUIDATION_GAP`** (0.5% of its price) from the liquidation estimate.
 - **A removed stop is a normal cancel only when its level has ended** (`stop_gone`; lead,
   2026-12-22). Flat is not enough, and an unknown level counts as resting.
 

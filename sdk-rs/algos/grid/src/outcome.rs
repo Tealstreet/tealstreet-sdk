@@ -8,7 +8,7 @@ use crate::rounding::{Round, from_steps, steps};
 pub const SETTLE_CHECKS_MS: [u64; 4] = [1_000, 2_000, 4_000, 8_000];
 /// Definite refusals in a row before the grid pauses, as a TWAP does.
 pub const REFUSALS_BEFORE_PAUSE: u32 = 5;
-/// Retries of a close or stop that was proven not to exist, as nuke does for a close.
+/// Retries of a close, as nuke does, and of a stop that a retry could still place.
 pub const CLOSE_RETRIES: u32 = 3;
 
 /// Why a grid paused or stopped: one closed list for the state frame, activity, audit and
@@ -63,6 +63,8 @@ pub enum Placement {
     },
     /// Post-only, and it would have traded at once.
     PostOnlyCross,
+    /// The venue judged the order and refused it. A refusal that says nothing about the
+    /// order, such as a rate limit, is `NotSent` and retryable.
     Rejected,
 }
 
@@ -254,9 +256,9 @@ pub enum StopAction {
         look_up: bool,
         warn: bool,
     },
-    /// The stop is proven refused and nothing else protects this much of the fill: close
-    /// that much and no more at market, reduce-only, then pause with `stopUnconfirmed` and
-    /// tell the user (lead, 2026-12-28). A stop is often refused because price is already
+    /// The stop is proven not placed, a retry cannot help or has not, and nothing else
+    /// protects this much of the fill: close that much and no more at market, reduce-only,
+    /// then pause with `stopUnconfirmed` and tell the user (lead, 2026-12-28). A stop is often refused because price is already
     /// past it, so waiting only grows the loss. [`market_close`] answers a close that fails.
     CloseThenPause {
         size: f64,
@@ -264,7 +266,8 @@ pub enum StopAction {
 }
 
 /// A separate stop that was not placed. `retries` counts those already made and `uncovered`
-/// is the fill no other stop covers. An unknown outcome is looked up, never resent, and
+/// is the fill no other stop covers. Only a stop that a retry could place is retried: the
+/// fill has no stop while it waits. An unknown outcome is looked up, never resent, and
 /// never leads to a close.
 pub fn separate_stop(placement: Placement, retries: u32, uncovered: Option<f64>) -> StopAction {
     match placement {
@@ -272,9 +275,9 @@ pub fn separate_stop(placement: Placement, retries: u32, uncovered: Option<f64>)
             look_up: true,
             warn: uncovered != Some(0.0),
         },
+        Placement::NotSent { retryable: true } if retries < CLOSE_RETRIES => StopAction::Retry,
         Placement::NotSent { .. } | Placement::PostOnlyCross | Placement::Rejected => {
             match uncovered {
-                _ if retries < CLOSE_RETRIES => StopAction::Retry,
                 Some(size) if size > 0.0 => StopAction::CloseThenPause { size },
                 // An amount that is not known cannot be closed safely.
                 _ => StopAction::PauseUnconfirmed {
@@ -293,7 +296,8 @@ pub enum CloseAction {
     CancelClosingLevelsThenRetry,
     /// Send no further close. Any venue stops stay and the user is told to check the
     /// position. After [`StopAction::CloseThenPause`] that fill has no stop, so the grid
-    /// still pauses with `stopUnconfirmed` and says the position is unprotected.
+    /// still pauses with `stopUnconfirmed`, and the user sees the unprotected size first, then
+    /// why the stop and the close failed.
     KeepStopsAndTellUser,
 }
 
@@ -472,19 +476,30 @@ mod tests {
     #[test]
     fn only_a_proven_refusal_closes_and_only_what_is_uncovered() {
         let pause = |look_up, warn| StopAction::PauseUnconfirmed { look_up, warn };
-        for refused in [
-            Placement::Rejected,
-            Placement::PostOnlyCross,
-            Placement::NotSent { retryable: true },
+        let dropped = Placement::NotSent { retryable: true };
+        for retries in 0..3 {
+            assert_eq!(
+                separate_stop(dropped, retries, Some(1.0)),
+                StopAction::Retry
+            );
+        }
+        // A retry cannot help the others, so they do not wait for one.
+        for (refused, retries) in [
+            (dropped, 3),
+            (Placement::NotSent { retryable: false }, 0),
+            (Placement::Rejected, 0),
+            (Placement::PostOnlyCross, 0),
         ] {
-            assert_eq!(separate_stop(refused, 2, Some(1.0)), StopAction::Retry);
             // An old stop covers 0.6 of a fill of 1.
             assert_eq!(
-                separate_stop(refused, 3, uncovered(1.0, 0.6, 0.1)),
+                separate_stop(refused, retries, uncovered(1.0, 0.6, 0.1)),
                 StopAction::CloseThenPause { size: 0.4 }
             );
-            assert_eq!(separate_stop(refused, 3, Some(0.0)), pause(false, false));
-            assert_eq!(separate_stop(refused, 3, None), pause(false, true));
+            assert_eq!(
+                separate_stop(refused, retries, Some(0.0)),
+                pause(false, false)
+            );
+            assert_eq!(separate_stop(refused, retries, None), pause(false, true));
         }
         for open in [Some(0.4), None] {
             assert_eq!(
@@ -495,13 +510,9 @@ mod tests {
     }
 
     #[test]
-    fn proven_failures_of_protection_retry_three_times() {
+    fn a_close_proven_not_made_is_retried_three_times() {
         let refused = Placement::NotSent { retryable: false };
         for retries in 0..3 {
-            assert_eq!(
-                separate_stop(refused, retries, Some(1.0)),
-                StopAction::Retry
-            );
             assert_eq!(market_close(refused, retries, true), CloseAction::Retry);
             assert_eq!(
                 market_close(Placement::Rejected, retries, true),

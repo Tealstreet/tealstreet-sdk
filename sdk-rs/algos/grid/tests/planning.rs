@@ -237,7 +237,7 @@ fn a_stop_inside_the_range_or_past_liquidation_is_refused() {
             context.margin = margin;
             assert!(matches!(
                 plan(&params, &context),
-                Err(StartRefusal::StopPastLiquidation { .. })
+                Err(StartRefusal::StopTooCloseToLiquidation { .. })
             ));
         }
     }
@@ -275,7 +275,7 @@ fn an_isolated_grid_is_never_liquidated_before_its_stop_however_much_has_filled(
     };
     assert!(matches!(
         plan(&params, &context),
-        Err(StartRefusal::StopPastLiquidation { stop_price, liquidation_price })
+        Err(StartRefusal::StopTooCloseToLiquidation { stop_price, liquidation_price })
             if stop_price == 88.1 && (liquidation_price - 90.47).abs() < 0.01
     ));
 
@@ -300,8 +300,8 @@ fn an_isolated_grid_is_never_liquidated_before_its_stop_however_much_has_filled(
                 for filled in 1..=entries.len() {
                     let at = liquidated_at(side, &entries[..filled], leverage, &context);
                     match side {
-                        GridSide::Long => assert!(plan.stop_price > at),
-                        GridSide::Short => assert!(plan.stop_price < at),
+                        GridSide::Long => assert!(plan.stop_price - at >= 0.005 * plan.stop_price),
+                        GridSide::Short => assert!(at - plan.stop_price >= 0.005 * plan.stop_price),
                     }
                 }
             }
@@ -684,4 +684,32 @@ fn every_accepted_plan_keeps_the_contract() {
         }
     }
     assert!(accepted > 60, "{accepted}");
+}
+
+#[test]
+fn the_stop_keeps_half_a_percent_from_liquidation() {
+    for params in [long(), short()] {
+        let stop = plan(&params, &context()).unwrap().stop_price;
+        let size = 5.0;
+        let value = 4_750.0;
+        // The equity that liquidates the full grid `gap` past its stop.
+        let with_gap = |gap: f64| {
+            let mut context = context();
+            let (rate, fees) = (context.maintenance_rate, context.fees.maker * value);
+            let equity = match params.side {
+                GridSide::Long => value - size * (1.0 - rate) * stop * (1.0 - gap),
+                GridSide::Short => size * (1.0 + rate) * stop * (1.0 + gap) - value,
+            } + fees;
+            context.margin = Margin::Cross { equity };
+            plan(&params, &context)
+        };
+        assert!(with_gap(0.0051).is_ok());
+        for gap in [0.0049, 0.0, -0.01] {
+            assert!(matches!(
+                with_gap(gap),
+                Err(StartRefusal::StopTooCloseToLiquidation { stop_price, .. }) if stop_price == stop
+            ));
+        }
+    }
+    assert_eq!(LIQUIDATION_GAP, 0.005);
 }
