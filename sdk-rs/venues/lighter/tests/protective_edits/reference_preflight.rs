@@ -224,13 +224,14 @@ fn claim(e: &mut Engine<Lighter>, now: f64) -> safe_cex_engine::request_context:
 
 #[test]
 fn a_failed_price_read_is_made_again_and_the_edit_goes_out_once() {
-    for scenario in ["transport", "http", "missing", "failed", "invalid"] {
+    for scenario in ["transport", "http", "page", "missing", "failed", "invalid"] {
         let (mut e, _) = page(false, false);
         edit(&mut e, NOW, false);
         let first = read(&mut e, NOW);
         match scenario {
             "transport" => offline(&mut e, NOW, &first),
             "http" => reply(&mut e, &first, 503, "busy"),
+            "page" => reply(&mut e, &first, 200, "<html>a proxy page</html>"),
             _ => reply(&mut e, &first, 200, unusable(scenario)),
         }
         // `read` allows exactly one request: nothing is written before a good price.
@@ -330,7 +331,7 @@ fn each_failed_price_read_logs_its_reason_status_and_attempt() {
             .expect("another read")
     };
     let r = next(&out);
-    offline(&mut e, NOW + 1_000., &r);
+    reply_at(&mut e, NOW + 1_000., &r, 200, "<html>a proxy page</html>");
     out.extend(safe_cex_engine::test_support::prepared_actions(
         &mut e,
         NOW + 2_000.,
@@ -345,11 +346,11 @@ fn each_failed_price_read_logs_its_reason_status_and_attempt() {
     assert_eq!(logged.len(), 3, "{logged:?}");
     for (line, parts) in logged.iter().zip([
         ["refused, HTTP 503", "21500", "attempt"],
-        ["offline", "reason", "attempt"],
+        ["unreadable answer, HTTP 200", "reason", "attempt"],
         ["no mark price in the answer, HTTP 200", "status", "attempt"],
     ]) {
         assert!(parts.iter().all(|part| line.contains(part)), "{line}");
-        assert!(!line.contains("busy"), "{line}");
+        assert!(!line.contains("busy") && !line.contains("proxy"), "{line}");
     }
     assert!(
         refusal.is_some_and(|text| text.contains("no mark price in the answer, HTTP 200")),

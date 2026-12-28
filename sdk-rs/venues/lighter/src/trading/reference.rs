@@ -16,6 +16,15 @@ pub(crate) const PRICE_READ_PACING: [Pacing; 1] = [PACING];
 /// No retry starts later than this after the first read: the trader is waiting.
 const RETRY_WINDOW_MS: f64 = 4_000.0;
 
+const REFUSED: &str = "the price read was refused";
+const NO_PRICE: &str = "no mark price in the answer";
+
+fn reply_code(response: &Response<'_>) -> Option<u64> {
+    serde_json::from_str::<Reply>(response.body)
+        .ok()
+        .and_then(|r| r.code.as_ref().and_then(Number::integer))
+}
+
 pub struct ReferenceRead {
     preflight: Preflight,
     context: Context,
@@ -192,6 +201,22 @@ impl Lighter {
         self.reference_failed(cx, read, failure);
     }
 
+    /// An answer without the price list, such as an error sent with HTTP 200.
+    pub(crate) fn trade_reference_unlisted(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: ReferenceRead,
+        response: &Response<'_>,
+    ) {
+        let code = reply_code(response).filter(|code| *code != 200);
+        let failure = Failure {
+            status: Some(response.status),
+            code,
+            reason: if code.is_some() { REFUSED } else { NO_PRICE }.into(),
+        };
+        self.reference_failed(cx, read, failure);
+    }
+
     /// Read again while attempts and time allow, else refuse the edit. Each failure is logged.
     fn reference_failed(
         &mut self,
@@ -262,14 +287,12 @@ impl Lighter {
             self.trade_finish(cx, error);
             return;
         }
-        let code = serde_json::from_str::<Reply>(response.body)
-            .ok()
-            .and_then(|r| r.code.as_ref().and_then(Number::integer));
+        let code = reply_code(&response);
         let accepted = (200..300).contains(&response.status) && code == Some(200);
         let quote = match read.quote {
-            _ if !accepted => Err("the price read was refused"),
+            _ if !accepted => Err(REFUSED),
             _ if read.invalid => Err("invalid mark price"),
-            None => Err("no mark price in the answer"),
+            None => Err(NO_PRICE),
             Some((_, at)) if !(0.0..=5_000.0).contains(&(cx.now - at)) => {
                 Err("the mark price came too late")
             }
