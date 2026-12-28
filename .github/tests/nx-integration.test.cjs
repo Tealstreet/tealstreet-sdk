@@ -810,7 +810,8 @@ test('each job names its failed steps and their kind, including how far the NX c
     const ids = [...jobs[name].matchAll(/^(?:      - |        )id: ([\w-]+)$/gm)].map((match) => match[1]);
     assert.equal(summary[1], ids.map((id) => `            ${id}=\${{ steps.${id}.outcome }}\n`).join(''), `${name} must name each step`);
     for (const step of jobs[name].split(/\n      - /).slice(1)) {
-      if (!step.startsWith('name: Summarize')) assert.match(step, /(?:^|\n        )id: [\w-]+(?:\n|$)/, `${name} has a step without an id`);
+      // The shared Git limit step runs no NX code; checkout-limit.test.cjs covers it.
+      if (!/^(?:name: Summarize|[&*]git-limit(?:\n|$))/.test(step)) assert.match(step, /(?:^|\n        )id: [\w-]+(?:\n|$)/, `${name} has a step without an id`);
     }
   }
   const directory = mkdtempSync(join(tmpdir(), 'nx-final-summary-'));

@@ -58,6 +58,7 @@ runs:
       env:
         # The full history can take GitHub a minute to prepare; the callers' step limits leave room for it.
         GIT_HTTP_LOW_SPEED_TIME: 90
+        GIT_LIMIT_SECONDS: 120
       with:
         ref: ${{ github.event.pull_request.head.sha }}
         path: sdk
