@@ -637,6 +637,18 @@ fn managed_unproven_create_batch_reports_redacted_child_shape_without_values() {
 }
 /// D2: an absent-order answer is no Cancelled transition; the engine's one
 /// reconcile order read decides. Answer it (empty: the rows are gone).
+/// Answers the status read of one order a cancel found gone (TEAL-1262).
+fn answer_gone(h: &mut Harness, id: &str, status: &str) {
+    let read = h.take(&format!("orderId={id}"));
+    h.reply(
+        read.id,
+        200,
+        &format!(
+            r#"{{"retCode":0,"result":{{"list":[{{"category":"linear","symbol":"BTCUSDT","orderId":"{id}","orderStatus":"{status}","orderType":"Limit","side":"Buy","price":"100","qty":"1","cumExecQty":"0","leavesQty":"0"}}]}}}}"#
+        ),
+    );
+}
+
 fn answer_reconcile(h: &mut Harness) {
     assert!(h.has_request("/v5/order/realtime"), "one reconcile read");
     while h.has_request("/v5/order/realtime") {
@@ -3049,6 +3061,9 @@ fn ordinary_gateway_already_gone_text_cannot_authorize_cancellation_effects() {
             status,
             &format!(r#"{{"retCode":{code},"retMsg":"order not exists or too late to cancel"}}"#),
         );
+        if status == 200 {
+            answer_gone(&mut h, "kept", "Cancelled");
+        }
         observed.push((
             status,
             code,
@@ -3363,6 +3378,10 @@ fn managed_cancel_benign_native_refusal_keeps_valid_target_echoes() {
         h.engine.store().order("one").is_some(),
         "no local Cancelled transition"
     );
+    for id in ["one", "two"] {
+        assert!(h.result(99).is_none(), "one status read per order");
+        answer_gone(&mut h, id, "Cancelled");
+    }
     answer_reconcile(&mut h);
     assert!(h.engine.store().order("one").is_none());
     assert!(h.engine.store().order("two").is_none());
@@ -3515,6 +3534,8 @@ fn managed_cancel_code_reply(body: &str, accepted: bool) {
     });
     h.respond("/v5/order/cancel-batch", 200, body);
     if accepted {
+        assert!(h.result(104).is_none(), "held until the order's status");
+        answer_gone(&mut h, "kept", "Cancelled");
         assert_eq!(
             h.engine.store().order("kept"),
             Some(&before),
@@ -5499,7 +5520,10 @@ fn top_level_already_gone_case(native_failure: bool) {
             200,
             &serde_json::json!({"retCode":code,"retMsg":"order not exists"}).to_string(),
         );
-        h.advance(1_000.0);
+        // No status is shown for any of them, so the next batch waits out the whole bound.
+        h.advance(4_000.0);
+        assert!(!h.has_request("/v5/order/cancel-batch"));
+        h.advance(1_100.0);
         let next = h.take("/v5/order/cancel-batch");
         let wire: serde_json::Value = serde_json::from_str(body(&next)).unwrap();
         assert_eq!(wire["request"][0]["orderId"], ids[10]);
@@ -5522,7 +5546,8 @@ fn top_level_already_gone_case(native_failure: bool) {
         assert_cancel_journal_terminal(&mut h, &ids, &states);
         let error = spot_parity_error(&h, 124);
         let elements = serde_json::to_value(error).unwrap()["elements"].clone();
-        assert_eq!(elements[0]["error"]["venueCode"], code.to_string());
+        let message = elements[0]["error"]["message"].as_str().unwrap();
+        assert!(message.contains("Check your fills"), "{message}");
     }
 }
 
@@ -5531,6 +5556,8 @@ fn managed_cancel_batch_anonymous_already_gone_row_waits_for_reconciliation() {
     let mut h = managed_cancel_pair(
         r#"{"retCode":0,"result":{"list":[{"orderId":"one"},{"orderId":"","orderLinkId":""}]},"retExtInfo":{"list":[{"code":0,"msg":"OK"},{"code":110001,"msg":"order not exists"}]}}"#,
     );
+    assert!(h.result(120).is_none(), "held until the order's status");
+    answer_gone(&mut h, "two", "Cancelled");
     assert_eq!(h.result(120), Some(&Ok("[]".into())));
     assert!(h.engine.store().order("one").is_none());
     assert!(
@@ -5597,6 +5624,7 @@ fn managed_single_cancel_batch_already_gone_empty_list_is_satisfied_after_a_fres
             ids: vec!["one".into()],
         });
         h.respond("/v5/order/cancel-batch", 200, &format!(r#"{{"retCode":0,"result":{{"list":[]}},"retExtInfo":{{"list":[{{"code":{code},"msg":"order does not exist"}}]}}}}"#));
+        answer_gone(&mut h, "one", "Cancelled");
         assert_eq!(h.result(122), Some(&Ok("[]".into())));
         assert_eq!(
             h.engine.store().order("one").unwrap().status,
@@ -7822,6 +7850,8 @@ fn hyro_v1_already_gone_chase_cancel_is_satisfied_without_resending() {
         200,
         r#"{"retCode":110001,"retMsg":"already filled"}"#,
     );
+    assert!(h.result(992).is_none(), "held until the order's status");
+    answer_gone(&mut h, "chase-gone", "Cancelled");
     assert!(h.result(992).expect("cancel completes").is_ok());
     assert!(!h.unknown.contains(&992));
     assert!(!h.has_request("/v5/order/cancel"));
@@ -8828,4 +8858,49 @@ fn a_released_cancel_that_never_left_the_host_is_not_sent() {
     assert!(partial.order_ids.is_empty(), "no order is claimed");
     assert_eq!((partial.total, partial.failed_index), (Some(1), Some(0)));
     assert!(!h.has_request("/v5/order/cancel"), "never sent again");
+}
+
+/// TEAL-1262: a fill can take the row before Bybit's absent answer. The symbol kept from
+/// when the cancel was sent picks the category, on an inverse-only account too.
+#[test]
+fn inverse_cancel_by_id_of_an_order_that_just_filled_is_read_as_filled() {
+    let mut h = ready(Variant::Inverse);
+    let row = |status: &str, filled: &str| {
+        format!(
+            r#"{{"category":"inverse","symbol":"BTCUSD","orderId":"gone","orderStatus":"{status}","orderType":"Limit","side":"Buy","price":"50000","qty":"1000","cumExecQty":"{filled}","leavesQty":"0"}}"#
+        )
+    };
+    let frame = |row: String| format!(r#"{{"topic":"order.inverse","data":[{row}]}}"#);
+    h.message("/v5/private", &frame(row("New", "0")));
+    h.command(Command::CancelOrders {
+        command: 130,
+        ids: vec!["gone".into()],
+    });
+    let cancel = h.take("/v5/order/cancel");
+    // The fill lands first and its row leaves the store with no kept copy.
+    h.message("/v5/private", &frame(row("Filled", "1000")));
+    h.engine.store_mut().remove_orders(&["gone"]);
+    assert!(h.engine.store().order("gone").is_none());
+    assert!(h.engine.store().lost_order("gone").is_none());
+    let gone = if cancel.url.contains("cancel-batch") {
+        r#"{"retCode":0,"result":{"list":[{"orderId":"","orderLinkId":""}]},"retExtInfo":{"list":[{"code":110001,"msg":"order not exists or too late to cancel"}]}}"#
+    } else {
+        r#"{"retCode":110001,"retMsg":"order not exists or too late to cancel"}"#
+    };
+    h.reply(cancel.id, 200, gone);
+    let read = h.take("orderId=gone");
+    assert!(
+        read.url.contains("category=inverse&symbol=BTCUSD"),
+        "{}",
+        read.url
+    );
+    let page = format!(
+        r#"{{"retCode":0,"result":{{"list":[{}]}}}}"#,
+        row("Filled", "1000")
+    );
+    h.reply(read.id, 200, &page);
+    let error = h.result(130).unwrap().as_ref().unwrap_err();
+    assert!(error.contains("already filled"), "{error}");
+    assert!(!h.unknown.contains(&130));
+    assert!(!h.has_request("/v5/order/cancel"), "never resent");
 }

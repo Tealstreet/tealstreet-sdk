@@ -6,6 +6,7 @@ use safe_cex_engine::{ErrorKind, Outcome, VenueError};
 const IDS: [&str; 3] = ["o-1", "o-2", "o-3"];
 const ACCEPTED: (i64, &str) = (0, "OK");
 const REFUSED: (i64, &str) = (10001, "native refusal");
+const GONE: (i64, &str) = (110001, "order not exists or too late to cancel");
 
 /// One request for the whole group, or one each.
 const BOTH: [Variant; 2] = [Variant::Demo, Variant::Spot];
@@ -198,4 +199,226 @@ fn an_entry_and_its_attached_legs_are_one_cancel() {
     cancel(&mut h, &["parent__stop_loss", "cancel-0", "parent"]);
     assert_eq!(settle(&mut h, |_| ACCEPTED), [["parent"], ["cancel-0"]]);
     assert_eq!(h.result(7), Some(&Ok("[]".into())));
+}
+
+/// Longer than Bybit's own pacing between two cancels, so only a real wait keeps one back.
+const PACED: f64 = 300.0;
+
+fn terminals(h: &Harness) -> usize {
+    let own = |notice: &&safe_cex_engine::Notice| {
+        matches!(
+            notice,
+            safe_cex_engine::Notice::CommandDone { command: 7, .. }
+                | safe_cex_engine::Notice::CommandFailed { command: 7, .. }
+        )
+    };
+    h.notices.iter().filter(own).count()
+}
+
+/// Answers the one cancel request that is out, without letting any time pass.
+fn answer_cancel(h: &mut Harness, mut answer: impl FnMut(&str) -> (i64, &'static str)) {
+    let request = h.take("/v5/order/cancel");
+    let wire: serde_json::Value = serde_json::from_str(body(&request)).unwrap();
+    let reply = if let Some(batch) = wire["request"].as_array() {
+        let rows = batch.iter().map(|row| {
+            let (code, msg) = answer(row["orderId"].as_str().unwrap());
+            serde_json::json!({"code":code,"msg":msg})
+        });
+        serde_json::json!({
+            "retCode":0,
+            "result":{"list":batch.iter().map(|row| serde_json::json!({"orderId":row["orderId"]})).collect::<Vec<_>>()},
+            "retExtInfo":{"list":rows.collect::<Vec<_>>()}
+        })
+    } else {
+        let id = wire["orderId"].as_str().unwrap();
+        let (code, msg) = answer(id);
+        serde_json::json!({"retCode":code,"retMsg":msg,"result":{"orderId":id}})
+    };
+    h.reply(request.id, 200, &reply.to_string());
+}
+
+/// Answers the status read of `id`.
+fn prove(h: &mut Harness, id: &str, status: &str, filled: &str) {
+    let read = h.take(&format!("orderId={id}"));
+    h.reply(
+        read.id,
+        200,
+        &format!(
+            r#"{{"retCode":0,"result":{{"list":[{{"symbol":"BTCUSDT","orderId":"{id}","orderStatus":"{status}","orderType":"Limit","side":"Buy","price":"100","qty":"1","cumExecQty":"{filled}","leavesQty":"0"}}]}}}}"#
+        ),
+    );
+}
+
+/// The next cancel waits for the proof of an order found gone, and each keeps its own result.
+#[test]
+fn a_gone_order_is_proven_before_the_next_cancel_goes_out() {
+    for (status, filled, result) in [
+        ("Cancelled", "0", "applied"),
+        ("Filled", "1", "notSent"),
+        ("Triggered", "0", "unknown"),
+    ] {
+        for at in 0..3 {
+            let mut h = resting(Variant::Spot, &IDS);
+            cancel(&mut h, &IDS);
+            for id in &IDS[..at] {
+                answer_cancel(&mut h, |own| {
+                    assert_eq!(own, *id);
+                    ACCEPTED
+                });
+            }
+            answer_cancel(&mut h, |_| GONE);
+            h.advance(PACED);
+            assert!(!h.has_request("/v5/order/cancel"), "the next one waits");
+            assert_eq!(terminals(&h), 0);
+            prove(&mut h, IDS[at], status, filled);
+            for _ in at + 1..3 {
+                answer_cancel(&mut h, |_| ACCEPTED);
+            }
+            assert_eq!(terminals(&h), 1);
+            if result == "applied" {
+                assert!(matches!(h.result(7), Some(Ok(_))));
+                continue;
+            }
+            let error = applied_failure(&h, 7);
+            let unknown = result == "unknown";
+            assert_eq!(error.outcome, unknown.then_some(Outcome::Unknown));
+            assert_eq!(error.cause_code, None);
+            let mut expected = ["applied"; 3];
+            expected[at] = result;
+            assert_eq!(statuses(error), expected);
+            assert!(
+                !error.message.contains("may still be open"),
+                "{}",
+                error.message
+            );
+        }
+    }
+}
+
+/// One batch request: each of its gone orders gets its own proof and its own result.
+#[test]
+fn each_gone_order_of_a_batch_is_proven() {
+    let mut h = resting(Variant::Demo, &IDS);
+    cancel(&mut h, &["o-1", "missing", "o-2", "o-3"]);
+    answer_cancel(&mut h, |id| if id == "o-2" { ACCEPTED } else { GONE });
+    prove(&mut h, "o-1", "Filled", "1");
+    assert_eq!(terminals(&h), 0);
+    prove(&mut h, "o-3", "Cancelled", "0");
+    assert_eq!(terminals(&h), 1);
+    let error = applied_failure(&h, 7);
+    assert_eq!(error.outcome, None);
+    assert_eq!(
+        statuses(error),
+        ["notSent", "notSent", "applied", "applied"]
+    );
+    assert_eq!(
+        error.message,
+        "Your BTCUSDT order had already filled (1 of 1) before the cancel, so it was not cancelled. Order missing isn’t in your open orders list, so nothing was sent for it."
+    );
+}
+
+/// "Order not exists" for a whole batch names no order, so every one of them is read.
+#[test]
+fn a_whole_batch_answered_gone_proves_each_order() {
+    let mut h = resting(Variant::Demo, &IDS);
+    cancel(&mut h, &IDS);
+    let request = h.take("/v5/order/cancel");
+    h.reply(
+        request.id,
+        200,
+        r#"{"retCode":110001,"retMsg":"order not exists or too late to cancel","result":{},"retExtInfo":{}}"#,
+    );
+    prove(&mut h, "o-1", "Cancelled", "0");
+    prove(&mut h, "o-2", "Filled", "1");
+    prove(&mut h, "o-3", "Cancelled", "0");
+    assert_eq!(terminals(&h), 1);
+    let error = applied_failure(&h, 7);
+    assert_eq!(statuses(error), ["applied", "notSent", "applied"]);
+}
+
+/// A proof that never comes leaves its own order unknown and still frees the next cancel.
+#[test]
+fn an_order_that_is_never_proven_does_not_hold_the_rest_for_good() {
+    let mut h = resting(Variant::Spot, &IDS);
+    cancel(&mut h, &IDS);
+    answer_cancel(&mut h, |_| GONE);
+    let mut waited = 0;
+    while !h.has_request("/v5/order/cancel") {
+        if h.has_request("orderId=o-1") {
+            prove(&mut h, "o-1", "New", "0");
+        }
+        h.advance(200.0);
+        waited += 1;
+        assert!(waited < 40, "bounded");
+    }
+    assert!(waited > 20, "the whole bound was used");
+    answer_cancel(&mut h, |_| ACCEPTED);
+    answer_cancel(&mut h, |_| ACCEPTED);
+    assert_eq!(terminals(&h), 1);
+    let error = applied_failure(&h, 7);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(statuses(error), ["unknown", "applied", "applied"]);
+}
+
+/// While a proof is out the command is still running: its ID is taken.
+#[test]
+fn a_command_waiting_for_a_proof_keeps_its_id() {
+    let mut h = resting(Variant::Spot, &IDS);
+    cancel(&mut h, &IDS[..2]);
+    answer_cancel(&mut h, |_| ACCEPTED);
+    answer_cancel(&mut h, |_| GONE);
+    cancel(&mut h, &["o-3"]);
+    h.advance(PACED);
+    assert!(!h.has_request("/v5/order/cancel"));
+    prove(&mut h, "o-2", "Cancelled", "0");
+    assert_eq!(terminals(&h), 1);
+    assert!(matches!(h.result(7), Some(Ok(_))));
+}
+
+/// The host's send authority (TEAL-872) outlives the wait for a proof, and ends with the command.
+#[test]
+fn a_proof_keeps_the_send_authority_for_the_next_part() {
+    for revoked in [false, true] {
+        let mut h = resting(Variant::Spot, &IDS);
+        assert!(h.engine.set_command_authority(
+            h.now,
+            7,
+            std::sync::Arc::new(|| {
+                Some(Box::new(()) as safe_cex_engine::engine::AuthorityGuard)
+            }),
+        ));
+        cancel(&mut h, &IDS[..2]);
+        answer_cancel(&mut h, |_| GONE);
+        if revoked {
+            h.engine.clear_command_authority(7);
+        }
+        prove(&mut h, "o-1", "Cancelled", "0");
+        h.advance(PACED);
+        assert_eq!(h.has_request("/v5/order/cancel"), !revoked);
+        if revoked {
+            assert_eq!(statuses(applied_failure(&h, 7)), ["applied", "notSent"]);
+        } else {
+            answer_cancel(&mut h, |_| GONE);
+            assert!(h.engine.has_command_authority(7));
+            prove(&mut h, "o-2", "Cancelled", "0");
+            assert!(matches!(h.result(7), Some(Ok(_))));
+        }
+        assert_eq!(terminals(&h), 1);
+        assert!(!h.engine.has_command_authority(7));
+    }
+}
+
+/// An entry that filled may have armed its stop-loss, so the leg is never called cancelled.
+#[test]
+fn a_leg_of_a_filled_entry_is_not_called_cancelled() {
+    let mut h = ready(Variant::Spot);
+    seed_applied_cancel_orders(&mut h);
+    cancel(&mut h, &["parent__stop_loss", "parent", "cancel-0"]);
+    answer_cancel(&mut h, |_| GONE);
+    prove(&mut h, "parent", "Filled", "1");
+    answer_cancel(&mut h, |_| ACCEPTED);
+    let error = applied_failure(&h, 7);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(statuses(error), ["unknown", "notSent", "applied"]);
+    assert!(error.message.contains("may still be open"));
 }

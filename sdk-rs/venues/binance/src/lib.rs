@@ -2,6 +2,7 @@
 use safe_cex_engine::ControlFrame;
 mod account;
 mod candles;
+mod gone_order;
 mod history;
 mod identity;
 mod options;
@@ -142,6 +143,7 @@ pub enum Pending {
     Account(account::Request),
     Trade(trading::Request),
     ModifyRead(Box<trading::ModifyRead>),
+    GoneOrder(gone_order::Request),
     History(Box<history::Request>),
 }
 
@@ -1486,6 +1488,14 @@ impl Venue for BinanceFutures {
             ..minimum
         }
     }
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.gone_order_get(cx, read);
+    }
+
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true
@@ -1956,6 +1966,10 @@ impl Venue for BinanceFutures {
             Pending::Account(request) => self.on_account_response(cx, request, response),
             Pending::Trade(request) => self.on_trade_response(cx, request, Ok(response)),
             Pending::ModifyRead(read) => self.modify_readback(cx, *read, Ok(response)),
+            Pending::GoneOrder(request) => {
+                let body = account::venue_error(&response).is_none().then_some(body);
+                self.gone_order_response(cx, request, body);
+            }
             Pending::History(request) => self.on_history_response(cx, *request, response),
         }
     }
@@ -2164,6 +2178,7 @@ impl Venue for BinanceFutures {
             Pending::PremiumIndex => self.source_finished(cx, source::PREMIUM, Err(error)),
             Pending::Trade(request) => self.on_trade_response(cx, request, Err(error)),
             Pending::ModifyRead(read) => self.modify_readback(cx, *read, Err(error)),
+            Pending::GoneOrder(request) => self.gone_order_response(cx, request, None),
             Pending::History(request) => self.history_failed(
                 cx,
                 *request,

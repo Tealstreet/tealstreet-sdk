@@ -1,4 +1,5 @@
 //! Sequenced writes. A lost response reconciles account state; writes never retry.
+mod cancel_check;
 mod custody;
 mod modify;
 mod partial_fill;
@@ -109,6 +110,8 @@ pub struct Trading {
     expected: HashSet<String>,
     uncertain_settings: HashSet<String>,
     amend_wait: Option<(TimerId, AmendRead)>,
+    /// The engine's receipt for a plain cancel answered already gone, until its check starts.
+    gone_receipt: Option<safe_cex_engine::request_context::PendingCancel>,
     amend_issuing: bool,
     amend_retry: Option<(TimerId, String, AmendRead)>,
     retired_intent_timers: Vec<TimerId>,
@@ -150,6 +153,8 @@ struct Job {
     /// The amend's cancel found its order already terminal: filled or cancelled, HL
     /// cannot say which, so a failed replacement must claim neither.
     cancel_missed: bool,
+    /// A plain cancel's orders HL called already gone, whose final status is being read.
+    gone: Option<cancel_check::GoneCheck>,
     /// The total the caller asked for, which the fresh read turns into what is left.
     amend_total: Option<f64>,
     /// The read that sizes this amend has been issued.
@@ -904,6 +909,7 @@ impl Hyperliquid {
                 amend_mark_read: false,
                 amend_filled: false,
                 cancel_missed: false,
+                gone: None,
                 builder_read: ApprovalRead::NotAsked,
                 effective: false,
                 replacing_stop,
@@ -1249,9 +1255,12 @@ impl Hyperliquid {
             self.pump_trades(cx);
             return;
         }
-        let job = self.trading.active.as_ref().unwrap();
+        let job = self.trading.active.as_mut().unwrap();
         if job.steps.is_empty() {
-            let outcome = Self::stop_move_outcome(job);
+            let outcome = match job.take_gone_error() {
+                Some(error) => Err(error),
+                None => Self::stop_move_outcome(job),
+            };
             self.finish_trade(cx, outcome);
             return;
         }
@@ -1979,6 +1988,7 @@ impl Hyperliquid {
         // Independent rows have no parent, so a deferred row proves nothing.
         let independent = request.order_reply == OrderReply::Independent;
         let cancelled = request.effect.is_cancel();
+        let mut missed = Vec::new();
         match request.effect {
             Effect::ScheduleCancel | Effect::SetReferrer | Effect::Modify { .. } => unreachable!(),
             Effect::Place(records) => {
@@ -2101,7 +2111,8 @@ impl Hyperliquid {
                 }
             }
             Effect::Cancel(orders) => {
-                for (o, status) in orders.into_iter().zip(statuses) {
+                let plain = self.trading.active.as_ref().is_some_and(Job::plain_cancel);
+                for (row, (o, status)) in orders.into_iter().zip(statuses).enumerate() {
                     if let Status::Error { error } = &status
                         && !(idempotent_cancel && only_terminal_cancel(error))
                     {
@@ -2112,6 +2123,9 @@ impl Hyperliquid {
                         && let Some(job) = self.trading.active.as_mut()
                     {
                         job.cancel_missed = true;
+                        if plain {
+                            missed.push((row, o.clone()));
+                        }
                     }
                     self.acknowledge_order_write(cx, &o.symbol);
                     self.account.suppressed.insert(o.id.clone(), cx.now);
@@ -2163,6 +2177,9 @@ impl Hyperliquid {
             self.refresh_account(cx);
         }
         if cancelled && self.read_final_fills(cx, &request.context, None) {
+            return;
+        }
+        if self.check_gone_cancels(cx, &request.context, missed) {
             return;
         }
         self.pump_trades(cx);
@@ -2676,6 +2693,9 @@ impl Hyperliquid {
             return;
         }
         self.look_for_new_stop(cx, timer);
+        if self.gone_check_timer(cx, timer) {
+            return;
+        }
         if self
             .trading
             .amend_retry

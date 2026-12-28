@@ -14,6 +14,7 @@ use crate::sign::Body;
 use crate::wire::*;
 use crate::{BybitLinear, Category, Pending};
 use safe_cex_engine::cancel_split::CancelGroup;
+use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::model::{
     AttachedStopScope, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus,
     OrderType, PlaceOrderOpts, PositionSide, StopTriggerType, TimeInForce,
@@ -1885,6 +1886,31 @@ impl BybitLinear {
             }
         }
         job
+    }
+}
+
+/// How the order in this one-order read ended; `None` while it is open or not listed.
+pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
+    let page = serde_json::from_str::<crate::hyro::Page>(body).ok()?;
+    let ([row], Some(0)) = (page.result.list.as_slice(), page.ret_code) else {
+        return None;
+    };
+    if row.order_id != id {
+        return None;
+    }
+    let size = |value: &Option<_>| {
+        let value: Option<&str> = value.as_deref();
+        value
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(f64::NAN)
+    };
+    match &*row.order_status {
+        "Filled" => Some(OrderEnd::filled(size(&row.cum_exec_qty), size(&row.qty))),
+        "Cancelled" | "PartiallyFilledCanceled" | "Deactivated" | "Rejected" => {
+            Some(OrderEnd::Cancelled)
+        }
+        "Triggered" => Some(OrderEnd::Triggered),
+        _ => None,
     }
 }
 

@@ -1,6 +1,7 @@
 //! Phemex stablecoin perpetuals, as a typed sans-I/O state machine.
 mod account;
 mod account_wire;
+mod gone_order;
 mod history;
 mod identity;
 mod income;
@@ -59,6 +60,7 @@ pub enum Pending {
     },
     Account(read_owners::Background<account::Request>),
     Orders(read_owners::Background<account::OrdersRead>),
+    GoneOrder(read_owners::Background<gone_order::Request>),
     Repair(trading::RepairRequest),
     PlannedTrade(trading::PlannedRequest),
     SymbolMode(Box<trading::SymbolModeRead>),
@@ -428,6 +430,7 @@ impl PhemexPerpetuals {
             Pending::Identity(command) => self.identity_failed(cx, command, error),
             Pending::Account(r) => self.account_read_failed(cx, r, error),
             Pending::Orders(r) => self.orders_background_failed(cx, r, error),
+            Pending::GoneOrder(r) => self.gone_order_settled(cx, r, None),
             Pending::Repair(r) => {
                 self.repair_failed(cx, r, safe_cex_engine::VenueError::new(error))
             }
@@ -522,6 +525,14 @@ impl Venue for PhemexPerpetuals {
         if let Some(symbols) = symbols {
             self.owe_order_reads(cx, symbols);
         }
+    }
+
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.gone_order_get(cx, read);
     }
 
     // Each owed read commits its symbol's cover (`commit_orders_read`).
@@ -896,6 +907,9 @@ impl Venue for PhemexPerpetuals {
             Pending::Identity(read) => read.validate_delivery(cx),
             Pending::Account(read) => self.currency_read_delivery(cx, read),
             Pending::Orders(read) => self.orders_read_delivery(cx, read),
+            Pending::GoneOrder(read) => {
+                cx.validate_background_read_http_delivery(read.read.context())
+            }
             _ => Ok(()),
         };
         if let Err(error) = delivery {
@@ -976,6 +990,7 @@ impl Venue for PhemexPerpetuals {
         }
         match p {
             Pending::Identity(command) => self.identity_response(cx, command, r),
+            Pending::GoneOrder(read) => self.gone_order_settled(cx, read, Some(r.body)),
             bad @ (Pending::Markets(_, true, _)
             | Pending::Tickers(_, true, _)
             | Pending::Candles { invalid: true, .. }

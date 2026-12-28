@@ -533,6 +533,27 @@ impl Harness {
         self.now = until;
     }
 
+    /// Answers the status read of an order a cancel found gone (TEAL-1262). `path` and
+    /// `named` pick the read; `ids` is the row's `(orderId, clientOrderId)`.
+    #[allow(dead_code)]
+    pub fn answer_gone(
+        &mut self,
+        path: &str,
+        named: &str,
+        symbol: &str,
+        ids: (&str, &str),
+        status: &str,
+    ) {
+        let read = self.take(path);
+        assert_eq!(read.method, safe_cex_engine::Method::Get, "{}", read.url);
+        assert!(read.url.contains(named), "{}", read.url);
+        let filled = if status == "FILLED" { "7" } else { "0" };
+        let (native, client) = ids;
+        let row = format!(
+            r#"{{"symbol":"{symbol}","orderId":{native},"clientOrderId":"{client}","origQty":"7","executedQty":"{filled}","status":"{status}","side":"BUY","positionSide":"BOTH","time":1}}"#
+        );
+        self.reply(read.id, 200, "", &row);
+    }
     pub fn result(&self, command: u32) -> Option<&Result<String, String>> {
         self.done
             .iter()

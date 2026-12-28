@@ -5516,6 +5516,22 @@ fn several_leftover_coinbase_stops_are_counted_and_the_last_is_named() {
     assert!(perp.cancelled().len() > 2 && perp.warnings().is_empty());
 }
 
+/// The engine's words for a stop its cancel found already gone (TEAL-1262), filled, fired or
+/// never proven, all read as gone: the cancel is not reported as refused, nor sent again
+/// before the orders are read.
+#[test]
+fn a_cancel_that_found_its_stop_gone_reads_as_gone() {
+    use safe_cex_engine::error::{GONE_ORDER_TEXT, already_filled, closed_unconfirmed};
+    for error in [
+        already_filled(SYMBOL, None),
+        already_filled(SYMBOL, Some((2.0, 2.0))),
+        closed_unconfirmed(SYMBOL, GONE_ORDER_TEXT, false),
+        closed_unconfirmed(SYMBOL, GONE_ORDER_TEXT, true),
+    ] {
+        assert!(says_order_gone(&error.message), "{}", error.message);
+    }
+}
+
 // TEAL-1099, NX #12522: a positions list that is out of date proves a side neither open nor flat. What it shows is still
 // protected; nothing is loosened, sized down, cancelled or judged from it until a list is current again.
 // Every case runs on both sides: a short is the long mirrored at 60,000.

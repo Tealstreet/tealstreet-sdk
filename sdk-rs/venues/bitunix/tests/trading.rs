@@ -1371,7 +1371,11 @@ fn a_stale_tpsl_does_not_abort_cancel_all() {
     let mut stale_answered = false;
     let mut swept = false;
     while let Some(r) = sent.pop() {
-        let body = if r.url.contains("tpsl/cancel_order") {
+        let body = if r.url.contains("/tpsl/get_history_orders?") {
+            // The sweep found the stop gone: its history says how it ended (TEAL-1262).
+            r#"{"code":0,"data":{"total":"1","orderList":[{"id":"protect","symbol":"BTCUSDT","status":"CANCELED"}]}}"#
+                .to_owned()
+        } else if r.url.contains("tpsl/cancel_order") {
             stale_answered = true;
             r#"{"code":20007,"msg":"Order not found. It may have been filled or canceled"}"#
                 .to_owned()
@@ -1397,7 +1401,12 @@ fn a_stale_tpsl_does_not_abort_cancel_all() {
             .iter()
             .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, .. })));
         sent.extend(actions.into_iter().filter_map(|a| match a {
-            Action::Http(r) if r.method != safe_cex_engine::Method::Get => Some(r),
+            Action::Http(r)
+                if r.method != safe_cex_engine::Method::Get
+                    || r.url.contains("/tpsl/get_history_orders?") =>
+            {
+                Some(r)
+            }
             _ => None,
         }));
     }

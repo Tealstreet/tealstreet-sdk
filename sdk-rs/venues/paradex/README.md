@@ -67,6 +67,10 @@ Multi-operation cancellation commands report only their first Unknown, retaining
 that physical request's correlation while attempting every remaining cancel.
 Proof failures identify the latest physical proof read, or the preceding cancel
 when no proof read was sent; transport failures omit status.
+A cancel answered `ORDER_ID_NOT_FOUND`, or `ALREADY_CLOSED` in a pair, does not say whether the
+order filled, so it ends as the order's own closed row says (TEAL-1262, "A cancel that finds its order already gone" in `sdk-rs/README.md`). `GET /orders/{id}` answers open orders only, so the row comes from
+`/orders-history?status=CLOSED`, by market and client ID, newest 100. A `cancel_reason` with some
+size left is a cancel; no reason and nothing left is a fill; anything else stays Unknown.
 Leverage requests carry a JSON integer.
 After an amendment, another amendment requires coherent native order evidence;
 an old replica response cannot restore the previous signed price, size or trigger.

@@ -24,6 +24,9 @@ enum Why {
     Refused(String),
     NotSent(String),
     Unconfirmed,
+    /// Found gone: what its own status proves, in the words of `gone_order` (TEAL-1262).
+    #[cfg_attr(not(feature = "gone-orders"), allow(dead_code))]
+    Gone(String),
     /// Not in the open orders list, which is complete or still loading.
     Missing {
         loaded: bool,
@@ -54,6 +57,8 @@ struct Split {
     queue: VecDeque<Vec<usize>>,
     /// The part the venue has now; empty between two parts.
     running: Vec<usize>,
+    /// The part found an order gone, and the engine is reading how that order ended.
+    proving: bool,
     loaded: bool,
     /// It arrived under its host's send authority.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -74,6 +79,14 @@ pub(crate) enum Terminal {
     Ends(Result<String, VenueError>),
     /// One part's: the next part is still to be sent.
     Held,
+}
+
+/// What the proof of a cancel's gone orders ends.
+#[cfg(feature = "gone-orders")]
+pub(crate) enum Proven {
+    /// A command that was never split.
+    Whole(Result<String, VenueError>),
+    Part(Terminal),
 }
 
 /// The host ended the command between two parts, so no further cancel goes out.
@@ -159,6 +172,7 @@ impl Splits {
             targets,
             queue,
             running: Vec::new(),
+            proving: false,
             loaded: store.loaded().orders,
             fenced,
             stopped: None,
@@ -167,13 +181,13 @@ impl Splits {
         self.active.last_mut().and_then(|split| split.next(store))
     }
 
-    /// Whether `command` waits here between two parts, so a new one may not reuse its ID.
+    /// Whether `command` waits here for its next part or for the proof of a gone order, so a
+    /// new one may not reuse its ID.
     pub(crate) fn waits(&self, command: CommandId) -> bool {
         self.dispatching != Some(command)
-            && self
-                .active
-                .iter()
-                .any(|split| split.command == command && split.running.is_empty())
+            && self.active.iter().any(|split| {
+                split.command == command && (split.running.is_empty() || split.proving)
+            })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -211,6 +225,32 @@ impl Splits {
             return Terminal::Ends(result);
         }
         self.active[at].settle(result);
+        self.go_on(at)
+    }
+
+    /// The part `command` has at its venue ends with the proof of its gone orders.
+    #[cfg(feature = "gone-orders")]
+    pub(crate) fn prove(&mut self, command: CommandId) -> bool {
+        let split = self.active.iter_mut().find(|s| s.command == command);
+        split.map(|split| split.proving = true).is_some()
+    }
+
+    #[cfg(feature = "gone-orders")]
+    pub(crate) fn proven(
+        &mut self,
+        command: CommandId,
+        result: Result<String, VenueError>,
+    ) -> Proven {
+        let mut active = self.active.iter();
+        let Some(at) = active.position(|split| split.command == command && split.proving) else {
+            return Proven::Whole(result);
+        };
+        self.active[at].proving = false;
+        self.active[at].settle_proven(result);
+        Proven::Part(self.go_on(at))
+    }
+
+    fn go_on(&mut self, at: usize) -> Terminal {
         if self.active[at].stopped.is_none() && !self.active[at].queue.is_empty() {
             return Terminal::Held;
         }
@@ -399,6 +439,44 @@ impl Split {
         self.stopped = stops;
     }
 
+    /// A part whose gone orders are read as far as they will be: `error` has a row for each
+    /// order of the part.
+    #[cfg(feature = "gone-orders")]
+    fn settle_proven(&mut self, result: Result<String, VenueError>) {
+        let error = match result {
+            Ok(data) => return self.settle(Ok(data)),
+            Err(error) => error,
+        };
+        let part = std::mem::take(&mut self.running);
+        let rows = error.elements.map_or_else(Vec::new, |rows| rows.0);
+        for (at, row) in part.iter().zip(rows) {
+            self.targets[*at].ending = Some(match row.result {
+                ElementResult::NotSent { error: Some(own) }
+                | ElementResult::Unknown { error: own } => {
+                    Ending::Failed(Why::Gone(own.message.clone()), own)
+                }
+                _ => Ending::Cancelled,
+            });
+        }
+        // A leg without an order of its own went only if its entry did: a fill may have armed it.
+        for at in &part {
+            let target = &self.targets[*at];
+            let entry = part.iter().map(|own| &self.targets[*own]).find(|own| {
+                own.id != target.id && crate::order_locks::native(&target.id) == own.id
+            });
+            if matches!(target.ending, Some(Ending::Cancelled))
+                && matches!(
+                    entry.and_then(|own| own.ending.as_ref()),
+                    Some(Ending::Failed(..))
+                )
+            {
+                let unproven = VenueError::new(crate::error::GONE_ORDER_TEXT);
+                let ending = self.failed(*at, unproven.outcome(Outcome::Unknown));
+                self.targets[*at].ending = Some(ending);
+            }
+        }
+    }
+
     /// `error` in words that name the order. Only a refusal or an unsent cancel is definite.
     fn failed(&self, at: usize, mut error: VenueError) -> Ending {
         error.elements = None;
@@ -504,6 +582,10 @@ impl Split {
             None
         };
         let mut whole = self.stopped.as_ref().unwrap_or(first).clone();
+        // An expected refusal is one only when it is the whole answer.
+        if outcome != Some(Outcome::Rejected) {
+            whole.cause_code = whole.cause_code.filter(|cause| !cause.expected_refusal());
+        }
         if self.stopped.is_none() && failed.iter().any(|error| error.kind != first.kind) {
             whole.kind = None;
         }
@@ -563,6 +645,7 @@ fn said(why: &Why, rows: &[&Target]) -> String {
             &format!("The cancel of {theirs} was not sent, so {they} may still be open"),
             reason,
         ),
+        Why::Gone(text) => text.clone(),
         Why::Unconfirmed => format!(
             "We couldn’t confirm the cancel of {theirs}, so {they} may still be open. Check your open orders and fills before trying again."
         ),

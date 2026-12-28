@@ -7,6 +7,7 @@ use crate::{
     wire::StrictNumber as Number,
 };
 use safe_cex_engine::Level;
+use safe_cex_engine::gone_order::{GoneRead, OrderEnd};
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{OrderSide, OrderType, PlaceOrderOpts, TimeInForce};
 use safe_cex_engine::num;
@@ -1568,7 +1569,13 @@ impl Trading {
                 }
             }
             Kind::Cancel { ids, .. } if ids.len() == 2 => {
-                decode_cancels(response.body, ids).map(|()| Vec::new())
+                let closed = decode_cancels(response.body, ids)?;
+                if let Some(job) = self.jobs.get(&request.job) {
+                    for id in &closed {
+                        cx.cancel_found_gone(job.command, id, None);
+                    }
+                }
+                Ok(Vec::new())
             }
             Kind::Leverage {
                 symbol, leverage, ..
@@ -1583,6 +1590,9 @@ impl Trading {
             _ => Ok(Vec::new()),
         });
         let result = if already_gone {
+            if let (Kind::Cancel { ids, .. }, Some(job)) = (kind, self.jobs.get(&request.job)) {
+                cx.cancel_found_gone(job.command, &ids[0], None);
+            }
             Ok(Vec::new())
         } else {
             result.map_err(|error| match crate::success(response) {
@@ -2714,7 +2724,8 @@ fn decode_placement(
         error,
     })
 }
-fn decode_cancels(body: &str, ids: &[String]) -> Result<(), String> {
+/// Every id must be answered; returns those Paradex says had already closed.
+fn decode_cancels(body: &str, ids: &[String]) -> Result<Vec<String>, String> {
     #[derive(Deserialize)]
     struct Row {
         id: Option<String>,
@@ -2727,8 +2738,12 @@ fn decode_cancels(body: &str, ids: &[String]) -> Result<(), String> {
     let batch: Batch =
         serde_json::from_str(body).map_err(|_| "invalid Paradex cancellation response")?;
     let mut seen = HashSet::new();
+    let mut closed = Vec::new();
     for row in batch.results {
         let id = row.id.ok_or("uncorrelated Paradex cancellation result")?;
+        if row.status == "ALREADY_CLOSED" {
+            closed.push(id.clone());
+        }
         if !ids.contains(&id)
             || !seen.insert(id)
             || !matches!(
@@ -2742,7 +2757,45 @@ fn decode_cancels(body: &str, ids: &[String]) -> Result<(), String> {
     if seen.len() != ids.len() {
         return Err("Paradex batch cancellation missing IDs".into());
     }
-    Ok(())
+    Ok(closed)
+}
+/// The closed orders a gone order is looked up in: `GET /orders/{id}` answers open ones only.
+pub(crate) fn closed_order_path(cx: &Cx<'_, Pending>, read: &GoneRead) -> String {
+    let mut path = String::from("/orders-history?status=CLOSED&page_size=100");
+    if let Some(market) = cx.store.market(&read.symbol) {
+        path.push_str(&format!("&market={}", encode(&market.id)));
+    }
+    let client = (read.order.as_ref()).and_then(|order| order.client_order_id.as_deref());
+    if let Some(client) = client.filter(|client| !client.is_empty()) {
+        path.push_str(&format!("&client_id={}", encode(client)));
+    }
+    path
+}
+/// How the order ended by its own closed row (TEAL-1262). Only a cancel gives a reason, so a
+/// row with neither a reason nor a full fill proves nothing.
+pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
+    #[derive(Deserialize)]
+    struct Row {
+        id: String,
+        status: String,
+        size: String,
+        remaining_size: String,
+        #[serde(default)]
+        cancel_reason: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Page {
+        results: Vec<Row>,
+    }
+    let page = serde_json::from_str::<Page>(body).ok()?;
+    let row = (page.results.iter()).find(|row| row.id == id && row.status == "CLOSED")?;
+    let size = row.size.parse::<f64>().ok().filter(|size| *size > 0.)?;
+    let left = (row.remaining_size.parse::<f64>().ok()).filter(|left| *left >= 0.)?;
+    match row.cancel_reason.as_deref().unwrap_or_default() {
+        "" if left == 0. => Some(OrderEnd::filled(size, size)),
+        reason if !reason.is_empty() && left > 0. => Some(OrderEnd::Cancelled),
+        _ => None,
+    }
 }
 
 /// Refused before any request was sent.
@@ -2852,7 +2905,7 @@ mod tests {
     #[test]
     fn cancel_results_require_every_exact_id_and_successful_status() {
         let ids = vec!["first".into(), "second".into()];
-        assert!(decode_cancels(r#"{"results":[{"id":"second","status":"ALREADY_CLOSED"},{"id":"first","status":"QUEUED_FOR_CANCELLATION"}]}"#, &ids).is_ok());
+        assert!(decode_cancels(r#"{"results":[{"id":"second","status":"ALREADY_CLOSED"},{"id":"first","status":"QUEUED_FOR_CANCELLATION"}]}"#, &ids).is_ok_and(|closed| closed == ["second"]));
         for body in [
             r#"{"results":[{"id":"first","status":"QUEUED_FOR_CANCELLATION"}]}"#,
             r#"{"results":[{"id":"first","status":"NOT_FOUND"},{"id":"second","status":"ALREADY_CLOSED"}]}"#,

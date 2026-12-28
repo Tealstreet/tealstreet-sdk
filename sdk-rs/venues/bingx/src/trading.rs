@@ -25,8 +25,10 @@ mod write_plan;
 /// incorrect key, IP not whitelisted. Reads and writes share this one list.
 pub(crate) const KEY_REFUSALS: [i64; 4] = [100001, 100004, 100413, 100419];
 use crate::sign::{Credentials, Params};
+pub(crate) use cascade::order_end;
 use context::{Entry, SERIAL, TABLE};
 use safe_cex_engine::classify::{Intent, Native, NativeCode, Verdict, WriteFact};
+use safe_cex_engine::error::{GONE_ORDER_TEXT, closed_unconfirmed};
 use safe_cex_engine::model::{
     MarginType, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus, OrderType,
     PlaceOrderOpts, PositionSide, StopTriggerType, TimeInForce,
@@ -47,7 +49,7 @@ use std::{
 };
 use write_plan::Journals;
 
-const ORDER: &str = "/openApi/swap/v2/trade/order";
+pub(crate) const ORDER: &str = "/openApi/swap/v2/trade/order";
 /// Whether one REST order row is the given id and proves it carried no protection.
 pub type ReprovesRow = fn(&str, &str, &Cx<'_, Pending>) -> bool;
 const REPLACED_UNCONFIRMED: &str =
@@ -1801,6 +1803,14 @@ impl Trading {
             }
         };
         cx.store.metadata_write_finished(request.command);
+        if absent
+            && result.is_ok()
+            && let Call::Cancel { ids, .. } = &request.call
+        {
+            for id in ids {
+                cx.cancel_found_gone(request.command, id, None);
+            }
+        }
         if !absent
             && (result.is_ok() || canceled)
             && cx.validate_http_write_effects(&request.context).is_ok()
@@ -1842,7 +1852,14 @@ impl Trading {
             || result
                 .as_ref()
                 .is_err_and(|error| error.outcome == Some(Outcome::Unknown)));
-        run.writes.settle(&request, &result, canceled);
+        if absent {
+            // Seen only when the command fails over another order: a success waits for
+            // each gone order's own status (TEAL-1262).
+            let gone = closed_unconfirmed("", GONE_ORDER_TEXT, false);
+            run.writes.settle(&request, &Err(gone), canceled);
+        } else {
+            run.writes.settle(&request, &result, canceled);
+        }
         let uncertain = result
             .as_ref()
             .is_err_and(|error| error.outcome == Some(Outcome::Unknown));
@@ -2089,6 +2106,13 @@ impl Trading {
             return;
         };
         if let Some(cascade) = run.job.cascade.as_mut() {
+            if let Some(id) = cascade.entry_id(link)
+                && (200..300).contains(&response.status)
+                && let Some(end) = order_end(response.body, id)
+            {
+                // Read here already: the gone entry's cancel needs no second read.
+                cx.cancel_found_gone(request.command, id, Some(end));
+            }
             let follow = cascade.after_read(link, response.status, response.body, &facts);
             if !follow.is_empty()
                 && let Err(error) = cx.plan_independent_writes(&request.context, 120, 120_000)

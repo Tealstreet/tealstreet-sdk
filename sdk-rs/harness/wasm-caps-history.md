@@ -6495,3 +6495,39 @@ Combined is master's 20,278,272 B plus this PR's own raise of 22,528 B. The expe
 | --- | ---: | ---: | ---: | ---: |
 | okx | 2476133 | 2465792 | 2487296 | 11163 |
 | combined | 20274242 | 20278272 | 20300800 | 26558 |
+
+## 2026-12-27 — list places kept across updates (#4740)
+
+At `8756e7c3` the engine's `keep_places` (positions and orders keep their place in the list) grows every
+venue module. Four families and the combined build go over their caps. Rule 17 adds the 10,240 B reserve to each
+measurement and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | [3270804](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52067641164/job/160995401865) | 3264512 | 3281920 | 11116 | n/a |
+| bybit | [3065229](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52067641164/job/160995401903) | 3059712 | 3076096 | 10867 | n/a |
+| kucoinspot | [2928828](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52067641164/job/160995402086) | 2924544 | 2939904 | 11076 | n/a |
+| woo | [3197070](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52067641164/job/160995402129) | 3193856 | 3208192 | 11122 | n/a |
+| combined | [20168347](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52067641164/job/160995401355) | 20148224 | 20178944 | 10597 | n/a |
+
+## 2026-12-27 — Bitget for list places on top of ticker interest (#4740)
+
+At `180ba053`, `keep_places` on top of master's Bitget ticker interest (#4620) puts the family 3,554 B over its
+cap. No other family and not the combined build goes over at that head. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | [3312098](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52096358229/job/161089377700) | 3308544 | 3322880 | 10782 | n/a |
+
+Merged with master `6a1c6fb61b`, the combined, KuCoin Spot and WOO caps take master's values until CI measures the merge.
+
+## 2026-12-27 — Hyperliquid for cancels that find the order gone (#4742)
+
+At `306db5b7`, reading an already-gone order's status before a cancel counts as done (TEAL-1262) puts the family
+7,447 B over its cap. The combined build stays under its own, unchanged. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| hyperliquid | [2735383](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52101399037/job/161103554676) | 2727936 | 2746368 | 10985 | n/a |

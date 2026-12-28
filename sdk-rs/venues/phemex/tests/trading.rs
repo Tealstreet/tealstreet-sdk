@@ -1159,6 +1159,22 @@ fn cancel_named_by(
     )
 }
 
+/// The status read of an order a cancel found gone (TEAL-1262).
+fn gone_read(a: &[Action], id: &str) -> HttpRequest {
+    let read = requests(a)
+        .into_iter()
+        .find(|r| r.url.contains("/api-data/g-futures/orders/by-order-id?"))
+        .expect("one status read");
+    assert_eq!(read.method, Method::Get);
+    assert_eq!(p(&read, "orderID").as_deref(), Some(id));
+    assert_eq!(p(&read, "symbol").as_deref(), Some("BTCUSDT"));
+    read
+}
+
+fn gone_order(id: &str, status: &str, filled: &str) -> Value {
+    json!([{"orderId":id,"symbol":"BTCUSDT","side":"Buy","ordType":"Limit","ordStatus":status,"orderQtyRq":"0.1","cumQtyRq":filled}])
+}
+
 /// The algos cancel an order whose row and kept copy are gone with its symbol
 /// (AGT-394). In one-way mode that and its id are all Phemex needs.
 #[test]
@@ -1181,7 +1197,11 @@ fn an_id_never_seen_is_cancelled_by_its_named_symbol() {
         assert_eq!(p(r, "orderID").as_deref(), Some("stranger"));
         assert_eq!(p(r, "symbol").as_deref(), Some("BTCUSDT"));
         assert_eq!(p(r, "posSide").as_deref(), Some("Merged"));
-        let a = respond(&mut e, r, answer);
+        let mut a = respond(&mut e, r, answer);
+        if status == "gone" {
+            let read = gone_read(&a, "stranger");
+            a = respond(&mut e, &read, gone_order("stranger", "Canceled", "0"));
+        }
         assert!(done(&a).is_ok(), "{status}: {:?}", done(&a));
         assert!(e.store().order("stranger").is_none(), "{status}");
     }
@@ -4080,6 +4100,9 @@ fn a_cancel_of_a_gone_order_settles_and_never_replaces() {
         &writes(&a)[0],
         r#"{"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}"#,
     );
+    assert!(!settled(&a, 1), "held until the order's status");
+    let read = gone_read(&a, "old");
+    let a = respond(&mut e, &read, gone_order("old", "Canceled", "0"));
     assert!(done(&a).is_ok());
     assert!(e.store().order("old").is_none());
 
@@ -4093,6 +4116,156 @@ fn a_cancel_of_a_gone_order_settles_and_never_replaces() {
     );
     assert!(writes(&a).is_empty(), "it may have filled");
     assert!(done(&a).unwrap_err().contains("replacement was not sent"));
+}
+
+/// TEAL-1262: 10002 covers a fill too, so the order's own status decides.
+#[test]
+fn a_cancel_that_found_its_order_gone_says_what_the_status_proves() {
+    use safe_cex_engine::Outcome;
+    use safe_cex_engine::error::ErrorCause;
+    const WHOLE: &str = r#"{"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}"#;
+    let row = format!(r#"{{"code":0,"msg":"","data":[{GONE_ROW}]}}"#);
+    for answer in [WHOLE, row.as_str()] {
+        for (status, filled, outcome, said) in [
+            ("Filled", "0.1", Outcome::Rejected, "already filled"),
+            ("Triggered", "0", Outcome::Unknown, "already triggered"),
+        ] {
+            let (mut e, _) = authenticated("OneWay");
+            bracketed_limit(&mut e);
+            let a = command(
+                &mut e,
+                Command::CancelOrders {
+                    command: 1,
+                    ids: vec!["old".into()],
+                },
+            );
+            let a = raw(&mut e, &writes(&a)[0], answer);
+            assert!(!settled(&a, 1), "held until the order's status");
+            let read = gone_read(&a, "old");
+            let a = respond(&mut e, &read, gone_order("old", status, filled));
+            let error = failure(&a);
+            assert_eq!(error.outcome, Some(outcome), "{status}");
+            assert!(error.message.contains(said), "{}", error.message);
+            assert_eq!(
+                error.cause_code == Some(ErrorCause::OrderGone),
+                status == "Filled"
+            );
+            assert!(writes(&a).is_empty(), "never resent");
+        }
+    }
+}
+
+/// Any fill of the entry arms its attached leg, so a named one goes with the entry only on
+/// an explicit zero fill.
+#[test]
+fn a_named_attached_leg_is_cancelled_only_when_its_entry_never_filled() {
+    let mut unfilled = gone_order("old", "Canceled", "0");
+    unfilled[0].as_object_mut().unwrap().remove("cumQtyRq");
+    for (row, gone) in [
+        (gone_order("old", "Canceled", "0"), true),
+        (gone_order("old", "Canceled", "0.04"), false),
+        (unfilled, false),
+        (gone_order("old", "Filled", "0.1"), false),
+    ] {
+        let (mut e, _) = authenticated("OneWay");
+        bracketed_limit(&mut e);
+        let a = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 1,
+                ids: vec!["old".into(), "old__stop_loss".into()],
+            },
+        );
+        let mut a = raw(
+            &mut e,
+            &writes(&a)[0],
+            r#"{"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}"#,
+        );
+        let mut timers = a.clone();
+        for _ in 0..2 {
+            let read = gone_read(&a, "old");
+            a = respond(&mut e, &read, row.clone());
+            timers.extend(a.clone());
+        }
+        if gone {
+            assert!(done(&a).is_ok(), "{row}");
+            continue;
+        }
+        assert!(!settled(&a, 1), "{row}");
+        let bound = timers
+            .iter()
+            .filter_map(|x| match x {
+                Action::SetTimer { timer, at_ms } if *at_ms <= 7_000. => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let (timer, wake) = bound.expect("the bound");
+        let a = at(&mut e, wake, Event::TimerFired { timer });
+        assert_eq!(
+            failure(&a).outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{row}"
+        );
+    }
+}
+
+/// An open or unlisted order, or a failed read, proves nothing: unknown at the bound.
+#[test]
+fn a_gone_order_whose_status_cannot_be_read_is_unknown() {
+    let (mut e, _) = authenticated("OneWay");
+    bracketed_limit(&mut e);
+    let a = command(
+        &mut e,
+        Command::CancelOrders {
+            command: 1,
+            ids: vec!["old".into()],
+        },
+    );
+    let mut a = raw(
+        &mut e,
+        &writes(&a)[0],
+        r#"{"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}"#,
+    );
+    let mut now = 1001.;
+    let mut reads = 0;
+    let bodies = [
+        gone_order("old", "New", "0").to_string(),
+        "[]".to_owned(),
+        r#"{"code":10500,"msg":"busy"}"#.to_owned(),
+    ];
+    while !settled(&a, 1) {
+        if let Some(read) = requests(&a)
+            .iter()
+            .find(|r| r.url.contains("/orders/by-order-id?"))
+        {
+            let body = &bodies[reads % bodies.len()];
+            reads += 1;
+            a.retain(|x| !matches!(x, Action::Http(r) if r.id == read.id));
+            a.extend(reply(&mut e, now, read, 200, body));
+            continue;
+        }
+        let next = a
+            .iter()
+            .filter_map(|x| match x {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let (timer, wake) = next.expect("the wait is bounded");
+        assert!(wake <= 7_000., "the wait is bounded: {wake}");
+        a.retain(|x| !matches!(x, Action::SetTimer { timer: t, .. } if *t == timer));
+        now = now.max(wake);
+        a.extend(at(&mut e, now, Event::TimerFired { timer }));
+    }
+    assert!(reads >= 3, "{reads} reads");
+    let error = failure(&a);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(error.cause_code, None);
+    assert!(
+        error.message.contains("Check your fills"),
+        "{}",
+        error.message
+    );
 }
 
 #[test]
@@ -4214,6 +4387,8 @@ fn a_batch_gone_row_with_null_identity_resolves_by_position() {
         pending_cancel_ack(ids[0])
     );
     let a = raw(&mut e, r, &body);
+    let read = gone_read(&a, ids[1]);
+    let a = respond(&mut e, &read, gone_order(ids[1], "Canceled", "0"));
     assert!(done(&a).is_ok());
     assert_eq!(
         e.store().order(ids[0]).unwrap().status,

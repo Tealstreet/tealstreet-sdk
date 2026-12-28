@@ -125,11 +125,11 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   resting (terminal, Triggered, PendingCancel) are never edited and need
   neither; one with no price keeps the stored order's price, or zero. Before this, one such row made the whole orders snapshot malformed and
   froze every write (TEAL-21).
-- A native `110001` cancel answer satisfies the cancellation intent without a
-  resend. Existing fresh-read, fill-retention and unknown-outcome protections
+- A native `110001`/`170213` cancel answer is never resent, and does not say whether the
+  order filled: a plain cancel ends as the order's own status says (TEAL-1262, "A cancel that finds its order already gone" in `sdk-rs/README.md`). Existing fresh-read, fill-retention and unknown-outcome protections
   remain authoritative; it does not invent a cancellation or fill event.
-  That answer for a whole batch, without naming its orders, proves none of them ended, so
-  each stays Unknown (TEAL-1306).
+  That answer for a whole batch, without naming its orders, has each of them read
+  (TEAL-1306).
 - A cancel of several orders goes out in parts of up to ten orders of one category, or one
   order each without a batch endpoint, and a refused part or row stops no other; see
   [Cancelling several orders at once](../../README.md#cancelling-several-orders-at-once-teal-1306).

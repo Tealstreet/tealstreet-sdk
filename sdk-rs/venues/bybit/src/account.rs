@@ -197,6 +197,11 @@ pub enum Request {
         symbol: String,
         stop_loss: bool,
     },
+    /// How an order a cancel found gone ended (`Venue::read_gone_order`).
+    GoneOrder {
+        token: u64,
+        id: String,
+    },
 }
 
 /// One order row as the store holds it: the order and its attached
@@ -3638,6 +3643,12 @@ impl BybitLinear {
             }
         }
         match request {
+            Request::GoneOrder { token, id } => {
+                let end = outcome
+                    .ok()
+                    .and_then(|body| crate::trading::order_end(body, &id));
+                cx.gone_order_read(token, end);
+            }
             Request::AttachedLeg {
                 command,
                 parent,
