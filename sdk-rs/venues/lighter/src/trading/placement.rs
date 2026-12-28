@@ -8,8 +8,9 @@ use safe_cex_engine::request_context::{PendingPlacement, Scope};
 
 /// Ten seconds bounds the proof; past it the outcome is reported Unknown.
 pub(super) const PROOF_BOUND_MS: u32 = 10_000;
-/// A read that hangs must not use up the bound: the next one may answer.
-const PROOF_READ_MS: u32 = 4_000;
+/// A read this slow gets a second one beside it, so one that hangs cannot use up the bound. The
+/// slow one is not dropped: its late answer still counts.
+const SLOW_READ_MS: f64 = 4_000.0;
 const POLL_MS: [f64; 5] = [250.0, 500.0, 1_000.0, 1_500.0, 2_000.0];
 /// `accountOrders` accepts at most 20 client order indexes per read.
 const ROWS_PER_READ: usize = 20;
@@ -26,7 +27,10 @@ pub(super) struct Proof {
     pub deadline: f64,
     pub token: u64,
     polls: usize,
-    inflight: bool,
+    /// How many reads were sent; a read's number says what it started after.
+    reads: u64,
+    /// The newest read, while its answer is still awaited.
+    waiting: Option<u64>,
     verdicts: HashMap<String, Verdict>,
     pub outcome: Option<Result<(), VenueError>>,
     /// A ModifyOrder: only its `tx` can prove it, and its receipt names the order.
@@ -34,6 +38,9 @@ pub(super) struct Proof {
     target: Option<ModifyTarget>,
     /// The modify tx's venue `transaction_time` in ms (µs precision), once read back executed.
     executed_at: Option<f64>,
+    /// Placements whose executed transaction reports an error, with its words and the
+    /// number of reads sent by then: only a later `accountOrders` read can say nothing filled.
+    errored: HashMap<String, (u64, String)>,
 }
 /// The stored row a proven plain limit modify leaves (TEAL-219).
 pub(super) struct ModifyTarget {
@@ -71,13 +78,27 @@ enum Verdict {
     Refused(String),
 }
 pub enum ProofRead {
-    Orders { token: u64 },
-    Tx { token: u64, id: String },
+    /// The client order indexes it asks for.
+    Orders {
+        token: u64,
+        number: u64,
+        ids: Vec<String>,
+    },
+    Tx {
+        token: u64,
+        number: u64,
+        id: String,
+    },
 }
 impl ProofRead {
     fn token(&self) -> u64 {
         match self {
-            Self::Orders { token } | Self::Tx { token, .. } => *token,
+            Self::Orders { token, .. } | Self::Tx { token, .. } => *token,
+        }
+    }
+    fn number(&self) -> u64 {
+        match self {
+            Self::Orders { number, .. } | Self::Tx { number, .. } => *number,
         }
     }
 }
@@ -98,12 +119,14 @@ impl Proof {
             deadline,
             token,
             polls: 0,
-            inflight: false,
+            reads: 0,
+            waiting: None,
             verdicts: HashMap::new(),
             outcome: None,
             modify: false,
             target: None,
             executed_at: None,
+            errored: HashMap::new(),
         }
     }
     pub(super) fn modify(
@@ -122,12 +145,14 @@ impl Proof {
             deadline,
             token,
             polls: 0,
-            inflight: false,
+            reads: 0,
+            waiting: None,
             verdicts: HashMap::new(),
             outcome: None,
             modify: true,
             target,
             executed_at: None,
+            errored: HashMap::new(),
         }
     }
     /// A plain limit modify reads its census once proven, not at the ACK: one answered
@@ -219,8 +244,10 @@ struct TxReply {
 const REDUCE_ONLY_STATUS: &str = "canceled-reduce-only";
 /// Lighter's words for a reduce-only order with nothing on that side to reduce.
 const NOTHING_TO_REDUCE: &str = "invalid reduce only direction";
+const NOTHING_TO_REDUCE_CODE: u64 = 21738;
 /// Its words for an edit of an order that has already filled or been cancelled.
 const ORDER_ENDED: &str = "invalid order index";
+const ORDER_ENDED_CODE: u64 = 21700;
 /// Keeps its words below, which then end with the engine's post-only reason.
 const POST_ONLY_STATUS: &str = "canceled-post-only";
 /// Native order statuses that refuse an order before it ever rests or fills.
@@ -246,7 +273,10 @@ fn executed(status: u64) -> bool {
 fn reason_text(status: &str) -> Option<&'static str> {
     refusal_text(status).or(match status {
         "canceled-expired" => Some("the order expired without filling"),
-        _ if status.starts_with("cancel") => Some("the order ended without filling"),
+        // Exact statuses: a transaction's own words may also start with "cancel".
+        "canceled" | "cancelled" | "canceled-oco" | "canceled-child" | "canceled-liquidation" => {
+            Some("the order ended without filling")
+        }
         _ => None,
     })
 }
@@ -306,8 +336,7 @@ pub(crate) fn leg_decision(
 /// A refused placement in the user's words.
 fn refused(native: &str) -> VenueError {
     if matches!(native, REDUCE_ONLY_STATUS | NOTHING_TO_REDUCE) {
-        return VenueError::reduce_only_refused(native)
-            .cause_code(ErrorCause::ReduceOnlyNoPosition);
+        return VenueError::reduce_only_refused(native);
     }
     let message = format!(
         "Lighter did not place the order: {}",
@@ -334,10 +363,43 @@ struct EventInfo {
     message: Option<String>,
     #[serde(default)]
     reason: Option<String>,
+    /// The order this transaction created, `i` its index: zero when it created none.
+    #[serde(default)]
+    to: serde_json::Value,
+    /// Its trade, `s` the size: zero when nothing filled.
+    #[serde(default)]
+    t: serde_json::Value,
 }
-/// Lighter's words for an action its transaction could not carry out, from `ae`: plain text, or a
-/// JSON text with a code. `ae` is empty when the action worked.
-fn action_error(ae: &str) -> Option<String> {
+impl EventInfo {
+    fn made_an_order_or_fill(&self) -> bool {
+        let named =
+            |value: Option<&serde_json::Value>| value.is_some_and(|v| v.as_f64() != Some(0.0));
+        named(self.to.get("i")) || named(self.t.get("s"))
+    }
+}
+/// What an executed transaction could not do, from `ae`, which is empty when the action worked.
+struct ActionError {
+    code: Option<u64>,
+    text: String,
+    /// The transaction names an order or a fill, so a read that misses the row is only behind.
+    acted: bool,
+}
+impl ActionError {
+    /// The two answers recorded live for an action that did nothing at all: a stop with nothing to
+    /// reduce, and an edit of an order that has ended. Any other error may follow a partial fill.
+    fn changed_nothing(&self, modify: bool, stop: bool) -> bool {
+        if self.acted && !modify {
+            return false;
+        }
+        match self.code {
+            Some(NOTHING_TO_REDUCE_CODE) => stop && !modify,
+            Some(ORDER_ENDED_CODE) => modify,
+            _ => false,
+        }
+    }
+}
+/// `ae` is plain text, or a JSON text with a code.
+fn action_error(ae: &str) -> Option<ActionError> {
     #[derive(Deserialize)]
     struct Coded {
         #[serde(default)]
@@ -345,30 +407,46 @@ fn action_error(ae: &str) -> Option<String> {
         #[serde(default)]
         message: String,
     }
-    let text = match serde_json::from_str::<Coded>(ae) {
-        Ok(coded) if !coded.message.is_empty() => coded.message,
-        Ok(coded) => format!(
-            "Lighter code {}",
-            coded.code?.integer().filter(|c| *c != 0)?
-        ),
-        Err(_) => ae.trim().to_owned(),
+    let (code, text) = match serde_json::from_str::<Coded>(ae) {
+        Ok(coded) => {
+            let code = coded
+                .code
+                .as_ref()
+                .and_then(Number::integer)
+                .filter(|c| *c != 0);
+            let text = if coded.message.is_empty() {
+                format!("Lighter code {}", code?)
+            } else {
+                coded.message
+            };
+            (code, text)
+        }
+        Err(_) if matches!(ae.trim(), "null" | "0") => return None,
+        Err(_) => (None, ae.trim().to_owned()),
     };
-    (!text.is_empty()).then(|| bounded(&text))
+    (!text.is_empty()).then(|| ActionError {
+        code,
+        text: bounded(&text),
+        acted: false,
+    })
 }
 fn event_info(reply: &TxReply) -> Option<EventInfo> {
     serde_json::from_str(&reply.event_info).ok()
 }
-/// Why an executed transaction did nothing. Lighter lists no order for it, so this is the only
-/// answer there is: a stop with no position to close, or an edit of an order that has ended.
-fn undone_reason(reply: &TxReply) -> Option<String> {
-    action_error(&event_info(reply)?.ae?)
+fn execution_error(reply: &TxReply) -> Option<ActionError> {
+    let info = event_info(reply)?;
+    let error = action_error(info.ae.as_deref()?)?;
+    Some(ActionError {
+        acted: info.made_an_order_or_fill(),
+        ..error
+    })
 }
 /// A failed transaction's bounded native text; `event_info` has no schema.
 fn tx_reason(reply: &TxReply) -> String {
     let text = event_info(reply)
         .and_then(|info| {
             [
-                info.ae.as_deref().and_then(action_error),
+                info.ae.as_deref().and_then(action_error).map(|e| e.text),
                 info.error,
                 info.err,
                 info.message,
@@ -408,14 +486,15 @@ impl Lighter {
         let Some(proof) = job.proof.as_mut().filter(|p| p.outcome.is_none()) else {
             return;
         };
-        if proof.inflight {
+        if proof.waiting.is_some() {
             return;
         }
+        let number = proof.reads + 1;
         if proof.modify {
             let (token, id, hash) = (proof.token, proof.ids[0].clone(), proof.hashes[0].clone());
             proof.polls += 1;
             let url = format!("{}/api/v1/tx?by=hash&value={hash}", self.host());
-            self.proof_request(cx, url, None, None, ProofRead::Tx { token, id });
+            self.proof_request(cx, url, None, None, ProofRead::Tx { token, number, id });
             return;
         }
         // Rotate the window so a batch beyond one read's limit is read in turn.
@@ -452,7 +531,7 @@ impl Lighter {
             url,
             credential,
             Some(recipe),
-            ProofRead::Orders { token },
+            ProofRead::Orders { token, number, ids },
         );
     }
 
@@ -464,13 +543,13 @@ impl Lighter {
         recipe: Option<Box<dyn safe_cex_engine::SignStep>>,
         read: ProofRead,
     ) {
-        let token = read.token();
+        let (token, number) = (read.token(), read.number());
         let context = match cx.http_context(
             Scope::Background,
             Policy {
                 operation: Operation::Read,
                 credential,
-                timeout_ms: PROOF_READ_MS,
+                timeout_ms: 20_000,
                 pacing: None,
                 retry: RetryPolicy::Never,
             },
@@ -497,8 +576,32 @@ impl Lighter {
             self.proof_schedule(cx);
             return;
         }
-        if let Some(proof) = self.proof_mut(token) {
-            proof.inflight = true;
+        let Some(proof) = self.proof_mut(token) else {
+            return;
+        };
+        proof.reads = number;
+        proof.waiting = Some(number);
+        let deadline = proof.deadline;
+        self.clear_proof_timer(cx);
+        if cx.now + SLOW_READ_MS < deadline {
+            self.trading.proof_timer = Some(cx.set_timer(SLOW_READ_MS));
+        }
+    }
+
+    fn clear_proof_timer(&mut self, cx: &mut Cx<'_, Pending>) {
+        if let Some(timer) = self.trading.proof_timer.take() {
+            cx.clear_timer(timer);
+        }
+    }
+
+    /// The newest read ended, answered or not. An older one ending changes no plan.
+    fn proof_read_ended(&mut self, cx: &mut Cx<'_, Pending>, read: &ProofRead) {
+        let Some(proof) = self.proof_mut(read.token()) else {
+            return;
+        };
+        if proof.waiting == Some(read.number()) {
+            proof.waiting = None;
+            self.clear_proof_timer(cx);
         }
     }
 
@@ -509,7 +612,7 @@ impl Lighter {
             .active
             .as_ref()
             .and_then(|job| job.proof.as_ref())
-            .filter(|p| p.outcome.is_none())
+            .filter(|p| p.outcome.is_none() && p.waiting.is_none())
         else {
             return;
         };
@@ -533,6 +636,9 @@ impl Lighter {
                 let _ = cx.release_condition_wait(wait);
             }
         } else {
+            if let Some(proof) = self.trading.active.as_mut().and_then(|j| j.proof.as_mut()) {
+                proof.waiting = None;
+            }
             self.proof_poll(cx);
         }
         true
@@ -545,13 +651,15 @@ impl Lighter {
         response: Response<'_>,
     ) {
         let token = read.token();
+        self.proof_read_ended(cx, &read);
         let Some(proof) = self.proof_mut(token) else {
             return;
         };
-        proof.inflight = false;
         let ok = (200..300).contains(&response.status);
         match read {
-            ProofRead::Orders { .. } => {
+            ProofRead::Orders {
+                number, ids: asked, ..
+            } => {
                 let reply = serde_json::from_str::<OrdersReply>(response.body)
                     .ok()
                     .filter(|r| ok && r.code.as_ref().and_then(Number::integer) == Some(200));
@@ -575,12 +683,25 @@ impl Lighter {
                         proof.verdicts.insert(id, verdict);
                     }
                 }
+                // A missing row means no order and no fill only in a read that began after the
+                // transaction was seen to have run. An earlier one could have been too soon.
+                if reply.is_some() {
+                    for id in asked.into_iter().filter(|id| !seen.contains(id)) {
+                        if !proof.verdicts.contains_key(&id)
+                            && let Some((sent, reason)) = proof.errored.get(&id)
+                            && number > *sent
+                        {
+                            let refused = Verdict::Refused(reason.clone());
+                            proof.verdicts.insert(id, refused);
+                        }
+                    }
+                }
                 // A row that has not appeared may belong to a failed transaction.
                 let missing = reply.is_some().then(|| {
                     let rowless: Vec<(String, String)> = proof
                         .unresolved()
                         .into_iter()
-                        .filter(|id| !seen.contains(id))
+                        .filter(|id| !seen.contains(id) && !proof.errored.contains_key(id))
                         .filter_map(|id| {
                             let index = proof.ids.iter().position(|own| *own == id)?;
                             Some((id, proof.hashes.get(index)?.clone()))
@@ -594,7 +715,9 @@ impl Lighter {
                 }
                 if let Some(Some((id, hash))) = missing {
                     let url = format!("{}/api/v1/tx?by=hash&value={hash}", self.host());
-                    self.proof_request(cx, url, None, None, ProofRead::Tx { token, id });
+                    let number = self.proof_mut(token).map_or(0, |p| p.reads) + 1;
+                    let read = ProofRead::Tx { token, number, id };
+                    self.proof_request(cx, url, None, None, read);
                     return;
                 }
             }
@@ -602,12 +725,23 @@ impl Lighter {
                 let reply = serde_json::from_str::<TxReply>(response.body)
                     .ok()
                     .filter(|r| ok && r.code.as_ref().and_then(Number::integer) == Some(200));
-                let undone = reply.as_ref().and_then(undone_reason);
+                let error = reply.as_ref().and_then(execution_error);
+                let stop = proof
+                    .ids
+                    .iter()
+                    .position(|own| *own == id)
+                    .and_then(|index| proof.shapes.get(index))
+                    .is_some_and(|shape| shape.trigger);
                 let status = reply.as_ref().and_then(|r| r.status.as_ref()?.integer());
-                match (status, undone) {
+                match (status, error) {
                     // It took its nonce, so the next write keeps the one after it.
-                    (Some(status), Some(reason)) if executed(status) => {
-                        proof.verdicts.insert(id, Verdict::Refused(reason));
+                    (Some(status), Some(error)) if executed(status) => {
+                        if error.changed_nothing(proof.modify, stop) {
+                            proof.verdicts.insert(id, Verdict::Refused(error.text));
+                        } else if !proof.modify && !error.acted {
+                            let sent = proof.reads;
+                            proof.errored.entry(id).or_insert((sent, error.text));
+                        }
                     }
                     (Some(0), _) => {
                         let reason = tx_reason(reply.as_ref().unwrap());
@@ -700,10 +834,7 @@ impl Lighter {
 
     pub(crate) fn proof_failed(&mut self, cx: &mut Cx<'_, Pending>, read: ProofRead) {
         let token = read.token();
-        let Some(proof) = self.proof_mut(token) else {
-            return;
-        };
-        proof.inflight = false;
+        self.proof_read_ended(cx, &read);
         self.proof_retry(cx, token);
     }
 
@@ -812,7 +943,18 @@ impl Lighter {
             }
         } else if refused.len() == ids.len() {
             let (_, native) = &refused[0];
-            let error = self::refused(native);
+            let mut error = self::refused(native);
+            // Lighter says the same for a position on the wrong side, which is not this cause.
+            if native == NOTHING_TO_REDUCE
+                && let Some(symbol) = cx.store.order(&ids[0]).map(|order| order.symbol.clone())
+                && !cx
+                    .store
+                    .positions()
+                    .iter()
+                    .any(|p| p.symbol == symbol && p.contracts > 0.0)
+            {
+                error = error.cause_code(ErrorCause::ReduceOnlyNoPosition);
+            }
             match receipt.map(|r| cx.reject_pending_placement(r, error.clone())) {
                 Some(Ok(())) => Err(error),
                 _ => Err(uncertain("Invalid Lighter placement evidence")),
@@ -841,9 +983,7 @@ impl Lighter {
                 cx.store.remove_orders(&[id]);
             }
         }
-        if let Some(timer) = self.trading.proof_timer.take() {
-            cx.clear_timer(timer);
-        }
+        self.clear_proof_timer(cx);
         if deferred_census {
             self.refresh_orders_after_write(cx);
         } else if outcome.is_err() {

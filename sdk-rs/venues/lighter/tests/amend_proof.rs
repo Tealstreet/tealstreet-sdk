@@ -178,6 +178,25 @@ fn an_executed_modify_that_changed_nothing_is_not_success() {
     assert_eq!(tx_nonce(&send), 11);
 }
 
+/// A moved limit order can fill before the error, so only the answer known to change nothing refuses.
+#[test]
+fn a_modify_with_another_transaction_error_is_neither_done_nor_refused() {
+    let (mut e, mut timers) = ready_testnet();
+    let out = acknowledged_size_up(&mut e, &mut timers);
+    let tx = find(&out, "/api/v1/tx?by=hash&value=0xmodify").expect("tx status read");
+    let ae = json!({"code":29999,"message":"a rule of the venue"}).to_string();
+    let event_info = json!({ "ae": ae }).to_string();
+    let body = json!({"code":200,"hash":"0xmodify","status":2,"event_info":event_info});
+    reply(&mut e, &tx, 200, &body.to_string());
+    let out = advance(&mut e, &mut timers, NOW + 300.0);
+    assert_eq!(terminal(&out, 8), None, "{out:?}");
+    let out = advance(&mut e, &mut timers, NOW + 10_500.0);
+    let Some(Err(error)) = terminal(&out, 8) else {
+        panic!("an unproven edit ends: {out:?}");
+    };
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+}
+
 #[test]
 fn an_executed_modify_succeeds_and_keeps_the_nonce_sequence() {
     let (mut e, mut timers) = ready_testnet();

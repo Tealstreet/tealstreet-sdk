@@ -100,20 +100,25 @@ read), and `tx?by=hash` for a placement whose row has not appeared. An `open` or
 cancellation (`canceled-margin-not-allowed`, `-post-only`, `-reduce-only`,
 `-position-not-allowed`, `-too-much-slippage`, `-not-enough-liquidity`,
 `-self-trade`, `-invalid-balance`), an unfilled market/IOC order that ended
-(`canceled`, `canceled-expired`, ...), a failed transaction (`status` 0), or an executed one
-(2-5) whose `event_info.ae` carries an error refuses it
+(`canceled`, `canceled-expired`, ...), or a failed transaction (`status` 0) refuses it
 `Rejected` with the venue reason and withdraws the optimistic row. Only exact
 statuses resolve: `in-progress`, an unlisted spelling and a non-trigger `pending`
 keep polling. A mix of refused and live lots, or no proof by the bound, is
 Unknown; nothing is resent.
-Lighter lists no order at all for that last case, so `ae` is its only answer: a reduce-only
-order with nothing to reduce is `21738` "invalid reduce only direction", and an edit or cancel of an
-order that has ended is `21700` "invalid order index". `ae` is empty when the action worked. Such a
-transaction used its nonce (recorded live 2026-12-28, TEALSTREET-NEXT-FGM).
+An executed transaction (2-5) can still have done nothing. Its `event_info.ae` then carries an error
+and Lighter lists no order, so `ae` is the only answer. Two are recorded live (2026-12-28,
+TEALSTREET-NEXT-FGM) and refuse at once: `21738` "invalid reduce only direction", for a stop with
+nothing to reduce (no position, or one on the other side; only the first gets `ReduceOnlyNoPosition`), and `21700` "invalid order index", for an edit of an order that has ended. `ae` is
+empty when the action worked, and such a transaction used its nonce.
+**Any other `ae` refuses nothing by itself**: part of a market or IOC order may have filled first, and
+a resend would double it. It takes an `accountOrders` read that starts after the executed transaction
+was seen, asks for that order, and lists no row. A transaction that names an order (`to.i`) or a fill
+(`t.s`) is never refused for a missing row: Lighter's servers can lag each other. Without that read the
+outcome stays Unknown.
 While a read fails or shows nothing, a stop or take-profit the account's own orders already list
 under its client index counts as placed. A listed limit order does not: Lighter can still refuse it.
-Reads back off 250 ms to 2 s, and each gets 4 seconds, so one that hangs does not use up the
-bound. A proven placement keeps the legacy 100 ms pace
+Reads back off 250 ms to 2 s. One still unanswered after 4 seconds is joined by a second, so a read
+that hangs does not use up the bound; the slow one stays open and its late answer still counts. A proven placement keeps the legacy 100 ms pace
 before the command's next write, which continues from the settled call. Grouped
 TP/SL keep their stream proof and a guarded put-back keeps its `RestoreProof`.
 
@@ -129,7 +134,7 @@ refuses for margin is queued, then fails at execution and leaves the order
 unchanged. The ACK records an engine pending receipt (the engine allows one for
 an Amend intent as well as a Place) and parks the Plan under the same 10-second
 bound while `tx?by=hash` proves it. An executed transaction (status 2-5) completes
-the amend unless its `ae` carries an error; that, or a failed one (status 0),
+the amend unless its `ae` carries an error. An `ae` of `21700` or a failed transaction (status 0)
 refuses it `Rejected`, "Lighter order not
 changed: <venue text>"; anything else is Unknown by the bound. Guarded
 protective modifies keep their own proofs.

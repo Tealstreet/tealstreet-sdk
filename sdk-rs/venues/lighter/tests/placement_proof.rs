@@ -359,7 +359,8 @@ fn stop() -> Value {
 /// Lighter's answer for a transaction that ran but could not carry out its order.
 fn undone(code: u64, message: &str) -> String {
     let ae = json!({"code":code,"message":message}).to_string();
-    let event_info = json!({"ms":1,"m":1,"ae":ae}).to_string();
+    let event_info =
+        json!({"ms":1,"m":1,"t":{"p":0,"s":0},"to":{"i":0,"st":0},"ae":ae}).to_string();
     json!({"code":200,"hash":"0xplaced","status":2,"event_info":event_info}).to_string()
 }
 /// The transaction read that follows an empty first `accountOrders` read.
@@ -386,10 +387,6 @@ fn a_stop_with_nothing_to_close_is_refused_at_once_with_the_reason() {
     assert_eq!(error.message, REDUCE_ONLY_REFUSED);
     assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
     assert_eq!(error.venue_message.as_deref(), Some(native));
-    assert_eq!(
-        error.cause_code,
-        Some(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition)
-    );
     assert!(e.store().order(&id).is_none(), "its row is withdrawn");
     assert!(find(&out, "sendTx").is_none(), "nothing is resent");
 
@@ -407,26 +404,253 @@ fn a_stop_with_nothing_to_close_is_refused_at_once_with_the_reason() {
     assert!(find(&out, "sendTx").is_some(), "{out:?}");
 }
 
-#[test]
-fn an_order_its_transaction_could_not_place_is_refused_in_the_venue_words() {
+fn market() -> Value {
+    json!({"symbol":"ETH","type":"market","side":"buy","amount":0.2})
+}
+fn ioc() -> Value {
+    json!({"symbol":"ETH","type":"limit","side":"buy","amount":0.2,"price":90,
+        "timeInForce":"ImmediateOrCancel"})
+}
+/// An order whose transaction ran with an error, up to the read that starts after it.
+fn errored(order: Value, code: u64) -> (Engine<Lighter>, Timers, String, HttpRequest) {
     let (mut e, mut timers) = ready_testnet();
-    let (out, _) = acknowledged(&mut e, &mut timers, limit());
+    let (out, id) = acknowledged(&mut e, &mut timers, order);
     let tx = no_row(&mut e, &mut timers, &out);
-    reply(&mut e, &tx, 200, &undone(29999, "a rule of the venue"));
+    reply(&mut e, &tx, 200, &undone(code, "a rule of the venue"));
     let out = drain(&mut e, &mut timers);
+    assert_eq!(
+        terminal(&out),
+        None,
+        "{code} alone refuses nothing: {out:?}"
+    );
+    let out = advance(&mut e, &mut timers, NOW + 300.0);
+    let read = find(&out, "/api/v1/accountOrders?").expect("a read after the transaction");
+    assert_eq!(proof_ids(&read), std::slice::from_ref(&id));
+    (e, timers, id, read)
+}
+
+/// Lighter can fill part of an order and then report an error for the rest.
+#[test]
+fn a_partly_filled_order_is_never_refused_for_its_transaction_error() {
+    for order in [market(), ioc()] {
+        for code in [29999, 21738] {
+            for status in ["canceled", "canceled-too-much-slippage"] {
+                let (mut e, mut timers, id, read) = errored(order.clone(), code);
+                reply_at(&mut e, NOW + 300.0, &read, 200, &rows(&id, status, "0.1"));
+                let out = drain_at(&mut e, &mut timers, NOW + 300.0);
+                let placed = Some(Ok(format!("[\"{id}\"]")));
+                assert_eq!(terminal(&out), placed, "{order} {code} {status}: {out:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_transaction_error_stays_unknown_while_the_order_read_fails() {
+    let (mut e, mut timers, id, mut read) = errored(market(), 29999);
+    let mut at = NOW + 300.0;
+    loop {
+        reply_at(&mut e, at, &read, 429, "<html>Too many requests</html>");
+        let mut out = drain_at(&mut e, &mut timers, at);
+        while terminal(&out).is_none() && find(&out, "/api/v1/accountOrders?").is_none() {
+            let (timer, when) = timers
+                .iter()
+                .copied()
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .expect("a pending proof keeps a timer");
+            assert!(when < NOW + 15_000.0, "the proof bound never expired");
+            timers.retain(|(t, _)| *t != timer);
+            at = when;
+            e.handle(at, Event::TimerFired { timer });
+            out = drain_at(&mut e, &mut timers, at);
+        }
+        if let Some(result) = terminal(&out) {
+            let error = result.expect_err("nothing proved the order");
+            assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+            assert!(error.message.contains(&id), "{error:?}");
+            return;
+        }
+        read = find(&out, "/api/v1/accountOrders?").unwrap();
+    }
+}
+
+/// Lighter's servers can lag each other, so a read can miss an order its transaction names.
+#[test]
+fn a_missing_row_refuses_nothing_when_the_transaction_names_an_order_or_a_fill() {
+    for (order, trade) in [(77, 0), (0, 20)] {
+        let (mut e, mut timers) = ready_testnet();
+        let (out, id) = acknowledged(&mut e, &mut timers, market());
+        let tx = no_row(&mut e, &mut timers, &out);
+        let ae = json!({"code":29999,"message":"a rule of the venue"}).to_string();
+        let info = json!({"t":{"s":trade},"to":{"i":order},"ae":ae}).to_string();
+        let body = json!({"code":200,"status":2,"event_info":info}).to_string();
+        reply(&mut e, &tx, 200, &body);
+        let mut at = NOW + 300.0;
+        let out = advance(&mut e, &mut timers, at);
+        let read = find(&out, "/api/v1/accountOrders?").expect("a read after the transaction");
+        reply_at(&mut e, at, &read, 200, r#"{"code":200,"orders":[]}"#);
+        let out = drain_at(&mut e, &mut timers, at);
+        assert_eq!(terminal(&out), None, "{order} {trade}: {out:?}");
+        let tx = find(&out, "/api/v1/tx?by=hash").expect("the transaction is read again");
+        reply_at(&mut e, at, &tx, 200, &body);
+        at = NOW + 900.0;
+        let out = advance(&mut e, &mut timers, at);
+        let read = find(&out, "/api/v1/accountOrders?").expect("a later read");
+        reply_at(&mut e, at, &read, 200, &rows(&id, "canceled", "0.1"));
+        let out = drain_at(&mut e, &mut timers, at);
+        assert_eq!(terminal(&out), Some(Ok(format!("[\"{id}\"]"))), "{out:?}");
+    }
+}
+
+#[test]
+fn an_order_still_missing_after_its_transaction_error_is_refused_in_the_venue_words() {
+    for order in [limit(), market(), stop()] {
+        let (mut e, mut timers, id, read) = errored(order, 29999);
+        reply_at(
+            &mut e,
+            NOW + 300.0,
+            &read,
+            200,
+            r#"{"code":200,"orders":[]}"#,
+        );
+        let out = drain_at(&mut e, &mut timers, NOW + 300.0);
+        let Some(Err(error)) = terminal(&out) else {
+            panic!("a dropped order fails: {out:?}");
+        };
+        assert_eq!(
+            error.message,
+            "Lighter did not place the order: a rule of the venue"
+        );
+        assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+        assert!(e.store().order(&id).is_none(), "its row is withdrawn");
+    }
+}
+
+/// Lighter gives one answer for no position and for a position on the other side.
+#[test]
+fn only_an_account_without_a_position_is_told_it_has_none() {
+    use safe_cex_engine::ErrorCause::ReduceOnlyNoPosition;
+    for (size, cause) in [("0", Some(ReduceOnlyNoPosition)), ("2", None)] {
+        let mut opts = options();
+        opts.testnet = true;
+        let (mut e, socket, mut timers) = ready_tracked(opts);
+        message(
+            &mut e,
+            socket,
+            NOW,
+            &json!({"type":"update/account_all","channel":"account_all:718895",
+                "positions":{"1":{"market_id":1,"position":size,"sign":-1,"avg_entry_price":"100"}}})
+            .to_string(),
+        );
+        drain(&mut e, &mut timers);
+        let held = e.store().positions().iter().any(|p| p.contracts > 0.0);
+        assert_eq!(held, cause.is_none(), "the account holds {size}");
+        let (out, _) = acknowledged(&mut e, &mut timers, stop());
+        let tx = no_row(&mut e, &mut timers, &out);
+        reply(
+            &mut e,
+            &tx,
+            200,
+            &undone(21738, "invalid reduce only direction"),
+        );
+        let out = drain(&mut e, &mut timers);
+        let Some(Err(error)) = terminal(&out) else {
+            panic!("a dropped stop fails: {out:?}");
+        };
+        assert_eq!(error.cause_code, cause, "{size}: {error:?}");
+        assert_eq!(error.message, safe_cex_engine::error::REDUCE_ONLY_REFUSED);
+    }
+}
+
+#[test]
+fn a_transaction_error_that_starts_with_cancel_keeps_its_words() {
+    let (mut e, mut timers) = ready_testnet();
+    let (out, _) = acknowledged(&mut e, &mut timers, market());
+    let tx = no_row(&mut e, &mut timers, &out);
+    reply(&mut e, &tx, 200, &undone(29999, "cancel only mode"));
+    let out = advance(&mut e, &mut timers, NOW + 300.0);
+    let read = find(&out, "/api/v1/accountOrders?").expect("a read after the transaction");
+    reply_at(
+        &mut e,
+        NOW + 300.0,
+        &read,
+        200,
+        r#"{"code":200,"orders":[]}"#,
+    );
+    let out = drain_at(&mut e, &mut timers, NOW + 300.0);
     let Some(Err(error)) = terminal(&out) else {
         panic!("a dropped order fails: {out:?}");
     };
     assert_eq!(
         error.message,
-        "Lighter did not place the order: a rule of the venue"
+        "Lighter did not place the order: cancel only mode"
     );
-    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+}
+
+/// A slow read is joined by a second one, and whichever answers first proves the order.
+#[test]
+fn a_slow_read_still_proves_its_order() {
+    for late in [true, false] {
+        let (mut e, mut timers) = ready_testnet();
+        let (out, id) = acknowledged(&mut e, &mut timers, limit());
+        let slow = find(&out, "/api/v1/accountOrders?").unwrap();
+        let out = advance(&mut e, &mut timers, NOW + 4_100.0);
+        let second = find(&out, "/api/v1/accountOrders?").expect("a second read");
+        assert_eq!(terminal(&out), None, "{out:?}");
+        let (read, at) = if late {
+            (slow, NOW + 9_500.0)
+        } else {
+            (second, NOW + 4_300.0)
+        };
+        let out = advance(&mut e, &mut timers, at - 1.0);
+        assert_eq!(terminal(&out), None, "{out:?}");
+        reply_at(&mut e, at, &read, 200, &rows(&id, "open", "0"));
+        let out = drain_at(&mut e, &mut timers, at);
+        assert_eq!(terminal(&out), Some(Ok(format!("[\"{id}\"]"))), "{out:?}");
+    }
+}
+
+/// The late answer of a read sent before the transaction ran cannot say that nothing filled.
+#[test]
+fn a_late_answer_from_an_earlier_read_refuses_nothing() {
+    let (mut e, mut timers) = ready_testnet();
+    let (out, id) = acknowledged(&mut e, &mut timers, market());
+    let early = find(&out, "/api/v1/accountOrders?").unwrap();
+    let out = advance(&mut e, &mut timers, NOW + 4_000.0);
+    let second = find(&out, "/api/v1/accountOrders?").expect("a second read");
+    let at = NOW + 4_100.0;
+    reply_at(&mut e, at, &second, 200, r#"{"code":200,"orders":[]}"#);
+    let out = drain_at(&mut e, &mut timers, at);
+    let tx = find(&out, "/api/v1/tx?by=hash").expect("tx status read");
+    reply_at(&mut e, at, &tx, 200, &undone(29999, "a rule of the venue"));
+    let mut out = drain_at(&mut e, &mut timers, at);
+    reply_at(&mut e, at, &early, 200, r#"{"code":200,"orders":[]}"#);
+    out.extend(drain_at(&mut e, &mut timers, at));
+    assert_eq!(terminal(&out), None, "{out:?}");
+    // The read that does start after it finds the part that filled.
+    let out = advance(&mut e, &mut timers, NOW + 6_000.0);
+    let read = find(&out, "/api/v1/accountOrders?").expect("a read after the transaction");
+    reply_at(
+        &mut e,
+        NOW + 6_000.0,
+        &read,
+        200,
+        &rows(&id, "canceled", "0.1"),
+    );
+    let out = drain_at(&mut e, &mut timers, NOW + 6_000.0);
+    assert_eq!(terminal(&out), Some(Ok(format!("[\"{id}\"]"))), "{out:?}");
 }
 
 #[test]
 fn an_executed_transaction_without_a_reason_decides_nothing() {
-    for event_info in [r#"{\"ae\":\"\"}"#, r#"{\"ae\":\"{}\"}"#, "", "{}"] {
+    for event_info in [
+        r#"{\"ae\":\"\"}"#,
+        r#"{\"ae\":\"{}\"}"#,
+        r#"{\"ae\":\"null\"}"#,
+        r#"{\"ae\":\"0\"}"#,
+        "",
+        "{}",
+    ] {
         let (mut e, mut timers) = ready_testnet();
         let (out, _) = acknowledged(&mut e, &mut timers, stop());
         let tx = no_row(&mut e, &mut timers, &out);
