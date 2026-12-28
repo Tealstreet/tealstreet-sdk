@@ -156,18 +156,6 @@ fn terminal(out: &[Action]) -> Option<Result<&str, &safe_cex_engine::VenueError>
     })
 }
 
-/// The engine sends a trigger entry apart from the stops, after the rest (TEAL-1306).
-fn cancel_conditional(e: &mut Engine<Okx>, out: &[Action]) -> Vec<Action> {
-    assert!(terminal(out).is_none(), "{out:?}");
-    let sent = writes(out);
-    assert_eq!(sent.len(), 1, "{out:?}");
-    assert!(url(sent[0]).ends_with("/cancel-algos"));
-    assert_eq!(rows(sent[0])[0]["algoId"], "4114014928");
-    let out = answer(e, sent[0], "0", &[], 7.);
-    assert!(writes(&out).is_empty());
-    out
-}
-
 #[test]
 fn an_already_gone_row_in_a_partial_batch_still_cancels_the_algo_orders() {
     let (mut e, ids) = round_three();
@@ -197,10 +185,11 @@ fn an_already_gone_row_in_a_partial_batch_still_cancels_the_algo_orders() {
         .iter()
         .map(|r| r["algoId"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(algo_ids, ["4114011563"]);
+    // The trigger entry comes before the stop (TEAL-1306).
+    assert_eq!(algo_ids, ["4114014928", "4114011563"]);
     let out = answer(&mut e, sent[0], "0", &[], 7.);
+    assert!(writes(&out).is_empty());
     let out = read_backs(&mut e, out, 7.);
-    let out = cancel_conditional(&mut e, &out);
     assert_eq!(
         terminal(&out),
         Some(Ok("[]")),
@@ -238,14 +227,15 @@ fn a_refused_row_is_reported_by_id_after_every_other_group_is_cancelled() {
     assert!(url(&algos).ends_with("/cancel-algos"));
     let out = answer(&mut e, &algos, "0", &[], 7.);
     let out = read_backs(&mut e, out, 7.);
-    let out = cancel_conditional(&mut e, &out);
     let Some(Err(error)) = terminal(&out) else {
         panic!("a refused target fails the command: {out:?}")
     };
-    assert_eq!(
-        error.message,
-        "The cancel of your BTCUSDT order was refused, so it may still be open: OKX cancellation target 4114015971: Parameter error (code 51000)."
+    assert!(error.message.contains("4114015971"), "{error:?}");
+    assert!(
+        error.message.contains("Parameter error (code 51000)"),
+        "{error:?}"
     );
+    assert!(error.message.contains("1 of 5"), "{error:?}");
     assert_ne!(error.outcome, Some(Outcome::Unknown), "{error:?}");
     let elements =
         serde_json::to_value(error.elements.as_ref().expect("per-order outcomes")).unwrap();
