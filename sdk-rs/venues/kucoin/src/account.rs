@@ -37,6 +37,8 @@ pub struct Request {
     /// Rows that failed to map; the store keeps its copy of these IDs/symbols.
     skipped_orders: HashSet<String>,
     skipped_symbols: HashSet<String>,
+    /// Contracts of position rows on no listed market; "" is any other row that failed to map.
+    missing: Vec<String>,
     /// A position row without a symbol: absence removes no stored position.
     unidentified: bool,
     page: u32,
@@ -55,6 +57,7 @@ impl Request {
             native_ids: HashSet::new(),
             skipped_orders: HashSet::new(),
             skipped_symbols: HashSet::new(),
+            missing: Vec::new(),
             unidentified: false,
             page: 1,
             retries: 0,
@@ -811,6 +814,7 @@ impl Kucoin {
                         cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED, "KuCoin owned position market unavailable; preserving previous snapshot");
                     } else {
                         request.skipped_symbols.insert(unified.clone());
+                        request.missing.push(row.symbol.to_string());
                         cx.notice(
                             Level::Warn,
                             code::ROW_SKIPPED,
@@ -828,6 +832,10 @@ impl Kucoin {
                         let stored = cx.store.positions().iter().any(|p| p.symbol == unified);
                         let message = format!("KuCoin skipped unmappable position {symbol}");
                         self.log_position_skip(cx, unified.clone(), stored, message);
+                        let listed = cx.store.market(&unified).is_some();
+                        request
+                            .missing
+                            .push(if listed { String::new() } else { symbol });
                         request.skipped_symbols.insert(unified);
                     }
                     None => {
@@ -835,6 +843,7 @@ impl Kucoin {
                         let message = "KuCoin skipped position row without a symbol";
                         self.log_position_skip(cx, String::new(), stored, message);
                         request.unidentified = true;
+                        request.missing.push(String::new());
                     }
                 },
             },
@@ -964,6 +973,7 @@ impl Kucoin {
                 // A failed page cannot leave rows staged from that page.
                 request.skipped_orders.clear();
                 request.skipped_symbols.clear();
+                request.missing.clear();
                 request.unidentified = false;
                 if matches!(request.read, Read::Positions) {
                     request.positions.clear();
@@ -1128,10 +1138,9 @@ impl Kucoin {
                     }
                 });
                 cx.store.set_positions(positions);
-                cx.store.reconcile_positions(
-                    !request.unidentified
-                        && request.skipped_symbols.is_empty()
-                        && request.revision == self.account.revision,
+                cx.store.reconcile_positions_except(
+                    request.revision == self.account.revision,
+                    &request.missing,
                 );
             }
             Read::Orders(stop) => {
