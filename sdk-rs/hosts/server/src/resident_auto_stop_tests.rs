@@ -1706,6 +1706,18 @@ async fn a_part_filled_entry_counts_once_whatever_arrives_first() {
     assert!(unproven > right, "{unproven} against {right}");
 }
 
+// TEAL-1099: a dropped private stream changes no row, and a gap the tracker never saw would be taken for a move
+#[tokio::test]
+async fn a_positions_list_going_out_of_date_reaches_the_landed_fills_with_no_row_changed() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    for stale in [false, true, false] {
+        set_loaded(&world, |loaded| loaded.positions_stale = stale);
+        world.resident.note_landed(&Change::default());
+        assert_eq!(world.resident.landed.out_of_date(), stale);
+    }
+}
+
 // TEAL-1150: an order from elsewhere shows in the position before its own fill, and ours is taken for it. The stop
 // placed for all three stays, however long that lasts, until a read asked for after the fill agrees.
 #[tokio::test]
@@ -2286,6 +2298,23 @@ async fn a_list_back_up_to_date_wakes_the_resident_to_drop_a_resting_record() {
         assert_eq!(frozen_value(&world.resident), None);
         assert!(!world.resident.wakes(&Change::default()), "it wakes once");
     }
+}
+
+// TEAL-1099: what waits on the positions alone does not wait for an order list that is still out of date
+#[tokio::test]
+async fn a_positions_list_back_up_to_date_wakes_the_resident_once_beside_a_stale_order_list() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.resident.deliver(&delivery(1, true));
+    set_loaded(&world, |loaded| {
+        (loaded.orders_stale, loaded.positions_stale) = (true, true);
+    });
+    world.round(true).await;
+    assert!(!world.resident.wakes(&Change::default()));
+    set_loaded(&world, |loaded| loaded.positions_stale = false);
+    assert!(world.resident.wakes(&Change::default()));
+    world.round(true).await;
+    assert!(!world.resident.wakes(&Change::default()), "it wakes once");
 }
 
 // TS staleOrdersWaited: the list asked for on a reconnect gets its own wait, and with no row to wake it
