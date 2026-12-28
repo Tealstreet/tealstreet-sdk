@@ -2833,7 +2833,7 @@ number.
   earlier than it looks.** `createStoreWorker` returns the exchange-server port
   _before_ it reaches `applyWorkerConfig`, so the setter is never called on that
   path at all — this is not a question of which ops the server forwards.
-  Independently, `ExchangeServerWorker`'s `INIT_FIELDS` omits `extra`, so the
+  Independently, `ExchangeServerWorker`'s `INIT_FIELDS` sends only the HyroTrader demo mark from `extra`, so the
   hosted server already ticks on raw metadata regardless. If rate limits show up
   in hosted mode the lever has to be built server-side; do not assume this one
   covers it.
