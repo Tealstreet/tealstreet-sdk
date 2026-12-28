@@ -502,12 +502,13 @@ impl BitunixFutures {
         pending: Pending,
     ) {
         let scope = match &pending {
-            Pending::Private(read) => match read.axis {
+            Pending::Private(read) => Some(match read.axis {
                 Axis::Balance => safe_cex_engine::AccountReadScope::Balance,
                 Axis::Positions => safe_cex_engine::AccountReadScope::Positions,
                 Axis::Orders | Axis::Tpsl => safe_cex_engine::AccountReadScope::Orders,
-            },
-            _ => safe_cex_engine::AccountReadScope::Settings,
+            }),
+            Pending::GoneOrder(_) => None,
+            _ => Some(safe_cex_engine::AccountReadScope::Settings),
         };
         let stream = matches!(&pending, Pending::Private(read) if read.axis != Axis::Balance)
             .then_some(crate::recovery::LIST);
@@ -515,9 +516,9 @@ impl BitunixFutures {
         let role = match &pending {
             Pending::Private(read) if read.reconcile => ReadRole::Primary {
                 reason: PrimaryReason::PostUnknownOrderRead,
-                scope: Some(scope),
+                scope,
             },
-            _ => ReadRole::Read { scope: Some(scope) },
+            _ => ReadRole::Read { scope },
         };
         let selected = SelectedRead::select(&self.slots, role);
         let policy = ReadPolicy {
@@ -942,6 +943,7 @@ impl BitunixFutures {
             Pending::PositionFills { position_id, .. } => {
                 self.position_fills_answer(cx, &position_id, None)
             }
+            Pending::GoneOrder(read) => self.gone_order_settled(cx, read, None),
             _ => cx.retried_failure("bitunix.account:2", error),
         }
     }
