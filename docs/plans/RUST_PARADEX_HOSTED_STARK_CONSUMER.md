@@ -87,7 +87,7 @@ Order = { "timestampMs": int, "market": string, "side": Side,
   "flags": ["REDUCE_ONLY"]|null, "stp": "EXPIRE_TAKER"|null,
   "clientId": string|null }
 Side = "BUY"|"SELL"
-OrderType = "LIMIT"|"MARKET"|"STOP_LIMIT"|"STOP_MARKET"|"TAKE_PROFIT_MARKET"
+OrderType = "LIMIT"|"MARKET"|"STOP_LIMIT"|"STOP_MARKET"|"STOP_LOSS_MARKET"|"TAKE_PROFIT_MARKET"
 ModifyOrderType = "LIMIT"|"STOP_LIMIT"|"STOP_MARKET"|"STOP_LOSS_LIMIT"
   |"STOP_LOSS_MARKET"|"TAKE_PROFIT_LIMIT"|"TAKE_PROFIT_MARKET"
 Instruction = "GTC"|"IOC"|"POST_ONLY"
@@ -115,7 +115,8 @@ asserted rules.
 | LIMIT | value | caller's trigger_price, value or null | REDUCE_ONLY iff reduce_only, else null | kind LIMIT (including a MARKET with an execution price, which becomes IOC LIMIT) |
 | MARKET | null | caller's trigger_price, value or null | REDUCE_ONLY iff reduce_only, else null | kind MARKET |
 | STOP_LIMIT | value | value (required) | null (reduce-only refused natively) | Conditional |
-| STOP_MARKET | null | value (the order's price) | ["REDUCE_ONLY"] | StopLoss |
+| STOP_LOSS_MARKET | null | value (the order's price) | ["REDUCE_ONLY"] | StopLoss |
+| STOP_MARKET | null | value | ["REDUCE_ONLY"] | put-back of an older stop |
 | TAKE_PROFIT_MARKET | null | value (the order's price) | ["REDUCE_ONLY"] | TakeProfit |
 
 - instruction: "IOC" when an execution price converted the order; otherwise

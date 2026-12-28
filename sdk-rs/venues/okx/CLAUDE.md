@@ -35,6 +35,12 @@ cancelling one leg of a two-leg algo deletes only that leg. Like an edit's, thos
 acks move no row and ask for the census (TEAL-231). See
 `sdk-rs/venues/okx/README.md` "Entire-position TP/SL" (AGT-68, AGT-98).
 
+A closing order takes `tdMode` from the open position it closes, never a fixed `cross`: OKX refuses
+the wrong mode with 51023, which left isolated positions with no stop (TEAL-1313). Entries and their own
+legs stay cross. After repeated 51023 refusals only a TP/SL may try the other mode; never let a trailing
+stop or a close do so, and keep `reduceOnly` on every trailing stop, or it can open a position. See README
+"Margin mode of a closing order".
+
 OKX ordinary historical orders retain native gross close PnL and signed aggregate
 fee/credit totals with their currencies. Unknown money remains absent; this does
 not promote the orders axis grade. The projection and limits are documented in
@@ -60,3 +66,14 @@ exist or has already stopped" on amend-algos) is `Rejected` with `ErrorCause::Or
 edit changed nothing (`gone_code`). It drops "your stop is unchanged" and schedules the amend census,
 whose read takes the ended row out of the book (TEALSTREET-NEXT-ENQ, F9N). A join or leg deletion's
 51291 is not an edit and keeps its own handling.
+
+`positions_complete` (TEAL-1252): only a full, clean read (risk and every instrument type's `account/positions`) turns it
+on. Web takes a missing row on a complete list as a flat side and may treat its trade as closed, so nothing else may.
+OKX's `positions` channel sends two kinds of push: `event_update` holds only what changed (a close is `pos` 0), and
+`snapshot`, first and then about every 5 s while anything is open, lists everything, in pages (docs, and recorded live
+2026-12-27). Clean pushes change rows in place and leave the mark alone. An unreadable push, a lost or renewed private
+stream, or a snapshot without a held position ends it, and a read follows within 500 ms (`reread_positions`, TEAL-1258).
+Reads are ordered against position pushes by `positions_heard`, never `revision`, which every order event moves too; a
+clean push during a read keeps a list that was already proven. Clearing the mark on every push left it off for up to the
+30 s config poll, so a flat account's first entry counted twice in the web app. Spot is left out of the stream-gap rule:
+its empty table is proven once and never read again. Pinned by `tests/positions_complete.rs`.

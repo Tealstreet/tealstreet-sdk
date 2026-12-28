@@ -467,14 +467,11 @@ enum Effect {
         inst_id: String,
     },
     Cancel(Vec<Target>),
-    /// One leg of a two-leg tpsl order dropped by amend-tpsl; the store rows it removes.
-    AmendTpsl(Vec<String>),
-    /// After an amend-tpsl: the tpsl order must still hold the leg that was kept (live, 2026-11-02).
-    VerifyTpsl {
-        inst_id: String,
-        tpsl_id: String,
-        kept: OrderType,
-    },
+    /// One leg of a two-leg tpsl order dropped by amend-tpsl.
+    AmendTpsl,
+    /// After an amend-tpsl: the tpsl order must still hold the leg that was kept (live,
+    /// 2026-11-02) and no longer the one it removed (TEAL-868).
+    VerifyTpsl(Box<RemovedLeg>),
     Verify(Target),
     /// A native in-place stop edit (amend-order, amend-tpsl or amend-algo): a
     /// refusal leaves the stop as it was. `symbol` names it ("BTCUSDT stop").
@@ -489,6 +486,15 @@ enum Effect {
     /// The read after an accepted native edit: the order must show exactly it.
     VerifyAmend(Box<AmendCheck>),
     Setting,
+}
+/// A leg an amend-tpsl removes, as planned.
+struct RemovedLeg {
+    inst_id: String,
+    tpsl_id: String,
+    id: String,
+    symbol: String,
+    kind: OrderType,
+    price: f64,
 }
 /// An edit of one attached leg's trigger.
 struct LevelEdit {
@@ -1506,7 +1512,7 @@ impl Step {
         matches!(
             self.effect,
             Effect::Verify(_)
-                | Effect::VerifyTpsl { .. }
+                | Effect::VerifyTpsl(_)
                 | Effect::ReadLevel(_)
                 | Effect::VerifyAmend(_)
         )
@@ -1528,9 +1534,9 @@ impl Step {
         match self.effect {
             Effect::Place { .. } => Intent::Place,
             Effect::Cancel(_) => Intent::Cancel,
-            Effect::AmendTpsl(_) | Effect::NativeAmend { .. } => Intent::Amend,
+            Effect::AmendTpsl | Effect::NativeAmend { .. } => Intent::Amend,
             Effect::Verify(_)
-            | Effect::VerifyTpsl { .. }
+            | Effect::VerifyTpsl(_)
             | Effect::ReadLevel(_)
             | Effect::VerifyAmend(_) => Intent::Read,
             Effect::Setting => Intent::Setting,
@@ -1557,7 +1563,7 @@ impl Blofin {
                     .map(|target| Some(target.id.clone()))
                     .collect(),
             ),
-            Effect::AmendTpsl(_) | Effect::NativeAmend { .. } => (
+            Effect::AmendTpsl | Effect::NativeAmend { .. } => (
                 AppliedEffect::Amend,
                 vec![body.as_ref().and_then(EffectRow::target).map(str::to_owned)],
             ),
@@ -2953,6 +2959,26 @@ impl Blofin {
         }
         cx.store.invalidate_order_snapshots();
     }
+    /// A proven leg removal ends the leg's row, and the kept leg's source stops naming it, so
+    /// the next edit does not expect it. A row moved since planning is a newer edit.
+    fn apply_removed_leg(&mut self, cx: &mut Cx<'_, Pending>, leg: &RemovedLeg) {
+        if cx
+            .store
+            .order(&leg.id)
+            .is_some_and(|row| !crate::account::near(row.price, leg.price))
+        {
+            return;
+        }
+        cx.store.set_order_status(&leg.id, OrderStatus::Canceled);
+        self.account.sources.remove(&leg.id);
+        self.account.source_written.remove(&leg.id);
+        for source in self.account.sources.values_mut() {
+            if source.tpsl_id == leg.tpsl_id {
+                source.clear_leg(leg.kind);
+            }
+        }
+        cx.store.invalidate_order_snapshots();
+    }
     /// An amend-tpsl that removes one leg of a two-leg tpsl order, when that is the whole cancel.
     fn single_leg_amend(
         &self,
@@ -2964,7 +2990,8 @@ impl Blofin {
         let ([id], [target], true) = (ids, targets, sibling_survives) else {
             return None;
         };
-        let leg = cx.store.order(id)?.kind;
+        let order = cx.store.order(id)?;
+        let leg = order.kind;
         if target.family != 1 || !matches!(leg, OrderType::StopLoss | OrderType::TakeProfit) {
             return None;
         }
@@ -3004,7 +3031,7 @@ impl Blofin {
             orders: Vec::new(),
             path: "/api/v1/trade/amend-tpsl",
             body: serde_json::to_string(&body).ok()?,
-            effect: Effect::AmendTpsl(vec![id.clone()]),
+            effect: Effect::AmendTpsl,
             delay: 0.0,
         };
         let verify = Step {
@@ -3014,15 +3041,14 @@ impl Blofin {
             orders: Vec::new(),
             path: TPSL_PENDING,
             body: String::new(),
-            effect: Effect::VerifyTpsl {
+            effect: Effect::VerifyTpsl(Box::new(RemovedLeg {
                 inst_id: target.inst_id.clone(),
                 tpsl_id: target.id.clone(),
-                kept: if removing_tp {
-                    OrderType::StopLoss
-                } else {
-                    OrderType::TakeProfit
-                },
-            },
+                id: id.clone(),
+                symbol: order.symbol.clone(),
+                kind: leg,
+                price: order.price,
+            })),
             delay: 0.0,
         };
         Some((amend, verify))
@@ -3906,9 +3932,9 @@ impl Blofin {
                     }
                 }
             }
-            Effect::AmendTpsl(_)
+            Effect::AmendTpsl
             | Effect::NativeAmend { .. }
-            | Effect::VerifyTpsl { .. }
+            | Effect::VerifyTpsl(_)
             | Effect::ReadLevel(_)
             | Effect::VerifyAmend(_)
             | Effect::Verify(_)
@@ -3938,13 +3964,13 @@ impl Blofin {
                     step.path, check.inst_id, check.key.0, check.key.1
                 ),
             )
-        } else if let Effect::VerifyTpsl {
-            inst_id, tpsl_id, ..
-        } = &step.effect
-        {
+        } else if let Effect::VerifyTpsl(leg) = &step.effect {
             (
                 Method::Get,
-                format!("{}?instId={inst_id}&tpslId={tpsl_id}", step.path),
+                format!(
+                    "{}?instId={}&tpslId={}",
+                    step.path, leg.inst_id, leg.tpsl_id
+                ),
             )
         } else {
             (Method::Post, step.path.to_owned())
@@ -4600,8 +4626,59 @@ impl Blofin {
                 }
             };
         }
-        if let Effect::VerifyTpsl { tpsl_id, kept, .. } = &request.step.effect {
-            if !tpsl_keeps_leg(&response, tpsl_id, *kept) {
+        if let Effect::VerifyTpsl(leg) = &request.step.effect {
+            let read = removal_read(&response, leg);
+            let (removed, kept) = match &read {
+                Ok(read) => *read,
+                Err(_) => (false, true),
+            };
+            // An accepted edit can apply after its answer, and a failed read proves nothing:
+            // read again. Only a read without the kept leg releases the fallback's cancel.
+            if kept && !removed {
+                if active.job.amend_reads + 1 < VERIFY_READS {
+                    active.job.amend_reads += 1;
+                    let step = request.step;
+                    let next = serial(&step);
+                    active.job.steps.push_front(step);
+                    let plan = active.plan.clone().expect("live Plan");
+                    return match cx.continue_serial_plan_after(
+                        &plan,
+                        &request.slot,
+                        &request.context,
+                        VERIFY_PAUSE_MS,
+                        next,
+                    ) {
+                        Ok(()) => self.trading.active = Some(active),
+                        Err(reason) => {
+                            let error = VenueError::new(reason.venue_error().message);
+                            self.end(cx, active, current, error)
+                        }
+                    };
+                }
+                self.reconcile_orders(cx);
+                let name = if leg.kind == OrderType::TakeProfit {
+                    "take profit"
+                } else {
+                    "stop"
+                };
+                let (why, kind) = match read {
+                    Ok(_) => ("BloFin still lists it".to_owned(), ErrorKind::Internal),
+                    Err(why) => (
+                        format!("it could not be read back ({why})"),
+                        ErrorKind::VenueUnavailable,
+                    ),
+                };
+                let error = VenueError::new(format!(
+                    "BloFin accepted removing the {} {name}, but {why}. Check Open Orders",
+                    leg.symbol
+                ))
+                .kind(kind);
+                return self.end(cx, active, current, error);
+            }
+            if removed {
+                self.apply_removed_leg(cx, leg);
+            }
+            if !kept {
                 // The kept leg does not read as resting, so a refused cancel must not drop its
                 // put-back: a duplicate beats no stop, as on master (TEAL-892).
                 active.job.owed.sibling_put_backs.clear();
@@ -5242,7 +5319,7 @@ impl Blofin {
                 let _ = cx.http_write_fact(context, accepted, None);
                 Ok(())
             }
-            Effect::AmendTpsl(removed) => {
+            Effect::AmendTpsl => {
                 let refused = failed_row(&rows, request.step.intent());
                 if reply.code == "0" && refused.is_none() {
                     job.settle_applied(request)?;
@@ -5252,9 +5329,6 @@ impl Blofin {
                         None,
                     );
                     cx.store.invalidate_order_snapshots();
-                    for id in removed {
-                        cx.store.set_order_status(id, OrderStatus::Canceled);
-                    }
                     if let Some(verify) = job.amend_verify.take() {
                         job.steps.push_front(verify);
                     }
@@ -5331,7 +5405,7 @@ impl Blofin {
                 Err(error)
             }
             Effect::Verify(_)
-            | Effect::VerifyTpsl { .. }
+            | Effect::VerifyTpsl(_)
             | Effect::ReadLevel(_)
             | Effect::VerifyAmend(_) => {
                 unreachable!("a Read call")
@@ -5340,34 +5414,55 @@ impl Blofin {
     }
 }
 
-/// Whether a tpsl read shows `tpsl_id` still holding the `kept` leg's trigger.
-fn tpsl_keeps_leg(response: &Response<'_>, tpsl_id: &str, kept: OrderType) -> bool {
+/// Whether a tpsl read shows the leg removed, and the other one kept; or why it proves neither.
+fn removal_read(response: &Response<'_>, leg: &RemovedLeg) -> Result<(bool, bool), String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct Leg<'a> {
+    struct Row<'a> {
         #[serde(borrow, default)]
         tpsl_id: crate::wire::Str<'a>,
-        #[serde(default, deserialize_with = "crate::wire::nullable_number")]
-        tp_trigger_price: crate::wire::Number,
-        #[serde(default, deserialize_with = "crate::wire::nullable_number")]
-        sl_trigger_price: crate::wire::Number,
+        // Null or blank is no leg; malformed text proves nothing, so it fails the read.
+        #[serde(default, deserialize_with = "safe_cex_engine::de::number_or_zero")]
+        tp_trigger_price: f64,
+        #[serde(default, deserialize_with = "safe_cex_engine::de::number_or_zero")]
+        sl_trigger_price: f64,
     }
-    (200..300).contains(&response.status)
-        && check(response).is_ok()
-        && serde_json::from_str::<Data<OneOrMany<Leg<'_>>>>(response.body).is_ok_and(|reply| {
-            let rows: Vec<&Leg<'_>> = match &reply.data {
-                OneOrMany::One(row) => vec![row],
-                OneOrMany::Many(rows) => rows.iter().collect(),
-            };
-            rows.iter().any(|row| {
-                &*row.tpsl_id == tpsl_id
-                    && if kept == OrderType::TakeProfit {
-                        row.tp_trigger_price.0 > 0.0
-                    } else {
-                        row.sl_trigger_price.0 > 0.0
-                    }
-            })
+    let misread = || "the read was not understood".to_owned();
+    // BloFin answers most errors as HTTP 200 with its code in the body. Without a code the
+    // body can be a firewall's or gateway's whole page, which is never shown.
+    check(response).map_err(|why| {
+        let coded = serde_json::from_str::<crate::wire::Envelope<'_>>(response.body)
+            .is_ok_and(|envelope| !matches!(&*envelope.code, "" | "0"));
+        if coded {
+            why.trim_end_matches('.').to_owned()
+        } else if (200..300).contains(&response.status) {
+            misread()
+        } else {
+            format!("the read answered HTTP {}", response.status)
+        }
+    })?;
+    let reply =
+        serde_json::from_str::<Data<OneOrMany<Row<'_>>>>(response.body).map_err(|_| misread())?;
+    let rows = match &reply.data {
+        OneOrMany::One(row) => std::slice::from_ref(row),
+        OneOrMany::Many(rows) => rows.as_slice(),
+    };
+    let holds = |kind: OrderType| {
+        rows.iter().any(|row| {
+            &*row.tpsl_id == leg.tpsl_id.as_str()
+                && if kind == OrderType::TakeProfit {
+                    row.tp_trigger_price > 0.0
+                } else {
+                    row.sl_trigger_price > 0.0
+                }
         })
+    };
+    let kept = if leg.kind == OrderType::TakeProfit {
+        OrderType::StopLoss
+    } else {
+        OrderType::TakeProfit
+    };
+    Ok((!holds(leg.kind), holds(kept)))
 }
 
 /// Why an accepted native edit could not be confirmed.

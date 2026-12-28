@@ -185,6 +185,21 @@ while (!account.current) await settle();
 venue.answers = undefined;
 changes.splice(5);
 
+// A lookup the server never answers fails with its connection, and does not read as a missing order.
+const asked = () => server.frames.filter(({ t, d }) => t === 'msg' && d.data?.method === 'findOrderByClientOrderId');
+const lookup = exchange.findOrderByClientOrderId('BTC-PERP', '0x00000000000000000000000000000001');
+while (!asked().length) await settle();
+const cut = server.inits.at(-1)!.socket;
+cut.close(1006);
+await assert.rejects(
+  lookup,
+  (error: any) =>
+    error.code === 'CONNECTION_LOST' && error.message.includes('does not mean that the order was not found'),
+);
+while (server.inits.at(-1)!.socket === cut || !account.current) await settle();
+assert.equal(asked().length, 1, 'the lookup was sent again');
+changes.splice(-2);
+
 // Removing it says so once.
 account.dispose();
 assert.equal(account.current, false);

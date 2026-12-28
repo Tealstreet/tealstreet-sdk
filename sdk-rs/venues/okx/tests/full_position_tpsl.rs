@@ -474,3 +474,245 @@ fn venue_51088_on_a_placement_is_a_definitive_rejection() {
     assert_eq!(error.venue_code.as_deref(), Some("51088"));
     assert!(error.partial.is_none(), "{error:?}");
 }
+
+fn hold(e: &mut Engine<Okx>, side: PositionSide, margin_type: MarginType, hedged: bool) {
+    let leg = if side == PositionSide::Long {
+        "long"
+    } else {
+        "short"
+    };
+    e.store_mut().set_hedged(hedged);
+    e.store_mut().upsert_position(Position {
+        id: if hedged {
+            format!("BTCUSDT:{leg}")
+        } else {
+            "BTCUSDT".into()
+        },
+        symbol: "BTCUSDT".into(),
+        side,
+        entry_price: 39000.,
+        notional: 2000.,
+        leverage: 10.,
+        margin_type: Some(margin_type),
+        position_mode: None,
+        unrealized_pnl: 0.,
+        realized_pnl: None,
+        contracts: 0.05,
+        liquidation_price: 35200.,
+        margin_size: None,
+        last_update: None,
+    });
+}
+
+/// TEAL-1313: OKX keys a position by margin mode, so a stop sent as cross for an isolated
+/// position names one that does not exist and is refused with 51023.
+#[test]
+fn a_full_stop_takes_the_margin_mode_of_the_position_it_closes() {
+    for (margin_type, mode) in [
+        (MarginType::Isolated, "isolated"),
+        (MarginType::Cross, "cross"),
+    ] {
+        for (hedged, pos_side) in [(false, None), (true, Some("long"))] {
+            let mut e = trading_engine();
+            hold(&mut e, PositionSide::Long, margin_type, hedged);
+            let out = place(&mut e, &[FULL_SL]);
+            let sent = writes(&out);
+            assert_eq!(sent.len(), 1);
+            assert!(path(sent[0]).ends_with("/api/v5/trade/order-algo"));
+            let b = body(sent[0]);
+            assert_eq!(b["tdMode"], mode, "hedged={hedged}");
+            assert_eq!(b["closeFraction"], "1");
+            assert_eq!(b["reduceOnly"], true);
+            assert_eq!(b["side"], "sell");
+            assert_eq!(b.get("posSide").and_then(|v| v.as_str()), pos_side);
+        }
+    }
+}
+
+/// A new entry is cross, so its own stop is too, whatever position is held beside it.
+#[test]
+fn an_entrys_own_stop_stays_cross_beside_an_isolated_position() {
+    let mut e = trading_engine();
+    hold(&mut e, PositionSide::Long, MarginType::Isolated, false);
+    let out = place(
+        &mut e,
+        &[
+            r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":38000,"stopLoss":36000}"#,
+        ],
+    );
+    let entry = writes(&out)[0].clone();
+    assert_eq!(body(&entry)[0]["tdMode"], "cross");
+    reply(
+        &mut e,
+        &entry,
+        r#"{"code":"0","msg":"","data":[{"ordId":"900","sCode":"0","sMsg":""}]}"#,
+        6.,
+    );
+    let out = prepared(&mut e, 6.);
+    let leg = writes(&out)[0];
+    assert!(path(leg).ends_with("/api/v5/trade/order-algo"));
+    assert_eq!(body(leg)["tdMode"], "cross");
+}
+
+#[test]
+fn reduce_only_and_trailing_orders_take_the_held_margin_mode_and_opening_ones_do_not() {
+    const TRAILING: &str = r#"{"symbol":"BTCUSDT","type":"trailing_stop_market","side":"sell","amount":1,"price":39000}"#;
+    const CLOSE: &str =
+        r#"{"symbol":"BTCUSDT","type":"market","side":"sell","amount":1,"reduceOnly":true}"#;
+    const ADD: &str = r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":1}"#;
+    // Its own side holds nothing: the long it would open is not what it closes.
+    const OTHER_SIDE: &str =
+        r#"{"symbol":"BTCUSDT","type":"stop_market","side":"buy","amount":0,"price":42000}"#;
+    for (order, mode) in [
+        (TRAILING, "isolated"),
+        (CLOSE, "isolated"),
+        (ADD, "cross"),
+        (OTHER_SIDE, "cross"),
+    ] {
+        let mut e = trading_engine();
+        hold(&mut e, PositionSide::Long, MarginType::Isolated, false);
+        let out = place(&mut e, &[order]);
+        let sent = body(writes(&out)[0]);
+        let row = if sent.is_array() { &sent[0] } else { &sent };
+        assert_eq!(row["tdMode"], mode, "{order}");
+        // Without the flag a one-way trailing stop could open a position when it triggers.
+        assert_eq!(row["reduceOnly"] == true, order != ADD, "{order}");
+    }
+}
+
+/// Places the full stop, has OKX answer 51023, and returns the margin mode it was sent with.
+fn refused_stop_mode(e: &mut Engine<Okx>) -> String {
+    refused_mode(e, FULL_SL)
+}
+
+fn refused_mode(e: &mut Engine<Okx>, order: &str) -> String {
+    let out = place(e, &[order]);
+    let sent = writes(&out)[0].clone();
+    reply(
+        e,
+        &sent,
+        r#"{"code":"1","msg":"","data":[{"algoId":"","algoClOrdId":"","sCode":"51023","sMsg":"Position doesn't exist"}]}"#,
+        6.,
+    );
+    let out = prepared(e, 6.);
+    let error = refusal(&out);
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+    assert_eq!(error.venue_code.as_deref(), Some("51023"));
+    body(&sent)["tdMode"].as_str().unwrap().to_owned()
+}
+
+/// One refusal may be OKX not having the position yet, so the second stop repeats it; after that the
+/// request changes on every other try, and a changed position starts over at its own mode.
+#[test]
+fn a_stop_refused_twice_for_no_position_tries_the_other_margin_mode() {
+    let sought = ["isolated", "isolated", "cross", "isolated", "cross"];
+    for (order, hedged) in [(FULL_TP, false), (FULL_SL, true)] {
+        let mut e = trading_engine();
+        hold(&mut e, PositionSide::Long, MarginType::Isolated, hedged);
+        let modes: Vec<_> = (0..5).map(|_| refused_mode(&mut e, order)).collect();
+        assert_eq!(modes, sought, "{order} hedged={hedged}");
+    }
+    let mut e = trading_engine();
+    hold(&mut e, PositionSide::Long, MarginType::Isolated, false);
+    let modes: Vec<_> = (0..5).map(|_| refused_stop_mode(&mut e)).collect();
+    assert_eq!(modes, sought);
+    // An ordinary close never follows that search.
+    refused_stop_mode(&mut e);
+    let out = place(
+        &mut e,
+        &[r#"{"symbol":"BTCUSDT","type":"market","side":"sell","amount":1,"reduceOnly":true}"#],
+    );
+    assert_eq!(body(writes(&out)[0])[0]["tdMode"], "isolated");
+
+    let mut e = trading_engine();
+    hold(&mut e, PositionSide::Long, MarginType::Isolated, false);
+    refused_stop_mode(&mut e);
+    refused_stop_mode(&mut e);
+    // The refreshed read shows what OKX really holds.
+    hold(&mut e, PositionSide::Long, MarginType::Cross, false);
+    assert_eq!(refused_stop_mode(&mut e), "cross");
+}
+
+/// OKX may also put the code on the envelope, with no row.
+#[test]
+fn a_no_position_code_on_the_envelope_counts_too() {
+    let mut e = trading_engine();
+    hold(&mut e, PositionSide::Long, MarginType::Isolated, false);
+    let mut modes = Vec::new();
+    for _ in 0..3 {
+        let out = place(&mut e, &[FULL_SL]);
+        let sent = writes(&out)[0].clone();
+        reply(
+            &mut e,
+            &sent,
+            r#"{"code":"51023","msg":"Position doesn't exist","data":[]}"#,
+            6.,
+        );
+        prepared(&mut e, 6.);
+        modes.push(body(&sent)["tdMode"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(modes, ["isolated", "isolated", "cross"]);
+}
+
+/// Two refusals make the next TP/SL name the other mode; a trailing stop never does, and its own
+/// refusals don't move the count.
+#[test]
+fn a_trailing_stop_after_two_refusals_keeps_the_held_mode_and_stays_reduce_only() {
+    const TRAILING: &str = r#"{"symbol":"BTCUSDT","type":"trailing_stop_market","side":"sell","amount":1,"price":39000}"#;
+    for hedged in [false, true] {
+        let mut e = trading_engine();
+        hold(&mut e, PositionSide::Long, MarginType::Isolated, hedged);
+        refused_stop_mode(&mut e);
+        refused_stop_mode(&mut e);
+        let out = place(&mut e, &[TRAILING]);
+        let sent = writes(&out)[0].clone();
+        assert_eq!(body(&sent)["ordType"], "move_order_stop");
+        assert_eq!(body(&sent)["tdMode"], "isolated", "hedged={hedged}");
+        assert_eq!(body(&sent)["reduceOnly"], true, "hedged={hedged}");
+        reply(
+            &mut e,
+            &sent,
+            r#"{"code":"1","msg":"","data":[{"algoId":"","algoClOrdId":"","sCode":"51023","sMsg":"Position doesn't exist"}]}"#,
+            6.,
+        );
+        prepared(&mut e, 6.);
+        assert_eq!(refused_stop_mode(&mut e), "cross", "hedged={hedged}");
+    }
+}
+
+#[test]
+fn an_accepted_stop_starts_the_count_over() {
+    let mut e = trading_engine();
+    hold(&mut e, PositionSide::Long, MarginType::Isolated, false);
+    refused_stop_mode(&mut e);
+    refused_stop_mode(&mut e);
+    let out = place(&mut e, &[FULL_SL]);
+    let sent = writes(&out)[0].clone();
+    assert_eq!(body(&sent)["tdMode"], "cross");
+    reply(
+        &mut e,
+        &sent,
+        r#"{"code":"0","msg":"","data":[{"algoId":"77","algoClOrdId":"","sCode":"0","sMsg":""}]}"#,
+        6.,
+    );
+    let out = prepared(&mut e, 6.);
+    assert!(done(&out).is_some(), "{out:?}");
+    let modes: Vec<_> = (0..3).map(|_| refused_stop_mode(&mut e)).collect();
+    assert_eq!(modes, ["isolated", "isolated", "cross"]);
+}
+
+#[test]
+fn a_changed_position_starts_the_count_over() {
+    let changes: [fn(&mut Position); 2] = [|p| p.entry_price += 100., |p| p.contracts *= 2.];
+    for (index, change) in changes.into_iter().enumerate() {
+        let mut e = trading_engine();
+        hold(&mut e, PositionSide::Long, MarginType::Isolated, false);
+        refused_stop_mode(&mut e);
+        refused_stop_mode(&mut e);
+        let mut position = e.store().positions()[0].clone();
+        change(&mut position);
+        e.store_mut().upsert_position(position);
+        let modes: Vec<_> = (0..3).map(|_| refused_stop_mode(&mut e)).collect();
+        assert_eq!(modes, ["isolated", "isolated", "cross"], "change {index}");
+    }
+}
