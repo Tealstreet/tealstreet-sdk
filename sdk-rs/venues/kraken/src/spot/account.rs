@@ -627,9 +627,13 @@ impl KrakenSpot {
                     .map(|c| c.currency.as_str())
                     .filter(|c| currencies.allows_absence(&c.to_string())),
             );
+            let whole = current && currencies.rejected() == 0;
             let stored = cx.store.currency_balances().unwrap_or_default().to_vec();
             let currencies = currencies.commit(stored, |c| c.currency.clone());
             cx.store.set_currency_balances(currencies);
+            if whole {
+                cx.store.currency_balances_read();
+            }
             self.account.wallet_valuation_pending = true;
             self.revalue_pending_balances(cx);
         }

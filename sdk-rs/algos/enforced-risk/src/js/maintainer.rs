@@ -346,6 +346,7 @@ fn result_of(result: &Wire) -> Res<Option<SendResult>> {
             may_have_taken_effect: result.get("mayHaveTakenEffect").is_true(),
             fields: FailureFields {
                 venue_code: result.maybe("venueCode")?,
+                unprotected: result.get("unprotected").is_true(),
                 ..FailureFields::default()
             },
         }),
@@ -356,7 +357,7 @@ fn result_of(result: &Wire) -> Res<Option<SendResult>> {
 }
 
 /// `venue` names the account's exchange: an Auto SL stop goes out on its trigger source (TEAL-755).
-fn action_wire(action: &Action, venue: &str) -> Wire {
+pub(super) fn action_wire(action: &Action, venue: &str) -> Wire {
     match action {
         Action::Amend {
             order,
@@ -382,6 +383,7 @@ fn action_wire(action: &Action, venue: &str) -> Wire {
             side,
             price,
             amount,
+            replaces,
         } => {
             let mut out = obj([
                 ("kind", Wire::Str("placeStop".into())),
@@ -391,9 +393,14 @@ fn action_wire(action: &Action, venue: &str) -> Wire {
                 ("amount", Wire::Num(*amount)),
                 ("reduceOnly", Wire::Bool(true)),
             ]);
-            if let (Wire::Obj(members), Some(trigger)) = (&mut out, crate::auto_stop_trigger(venue))
+            if let (Wire::Obj(members), Some(trigger)) =
+                (&mut out, crate::auto_stop_trigger(venue, symbol))
             {
                 members.insert("slTriggerType".into(), Wire::of(&trigger));
+            }
+            // else the engine counts the old stop too and refuses this one (TEAL-1122)
+            if let (Wire::Obj(members), Some(old)) = (&mut out, replaces) {
+                members.insert("replacesOrderId".into(), Wire::Str(old.clone()));
             }
             out
         }
@@ -530,10 +537,6 @@ fn event_wire(event: Event) -> Option<Wire> {
 
 /// TS tightenFailedMessage: the venue's reason after the sentence, without its full stop.
 fn tighten_failed(reason: Param) -> RuntimeMessage {
-    let reason = match reason {
-        Param::Text(text) => Param::Text(text.trim_end_matches('.').to_owned()),
-        other => other,
-    };
     messages::auto_tighten_failed(Param::reason(reason))
 }
 
@@ -1437,6 +1440,7 @@ impl Maintainer {
                                 side: stop_side(side),
                                 price,
                                 amount: 0.0,
+                                replaces: None,
                             },
                         );
                     }

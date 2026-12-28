@@ -16,16 +16,19 @@ import {
 const VENUES = Object.keys(exchangeMetadata) as ExchangeName[];
 
 describe('the stop the gate names rides a resting entry only where TEAL-478 measured it atomic and order-scoped', () => {
-  it('admits exactly the measured venues, resting limits only', () => {
+  it('admits exactly the measured venues, and a trigger entry on Bybit linear only', () => {
     const admitted = VENUES.flatMap((venue) =>
       (['limit', 'trigger'] as const)
         .filter((kind) => attachesStopOnResting(venue, kind === 'trigger'))
         .map((kind) => `${venue}:${kind}`),
     ).sort();
     expect(admitted).toEqual(
-      ['bitunix', 'blofin', 'bybit', 'bybitinverse', 'hyperliquid', 'kucoin', 'lighter', 'mexc'].map(
-        (venue) => `${venue}:limit`,
-      ),
+      [
+        ...['bitunix', 'blofin', 'bybit', 'bybitinverse', 'hyperliquid', 'kucoin', 'lighter', 'mexc'].map(
+          (venue) => `${venue}:limit`,
+        ),
+        'bybit:trigger',
+      ].sort(),
     );
   });
 

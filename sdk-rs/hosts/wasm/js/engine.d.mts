@@ -31,6 +31,8 @@ export class WasmEngine implements WasmEngineLike {
   httpChunk(request: number, data: Uint8Array, now: number): string;
   httpEnd(request: number, now: number): string;
   httpFailed(request: number, error: string, now: number): string;
+  /** Our proxy refused the login before forwarding: a write settles `notSent`, a read as `httpFailed`. */
+  httpProxyRefused?(request: number, error: string, now: number): string;
   reconnectRoutes(now: number): string;
   signingPending(attempt: number): boolean;
   /** Trusted pre-start negotiation; absent on builds without address-nonce. */
@@ -208,8 +210,9 @@ export function enforcedRiskCall(op: string, input: string): string;
  * `tagAutoStopClientOrderId`) | `{kind:'cancel', orders}` | `{kind:'pause', delayMs}` (no write:
  * answer `done` after it) | `{kind:'readOrders', symbol}` (no write: `done` only once the store holds
  * a read of the symbol's orders sent after this ask, else `failed`).
- * A result: `{kind:'done', ids?}` | `{kind:'failed', message, mayHaveTakenEffect, venueCode?}` (false only for
- * a definitive notSent/rejected) | `{kind:'accountChanged'}` | `{kind:'poll'}`.
+ * A result: `{kind:'done', ids?}` | `{kind:'failed', message, mayHaveTakenEffect, venueCode?, unprotected?}`
+ * (`mayHaveTakenEffect` false only for a definitive notSent/rejected; `unprotected` where the error's `protection`
+ * says so) | `{kind:'accountChanged'}` | `{kind:'poll'}`.
  * `RuntimeMessage`: `{key, params, text}`, the web's i18n key and its English text.
  */
 export class AutoStopMaintainer {

@@ -2270,15 +2270,19 @@ export class OKXExchange extends BaseExchange {
       req.reduceOnly = true;
     }
 
+    // Two prices are a stop-limit: it fires at triggerPrice and rests at price (TEAL-1178).
+    const stopTrigger = opts.triggerPrice ? adjust(opts.triggerPrice, pPrice) : price;
+    const stopExecution = price && price !== stopTrigger ? `${price}` : '-1';
+
     if (opts.type === OrderType.StopLoss) {
-      req.slTriggerPx = `${price}`;
-      req.slOrdPx = '-1';
+      req.slTriggerPx = `${stopTrigger}`;
+      req.slOrdPx = stopExecution;
       req.slTriggerPxType = getOKXTriggerPxType(opts.slTriggerType ?? OrderStopTriggerType.MarkPrice);
     }
 
     if (opts.type === OrderType.TakeProfit) {
-      req.tpTriggerPx = `${price}`;
-      req.tpOrdPx = '-1';
+      req.tpTriggerPx = `${stopTrigger}`;
+      req.tpOrdPx = stopExecution;
       req.tpTriggerPxType = getOKXTriggerPxType(opts.tpTriggerType);
     }
 
