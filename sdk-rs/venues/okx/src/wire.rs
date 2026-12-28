@@ -240,6 +240,7 @@ pub struct PositionRow<'a> {
     pub margin: &'a str,
     pub inst_id: &'a str,
     pub pos: &'a str,
+    pub pos_id: &'a str,
     pub pos_side: &'a str,
     pub avg_px: &'a str,
     pub mark_px: &'a str,

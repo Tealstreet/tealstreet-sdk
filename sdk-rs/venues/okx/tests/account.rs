@@ -280,6 +280,102 @@ fn position_tombstone_and_new_equity_win_over_inflight_rest() {
     assert_eq!(e.store().balance().total, 6000.0);
 }
 
+/// One pushed BTC-USDT-SWAP row; `pos` "0" is what OKX sends for a position that is flat.
+fn push_position(
+    e: &mut Engine<Okx>,
+    private: safe_cex_engine::SocketId,
+    (hedged, mode, pos, pos_id): (bool, &str, &str, &str),
+) {
+    let side = if hedged { "long" } else { "net" };
+    ws(
+        e,
+        private,
+        &format!(
+            r#"{{"arg":{{"channel":"positions"}},"data":[{{"instId":"BTC-USDT-SWAP","pos":"{pos}","posSide":"{side}","avgPx":"39000","lever":"10","upl":"50","liqPx":"30000","mgnMode":"{mode}","margin":"200","imr":"200","mmr":"20","posId":"{pos_id}"}}]}}"#
+        ),
+    );
+    prepared(e, 6.0);
+}
+
+/// An engine whose only position arrived on the stream, in this mode and with this OKX id.
+fn holding(hedged: bool, mode: &str, pos_id: &str) -> (Engine<Okx>, safe_cex_engine::SocketId) {
+    let (mut e, private, _, pending) = startup();
+    complete(&mut e, pending, "", 5.0);
+    push_position(&mut e, private, (false, "cross", "0", ""));
+    assert!(e.store().positions().is_empty());
+    e.store_mut().set_hedged(hedged);
+    push_position(&mut e, private, (hedged, mode, "5", pos_id));
+    assert_eq!(e.store().positions().len(), 1);
+    (e, private)
+}
+
+/// Live OKX, TEAL-1313: a cross entry placed or cancelled beside an isolated position pushes a
+/// size-0 cross row, which must not close the isolated one.
+#[test]
+fn a_flat_row_for_another_position_leaves_the_held_one() {
+    // Held mode and id, then the flat row's.
+    let others = [
+        ("isolated", "1", "cross", "2"),
+        ("isolated", "1", "cross", ""),
+        ("isolated", "", "cross", "2"),
+        ("cross", "2", "isolated", "1"),
+        ("isolated", "1", "isolated", "3"),
+    ];
+    for hedged in [false, true] {
+        for (mode, id, flat_mode, flat_id) in others {
+            let (mut e, private) = holding(hedged, mode, id);
+            let position = e.store().positions()[0].clone();
+            let balance = e.store().balance().clone();
+            let setting = e.store().setting("BTCUSDT").unwrap();
+            push_position(&mut e, private, (hedged, flat_mode, "0", flat_id));
+            let case = format!("hedged={hedged} {mode}/{id} then {flat_mode}/{flat_id}");
+            assert_eq!(e.store().positions(), [position], "{case}");
+            assert_eq!(e.store().balance(), &balance, "{case}");
+            let after = e.store().setting("BTCUSDT").unwrap();
+            assert_eq!(after.margin_type, setting.margin_type, "{case}");
+            assert_eq!(after.leverage, setting.leverage, "{case}");
+            // Its own flat row still closes it.
+            push_position(&mut e, private, (hedged, mode, "0", id));
+            assert!(e.store().positions().is_empty(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_flat_row_for_the_held_position_closes_it() {
+    for hedged in [false, true] {
+        for mode in ["isolated", "cross"] {
+            // Without an id on both rows, the margin mode decides.
+            for (id, flat_id) in [("1", "1"), ("1", ""), ("", "1"), ("", "")] {
+                let (mut e, private) = holding(hedged, mode, id);
+                assert_ne!(e.store().balance().used, 0.0);
+                push_position(&mut e, private, (hedged, mode, "0", flat_id));
+                let case = format!("hedged={hedged} {mode} {id:?}/{flat_id:?}");
+                assert!(e.store().positions().is_empty(), "{case}");
+                assert_eq!(e.store().balance().used, 0.0, "{case}");
+            }
+        }
+    }
+}
+
+/// The ignored flat row keeps nothing alive: a full list without the position still ends it.
+#[test]
+fn a_full_list_without_the_position_ends_it_after_an_ignored_flat_row() {
+    let (mut e, private) = holding(false, "isolated", "1");
+    push_position(&mut e, private, (false, "cross", "0", "2"));
+    assert_eq!(e.store().positions().len(), 1);
+    resweep(
+        &mut e,
+        private,
+        r#"{"balData":[{"ccy":"USDT","eq":"5000"}]}"#,
+        "",
+        "",
+        10.0,
+    );
+    assert!(e.store().positions().is_empty());
+    assert_eq!(e.store().balance().used, 0.0);
+}
+
 #[test]
 fn failed_account_snapshot_preserves_existing_state() {
     let (mut e, _, _, pending) = startup();

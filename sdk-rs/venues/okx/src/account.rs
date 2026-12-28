@@ -236,6 +236,8 @@ pub struct RiskValues {
     currency: String,
     native_imr: f64,
     native_upl: f64,
+    /// OKX's own position id; empty when the row named none.
+    pos_id: String,
 }
 struct Join {
     generation: u64,
@@ -2690,6 +2692,9 @@ impl Okx {
                 let _ =
                     json::each::<PositionRow<'_>>(rows, |row| {
                         if let Some((p, risk)) = self.position(cx, &row) {
+                            if p.contracts == 0.0 && self.closes_another(cx, &p, &risk) {
+                                return;
+                            }
                             valid = true;
                             self.account.revision += 1;
                             self.account
@@ -2790,6 +2795,17 @@ impl Okx {
             }
             _ => {}
         }
+    }
+
+    /// OKX sends a size-0 row for the cross position when an entry is placed or cancelled beside an
+    /// isolated one. Both share our position id, so only the held position's own row closes it (TEAL-1313).
+    fn closes_another(&self, cx: &Cx<'_, Pending>, closed: &Position, row: &RiskValues) -> bool {
+        let Some(held) = cx.store.positions().iter().find(|p| p.id == closed.id) else {
+            return false;
+        };
+        let held_id = self.account.risk.get(&held.id).map_or("", |r| &r.pos_id);
+        held.margin_type != closed.margin_type
+            || (!held_id.is_empty() && !row.pos_id.is_empty() && held_id != row.pos_id)
     }
 
     fn position(
@@ -2930,6 +2946,7 @@ impl Okx {
                 currency: margin_currency.into(),
                 native_imr,
                 native_upl,
+                pos_id: p.pos_id.into(),
             },
         ))
     }

@@ -217,6 +217,11 @@ position when it triggers.
 The TypeScript reference (`packages/safe-cex/src/__tests__/reference/okx/okx.exchange.ts`) still sends every
 order as `cross`. This crate differs from it on purpose; do not restore that parity.
 
+A cross entry placed or cancelled beside an isolated position makes OKX push a size-0 row for the cross one.
+Both share our position id, so a size-0 push closes the held position only when its `mgnMode` matches, and
+its `posId` too when both rows name one (`closes_another`). A full list without the position still ends it.
+The TypeScript reference closes on any size-0 row; no parity case covers that.
+
 Known limit (TEAL-1317): the store keeps one row per symbol and side, so where OKX holds a cross and an isolated
 position on the same side, only the last one reported is shown and closed.
 

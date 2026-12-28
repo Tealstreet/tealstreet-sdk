@@ -854,6 +854,7 @@ OKX in this implementation **only supports cross margin** (`marginTypes: [Margin
 - **Leverage**: From position `lever` field, falls back to existing stored position's leverage
 - **Liquidation price**: `liqPx` field (defaults to 0 if missing)
 - **Margin type**: From `mgnMode` field (`cross` or `isolated`)
+- **Size-0 pushes**: OKX also sends one for the flat cross position when a cross entry is placed or cancelled beside an isolated one. The Rust crate closes the held position only when `mgnMode` (and `posId`, when both rows have it) matches (TEAL-1313)
 - **Position mode**: Derived from `posSide` (`net` = OneWay, otherwise Hedged)
 - **Position ID**: Created via `createPositionId(symbol, side, positionMode)`
 
