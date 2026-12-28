@@ -7,15 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-28 — #4616 combined ceiling on master with #4728
+## 2026-12-28 — #4616 combined ceiling on master with #4728 and #4671
 
-#4728 raised the combined cap to 23023616 B while #4616 was open. This adds #4616's own raise of 9216 B (23003136 to
-23012352) to it. CI measured #4616 at 23007797 B at `f4587f6d67`, on master `ca78efd16e` without #4728, so this is a
-sum of the two raises, not a measurement of both together. The BingX cap does not change.
+#4728 and #4671 raised the combined cap to 23036928 B while #4616 was open. This adds #4616's own raise of 9216 B
+(23003136 to 23012352) to it. The expected size adds CI figures; it is not a measurement of the merge. #4616 adds
+7289 B: `f4587f6d67` at 23007797 B over its master `ca78efd16e` at 23000508 B. On #4671's expected 23026445 B that is
+23033734 B, which leaves 12410 B. The BingX cap does not change.
 
-| module | cap before | cap after |
-| --- | ---: | ---: |
-| combined | 23023616 | 23032832 |
+| module | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 23033734 | 23036928 | 23046144 |
 
 ## 2026-12-27 — #4616 BingX and combined ceilings
 
@@ -29,6 +30,18 @@ rounded up to a KiB.
 | --- | ---: | ---: | ---: |
 | bingx | [2658571](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180721185/job/161360094180) | 2656256 | 2669568 |
 | combined | 23002018 (projected) | 23003136 | 23012352 |
+
+## 2026-12-28 — #4671 raises the combined ceiling after #4728
+
+The expected size adds two CI figures; it is not a measurement of the merge. Master `5b3024dc21` has the same tree as
+#4728's `8a4919ee67`, measured at [23019195](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52190372287/job/161397472338) B.
+SDK #4671 (TEAL-1205) adds 7,250 B: `c28a214c1a` at [23007758](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52186786397/job/161387315119) B
+over its master `ca78efd16e` at [23000508](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180861878/job/161360870922) B.
+The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
+
+| module | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 23026445 | 23023616 | 23036928 |
 
 ## 2026-12-27 — #4728 raises the combined ceiling
 
