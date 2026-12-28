@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use safe_cex_algos::{AlgoCx, AlgoFactory, Change, executor};
 use safe_cex_engine::engine::{Command, Query, VenueAction};
-use safe_cex_engine::error::VenueError;
+use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{CancelOrderRef, PositionSide};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,6 +24,10 @@ use crate::plan::{GridParams, GridPlan, GridSide, PlanContext, Quote, Spacing, p
 pub const CLIENT_ID_MARKER: &str = "0x74736764";
 /// How long a cancel has to answer (contract, section 5).
 pub const CANCEL_ANSWER_MS: u64 = 8_000;
+/// How long anything else has to answer before it counts as unknown. The engine's own wait
+/// only refuses a command that starts late: nothing ends one that is already on its way.
+/// Longer than that wait, so a slow answer is still used.
+pub const ANSWER_MS: u64 = safe_cex_engine::DEFAULT_COMMAND_WAIT_MS as u64 + 10_000;
 /// The only venue whose attached stops are proven (contract, section 12).
 const VENUE: &str = "hyperliquid";
 
@@ -615,7 +619,11 @@ impl Inner {
         let answer = self.cx.port.command(command);
         let (inner, id) = (self.clone(), id.to_owned());
         self.cx.spawn(async move {
-            let result = answer.await;
+            let result = executor::timeout(ANSWER_MS, answer)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(VenueError::new("the exchange did not answer").outcome(Outcome::Unknown))
+                });
             inner.settle(&id, |grid, now| settle(grid, result, now));
         });
     }

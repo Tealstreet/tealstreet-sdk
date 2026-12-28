@@ -61,7 +61,11 @@ What the code settles where the contract leaves room:
   before its fill is booked.
 - **A stop for the whole position comes back with its client ID, not an order ID**
   (Hyperliquid README, "Cancel by client ID"), so it is read for the real one. No fill would
-  match it otherwise. There Hyperliquid closes whatever the position is, not the size sent.
+  match it otherwise. There Hyperliquid closes whatever the position is, not the size sent,
+  so its fill is booked up to everything the grid holds. If it is never found it still
+  counts as cover, and does not keep a stopping grid alive.
+- **A placement or a look-up has `ANSWER_MS` to answer**, then it counts as unknown and is
+  looked up. The engine's own wait only refuses a command that starts late.
 - **A stop's fill is shared across levels**, because it can close more than its own.
 - **Every answered cancel is followed by a read of the order.** The engine answers "already
   ended" as a success, so the answer alone hides a fill.
@@ -85,6 +89,9 @@ Known limits, for the build steps that follow:
   leaves the levels resting.
 - A leftover fill below the venue minimum has no closing order. Its stop stays.
 - One-way positions only, which is all Hyperliquid has.
+- Whether a separate stop sent as a position-wide one replaces a position stop the user
+  placed is UNPROVEN (contract, section 12). Hyperliquid's `wires` decides on that form, not
+  the grid. If it can, step 4 sends the stop with a size.
 - On Hyperliquid a level that fills before the open orders were ever listed never shows its
   stop. The grid then warns and pauses, though the stop is probably there.
 

@@ -86,6 +86,9 @@ struct Order {
     reading: bool,
     /// It left the open orders while a read was out, so that read may be too old.
     read_again: bool,
+    /// The exchange took it as a stop for the whole position, so it can close more than its
+    /// own size.
+    whole_position: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -211,7 +214,8 @@ impl Order {
 
     /// Its look-ups ran out without an answer.
     fn is_lost(&self) -> bool {
-        let unsettled = self.state == State::Unknown || self.cancel == Cancel::Lost;
+        let nameless = self.state == State::Live && self.id.is_none();
+        let unsettled = self.state == State::Unknown || self.cancel == Cancel::Lost || nameless;
         unsettled && !self.being_read()
     }
 }
@@ -465,7 +469,8 @@ impl GridBook {
                 order.state = State::Live;
                 // A stop for the whole position is answered with its client ID, which no
                 // fill or row carries. A read gives the real one.
-                match id.filter(|id| Some(id) != order.client_id.as_ref()) {
+                order.whole_position = id.is_some() && id == order.client_id;
+                match id.filter(|_| !order.whole_position) {
                     Some(id) => self.named(key, id, now),
                     None => self.check(key, now, true),
                 }
@@ -537,6 +542,7 @@ impl GridBook {
             check_at: None,
             reading: false,
             read_again: false,
+            whole_position: false,
         });
         self.levels[index].attached = Some(key);
         self.check(key, now, true);
@@ -934,7 +940,11 @@ impl GridBook {
     /// order's own, which is what a resting limit fills at.
     fn filled(&mut self, key: Key, total: f64, price: Option<f64>, now: f64) {
         let half = self.market.amount_step / 2.0;
+        let held = self.ledger.size;
         let order = self.order(key);
+        if order.whole_position {
+            order.amount = order.amount.max(order.filled + held);
+        }
         let total = total.min(order.amount);
         let amount = total - order.filled;
         if amount < half {
@@ -1782,6 +1792,7 @@ impl GridBook {
             check_at: None,
             reading: false,
             read_again: false,
+            whole_position: false,
         });
         self.effects.push(Effect::Place {
             key,

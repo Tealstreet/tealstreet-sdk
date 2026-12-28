@@ -620,6 +620,124 @@ async fn a_separate_stop_answered_without_an_id_still_has_its_fill_booked() {
     .await;
 }
 
+/// One level part-filled with its stop refused, so its separate stop is position-wide.
+async fn position_wide_stop() -> Grid {
+    let grid = Grid::at(1_010.0);
+    grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+    grid.start();
+    wait(5).await;
+    grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+    grid
+}
+
+/// It closes whatever the position is when it fires, not the size it was sent with.
+#[tokio::test(start_paused = true)]
+async fn a_position_wide_stop_books_everything_it_closed() {
+    run(async {
+        let grid = position_wide_stop().await;
+        wait(1_000).await;
+        grid.sim.execute(grid.sim.level_at(975.0), 1.0);
+        wait(1_000).await;
+        let stops = grid.sim.open(Kind::Stop);
+        let stop = stops.iter().find(|(_, row)| row.whole).unwrap();
+        // In two parts, so the first must not end it.
+        grid.sim.execute(stop.0, 0.5);
+        grid.sim.execute(stop.0, 0.8);
+        wait(20_000).await;
+        status(&grid, "stopped", "maxLoss");
+        assert!(!grid.sim.told("outside the grid"));
+        let lost = 0.3 * 1_000.0 + 975.0 - 1.3 * stop.1.price;
+        let booked = grid.state()["realizedPnl"].as_f64().unwrap();
+        // Fees come on top of the price loss.
+        assert!((-booked - lost).abs() < 2.0, "booked {booked}, lost {lost}");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_position_wide_stop_that_is_never_named_does_not_stall_a_loss_close() {
+    run(async {
+        let grid = position_wide_stop().await;
+        grid.sim.whole_stops_hidden.set(true);
+        wait(60_000).await;
+        assert_eq!(grid.sim.sent(Kind::Stop), 1, "it still counts as cover");
+        grid.op("grid:stop", json!({"id": "g", "close": true}))
+            .unwrap();
+        wait(60_000).await;
+        assert_eq!(grid.sim.position.get(), 0.0);
+        status(&grid, "stopped", "user");
+        assert!(grid.sim.told("Check your open orders and position"));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_placement_that_is_never_answered_is_looked_up() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::Hang]);
+        grid.start();
+        wait(60_000).await;
+        status(&grid, "running", "");
+        wait(100_000).await;
+        status(&grid, "paused", "unknownOutcome");
+        assert_eq!(grid.state()["unresolved"], json!([]));
+        assert!(grid.sim.rows.borrow().values().all(|row| !row.open));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_level_that_fills_while_its_cancel_is_out_keeps_a_stop() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::Lose { landed: true }]);
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Lose]);
+        grid.start();
+        let level = grid.sim.next_level().await;
+        // Found unfilled and its cancel sent, then it fills in part.
+        while !grid.sim.wrote_cancel_of(Kind::Level) {
+            wait(5).await;
+        }
+        grid.sim.execute(level, 0.4);
+        wait(60_000).await;
+        assert_eq!(grid.state()["inventory"], 0.4);
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+        let live: f64 = grid
+            .sim
+            .open(Kind::Stop)
+            .iter()
+            .map(|(_, r)| r.amount)
+            .sum();
+        assert!(live >= 0.4, "{live} stopped");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_level_that_closes_has_its_stop_cancelled() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::Lose { landed: true }]);
+        grid.start();
+        let level = grid.sim.next_level().await;
+        grid.sim.execute(level, 1.0);
+        wait(20_000).await;
+        grid.op("grid:resume", json!({"id": "g"})).unwrap();
+        wait(5_000).await;
+        // Something else is held, so the venue removes no stop by itself.
+        grid.sim.stops_stay.set(true);
+        let close = grid.sim.open(Kind::Close)[0].0;
+        grid.sim.execute(close, 1.0);
+        wait(5_000).await;
+        let rows = grid.sim.rows.borrow();
+        let stop = rows.values().find(|row| row.parent == Some(level)).unwrap();
+        assert!(!stop.open);
+        assert!(grid.sim.wrote_cancel_of(Kind::Stop));
+    })
+    .await;
+}
+
 // ---- pause, resume, stop ----
 
 /// Section 13, case 8, without the enforced-risk arm.

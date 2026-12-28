@@ -57,6 +57,8 @@ pub enum Fault {
     RefuseStop,
     /// The level rests and nothing says it has no stop.
     MissStop,
+    /// The order lands and the port never answers.
+    Hang,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -77,6 +79,8 @@ pub struct Row {
     /// Its level still rests, so it cannot fire yet.
     pub waiting: bool,
     pub parent: Option<u64>,
+    /// A stop for the whole position, whatever its size.
+    pub whole: bool,
     side: OrderSide,
 }
 
@@ -95,6 +99,8 @@ pub struct Sim {
     pub faults: RefCell<Vec<(Kind, VecDeque<Fault>)>>,
     pub cancel_faults: RefCell<Vec<(Kind, VecDeque<CancelFault>)>>,
     pub lookups_fail: Cell<bool>,
+    /// Only a stop for the whole position is never found.
+    pub whole_stops_hidden: Cell<bool>,
     pub lookups: Cell<u32>,
     /// The most the grid ever held or could have come to hold.
     pub peak: Cell<f64>,
@@ -153,6 +159,7 @@ impl Sim {
             open: true,
             waiting: false,
             parent: None,
+            whole: false,
             side: order.side,
         };
         self.rows.borrow_mut().insert(id, row);
@@ -166,6 +173,7 @@ impl Sim {
                 open: true,
                 waiting: true,
                 parent: Some(id),
+                whole: false,
                 side: match order.side {
                     OrderSide::Buy => OrderSide::Sell,
                     OrderSide::Sell => OrderSide::Buy,
@@ -176,27 +184,36 @@ impl Sim {
         id
     }
 
-    fn place(&self, order: &PlaceOrderOpts) -> Result<String, VenueError> {
+    /// `None` never answers.
+    fn place(&self, order: &PlaceOrderOpts) -> Option<Result<String, VenueError>> {
         self.sent.borrow_mut().push(order.clone());
         let kind = kind(order);
         self.wrote(format!("{kind:?}"));
         let (mut with_stop, mut answer) = (true, None);
         match Self::take(&self.faults, kind) {
-            Some(Fault::Refuse(outcome, kind, cause)) => return Err(error(outcome, kind, cause)),
-            Some(Fault::Lose { landed: false }) => return Err(unknown()),
+            Some(Fault::Refuse(outcome, kind, cause)) => {
+                return Some(Err(error(outcome, kind, cause)));
+            }
+            Some(Fault::Lose { landed: false }) => return Some(Err(unknown())),
             Some(Fault::Lose { landed: true }) => answer = Some(unknown()),
             Some(Fault::LoseBare) => (with_stop, answer) = (false, Some(unknown())),
             Some(Fault::RefuseStop) => (with_stop, answer) = (false, Some(VenueError::default())),
             Some(Fault::MissStop) => with_stop = false,
+            Some(Fault::Hang) => {
+                self.add(order, true);
+                self.note_peak();
+                return None;
+            }
             None => {}
         }
         let whole = kind == Kind::Stop && order.amount >= self.position.get().abs() - HALF;
         let id = self.add(order, with_stop);
+        self.rows.borrow_mut().get_mut(&id).unwrap().whole = whole;
         if kind == Kind::Market {
             self.execute(id, order.amount);
         }
         self.note_peak();
-        match answer {
+        Some(match answer {
             // As on Hyperliquid, which gives a stop for the whole position no ID.
             None if whole => Ok(json!([order.client_order_id]).to_string()),
             None => Ok(json!([id.to_string()]).to_string()),
@@ -230,7 +247,7 @@ impl Sim {
                     ..error(Outcome::Rejected, None, None)
                 })
             }
-        }
+        })
     }
 
     fn wrote(&self, what: String) {
@@ -268,6 +285,9 @@ impl Sim {
 
     /// `amount` of the order trades, as far as it can.
     pub fn execute(&self, id: u64, amount: f64) {
+        if let Some(row) = self.rows.borrow_mut().get_mut(&id).filter(|row| row.whole) {
+            row.amount = row.filled + self.position.get().abs();
+        }
         let row = self.rows.borrow()[&id].clone();
         let mut amount = amount.min(row.amount - row.filled);
         let sign = if row.side == OrderSide::Buy {
@@ -356,7 +376,9 @@ impl Sim {
         self.lookups.set(self.lookups.get() + 1);
         let rows = self.rows.borrow();
         let found = rows.iter().find(|(_, row)| row.client_id == client_id);
-        let Some((id, row)) = found.filter(|_| !self.lookups_fail.get()) else {
+        let Some((id, row)) = found.filter(|(_, row)| {
+            !self.lookups_fail.get() && !(row.whole && self.whole_stops_hidden.get())
+        }) else {
             return Ok(r#"{"found":false,"definitive":false}"#.into());
         };
         let status = match row {
@@ -441,6 +463,21 @@ impl Sim {
     pub fn level_at(&self, price: f64) -> u64 {
         let levels = self.open(Kind::Level);
         levels.iter().find(|(_, row)| row.price == price).unwrap().0
+    }
+
+    /// The first level, once it rests.
+    pub async fn next_level(&self) -> u64 {
+        loop {
+            if let Some((id, _)) = self.open(Kind::Level).first() {
+                return *id;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    pub fn wrote_cancel_of(&self, of: Kind) -> bool {
+        let wanted = format!("cancel {of:?}");
+        self.writes.borrow().iter().any(|(_, what)| *what == wanted)
     }
 
     pub fn sent(&self, of: Kind) -> usize {
@@ -543,7 +580,7 @@ impl AccountPort for Sim {
         let answer = match &command {
             Command::PlaceOrders { orders, .. } => {
                 assert_eq!(orders.len(), 1, "each order is answered on its own");
-                Some(self.place(&orders[0]))
+                self.place(&orders[0])
             }
             Command::CancelOrdersWithSymbols {
                 orders,
