@@ -55,7 +55,14 @@ What the code settles where the contract leaves room:
   one's stop is confirmed, so at most one level is ever without a proven stop.
 - **A level's stop is confirmed by the `attached` list of the level's own client-ID look-up**
   (Hyperliquid README, "Client IDs"): same price, same size and an ID of its own. A stop row
-  that only looks right is never adopted.
+  that only looks right is never adopted. The list proves the stop was placed, so once the
+  level has ended the stop itself is read too.
+- **A level whose placement answer was lost expects a stop as soon as a look-up finds it**,
+  before its fill is booked.
+- **A stop for the whole position comes back with its client ID, not an order ID**
+  (Hyperliquid README, "Cancel by client ID"), so it is read for the real one. No fill would
+  match it otherwise. There Hyperliquid closes whatever the position is, not the size sent.
+- **A stop's fill is shared across levels**, because it can close more than its own.
 - **Every answered cancel is followed by a read of the order.** The engine answers "already
   ended" as a success, so the answer alone hides a fill.
 - **A close is the smallest of what is wanted, what the grid holds and the live position**,
@@ -65,13 +72,17 @@ What the code settles where the contract leaves room:
 - **A position that does not match pauses the grid** after 5 s and a fresh read. The grid
   does not guess whose it is.
 - **In a loss close the market order goes out first**, in the same step as the cancels. The
-  stops go only once a fresh positions read shows the account flat.
+  stops go only once every level has ended and a fresh positions read shows the account flat.
+- **A stop whose look-ups ran out does not keep a stopping grid alive.** The grid ends and
+  tells the user to check. An unsettled level does keep it: `grid:stop` again reads it again.
 - **An automatic pause can be resumed by the user.** A resume reads every order again first.
 
 Known limits, for the build steps that follow:
 
 - A grid lives only in memory. Saving and restoring one, and `grid:plan`, are step 4.
-- `max_loss` can change only while the grid is paused and holds nothing.
+- `max_loss` can change only while the grid is paused and holds nothing (lead, 2026-12-28).
+- The factory has no shutdown. Step 4 needs one before a host registers it, or a dispose
+  leaves the levels resting.
 - A leftover fill below the venue minimum has no closing order. Its stop stays.
 - One-way positions only, which is all Hyperliquid has.
 - On Hyperliquid a level that fills before the open orders were ever listed never shows its

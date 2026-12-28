@@ -51,6 +51,8 @@ pub enum Fault {
     Refuse(Outcome, Option<ErrorKind>, Option<ErrorCause>),
     /// The answer is lost, whether or not the order landed.
     Lose { landed: bool },
+    /// The answer is lost, the level rests, and nothing says it has no stop.
+    LoseBare,
     /// The level rests and its stop is refused.
     RefuseStop,
     /// The level rests and nothing says it has no stop.
@@ -96,6 +98,8 @@ pub struct Sim {
     pub lookups: Cell<u32>,
     /// The most the grid ever held or could have come to hold.
     pub peak: Cell<f64>,
+    /// The venue leaves resting stops alone when the position goes flat.
+    pub stops_stay: Cell<bool>,
     /// Fills land without an event, as while the feed is down.
     pub silent: Cell<bool>,
 }
@@ -181,16 +185,20 @@ impl Sim {
             Some(Fault::Refuse(outcome, kind, cause)) => return Err(error(outcome, kind, cause)),
             Some(Fault::Lose { landed: false }) => return Err(unknown()),
             Some(Fault::Lose { landed: true }) => answer = Some(unknown()),
+            Some(Fault::LoseBare) => (with_stop, answer) = (false, Some(unknown())),
             Some(Fault::RefuseStop) => (with_stop, answer) = (false, Some(VenueError::default())),
             Some(Fault::MissStop) => with_stop = false,
             None => {}
         }
+        let whole = kind == Kind::Stop && order.amount >= self.position.get().abs() - HALF;
         let id = self.add(order, with_stop);
         if kind == Kind::Market {
             self.execute(id, order.amount);
         }
         self.note_peak();
         match answer {
+            // As on Hyperliquid, which gives a stop for the whole position no ID.
+            None if whole => Ok(json!([order.client_order_id]).to_string()),
             None => Ok(json!([id.to_string()]).to_string()),
             Some(lost) if lost.outcome.is_some() => Err(lost),
             Some(_) => {
@@ -291,7 +299,9 @@ impl Sim {
             if self.position.get().abs() < HALF {
                 self.position.set(0.0);
                 for row in rows.values_mut() {
-                    row.open &= row.kind == Kind::Level || row.waiting;
+                    row.open &= row.kind == Kind::Level
+                        || row.waiting
+                        || (row.kind == Kind::Stop && self.stops_stay.get());
                 }
             }
         }

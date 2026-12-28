@@ -546,6 +546,80 @@ async fn an_old_stop_whose_cancel_is_unknown_pauses_until_settled() {
     .await;
 }
 
+/// Review of step 3: the look-up that finds a lost level must also find its stop.
+#[tokio::test(start_paused = true)]
+async fn a_lost_level_that_filled_before_it_is_found_has_its_stop_read() {
+    run(async {
+        for filled in [0.4, 1.0] {
+            let grid = Grid::at(1_010.0);
+            grid.sim.fail(Kind::Level, [Fault::Lose { landed: true }]);
+            grid.start();
+            wait(500).await;
+            grid.sim.execute(grid.sim.level_at(1_000.0), filled);
+            wait(20_000).await;
+            assert_eq!(grid.state()["inventory"], filled);
+            assert_eq!(grid.state()["unresolved"], json!([]));
+            let live: f64 = grid
+                .sim
+                .open(Kind::Stop)
+                .iter()
+                .map(|(_, r)| r.amount)
+                .sum();
+            assert!(live >= filled, "{filled} held, {live} stopped");
+            assert!(!grid.sim.told("no stop"));
+
+            // It runs again, and the fill gets its closing order.
+            grid.op("grid:resume", json!({"id": "g"})).unwrap();
+            wait(5_000).await;
+            status(&grid, "running", "");
+            assert_eq!(grid.sim.open(Kind::Close).len(), 1);
+            assert_eq!(grid.level_prices(), ALL[..4]);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_level_that_filled_with_no_stop_says_how_much_is_unprotected() {
+    run(async {
+        for filled in [0.4, 1.0] {
+            let grid = Grid::at(1_010.0);
+            grid.sim.fail(Kind::Level, [Fault::LoseBare]);
+            grid.start();
+            wait(500).await;
+            grid.sim.execute(grid.sim.level_at(1_000.0), filled);
+            wait(40_000).await;
+            status(&grid, "paused", "stopUnconfirmed");
+            assert!(
+                grid.sim
+                    .told(&format!("{filled} of your position may have no stop"))
+            );
+            assert_eq!(grid.level_prices(), [] as [f64; 0]);
+        }
+    })
+    .await;
+}
+
+/// Hyperliquid answers a stop for the whole position with its client ID and no order ID.
+#[tokio::test(start_paused = true)]
+async fn a_separate_stop_answered_without_an_id_still_has_its_fill_booked() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+        grid.start();
+        wait(5).await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(1_000).await;
+        let stops = grid.sim.open(Kind::Stop);
+        let stop = stops.iter().find(|(_, row)| !row.waiting).unwrap();
+        grid.sim.execute(stop.0, 0.3);
+        wait(5_000).await;
+        status(&grid, "stopped", "maxLoss");
+        assert_eq!(grid.state()["inventory"], 0.0);
+    })
+    .await;
+}
+
 // ---- pause, resume, stop ----
 
 /// Section 13, case 8, without the enforced-risk arm.
@@ -729,6 +803,115 @@ async fn at_the_loss_limit_the_close_does_not_wait_for_the_cancels() {
         wait(12_000).await;
         status(&grid, "stopped", "maxLoss");
         assert_eq!(grid.sim.position.get(), 0.0);
+        assert!(grid.sim.rows.borrow().values().all(|row| !row.open));
+    })
+    .await;
+}
+
+/// Section 6, step 5: every level confirmed ended, then the stops.
+#[tokio::test(start_paused = true)]
+async fn a_loss_close_keeps_every_stop_until_the_last_level_has_ended() {
+    run(async {
+        let grid = holding().await;
+        grid.sim.stops_stay.set(true);
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang]);
+        grid.sim.quote(480.0);
+        wait(200).await;
+        assert_eq!(grid.sim.position.get(), 0.0);
+        // A reconnect brings a fresh flat read while one level still rests.
+        grid.sim.reconnect();
+        wait(7_000).await;
+        assert_eq!(grid.level_prices().len(), 1);
+        let cancelled = |grid: &Grid| {
+            let writes = grid.sim.writes.borrow();
+            writes.iter().filter(|(_, w)| w == "cancel Stop").count()
+        };
+        assert_eq!(cancelled(&grid), 0);
+        wait(30_000).await;
+        assert_eq!(cancelled(&grid), 2);
+        status(&grid, "stopped", "maxLoss");
+        assert!(grid.sim.rows.borrow().values().all(|row| !row.open));
+    })
+    .await;
+}
+
+/// A level's stop is reduce-only at its full size, so it can close another level's fill.
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_closes_another_levels_fill_leaves_nothing_behind() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.4);
+        grid.sim.execute(grid.sim.level_at(975.0), 0.5);
+        wait(1_000).await;
+        grid.sim.stops_stay.set(true);
+        let stops = grid.sim.open(Kind::Stop);
+        let live = stops.iter().find(|(_, row)| !row.waiting).unwrap();
+        grid.sim.execute(live.0, 0.9);
+        wait(20_000).await;
+        status(&grid, "stopped", "maxLoss");
+        assert!(grid.sim.rows.borrow().values().all(|row| !row.open));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn opening_orders_are_cancelled_before_closing_ones() {
+    run(async {
+        let grid = holding().await;
+        grid.sim.writes.borrow_mut().clear();
+        grid.op("grid:pause", json!({"id": "g"})).unwrap();
+        wait(100).await;
+        let writes = grid.sim.writes.borrow();
+        let writes: Vec<_> = writes.iter().map(|(_, what)| what.as_str()).collect();
+        assert_eq!(
+            writes,
+            [
+                "cancel Level",
+                "cancel Level",
+                "cancel Level",
+                "cancel Close",
+                "cancel Close"
+            ]
+        );
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_cannot_be_settled_does_not_keep_the_grid_stopping() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+        grid.sim.fail(Kind::Stop, [Fault::Lose { landed: false }]);
+        grid.start();
+        wait(5).await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(30_000).await;
+        grid.op("grid:stop", json!({"id": "g"})).unwrap();
+        wait(30_000).await;
+        status(&grid, "stopped", "user");
+        assert!(grid.sim.told("Check your open orders and position"));
+        assert_eq!(grid.sim.sent(Kind::Stop), 1);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_again_reads_a_level_that_could_not_be_settled() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::Lose { landed: true }]);
+        grid.sim.lookups_fail.set(true);
+        grid.start();
+        wait(30_000).await;
+        let stop = || grid.op("grid:stop", json!({"id": "g"}));
+        stop().unwrap();
+        wait(30_000).await;
+        assert_eq!(grid.status().0, "stopping", "the level may still rest");
+        grid.sim.lookups_fail.set(false);
+        stop().unwrap();
+        wait(5_000).await;
+        assert_eq!(grid.status().0, "stopped");
         assert!(grid.sim.rows.borrow().values().all(|row| !row.open));
     })
     .await;

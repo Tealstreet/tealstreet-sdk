@@ -576,7 +576,7 @@ impl Inner {
                 } => self.cancel(id, key, order, reduces),
                 Effect::LookUp { key, client_id } => {
                     let Ok(symbol) = self.find(id) else {
-                        return;
+                        continue;
                     };
                     let command = Command::Query {
                         command: self.cx.port.next_command_id(),

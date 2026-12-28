@@ -21,11 +21,12 @@ impl Random {
 }
 
 fn fault(random: &mut Random) -> Fault {
-    match random.next(5) {
+    match random.next(6) {
         0 => Fault::Refuse(Outcome::NotSent, Some(ErrorKind::RateLimited), None),
         1 => Fault::Refuse(Outcome::Rejected, Some(ErrorKind::Rejected), None),
         2 => Fault::Lose { landed: true },
         3 => Fault::Lose { landed: false },
+        4 => Fault::LoseBare,
         _ => Fault::RefuseStop,
     }
 }
@@ -46,7 +47,7 @@ async fn soak(seed: u64) {
             0 => {
                 let kind = kind_of(&mut random);
                 let mut fault = fault(&mut random);
-                if kind != Kind::Level && matches!(fault, Fault::RefuseStop) {
+                if kind != Kind::Level && matches!(fault, Fault::RefuseStop | Fault::LoseBare) {
                     fault = Fault::Lose { landed: true };
                 }
                 grid.sim.fail(kind, [fault]);
