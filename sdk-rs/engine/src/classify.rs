@@ -409,6 +409,15 @@ impl Fact {
         self
     }
 
+    /// The venue's own code and text beside an unproven reply; its outcome never changes.
+    pub fn with_venue_words(mut self, error: &VenueError) -> Self {
+        if matches!(self.verdict, Verdict::Unknown(_)) {
+            self.error.venue_code.clone_from(&error.venue_code);
+            self.error.venue_message.clone_from(&error.venue_message);
+        }
+        self
+    }
+
     /// Native order IDs this reply carried: reconciliation evidence only.
     pub fn with_order_ids(mut self, order_ids: &[String]) -> Self {
         self.error = self.error.partial_ids(order_ids);

@@ -841,7 +841,13 @@ impl TxFlow {
             } else {
                 error.message = format!("{}; reconcile before any resubmission", error.message);
                 if response.is_ok() {
-                    let _ = cx.http_write_unproven(&request.context, &error.message);
+                    let fact = safe_cex_engine::classify::unproven_reply(&error.message)
+                        .with_venue_words(&error);
+                    let failed = safe_cex_engine::classify::WriteFact::Failed {
+                        fact,
+                        known_effects: false,
+                    };
+                    let _ = cx.http_write_fact(&request.context, failed, None);
                 }
             }
             self.acknowledge_write(cx);
