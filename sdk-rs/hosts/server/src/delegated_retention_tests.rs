@@ -2825,7 +2825,7 @@ async fn a_round_on_an_older_revision_is_refused_at_admission() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = tests::registry();
-            let (account, _inbox) = resident(&registry, "A");
+            let (account, mut inbox) = resident(&registry, "A");
             park(&account, 7);
             let gate = auto_stop_gate(&registry, &account);
             assert!(
@@ -2834,6 +2834,7 @@ async fn a_round_on_an_older_revision_is_refused_at_admission() {
                     ..Default::default()
                 })
             );
+            assert!(inbox.try_recv().is_ok(), "the resident took it");
             let mut queued = 0;
             assert!(
                 (gate.admit)(1, seen(&account), &mut || queued += 1).is_none(),
@@ -2990,7 +2991,7 @@ async fn a_queued_resident_write_is_fenced_by_its_authority() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = tests::registry();
-            let (account, _inbox) = resident(&registry, "A");
+            let (account, mut inbox) = resident(&registry, "A");
             let live = account
                 .holders
                 .lock()
@@ -3013,6 +3014,7 @@ async fn a_queued_resident_write_is_fenced_by_its_authority() {
                 })
             );
             assert!(authority().is_none(), "revision 2 was delivered after it");
+            assert!(inbox.try_recv().is_ok(), "the resident took it");
             let authority = (gate.authority)(2, seen(&account)).unwrap();
             assert!(authority().is_some(), "control: a write on revision 2");
 
@@ -3047,6 +3049,40 @@ async fn a_queued_resident_write_is_fenced_by_its_authority() {
             other.delegated().unwrap().revoke();
             assert!(authority().is_none(), "the resident key is erased");
             registry.dispose(&other, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// TEAL-656: a delivery at the same revision (a trader's claim or exclusion) fences the resident too:
+/// from ingress until the resident applied it nothing new is admitted and nothing queued is sent.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_delivery_the_resident_has_not_applied_fences_its_writes() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, mut inbox) = resident(&registry, "A");
+            park(&account, 7);
+            let gate = auto_stop_gate(&registry, &account);
+            let deliver = || {
+                account.deliver_risk_policy(crate::resident_auto_stop::Delivery {
+                    revision: 1,
+                    ..Default::default()
+                })
+            };
+            assert!(deliver());
+            drop(inbox.try_recv());
+            let authority = (gate.authority)(1, seen(&account)).unwrap();
+            assert!(authority().is_some(), "control: applied");
+            assert!(deliver());
+            assert!(authority().is_none());
+            assert!((gate.admit)(1, seen(&account), &mut || {}).is_none());
+            let taken = inbox.try_recv();
+            assert!(authority().is_none(), "taken, not applied yet");
+            drop(taken);
+            assert!(authority().is_some());
+            assert!((gate.admit)(1, seen(&account), &mut || {}).is_some());
+            registry.dispose(&account, Disposal::PageDisposed);
         })
         .await;
 }

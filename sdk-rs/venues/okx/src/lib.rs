@@ -1250,6 +1250,8 @@ impl Venue for Okx {
             event: Option<&'a serde_json::value::RawValue>,
             #[serde(borrow)]
             arg: PositionChannel<'a>,
+            #[serde(default, borrow)]
+            data: Option<&'a serde_json::value::RawValue>,
         }
         #[derive(serde::Deserialize)]
         struct PositionChannel<'a> {
@@ -1266,10 +1268,14 @@ impl Venue for Okx {
                             r#""subscribe""# | r#""unsubscribe""# | r#""error""# | r#""login""#
                         )
                     })
+                    && !message
+                        .data
+                        .is_some_and(|data| self.positions_readable(cx, data.get()))
             })
         {
             cx.store.invalidate_positions();
             self.account.revision += 1;
+            self.reread_positions(cx);
         }
         let Ok(message) = serde_json::from_str::<wire::Message<'_>>(text) else {
             return;

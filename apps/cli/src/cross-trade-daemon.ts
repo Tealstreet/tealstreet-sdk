@@ -156,6 +156,21 @@ export function dropChaseConfigs(configs: CrossTradeConfig[]): { kept: CrossTrad
   return { kept, dropped };
 }
 
+/**
+ * Copies never pass the enforced-risk gate (design Q7: a smaller copy would desync it from its leader), so with the
+ * mode on the trader is told once at start. A settings or engine failure never stops the engine.
+ */
+export async function copiedTradesRiskNotice(): Promise<string | undefined> {
+  try {
+    const { freshEnforcedRiskSnapshot } = await import('./auto-stop/commands');
+    if (!(await freshEnforcedRiskSnapshot())?.settings.enabled) return undefined;
+    return 'Enforced risk mode is on, but copied trades are not limited by your max loss.';
+  } catch (err) {
+    logger.warn(`cross-trade: enforced risk setting not read: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  }
+}
+
 export interface RunCrossTradeDaemonOpts {
   /**
    * Override the boot list. When omitted, reads getRunnableCrossTradeConfigs().
@@ -213,6 +228,10 @@ export async function runCrossTradeDaemon(opts: RunCrossTradeDaemonOpts = {}): P
       ),
     );
   }
+
+  const riskNotice = await copiedTradesRiskNotice();
+  ownerSession.assertCurrent();
+  if (riskNotice) console.log(chalk.yellow(`  ${riskNotice}`));
 
   for (const accountName of accountsToBoot) {
     ownerSession.assertCurrent();
