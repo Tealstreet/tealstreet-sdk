@@ -45,24 +45,60 @@ pub struct ModeRead {
     context: Context,
     command: Command,
     mode_writes: u64,
+    /// This is the one repeat of a read BingX answered with blank.
+    repeat: bool,
 }
-impl ModeRead {
-    pub(crate) fn reject(&self, cx: &mut Cx<'_, Pending>, cause: &str) {
-        let mut error = not_sent(format!(
-            "BingX’s position mode couldn’t be read, so nothing was sent. Try again in a moment. ({cause})"
-        ));
-        error.presents = true;
-        self.entry.reject(cx, error);
+
+/// A command that needs the mode while another command's read is in flight.
+pub(super) struct ModeWaiter {
+    entry: Entry,
+    command: Command,
+    next: Next,
+}
+enum Next {
+    /// The reading command ended without an answer: this one reads.
+    Read,
+    Run,
+    Refuse(String),
+}
+impl ModeWaiter {
+    fn preflight(&self) -> Option<&Preflight> {
+        match &self.entry {
+            Entry::Preflight(owner, _) => Some(owner),
+            Entry::Terminal(_) => None,
+        }
     }
 }
 
-fn answer(response: Response<'_>) -> Result<bool, String> {
+fn unreadable(cause: &str) -> VenueError {
+    let mut error = not_sent(format!(
+        "BingX’s position mode couldn’t be read, so nothing was sent. Try again in a moment. ({cause})"
+    ));
+    error.presents = true;
+    error
+}
+
+/// `None` when BingX answered with blank, which names no mode.
+fn answer(response: Response<'_>) -> Result<Option<bool>, String> {
     band::accepted(response)?;
     serde_json::from_str::<crate::wire::ModeEnvelope>(response.body)
-        .map_err(|error| format!("invalid BingX response: {error}"))?
-        .data
-        .dual
-        .ok_or_else(|| "BingX’s answer was blank".into())
+        .map(|row| row.data.dual)
+        .map_err(|error| format!("invalid BingX response: {error}"))
+}
+
+/// BingX names no mode for this account: go by the stored one, one-way if there is none.
+/// BingX refuses a write whose side doesn't fit its mode, so a wrong one opens nothing.
+pub(crate) fn report_blank_mode(cx: &mut Cx<'_, Pending>) {
+    let mode = if cx.store.hedged() {
+        "hedge"
+    } else {
+        "one-way"
+    };
+    cx.notice(
+        safe_cex_engine::log::Level::Warn,
+        safe_cex_engine::log::code::SETTING_CAUTION,
+        format!("BingX left the position mode blank twice; using {mode} mode"),
+    );
 }
 
 impl Trading {
@@ -81,22 +117,24 @@ impl Trading {
     }
 
     /// The mode a finished read leaves in force: its own answer, unless a mode write
-    /// completed after it was sent, whose result is newer.
+    /// or refusal came after it was sent, which is newer.
     fn settle_mode(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         mode_writes: u64,
         response: Response<'_>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<bool>, String> {
         if mode_writes != self.mode_writes {
             return if self.mode_trusted() {
-                Ok(cx.store.hedged())
+                Ok(Some(cx.store.hedged()))
             } else {
                 Err("the mode changed while it was being read".into())
             };
         }
         let hedged = answer(response)?;
-        self.learn_mode(cx, hedged);
+        if let Some(hedged) = hedged {
+            self.learn_mode(cx, hedged);
+        }
         Ok(hedged)
     }
 
@@ -108,7 +146,11 @@ impl Trading {
     }
 
     /// A data source may repeat the refused mode, so the doubt outlasts its frames.
+    /// A read already out may predate the refusal, so its answer proves nothing.
     pub(super) fn doubt_mode(&mut self) {
+        if self.mode_read.is_some() && self.mode_trusted() {
+            self.mode_writes += 1;
+        }
         self.mode_known = false;
         self.mode_change = Some(false);
     }
@@ -137,16 +179,99 @@ impl Trading {
         }
     }
 
-    pub(super) fn read_mode(
+    /// Reads the mode for `command`, or waits on the read another command has out.
+    pub(super) fn await_mode(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         credentials: &Credentials,
         entry: Entry,
         command: Command,
     ) {
+        if self.mode_read.is_none() {
+            return self.read_mode(cx, credentials, entry, command, false);
+        }
+        let Entry::Preflight(owner, _) = &entry else {
+            return;
+        };
+        if let Err(error) = cx.park_preflight(owner) {
+            entry.reject(cx, error.venue_error().outcome(Outcome::NotSent));
+            return;
+        }
+        self.mode_waiters.push(ModeWaiter {
+            entry,
+            command,
+            next: Next::Read,
+        });
+    }
+
+    /// The read in flight is over: every waiting command runs, or none does.
+    fn wake_mode_waiters(&mut self, cx: &mut Cx<'_, Pending>, refusal: Option<&str>) {
+        self.mode_read = None;
+        for waiter in &mut self.mode_waiters {
+            waiter.next = refusal.map_or(Next::Run, |cause| Next::Refuse(cause.into()));
+            if let Some(owner) = waiter.preflight() {
+                let _ = cx.request_preflight_ready(owner);
+            }
+        }
+    }
+
+    pub(crate) fn mode_waiter_ready(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        credentials: Option<&Credentials>,
+        ready: &Preflight,
+    ) {
+        let Some(at) = self.mode_waiters.iter().position(|waiter| {
+            waiter
+                .preflight()
+                .is_some_and(|owner| owner.owner() == ready.owner())
+        }) else {
+            return;
+        };
+        let waiter = self.mode_waiters.remove(at);
+        match (waiter.next, credentials) {
+            (Next::Refuse(cause), _) => waiter.entry.reject(cx, unreadable(&cause)),
+            (Next::Read, Some(credentials)) => {
+                self.read_mode(cx, credentials, waiter.entry, waiter.command, false);
+            }
+            _ => {
+                self.run_command(cx, credentials, waiter.entry, waiter.command, |_| {});
+            }
+        }
+    }
+
+    /// A command the engine ended waits no more. If it held the read, the next one reads.
+    pub(super) fn mode_owner_retired(
+        &mut self,
+        retired: &HttpOwnerRetirement,
+    ) -> Option<Preflight> {
+        self.mode_waiters.retain(|waiter| {
+            !waiter
+                .preflight()
+                .is_some_and(|owner| retired.matches_preflight(owner))
+        });
+        self.mode_read
+            .take_if(|reader| retired.matches_preflight(reader))?;
+        self.mode_waiters.first()?.preflight().cloned()
+    }
+
+    pub(crate) fn mode_failed(&mut self, cx: &mut Cx<'_, Pending>, read: &ModeRead, cause: &str) {
+        read.entry.reject(cx, unreadable(cause));
+        self.wake_mode_waiters(cx, Some(cause));
+    }
+
+    fn read_mode(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        credentials: &Credentials,
+        entry: Entry,
+        command: Command,
+        repeat: bool,
+    ) {
         let Entry::Preflight(owner, credential) = &entry else {
             return;
         };
+        self.mode_read = Some(owner.clone());
         let context = match cx.preflight_read_context(
             owner,
             Policy {
@@ -165,7 +290,9 @@ impl Trading {
         ) {
             Ok(context) => context,
             Err(error) => {
-                entry.reject(cx, error.venue_error().outcome(Outcome::NotSent));
+                let error = error.venue_error().outcome(Outcome::NotSent);
+                self.wake_mode_waiters(cx, Some(&error.message));
+                entry.reject(cx, error);
                 return;
             }
         };
@@ -181,6 +308,7 @@ impl Trading {
             context: context.clone(),
             command,
             mode_writes: self.mode_writes,
+            repeat,
         };
         if let Err((Pending::PositionMode(read), error)) = cx.request_signed_managed(
             context,
@@ -191,7 +319,7 @@ impl Trading {
             Box::new(recipe),
             Pending::PositionMode(Box::new(read)),
         ) {
-            read.reject(cx, &error.venue_error().message);
+            self.mode_failed(cx, &read, &error.venue_error().message);
         }
     }
 
@@ -211,14 +339,25 @@ impl Trading {
         {
             return;
         }
-        if let Err(cause) = self.settle_mode(cx, read.mode_writes, response) {
-            return read.reject(cx, &cause);
-        }
         if let Err(error) = cx.finish_preflight_call(owner, &read.context) {
-            read.entry
-                .reject(cx, error.venue_error().outcome(Outcome::NotSent));
-            return;
+            return self.mode_failed(cx, &read, &error.venue_error().message);
         }
+        match (
+            self.settle_mode(cx, read.mode_writes, response),
+            credentials,
+        ) {
+            (Err(cause), _) => return self.mode_failed(cx, &read, &cause),
+            (Ok(None), Some(credentials)) if !self.mode_trusted() => {
+                if !read.repeat {
+                    return self.read_mode(cx, credentials, read.entry, read.command, true);
+                }
+                self.mode_known = true;
+                self.mode_change = Some(true);
+                report_blank_mode(cx);
+            }
+            _ => {}
+        }
+        self.wake_mode_waiters(cx, None);
         self.run_command(cx, credentials, read.entry, read.command, |_| {});
     }
 
@@ -285,7 +424,7 @@ impl Trading {
         let hedged = self.settle_mode(cx, sent_at, response);
         let repeat = self
             .leverage_change(&request)
-            .filter(|_| hedged == Ok(true))
+            .filter(|_| hedged == Ok(Some(true)))
             .map(|change| self.leverage(cx, &change.symbol, change.leverage, change.side));
         let Some(run) = self
             .jobs

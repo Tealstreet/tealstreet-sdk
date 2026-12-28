@@ -11,7 +11,7 @@ mod context;
 #[path = "trading/diagnostics.rs"]
 mod diagnostics;
 #[path = "trading/position_mode.rs"]
-mod position_mode;
+pub(crate) mod position_mode;
 #[path = "trading/reference.rs"]
 mod reference;
 pub use band::{BandRead, PriceBand};
@@ -36,7 +36,7 @@ use safe_cex_engine::model::{
 };
 use safe_cex_engine::request_context::plan::Slot;
 use safe_cex_engine::request_context::{
-    Context, Error, HttpOwnerRetirement, Plan, ReconciliationData,
+    Context, Error, HttpOwnerRetirement, Plan, Preflight, ReconciliationData,
 };
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::write_plan::LegRole;
@@ -441,8 +441,12 @@ pub struct Trading {
     /// Set by this engine's own evidence: `Some(true)` read or written, `Some(false)`
     /// refused by BingX, so the stored mode is unknown until read again.
     mode_change: Option<bool>,
-    /// Completed mode writes: a read sent before the latest one may answer with the old mode.
+    /// Completed mode writes, and refusals that overtook a read: a read sent before the
+    /// latest one may answer with the old mode.
     mode_writes: u64,
+    /// The command whose mode read is in flight, and the commands waiting on it, in order.
+    mode_read: Option<Preflight>,
+    mode_waiters: Vec<position_mode::ModeWaiter>,
     /// tradeMinUSDT by contract id. Market limits carry no value minimum.
     min_order_value: HashMap<String, f64>,
     /// tradingRules limit-price ratios by contract id, with their receipt time.
@@ -887,7 +891,7 @@ impl Trading {
         };
         if let Some(credentials) = credentials.filter(|_| needs_mode) {
             on_entry(cx);
-            self.read_mode(cx, credentials, entry, command);
+            self.await_mode(cx, credentials, entry, command);
             return true;
         }
         self.run_command(cx, credentials, entry, command, on_entry)
@@ -1439,7 +1443,8 @@ impl Trading {
             unknown(error).kind(ErrorKind::Network),
         );
     }
-    pub(crate) fn retired(&mut self, retired: &HttpOwnerRetirement) {
+    /// Returns the waiting command to wake, if the retired one held its mode read.
+    pub(crate) fn retired(&mut self, retired: &HttpOwnerRetirement) -> Option<Preflight> {
         let commands = self
             .jobs
             .iter()
@@ -1460,6 +1465,7 @@ impl Trading {
             }
             self.retired_settings.push(command);
         }
+        self.mode_owner_retired(retired)
     }
 
     pub(crate) fn unproven_evidence(

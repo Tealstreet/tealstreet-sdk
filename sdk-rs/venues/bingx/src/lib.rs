@@ -746,7 +746,7 @@ impl Bingx {
                 return;
             }
             Pending::PositionMode(read) => {
-                read.reject(cx, error);
+                self.trading.mode_failed(cx, &read, error);
                 return;
             }
             Pending::Trade(request) => {
@@ -1723,11 +1723,19 @@ impl Venue for Bingx {
             pending => self.request_failed(cx, pending, &error.message, Some(&error)),
         }
     }
-    fn on_http_owner_retired(
+    fn on_http_owner_retired_preflight(
         &mut self,
         owner: &safe_cex_engine::request_context::HttpOwnerRetirement,
+    ) -> Option<safe_cex_engine::request_context::Preflight> {
+        self.trading.retired(owner)
+    }
+    fn on_http_preflight_ready(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        preflight: &safe_cex_engine::request_context::Preflight,
     ) {
-        self.trading.retired(owner);
+        self.trading
+            .mode_waiter_ready(cx, self.credentials.as_ref(), preflight);
     }
     // Every open-orders read commits its cover (`Account::on_response`).
     fn refreshes_orders(&self) -> bool {

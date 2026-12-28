@@ -14,10 +14,12 @@ const PLACE: &str = "/openApi/swap/v2/trade/order";
 const POSITIONS: &str = "/user/positions";
 const HEDGED: &str = r#"{"code":0,"msg":"","data":{"dualSidePosition":"true"}}"#;
 const ONE_WAY: &str = r#"{"code":0,"msg":"","data":{"dualSidePosition":"false"}}"#;
+const BLANK: &str = r#"{"code":0,"msg":"","data":{"dualSidePosition":""}}"#;
 const OK: &str = r#"{"code":0,"msg":"","data":{}}"#;
 const HEDGE_REFUSAL: &str = r#"{"code":109400,"msg":"In the Hedge mode, the 'side' field can only be set to LONG, SHORT or ALL","data":{}}"#;
 const ONE_WAY_ORDER_REFUSAL: &str = r#"{"code":109400,"msg":"In the One-way mode, the 'PositionSide' field can only be set to BOTH.","data":{}}"#;
 const HEDGE_ORDER_REFUSAL: &str = r#"{"code":109400,"msg":"In the Hedge mode, the 'PositionSide' field can only be set to LONG or SHORT.","data":{}}"#;
+const PLACED: &str = r#"{"code":0,"data":{"orderId":1}}"#;
 const MARKETS: &str = r#"{"code":0,"data":[{"symbol":"BTC-USDT","asset":"BTC","currency":"USDT","status":1,"quantityPrecision":4,"pricePrecision":1,"tradeMinLimit":"0.0001","maxLongLeverage":125},{"symbol":"GOLDUSD-USDT","asset":"GOLDUSD","currency":"USDT","status":1,"quantityPrecision":4,"pricePrecision":1,"tradeMinLimit":"0.0001","maxLongLeverage":125},{"symbol":"SHUT-USDT","asset":"SHUT","currency":"USDT","status":25,"quantityPrecision":4,"pricePrecision":1,"tradeMinLimit":"0.0001","maxLongLeverage":125}]}"#;
 const HEDGED_LIMIT: &str = r#"{"code":0,"data":{"orders":[{"orderId":77,"symbol":"BTC-USDT","type":"LIMIT","side":"BUY","status":"NEW","origQty":"0.2","executedQty":"0","price":"59000","positionSide":"LONG","timeInForce":"GTC"}]}}"#;
 
@@ -29,6 +31,8 @@ struct Rig {
     timers: Vec<(TimerId, f64)>,
     done: Vec<Result<String, VenueError>>,
     malformed: usize,
+    blank_reports: usize,
+    frame_fed: bool,
 }
 
 impl Rig {
@@ -49,6 +53,8 @@ impl Rig {
             timers: Vec::new(),
             done: Vec::new(),
             malformed: 0,
+            blank_reports: 0,
+            frame_fed,
         };
         rig.engine.start(rig.now);
         rig.collect();
@@ -90,6 +96,11 @@ impl Rig {
                     if event.code == safe_cex_engine::log::code::STREAM_MALFORMED =>
                 {
                     self.malformed += 1;
+                }
+                Action::Notice(Notice::Event(event))
+                    if event.code == safe_cex_engine::log::code::SETTING_CAUTION =>
+                {
+                    self.blank_reports += 1;
                 }
                 Action::Notice(Notice::CommandDone { result, .. }) => self.done.push(Ok(result)),
                 Action::Notice(Notice::CommandFailed { error, .. }) => self.done.push(Err(error)),
@@ -189,6 +200,18 @@ impl Rig {
         let sent = serde_json::from_str(self.requests[at].body.as_deref().unwrap()).unwrap();
         self.answer(path, body);
         sent
+    }
+    /// The account's own mode read after BingX refused the stored mode. A frame-fed
+    /// engine has none.
+    fn own_read(&mut self, commands: usize) -> Option<HttpRequest> {
+        assert_eq!(self.count(MODE), commands + usize::from(!self.frame_fed));
+        (!self.frame_fed).then(|| self.take_last(MODE))
+    }
+    fn read_positions(&mut self, command: u32) {
+        self.command(Command::Venue {
+            command,
+            action: safe_cex_engine::VenueAction::ReadPositions,
+        });
     }
     fn failure(&self) -> &VenueError {
         self.done.last().expect("terminal").as_ref().unwrap_err()
@@ -315,6 +338,7 @@ fn a_hedge_mode_refusal_rereads_the_mode_and_repeats_leverage_once() {
             rig.leverage(side);
             assert_eq!(rig.write(LEVERAGE, HEDGE_REFUSAL)["side"], "BOTH");
             assert_eq!(rig.count(LEVERAGE), 0, "the mode is read first");
+            rig.own_read(1);
             rig.answer(MODE, HEDGED);
             for native in sides {
                 assert_eq!(rig.write(LEVERAGE, OK)["side"], *native);
@@ -332,6 +356,7 @@ fn a_repeated_leverage_refusal_is_final() {
     let mut rig = Rig::account(Some(ONE_WAY));
     rig.leverage(None);
     rig.write(LEVERAGE, HEDGE_REFUSAL);
+    rig.own_read(1);
     rig.answer(MODE, HEDGED);
     rig.write(LEVERAGE, HEDGE_REFUSAL);
     assert_eq!(rig.count(LEVERAGE), 0);
@@ -341,10 +366,16 @@ fn a_repeated_leverage_refusal_is_final() {
 
 #[test]
 fn a_reread_that_fails_or_still_says_one_way_keeps_bingxs_refusal() {
-    for body in [ONE_WAY, r#"{"code":100410,"msg":"rate limited"}"#, ""] {
+    for body in [
+        ONE_WAY,
+        BLANK,
+        r#"{"code":100410,"msg":"rate limited"}"#,
+        "",
+    ] {
         let mut rig = Rig::account(Some(ONE_WAY));
         rig.leverage(None);
         rig.write(LEVERAGE, HEDGE_REFUSAL);
+        rig.own_read(1);
         if body.is_empty() {
             rig.lose(MODE);
         } else {
@@ -437,7 +468,7 @@ fn an_order_refused_for_its_mode_is_never_resent_and_the_next_one_reads_the_mode
             rig.write(PLACE, refusal);
             assert_eq!(rig.count(PLACE), 0, "an order is never resent");
             assert_eq!(rig.failure().outcome, Some(Outcome::Rejected));
-            assert_eq!(rig.count(MODE), 0);
+            rig.own_read(0);
             if frame_fed {
                 // The source repeats the mode BingX just refused.
                 rig.engine
@@ -552,7 +583,7 @@ fn non_crypto_leverage_goes_through_when_the_saved_one_way_mode_is_really_hedge(
             side: None,
         });
         assert_eq!(rig.write(LEVERAGE, HEDGE_REFUSAL)["side"], "BOTH");
-        assert_eq!(rig.count(MODE), 1);
+        rig.own_read(1);
         rig.answer(MODE, HEDGED);
         assert_eq!(rig.write(LEVERAGE, OK)["side"], "LONG");
         assert_eq!(rig.write(LEVERAGE, OK)["side"], "SHORT");
@@ -601,10 +632,12 @@ fn a_non_crypto_limit_on_a_one_way_account_is_never_cancelled_for_a_refused_move
 }
 
 #[test]
-fn a_blank_startup_mode_loads_positions_quietly_but_writes_read_it_again() {
+fn an_account_bingx_always_answers_blank_trades_one_way_after_a_second_read() {
     for blank in [r#""""#, "null"] {
         let body = format!(r#"{{"code":0,"msg":"","data":{{"dualSidePosition":{blank}}}}}"#);
         let mut rig = Rig::account(None);
+        rig.answer(MODE, &body);
+        assert_eq!((rig.count(MODE), rig.blank_reports), (1, 0), "read again");
         rig.answer(MODE, &body);
         rig.answer(
             POSITIONS,
@@ -618,31 +651,187 @@ fn a_blank_startup_mode_loads_positions_quietly_but_writes_read_it_again() {
         assert_eq!((rig.malformed, rig.count(MODE)), (0, 0), "{blank}");
 
         rig.place(1, LIMIT);
-        assert_eq!((rig.count(PLACE), rig.count(MODE)), (0, 1), "{blank}");
-        rig.answer(MODE, &body);
-        assert_eq!(rig.failure().outcome, Some(Outcome::NotSent));
+        assert_eq!(rig.count(MODE), 0, "{blank}");
+        let sent = rig.write(PLACE, PLACED);
+        assert_eq!(sent["positionSide"], "BOTH", "{sent}");
         rig.leverage(None);
-        assert_eq!((rig.count(LEVERAGE), rig.count(MODE)), (0, 1), "{blank}");
-        rig.answer(MODE, HEDGED);
-        assert_eq!(rig.write(LEVERAGE, OK)["side"], "LONG");
-        assert_eq!(rig.write(LEVERAGE, OK)["side"], "SHORT");
+        assert_eq!(rig.write(LEVERAGE, OK)["side"], "BOTH");
+        assert!(rig.done.iter().all(Result::is_ok), "{:?}", rig.done);
+        assert_eq!(rig.blank_reports, 1);
+    }
+}
+
+/// The command's own read, with no account to settle it first.
+#[test]
+fn a_command_reads_a_blank_mode_once_more() {
+    for (second, side, reports) in [(BLANK, "BOTH", 1), (HEDGED, "LONG", 0)] {
+        let mut rig = Rig::build(true);
+        rig.place(1, LIMIT);
         rig.place(2, LIMIT);
-        assert_eq!((rig.count(PLACE), rig.count(MODE)), (1, 0), "now read");
-        assert_eq!(rig.malformed, 0);
+        rig.answer(MODE, BLANK);
+        assert_eq!((rig.count(PLACE), rig.count(MODE)), (0, 1));
+        assert_eq!(rig.blank_reports, 0);
+        rig.answer(MODE, second);
+        assert_eq!((rig.count(PLACE), rig.count(MODE)), (2, 0));
+        assert_eq!(rig.blank_reports, reports);
+        while rig.count(PLACE) > 0 {
+            let sent = rig.take_last(PLACE).body.unwrap();
+            assert!(
+                sent.contains(&format!(r#""positionSide":"{side}""#)),
+                "{sent}"
+            );
+        }
     }
 }
 
 #[test]
-fn a_blank_reread_keeps_the_stored_mode_but_no_longer_trusts_it() {
+fn a_blank_answer_then_a_failed_read_refuses_before_any_write() {
+    let mut rig = Rig::build(true);
+    rig.place(1, LIMIT);
+    rig.answer(MODE, BLANK);
+    rig.lose(MODE);
+    assert!(rig.requests.is_empty(), "nothing was written");
+    assert_eq!(rig.failure().outcome, Some(Outcome::NotSent));
+}
+
+#[test]
+fn commands_share_one_mode_read() {
+    for frame_fed in [false, true] {
+        let mut rig = if frame_fed {
+            Rig::build(true)
+        } else {
+            let mut rig = Rig::account(None);
+            rig.lose(MODE);
+            rig.requests.clear();
+            rig
+        };
+        rig.place(2, LIMIT);
+        rig.place(3, LIMIT);
+        rig.leverage(Some(PositionSide::Short));
+        assert_eq!((rig.count(MODE), rig.requests.len()), (1, 1), "{frame_fed}");
+        rig.answer(MODE, HEDGED);
+        assert_eq!((rig.count(PLACE), rig.count(MODE)), (2, 0), "{frame_fed}");
+        for _ in 0..2 {
+            let sent = rig.take_last(PLACE);
+            assert!(sent.body.unwrap().contains(r#""positionSide":"LONG""#));
+        }
+        assert_eq!(rig.write(LEVERAGE, OK)["side"], "SHORT");
+    }
+}
+
+#[test]
+fn a_failed_shared_read_refuses_every_waiting_command_and_the_next_one_reads() {
+    let mut rig = Rig::build(true);
+    for command in 1..=3 {
+        rig.place(command, LIMIT);
+    }
+    rig.lose(MODE);
+    assert!(rig.requests.is_empty(), "nothing was written");
+    assert_eq!(rig.done.len(), 3);
+    for result in &rig.done {
+        let error = result.as_ref().unwrap_err();
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        assert!(error.message.contains("position mode"), "{error:?}");
+    }
+    rig.place(4, LIMIT);
+    rig.answer(MODE, HEDGED);
+    assert_eq!(rig.write(PLACE, PLACED)["positionSide"], "LONG");
+}
+
+#[test]
+fn a_shared_read_overtaken_by_a_mode_write_runs_every_command_with_the_written_mode() {
+    let mut rig = Rig::build(true);
+    rig.place(1, LIMIT);
+    rig.place(2, LIMIT);
+    let read = rig.take_last(MODE);
+    rig.command(Command::SetPositionMode {
+        command: 3,
+        hedged: true,
+        symbol: None,
+    });
+    rig.answer(MODE, OK);
+    rig.requests.retain(|r| !r.url.contains(MODE));
+    rig.requests.push(read);
+    rig.answer(MODE, ONE_WAY);
+    assert_eq!(rig.count(PLACE), 2);
+    for _ in 0..2 {
+        let sent = rig.take_last(PLACE);
+        assert!(sent.body.unwrap().contains(r#""positionSide":"LONG""#));
+    }
+}
+
+/// The read may have been answered before the refusal, so it proves nothing.
+#[test]
+fn a_mode_read_overtaken_by_a_refusal_never_chooses_a_side() {
+    for mut rig in saved_one_way() {
+        rig.place(1, LIMIT);
+        rig.place(2, NON_CRYPTO[0].0);
+        let read = rig.take_last(MODE);
+        rig.write(PLACE, HEDGE_ORDER_REFUSAL);
+        rig.own_read(0);
+        rig.requests.push(read);
+        rig.answer(MODE, ONE_WAY);
+        assert_eq!(rig.count(PLACE), 0);
+        assert_eq!(rig.failure().outcome, Some(Outcome::NotSent));
+    }
+}
+
+/// A close first reads its position fresh; a refused mode must not stop that.
+#[test]
+fn a_close_right_after_a_mode_refusal_still_reads_its_position() {
+    let row = r#"{"code":0,"data":[{"symbol":"BTC-USDT","positionAmt":"0.1","positionSide":"LONG","avgPrice":"60000","unrealizedProfit":"10","leverage":20,"isolated":false,"liquidationPrice":50000,"initialMargin":"300"}]}"#;
+    let mut rig = Rig::account(None);
+    rig.answer(MODE, ONE_WAY);
+    rig.answer(POSITIONS, r#"{"code":0,"data":[]}"#);
+    rig.place(1, LIMIT);
+    rig.write(PLACE, HEDGE_ORDER_REFUSAL);
+    assert_eq!(rig.count(MODE), 1, "read again at once");
+    rig.done.clear();
+    // The second close comes after a row that contradicts the refused mode.
+    for command in 2..=3 {
+        rig.read_positions(command);
+        assert_eq!(rig.count(POSITIONS), 1, "{:?}", rig.done);
+        rig.answer(POSITIONS, row);
+        assert!(rig.done.pop().expect("terminal").is_ok());
+        assert_eq!(rig.count(MODE), 1);
+    }
+    rig.answer(MODE, HEDGED);
+    rig.place(
+        4,
+        r#"{"symbol":"BTCUSDT","type":"market","side":"sell","amount":0.1,"close":true}"#,
+    );
+    assert_eq!(rig.write(PLACE, PLACED)["positionSide"], "LONG");
+}
+
+#[test]
+fn a_blank_answer_never_replaces_a_stored_hedge_mode() {
     let mut rig = Rig::account(Some(HEDGED));
     rig.command(Command::Venue {
         command: 9,
         action: safe_cex_engine::VenueAction::RefreshSettings { symbol: None },
     });
-    rig.answer(MODE, r#"{"code":0,"data":{"dualSidePosition":""}}"#);
+    rig.answer(MODE, BLANK);
     assert!(rig.engine.store().hedged());
     rig.place(1, LIMIT);
-    assert_eq!((rig.count(PLACE), rig.count(MODE)), (0, 1));
+    assert_eq!(rig.count(MODE), 0, "blank says nothing against the mode");
+    let sent = rig.write(PLACE, ONE_WAY_ORDER_REFUSAL);
+    assert_eq!(sent["positionSide"], "LONG", "{sent}");
+
+    // Now BingX refused it, so the account reads it, twice when blank.
+    rig.answer(MODE, BLANK);
+    assert!(rig.engine.store().hedged());
+    rig.place(2, LIMIT);
+    assert_eq!((rig.count(PLACE), rig.count(MODE)), (0, 2), "still unread");
+    rig.answer(MODE, BLANK);
+    rig.answer(MODE, BLANK);
+    assert!(rig.engine.store().hedged());
+    let sent = rig.write(PLACE, PLACED);
+    assert_eq!(sent["positionSide"], "LONG", "{sent}");
+    rig.requests.retain(|r| r.url.contains(MODE));
+    while rig.count(MODE) > 0 {
+        rig.answer(MODE, BLANK);
+    }
+    assert!(rig.engine.store().hedged());
 }
 
 #[test]
@@ -679,6 +868,7 @@ fn bingxs_non_crypto_refusal_makes_the_saved_hedge_mode_unknown() {
         );
         assert_eq!(rig.count(PLACE), 0, "never resent");
         assert_eq!(rig.failure().outcome, Some(Outcome::Rejected));
+        rig.own_read(0);
         rig.place(2, LIMIT);
         assert_eq!((rig.count(PLACE), rig.count(MODE)), (0, 1), "{code}");
         rig.answer(MODE, ONE_WAY);
@@ -715,6 +905,7 @@ fn a_leverage_reread_overtaken_by_a_mode_write_uses_the_written_mode() {
     for mut rig in saved_one_way() {
         rig.leverage(None);
         rig.write(LEVERAGE, HEDGE_REFUSAL);
+        rig.own_read(1);
         let read = rig.take_last(MODE);
         rig.command(Command::SetPositionMode {
             command: 2,

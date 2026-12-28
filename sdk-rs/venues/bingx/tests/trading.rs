@@ -216,11 +216,19 @@ impl Venue for TestVenue {
             _ => Err(safe_cex_engine::request_context::Error::Invalid),
         }
     }
-    fn on_http_owner_retired(
+    fn on_http_owner_retired_preflight(
         &mut self,
         owner: &safe_cex_engine::request_context::HttpOwnerRetirement,
+    ) -> Option<safe_cex_engine::request_context::Preflight> {
+        self.trading.retired(owner)
+    }
+    fn on_http_preflight_ready(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        preflight: &safe_cex_engine::request_context::Preflight,
     ) {
-        self.trading.retired(owner);
+        self.trading
+            .mode_waiter_ready(cx, Some(&self.credentials), preflight);
     }
     fn independent_write_plans() -> bool {
         true
@@ -247,7 +255,7 @@ impl Venue for TestVenue {
             }
             Pending::ProtectiveReference(read) => read.reject(cx, &error.message),
             Pending::PriceBand(read) => read.reject(cx, &error.message),
-            Pending::PositionMode(read) => read.reject(cx, &error.message),
+            Pending::PositionMode(read) => self.trading.mode_failed(cx, &read, &error.message),
         }
     }
     fn on_request_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
@@ -258,7 +266,7 @@ impl Venue for TestVenue {
             }
             Pending::ProtectiveReference(read) => read.reject(cx, error),
             Pending::PriceBand(read) => read.reject(cx, error),
-            Pending::PositionMode(read) => read.reject(cx, error),
+            Pending::PositionMode(read) => self.trading.mode_failed(cx, &read, error),
         }
     }
     fn on_sign_error(
@@ -274,7 +282,7 @@ impl Venue for TestVenue {
             }
             Pending::ProtectiveReference(read) => read.reject(cx, &error.message),
             Pending::PriceBand(read) => read.reject(cx, &error.message),
-            Pending::PositionMode(read) => read.reject(cx, &error.message),
+            Pending::PositionMode(read) => self.trading.mode_failed(cx, &read, &error.message),
         }
     }
     fn on_timer(&mut self, _: &mut Cx<'_, Pending>, _: TimerId) {}
