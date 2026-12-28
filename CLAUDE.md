@@ -61,6 +61,11 @@ A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is r
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
 every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
 
+A `reduceOnly` or `close` buy on a Spot market (`Market.is_spot`) is refused `NotSent` by the engine,
+for every venue and order kind (`PlaceOrderOpts::position_only_buy`, TEAL-1255): Spot holds no short,
+so it would spend cash. The whole command is refused. A Spot sell with either flag is sent as a plain
+cash sell, so an adapter must accept it and leave the flag off the wire.
+
 The capability `refusesRestingEntryLegs` (TEAL-1181, extension word bit 1) says the venue cannot tie
 a stop-loss or take-profit to a limit that may rest. The engine refuses such an order whole, `NotSent`,
 before any venue sees it. Binance Spot and Kraken Spot report it too (TEAL-1285); without
