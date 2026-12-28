@@ -623,6 +623,8 @@ async fn a_separate_stop_answered_without_an_id_still_has_its_fill_booked() {
 /// One level part-filled with its stop refused, so its separate stop is position-wide.
 async fn position_wide_stop() -> Grid {
     let grid = Grid::at(1_010.0);
+    // A stop for 0.3 is worth about 230.
+    grid.host.min_notional.set(500.0);
     grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
     grid.start();
     wait(5).await;
@@ -671,6 +673,179 @@ async fn a_position_wide_stop_that_is_never_named_does_not_stall_a_loss_close() 
     .await;
 }
 
+/// The trader may add to the position later, and this stop must not close that.
+#[tokio::test(start_paused = true)]
+async fn a_separate_stop_keeps_its_own_size() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+        grid.start();
+        wait(5).await;
+        grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+        wait(1_000).await;
+        assert_eq!(grid.sim.live_stops(), [(0.3, false)]);
+        grid.sim.trader_adds(5.0);
+        wait(20_000).await;
+        assert_eq!(grid.sim.live_stops(), [(0.3, false)]);
+        assert!(!grid.sim.told("has no stop"));
+    })
+    .await;
+}
+
+/// The venue may accept a stop under its minimum and refuse it when it fires.
+#[tokio::test(start_paused = true)]
+async fn a_stop_under_the_minimum_covers_the_whole_position_only_while_that_is_the_grids() {
+    run(async {
+        let grid = position_wide_stop().await;
+        wait(20_000).await;
+        assert_eq!(grid.sim.live_stops(), [(0.3, true)]);
+        assert_eq!(grid.sim.sent(Kind::Stop), 1);
+
+        grid.sim.trader_adds(5.0);
+        wait(20_000).await;
+        assert_eq!(grid.sim.live_stops(), []);
+        assert!(grid.sim.told("0.3 of the grid’s position has no stop"));
+        assert_eq!(grid.state()["inventory"], 0.3);
+        assert_eq!(grid.sim.sent(Kind::Stop), 1);
+        assert_eq!(grid.sim.sent(Kind::Market), 0);
+
+        // The trader's part goes, so one can cover the grid's again.
+        grid.sim.trader_adds(-5.0);
+        wait(20_000).await;
+        assert_eq!(grid.sim.live_stops(), [(0.3, true)]);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_stop_for_the_whole_position_is_sent_over_a_position_the_trader_added_to() {
+    run(async {
+        for paused in [false, true] {
+            let grid = Grid::at(1_010.0);
+            grid.host.min_notional.set(500.0);
+            grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+            // The level outlives its cancel, so it can fill after the pause.
+            grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang]);
+            grid.start();
+            wait(15).await;
+            if paused {
+                grid.op("grid:pause", json!({"id": "g"})).unwrap();
+                wait(15).await;
+            }
+            grid.sim.position.set(5.0);
+            grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+            wait(30_000).await;
+            assert_eq!(grid.sim.sent(Kind::Stop), 0);
+            assert!(grid.sim.told("0.3 of the grid’s position has no stop"));
+            assert_eq!(grid.sim.position.get(), 5.3);
+        }
+    })
+    .await;
+}
+
+/// All it could do then is close the trader's part.
+#[tokio::test(start_paused = true)]
+async fn a_grid_that_closed_leaves_no_stop_for_the_whole_position() {
+    run(async {
+        let grid = position_wide_stop().await;
+        wait(1_000).await;
+        grid.sim.trader_adds(5.0);
+        grid.op("grid:stop", json!({"id": "g", "close": true}))
+            .unwrap();
+        wait(60_000).await;
+        status(&grid, "stopped", "user");
+        assert!(grid.sim.told("that the grid didn’t open"));
+        assert_eq!(grid.sim.live_stops(), []);
+        assert_eq!(grid.sim.position.get(), 5.0);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_grid_that_keeps_its_position_says_its_stop_covers_all_of_it() {
+    run(async {
+        for hidden in [false, true] {
+            let grid = position_wide_stop().await;
+            grid.sim.whole_stops_hidden.set(hidden);
+            wait(1_000).await;
+            grid.op("grid:stop", json!({"id": "g", "close": false}))
+                .unwrap();
+            wait(60_000).await;
+            status(&grid, "stopped", "user");
+            assert_eq!(grid.sim.live_stops(), [(0.3, true)]);
+            assert!(grid.sim.told("covers your whole position"));
+            assert_eq!(grid.sim.told("Check your open orders and position"), hidden);
+        }
+    })
+    .await;
+}
+
+/// Its look-up finds it later, and it closed more than it was sent for.
+#[tokio::test(start_paused = true)]
+async fn a_position_wide_stop_without_an_answer_books_everything_it_closed() {
+    run(async {
+        for fault in [Fault::Hang, Fault::Lose { landed: true }] {
+            let grid = Grid::at(1_010.0);
+            grid.host.min_notional.set(500.0);
+            grid.sim.fail(Kind::Level, [Fault::RefuseStop]);
+            grid.sim.fail(Kind::Stop, [fault]);
+            grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang]);
+            grid.start();
+            wait(5).await;
+            grid.sim.execute(grid.sim.level_at(1_000.0), 0.3);
+            wait(50).await;
+            // The level's cancel is not answered either, so it fills further.
+            grid.sim.execute(grid.sim.level_at(1_000.0), 0.2);
+            let stops = grid.sim.open(Kind::Stop);
+            let stop = stops.iter().find(|(_, row)| row.whole).unwrap().0;
+            grid.sim.execute(stop, 0.5);
+            wait(200_000).await;
+            status(&grid, "stopped", "maxLoss");
+            assert_eq!(grid.state()["inventory"], 0.0);
+            assert!(!grid.sim.told("outside the grid"));
+        }
+    })
+    .await;
+}
+
+/// The list drops a stop once its level fills, so only its own client ID still finds it.
+#[tokio::test(start_paused = true)]
+async fn a_stop_no_list_ever_showed_is_found_by_its_own_client_id() {
+    run(async {
+        for filled in [0.0, 1.0] {
+            let grid = Grid::at(1_010.0);
+            grid.sim.stops_unlisted.set(true);
+            grid.start();
+            let level = grid.sim.next_level().await;
+            grid.sim.execute(level, filled);
+            wait(30_000).await;
+            status(&grid, "running", "");
+            assert_eq!(grid.sim.sent(Kind::Stop), 0);
+            assert!(!grid.state()["stopOrderIds"].as_array().unwrap().is_empty());
+        }
+    })
+    .await;
+}
+
+/// The placement was given up on, but not yet looked up.
+#[tokio::test(start_paused = true)]
+async fn a_fill_before_the_look_up_of_a_level_without_an_answer_is_booked_once() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.sim.fail(Kind::Level, [Fault::Hang]);
+        grid.start();
+        let level = grid.sim.next_level().await;
+        wait(130_500).await;
+        assert_eq!(grid.state()["unresolved"].as_array().unwrap().len(), 1);
+        grid.sim.execute(level, 0.4);
+        wait(30_000).await;
+        assert_eq!(grid.state()["inventory"], 0.4);
+        let stopped: f64 = grid.sim.live_stops().iter().map(|(size, _)| size).sum();
+        assert!(stopped >= 0.4, "{stopped} stopped");
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_placement_that_is_never_answered_is_looked_up() {
     run(async {
@@ -683,6 +858,9 @@ async fn a_placement_that_is_never_answered_is_looked_up() {
         status(&grid, "paused", "unknownOutcome");
         assert_eq!(grid.state()["unresolved"], json!([]));
         assert!(grid.sim.rows.borrow().values().all(|row| !row.open));
+        let sent = grid.sim.sent.borrow();
+        let first = sent.iter().filter(|order| order.price == Some(1_000.0));
+        assert_eq!(first.count(), 1, "it is never sent again");
     })
     .await;
 }

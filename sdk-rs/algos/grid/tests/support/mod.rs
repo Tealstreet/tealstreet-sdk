@@ -101,6 +101,8 @@ pub struct Sim {
     pub lookups_fail: Cell<bool>,
     /// Only a stop for the whole position is never found.
     pub whole_stops_hidden: Cell<bool>,
+    /// The open orders never list a level's stop.
+    pub stops_unlisted: Cell<bool>,
     pub lookups: Cell<u32>,
     /// The most the grid ever held or could have come to hold.
     pub peak: Cell<f64>,
@@ -122,6 +124,11 @@ fn error(outcome: Outcome, kind: Option<ErrorKind>, cause: Option<ErrorCause>) -
 
 fn unknown() -> VenueError {
     error(Outcome::Unknown, Some(ErrorKind::Timeout), None)
+}
+
+/// The client ID of the stop sent with the level `id`.
+fn stop_client_id(id: u64) -> String {
+    format!("0x74736764{:024x}", 0xf000 + id)
 }
 
 impl Sim {
@@ -150,22 +157,28 @@ impl Sim {
 
     fn add(&self, order: &PlaceOrderOpts, with_stop: bool) -> u64 {
         let id = self.next();
+        let held = self.position.get().abs();
+        // As the Hyperliquid adapter decides it.
+        let whole = kind(order) == Kind::Stop
+            && (order.amount == 0.0
+                || (order.attached_stop_scope != Some(AttachedStopScope::Order)
+                    && order.amount >= held - HALF));
         let row = Row {
             client_id: order.client_order_id.clone().unwrap(),
             kind: kind(order),
             price: order.price.unwrap_or(0.0),
-            amount: order.amount,
+            amount: if whole { held } else { order.amount },
             filled: 0.0,
             open: true,
             waiting: false,
             parent: None,
-            whole: false,
+            whole,
             side: order.side,
         };
         self.rows.borrow_mut().insert(id, row);
         if let (Some(price), true) = (order.stop_loss, with_stop) {
             let stop = Row {
-                client_id: format!("0x74736764{:024x}", 0xf000 + id),
+                client_id: stop_client_id(id),
                 kind: Kind::Stop,
                 price,
                 amount: order.amount,
@@ -206,9 +219,8 @@ impl Sim {
             }
             None => {}
         }
-        let whole = kind == Kind::Stop && order.amount >= self.position.get().abs() - HALF;
         let id = self.add(order, with_stop);
-        self.rows.borrow_mut().get_mut(&id).unwrap().whole = whole;
+        let whole = self.rows.borrow()[&id].whole;
         if kind == Kind::Market {
             self.execute(id, order.amount);
         }
@@ -362,6 +374,23 @@ impl Sim {
         }
     }
 
+    /// The trader changes the position outside the grid.
+    pub fn trader_adds(&self, amount: f64) {
+        self.position.set(self.position.get() + amount);
+        self.publish(Change {
+            positions: true,
+            ..Change::default()
+        });
+    }
+
+    /// `(size, for the whole position)` of every live stop that can fire.
+    pub fn live_stops(&self) -> Vec<(f64, bool)> {
+        let stops = self.open(Kind::Stop);
+        let live = stops.iter().filter(|(_, row)| !row.waiting);
+        live.map(|(_, row)| ((row.amount * 1_000.0).round() / 1_000.0, row.whole))
+            .collect()
+    }
+
     pub fn reconnect(&self) {
         self.silent.set(false);
         self.publish(Change {
@@ -388,7 +417,7 @@ impl Sim {
         };
         let attached: Vec<Value> = rows
             .iter()
-            .filter(|(_, stop)| stop.parent == Some(*id))
+            .filter(|(_, stop)| stop.parent == Some(*id) && !self.stops_unlisted.get())
             .map(|(id, stop)| {
                 json!({
                     "id": id.to_string(),
@@ -398,12 +427,17 @@ impl Sim {
                 })
             })
             .collect();
-        Ok(json!({
+        let mut answer = json!({
             "found": true,
             "order": {"id": id.to_string(), "status": status, "filled": row.filled},
-            "attached": attached,
-        })
-        .to_string())
+        });
+        if !attached.is_empty() {
+            answer["attached"] = json!(attached);
+        } else if row.kind == Kind::Level {
+            // Whether or not the venue took the stop.
+            answer["attachedStopClientId"] = json!(stop_client_id(*id));
+        }
+        Ok(answer.to_string())
     }
 
     fn note_peak(&self) {

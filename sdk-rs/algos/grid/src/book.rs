@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use safe_cex_engine::engine::Fill;
-use safe_cex_engine::model::{OrderSide, OrderType, PlaceOrderOpts, TimeInForce};
+use safe_cex_engine::model::{
+    AttachedStopScope, OrderSide, OrderType, PlaceOrderOpts, TimeInForce,
+};
 use serde_json::{Value, json};
 
 use crate::answer::{AttachedRow, Found, Placed, Status, StopLeg};
@@ -86,8 +88,7 @@ struct Order {
     reading: bool,
     /// It left the open orders while a read was out, so that read may be too old.
     read_again: bool,
-    /// The exchange took it as a stop for the whole position, so it can close more than its
-    /// own size.
+    /// A stop sent for the whole position, so it can close more than its own size.
     whole_position: bool,
 }
 
@@ -112,6 +113,10 @@ struct Level {
     close_due: bool,
     close_retries: u32,
     cancel_closes: bool,
+    /// The user knows that part of this fill has no stop.
+    told_bare: bool,
+    /// The client ID its stop was sent with, in case no list ever shows it.
+    stop_client_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +199,8 @@ pub(crate) struct GridBook {
     /// Fills may have been missed: place only protection until the venue is read again.
     uncertain: bool,
     mismatch_since: Option<f64>,
+    /// A read showed the position larger than what the grid holds, so part of it is the user's.
+    shared: bool,
     reading_positions: bool,
     read_positions_at: f64,
     /// A position read that began after the last change to what the grid holds.
@@ -255,6 +262,7 @@ impl GridBook {
             paced_until: 0.0,
             uncertain: false,
             mismatch_since: None,
+            shared: false,
             reading_positions: false,
             read_positions_at: 0.0,
             positions_fresh: false,
@@ -469,8 +477,7 @@ impl GridBook {
                 order.state = State::Live;
                 // A stop for the whole position is answered with its client ID, which no
                 // fill or row carries. A read gives the real one.
-                order.whole_position = id.is_some() && id == order.client_id;
-                match id.filter(|_| !order.whole_position) {
+                match id.filter(|id| Some(id) != order.client_id.as_ref()) {
                     Some(id) => self.named(key, id, now),
                     None => self.check(key, now, true),
                 }
@@ -743,6 +750,9 @@ impl GridBook {
         // A level's stop has no ID of its own until the level names it.
         if let (Role::Attached(index), None) = (role, &order.client_id) {
             let attached = found.attached.clone();
+            if found.stop_client_id.is_some() {
+                self.levels[index].stop_client_id = found.stop_client_id.clone();
+            }
             if let Some(open) = self.levels[index].open {
                 self.observe(open, found, now);
             }
@@ -778,6 +788,22 @@ impl GridBook {
                 && !row.id.is_empty()
         });
         let Some(row) = ours else {
+            let (Role::Attached(index), last) =
+                (order.role, next_settle_check(order.checks).is_none())
+            else {
+                return;
+            };
+            // The list drops a stop once its level has filled, and may never show one. Its
+            // own client ID still finds it.
+            if (last || self.level_state(index) == LevelState::Ended)
+                && let Some(client_id) = self.levels[index].stop_client_id.take()
+            {
+                // One read more, not a new round of them.
+                let order = self.order(key);
+                order.client_id = Some(client_id);
+                order.check_at = Some(now);
+                return;
+            }
             self.still_unsettled(key, now);
             return;
         };
@@ -942,16 +968,20 @@ impl GridBook {
         let half = self.market.amount_step / 2.0;
         let held = self.ledger.size;
         let order = self.order(key);
-        if order.whole_position {
-            order.amount = order.amount.max(order.filled + held);
-        }
-        let total = total.min(order.amount);
+        // One for the whole position closes what was opened after it was sent, too. Beyond
+        // that it closed the user's own part.
+        let most = if order.whole_position {
+            order.amount.max(order.filled + held)
+        } else {
+            order.amount
+        };
+        let total = total.min(most);
         let amount = total - order.filled;
         if amount < half {
             return;
         }
         order.filled = total;
-        let whole = order.amount - total < half;
+        let whole = most - total < half;
         let (role, price) = (order.role, price.unwrap_or(order.price));
         self.outdate_positions();
         match role {
@@ -1099,8 +1129,9 @@ impl GridBook {
             .stops
             .iter()
             .map(|key| &self.orders[key])
-            .filter(|order| order.state == State::Live)
-            .map(|order| order.amount - order.filled)
+            // One for the whole position is on its way out once the user shares it.
+            .filter(|order| order.state == State::Live && !(order.whole_position && self.shared))
+            .map(|order| (order.amount - order.filled).max(0.0))
             .sum();
         // A close counts from the moment it is sent. One for everything covers every level.
         if self.any(|order| order.role == Role::Market(None) && order.state != State::Ended) {
@@ -1152,6 +1183,21 @@ impl GridBook {
         to_step(least, market.amount_step, Round::Up).max(market.amount_step)
     }
 
+    /// A stop of this size could be accepted and then refused when it fires.
+    fn too_small(&self, amount: f64) -> bool {
+        amount < self.least(self.plan.stop_price) - self.market.amount_step / 2.0
+    }
+
+    fn exceeded(&self, view: &View<'_>) -> bool {
+        view.live - self.ledger.size >= self.market.amount_step / 2.0
+    }
+
+    /// No stop can cover this: its own would be too small, and one for the whole position
+    /// would close the user's part.
+    fn cannot_stop(&self, bare: Option<f64>) -> bool {
+        self.shared && bare.is_some_and(|bare| self.too_small(bare))
+    }
+
     fn sides(&self) -> (OrderSide, OrderSide) {
         match self.params.side {
             GridSide::Long => (OrderSide::Buy, OrderSide::Sell),
@@ -1168,6 +1214,7 @@ impl GridBook {
             self.check_position(view);
             for index in 0..self.levels.len() {
                 self.protect(index, view);
+                self.drop_shared_stops(index);
                 self.cancel_level(index, view);
             }
             // Opening orders go first: only they can add to the position.
@@ -1253,7 +1300,10 @@ impl GridBook {
     }
 
     fn check_position(&mut self, view: &View<'_>) {
-        let agrees = (view.live - self.ledger.size).abs() < self.market.amount_step / 2.0;
+        let half = self.market.amount_step / 2.0;
+        let agrees = (view.live - self.ledger.size).abs() < half;
+        let larger = self.exceeded(view);
+        self.shared &= larger;
         if self.uncertain {
             let reading = self.any(|order| order.reading || order.check_at.is_some());
             if reading || !self.positions_fresh {
@@ -1263,6 +1313,7 @@ impl GridBook {
             if agrees {
                 return;
             }
+            self.shared = larger;
             self.mismatch(view.live);
             return;
         }
@@ -1270,7 +1321,9 @@ impl GridBook {
             self.mismatch_since = None;
             return;
         }
-        if self.mode != Mode::Running && !self.closing() {
+        // Which stop may protect what is held depends on this, so a paused grid checks too.
+        let whole = self.any(|order| order.whole_position && order.state == State::Live);
+        if self.mode != Mode::Running && !self.closing() && self.flat() && !whole {
             return;
         }
         let since = *self.mismatch_since.get_or_insert(view.now);
@@ -1281,8 +1334,11 @@ impl GridBook {
             if self.read_positions_at <= view.now {
                 self.read_positions();
             }
-        } else if self.mode == Mode::Running {
-            self.mismatch(view.live);
+        } else {
+            self.shared = larger;
+            if self.mode == Mode::Running {
+                self.mismatch(view.live);
+            }
         }
     }
 
@@ -1327,6 +1383,31 @@ impl GridBook {
         }
     }
 
+    /// A stop for the whole position would close what the user added. One of the grid's own
+    /// size replaces it first, where that can work.
+    fn drop_shared_stops(&mut self, index: usize) {
+        if !self.shared || self.closing() {
+            return;
+        }
+        let bare = self.bare(index);
+        if bare == Some(0.0) || self.cannot_stop(bare) {
+            for key in self.levels[index].stops.clone() {
+                if self.orders[&key].whole_position {
+                    self.cancel(key);
+                }
+            }
+        }
+    }
+
+    fn tell_bare(&mut self, index: usize, bare: Option<f64>) {
+        if !std::mem::replace(&mut self.levels[index].told_bare, true) {
+            let bare = to_step(bare.unwrap_or(0.0), self.market.amount_step, Round::Nearest);
+            self.tell(format!(
+                "{bare} of the grid’s position has no stop. It is too small for a stop of its own, and one for the whole position would also close what you added"
+            ));
+        }
+    }
+
     fn stop_separately(&mut self, index: usize, bare: Option<f64>, view: &View<'_>) {
         if self.protection(index, State::Sending) || view.now < self.levels[index].protect_at {
             return;
@@ -1337,6 +1418,10 @@ impl GridBook {
         }
         match protect_after_cancel(bare, self.protection(index, State::Unknown)) {
             AfterCancel::Covered => {}
+            AfterCancel::PlaceStop { .. } if self.cannot_stop(bare) => self.tell_bare(index, bare),
+            // It would cover the whole position, which may hold more than the grid's part.
+            // `check_position` settles that first.
+            AfterCancel::PlaceStop { size } if self.too_small(size) && self.exceeded(view) => {}
             AfterCancel::PlaceStop { size } => {
                 let key = self.send(Role::Stop(index), self.plan.stop_price, size, view);
                 self.levels[index].stops.push(key);
@@ -1413,7 +1498,11 @@ impl GridBook {
         // one of its own first. A loss close does not wait for it.
         if !self.closing() && self.attached_covers(index) && self.held(index) != Some(0.0) {
             let bare = self.bare(index);
-            if bare != Some(0.0) {
+            if self.cannot_stop(bare) {
+                // Its cancel takes the filled part's stop away, but a level that is to go
+                // must not fill further.
+                self.tell_bare(index, bare);
+            } else if bare != Some(0.0) {
                 if self.levels[index].stop_failed.is_none() {
                     self.stop_separately(index, bare, view);
                 }
@@ -1712,11 +1801,27 @@ impl GridBook {
             return;
         }
         if !self.proven_flat(view.live) {
+            // The grid holds nothing, so all a stop for the whole position can do is close
+            // the user's.
+            let whole: Vec<Key> = self
+                .orders
+                .iter()
+                .filter(|(_, order)| {
+                    order.whole_position && order.state != State::Ended && !lost(order)
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            if !whole.is_empty() {
+                for key in whole {
+                    self.cancel(key);
+                }
+                return;
+            }
             self.tell(format!(
-                "A position of {} is still open that the grid didn’t open. The grid’s stops stay.",
+                "A position of {} is still open that the grid didn’t open. The grid’s other stops stay.",
                 view.live
             ));
-            self.mode = Mode::Stopped;
+            self.stopped(self.any(lost));
             return;
         }
         if !self.any(|order| order.state != State::Ended && !lost(order)) {
@@ -1728,6 +1833,12 @@ impl GridBook {
         if lost_stop {
             self.tell(
                 "We couldn’t confirm one of the grid’s stops. Check your open orders and position."
+                    .into(),
+            );
+        }
+        if self.any(|order| order.whole_position && order.state != State::Ended) {
+            self.tell(
+                "One of the grid’s stops covers your whole position, so it would also close anything you add."
                     .into(),
             );
         }
@@ -1749,6 +1860,10 @@ impl GridBook {
         let client_id = (view.mint)();
         let (opening, reducing) = self.sides();
         let open = matches!(role, Role::Open(_));
+        let stop = matches!(role, Role::Stop(_));
+        // A stop worth less than the minimum can be accepted and then refused when it fires,
+        // so only one for the whole position is sure to work (contract, section 12).
+        let whole = stop && self.too_small(amount);
         let kind = match role {
             Role::Open(_) | Role::Close(_) => OrderType::Limit,
             Role::Attached(_) | Role::Stop(_) => OrderType::StopLoss,
@@ -1758,7 +1873,7 @@ impl GridBook {
             symbol: self.symbol.clone(),
             kind,
             side: if open { opening } else { reducing },
-            amount,
+            amount: if whole { 0.0 } else { amount },
             price: (kind != OrderType::Market).then_some(price),
             trigger_price: None,
             max_slippage_pct: None,
@@ -1775,7 +1890,7 @@ impl GridBook {
             bybit_bbo: None,
             bybit_slippage_tolerance_ticks: None,
             implied_volatility: None,
-            attached_stop_scope: None,
+            attached_stop_scope: (stop && !whole).then_some(AttachedStopScope::Order),
             replaces_order_id: None,
         };
         let key = self.add(Order {
@@ -1792,7 +1907,7 @@ impl GridBook {
             check_at: None,
             reading: false,
             read_again: false,
-            whole_position: false,
+            whole_position: whole,
         });
         self.effects.push(Effect::Place {
             key,
