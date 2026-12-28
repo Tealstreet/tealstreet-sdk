@@ -127,12 +127,23 @@ pub struct TwapOrderRequest {
 pub type SliceFailure = safe_cex_engine::error::VenueError;
 
 fn unknown_outcome(mut error: SliceFailure) -> SliceFailure {
+    use safe_cex_engine::error::{Outcome, split_action, with_detail};
     const TEXT: &str =
         "We couldn’t confirm this change. Check your open orders before trying again.";
-    // The engine already named the cause inside this sentence (TEAL-1221).
-    if !safe_cex_engine::error::carries_guidance(&error.message, TEXT) {
-        error.message = TEXT.to_owned();
-    }
+    // Only an error sealed Unknown with its facts says why (TEAL-1221), whatever its sentence.
+    let explained = error.outcome == Some(Outcome::Unknown)
+        && (error.kind.is_some() || error.venue_code.is_some() || error.venue_message.is_some());
+    error.message = if !explained {
+        TEXT.to_owned()
+    } else {
+        let message = if split_action(&error.message).1.is_some() {
+            error.message
+        } else {
+            with_detail(TEXT, &error.message)
+        };
+        // The log effect carries this text by itself, so it is cleaned here.
+        SliceFailure::new(message).host_text()
+    };
     error.outcome = Some(safe_cex_engine::error::Outcome::Unknown);
     error
 }

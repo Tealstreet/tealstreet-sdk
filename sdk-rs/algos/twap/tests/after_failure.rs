@@ -1015,3 +1015,72 @@ async fn blofin_stale_signature_slice_halts_without_replacing_it() {
         })
         .await;
 }
+
+/// The text of a slice whose placement ended with `failure`, after checking it stopped the TWAP.
+async fn unconfirmed_slice_text(failure: VenueError) -> String {
+    let (port, _, factory) = fixture("binance");
+    factory
+        .start(serde_json::from_str(&twap_options(json!({"size": 3, "ordersCount": 3}))).unwrap())
+        .unwrap();
+    settle().await;
+    *port.next_failure.borrow_mut() = Some(failure);
+    advance(21).await;
+    advance(100).await;
+    assert_eq!(placed_amounts(&port), [1.0, 1.0]);
+    assert!(factory.active_twaps("a").is_empty());
+    let emits = port.emits.borrow();
+    let error = &emits.iter().find(|(op, _)| op == "twap:outcome").unwrap().1["error"];
+    assert_eq!(error["elements"][1]["status"], "unknown");
+    let slice = &error["elements"][1]["error"];
+    assert_eq!(slice["outcome"], "unknown");
+    slice["message"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_slice_keeps_its_reason_whatever_the_sentence() {
+    use safe_cex_engine::error::{ErrorKind, Outcome};
+    let unknown = |message: &str| VenueError::new(message).outcome(Outcome::Unknown);
+    let sealed = "We couldn’t confirm this change: Service busy (50001). Check your open orders before trying again.";
+    let reworded = "Kraken did not confirm the order: Unavailable. Check your open orders before trying again.";
+    LocalSet::new()
+        .run_until(async {
+            let _clock = ClockGuard::new();
+            for (failure, shown) in [
+                // A 503 the engine sealed with the exchange's own code and text.
+                (
+                    unknown(sealed).venue_code("50001").venue_message("Service busy"),
+                    sealed.to_owned(),
+                ),
+                // A venue's own sentence, with its own advice.
+                (unknown(reworded).kind(ErrorKind::VenueUnavailable), reworded.to_owned()),
+                // A venue's own sentence without advice gets it once.
+                (
+                    unknown("KuCoin order result is unknown (300000)").venue_code("300000"),
+                    "We couldn’t confirm this change: KuCoin order result is unknown (300000). Check your open orders before trying again.".to_owned(),
+                ),
+                // Without a fact, or without a sealed outcome, there is no reason to show.
+                (unknown("order state lost"), ENGINE_UNKNOWN_TEXT.to_owned()),
+            ] {
+                assert_eq!(unconfirmed_slice_text(failure).await, shown);
+            }
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_slice_shows_cleaned_text() {
+    use safe_cex_engine::error::Outcome;
+    LocalSet::new()
+        .run_until(async {
+            let _clock = ClockGuard::new();
+            let text = unconfirmed_slice_text(
+                VenueError::new("Order lost, api_key=madeup")
+                    .outcome(Outcome::Unknown)
+                    .venue_code("50001"),
+            )
+            .await;
+            assert!(!text.contains("madeup"), "{text}");
+            assert_eq!(text.matches("Check your open orders").count(), 1, "{text}");
+        })
+        .await;
+}
