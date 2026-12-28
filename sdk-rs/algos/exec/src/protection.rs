@@ -36,6 +36,13 @@ fn protective(symbol: &str, side: &str, mark: f64, trigger: f64, limit: f64, amo
     };
     json!({"symbol":symbol,"side":side,"type":if tp{"take_profit_market"}else{"stop_market"},"price":limit,"triggerPrice":trigger,"amount":amount,"reduceOnly":true,"timeInForce":"GoodTillCancel"})
 }
+/// TEAL-1255: Spot holds no short, so a buy there is an ordinary buy, never a reduce-only one.
+fn spot_buy(store: &Value, symbol: &str, side: &str) -> bool {
+    side == "buy"
+        && rows(store, "markets")
+            .iter()
+            .any(|m| m["symbol"] == symbol && m["isSpot"] == true)
+}
 pub(crate) fn evaluate(symbol: &str, args: &[String], store: &Value, raw: &str) -> Evaluation {
     if !matches!(args[0].as_str(), "move" | "mv" | "bump") {
         for (i, token) in args.iter().enumerate().skip(1) {
@@ -273,6 +280,13 @@ fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
             "buy"
         }
     };
+    let spot_buy = spot_buy(store, &target, side);
+    if spot_buy && size_index.is_none() {
+        return Err(format!(
+            "stop: {target} is a spot market, so there is no position for a stop buy to close. Give it a size, e.g. `stop buy $500 at 1%`; nothing was placed"
+        ));
+    }
+    crate::algo_commands::health(store, !spot_buy)?;
     let amount = if let Some(i) = size_index {
         let market = rows(store, "markets")
             .iter()
@@ -291,10 +305,10 @@ fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
         0.
     };
     let mark = t.get("mark").and_then(Value::as_f64).unwrap_or(last);
+    let mut order = protective(&target, side, mark, trigger, limit, amount);
+    order["reduceOnly"] = json!(!spot_buy);
     Ok(sequence(
-        vec![Action::Order(protective(
-            &target, side, mark, trigger, limit, amount,
-        ))],
+        vec![Action::Order(order)],
         if args.iter().any(|s| s == "trigger") {
             "Placing a limit stop order"
         } else {
@@ -371,6 +385,13 @@ fn trail(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Eval
             "More than one position is open on {target}; close one first."
         ));
     }
+    let long = selected[0]["side"] == "long";
+    let side = if long { "sell" } else { "buy" };
+    if spot_buy(store, &target, side) {
+        return Err(format!(
+            "trail: {target} is a spot market, so there is no position for a trailing buy to close; nothing was placed"
+        ));
+    }
     let last = n(priced(store, &target), "last");
     if last == 0. {
         return Err(format!(
@@ -391,7 +412,6 @@ fn trail(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Eval
     if d <= 0. || !d.is_finite() {
         return Err(format!("trail: \"{distance}\" is not a usable distance."));
     }
-    let long = selected[0]["side"] == "long";
     let price = if long { last - d } else { last + d };
     if price <= 0. {
         return Err(format!(
@@ -400,7 +420,7 @@ fn trail(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Eval
     }
     Ok(sequence(
         vec![Action::Order(
-            json!({"symbol":target,"side":if long{"sell"}else{"buy"},"type":"trailing_stop_market","timeInForce":"GoodTillCancel","reduceOnly":true,"price":price,"amount":0}),
+            json!({"symbol":target,"side":side,"type":"trailing_stop_market","timeInForce":"GoodTillCancel","reduceOnly":true,"price":price,"amount":0}),
         )],
         format!("Trailing stop {distance} behind {last} (currently {price})"),
         None,
@@ -546,7 +566,7 @@ impl Target {
                     .orders
                     .iter()
                     .filter(live)
-                    .any(|entry| is_leg_of(o, entry))
+                    .any(|entry| is_leg_of(o, entry) || is_resting_entry_leg(o, entry))
             })
             .map(|o| {
                 // A stop with a limit price can miss a fast move. OKX lists -1 for none.
@@ -683,6 +703,33 @@ pub fn is_leg_of(leg: &Order, entry: &Order) -> bool {
         && entry.symbol == leg.symbol
         && entry.side != leg.side
         && (leg.amount - entry.amount).abs() <= leg.amount.max(entry.amount) * 1e-9
+}
+/// TS: isRestingEntryLeg. The stop or take profit of an entry still waiting protects that entry,
+/// not the position. Bitunix and KuCoin name the entry only in the leg's id, and on Bitunix
+/// cancelling the leg cancels the entry (TEAL-1183).
+fn is_resting_entry_leg(leg: &Order, entry: &Order) -> bool {
+    let child = |o: &Order| o.parent_id.as_ref().is_some_and(|parent| *parent != o.id);
+    let attached = if child(leg) {
+        leg.parent_id.as_ref() == Some(&entry.id)
+    } else {
+        !entry.id.is_empty()
+            && (leg.id.rsplit_once("__")).is_some_and(|(id, _)| id == entry.id.as_str())
+    };
+    let copy = matches!(
+        leg.id.strip_prefix(entry.id.as_str()),
+        Some("__stop_loss" | "__take_profit")
+    );
+    attached
+        && (leg.reduce_only || copy)
+        && !child(entry)
+        && matches!(
+            entry.status,
+            OrderStatus::Open | OrderStatus::Creating | OrderStatus::Updating
+        )
+        && entry.symbol == leg.symbol
+        && entry.side != leg.side
+        && !entry.reduce_only
+        && entry.close != Some(true)
 }
 fn named(stops: &[Row]) -> String {
     let names: Vec<_> = stops

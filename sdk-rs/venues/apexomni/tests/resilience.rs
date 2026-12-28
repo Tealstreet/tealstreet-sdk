@@ -470,3 +470,92 @@ fn one_malformed_order_keeps_its_stored_copy_while_valid_peers_commit() {
     heal_orders(&mut e, socket, 3000.0, &list(&[&changed]));
     assert_eq!(order_ids(&e), ["fresh"]);
 }
+
+/// Each order decision the engine reported: its code, order id and message.
+fn order_decisions(actions: Vec<Action>) -> Vec<(&'static str, String, String)> {
+    use safe_cex_engine::log::{Value, code};
+    actions
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if matches!(event.code, code::ORDER_ACCEPTED | code::ORDER_REJECTED) =>
+            {
+                let id = event.fields.iter().find_map(|(name, value)| match value {
+                    Value::Str(id) if *name == "orderId" => Some(id.to_string()),
+                    _ => None,
+                });
+                Some((
+                    event.code,
+                    id.unwrap_or_default(),
+                    event.message.to_string(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// ApeX reports `PENDING` first. An order placed right after connecting must still get its
+/// refusal; an old order's cancel replayed by the new socket must not.
+#[test]
+fn every_order_decision_names_its_order_from_the_first_second() {
+    let row = |id: &str, status: &str, reason: &str, created: f64| {
+        format!(
+            r#"{{"orders":[{{"id":"{id}","symbol":"BTC-USDT","side":"BUY","type":"LIMIT","status":"{status}","size":"3","price":"100","timeInForce":"POST_ONLY","cancelReason":"{reason}","createdAt":{created},"updatedAt":{created}}}]}}"#
+        )
+    };
+    let (mut e, socket) = ready(&list(&[]));
+    let now = 50.0;
+    ws(&mut e, socket, 30.0, r#"{"op":"login","success":true}"#);
+    e.prepared(30.0).for_each(drop);
+    let post_only = format!(
+        "COULD_NOT_FILL: {}",
+        safe_cex_engine::error::POST_ONLY_REFUSED
+    );
+    let accepted = |id: &str| {
+        (
+            "order.accepted",
+            id.to_string(),
+            "Order accepted".to_string(),
+        )
+    };
+    let refused = |id: &str| ("order.rejected", id.to_string(), post_only.clone());
+    for (id, status, reason, expected) in [
+        ("o1", "PENDING", "UNKNOWN_ORDER_CANCEL_REASON", vec![]),
+        (
+            "o1",
+            "OPEN",
+            "UNKNOWN_ORDER_CANCEL_REASON",
+            vec![accepted("o1")],
+        ),
+        ("o1", "CANCELED", "USER_CANCELED", vec![]),
+        ("o2", "PENDING", "UNKNOWN_ORDER_CANCEL_REASON", vec![]),
+        ("o2", "CANCELED", "COULD_NOT_FILL", vec![refused("o2")]),
+        ("o3", "UNTRIGGERED", "", vec![accepted("o3")]),
+    ] {
+        ws(
+            &mut e,
+            socket,
+            now,
+            &frame(&row(id, status, reason, now / 1_000.0)),
+        );
+        let actions: Vec<_> = e.prepared(now).collect();
+        assert_eq!(order_decisions(actions), expected, "{id} {status}");
+    }
+}
+
+#[test]
+fn a_cancel_replayed_by_a_new_socket_is_not_announced() {
+    let (mut e, socket) = ready(&list(&[]));
+    ws(&mut e, socket, 30.0, r#"{"op":"login","success":true}"#);
+    e.prepared(30.0).for_each(drop);
+    for (created, announced) in [(-4_000.0, 0), (25.0, 1)] {
+        let row = format!(
+            r#"{{"orders":[{{"id":"r{announced}","symbol":"BTC-USDT","side":"BUY","type":"LIMIT","status":"CANCELED","size":"3","price":"100","cancelReason":"COULD_NOT_FILL","createdAt":{},"updatedAt":0.03}}]}}"#,
+            created / 1_000.0
+        );
+        ws(&mut e, socket, 40.0, &frame(&row));
+        let actions: Vec<_> = e.prepared(40.0).collect();
+        assert_eq!(order_decisions(actions).len(), announced, "{created}");
+    }
+}

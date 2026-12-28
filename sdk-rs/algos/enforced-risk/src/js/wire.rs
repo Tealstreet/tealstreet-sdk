@@ -1,11 +1,14 @@
-//! The parity wire: JSON as the oracle writes it, where a non-finite number travels as
-//! `{"$f": "Infinity" | "-Infinity" | "NaN"}`. `serde_json::Value` cannot hold those, so cases
+//! The wire: JSON as the parity oracle and the wasm hosts write it, where a non-finite number travels
+//! as `{"$f": "Infinity" | "-Infinity" | "NaN"}`. `serde_json::Value` cannot hold those, so inputs
 //! decode into `Wire`, which deserializes the crate's types and is what their outputs serialize to.
 
 use serde::de::{self, IntoDeserializer, Visitor};
 use serde::ser::{self, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+
+/// A wire read: the error names what could not be read.
+pub type Res<T> = Result<T, String>;
 
 #[derive(Clone, Debug)]
 pub enum Wire {
@@ -18,36 +21,101 @@ pub enum Wire {
 }
 
 impl Wire {
-    pub fn from_json(value: serde_json::Value) -> Wire {
-        match value {
+    /// The decoded form of a JSON value, `{"$f": ...}` read back as its non-finite number.
+    pub fn from_json(value: serde_json::Value) -> Res<Wire> {
+        Ok(match value {
             serde_json::Value::Null => Wire::Null,
             serde_json::Value::Bool(b) => Wire::Bool(b),
-            serde_json::Value::Number(n) => Wire::Num(n.as_f64().expect("finite JSON number")),
+            serde_json::Value::Number(n) => Wire::Num(
+                n.as_f64()
+                    .ok_or_else(|| format!("unreadable JSON number {n}"))?,
+            ),
             serde_json::Value::String(s) => Wire::Str(s),
             serde_json::Value::Array(items) => {
-                Wire::Arr(items.into_iter().map(Wire::from_json).collect())
+                Wire::Arr(items.into_iter().map(Wire::from_json).collect::<Res<_>>()?)
             }
             serde_json::Value::Object(map) => {
                 if map.len() == 1
                     && let Some(serde_json::Value::String(tag)) = map.get("$f")
                 {
-                    return Wire::Num(match tag.as_str() {
+                    return Ok(Wire::Num(match tag.as_str() {
                         "Infinity" => f64::INFINITY,
                         "-Infinity" => f64::NEG_INFINITY,
                         "NaN" => f64::NAN,
-                        other => panic!("unknown non-finite tag {other}"),
-                    });
+                        other => return Err(format!("unknown non-finite tag {other}")),
+                    }));
                 }
                 Wire::Obj(
                     map.into_iter()
-                        .map(|(k, v)| (k, Wire::from_json(v)))
-                        .collect(),
+                        .map(|(k, v)| Ok((k, Wire::from_json(v)?)))
+                        .collect::<Res<_>>()?,
                 )
+            }
+        })
+    }
+
+    /// Parses wire JSON text.
+    pub fn parse(text: &str) -> Res<Wire> {
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|error| format!("invalid JSON: {error}"))?;
+        Wire::from_json(value)
+    }
+
+    /// The wire as JSON text, a non-finite number as `{"$f": ...}` (the oracle's `encode`).
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out);
+        out
+    }
+
+    fn write(&self, out: &mut String) {
+        let quoted = |out: &mut String, text: &str| {
+            out.push_str(&serde_json::to_string(text).expect("a string serializes"));
+        };
+        match self {
+            Wire::Null => out.push_str("null"),
+            Wire::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Wire::Num(n) if n.is_finite() => {
+                out.push_str(&serde_json::to_string(n).expect("a finite number serializes"))
+            }
+            Wire::Num(n) => {
+                let tag = if n.is_nan() {
+                    "NaN"
+                } else if *n > 0.0 {
+                    "Infinity"
+                } else {
+                    "-Infinity"
+                };
+                out.push_str(&format!("{{\"$f\":\"{tag}\"}}"));
+            }
+            Wire::Str(s) => quoted(out, s),
+            Wire::Arr(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write(out);
+                }
+                out.push(']');
+            }
+            Wire::Obj(map) => {
+                out.push('{');
+                for (i, (key, value)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    quoted(out, key);
+                    out.push(':');
+                    value.write(out);
+                }
+                out.push('}');
             }
         }
     }
 
-    /// The JSON form, for inputs the crate reads as plain JSON (raw stored settings).
+    /// The JSON form, for inputs the crate reads as plain JSON (raw stored settings). A non-finite
+    /// number becomes null, as `JSON.stringify` writes it.
     pub fn to_json(&self) -> serde_json::Value {
         match self {
             Wire::Null => serde_json::Value::Null,
@@ -63,6 +131,7 @@ impl Wire {
         }
     }
 
+    /// A member, or null when absent.
     pub fn get(&self, key: &str) -> &Wire {
         match self {
             Wire::Obj(map) => map.get(key).unwrap_or(&Wire::Null),
@@ -70,7 +139,7 @@ impl Wire {
         }
     }
 
-    /// A member, or `None` when the oracle left it out (JSON drops `undefined`).
+    /// A member, or `None` when the caller left it out (JSON drops `undefined`).
     pub fn opt(&self, key: &str) -> Option<&Wire> {
         match self {
             Wire::Obj(map) => map.get(key),
@@ -79,18 +148,20 @@ impl Wire {
     }
 
     /// A member that may be absent or null, read as `T`.
-    pub fn maybe<T: de::DeserializeOwned>(&self, key: &str) -> Option<T> {
+    pub fn maybe<T: de::DeserializeOwned>(&self, key: &str) -> Res<Option<T>> {
         self.opt(key)
             .filter(|value| !value.is_null())
             .map(Wire::read)
+            .transpose()
+            .map_err(|error| format!("{key}: {error}"))
     }
 
     /// `number | null`: `None` for null.
-    pub fn maybe_number(&self) -> Option<f64> {
+    pub fn maybe_number(&self) -> Res<Option<f64>> {
         if self.is_null() {
-            None
+            Ok(None)
         } else {
-            Some(self.num())
+            self.num().map(Some)
         }
     }
 
@@ -100,11 +171,11 @@ impl Wire {
     }
 
     /// An object member's entries, or `None` when absent or null.
-    pub fn members(&self, key: &str) -> Option<&BTreeMap<String, Wire>> {
+    pub fn members(&self, key: &str) -> Res<Option<&BTreeMap<String, Wire>>> {
         match self.opt(key) {
-            Some(Wire::Obj(map)) => Some(map),
-            None | Some(Wire::Null) => None,
-            Some(other) => panic!("expected an object at {key}, got {other:?}"),
+            Some(Wire::Obj(map)) => Ok(Some(map)),
+            None | Some(Wire::Null) => Ok(None),
+            Some(other) => Err(format!("expected an object at {key}, got {}", brief(other))),
         }
     }
 
@@ -112,41 +183,43 @@ impl Wire {
         matches!(self, Wire::Null)
     }
 
-    pub fn num(&self) -> f64 {
+    pub fn num(&self) -> Res<f64> {
         match self {
-            Wire::Num(n) => *n,
-            other => panic!("expected a number, got {other:?}"),
+            Wire::Num(n) => Ok(*n),
+            other => Err(format!("expected a number, got {}", brief(other))),
         }
     }
 
-    pub fn str(&self) -> &str {
+    pub fn str(&self) -> Res<&str> {
         match self {
-            Wire::Str(s) => s,
-            other => panic!("expected a string, got {other:?}"),
+            Wire::Str(s) => Ok(s),
+            other => Err(format!("expected a string, got {}", brief(other))),
         }
     }
 
-    pub fn arr(&self) -> &[Wire] {
+    /// An array's items; null reads as empty.
+    pub fn arr(&self) -> Res<&[Wire]> {
         match self {
-            Wire::Arr(items) => items,
-            Wire::Null => &[],
-            other => panic!("expected an array, got {other:?}"),
+            Wire::Arr(items) => Ok(items),
+            Wire::Null => Ok(&[]),
+            other => Err(format!("expected an array, got {}", brief(other))),
         }
     }
 
     /// Reads a typed value out of the wire.
-    pub fn read<T: de::DeserializeOwned>(&self) -> T {
-        match T::deserialize(self) {
-            Ok(value) => value,
-            Err(error) => panic!(
-                "cannot read {}: {error}\n{self:?}",
+    pub fn read<T: de::DeserializeOwned>(&self) -> Res<T> {
+        T::deserialize(self).map_err(|error| {
+            format!(
+                "cannot read {}: {error}",
                 std::any::type_name::<T>()
-            ),
-        }
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or_default()
+            )
+        })
     }
 
-    /// `JSON.stringify` drops undefined members; a `Wire` built from Rust drops `None`-skipped ones the same way,
-    /// but an explicit `undefined` element of an array or a field the oracle wrote as `undefined` never appears.
+    /// `JSON.stringify` drops undefined members; a `Wire` built from Rust drops `None`-skipped ones the same way.
     pub fn of<T: Serialize + ?Sized>(value: &T) -> Wire {
         value
             .serialize(WireSerializer)
@@ -154,44 +227,25 @@ impl Wire {
     }
 }
 
-/// Where two wires differ, or `None`. Numbers compare as doubles (NaN equals NaN, -0 equals 0),
-/// objects as unordered maps.
-pub fn diff(expected: &Wire, actual: &Wire, path: &str) -> Option<String> {
-    match (expected, actual) {
-        (Wire::Null, Wire::Null) => None,
-        (Wire::Bool(a), Wire::Bool(b)) if a == b => None,
-        (Wire::Num(a), Wire::Num(b)) if a == b || (a.is_nan() && b.is_nan()) => None,
-        (Wire::Str(a), Wire::Str(b)) if a == b => None,
-        (Wire::Arr(a), Wire::Arr(b)) => {
-            if a.len() != b.len() {
-                return Some(format!("{path}: length {} != {}", a.len(), b.len()));
-            }
-            a.iter()
-                .zip(b)
-                .enumerate()
-                .find_map(|(i, (x, y))| diff(x, y, &format!("{path}[{i}]")))
-        }
-        (Wire::Obj(a), Wire::Obj(b)) => {
-            for key in a.keys().chain(b.keys()) {
-                let (x, y) = (a.get(key), b.get(key));
-                match (x, y) {
-                    (Some(x), Some(y)) => {
-                        if let Some(found) = diff(x, y, &format!("{path}.{key}")) {
-                            return Some(found);
-                        }
-                    }
-                    (Some(x), None) => {
-                        return Some(format!("{path}.{key}: expected {x:?}, missing in Rust"));
-                    }
-                    (None, Some(y)) => {
-                        return Some(format!("{path}.{key}: unexpected in Rust: {y:?}"));
-                    }
-                    (None, None) => {}
-                }
-            }
-            None
-        }
-        _ => Some(format!("{path}: expected {expected:?}, Rust {actual:?}")),
+/// An object of these members.
+pub fn obj<const N: usize>(members: [(&str, Wire); N]) -> Wire {
+    Wire::Obj(
+        members
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    )
+}
+
+/// What an error names of a value: its kind, never its contents.
+fn brief(value: &Wire) -> &'static str {
+    match value {
+        Wire::Null => "null",
+        Wire::Bool(_) => "a boolean",
+        Wire::Num(_) => "a number",
+        Wire::Str(_) => "a string",
+        Wire::Arr(_) => "an array",
+        Wire::Obj(_) => "an object",
     }
 }
 
