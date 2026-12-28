@@ -11441,6 +11441,22 @@
           "category": "ts-unsupported",
           "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The asterdex TypeScript reference emits the order id as the fill id and carries no execution identity.",
           "evidence": "sdk-rs/harness/tapes/asterdex-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        },
+        {
+          "failures": [
+            "account balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 1 account.balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 2 account.balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 3 account.balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 4 account.balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 5 account.balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 6 account.balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 7 account.balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 8 account.balance.currencies.USDT.upnl: ts=0 rust=10"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-1270: after an account push Rust sets the USDT row's unrealized PnL to the sum of the open positions it holds, the same figure as the account total. The TypeScript reference adds up PnL changes starting from 0, so its row leaves out the PnL that was already open.",
+          "evidence": "sdk-rs/harness/tapes/asterdex-private.jsonl opens with a position at 10 unrealized PnL before the first ACCOUNT_UPDATE; sdk-rs/venues/asterdex/tests/account.rs the_usdt_row_is_the_account_total_after_a_push pins the row to the account total."
         }
       ]
     },
@@ -11460,6 +11476,22 @@
           "category": "ts-unsupported",
           "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The asterdex TypeScript reference emits the order id as the fill id and carries no execution identity.",
           "evidence": "sdk-rs/harness/tapes/asterdex-v3-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        },
+        {
+          "failures": [
+            "account balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 1 account.balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 2 account.balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 3 account.balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 4 account.balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 5 account.balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 6 account.balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 7 account.balance.currencies.USDT.upnl: ts=0 rust=10",
+            "checkpoint 8 account.balance.currencies.USDT.upnl: ts=0 rust=10"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-1270: after an account push Rust sets the USDT row's unrealized PnL to the sum of the open positions it holds, the same figure as the account total. The TypeScript reference adds up PnL changes starting from 0, so its row leaves out the PnL that was already open.",
+          "evidence": "sdk-rs/harness/tapes/asterdex-v3-private.jsonl opens with a position at 10 unrealized PnL before the first ACCOUNT_UPDATE; sdk-rs/venues/asterdex/tests/account.rs the_usdt_row_is_the_account_total_after_a_push pins the row to the account total."
         }
       ]
     },
