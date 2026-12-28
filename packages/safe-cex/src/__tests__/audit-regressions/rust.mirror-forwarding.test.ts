@@ -131,6 +131,8 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   setTickerInterest: 'mirror',
   getTickerInterest: 'mirror',
   setBuilderFeeBps: 'mirror',
+  setTickerReceipts: 'mirror',
+  getTickerReceipts: 'mirror',
   getAllSockets: 'mirror',
   getPublicSockets: 'mirror',
   getPrivateSockets: 'mirror',

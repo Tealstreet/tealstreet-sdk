@@ -1137,17 +1137,18 @@ impl Session {
     }
 
     /// Called once after the upgrade, for `resumable=1` sockets.
-    pub async fn open(&mut self) {
+    /// The close to send at once, for a token that ended while the socket was opening. No session
+    /// frame goes first: the page would swap the id it can still resume for this empty one.
+    pub async fn open(&mut self) -> Option<Close> {
         if !self.identity.resumable {
-            return;
+            return None;
         }
         if self.identity.user.is_some() && !self.admission_token_valid() {
-            self.send(envelope::session(&self.resume_id, false));
-            return;
+            return Some(Close::Policy(crate::auth::TOKEN_EXPIRED));
         }
         if self.draining_closed() {
             self.send(envelope::session(&self.resume_id, false));
-            return;
+            return None;
         }
         if let Some(user) = &self.identity.user {
             self.taken_over =
@@ -1157,7 +1158,7 @@ impl Session {
         if self.identity.user.is_some() && self.identity.resume_from.is_some() {
             // The resume id rides the URL; resuming waits for the first frame's in-band proof.
             self.resume_pending = true;
-            return;
+            return None;
         }
         self.send(envelope::session_with_delegated(
             &self.resume_id,
@@ -1165,6 +1166,7 @@ impl Session {
             &self.resume_proof,
             &[],
         ));
+        None
     }
 
     /// A presented resume's first frame, as the client sends it: the parking session's proof.
@@ -4437,6 +4439,7 @@ mod tests {
     mod paradex_local_proof;
     mod provider_handover_refusals;
     mod publish_interval;
+    mod resume_after_move;
     mod session_bounds;
     mod signing_diagnostics;
     mod token_expiry;

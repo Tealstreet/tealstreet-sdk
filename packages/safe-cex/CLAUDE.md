@@ -2517,6 +2517,10 @@ called, the venue's standard fee applies; `null` (unknown) and 0 send no builder
 reaches a running engine, and an order already being prepared keeps its rate. Contract:
 `docs/plans/callers/teal-758-lighter-aster-link-rates.md`.
 
+**`setTickerReceipts(symbols)` reports every delivery of those tickers**, equal prices included, to
+`store.subscribeTickerReceipts`, saying whether `last` is a trade print (TEAL-750). LOCAL with its own
+feed only. Contract: the last section of `docs/plans/callers/ticker-interest.md`.
+
 **Option tickers stream only by interest** (TEAL-429), which `setTickerInterest` never touches.
 A chain is about 1,000 options per underlying, so an option ticker enters the store's
 ticker table only for an option the account holds or has a live order on (the engine
