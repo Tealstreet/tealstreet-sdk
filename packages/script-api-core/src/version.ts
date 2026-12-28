@@ -60,6 +60,7 @@
  *         smaller than asked, which used to be silent (TEAL-1174).
  * 2.4.1 — `getCombinedBalance` leaves the demo account out beside a real one,
  *         so a size taken from it is never based on demo money (TEAL-591).
+ * 2.4.2 — `api.constants.ExchangeName` gains `okxspot` and `okxdemospot` (TEAL-756).
  * 2.5.0 — Option reads: `getOptionChains`, `getOptionChain` and
  *         `getAccountGreeks`. Accounts without option markets reject (TEAL-431).
  */

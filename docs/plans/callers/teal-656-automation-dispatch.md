@@ -162,9 +162,8 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
    A chase is capped at its planning quote; it then reprices a fixed size, so its notional
    follows the market.
 
-**Interim placeholder.** The resident's reported policy comes from TEAL-656 checkbox 1 (SDK
-#4425, `Running::automation_risk_policy`). Until that lands, `reported_risk_policy` returns
-none, so every automated opening outside spot refuses `riskPolicyStale`. Closes, spot orders and reduce-only
+**The reported policy** is the highest `risk.policy` a client sent (`Running::automation_risk_policy`).
+Until one arrives, every automated opening outside spot refuses `riskPolicyStale`. Closes, spot orders and reduce-only
 orders the venue itself enforces run; a reduce-only order it does not enforce is an opening and is refused.
 
 ## The market a symbol means

@@ -40,7 +40,7 @@ import { dispatchAcknowledgedOrders } from './dispatchAcknowledgedOrders';
 import { ownerChangedBeforeSend, ScriptOwnerChangedError } from './ScriptOwnerChangedError';
 
 import { demoNamesOutsideTotal } from '@tealstreet/safe-cex/src/accounts/demoTotals';
-import { OrderStatus } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 
 import { cutText, type ReduceOrderLock } from '../order/downSizeReduceOrder';
 import { clampReduceOnlyOrder, prepareOrder } from '../order/prepareOrder';
@@ -48,6 +48,7 @@ import {
   assertCloseLikeOrderAmount,
   assertMinimumPrice,
   assertSendableOrderSize,
+  assertWholeSubLotClose,
   roundMarketCloseSize,
   roundPercentageCloseSize,
   roundOrderPrice,
@@ -55,6 +56,7 @@ import {
 } from '../order/orderPricing';
 import { nativePositionSize } from '../order/positionSizing';
 import { attachedStopLegOf } from '../order/attachedLegs';
+import { marketsNotLoadedMessage } from '../order/marketsNotLoaded';
 import { ScriptValidationError } from '../order/ScriptValidationError';
 import { readAccountGreeks, readOptionChain, readOptionChains } from '../options/optionReads';
 import { bySymbol } from './HostBindings';
@@ -116,7 +118,12 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     const cached = cache?.get(symbol);
     if (cached) return cached;
     const market = findMarket(symbol, account);
-    if (!market) throw new ScriptValidationError(`unknown market '${symbol}' on account '${account}'`);
+    if (!market) {
+      const listed = host.readMarkets?.(account) ?? host.getStore(account)?.markets;
+      throw new ScriptValidationError(
+        marketsNotLoadedMessage(symbol, listed) ?? `unknown market '${symbol}' on account '${account}'`,
+      );
+    }
     cache?.set(symbol, market);
     return market;
   };
@@ -152,13 +159,16 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
   ): PlaceOrderOpts => {
     const exchange = host.getExchange(account);
     let cut: ReduceOrderLock | undefined;
+    // `getStore` first: the CLI's exchange handle and a mobile bridge do not
+    // both carry a `store`, and an empty position list clamps to nothing at
+    // all rather than failing loudly.
+    const store = host.getStore(account);
+    const listed = store?.positions ? store : exchange?.store;
     const clamped = clampReduceOnlyOrder(order, {
       market,
       exchangeName: exchange?.name,
-      // `getStore` first: the CLI's exchange handle and a mobile bridge do not
-      // both carry a `store`, and an empty position list clamps to nothing at
-      // all rather than failing loudly.
-      positions: host.getStore(account)?.positions ?? exchange?.store?.positions ?? EMPTY,
+      positions: listed?.positions ?? EMPTY,
+      loaded: listed?.loaded,
       // A binding because web holds OPTIMISTIC in-progress rows that exist
       // nowhere else. A host without it clamps against the store, which is
       // correct — just less current.
@@ -207,6 +217,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         },
       },
       ...(batchAdmission ? { batchAdmission } : {}),
+      ...(host.classifyExposure ? { classify: host.classifyExposure } : {}),
       market: (symbol) => requireMarket(symbol, account),
       positions: (symbol) =>
         (host.getStore(account)?.positions ?? exchange.store?.positions ?? EMPTY).filter(
@@ -765,15 +776,17 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           if (!Number.isFinite(closeAmount) || closeAmount <= 0) {
             throw new ScriptValidationError(`closePosition: non-positive size for '${opts.symbol}'`);
           }
+          const side = position.side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy;
+          const close = { symbol: opts.symbol, side, type: OrderType.Market };
+          const { loaded } = host.getStore(account) ?? {};
+          assertWholeSubLotClose(closeAmount, close, market, { positions: [position], loaded }, exchange.name);
           const placeOrder = requireMethod(exchange, 'placeOrder', account);
           const child = intent
             ? placementLegIntent(intent, JSON.stringify([position.symbol, position.side, position.id]))
             : undefined;
           const ids = await runWithPlacementIntent(child?.id, () =>
             placeOrder({
-              symbol: opts.symbol,
-              side: position.side === 'long' ? 'sell' : 'buy',
-              type: 'market',
+              ...close,
               amount: closeAmount,
               reduceOnly: true,
             } as PlaceOrderOpts),

@@ -141,6 +141,163 @@ test('command owner fence rejects a retired response before native continuation'
   await result;
 });
 
+const guarded = (beforeSend, prepareHttp) => {
+  let command;
+  const r = rig(prepareHttp);
+  r.host.engine.command = (json) => { command = JSON.parse(json).command; return ''; };
+  r.host.engine.httpCommandOwner = () => command;
+  const result = r.host.command({ op: 'placeOrders', orders: [] }, { beforeSend }).catch((error) => error);
+  const send = (requestClass = 2) => { r.host.execute({ ...prepare, requestClass }); return tick(); };
+  const done = (fields) => { r.host.execute({ op: 'done', command, ...fields }); return result; };
+  return { ...r, send, done };
+};
+const old = () => { throw Object.assign(new Error('prices may be old'), { kind: 'timeout' }); };
+
+test('a send check never throws away an answer that arrived', async () => {
+  let stale = false, answer;
+  const r = guarded(() => { if (stale) old(); }, () => ({ bind: () => ({ ready: () => true, dispatch: () => new Promise((resolve) => { answer = resolve; }) }) }));
+  await r.send();
+  stale = true;
+  answer({ status: 200, body: new Uint8Array([1]) });
+  await tick();
+  assert.deepEqual(r.events.map(([kind]) => kind).filter((kind) => /^(start|chunk|end|httpFailed)$/.test(kind)), ['start', 'chunk', 'end']);
+  assert.deepEqual(await r.done({ result: '["placed-1"]' }), ['placed-1']);
+  r.host.dispose();
+});
+
+test('a send check stops a request that waited, and the caller hears its reason', async () => {
+  for (const when of ['prepare', 'route', 'claim']) {
+    let stale = when === 'prepare';
+    const r = guarded(() => { if (stale) old(); }, async () => {
+      stale ||= when === 'route';
+      return { bind: () => ({ ready() { stale = true; return true; }, dispatch() { assert.fail('sent on old data'); } }) };
+    });
+    await r.send();
+    assert.deepEqual(r.events.filter(([kind]) => /failed/i.test(kind)), [['failed', token, 'invalid']]);
+    const error = await r.done({ error: 'preparation failed', detail: { message: 'preparation failed', outcome: 'notSent', kind: 'network' } });
+    assert.deepEqual([error.message, error.outcome, error.kind], ['prices may be old', 'notSent', 'timeout']);
+    r.host.dispose();
+  }
+});
+
+test('a send check stands until the first write of its command has gone out: what follows, like the stop of an entry, always goes', async () => {
+  for (const [first, sent] of [['a read', 1], ['the entry', 2]]) {
+    let stale = false, dispatched = 0;
+    const r = guarded(() => { if (stale) old(); }, () => ({ bind: () => ({ ready: () => true, dispatch: () => { dispatched++; return Promise.resolve({ status: 200, body: new Uint8Array() }); } }) }));
+    await r.send(first === 'a read' ? 1 : 2);
+    assert.equal(dispatched, 1);
+    // The page sleeps between the two.
+    stale = true;
+    await r.send();
+    assert.equal(dispatched, sent, first);
+    await r.done({ result: '[]' });
+    r.host.dispose();
+  }
+});
+
+/** A transport whose clock leaves sleep out, as the SDK's own does: `asleep` moves only the wall clock. */
+const sleeper = (t, r) => {
+  const waiting = new Set();
+  let wall = 1_000_000;
+  t.mock.method(Date, 'now', () => wall);
+  r.host.transport.awaitAnswer = () => { const answer = {}; waiting.add(answer); return () => waiting.delete(answer); };
+  return { waiting, asleep(ms) { wall += ms; } };
+};
+const answering = () => ({ bind: () => ({ ready: () => true, dispatch: () => Promise.resolve({ status: 200, body: new Uint8Array() }) }) });
+
+test('an order not yet sent loses the time the clock left out, and is refused when none remains', async (t) => {
+  // The packet allows 1000 ms.
+  for (const [missed, left] of [[0, 1000], [300, 700], [999, 1], [1000, undefined], [60_000, undefined]]) {
+    await t.test(`${missed} ms`, async (t) => {
+      const allowed = [];
+      const r = rig(({ timeoutMs }) => { allowed.push(timeoutMs); return answering(); });
+      const { asleep } = sleeper(t, r);
+      let command;
+      r.host.engine.command = (json) => { command = JSON.parse(json).command; return ''; };
+      r.host.engine.httpCommandOwner = () => command;
+      const result = r.host.command({ op: 'placeOrders', orders: [] });
+      asleep(missed);
+      r.host.execute({ ...prepare, requestClass: 2 });
+      await tick();
+      assert.deepEqual(allowed, left === undefined ? [] : [left]);
+      assert.deepEqual(r.events.filter(([kind]) => kind === 'failed'), left === undefined ? [['failed', token, 'timedOut']] : []);
+      // What follows a write already out, like the stop of an entry, keeps all of its time.
+      if (left !== undefined) {
+        asleep(60_000);
+        r.host.execute({ ...prepare, requestClass: 2 });
+        await tick();
+        assert.deepEqual(allowed, [left, 1000]);
+      }
+      r.host.execute({ op: 'done', command, result: '[]' });
+      await result;
+      r.host.dispose();
+    });
+  }
+});
+
+test('the clock is told of a sent write until its answer is in, and never of a read', async (t) => {
+  for (const [requestClass, expected] of [[2, 1], [4, 0]]) {
+    await t.test(`class ${requestClass}`, async (t) => {
+      let answer;
+      const r = rig(() => ({ bind: () => ({ ready: () => true, dispatch: () => new Promise((resolve) => { answer = resolve; }) }) }));
+      const { waiting } = sleeper(t, r);
+      r.host.execute({ ...prepare, requestClass });
+      await tick();
+      assert.equal(waiting.size, expected);
+      answer({ status: 200, body: new Uint8Array() });
+      await tick();
+      assert.equal(waiting.size, 0);
+      r.host.dispose();
+    });
+  }
+});
+
+test('an older-style request is covered the same way, whatever ends it', async (t) => {
+  const order = 'https://venue.test/order';
+  for (const [method, ending, expected, url] of [
+    ['POST', 'answer', 1, order], ['DELETE', 'failure', 1, order], ['GET', 'answer', 0, order],
+    ['POST', 'answer', 0, 'https://api.kraken.com/0/private/OpenOrders'], ['POST', 'answer', 1, 'https://api.kraken.com/0/private/AddOrder'],
+    ['POST', 'answer', 0, 'https://trades.grvt.io/full/v1/positions'], ['POST', 'answer', 1, 'https://trades.grvt.io/full/v1/create_order'],
+    ['POST', 'answer', 1, 'https://trades.grvt.io/full/v1/set_initial_leverage'], ['POST', 'answer', 1, 'https://api-evm.orderly.org/v1/order'],
+  ]) {
+    await t.test(`${method} ${url} ${ending}`, async (t) => {
+      let settle;
+      const r = rig(answering);
+      const { waiting } = sleeper(t, r);
+      let asked;
+      r.host.transport.request = (packet) => new Promise((resolve, reject) => {
+        asked = packet;
+        settle = () => (ending === 'answer' ? resolve({ status: 200, body: new Uint8Array() }) : reject(new Error('cut off')));
+      });
+      r.host.execute({ op: 'http', request: 9, method, url, headers: [], body: '{}' });
+      await tick();
+      assert.equal(waiting.size, expected);
+      assert.equal(asked.requestClass, method === 'POST' && !expected ? 'read' : undefined);
+      settle();
+      await tick();
+      assert.equal(waiting.size, 0);
+      r.host.dispose();
+    });
+  }
+});
+
+test('an engine timer that a sleep made overdue runs when the engine says, not on waking', async (t) => {
+  const r = rig(answering);
+  sleeper(t, r);
+  const fired = [];
+  r.host.engine.timer = (id, now) => { fired.push([id, now]); return ''; };
+  r.host.execute({ op: 'setTimer', timer: 3, at: 20_000 });
+  const run = () => { const [[id, { fn }]] = r.timers; r.timers.delete(id); fn(); };
+  r.at(2_000);
+  run();
+  assert.deepEqual(fired, []);
+  assert.equal([...r.timers.values()][0].at, 20_000);
+  r.at(20_000);
+  run();
+  assert.deepEqual(fired, [[3, 20_000]]);
+  r.host.dispose();
+});
+
 test('an owner-checked command refuses an older engine without native command metadata', async () => {
   const r = rig(() => { assert.fail('older engine prepared'); });
   r.host.engine.command = () => { assert.fail('older engine admitted'); };
