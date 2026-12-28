@@ -4,7 +4,17 @@ import type { Market } from '../types';
 export type PackedTickerDelta = [index: number, mask: number, ...values: number[]];
 export type TickerObservations = Array<[number, NonNullable<Ticker['observedAt']>]>;
 
-import { TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
+import { TICKER_FIELDS, TICKER_RECEIPT } from '@tealstreet/safe-cex-wasm/wire';
+
+/** One delivery of a watched ticker by its venue, whether or not anything changed. */
+export type TickerReceipt = Readonly<{
+  symbol: string;
+  last: number;
+  /** False while `last` is a mid or mark standing in for a trade print. */
+  lastIsTrade: boolean;
+  /** The delivery reported `last`; false when it carried other fields and `last` was kept. */
+  lastReported: boolean;
+}>;
 
 /** Decode native columns; NaN is the packed absence marker only for midpoint. */
 export function readTickerFrame(
@@ -74,4 +84,21 @@ export function readTickerObservationFrame(frame: Frame, rows: readonly Ticker[]
     ]]);
   }
   return times;
+}
+
+export function readTickerReceiptFrame(frame: Frame, rows: readonly Ticker[]): TickerReceipt[] {
+  // Optional: a wire reader older than the section has no method for it.
+  const packed = frame.tickerReceipts?.();
+  const receipts: TickerReceipt[] = [];
+  for (let i = 0; packed && i < packed.length; i += 2) {
+    const row = rows[packed[i]];
+    if (!row) throw new Error('Invalid ticker receipt row');
+    receipts.push({
+      symbol: row.symbol,
+      last: row.last,
+      lastIsTrade: (packed[i + 1] & TICKER_RECEIPT.LAST_IS_TRADE) !== 0,
+      lastReported: (packed[i + 1] & TICKER_RECEIPT.LAST_REPORTED) !== 0,
+    });
+  }
+  return receipts;
 }
