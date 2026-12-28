@@ -897,6 +897,15 @@ impl Venue for BingxSpot {
     ) -> Option<(FeedId, String)> {
         self.interest(store, topic)
     }
+    fn socket_control(
+        &self,
+        _: &safe_cex_engine::Store,
+        _: FeedId,
+        _: bool,
+        text: &str,
+    ) -> safe_cex_engine::socket_lifecycle::Control {
+        Self::control(text)
+    }
     fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
     fn on_close(&mut self, _: &mut Cx<'_, Pending>, _: SocketId, _: u16) {}
     fn on_message(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, text: &str) {
