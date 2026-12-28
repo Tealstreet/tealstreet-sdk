@@ -7,15 +7,25 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-27 — combined ceiling for #4745 (TEAL-1036, TEAL-1005)
+## 2026-12-28 — combined ceiling for #4745 on master with #4728 and #4758
 
-CI measured the combined module at 23026907 B at `0df6a38670` (run 52175178010, job 161339948887), this PR merged with
-master `7a11a9ab5a`. Master alone measured 22994991 B, so the Auto SL record fixes and the Orderly stop follow add
-31916 B. Rule 17 adds the 10240 B reserve and rounds up to a KiB. No family cap changes.
+An expected size, not a measurement of the merge. On master `26d0c03ff1` CI measured 23019195 B with #4728
+(`8a4919ee`); #4758 (`7f72ef92`) adds 907 B. #4745 (TEAL-1036, TEAL-1005) adds 31953 B: 23032461 B at `06c40e1b` against
+23000508 B for master `ca78efd16e`. Rule 17 adds the 10240 B reserve and rounds up to a KiB. No family cap changes. It
+replaces this PR's earlier 23037952 B, set before #4728 raised master's cap.
 
-| module | measured B | cap before | cap after | SHA-256 |
-| --- | ---: | ---: | ---: | --- |
-| combined | 23026907 | 23003136 | 23037952 | `162c6468a6ae13b04806c29ec95f53e19939a3342d3b7d7093c078ddf284d49d` |
+| module | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 23052055 | 23023616 | 23062528 |
+
+## 2026-12-27 — #4728 raises the combined ceiling
+
+SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [23012403](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52175441413/job/161342068858) | 23003136 | 23023616 |
 
 ## 2026-12-27 — combined ceiling for #4789 from CI's measurement on master
 
