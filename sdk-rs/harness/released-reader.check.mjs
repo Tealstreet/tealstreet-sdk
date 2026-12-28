@@ -19,25 +19,24 @@ A fresh install starts on the "oldest" app there, so a value it refuses also wai
 or the server keeps sending the old value (sdk-rs/hosts/native/src/app_record.rs).`;
 
 const names = readdirSync(RECORDS).filter((file) => file.endsWith('.scxf')).map((file) => file.slice(0, -5)).sort();
+const expected = (name) => JSON.parse(readFileSync(new URL(`${name}.json`, RECORDS), 'utf8'));
 const load = (read, name) =>
-  read(
-    name,
-    readFileSync(new URL(`${name}.scxf`, RECORDS)),
-    JSON.parse(readFileSync(new URL(`${name}.json`, RECORDS), 'utf8')),
-  ).map((problem) => `${name}: ${problem}`);
+  read(name, readFileSync(new URL(`${name}.scxf`, RECORDS)), expected(name)).map((problem) => `${name}: ${problem}`);
 
 for (const { app, sdkCommit } of [released, released.oldest])
   test(`app ${app} loads every exchange’s account record`, async () => {
     assert(names.includes('bybit') && names.length > 40, `account records for every exchange, got ${names.length}`);
-    const read = await readerAt(sdkCommit);
+    const read = await readerAt(sdkCommit, `app ${app}`);
     const problems = names.flatMap((name) => load(read, name));
     assert.equal(problems.length, 0, `\n${problems.join('\n')}\n${WAY_OUT}`);
   });
 
 test('the check names the exchange, field and value the oldest app refuses', async () => {
-  const read = await readerAt(released.oldest.sdkCommit);
+  const read = await readerAt(released.oldest.sdkCommit, `app ${released.oldest.app}`);
   const record = Buffer.from(readFileSync(new URL('bybit.scxf', RECORDS)));
   // The newer Bybit history value, which the server does not send.
   setRawCapability(record, 'positionHistory', 8);
-  assert.deepEqual(read('bybit', record, {}), ['positionHistory = 8 is not readable by the released app']);
+  assert.deepEqual(read('bybit', record, expected('bybit')), [
+    `positionHistory = 8 is not readable by app ${released.oldest.app}`,
+  ]);
 });
