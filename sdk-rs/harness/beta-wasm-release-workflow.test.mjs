@@ -163,7 +163,7 @@ test('the early release is eligible only for successful uncancelled master pushe
 });
 
 test('the reusable source step rejects a different SHA before exposing build outputs', () => {
-  const script = job('roster').match(/run: \|\n([\s\S]*?)(?=\n {6}- timeout-minutes: 5\n {8}uses: actions\/checkout)/)?.[1]
+  const script = job('roster').match(/run: \|\n([\s\S]*?)(?=\n {6}- &git-limit\n)/)?.[1]
     .replace(/^ {10}/gm, '').replaceAll('${{ github.event_name }}', 'push');
   assert.ok(script);
   const head = 'a'.repeat(40);

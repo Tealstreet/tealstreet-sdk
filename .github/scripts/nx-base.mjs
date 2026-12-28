@@ -8,6 +8,17 @@ export const READY_REF = 'refs/remotes/origin/copybara/sdk-import-ready';
 const run = (root, args) => execFileSync('git', args, {
   cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
 }).trim();
+// Every Git command that can reach the server, lazy file fetches included, gets three tries: the caller ends a stuck
+// connection, and Git then fails. Each of these commands is safe to repeat.
+const TRIES = 3;
+const reach = (step) => {
+  for (let left = TRIES - 1; ; left -= 1) {
+    try { return step(); } catch (error) {
+      if (!left) throw error;
+      console.error(publicLine('An NX fetch failed; trying it again'));
+    }
+  }
+};
 // Only Git's documented "no" status (1) is an answer; any other failure fails closed.
 const answer = (root, args) => {
   const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
@@ -42,18 +53,22 @@ export function selectNxBase({ sdk, nx, prBase, readyRef = READY_REF }) {
     return fallback(`staged import ${ready} carries SDK ${revision}, which is not on the PR base ${prBase}`);
   }
   if (answer(nx, ['merge-base', '--is-ancestor', master, ready])) {
-    run(nx, ['checkout', '--quiet', '--detach', ready]);
+    reach(() => run(nx, ['checkout', '--quiet', '--force', '--detach', ready]));
     return { kind: 'import-ready', nxSha: ready, sdkBase: revision,
       reason: `staged import ${ready} contains NX master ${master} and carries SDK ${revision}` };
   }
   // Status 1 is a merge conflict; anything else (a failed blob fetch) is an error, not a fallback.
-  const merge = spawnSync('git', ['merge-tree', '--write-tree', '--no-messages', ready, master], { cwd: nx, encoding: 'utf8' });
+  const merge = reach(() => {
+    const result = spawnSync('git', ['merge-tree', '--write-tree', '--no-messages', ready, master], { cwd: nx, encoding: 'utf8' });
+    if (result.status !== 0 && result.status !== 1) throw new Error(`NX merge failed: ${result.stderr?.trim() || result.error?.message}`);
+    return result;
+  });
   if (merge.status === 1) return fallback(`staged import ${ready} conflicts with NX master`);
   const tree = merge.stdout.trim().split('\n')[0];
-  if (merge.status !== 0 || !isSha(tree)) throw new Error(`NX merge failed: ${merge.stderr.trim()}`);
+  if (!isSha(tree)) throw new Error('NX merge failed: no tree');
   const merged = run(nx, [...identity, 'commit-tree', tree, '-p', ready, '-p', master,
     '-m', `Ephemeral NX base: master ${master} into staged import ${ready}`]);
-  run(nx, ['checkout', '--quiet', '--detach', merged]);
+  reach(() => run(nx, ['checkout', '--quiet', '--force', '--detach', merged]));
   return { kind: 'import-ready+master', nxSha: merged, sdkBase: revision,
     reason: `merged NX master ${master} into staged import ${ready}, which carries SDK ${revision}` };
 }
@@ -69,12 +84,11 @@ export function checkoutNx(nx, url, { master = '', ready = '' } = {}) {
   const config = { 'remote.origin.url': url, 'remote.origin.promisor': 'true', 'remote.origin.partialclonefilter': 'blob:none',
     'gc.auto': '0', 'maintenance.auto': 'false' };
   for (const [name, value] of Object.entries(config)) run(nx, ['config', name, value]);
-  const twice = (step) => { try { return step(); } catch { return step(); } };
   const staged = READY_REF.replace('refs/remotes/origin/', 'refs/heads/');
-  const from = ready || (twice(() => run(nx, ['ls-remote', 'origin', staged])) ? staged : 'none');
-  twice(() => run(nx, ['fetch', '--quiet', '--no-tags', '--filter=blob:none', 'origin',
+  const from = ready || (reach(() => run(nx, ['ls-remote', 'origin', staged])) ? staged : 'none');
+  reach(() => run(nx, ['fetch', '--quiet', '--no-tags', '--filter=blob:none', 'origin',
     `+${master || 'refs/heads/master'}:refs/remotes/origin/master`, ...(from === 'none' ? [] : [`+${from}:${READY_REF}`])]));
-  twice(() => run(nx, ['checkout', '--quiet', '--force', '--detach', 'refs/remotes/origin/master']));
+  reach(() => run(nx, ['checkout', '--quiet', '--force', '--detach', 'refs/remotes/origin/master']));
   return { master: run(nx, ['rev-parse', 'HEAD']), ready: from === 'none' ? 'none' : run(nx, ['rev-parse', `${READY_REF}^{commit}`]) };
 }
 

@@ -73,6 +73,7 @@ fn stale_join_cannot_unfence_lost_placement_but_fresh_complete_read_can() {
         200,
         r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"1","errorCode":"40768","errorMsg":"Order does not exist"}]}}"#,
     );
+    h.answer_gone("1", "canceled", "0");
     assert!(h.engine.store().lost_order("1").is_none());
     assert!(
         h.done
