@@ -27,6 +27,7 @@ import {
   answerCliSend,
   hasFreshPositionsRead,
   heldCliLedger,
+  heldCliSends,
   noteCliFill,
   noteCliPositions,
   noteCliSendReserved,
@@ -92,8 +93,8 @@ const decide = <T>(run: () => T, opening: boolean, algo?: 'chase' | 'TWAP'): T |
   try {
     return run();
   } catch (error) {
-    if (!isPolicyFailure(error)) throw error;
     if (!opening) return undefined;
+    if (!isPolicyFailure(error)) throw error;
     return refuse(unavailable(error.message, algo));
   }
 };
@@ -175,6 +176,7 @@ const baseOf = (exchange: ExchangeLike, market: Market, gate: Gate): CliGateBase
     chases: runningCliChases(exchange, market.symbol),
     twaps: runningCliTwaps(exchange, market.symbol),
     ledger: account ? heldCliLedger(account) : null,
+    held: account ? heldCliSends(account) : [],
     sentBrackets: account ? sentBracketsOf(account, market.symbol) : {},
     at: Date.now(),
   };
@@ -301,6 +303,27 @@ interface Deferred {
 
 const sideOf = (side: OrderSide): 'long' | 'short' => (side === OrderSide.Buy ? 'long' : 'short');
 
+/**
+ * The source of Auto SL's own stop on an entry, as web's `withAutoBracketTrigger` (TEAL-755): mark where the venue offers
+ * it. The trader's own stop and planned stop keep theirs (TEAL-1163). KuCoin stays on last (the crate's
+ * `MARK_UNMAINTAINABLE`) and takes one source for both legs, so the stop follows the trader's take profit there.
+ */
+const autoStopTriggers = (
+  exchange: ExchangeLike,
+  order: PlaceOrderOpts,
+): Pick<PlaceOrderOpts, 'slTriggerType' | 'tpTriggerType'> => {
+  if (exchange.name === 'kucoin') {
+    if (order.takeProfit === undefined) return { slTriggerType: OrderStopTriggerType.LastPrice };
+    const source = order.tpTriggerType ?? OrderStopTriggerType.LastPrice;
+    return { slTriggerType: source, tpTriggerType: source };
+  }
+  const { bitgetAccountMode } = exchange;
+  const slTriggerType = resolveEnforcedRiskStopTrigger(
+    getExchangeMetadata(exchange.name as ExchangeName, { bitgetAccountMode }),
+  );
+  return slTriggerType ? { slTriggerType } : {};
+};
+
 /** Apply the crate's answer for `order`: the same for a synchronous admission and an Auto SL one at send time. */
 const applyAdmission = (
   gate: Gate,
@@ -316,8 +339,8 @@ const applyAdmission = (
     return refuse(outcome.message);
   }
   const stopLoss = outcome.stopLoss ?? order.stopLoss;
-  // Native Bitget refuses an Index trigger on every product and account mode. Refuse an Index stop here, before
-  // Mark replaces it; an Index take-profit is passed through for the native refusal.
+  // Native Bitget refuses an Index trigger on every product and account mode. Refuse an Index stop here, before it is
+  // reserved or Auto SL's source replaces it; an Index take-profit is passed through for the native refusal.
   if (
     BITGET_VENUES.includes(exchange.name) &&
     stopLoss !== undefined &&
@@ -334,33 +357,19 @@ const applyAdmission = (
   storeSentBrackets(account, order.symbol, outcome.sentBrackets);
   if (outcome.reserved) noteCliSendReserved(account, exchange, sendId, order.symbol);
 
-  // Only an opening carries the enforced-risk stop; a reducing part keeps the caller's sources. KuCoin
-  // encodes one source for both attached legs, so a bracket with a TP keeps the caller's pair as sent.
-  const opening = !outcome.reduceOnly;
-  const kucoinBracket = exchange.name === 'kucoin' && order.takeProfit !== undefined;
-  const slTriggerType =
-    stopLoss === undefined
-      ? undefined
-      : opening && !kucoinBracket
-        ? (resolveEnforcedRiskStopTrigger(
-            getExchangeMetadata(exchange.name as ExchangeName, { bitgetAccountMode: exchange.bitgetAccountMode }),
-            order.slTriggerType,
-          ) ?? order.slTriggerType)
-        : order.slTriggerType;
-
-  // KuCoin sends the TP's source when one is set, so a stop without a TP drops a stray TP source.
-  const strayKucoinTpSource =
-    opening && exchange.name === 'kucoin' && stopLoss !== undefined && order.takeProfit === undefined;
-  const { tpTriggerType: _strayTpSource, ...unbracketed } = order;
   const leg = outcome.autoStopLeg;
+  // KuCoin sends the TP's source when one is set, so an opening's stop without a TP drops a stray TP source.
+  const strayKucoinTpSource =
+    !outcome.reduceOnly && exchange.name === 'kucoin' && stopLoss !== undefined && order.takeProfit === undefined;
+  const { tpTriggerType: _strayTpSource, ...unbracketed } = order;
   const sent: PlaceOrderOpts = {
     ...(strayKucoinTpSource ? unbracketed : order),
     amount: outcome.amount,
     ...(outcome.reduceOnly ? { reduceOnly: true } : {}),
-    ...(stopLoss !== undefined ? { stopLoss, slTriggerType } : {}),
+    ...(stopLoss !== undefined ? { stopLoss } : {}),
     // Auto SL's stop covers its own entry: a caller's position scope would make it the position's Full stop on fill
     // (Bybit), replacing the trader's, which the crate priced beside it
-    ...(leg ? { attachedStopScope: 'order' as const } : {}),
+    ...(leg ? { ...autoStopTriggers(exchange, order), attachedStopScope: 'order' as const } : {}),
   };
   // past every refusal: the order goes, so say what it was sized down to
   if (outcome.sizing) gate.host.report(outcome.sizing.reason);
@@ -738,16 +747,25 @@ const settle = (
 ) => {
   const { account } = pending;
   if (!account) return;
-  noteOwnEntry(pending, result, ownIds, placed);
-  for (const sendId of pending.sendIds) {
-    if (result.error !== undefined) {
-      // a refusal that placed part of the order still holds what it placed
-      if (!mayHaveTakenEffect(result.error)) releaseCliSend(account, sendId);
-      else unansweredCliSend(account, sendId, placed);
-    } else if (ownIds && ownIds.length > 0) answerCliSend(account, sendId, ownIds);
-    // a batch answer that cannot be mapped to its orders: each waits for a venue read
-    else unansweredCliSend(account, sendId);
-  }
+  // the order is out: a record that fails is told, and never becomes the order's own failure
+  const record = (step: () => void) => {
+    try {
+      step();
+    } catch (error) {
+      cliEnforcedRiskHost()?.report(`Enforced risk mode could not record an order's answer: ${messageOf(error)}`);
+    }
+  };
+  record(() => noteOwnEntry(pending, result, ownIds, placed));
+  for (const sendId of pending.sendIds)
+    record(() => {
+      if (result.error !== undefined) {
+        // a refusal that placed part of the order still holds what it placed
+        if (!mayHaveTakenEffect(result.error)) releaseCliSend(account, sendId);
+        else unansweredCliSend(account, sendId, placed);
+      } else if (ownIds && ownIds.length > 0) answerCliSend(account, sendId, ownIds);
+      // a batch answer that cannot be mapped to its orders: each waits for a venue read
+      else unansweredCliSend(account, sendId);
+    });
 };
 
 const installed = new WeakSet<object>();

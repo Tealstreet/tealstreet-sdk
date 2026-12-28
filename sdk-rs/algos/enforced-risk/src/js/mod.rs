@@ -18,7 +18,7 @@ use serde_json::Value;
 use wire::{Res, Wire, obj};
 
 use crate::attached_legs::is_working_opening_row;
-use crate::cli_gate::leg_positions;
+use crate::cli_gate::{is_hedged_trade, leg_positions};
 use crate::host::client_order_id::tag_auto_stop_client_order_id;
 use crate::reservations::{Reservations, no_reservations};
 use crate::settings::with_enforced_risk_defaults;
@@ -39,6 +39,7 @@ pub const HOST_OPS: &[&str] = &[
     "cliGovernedAccount",
     "reservationOp",
     "legPositions",
+    "isHedgedTrade",
     "isWorkingOpeningRow",
     "withEnforcedRiskDefaults",
     "tagAutoStopClientOrderId",
@@ -73,6 +74,7 @@ fn host_op(op: &str, input: &Wire) -> Option<Res<Wire>> {
         "cliGovernedAccount" => cli::governed_account(input),
         "reservationOp" => reservation_op(input),
         "legPositions" => leg_positions_op(input),
+        "isHedgedTrade" => hedged_trade(input),
         "isWorkingOpeningRow" => working_opening_row(input),
         "withEnforcedRiskDefaults" => Ok(Wire::of(&with_enforced_risk_defaults(&input.to_json()))),
         "tagAutoStopClientOrderId" => Ok(
@@ -103,19 +105,27 @@ fn reservation_op(input: &Wire) -> Res<Wire> {
 fn leg_positions_op(input: &Wire) -> Res<Wire> {
     let positions: Vec<Position> = input.get("positions").read()?;
     let market: Market = input.get("market").read()?;
-    let read = leg_positions(&positions, input.get("symbol").str()?, &market);
+    let legs = leg_positions(&positions, input.get("symbol").str()?, &market);
     let size = |size: Option<f64>| size.map_or(Wire::Null, Wire::Num);
-    Ok(obj([
-        ("hedged", Wire::Bool(read.hedged)),
-        (
-            "legs",
-            obj([
-                ("long", size(read.legs.long)),
-                ("short", size(read.legs.short)),
-                ("net", size(read.legs.net)),
-            ]),
-        ),
-    ]))
+    Ok(obj([(
+        "legs",
+        obj([
+            ("long", size(legs.long)),
+            ("short", size(legs.short)),
+            ("net", size(legs.net)),
+        ]),
+    )]))
+}
+
+fn hedged_trade(input: &Wire) -> Res<Wire> {
+    let positions: Vec<Position> = input.get("positions").read()?;
+    let ledger: Reservations = input.maybe("ledger")?.unwrap_or_else(no_reservations);
+    Ok(Wire::Bool(is_hedged_trade(
+        &positions,
+        input.get("symbol").str()?,
+        &ledger,
+        input.get("accountHedged").is_true(),
+    )))
 }
 
 fn working_opening_row(input: &Wire) -> Res<Wire> {
