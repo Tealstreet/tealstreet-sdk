@@ -1,3 +1,4 @@
+import { accountHealthRefusal } from '../order/openingGuards';
 import { parseOrderNumber } from '../order/orderNumber';
 import type { Command, CommandCategory, CommandContext, CommandResult } from './Command';
 import { CommandType, CommandAvailability } from './Command';
@@ -223,10 +224,6 @@ export abstract class BaseCommand implements Command {
    *   if (!reduceOnly) { const b = this.healthGate(ctx); if (b) return this.error(b); }
    */
   protected healthGate(ctx: CommandContext): string | undefined {
-    const h = ctx.exchange?.store?.socketHealth;
-    if (h && h.privateInitialized && !h.privateHealthy) {
-      return 'Account connection is degraded (private data stream is stale) — refusing to open or increase exposure. Wait for reconnect (run `health`); close / cancel / reduce-only orders stay allowed.';
-    }
-    return undefined;
+    return accountHealthRefusal(ctx.exchange);
   }
 }

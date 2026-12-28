@@ -7,6 +7,7 @@ import { roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestM
 import { amountPrecisionOf } from '../../utils/marketPrecision';
 import { resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
 import { baseToNativeContracts } from '@tealstreet/safe-cex/src/utils/baseToNativeContracts';
+import { checkBudget, enforceFatfinger, sizeToNotional } from '../../order/openingGuards';
 import { nativeCloseSize, prepareCliAmendPrice } from '../../order/prepareCliOrder';
 import { requireCliMarket } from '../../order/requireCliMarket';
 import type { Market } from '@tealstreet/safe-cex/src/types';
@@ -487,14 +488,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * error, NOT a hard exception.
    */
   protected enforceFatfinger(ctx: CommandContext, symbol: string, contracts: number): void {
-    const limit = ctx.preprocessStore?.getFatfinger(symbol);
-    if (limit === undefined || !Number.isFinite(limit) || limit <= 0) return;
-    if (Math.abs(contracts) > limit) {
-      throw new Error(
-        `fatfinger: ${symbol} order size ${Math.abs(contracts)} exceeds limit ${limit}. ` +
-          `Use \`fatfinger ${limit * 2} ${symbol}\` to raise it or \`unfatfinger ${symbol}\` to remove.`,
-      );
-    }
+    enforceFatfinger(ctx.preprocessStore, symbol, contracts);
   }
 
   /**
@@ -506,16 +500,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * rather than mis-counting.
    */
   protected sizeToNotional(exchange: ExchangeLike, symbol: string, amount: number, orderPrice?: number): number {
-    const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
-    if (market?.isInverse) {
-      const contractSize = market.contractSize && market.contractSize > 0 ? market.contractSize : 1;
-      return Math.abs(amount) * contractSize;
-    }
-    const price = orderPrice ?? exchange.store?.tickers?.find((t) => t.symbol === symbol)?.last;
-    if (!price) return 0;
-    // The inverse of `baseToNativeContracts`: a linear contract (OKX, BloFin) is `contractSize` base.
-    const contractSize = market?.contractSize && market.contractSize > 0 ? market.contractSize : 1;
-    return Math.abs(amount) * contractSize * price;
+    return sizeToNotional(exchange, symbol, amount, orderPrice);
   }
 
   /**
@@ -536,18 +521,6 @@ export abstract class TradingBaseCommand extends BaseCommand {
     orderPrice?: number,
     pendingNotional = 0,
   ): number {
-    const store = ctx.preprocessStore;
-    const cap = store?.getBudget();
-    if (!store || !cap || cap <= 0) return 0;
-    const notional = this.sizeToNotional(exchange, symbol, amount, orderPrice);
-    if (notional <= 0) return 0; // can't price → don't gate (fail open)
-    const spent = store.getBudgetSpent() + pendingNotional;
-    if (spent + notional > cap) {
-      throw new Error(
-        `budget: $${spent.toFixed(2)} spent + $${notional.toFixed(2)} this order exceeds the $${cap.toFixed(2)} cap. ` +
-          `Use \`budget reset\` to clear, \`budget <usd>\` to raise it, or \`budget off\` to disable.`,
-      );
-    }
-    return notional;
+    return checkBudget(ctx.preprocessStore, exchange, symbol, amount, orderPrice, pendingNotional);
   }
 }

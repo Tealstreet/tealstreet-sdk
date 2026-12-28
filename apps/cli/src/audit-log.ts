@@ -417,6 +417,28 @@ export function recordScriptWrite(
 }
 
 /**
+ * Record what a spike rule sent or reported (TEAL-1316), tagged `[spike]`. Its order ids are remembered as a command's
+ * are, so their fills are attributed to the rule. No-op while auditing is off; never throws.
+ */
+export function recordSpikeEvent(
+  account: string,
+  event: string,
+  detail: { ok?: boolean; error?: string; orderIds?: string[] } = {},
+): void {
+  if (!isAuditEnabled()) return;
+  const command = `[spike] ${event}`;
+  if (detail.orderIds?.length) rememberOrderLineage(detail.orderIds, command, account);
+  appendAuditEntry({
+    ts: new Date().toISOString(),
+    account,
+    command,
+    ok: detail.ok !== false,
+    ...(detail.orderIds?.length ? { orderIds: detail.orderIds } : {}),
+    ...(detail.error ? { error: detail.error } : {}),
+  });
+}
+
+/**
  * Record an exchange FILL, attributed to the order that produced it
  * (TSBUG-107, slice 4). Looks the order id up in the lineage map and, if
  * found, appends a `[fill]` entry stamped with the originating run's
