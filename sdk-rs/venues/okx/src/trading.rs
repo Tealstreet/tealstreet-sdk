@@ -774,6 +774,17 @@ struct TrailingAmend {
     refusal: Option<VenueError>,
     quote: Option<(f64, f64)>,
 }
+impl TrailingAmend {
+    /// What is left once the old stop's cancel landed and nothing is proven in its place.
+    /// `None` until then: the old stop may still stand.
+    fn left_behind(&self, uncertain: bool) -> Option<&'static str> {
+        (self.phase != TrailingPhase::Cancel).then_some(if uncertain {
+            "Your old trailing stop was cancelled, but its replacement wasn’t confirmed, so this position may have no stop. Check your open orders before adding another stop."
+        } else {
+            "The old OKX trailing stop was canceled and could not be replaced; the position is unprotected"
+        })
+    }
+}
 enum Finish {
     Ids,
     Amend(String),
@@ -2399,6 +2410,10 @@ impl Okx {
                 return self.end(cx, command, None, error, false);
             }
         };
+        // The engine ends a 5xx itself, so what it may have cost is said before the send.
+        if let Some(words) = job.trailing.as_ref().and_then(|a| a.left_behind(true)) {
+            let _ = cx.present_plan_failure(&plan, words);
+        }
         let step = job.steps.front().expect("issued step");
         cx.command_progress(command, step.receipts.clone());
         self.release(cx, command, slot, context);
@@ -4083,26 +4098,18 @@ impl Okx {
             error.message = format!("{}; your stop is unchanged by this edit", error.message);
             error.presents = true;
         }
-        let trailing_canceled = job
-            .trailing
-            .as_ref()
-            .is_some_and(|a| a.phase != TrailingPhase::Cancel);
-        if trailing_canceled
+        let left_behind = job.trailing.as_ref().and_then(|a| a.left_behind(uncertain));
+        if let Some(words) = left_behind
             && error.protection != Some(safe_cex_engine::error::Protection::Restored)
         {
-            if !uncertain {
-                error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
-            }
             error.presents = true;
-            error.message = format!(
-                "{}; {}",
-                error.message,
-                if uncertain {
-                    "The OKX trailing stop wasn’t confirmed. Check your open orders before adding another stop."
-                } else {
-                    "The old OKX trailing stop was canceled and could not be replaced; the position is unprotected"
-                }
-            );
+            // Unconfirmed, these words say all of it, so nothing generic is joined to them.
+            error.message = if uncertain {
+                words.into()
+            } else {
+                error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
+                format!("{}; {words}", error.message)
+            };
         }
         if job.effective && !uncertain {
             error.outcome = None;
@@ -4125,10 +4132,12 @@ impl Okx {
         if uncertain && let Some(step) = job.steps.front().filter(|step| step.query.is_none()) {
             cx.command_error(command, unknown_text);
             // The request itself is in the Requests Log, never the user's text.
-            note = Some(match note {
-                Some(note) => format!("{note}; {unknown_text}"),
-                None => unknown_text.to_owned(),
-            });
+            if left_behind.is_none() {
+                note = Some(match note {
+                    Some(note) => format!("{note}; {unknown_text}"),
+                    None => unknown_text.to_owned(),
+                });
+            }
             // Replyless failures are reported once by the engine's #3359 hook.
             // Native decoded replies keep their existing companion event.
             if current.is_some() {
@@ -4178,7 +4187,7 @@ impl Okx {
             {
                 cx.store.set_order_status(
                     &id,
-                    if stop_gone || trailing_canceled {
+                    if stop_gone || left_behind.is_some() {
                         OrderStatus::Canceled
                     } else {
                         status

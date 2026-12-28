@@ -527,6 +527,7 @@ pub(crate) fn request_cause(error: &str) -> &'static str {
         ("account IO authority expired", "io_expired"),
         ("tunnel request failed", "tunnel_upstream"),
         ("HTTP tunnel handoff failed", "tunnel_handoff"),
+        ("HTTP tunnel sign-in ended", "tunnel_sign_in"),
         ("HTTP tunnel connection failed", "tunnel_open"),
         ("tunnel closed", "tunnel_closed"),
         ("timed out", "timeout"),
@@ -1324,6 +1325,10 @@ mod security_tests {
             (
                 "HTTP tunnel handoff failed (class=history)",
                 "tunnel_handoff",
+            ),
+            (
+                "HTTP tunnel sign-in ended before the request was sent (class=orderWrite)",
+                "tunnel_sign_in",
             ),
             ("HTTP tunnel connection failed: timed out", "tunnel_open"),
             (
