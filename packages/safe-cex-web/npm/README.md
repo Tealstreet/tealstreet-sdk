@@ -90,7 +90,10 @@ export async function buyLimit(exchange: BaseExchange, symbol: string, amount: n
 - A call that asks the exchange server, such as `findOrderByClientOrderId` or a history read, fails with
   `code: 'CONNECTION_LOST'` as soon as its connection is replaced: ask again once connected. A lookup also
   fails after about 30 seconds without an answer, with `code: 'COMMAND_TIMEOUT'`. Neither means that the
-  order was not found: only a lookup that returns says anything about the order.
+  order was not found: only a lookup that returns says anything about the order. `nuke`, `nukePositions`
+  and `nukeOrders` are the exception: they keep waiting when the client renews its connection, and nearly
+  always return their real result. If that result is lost, they fail with `outcome: 'unknown'` after about
+  10 minutes: check positions and orders before you try again.
 - One client per page. Add every account to it; `close()` ends their sessions on the server.
 - A dropped connection resumes the same session if it returns within 60 seconds of the server
   noticing the drop, which can itself take about 30 seconds. After that the server disposes of the
