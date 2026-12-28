@@ -35,7 +35,7 @@ import {
   isValidMinStopDistancePct,
 } from '../../../../packages/script-api-core/src/order/enforcedRiskSettings';
 import { bookOut, buildBook, buildLegacyAutoStopBook, type BookSpec } from './book';
-import { genBook, genCandidate, genLegs, genScene } from './generate';
+import { genBook, genCandidate, genLegs, genScene, withOwnStopMark } from './generate';
 
 /** One family: how to draw an input, and what the oracle answers for it. */
 export interface Family {
@@ -330,7 +330,7 @@ export const CORE_FAMILIES: Record<string, Family> = {
     cases: 2500,
     input: (rng) => {
       const book = genBook(rng);
-      return { book, candidate: genCandidate(rng, book) };
+      return { book, candidate: withOwnStopMark(genCandidate(rng, book), book) };
     },
     run: ({ book, candidate }: { book: BookSpec; candidate: never }) => decideEnforcedRisk(buildBook(book), candidate),
   },
@@ -344,7 +344,7 @@ export const CORE_FAMILIES: Record<string, Family> = {
         return { book, candidate: { side: OrderSide.Sell, legs }, mode: rng.pick(['cap', 'refuse']) };
       }
       const book = genBook(rng);
-      return { book, candidate: genCandidate(rng, book), mode: rng.pick(['cap', 'refuse']) };
+      return { book, candidate: withOwnStopMark(genCandidate(rng, book), book), mode: rng.pick(['cap', 'refuse']) };
     },
     run: ({ book, candidate, mode }: { book: BookSpec; candidate: never; mode: never }) =>
       enforceOpeningRisk(buildBook(book), candidate, mode),

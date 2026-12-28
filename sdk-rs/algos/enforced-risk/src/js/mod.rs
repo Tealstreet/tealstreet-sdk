@@ -8,6 +8,7 @@ mod core;
 mod leaf;
 pub mod maintainer;
 mod reservations;
+pub mod spike;
 pub mod trade;
 pub mod wire;
 
