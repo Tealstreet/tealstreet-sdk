@@ -65,6 +65,8 @@ const legacyWhitelist: Record<string, LegacyWhitelist> = {
   'lighter-robinhood': singapore,
   okx: tokyo,
   okxdemo: tokyo,
+  okxspot: tokyo,
+  okxdemospot: tokyo,
   okxeu: tokyo,
   okxeudemo: tokyo,
   woo: singapore,

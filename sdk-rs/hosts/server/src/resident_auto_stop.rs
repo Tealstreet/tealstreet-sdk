@@ -11,6 +11,8 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -29,7 +31,7 @@ use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesVi
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, Connection, CorePricing, Event, MAX_UNSEEN_REPLACEMENTS,
     MOVE_DEADLINE_MS, MaintainerState, OrdersRead, PassContext, PassStep, SendResult, SidePass,
-    StoreView, WHOLE_PENDING_MS, side_open,
+    StoreView, WHOLE_PENDING_MS, both_lists_current, side_open,
 };
 use safe_cex_enforced_risk::host::messages::RuntimeMessage;
 use safe_cex_enforced_risk::host::state::{
@@ -39,6 +41,7 @@ use safe_cex_enforced_risk::host::state::{
 use safe_cex_enforced_risk::host::telemetry::{
     AutoStopRecord, FailureFields, RecordBody, WindowEnd,
 };
+use safe_cex_enforced_risk::landed_fills::LandedFills;
 use safe_cex_enforced_risk::port::{
     StoreExtras, balance_slice, get_margin_currency, lacks_margin_row, market_of, order_of,
     position_of, read_trade, ticker_last,
@@ -58,9 +61,13 @@ use safe_cex_exec::native::{FreshRead, parse_fresh_read};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tealstreet_events::v1::{
-    AccountBody, PositionSide as EventPositionSide, RiskAutoStopFailedT0, RiskAutoStopFailedT1, T1,
+    AUTO_STOP_ORDERS_UNCONFIRMED, AccountBody, PositionSide as EventPositionSide,
+    RiskAutoStopFailedT0, RiskAutoStopFailedT1, RiskAutoStopPausedT0, RiskAutoStopResumedT0, T1,
 };
 use tokio::sync::mpsc;
+
+/// Confirms on the native account that the resident's order view is still current (TEAL-935).
+pub(crate) type OrderViewCheck = Box<dyn Fn() -> Pin<Box<dyn Future<Output = bool>>>>;
 
 /// Memory-key lifetime (`m` = `lifetime\0k`): one per resident maintainer.
 const LIFETIME: &str = "resident";
@@ -83,6 +90,10 @@ const TAKEOVER_RECHECK: &str = "";
 const STALE_ORDERS_RECHECK: &str = "stale-orders";
 /// The `rechecks` key that wakes the resident to plan again a side whose hold ended mid-round.
 const REPLAN_RECHECK: &str = "\u{1}";
+/// The `rechecks` key that wakes the resident to ask for the orders of a side whose stop was lost.
+const LOST_RECHECK: &str = "lost-stop";
+/// How long an orders list asked for a lost stop is waited for before it is asked again.
+const LOST_REASK_MS: f64 = 30_000.0;
 
 /// The `rechecks` key of a failed move's retry on venue key `k`, apart from the side's other recheck
 /// so that neither delays nor drops the other.
@@ -121,6 +132,16 @@ pub struct Delivery {
     /// The Auto SL ownership record (TEAL-648).
     #[serde(default)]
     pub owned: Value,
+    /// The client sent no records, so it is no policy to act on: without the exclusions the
+    /// resident would manage positions the trader keeps out of Auto SL.
+    #[serde(skip)]
+    pub mode_only: bool,
+    /// `mode_only` because the client could not send its records: the ones held may be out of date.
+    #[serde(skip)]
+    pub unsendable: bool,
+    /// Held until the resident applied it (`Running::risk_policy_in_transit`).
+    #[serde(skip)]
+    pub transit: Option<Arc<()>>,
 }
 
 /// Who holds the account live, as the resident reads it (TEAL-838).
@@ -271,7 +292,7 @@ struct WholeOrdersInFlight {
     /// Those a take profit will have placed again.
     paired: Vec<Rc<Order>>,
     /// Those a trader's stop took the slot from, handed back if it is refused.
-    taken: Vec<(String, String, PositionSide)>,
+    taken: Vec<(String, String, PositionSide, f64)>,
 }
 
 /// What the account lends its maintainer.
@@ -395,6 +416,14 @@ fn failure_reason(error: &VenueError) -> &'static str {
 }
 
 /// The position a stop of this side protects.
+fn event_side(long: bool) -> EventPositionSide {
+    if long {
+        EventPositionSide::Long
+    } else {
+        EventPositionSide::Short
+    }
+}
+
 fn position_side(stop: engine::OrderSide) -> EventPositionSide {
     match stop {
         engine::OrderSide::Sell => EventPositionSide::Long,
@@ -402,7 +431,7 @@ fn position_side(stop: engine::OrderSide) -> EventPositionSide {
     }
 }
 
-/// The policy copy the resident keeps: the highest revision delivered.
+/// The policy copy the resident keeps: the highest revision delivered, with every delivery's ownership.
 struct Policy {
     revision: u64,
     state: AutoStopState,
@@ -410,36 +439,42 @@ struct Policy {
 }
 
 impl Policy {
-    fn of(delivery: &Delivery) -> Self {
+    fn of(delivery: &Delivery, account: &str) -> Self {
+        let mut state = AutoStopState::new(
+            with_enforced_risk_defaults(&delivery.mode),
+            &Value::Null,
+            &delivery.frozen,
+            &delivery.excluded,
+        )
+        .resident();
+        state.merge_stored_owned(&delivery.owned, account);
         Policy {
             revision: delivery.revision,
-            state: AutoStopState::new(
-                with_enforced_risk_defaults(&delivery.mode),
-                &delivery.owned,
-                &delivery.frozen,
-                &delivery.excluded,
-            )
-            .resident(),
-
+            state,
             planned: delivery.planned_stops.clone(),
         }
     }
 
-    /// A newer delivery replaces the policy, the planned stops, the trader's exclusions and the
-    /// frozen max loss, and its ownership record merges under the resident's own. Only a client
-    /// that holds the account delivers, and while one does it is the writer: its freeze is the
-    /// one for the trade now open, which the resident may not have seen start.
-    fn take(&mut self, delivery: &Delivery) -> bool {
-        if delivery.revision <= self.revision {
-            return false;
+    /// Ownership copies merge independently of policy revisions. A newer revision also replaces
+    /// the policy, planned stops, exclusions and frozen max loss: only a client that holds the
+    /// account delivers, so its freeze is the one for the trade now open.
+    /// One at the same revision brings the exclusions and planned stops alone: saving those never
+    /// raises the revision.
+    fn take(&mut self, delivery: &Delivery, account: &str) {
+        self.state.merge_stored_owned(&delivery.owned, account);
+        if delivery.revision < self.revision {
+            return;
+        }
+        if delivery.revision == self.revision {
+            self.state.set_auto_stop_excluded(&delivery.excluded);
+            self.planned = delivery.planned_stops.clone();
+            return;
         }
         self.revision = delivery.revision;
         self.state.mode = with_enforced_risk_defaults(&delivery.mode);
         self.state.set_frozen_max_loss(&delivery.frozen);
         self.state.set_auto_stop_excluded(&delivery.excluded);
-        self.state.set_stored_owned(&delivery.owned);
         self.planned = delivery.planned_stops.clone();
-        true
     }
 }
 
@@ -497,8 +532,9 @@ struct BalanceReads {
     /// Margin currencies no finite number, of the managed markets with a position or an opening
     /// order whose max loss is a share of the balance. Looked at only once a balance is loaded.
     not_finite: BTreeSet<String>,
-    /// Of the same markets, those with nothing to price from: a coin the venue lists no row for yet
-    /// (`lacks_margin_row`), or no row of their own beside a total that is no finite number.
+    /// Of the same markets, and those whose max loss was saved with no currency (TEAL-1162), the ones
+    /// with nothing to price from: a coin the venue lists no row for yet (`lacks_margin_row`), or no
+    /// row of their own beside a total that is no finite number.
     missing: BTreeSet<String>,
     /// Of the same markets, those with no row of their own that are priced from the account's total.
     from_total: BTreeSet<String>,
@@ -520,7 +556,7 @@ impl BalanceReads {
             AccountPolicy::Enforced(enforced)
                 if matches!(enforced.max_loss, MaxLoss::PercentOfAdjustedBalance { .. })
         );
-        if reads.account == BalanceRead::Unread || !by_balance {
+        if reads.account == BalanceRead::Unread {
             return reads;
         }
         // read on every balance change while a currency is bad, so without the option symbols a venue may list
@@ -540,6 +576,13 @@ impl BalanceReads {
             };
             let market = market_of(listed, store.option_symbols.contains(symbol));
             if !state.auto_stop_active(account, Some(&market), &store.venue) {
+                continue;
+            }
+            // a fixed max loss needs no balance, but one saved without its currency is only read beside its coin's
+            if !by_balance
+                && !(state.saved_without_currency(account, symbol)
+                    && lacks_margin_row(&extras, &market))
+            {
                 continue;
             }
             let slice = balance_slice(store.balance.as_ref(), &extras, &market);
@@ -620,6 +663,7 @@ fn follow_closed_trades(
         positions: &positions_of(store),
         positions_loaded: loaded.positions,
         positions_complete: loaded.positions_complete,
+        positions_stale: loaded.positions_stale,
         balance_loaded: loaded.balance,
         live: lists_live(private_live, loaded.orders_stale, loaded.positions_stale),
         positions_requested_at: store.positions_requested_at,
@@ -629,21 +673,20 @@ fn follow_closed_trades(
     state.follow_closed_trades(account, None, &view, executor::now_ms())
 }
 
-/// TS readSidePosition: one side of a `readPositions` answer. None where the venue has no such read, it
-/// failed, or the answer is malformed: none of those says anything about the side.
-fn side_position(read: Option<&FreshRead>, ask: &SideAsk) -> Option<SidePosition> {
-    let read = read?;
-    if read.skipped.contains(&ask.symbol) {
-        return Some(SidePosition::Unlisted);
+/// TS readSidePosition: one side of a `readPositions` answer.
+fn side_position(read: &FreshRead, symbol: &str, side: PositionSide) -> SidePosition {
+    if read.skipped.iter().any(|skipped| skipped == symbol) {
+        return SidePosition::Unlisted;
     }
-    let open = read.open.iter().any(|row| {
-        row.symbol == ask.symbol && row.side == side_name(ask.side) && row.contracts != 0.0
-    });
-    Some(if open {
+    let open = read
+        .open
+        .iter()
+        .any(|row| row.symbol == symbol && row.side == side_name(side) && row.contracts != 0.0);
+    if open {
         SidePosition::Open
     } else {
         SidePosition::Flat
-    })
+    }
 }
 
 /// The positions tables and row changes counted, what the store had loaded, and whether the private
@@ -656,8 +699,8 @@ type Followed = (
     bool,
 );
 
-/// A positions read on its way, with the sides it was asked for.
-type SideRead = std::pin::Pin<Box<dyn Future<Output = (Vec<SideAsk>, Option<FreshRead>)>>>;
+/// A positions read on its way, with the sides it was asked for and when.
+type SideRead = std::pin::Pin<Box<dyn Future<Output = (Vec<SideAsk>, f64, Option<FreshRead>)>>>;
 
 impl Snapshot {
     fn read(
@@ -665,7 +708,9 @@ impl Snapshot {
         account: &str,
         policy: &Policy,
         symbol: Option<&str>,
+        landed: &LandedFills,
         at: f64,
+        coverage: OrderCoverage,
     ) -> Self {
         let trade = symbol.and_then(|symbol| {
             let extras = extras_of(store);
@@ -682,6 +727,7 @@ impl Snapshot {
                 resolve_enforced_risk_account(&policy.state.mode, account),
                 Some(&policy.planned),
                 Vec::new(),
+                Some(landed),
                 at,
             )
         });
@@ -697,7 +743,7 @@ impl Snapshot {
             positions_complete: loaded.positions_complete,
             positions_requested_at: store.positions_requested_at,
             positions_undated: store.positions_undated,
-            orders_loaded: loaded.orders,
+            orders_loaded: coverage.covers(store),
             orders_stale: loaded.orders_stale,
             positions_stale: loaded.positions_stale,
             account_orders_read_at: store.account_orders_read_at,
@@ -848,6 +894,11 @@ pub(crate) struct Resident {
     policy: Option<Policy>,
     /// A client delivered the policy: the writer gate, read while a round holds `policy`.
     delivered: bool,
+    /// When the orders were last asked for because of a lost stop (epoch ms).
+    lost_asked_at: f64,
+    /// The revision of a policy only its mode is known of, or whose records a client could not send:
+    /// until a client delivers that one or a later one whole, the clients write.
+    mode_only: Option<u64>,
     maintainer: MaintainerState,
     /// Names this resident's order reads (`read_token`); None without OS randomness, and then no
     /// first stop waits on one.
@@ -874,6 +925,10 @@ pub(crate) struct Resident {
     /// Per currency, whether a round last saw the venue list it; false once the journal said its
     /// markets are priced from the account's total.
     margin_rows: BTreeMap<String, bool>,
+    /// The last round ran without `both_lists_current`, so what waits for them needs another.
+    awaits_lists: bool,
+    /// The same for the positions alone: what waits on them does not also wait for the orders (TEAL-1099).
+    awaits_positions: bool,
     writer: Writer,
     /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
     acting: Writer,
@@ -908,6 +963,14 @@ pub(crate) struct Resident {
     /// Marks a command as the resident's on the algo port, which then settles the account's own
     /// pre-dispatch refusal of it and keeps its partial-effect evidence (other algos keep theirs).
     mark: Box<dyn Fn(CommandId) -> Mark>,
+    /// Whether the native account still shows the order view a hold release relies on; given
+    /// only on a venue that tells its unreadable orders, so `coverage` is `Current` (TEAL-935).
+    check_order_view: Option<OrderViewCheck>,
+    coverage: OrderCoverage,
+    /// A round stopped on an order list that is not current; the next covering frame wakes it.
+    waiting_for_orders: Option<OrderWait>,
+    /// When a wait was last logged (epoch ms).
+    order_wait_logged_at: f64,
     /// Held sides already warned about, so a planner retrying one each round warns once.
     warned: BTreeSet<String>,
     /// The confirmed stops on this box already taken on (`take_on_confirmed`).
@@ -922,6 +985,8 @@ pub(crate) struct Resident {
     /// The account's private connection.
     connection: Box<dyn Fn() -> Connection>,
     /// Clients' whole orders heard of and not noted yet, and those noted and not answered yet.
+    /// Which filled lots the positions hold, so a part-filled entry counts once (TEAL-1150).
+    landed: LandedFills,
     whole_order_notes: Vec<WholeOrdersNote>,
     whole_orders: BTreeMap<u64, WholeOrdersInFlight>,
 }
@@ -938,8 +1003,9 @@ type Alerted = BTreeMap<(String, bool), BTreeSet<String>>;
 /// nothing on its side is written meanwhile, so an unknown write is never resent. A tagged
 /// placement is also found by its auto stop tag (TEAL-871): a row carrying it is that order, and
 /// its id is kept once a settled row shows it. With neither, nothing correlates a later row to it,
-/// so it holds that side for the client. A row's absence never ends a hold. A rebuilt account on
-/// this box keeps it, and a restart or move restores it from the ownership record (`restored`).
+/// so it holds that side until a later orders list shows no stop there at all (`lost_gone`). A
+/// row's absence ends no other hold. A rebuilt account on this box keeps it, and a restart or move
+/// restores it from the ownership record (`restored`).
 pub struct Unresolved {
     symbol: String,
     side: engine::OrderSide,
@@ -950,7 +1016,7 @@ pub struct Unresolved {
     /// Restored from the ownership record, or released in it by another box (TEAL-875): when it
     /// was recorded held.
     restored: Option<f64>,
-    /// When this box held it: a trader's disown after it wins over the stop showing (#4464 review).
+    /// When this box held it: a read asked long enough after it can prove it did not land.
     since: f64,
     /// Names the write that took it: a write's answer settles only its own holds (#4464 review J1).
     token: u64,
@@ -1046,7 +1112,7 @@ impl Unresolved {
     /// A restored hold whose write is past its answer bound ends once an authoritative read of
     /// the orders shows no live protective stop of its symbol and side under any id: nothing of
     /// it can rest. Without this an id-less restored hold would never end.
-    fn restored_gone(&self, store: &AlgoStore, now: f64) -> bool {
+    fn restored_gone(&self, store: &AlgoStore, now: f64, coverage: OrderCoverage) -> bool {
         use engine::OrderStatus::{Canceled, Closed};
         let guards = match self.side {
             engine::OrderSide::Sell => PositionSide::Long,
@@ -1054,7 +1120,41 @@ impl Unresolved {
         };
         self.restored
             .is_some_and(|at| now - at >= WRITE_ANSWER.as_millis() as f64)
-            && store.loaded.is_some_and(|loaded| loaded.orders)
+            && coverage.covers(store)
+            && !store.orders.iter().any(|order| {
+                order.side == self.side
+                    && !matches!(order.status, Closed | Canceled)
+                    && is_loss_stop_for(&order_of(order), &self.symbol, guards)
+            })
+    }
+
+    /// This box's own placement, its answer lost with nothing to name it by, where a second stop
+    /// could not open a position.
+    fn lost(&self, venue: &str) -> bool {
+        self.restored.is_none()
+            && self.uncorrelated()
+            && matches!(self.write, Pending::Place { filled: false })
+            && enforces_reduce_only(venue, &self.symbol)
+    }
+
+    /// When the venue can no longer be about to take the write.
+    fn answer_bound(&self) -> f64 {
+        self.since + WRITE_ANSWER.as_millis() as f64
+    }
+
+    /// A placement of this box's own whose answer named nothing (Bybit, on a lost answer) ends on
+    /// the same evidence, from an orders list asked for only after its answer bound: it did not
+    /// land, and holding on would leave the position without a stop until it closed.
+    fn lost_gone(&self, store: &AlgoStore) -> bool {
+        use engine::OrderStatus::{Canceled, Closed};
+        let guards = guarded(self.side);
+        self.lost(&store.venue)
+            && store
+                .loaded
+                .is_some_and(|loaded| loaded.orders && !loaded.orders_stale)
+            && store
+                .account_orders_read_at
+                .is_some_and(|asked| asked >= self.answer_bound())
             && !store.orders.iter().any(|order| {
                 order.side == self.side
                     && !matches!(order.status, Closed | Canceled)
@@ -1142,8 +1242,8 @@ impl Unresolved {
     /// is not yet authoritative, or a row of it is in a transitional state (creating, updating,
     /// cancelling), which the maintainer would not count as protection. An id alone could be
     /// another symbol's order on a venue whose ids are not unique across them.
-    fn reconciled(&self, store: &AlgoStore) -> Option<Reconciled> {
-        if !store.loaded.is_some_and(|loaded| loaded.orders) {
+    fn reconciled(&self, store: &AlgoStore, coverage: OrderCoverage) -> Option<Reconciled> {
+        if !coverage.covers(store) {
             return None;
         }
         let guards = guarded(self.side);
@@ -1158,7 +1258,7 @@ impl Unresolved {
             .collect();
         use engine::OrderStatus::{Canceled, Closed, Open};
         let live = |order: &&engine::Order| !matches!(order.status, Closed | Canceled);
-        let ended = || !rows.iter().any(live) && self.guards_nothing(store, guards);
+        let ended = || !rows.iter().any(live) && self.guards_nothing(store, guards, coverage);
         match self.write {
             Pending::Place { filled } => {
                 let resting: Vec<String> = rows
@@ -1180,7 +1280,7 @@ impl Unresolved {
                 } else if rows
                     .iter()
                     .any(|order| self.terminal_row_ends_place(store, order))
-                    || (filled && rows.is_empty() && self.guards_nothing(store, guards))
+                    || (filled && rows.is_empty() && self.guards_nothing(store, guards, coverage))
                 {
                     Some(Reconciled::Ended)
                 } else {
@@ -1250,10 +1350,15 @@ impl Unresolved {
             })
     }
 
-    /// A positions read proves its side flat, by the risk crate's `side_open`: an incomplete read
+    /// A positions read proves its side flat, by the risk crate's `side_open`: an out-of-date read, an incomplete one
     /// with no row of it, or a row of zero contracts with notional left, proves nothing.
-    fn guards_nothing(&self, store: &AlgoStore, guards: PositionSide) -> bool {
-        proven_flat(store, &self.symbol, guards)
+    fn guards_nothing(
+        &self,
+        store: &AlgoStore,
+        guards: PositionSide,
+        coverage: OrderCoverage,
+    ) -> bool {
+        proven_flat(store, &self.symbol, guards, coverage)
     }
 
     #[cfg(test)]
@@ -1265,16 +1370,38 @@ impl Unresolved {
         self.ids.contains(&fill.order_id) && fill.symbol == self.symbol && fill.side == self.side
     }
 
-    /// Whether its outcome has no id or tag to correlate a row to, so only a restart or move ends it.
+    /// Whether its outcome has no id or tag to correlate a row to.
     fn uncorrelated(&self) -> bool {
         self.ids.is_empty() && self.tag.is_none()
     }
 }
 
+fn store_lists_current(store: &AlgoStore) -> bool {
+    store.loaded.is_some_and(|loaded| {
+        both_lists_current(
+            loaded.orders,
+            loaded.orders_stale,
+            loaded.positions,
+            loaded.positions_stale,
+        )
+    })
+}
+
+fn store_positions_current(store: &AlgoStore) -> bool {
+    store
+        .loaded
+        .is_some_and(|loaded| loaded.positions && !loaded.positions_stale)
+}
+
 /// A positions read proves `side` of `symbol` flat, by the risk crate's `side_open`: an unloaded
-/// read, an incomplete one with no row of it, or a row of zero contracts with notional left,
-/// proves nothing.
-fn proven_flat(store: &AlgoStore, symbol: &str, side: PositionSide) -> bool {
+/// read, an out-of-date one, an incomplete one with no row of it, or a row of zero contracts with
+/// notional left, proves nothing.
+fn proven_flat(
+    store: &AlgoStore,
+    symbol: &str,
+    side: PositionSide,
+    coverage: OrderCoverage,
+) -> bool {
     let loaded = store.loaded.unwrap_or_default();
     let positions: Vec<HostPosition> = store
         .positions
@@ -1295,7 +1422,7 @@ fn proven_flat(store: &AlgoStore, symbol: &str, side: PositionSide) -> bool {
         positions_requested_at: store.positions_requested_at,
         positions_undated: store.positions_undated,
         private_live: false,
-        orders_loaded: loaded.orders,
+        orders_loaded: coverage.covers(store),
         orders_stale: loaded.orders_stale,
         positions_stale: loaded.positions_stale,
         account_orders_read_at: store.account_orders_read_at,
@@ -1304,6 +1431,7 @@ fn proven_flat(store: &AlgoStore, symbol: &str, side: PositionSide) -> bool {
         amount_limits: AmountLimits::default(),
         live_book: None,
         remaining_native: &remaining_native,
+        count_may_be_low: false,
     };
     side_open(&view, symbol, side) == Some(false)
 }
@@ -1346,14 +1474,47 @@ fn side_key(symbol: &str, side: engine::OrderSide) -> String {
     format!("{symbol}\0{side:?}")
 }
 
+/// Which order list the resident acts on (TEAL-935).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrderCoverage {
+    /// The venue tells every order that keeps its list stale (`orders.unreadable`): act only on
+    /// a list an engine read covers and no gap has since made stale.
+    Current,
+    /// It may keep its list stale without telling anyone: act on a loaded list, as before
+    /// TEAL-935, so the resident never waits silently, until per-symbol coverage (TEAL-992).
+    Loaded,
+}
+
+impl OrderCoverage {
+    fn covers(self, store: &AlgoStore) -> bool {
+        store.loaded.is_some_and(|loaded| {
+            loaded.orders && (self == OrderCoverage::Loaded || !loaded.orders_stale)
+        })
+    }
+}
+
+/// Throttles the journal's wait lines: a flapping list logs one wait a minute.
+const ORDER_WAIT_LOG_EVERY_MS: f64 = 60_000.0;
+/// A wait this long tells the trader Auto SL is paused; a reconnect's short gap tells nothing.
+const ORDER_WAIT_NOTICE_MS: f64 = 60_000.0;
+
+/// A resident waiting for a current order list, since `since` (epoch ms).
+struct OrderWait {
+    since: f64,
+    logged: bool,
+}
+
 /// Drops the holds an authoritative read of the orders reconciles: a resting one hands its ids to
 /// `state` as the resident's own first, so a successor that inherited the hold moves that stop
-/// rather than placing a second.
+/// rather than placing a second. `now` is when the confirming read began: a hold that ages past
+/// its deadline later waits for the next.
 fn settle_shown(
     holds: &Holds,
     store: &AlgoStore,
     account: &str,
     state: &mut AutoStopState,
+    now: f64,
+    coverage: OrderCoverage,
     alerted: &mut Alerted,
 ) -> Settled {
     let mut held = holds
@@ -1364,15 +1525,18 @@ fn settle_shown(
         return settled;
     }
     let mut shown_sides = Vec::new();
-    let now = executor::now_ms();
     let ended = held.end_unlisted(now, store);
     settled
         .missed
         .extend(ended.iter().filter_map(Unresolved::missed));
     held.retain(now, |placement| {
-        match placement.learn_tagged_ids(store).reconciled(store) {
+        match placement
+            .learn_tagged_ids(store)
+            .reconciled(store, coverage)
+        {
             None => {
-                let gone = placement.restored_gone(store, now);
+                let gone =
+                    placement.restored_gone(store, now, coverage) || placement.lost_gone(store);
                 if gone {
                     settled.missed.extend(placement.missed());
                 }
@@ -1381,10 +1545,10 @@ fn settle_shown(
             Some(Reconciled::Resting(shown)) => {
                 shown_sides.push(side_key(&placement.symbol, placement.side));
                 let scope = (placement.symbol.as_str(), guarded(placement.side));
-                // the trader may have taken the slot while it was held
+                // named to a page at the time it was held, so a trader's claim since is the later word
                 let held_at = placement.restored.unwrap_or(placement.since);
                 for id in placement.ids.iter().chain(&shown) {
-                    state.remember_restored_auto_stop(id, account, scope, held_at, now);
+                    state.reconcile_held_auto_stop(id, account, scope, held_at);
                 }
                 // TEAL-984: the side holds its stop again, so a later failure is news
                 alerted.remove(&(placement.symbol.clone(), scope.1 == PositionSide::Long));
@@ -1476,6 +1640,7 @@ impl Resident {
         broadcast: Box<dyn Fn(String)>,
         stopped: Rc<Cell<bool>>,
         mark: Box<dyn Fn(CommandId) -> Mark>,
+        check_order_view: Option<OrderViewCheck>,
         risk: Box<dyn Fn(AccountBody)>,
         connection: Box<dyn Fn() -> Connection>,
     ) -> Self {
@@ -1491,6 +1656,8 @@ impl Resident {
             stopped,
             policy: None,
             delivered: false,
+            lost_asked_at: f64::NEG_INFINITY,
+            mode_only: None,
             maintainer: MaintainerState::arriving_by_id().reading_before_first_stop(),
             read_namespace: read_namespace(),
             reads: BTreeMap::new(),
@@ -1507,6 +1674,8 @@ impl Resident {
                 from_total: BTreeSet::new(),
             },
             margin_rows: BTreeMap::new(),
+            awaits_lists: false,
+            awaits_positions: false,
             writer: Writer::Client,
             acting: Writer::Client,
             client_may_write: false,
@@ -1524,6 +1693,14 @@ impl Resident {
             unresolved,
             round_revision: 0,
             mark,
+            coverage: if check_order_view.is_some() {
+                OrderCoverage::Current
+            } else {
+                OrderCoverage::Loaded
+            },
+            check_order_view,
+            waiting_for_orders: None,
+            order_wait_logged_at: f64::NEG_INFINITY,
             warned: BTreeSet::new(),
             taken_on: BTreeSet::new(),
             published: None,
@@ -1531,6 +1708,7 @@ impl Resident {
             failed: Alerted::new(),
             connection,
             whole_orders: BTreeMap::new(),
+            landed: LandedFills::default(),
             whole_order_notes: Vec::new(),
         }
     }
@@ -1548,6 +1726,7 @@ impl Resident {
     fn would_write(&self) -> bool {
         !self.stopped.get()
             && self.delivered
+            && self.mode_only.is_none()
             && (self.gate.may_write)()
             && !(self.held_live)().writing
     }
@@ -1578,6 +1757,20 @@ impl Resident {
     }
 
     fn deliver(&mut self, delivery: &Delivery) {
+        if delivery.mode_only {
+            let known = self.policy.as_ref().map(|policy| policy.revision);
+            // an older client reports the mode alone at any revision: at a known one that is no news
+            let news = |known: u64| {
+                known < delivery.revision || delivery.unsendable && known == delivery.revision
+            };
+            if known.is_none_or(news) {
+                self.mode_only = self.mode_only.max(Some(delivery.revision));
+            }
+            return;
+        }
+        self.mode_only = self
+            .mode_only
+            .filter(|revision| *revision > delivery.revision);
         self.delivered = true;
         let idless = self
             .held()
@@ -1587,10 +1780,10 @@ impl Resident {
         }
         match &mut self.policy {
             Some(policy) => {
-                policy.take(delivery);
+                policy.take(delivery, &self.account);
             }
             None => {
-                let mut policy = Policy::of(delivery);
+                let mut policy = Policy::of(delivery, &self.account);
                 self.take_on_confirmed(&mut policy.state);
                 policy.state.take_on_trades(self.held().trades());
                 self.policy = Some(policy);
@@ -1600,6 +1793,13 @@ impl Resident {
         if let Some(policy) = &self.policy {
             self.maintainer
                 .follow_move_retry_settings(&policy.state, &self.account);
+        }
+        if self
+            .policy
+            .as_ref()
+            .is_some_and(|policy| !policy.state.auto_stop_setting_on(&self.account))
+        {
+            self.end_pauses_silently("Auto SL is off");
         }
         self.drain_events(executor::now_ms());
     }
@@ -1630,6 +1830,8 @@ impl Resident {
 
     pub(crate) async fn run(mut self, inputs: mpsc::UnboundedReceiver<Input>) {
         let mut changes = self.port.subscribe();
+        self.landed
+            .observe(&self.port.store(), &[], executor::now_ms());
         self.inputs = Some(inputs);
         loop {
             self.ask_exchange();
@@ -1640,6 +1842,7 @@ impl Resident {
                 .copied()
                 .chain(self.maintainer.next_unprotected_overdue())
                 .chain(self.closed_trades_due())
+                .chain(self.counts_due())
                 .fold(f64::INFINITY, f64::min);
             let wait = if due.is_finite() {
                 Duration::from_millis((due - now).clamp(0.0, IDLE_CHECK.as_millis() as f64) as u64)
@@ -1652,8 +1855,15 @@ impl Resident {
             };
             // the maintainer runs as the web's does: on rows, a delivery or a due recheck
             let mut woken = tokio::select! {
-                Some((asked, read)) = self.side_reads.next(), if !self.side_reads.is_empty() => {
-                    self.note_side_answers(&asked, read.as_ref())
+                Some((asked, asked_at, read)) = self.side_reads.next(), if !self.side_reads.is_empty() => {
+                    let answered = self.note_side_answers(&asked, read.as_ref());
+                    if let Some(read) = &read {
+                        self.landed.note_read(asked_at, &|symbol, side| side_position(read, symbol, side));
+                    }
+                    let landed = self
+                        .landed
+                        .observe(&self.port.store(), &[], executor::now_ms());
+                    answered || landed
                 }
                 change = changes.recv() => {
                     let Some(change) = change else {
@@ -1661,7 +1871,8 @@ impl Resident {
                         return;
                     };
                     self.settle_filled(&change.fills);
-                    self.wakes(&change)
+                    let landed = self.note_landed(&change);
+                    self.wakes(&change) || landed
                 }
                 input = inputs.recv() => match input {
                     None => {
@@ -1683,6 +1894,7 @@ impl Resident {
             // one round for everything already queued: it reads the store as it is now
             while let Ok(change) = changes.try_recv() {
                 self.settle_filled(&change.fills);
+                woken |= self.note_landed(&change);
                 woken |= self.wakes(&change);
             }
             woken |= self.take_inputs();
@@ -1770,8 +1982,14 @@ impl Resident {
         self.may_ask_exchange().then_some(due)
     }
 
+    /// The same for a count that may be low (TEAL-1150).
+    fn counts_due(&self) -> Option<f64> {
+        let due = self.landed.ask_due()?;
+        self.may_ask_exchange().then_some(due)
+    }
+
     /// Asks the exchange for the positions of the sides that wait for it, all in one read and beside the
-    /// rounds.
+    /// rounds. A count that may be low needs no more than the read: it lands in the store.
     fn ask_exchange(&mut self) {
         if !self.may_ask_exchange() {
             return;
@@ -1779,10 +1997,10 @@ impl Resident {
         let Some(policy) = &mut self.policy else {
             return;
         };
-        let asks = policy
-            .state
-            .take_side_asks(&self.account, executor::now_ms());
-        if asks.is_empty() {
+        let asked_at = executor::now_ms();
+        let asks = policy.state.take_side_asks(&self.account, asked_at);
+        let counts = self.landed.take_ask(asked_at);
+        if asks.is_empty() && !counts {
             return;
         }
         let answer = self.port.command(Command::Venue {
@@ -1804,7 +2022,7 @@ impl Resident {
                     "{account}: resident auto stop: positions read failed: {cause}"
                 ));
             }
-            (asks, read.ok())
+            (asks, asked_at, read.ok())
         }));
     }
 
@@ -1814,7 +2032,9 @@ impl Resident {
         };
         let mut dropped = false;
         for ask in asked {
-            if let Some(answer) = side_position(read, ask) {
+            // no such read, a failed one or a malformed answer says nothing about the side
+            if let Some(read) = read {
+                let answer = side_position(read, &ask.symbol, ask.side);
                 dropped |= policy.state.note_side_answer(&self.account, ask, answer);
             }
         }
@@ -1831,7 +2051,6 @@ impl Resident {
                 self.queued.push(*delivery);
                 true
             }
-            // the joiner has not heard the holds record or the writer yet
             // the joiner has not heard the writer either: it is answered now, even mid-send, since
             // the box counts a standing-down joiner as no writer from its hold on (TEAL-838)
             Input::Joined => {
@@ -1956,7 +2175,7 @@ impl Resident {
                         }
                         found
                             .taken
-                            .extend(taken.into_iter().map(|id| (id, symbol.clone(), side)));
+                            .extend(taken.into_iter().map(|id| (id, symbol.clone(), side, at)));
                     }
                     self.whole_orders.insert(key, found);
                 }
@@ -1971,8 +2190,9 @@ impl Resident {
                             }
                         }
                         WholeOrdersAnswer::NoEffect => {
-                            for (id, symbol, side) in &found.taken {
-                                state.remember_own_auto_stop_on(id, account, symbol, *side, at);
+                            for (id, symbol, side, taken_at) in &found.taken {
+                                let scope = (symbol.as_str(), *side);
+                                state.reown_after_refused_take(id, account, scope, *taken_at, at);
                             }
                         }
                         WholeOrdersAnswer::Unknown => {}
@@ -1990,15 +2210,23 @@ impl Resident {
         !queued.is_empty()
     }
 
-    /// Rows wake the maintainer; tickers only once they first price a held symbol, and the
-    /// balance only while the last round had no reading of it.
+    /// Rows wake the maintainer, and so do lists up to date again; tickers only once they first
+    /// price a held symbol, and the balance only while the last round had no reading of it.
     fn wakes(&self, change: &Change) -> bool {
         if change.orders
             || change.positions
             || change.resync
             || (change.orders_read
                 && (self.maintainer.has_blofin_stop_slot_hold()
-                    || self.maintainer.awaits_orders_read()))
+                    || self.maintainer.awaits_orders_read()
+                    || !self.lost_stops().is_empty()))
+        {
+            return true;
+        }
+        // a list coming back up to date may change no row
+        if (self.awaits_lists && store_lists_current(&self.port.store()))
+            || (self.awaits_positions && store_positions_current(&self.port.store()))
+            || (self.waiting_for_orders.is_some() && self.coverage.covers(&self.port.store()))
         {
             return true;
         }
@@ -2023,15 +2251,30 @@ impl Resident {
     /// Advertises the writer and, while it is the resident, maintains when `woken` or when it has
     /// just become the writer.
     async fn round(&mut self, woken: bool) {
+        // also when not the writer: a side can be proven flat with no row changed (TEAL-1099)
+        self.awaits_lists = !store_lists_current(&self.port.store());
+        self.awaits_positions = !store_positions_current(&self.port.store());
+        if self.waiting_for_orders.is_some() && self.coverage.covers(&self.port.store()) {
+            self.orders_current();
+        }
+        // an idle look logs a throttled wait once its minute is over, as a planning round would
+        if self
+            .waiting_for_orders
+            .as_ref()
+            .is_some_and(|wait| !wait.logged)
+        {
+            self.wait_for_orders();
+        }
         let mut settled = Settled::default();
+        let mut order_view_confirmed = true;
         if let Some(mut policy) = self.policy.take() {
-            settled = settle_shown(
-                &self.unresolved,
-                &self.port.store(),
-                &self.account,
-                &mut policy.state,
-                &mut self.failed,
-            );
+            match self.settle_confirmed(&mut policy.state).await {
+                Some(shown) => settled = shown,
+                None => order_view_confirmed = false,
+            }
+            // a list may have gone out of date while the native account was asked
+            self.awaits_lists |= !store_lists_current(&self.port.store());
+            self.awaits_positions |= !store_positions_current(&self.port.store());
             // also when not the writer: a predecessor not yet disposed may end a shared hold
             self.take_on_confirmed(&mut policy.state);
             self.note_whole_orders(&mut policy.state);
@@ -2042,6 +2285,8 @@ impl Resident {
         let held = self.held().keys().cloned().collect::<BTreeSet<_>>();
         self.warned.retain(|key| held.contains(key));
         self.rearm_flat_sides();
+        self.tell_order_pause();
+        self.tell_resumed();
         self.publish_holds();
         if woken {
             self.note_shared_stops();
@@ -2064,7 +2309,13 @@ impl Resident {
         if writer == Writer::Resident && std::mem::take(&mut self.client_may_write) {
             self.settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
         }
-        if writer != Writer::Resident || !(woken || became || settled.group_filled) {
+        if writer == Writer::Resident {
+            self.ask_for_lost_stops();
+        }
+        if !order_view_confirmed
+            || writer != Writer::Resident
+            || !(woken || became || settled.group_filled)
+        {
             return;
         }
         if executor::now_ms() < self.settle_until {
@@ -2086,6 +2337,7 @@ impl Resident {
         self.round_revision = policy.revision;
         self.maintain(&mut policy).await;
         self.keep_confirmed(&policy.state);
+        self.publish_holds();
         // a client took over mid-round: a pass that finished after it opened no window of ours
         if self.writer_now() != Writer::Resident {
             self.check_unprotected(true);
@@ -2094,6 +2346,46 @@ impl Resident {
         policy.state.take_owned_changes();
         policy.state.take_ownership_reads();
         self.policy = Some(policy);
+    }
+
+    /// The symbols whose stop was lost (`Unresolved::lost`), with when each may be looked for.
+    fn lost_stops(&self) -> Vec<(String, f64)> {
+        let venue = self.port.store().venue.clone();
+        self.held()
+            .values()
+            .filter(|held| held.lost(&venue))
+            .map(|held| (held.symbol.clone(), held.answer_bound()))
+            .collect()
+    }
+
+    /// Asks the venue for the orders `lost_gone` waits on: no engine lists them again by itself.
+    fn ask_for_lost_stops(&mut self) {
+        let lost = self.lost_stops();
+        let Some(first) = lost.iter().map(|(_, at)| *at).reduce(f64::min) else {
+            return;
+        };
+        let now = executor::now_ms();
+        let due = first.max(self.lost_asked_at + LOST_REASK_MS);
+        if now < due {
+            self.rechecks.insert(LOST_RECHECK.to_owned(), due);
+            return;
+        }
+        self.lost_asked_at = now;
+        let mut symbols: Vec<String> = lost
+            .into_iter()
+            .filter(|(_, at)| *at <= now)
+            .map(|(symbol, _)| symbol)
+            .collect();
+        symbols.dedup();
+        // queued as it is made; what it proves shows in the store, and a failed one is asked again
+        drop(self.port.command(Command::Venue {
+            command: self.port.next_command_id(),
+            action: VenueAction::RefreshOrders {
+                symbols: Some(symbols),
+            },
+        }));
+        self.rechecks
+            .insert(LOST_RECHECK.to_owned(), now + LOST_REASK_MS);
     }
 
     /// Holds `key`'s side. With no id or tag to correlate, the side stays the client's, so it is
@@ -2109,7 +2401,7 @@ impl Resident {
     }
 
     /// TEAL-871: an account rebuilt on this box keeps its predecessor's confirmed stops, each once
-    /// and at the time it was confirmed, so a trader's later disown still wins (review A1). A
+    /// and at the time it was confirmed; a trader's disown of one wins whenever it comes (TEAL-931). A
     /// predecessor not yet disposed can confirm one after this resident's first delivery.
     fn take_on_confirmed(&mut self, state: &mut AutoStopState) {
         let confirmed = self.held().confirmed();
@@ -2125,25 +2417,35 @@ impl Resident {
             let fresh = !scoped.contains(&key);
             if self.taken_on.insert(key) && fresh {
                 let scope = (stop.symbol.as_str(), stop.side);
-                state.remember_restored_auto_stop(&stop.id, &self.account, scope, stop.at, stop.at);
+                state.reconcile_held_auto_stop(&stop.id, &self.account, scope, stop.at);
             }
         }
     }
 
     /// Keeps the resident's confirmed stops beside the holds, for a rebuilt account's resident on
     /// this box (TEAL-871): those an authoritative orders read still lists, or all while none is.
+    /// The trader's own later word drops one, so it is not named to a client either (TEAL-656).
     fn keep_confirmed(&self, state: &AutoStopState) {
         use engine::OrderStatus::{Canceled, Closed};
+        let taken: Vec<ScopedStop> = self
+            .held()
+            .confirmed()
+            .into_iter()
+            .filter(|stop| state.trader_took(&self.account, &stop.id, stop.at))
+            .collect();
+        for stop in taken {
+            self.held()
+                .forget_confirmed(&stop.id, &stop.symbol, stop.side);
+        }
         let store = self.port.store();
-        let listed: Option<BTreeSet<&str>> =
-            store.loaded.is_some_and(|loaded| loaded.orders).then(|| {
-                store
-                    .orders
-                    .iter()
-                    .filter(|order| !matches!(order.status, Closed | Canceled))
-                    .map(|order| order.id.as_str())
-                    .collect()
-            });
+        let listed: Option<BTreeSet<&str>> = self.coverage.covers(&store).then(|| {
+            store
+                .orders
+                .iter()
+                .filter(|order| !matches!(order.status, Closed | Canceled))
+                .map(|order| order.id.as_str())
+                .collect()
+        });
         self.held().keep_confirmed(
             state.scoped_own_stops(&self.account),
             listed.as_ref(),
@@ -2151,10 +2453,10 @@ impl Resident {
         );
     }
 
-    /// Sends live holders the holds record when it changed since they last heard it, for the
-    /// client to save into the ownership record (`auto-stop-owned`, TEAL-875). It is the only way
-    /// a hold outlives this box: a resident built after a restart restores it from the record
-    /// the client delivers.
+    /// Sends live holders the holds and the resident's confirmed stops' ids (TEAL-656) when either
+    /// changed since they last heard them, for the client to save into the ownership record
+    /// (`auto-stop-owned`, TEAL-875). It is the only way either outlives this box: a resident built
+    /// after a restart restores them from the record the client delivers.
     fn publish_holds(&mut self) {
         if !(self.held_live)().live {
             return;
@@ -2181,7 +2483,7 @@ impl Resident {
     fn placement_unsettled(&self, symbol: &str, side: engine::OrderSide) -> bool {
         use engine::OrderStatus::{Canceling, Creating, Updating};
         let store = self.port.store();
-        !store.loaded.is_some_and(|loaded| loaded.orders)
+        !self.coverage.covers(&store)
             || store.orders.iter().any(|order| {
                 order.side == side
                     && matches!(order.status, Creating | Updating | Canceling)
@@ -2196,6 +2498,20 @@ impl Resident {
     }
 
     /// A fill of a held placement's order settles it too: it may fill before it ever rests.
+    /// True when what the positions are proven to hold changed: the next stop may differ on the same rows.
+    fn note_landed(&mut self, change: &Change) -> bool {
+        if change.resync {
+            self.landed.missed_fills();
+        }
+        let moved = change.orders || change.positions || change.orders_read || change.resync;
+        let loaded = self.port.store().loaded.unwrap_or_default();
+        let dated = loaded.positions_stale != self.landed.out_of_date();
+        (moved || dated || !change.fills.is_empty())
+            && self
+                .landed
+                .observe(&self.port.store(), &change.fills, executor::now_ms())
+    }
+
     fn settle_filled(&self, fills: &[Fill]) {
         let mut held = self.held();
         if held.is_empty() || fills.is_empty() {
@@ -2245,7 +2561,7 @@ impl Resident {
             positions_requested_at: store.positions_requested_at,
             positions_undated: store.positions_undated,
             private_live: false,
-            orders_loaded: loaded.orders,
+            orders_loaded: self.coverage.covers(&store),
             orders_stale: loaded.orders_stale,
             positions_stale: loaded.positions_stale,
             account_orders_read_at: store.account_orders_read_at,
@@ -2254,13 +2570,22 @@ impl Resident {
             amount_limits: AmountLimits::default(),
             live_book: None,
             remaining_native: &remaining,
+            count_may_be_low: false,
         };
         self.maintainer
             .note_shared_stops(&self.owner, &self.account, &view, now);
     }
 
     fn snapshot(&self, policy: &Policy, symbol: Option<&str>, at: f64) -> Snapshot {
-        Snapshot::read(&self.port.store(), &self.account, policy, symbol, at)
+        Snapshot::read(
+            &self.port.store(),
+            &self.account,
+            policy,
+            symbol,
+            &self.landed,
+            at,
+            self.coverage,
+        )
     }
 
     /// TS scheduleAutoStopMaintenance's round: every side of every live symbol plans, then
@@ -2278,6 +2603,11 @@ impl Resident {
         };
         let all = self.snapshot(policy, None, now);
         self.note_balance(policy);
+        if self.coverage == OrderCoverage::Current && !all.orders_loaded {
+            self.wait_for_orders();
+            return;
+        }
+        self.orders_current();
         let symbols = self.maintainer.begin_account_round(
             &mut policy.state,
             &self.account,
@@ -2288,6 +2618,7 @@ impl Resident {
             all.positions_complete,
             all.orders_loaded,
             all.orders_stale,
+            all.positions_stale,
             // the resident's book is the store alone, so it holds no send on its way (DESIGN)
             &|_, _| false,
             now,
@@ -2330,6 +2661,9 @@ impl Resident {
                 step = self.step(policy, &symbol, &mut pass, |pass, ctx| {
                     pass.resolve(ctx, result)
                 });
+                if self.waiting_for_orders.is_some() {
+                    return;
+                }
             }
         }
         // a trade this round froze is seen now, not when its next row changes (TEAL-1071)
@@ -2372,7 +2706,7 @@ impl Resident {
         // an account update still on its way, not an adapter's fault: the journal alone
         for currency in self.balances.missing.difference(&before.missing) {
             crate::state::Log::warn(&format!(
-                "{}: resident auto stop: no {currency} balance to price from, its markets wait",
+                "{}: resident auto stop: no {currency} balance to price from yet",
                 self.account
             ));
         }
@@ -2434,6 +2768,9 @@ impl Resident {
             self.rechecks.insert(REPLAN_RECHECK.to_owned(), now);
         }
         let snapshot = self.snapshot(policy, Some(symbol), now);
+        if self.coverage == OrderCoverage::Current && !snapshot.orders_loaded {
+            self.wait_for_orders();
+        }
         let private_live = (self.private_live)();
         let remaining = |order: &Order| snapshot.native.get(&order.id).copied();
         self.settle_reads();
@@ -2472,6 +2809,7 @@ impl Resident {
             amount_limits: snapshot.amount_limits,
             live_book: snapshot.book.as_ref(),
             remaining_native: &remaining,
+            count_may_be_low: self.landed.count_may_be_low(symbol, pass.side()),
         };
         let mut ctx = PassContext {
             pricing: &CorePricing,
@@ -2758,6 +3096,169 @@ impl Resident {
         waited
     }
 
+    /// Settles the holds the store shows, but only once the native account confirms the order
+    /// view they were read from (TEAL-935): a gap during the read spoils it, and the round waits
+    /// for the next covering frame. `None` when unconfirmed; otherwise what the read settled.
+    async fn settle_confirmed(&mut self, state: &mut AutoStopState) -> Option<Settled> {
+        let now = executor::now_ms();
+        if let Some(check) = &self.check_order_view {
+            let needs = !self.held().is_empty() && self.coverage.covers(&self.port.store());
+            if needs && !check().await {
+                self.wait_for_orders();
+                return None;
+            }
+        }
+        Some(settle_shown(
+            &self.unresolved,
+            &self.port.store(),
+            &self.account,
+            state,
+            now,
+            self.coverage,
+            &mut self.failed,
+        ))
+    }
+
+    /// Starts a wait for a current order list, logging it at most once a minute: a wait begun
+    /// within a minute of a logged one is logged once that minute is over, if it still lasts.
+    fn wait_for_orders(&mut self) {
+        let now = executor::now_ms();
+        let due = now - self.order_wait_logged_at >= ORDER_WAIT_LOG_EVERY_MS;
+        let since = match &self.waiting_for_orders {
+            Some(wait) if wait.logged || !due => return,
+            Some(wait) => wait.since,
+            None => now,
+        };
+        if due {
+            self.order_wait_logged_at = now;
+            crate::state::Log::info(&format!(
+                "{}: resident auto stop waiting for a current order list",
+                self.account
+            ));
+        }
+        self.waiting_for_orders = Some(OrderWait { since, logged: due });
+    }
+
+    /// Ends a wait for a current order list; a logged wait logs how long it lasted.
+    fn orders_current(&mut self) {
+        if let Some(wait) = self.waiting_for_orders.take().filter(|wait| wait.logged) {
+            crate::state::Log::info(&format!(
+                "{}: resident auto stop order list current again after {} ms",
+                self.account,
+                (executor::now_ms() - wait.since).max(0.0).round()
+            ));
+        }
+    }
+
+    /// Tells the all-clear (`risk.autoStop.resumed`) once for each side the held record marks
+    /// paused, as soon as this resident writes on a current list: a successor's too, whose
+    /// predecessor told the pause (TEAL-935 review B). A side Auto SL no longer maintains (excluded
+    /// since) ends its pause with no notice, since its stop is not being updated.
+    fn tell_resumed(&mut self) {
+        if self.waiting_for_orders.is_some()
+            || self.writer_now() != Writer::Resident
+            || !self.coverage.covers(&self.port.store())
+        {
+            return;
+        }
+        let paused = self.held().take_paused(executor::now_ms());
+        for (symbol, stop) in paused {
+            let excluded = self.policy.as_ref().is_none_or(|policy| {
+                policy
+                    .state
+                    .is_auto_stop_excluded(&self.account, &symbol, guarded(stop))
+            });
+            if excluded {
+                self.log_pause_ended(&symbol, stop, "its side is excluded from Auto SL");
+                continue;
+            }
+            crate::state::Log::info(&format!(
+                "{}: resident auto stop resumed on {symbol} {}",
+                self.account,
+                side_name(guarded(stop))
+            ));
+            (self.risk)(AccountBody::RiskAutoStopResumed {
+                t0: RiskAutoStopResumedT0 {
+                    symbol,
+                    side: position_side(stop),
+                },
+            });
+        }
+    }
+
+    /// Ends every told pause with no notice: Auto SL is off, so no stop is being updated and the
+    /// all-clear would be untrue (TEAL-935 review B). The client turned it off itself.
+    fn end_pauses_silently(&mut self, why: &str) {
+        let paused = self.held().take_paused(executor::now_ms());
+        for (symbol, stop) in paused {
+            self.log_pause_ended(&symbol, stop, why);
+        }
+    }
+
+    fn log_pause_ended(&self, symbol: &str, stop: engine::OrderSide, why: &str) {
+        crate::state::Log::info(&format!(
+            "{}: resident auto stop pause on {symbol} {} ended without a notice: {why}",
+            self.account,
+            side_name(guarded(stop))
+        ));
+    }
+
+    /// A wait for a current order list past `ORDER_WAIT_NOTICE_MS` tells the trader, once per
+    /// maintained side, that Auto SL is not updating its stop because the venue's open orders
+    /// can't be confirmed (`risk.autoStop.paused`, TEAL-935). Only while the resident writes.
+    fn tell_order_pause(&mut self) {
+        let Some(wait) = &self.waiting_for_orders else {
+            return;
+        };
+        if executor::now_ms() - wait.since < ORDER_WAIT_NOTICE_MS
+            || self.writer_now() != Writer::Resident
+        {
+            return;
+        }
+        let Some(policy) = &self.policy else {
+            return;
+        };
+        let sides: Vec<(String, bool)> = self
+            .port
+            .store()
+            .positions
+            .iter()
+            .filter(|position| position.contracts != 0.0)
+            .map(|position| position_of(position, None))
+            .filter(|position| {
+                !policy
+                    .state
+                    .is_auto_stop_excluded(&self.account, &position.symbol, position.side)
+            })
+            .map(|position| (position.symbol, position.side == PositionSide::Long))
+            .collect();
+        let told = self.held().paused();
+        let now = executor::now_ms();
+        for (symbol, long) in sides {
+            let stop = if long {
+                engine::OrderSide::Sell
+            } else {
+                engine::OrderSide::Buy
+            };
+            if told.contains(&(symbol.clone(), stop)) {
+                continue;
+            }
+            self.held().set_paused(&symbol, stop, true, now);
+            crate::state::Log::warn(&format!(
+                "{}: resident auto stop paused on {symbol} {}: order list not current",
+                self.account,
+                if long { "long" } else { "short" }
+            ));
+            (self.risk)(AccountBody::RiskAutoStopPaused {
+                t0: RiskAutoStopPausedT0 {
+                    symbol,
+                    side: event_side(long),
+                    reason: AUTO_STOP_ORDERS_UNCONFIRMED.into(),
+                },
+            });
+        }
+    }
+
     async fn send(&mut self, state: &mut AutoStopState, action: Action) -> SendResult {
         match &action {
             Action::Pause { delay_ms } => {
@@ -2783,6 +3284,10 @@ impl Resident {
             || (self.gate.delivered)() > self.round_revision
             || self.writer_now() != Writer::Resident
         {
+            return SendResult::AccountChanged;
+        }
+        if self.coverage == OrderCoverage::Current && !self.coverage.covers(&self.port.store()) {
+            self.wait_for_orders();
             return SendResult::AccountChanged;
         }
         // told `client` during this round (a joiner taken just now, a settled write): the next
@@ -2812,13 +3317,11 @@ impl Resident {
             Action::PlaceStop { symbol, side, .. } => vec![side_key(symbol, engine_side(*side))],
             Action::Pause { .. } | Action::ReadOrders { .. } => Vec::new(),
         };
-        let settled = settle_shown(
-            &self.unresolved,
-            &self.port.store(),
-            &self.account,
-            state,
-            &mut self.failed,
-        );
+        let Some(settled) = self.settle_confirmed(state).await else {
+            return SendResult::AccountChanged;
+        };
+        // the release this may publish names the stop it was for (TEAL-656)
+        self.keep_confirmed(state);
         self.tell_missed(state, settled.missed);
         // #4464 review H, I: a hold that ended since the round planned, here or in another resident
         // sharing the holds, may have shown a stop this write was planned without
@@ -3077,7 +3580,7 @@ impl Resident {
                 // its provisional holds stay
                 None => report_unresolved(&self.owner, &venue, CHANGE_UNRESOLVED),
             }
-            self.after_write();
+            self.after_write(state);
             return SendResult::Failed {
                 message: "no answer; the write may still complete".into(),
                 may_have_taken_effect: true,
@@ -3104,6 +3607,13 @@ impl Resident {
             Ok(reply) => {
                 replaced = serde_json::from_str::<Vec<String>>(&reply).unwrap_or_default();
                 SendResult::Done { ids: Vec::new() }
+            }
+            Err(error)
+                if error.outcome == Some(Outcome::NotSent)
+                    && error.message == safe_cex_native::RESIDENT_ORDER_VIEW_CHANGED =>
+            {
+                self.wait_for_orders();
+                SendResult::AccountChanged
             }
             Err(error) => {
                 placed_ids = error.partial.as_ref().map(|partial| {
@@ -3203,7 +3713,7 @@ impl Resident {
                 held.release_for(key, *token, now);
             }
         }
-        self.after_write();
+        self.after_write(state);
         if fenced {
             // `after_write` started the settle if a maintaining client was held since
             let (key, at) = if executor::now_ms() < self.settle_until {
@@ -3370,13 +3880,14 @@ impl Resident {
             return;
         }
         let store = self.port.store();
+        let coverage = self.coverage;
         self.failed.retain(|(symbol, long), _| {
             let side = if *long {
                 PositionSide::Long
             } else {
                 PositionSide::Short
             };
-            !proven_flat(&store, symbol, side)
+            !proven_flat(&store, symbol, side, coverage)
         });
     }
 
@@ -3407,8 +3918,9 @@ impl Resident {
     /// recorded and published, so the record naming the resident's stop reaches a page before
     /// `client` does (a page reads it only once TEAL-918 lands).
     /// A client that maintained and came and went during the write starts the settle.
-    fn after_write(&mut self) {
+    fn after_write(&mut self, state: &AutoStopState) {
         self.note_maintainers();
+        self.keep_confirmed(state);
         self.publish_holds();
         let writer = self.writer_now();
         if writer == Writer::Resident && std::mem::take(&mut self.client_may_write) {
