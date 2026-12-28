@@ -2252,29 +2252,6 @@ impl Store {
         }
     }
 
-    /// The shared provider saw these prices again: move each on by what its own clock says
-    /// passed, never past now. That clock's offset from this host's is unknown.
-    pub(crate) fn advance_references(
-        &mut self,
-        symbol: &str,
-        before: [Option<f64>; 3],
-        after: [Option<f64>; 3],
-    ) {
-        if let Some(index) = self.ticker_index(symbol)
-            && let Some(seen) = self.ticker_seen_at.get_mut(index as usize)
-        {
-            for (slot, seen) in seen.iter_mut().enumerate() {
-                if let (Some(before), Some(after)) = (before[slot], after[slot]) {
-                    let at = (*seen + after - before).min(self.clock);
-                    if at > *seen {
-                        *seen = at;
-                        self.ticker_untold[index as usize] |= 1 << slot;
-                    }
-                }
-            }
-        }
-    }
-
     /// Drain change tracking for one frame.
     pub fn take_pending(&mut self) -> Pending {
         let mut changes = std::mem::take(&mut self.changes);

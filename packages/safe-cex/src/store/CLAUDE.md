@@ -213,7 +213,7 @@ TICKER_REFERENCES (section 39) is for a frame-fed engine only, so FrameStore ski
 That engine dates a price by the change it receives, and refuses to edit a stop against a
 price older than five seconds. The section tells it, at most once a second and only for
 symbols with an order or a position, that the venue sent the same price again and how long
-ago. It rides ordinary frames; a stopped stream sends none, so its price still turns stale.
+ago. A shared price feed is not the venue: its repeats never count. It rides ordinary frames; a stopped stream sends none, so its price still turns stale.
 
 Balance frames merge published fields while retaining omitted coins,
 currencies and info. Explicit empty maps replace them; native balance.info null

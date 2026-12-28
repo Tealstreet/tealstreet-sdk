@@ -6700,7 +6700,6 @@ impl<V: Venue> Engine<V> {
             self.store.set_public_message_stats(stats, now);
         }
         let mut accepted_tickers = false;
-        let mut seen_again = Vec::new();
         for ticker in update.tickers {
             if !ticker.has_values() || self.store.market(&ticker.symbol).is_none() {
                 continue;
@@ -6708,11 +6707,7 @@ impl<V: Venue> Engine<V> {
             accepted_tickers = true;
             match self.shared_tickers.entry(ticker.symbol.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    let before = entry.get().observed_at;
-                    entry.get_mut().merge(ticker);
-                    if let (Some(before), Some(after)) = (before, entry.get().observed_at) {
-                        seen_again.push((entry.key().clone(), before, after));
-                    }
+                    entry.get_mut().merge(ticker)
                 }
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(ticker);
@@ -6722,9 +6717,6 @@ impl<V: Venue> Engine<V> {
         // Book/candle traffic must not replay quote-dependent account updates.
         // Still restore independently changed native ticker revisions.
         self.restore_shared_tickers(accepted_tickers, now);
-        for (symbol, before, after) in seen_again {
-            self.store.advance_references(&symbol, before, after);
-        }
         let mut cx = Cx {
             now,
             store: &mut self.store,
