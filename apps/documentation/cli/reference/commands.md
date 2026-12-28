@@ -967,7 +967,7 @@ the interactive CLI can maintain stops while the app is closed.
 | Command         | Does                                                                                                                                                           |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `autosl`        | Same as `autosl status`                                                                                                                                        |
-| `autosl status` | The setting, then per enabled account whether this CLI maintains it, another device does, or it is waiting for the lease, and the last stop it placed or moved |
+| `autosl status` | The setting, then per enabled account whether this CLI maintains it, another device does, or it is waiting for the lease, the last stop it placed or moved, and each position Auto SL [is waiting on](./safety.md#auto-sl), for what and since when |
 | `autosl off`    | Turn it off for every device. Stops already placed stay where they are                                                                                         |
 
 Type `autosl off` at the CLI prompt or run `tealstreet autosl off` in your

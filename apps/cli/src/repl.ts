@@ -2583,6 +2583,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   startAutoStop({
     accounts: connectedAccounts,
     warn: (text) => console.warn(text),
+    info: (text) => console.info(text),
     // simulation covers every write: Auto SL places, moves and cancels nothing while it is on
     simulating: () => preprocessStore.getSimulation(),
     // the spike rules (TEAL-1316) run for as long as Auto SL's gateway socket does, and end before it
