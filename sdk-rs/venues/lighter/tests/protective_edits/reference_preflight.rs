@@ -279,10 +279,76 @@ fn the_second_price_read_waits_a_second() {
 }
 
 #[test]
+fn no_price_read_starts_more_than_four_seconds_after_the_first() {
+    // The third read has to wait a second after the second one went out.
+    for (first_fails, second_fails, third) in
+        [(3_500., 3_600., None), (3_000., 3_100., Some(4_000.))]
+    {
+        let (mut e, _) = page(false, false);
+        edit(&mut e, NOW, false);
+        let r = read(&mut e, NOW);
+        reply_at(&mut e, NOW + first_fails, &r, 503, "busy");
+        let r = read(&mut e, NOW + first_fails);
+        reply_at(&mut e, NOW + second_fails, &r, 503, "busy");
+        match third {
+            None => refused(&mut e, NOW + second_fails),
+            Some(at) => match claim(&mut e, NOW + second_fails) {
+                safe_cex_engine::request_context::Claim::WaitUntil(until) => {
+                    assert_eq!(until, NOW + at);
+                }
+                claim => panic!("sent at once: {claim:?}"),
+            },
+        }
+    }
+}
+
+#[test]
+fn the_four_seconds_count_from_when_the_first_read_could_go_out() {
+    let (mut e, _) = page(false, false);
+    edit(&mut e, NOW, false);
+    let r = read(&mut e, NOW);
+    reply(&mut e, &r, 429, "");
+    refused(&mut e, NOW);
+    // The next edit's first read is held until a second after that one.
+    e.handle(
+        NOW + 100.,
+        Event::Command(Command::AmendOrder {
+            command: 9,
+            id: "42".into(),
+            price: Some(85.),
+            amount: Some(1.),
+        }),
+    );
+    let r = read(&mut e, NOW + 1_000.);
+    reply_at(&mut e, NOW + 4_500., &r, 503, "busy");
+    let r = read(&mut e, NOW + 4_500.);
+    reply_at(&mut e, NOW + 4_600., &r, 503, "busy");
+    let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 4_600.);
+    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{out:?}");
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 9, .. }))),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn a_rate_limited_or_slow_price_read_is_not_repeated() {
     for (at, status, body, said) in [
         (NOW, 429, "", "the price read was refused, HTTP 429"),
+        (
+            NOW,
+            429,
+            "<html>slow down</html>",
+            "the price read was refused, HTTP 429",
+        ),
         (NOW, 405, "", "the price read was refused, HTTP 405"),
+        (
+            NOW,
+            200,
+            r#"{"code":23100,"message":"slow down"}"#,
+            "the price read was refused, HTTP 200",
+        ),
         (
             NOW,
             200,
@@ -304,7 +370,10 @@ fn a_rate_limited_or_slow_price_read_is_not_repeated() {
         assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{out:?}");
         let (logged, refusal) = price_read_log(&out);
         assert_eq!(logged.len(), 1, "{logged:?}");
-        assert!(logged[0].contains(said), "{logged:?}");
+        assert!(
+            logged[0].contains(said) && !logged[0].contains("slow down"),
+            "{logged:?}"
+        );
         assert_eq!(
             refusal.as_deref(),
             Some(

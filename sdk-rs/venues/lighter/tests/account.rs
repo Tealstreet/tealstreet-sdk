@@ -210,6 +210,19 @@ fn failed_account_reads_preserve_balance_positions_and_settings() {
 fn a_failed_snapshot_logs_its_status_and_reason() {
     for (status, body, reason, code) in [
         (429, "", "rate limited", None),
+        (429, "<html>a proxy page</html>", "rate limited", None),
+        (
+            200,
+            r#"{"code":23000,"message":"a venue text"}"#,
+            "rate limited",
+            Some("23000"),
+        ),
+        (
+            200,
+            r#"{"code":23100,"message":"a venue text"}"#,
+            "rate limited",
+            Some("23100"),
+        ),
         (405, "", "rate limited", None),
         (503, "a proxy page", "HTTP error", None),
         (

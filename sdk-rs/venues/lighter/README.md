@@ -27,8 +27,8 @@ those staged unknown indexes from its placed ids.
 Protective edits use a genuine MARK receipt no older than five seconds. Missing
 or stale proof triggers one unsigned target-market orderBookDetails read under
 the initiating owner, each bounded to 20 seconds. Nothing has been sent yet, so a failed
-read is made up to three times, at least a second apart, and never starts again more
-than four seconds after the first; a rate-limited one is not repeated. Each failure
+read is made up to three times, at least a second apart, and none starts more than
+four seconds after the first, that second of spacing included; a rate-limited one is not repeated. Each failure
 logs its reason and HTTP status, and so does a failed account or order snapshot.
 Neither logs the answer's text. Only an accepted target
 market MARK row grants proof; Last, Index, frame arrival and delayed envelope

@@ -1,5 +1,6 @@
 //! One genuine public MARK receipt before admitting a protective mutation.
 use super::*;
+use crate::account::rate_limited;
 use crate::wire::Stats;
 use safe_cex_engine::request_context::{Pacing, RetryEvidence};
 use safe_cex_engine::{Level, Store, json::ArrayAt, log::code};
@@ -19,10 +20,11 @@ const RETRY_WINDOW_MS: f64 = 4_000.0;
 const REFUSED: &str = "the price read was refused";
 const NO_PRICE: &str = "no mark price in the answer";
 
-fn reply_code(response: &Response<'_>) -> Option<u64> {
+fn reply_code(response: &Response<'_>) -> Option<u32> {
     serde_json::from_str::<Reply>(response.body)
         .ok()
         .and_then(|r| r.code.as_ref().and_then(Number::integer))
+        .and_then(|code| code.try_into().ok())
 }
 
 pub struct ReferenceRead {
@@ -40,14 +42,10 @@ pub struct ReferenceRead {
 struct Failure {
     status: Option<u16>,
     /// Lighter's own refusal number.
-    code: Option<u64>,
+    code: Option<u32>,
     reason: String,
 }
 impl Failure {
-    /// The account polls pause on this too: another read would only add to it.
-    fn rate_limited(&self) -> bool {
-        matches!(self.status, Some(405 | 429)) || matches!(self.code, Some(23000 | 23100))
-    }
     fn text(&self) -> String {
         match self.status {
             Some(status) => format!("{}, HTTP {status}", self.reason),
@@ -145,12 +143,20 @@ impl Lighter {
             store_mark: None,
             invalid: false,
             attempt: 1,
-            started_at: cx.now,
+            started_at: self.price_read_start(cx.now),
         };
         self.reference_send(cx, read);
     }
 
+    /// The earliest a price read asked for now can go out.
+    fn price_read_start(&self, now: f64) -> f64 {
+        self.trading
+            .price_read_at
+            .map_or(now, |last| now.max(last + PACING.minimum_gap_ms))
+    }
+
     fn reference_send(&mut self, cx: &mut Cx<'_, Pending>, read: ReferenceRead) {
+        self.trading.price_read_at = Some(self.price_read_start(cx.now));
         self.trading.inflight = true;
         match cx.request_managed(
             read.context.clone(),
@@ -235,7 +241,7 @@ impl Lighter {
             fields.push(("status", status.into()));
         }
         if let Some(code) = failure.code {
-            fields.push(("venue_code", (code as f64).into()));
+            fields.push(("venue_code", code.into()));
         }
         cx.event(
             Level::Warn,
@@ -243,8 +249,11 @@ impl Lighter {
             format!("Lighter mark price read failed: {}", failure.text()),
             fields,
         );
-        if !failure.rate_limited()
-            && cx.now - read.started_at <= RETRY_WINDOW_MS
+        // Another read would only add to a rate limit.
+        if !failure
+            .status
+            .is_some_and(|status| rate_limited(status, failure.code))
+            && self.price_read_start(cx.now) - read.started_at <= RETRY_WINDOW_MS
             && let Ok(context) = cx.preflight_retry_context(
                 &read.preflight,
                 &read.context,

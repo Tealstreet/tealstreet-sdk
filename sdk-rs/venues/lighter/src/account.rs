@@ -3153,6 +3153,11 @@ impl Lighter {
     }
 }
 
+/// Lighter's edge sends 405 or 429, usually as a page; its API sends its own codes.
+pub(crate) fn rate_limited(status: u16, venue_code: Option<u32>) -> bool {
+    matches!(status, 405 | 429) || matches!(venue_code, Some(23000 | 23100))
+}
+
 /// Lighter answered a snapshot read with nothing usable: say its HTTP status and why.
 fn snapshot_discarded(
     cx: &mut Cx<'_, Pending>,
@@ -3163,7 +3168,7 @@ fn snapshot_discarded(
     kept: &'static str,
 ) {
     let reason = match status {
-        405 | 429 => "rate limited",
+        _ if rate_limited(status, venue_code) => "rate limited",
         200..300 if ok => "unreadable rows",
         200..300 => "refused in the answer",
         _ => "HTTP error",

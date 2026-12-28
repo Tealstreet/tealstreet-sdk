@@ -59,6 +59,8 @@ pub struct Trading {
     uncertain_settings: HashMap<String, u64>,
     proof_timer: Option<TimerId>,
     proof_token: u64,
+    /// When the last price read could start: the next waits `PACING` after it.
+    price_read_at: Option<f64>,
 }
 struct PositionWait {
     command: CommandId,
