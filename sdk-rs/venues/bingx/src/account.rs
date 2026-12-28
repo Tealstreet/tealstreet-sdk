@@ -415,10 +415,14 @@ pub(crate) fn key_refusal(response: &Response<'_>) -> Option<safe_cex_engine::Ve
     crate::trading::KEY_REFUSALS
         .contains(&evidence.code)
         .then(|| {
-            safe_cex_engine::VenueError::new(format!("BingX refused the API key: {}", evidence.msg))
-                .kind(safe_cex_engine::ErrorKind::AuthInvalid)
-                .venue_code(evidence.code.to_string())
-                .venue_message(evidence.msg.to_string())
+            let reason = safe_cex_engine::diagnostic::venue_reason(&evidence.msg);
+            safe_cex_engine::VenueError::new(format!(
+                "BingX refused the API key{}",
+                safe_cex_engine::diagnostic::bracketed(&reason)
+            ))
+            .kind(safe_cex_engine::ErrorKind::AuthInvalid)
+            .venue_code(evidence.code.to_string())
+            .venue_message(reason)
         })
 }
 /// A typed cause for a failing read: a refused key, or a rate limit.
@@ -2817,6 +2821,26 @@ mod sign_failure_owners {
 mod tests {
     use super::*;
     use safe_cex_engine::{Action, Command, Event, Venue, book::Book, wire};
+
+    #[test]
+    fn a_key_refusal_shows_the_cleaned_reason() {
+        let error = key_refusal(&Response {
+            status: 200,
+            headers: "",
+            body: r#"{"code":100001,"msg":"sign error\nfor https://example.test/x?made=up"}"#,
+        })
+        .unwrap();
+        let said = "sign error for https://example.test/x?[redacted]";
+        assert_eq!(error.message, format!("BingX refused the API key ({said})"));
+        assert_eq!(error.venue_message.as_deref(), Some(said));
+        let silent = key_refusal(&Response {
+            status: 200,
+            headers: "",
+            body: r#"{"code":100001,"msg":""}"#,
+        })
+        .unwrap();
+        assert_eq!(silent.message, "BingX refused the API key");
+    }
 
     #[derive(Default)]
     struct PlacementVenue {

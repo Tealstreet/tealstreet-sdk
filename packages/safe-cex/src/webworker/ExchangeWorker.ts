@@ -15,7 +15,7 @@ import { snapshotDelegatedSigningOptions } from '../exchanges/rust/delegatedSign
 import { RustEngineExchange } from '../exchanges/rust/rust.exchange';
 import { FrameStore } from '../store/frameStore';
 import { unsupportedVenueError } from '../unsupportedVenue';
-import { diagnosticConsole, diagnosticText, redactDiagnosticData } from '../utils/diagnosticRedaction';
+import { diagnosticConsole, diagnosticText } from '../utils/diagnosticRedaction';
 import { virtualClock } from '../utils/virtualClock';
 import { workerErrorProtectionTags } from '../utils/workerErrorProtectionTags';
 import { AppSettingsWorkerType } from './AppSettingsWorkerType';
@@ -32,6 +32,7 @@ import { TwapHandler } from './handlers/TwapHandler';
 import { tickerInterestOf, tickerReceiptsOf, UiStateHandler } from './handlers/UiStateHandler';
 import { UpdatePositionsHandler } from './handlers/UpdatePositionsHandler';
 import { captureTwapOwner } from './twap/TwapOwner';
+import { redactWorkerError } from './workerErrorSerialization';
 
 // The tunnel lane is per realm, so one live ExchangeWorker reports this realm's fallback.
 const liveExchangeWorkers = new Set<ExchangeWorker>();
@@ -284,7 +285,7 @@ export class ExchangeWorker {
 
     try {
       this._ctx.postMessage(
-        redactDiagnosticData({
+        redactWorkerError({
           op: 'error',
           data: [
             message,
