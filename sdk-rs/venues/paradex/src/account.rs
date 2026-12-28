@@ -1855,9 +1855,8 @@ impl Account {
                         }
                     }
                     cx.store.set_positions(snapshot);
-                    cx.store.reconcile_positions(
-                        coverage.rejected() == 0 && !held && unlisted.is_empty(),
-                    );
+                    cx.store
+                        .reconcile_positions_except(coverage.rejected() == 0 && !held, &unlisted);
                     self.update_upnl(cx);
                     if coverage.rejected() != 0 {
                         let error = VenueError::new("Paradex positions: a row could not be mapped");

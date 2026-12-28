@@ -236,6 +236,7 @@ fn an_owned_row_outside_the_catalogue_is_named_and_a_flat_one_is_not() {
             Ok(format!(r#"{{"skipped":["{market}"],"open":[]}}"#).as_str())
         );
         assert_eq!(open(&h), 0.0, "the store is flat: its rows are absent");
+        assert_eq!(h.e.store().positions_complete_except().join(","), market);
 
         let flat = row.replace("\"size\":\"2\"", "\"size\":\"0\"");
         let (mut h, _) = loaded();

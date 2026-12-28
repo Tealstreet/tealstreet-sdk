@@ -102,7 +102,17 @@ put-backs retain master's protection reporting and no-resend rules.
 | Split lots / chunks: USD-M, COIN-M definite native batch row refusal | Continue later writes | `binance.exchange.ts:1997`, `binanceinverse.exchange.ts:937` |
 | Split lots / chunks: HTTP failure, including Spot and PM serial placement | Stop | `binance.exchange.ts:2012`, `binancespot.exchange.ts:586`, `binancepm.exchange.ts:1035` |
 | Attached TP/SL: HTTP failure | Stop later children | `binance.exchange.ts:2029`, `binancepm.exchange.ts:1068` |
+| Whole-position stop or take profit placed over an open one (USD-M, COIN-M): new one definitely refused after the old one's cancel landed | Put the old one back once, with its own price, trigger source and hedge side; never after Unknown, or when the cancel found it already gone | TS cancels, then places, with no put-back; Rust only (TEAL-1346) |
 | Cancel-replace: replacement definitely refused after a proven protective cancel | Preserve master Rust's one exact original-stop put-back; no put-back after Unknown | TS cancel/place: `binance.exchange.ts:1617`, `binanceinverse.exchange.ts:808`, `binancespot.exchange.ts:459`, `binancepm.exchange.ts:834`; retained Rust: master `6890877e6`, `trading.rs:1388-1438` |
+
+Binance allows one closePosition stop and one closePosition take profit per direction
+and answers a second one with -4130, keeping the first; it never replaces. So on USD-M
+and COIN-M **we** cancel the old one, right before its own replacement, never earlier in
+the command. A price that would fire at once is refused before that cancel. -4130 is
+checked before -2021, so sending the new one first can't test it. PM never cancels: the
+refusal names the stop still open. -4509 (no open position) and -4130 end the put-back
+only when the old stop gets them too. The put-back has no journal row; the refused
+stop's row carries the final words.
 
 Placement failures include the reporting-only `WritePlan` journal. Its indexes
 follow prepared step order, with one row per native batch element; a conflicting
