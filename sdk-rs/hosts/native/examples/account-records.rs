@@ -186,6 +186,12 @@ fn positions() -> Vec<Position> {
             position_mode: Some(PositionMode::Hedged),
             ..position("BTCUSD", PositionSide::Short)
         },
+        // Some exchanges report neither.
+        Position {
+            margin_type: None,
+            position_mode: None,
+            ..position("BTCUSDT", PositionSide::Short)
+        },
     ]
 }
 

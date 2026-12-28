@@ -157,7 +157,7 @@ test('the released app’s reader checks current server records, with the SDK de
   const lane = /- check: released-reader\n([\s\S]*?)(?=          - check:)/.exec(native)?.[1];
   assert(lane, 'missing released-reader lane');
   const records = lane.indexOf('cargo run --locked -p safe-cex-native --example account-records -- harness/out/account-records');
-  const check = lane.indexOf('node ../scripts/node-test.mjs --import tsx harness/released-reader.check.mjs');
+  const check = lane.indexOf('node ../scripts/node-test.mjs --import tsx harness/released-reader.check.mjs harness/released-server.check.mjs');
   assert(records >= 0 && check > records, 'records are written before they are read');
   for (const action of ['actions/setup-node', './.github/actions/prepare-yarn', './.github/actions/install-yarn']) {
     const step = native.split('      - uses: ').find(value => value.startsWith(action));

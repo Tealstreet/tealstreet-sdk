@@ -417,7 +417,7 @@ jobs:
           - check: released-reader
             command: |
               cargo run --locked -p safe-cex-native --example account-records -- harness/out/account-records
-              node ../scripts/node-test.mjs --import tsx harness/released-reader.check.mjs
+              node ../scripts/node-test.mjs --import tsx harness/released-reader.check.mjs harness/released-server.check.mjs
           - check: mutation-barriers
             command: |
               cargo clippy --locked -p safe-cex-engine --all-targets --no-default-features --features http-mutation-barriers,test-support,order-locks,managed-sockets -- -D warnings
