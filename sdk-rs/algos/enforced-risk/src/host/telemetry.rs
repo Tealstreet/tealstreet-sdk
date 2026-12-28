@@ -949,6 +949,17 @@ impl AutoStopTelemetry {
         self.note_own_placed(k, ids);
     }
 
+    /// The venue put `new` in the place of `old` itself (an Orderly rebuild): neither gone nor taken over.
+    pub fn stop_rebuilt(&mut self, k: &str, old: &str, new: &str) {
+        if self
+            .seen_stops
+            .get(k)
+            .is_some_and(|seen| seen.contains(old))
+        {
+            self.stop_replaced(k, old, [new.to_owned()]);
+        }
+    }
+
     fn note_own_placed(&mut self, k: &str, ids: impl IntoIterator<Item = String>) {
         for id in ids {
             self.own_placed.push_back(entry(k, &id));

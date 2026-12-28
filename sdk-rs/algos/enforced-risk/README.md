@@ -341,7 +341,8 @@ existing diagnostic path. No host builds them.
 - **Unprotected windows.** An open side with no working standalone loss stop starts a window with
   its reason: the core's, `placementRejected`, `moveFailed`, `awaitingConfirmation`, `placing` or
   `balanceUnread`. An order list not loaded, or stale and still waited on, starts none and holds back
-  an open one's report until a list can be read again (TEAL-1036).
+  an open one's report until a list can be read again (TEAL-1036), so a report can come up to
+  `ORDERS_WAIT_MS` (15 s) later than the 20 s below.
   It ends with `stopLive`, `flat`, `inactive`, `excluded` or `handedOver`. A window still open after
   `UNPROTECTED_REPORT_AFTER_MS` (20 s) is recorded `overdue` once per episode, carrying its decision
   and the last venue error. The crate has no clock: the host calls

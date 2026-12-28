@@ -9905,3 +9905,92 @@ async fn a_pause_never_dates_a_hold_after_the_trader_took_its_stop() {
         );
     }
 }
+
+/// A leg of an Orderly position's pair, under its pair's root.
+fn orderly_pair_leg(mut leg: engine::Order, root: &str) -> engine::Order {
+    leg.parent_id = Some(root.into());
+    leg.extra.get_or_insert_default().stop_scope = Some(engine::StopScope::Standalone);
+    leg
+}
+
+/// An Orderly resident whose own whole stop `201` rests, and its trigger.
+async fn orderly_with_own_stop(clock: &ClockGuard) -> (World, f64) {
+    let mut world = world();
+    *world.venue.answer.borrow_mut() = Some(Box::new(|command| {
+        Ok(match command {
+            Command::PlaceOrders { .. } => r#"["200"]"#.to_owned(),
+            _ => "null".to_owned(),
+        })
+    }));
+    orderly_first_stop(&mut world, clock, 1_000_000.0).await;
+    let trigger = world.placed()[0].trigger_price.unwrap();
+    rest(
+        &world,
+        vec![orderly_pair_leg(full_stop_at("201", trigger), "200")],
+    );
+    clock.set(1_002_000.0);
+    world.round(true).await;
+    assert_eq!(world.writes(), ["place"]);
+    (world, trigger)
+}
+
+/// The pair as it shows under a new root, its stop at `trigger`.
+fn orderly_new_pair(trigger: f64) -> Vec<engine::Order> {
+    vec![
+        orderly_pair_leg(full_stop_at("301", trigger), "300"),
+        orderly_pair_leg(resting_take_profit("302"), "300"),
+    ]
+}
+
+// TEAL-1005: the resident's stop fills and takes the position along, so the symbol holds nothing and no
+// pass looks at it. A new trade within 30 s whose stop is the trader's, at the same price, keeps it. The
+// control is the same pair in the same trade: Orderly's own rebuild, which the resident moves.
+#[tokio::test]
+async fn an_orderly_trade_that_ended_unseen_leaves_the_next_ones_stop_alone() {
+    for ended in [true, false] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let (mut world, trigger) = orderly_with_own_stop(&clock).await;
+        if ended {
+            let position = world.venue.store.borrow_mut().positions.remove(0);
+            rest(&world, Vec::new());
+            clock.set(1_003_000.0);
+            world.round(true).await;
+            world.venue.store.borrow_mut().positions.push(position);
+        }
+        rest(&world, orderly_new_pair(trigger));
+        clock.set(1_005_000.0);
+        world.round(true).await;
+        assert_eq!(world.writes(), ["place"], "ended {ended}");
+        let moved = moves_its_stop_on_an_add(&mut world, &clock).await;
+        assert_eq!(moved, !ended, "ended {ended}");
+    }
+}
+
+// TEAL-1005: a frame with neither stop is the middle of a rebuild: the resident sends nothing, then moves
+// the rebuilt one. Where none shows, a fresh stop goes in once the bounded wait is over.
+#[tokio::test]
+async fn an_orderly_side_waits_out_a_rebuild_but_never_stays_without_a_stop() {
+    for rebuilt in [true, false] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let (mut world, trigger) = orderly_with_own_stop(&clock).await;
+        rest(&world, Vec::new());
+        for at in [1_003_000.0, 1_005_000.0, 1_007_000.0] {
+            clock.set(at);
+            world.round(true).await;
+            assert_eq!(world.writes(), ["place"], "{at}: may be rebuilt");
+        }
+        if rebuilt {
+            rest(&world, orderly_new_pair(trigger));
+            clock.set(1_007_500.0);
+            world.round(true).await;
+            assert_eq!(world.writes(), ["place"]);
+            assert!(moves_its_stop_on_an_add(&mut world, &clock).await);
+            continue;
+        }
+        for at in [1_008_100.0, 1_008_700.0, 1_009_300.0] {
+            clock.set(at);
+            world.round(true).await;
+        }
+        assert_eq!(world.writes(), ["place", "place"]);
+    }
+}

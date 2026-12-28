@@ -1200,7 +1200,7 @@ pub fn plan_side(
     state.adopt_own_legs_after_fill(account, view.exchange_name, orders, now);
     state.adopt_own_stops_placed_again(account, view.exchange_name, orders, now);
     state.adopt_legacy_auto_stops(account, view.exchange_name, orders, view.orders_loaded, now);
-    if view.orders_loaded && !view.orders_stale {
+    if view.orders_loaded {
         state.follow_rebuilt_slot_stop(
             account,
             view.exchange_name,
@@ -1208,6 +1208,7 @@ pub fn plan_side(
             symbol,
             side,
             open,
+            !view.orders_stale,
             now,
         );
     }
@@ -1674,7 +1675,16 @@ impl MaintainerState {
                     (o.id.clone(), own, stop_trigger_of(o))
                 })
                 .collect();
-            let complete = view.orders_loaded && !view.orders_stale;
+            for (id, ..) in &stops {
+                if let Some(old) = state.rebuilt_original(&side.account, id) {
+                    self.telemetry.stop_rebuilt(k, old, id);
+                }
+            }
+            // a stop gone in the middle of a rebuild is told once it is known not to come back
+            let rebuilding =
+                state.rebuild_wait_left(&side.account, &side.symbol, side.side, PUT_BACK_MS, now)
+                    > 0.0;
+            let complete = view.orders_loaded && !view.orders_stale && !rebuilding;
             self.telemetry.observe_stops(
                 k,
                 &side,
@@ -2585,15 +2595,23 @@ impl MaintainerState {
         self.recheck_after(k, left);
     }
 
-    /// TS: noteNewTrades, for one side; a close is noted by the round ([`Self::end_closed_waits`]).
-    fn note_new_trade(&mut self, k: &str, symbol: &str, side: PositionSide, view: &StoreView<'_>) {
+    /// TS: noteNewTrades, for one side; a close is noted by the round ([`Self::end_closed_waits`]). Whether the
+    /// position closed and opened again since the last look.
+    fn note_new_trade(
+        &mut self,
+        k: &str,
+        symbol: &str,
+        side: PositionSide,
+        view: &StoreView<'_>,
+    ) -> bool {
         if !view.positions_loaded {
-            return;
+            return false;
         }
         let Some(seen) = seen_position(*view, symbol, side) else {
-            return;
+            return false;
         };
         let last = self.trades_seen.insert(k.to_owned(), seen);
+        let reopened = last.is_some_and(|last| last.reopened_as(&seen));
         // an entry can move on every view (TEAL-1063): only a proven close starts the asks over
         if view.orders_stale
             && last.is_none_or(|last| last.reopened_as(&seen))
@@ -2601,6 +2619,7 @@ impl MaintainerState {
         {
             self.want_orders(k, None);
         }
+        reopened
     }
 
     fn watch_first_stop(&mut self, since: f64, rewatched: bool, now: f64) -> FirstStopRead {
@@ -2882,6 +2901,15 @@ impl MaintainerState {
         ) {
             let live: BTreeSet<String> = symbols.iter().cloned().collect();
             state.forget_frozen_max_loss_beyond(account, &live, on_its_way);
+        }
+        // whatever the order list shows, and even an incomplete list: without the memory a side only stands aside
+        if positions_loaded && !positions_stale {
+            state.forget_ended_slot_stops(account, &|symbol, side| {
+                positions
+                    .iter()
+                    .map(|row| &row.position)
+                    .any(|p| p.symbol == symbol && p.side == side && p.contracts != 0.0)
+            });
         }
         // whatever the order list shows
         self.end_closed_waits(account, &|symbol, side| {
@@ -3763,7 +3791,9 @@ impl SidePass {
         }
         ctx.maintainer
             .note_blofin_position(&m, view, &symbol, side, now);
-        ctx.maintainer.note_new_trade(&k, &symbol, side, &view);
+        if ctx.maintainer.note_new_trade(&k, &symbol, side, &view) {
+            ctx.state.forget_slot_stop(&account, &symbol, side);
+        }
         ctx.maintainer.ask_wanted_orders(&k, &symbol, &view, now);
         // TEAL-1039: nothing is priced, frozen or written while the balance is unread, or on a side
         // not judged yet; the host rounds again once the balance or the price arrives
@@ -6939,6 +6969,15 @@ impl SidePass {
         let put_back_left = ctx.maintainer.stop_put_back_left(&k, &account, &view, now);
         if put_back_left > 0.0 {
             ctx.maintainer.recheck_after(&k, put_back_left);
+            return self.done(ctx);
+        }
+        // Orderly cancels a pair before it places it again: a stop sent in between would race the rebuild and the
+        // trader's new take profit (TEAL-1005). A tighten's stop never waits, as below
+        let rebuild_left = ctx
+            .state
+            .rebuild_wait_left(&account, &symbol, side, PUT_BACK_MS, now);
+        if rebuild_left > 0.0 && self.candidate_legs.is_none() {
+            ctx.maintainer.recheck_after(&k, rebuild_left);
             return self.done(ctx);
         }
         // a stop another session may have placed and not yet recorded: none is placed beside it

@@ -5590,6 +5590,34 @@ fn an_out_of_date_list_opens_and_reports_no_window() {
     assert_eq!(look(&mut world), ["start", "overdue"]);
 }
 
+// TEAL-1036: never silent: once the wait on an out-of-date list is over, that list is all there is, and a
+// side it shows with no stop starts its window and is reported.
+#[test]
+fn a_list_out_of_date_past_its_wait_opens_and_reports_a_window() {
+    let mut world = World::new();
+    world.state.mark_auto_stop_ownership_fresh();
+    world.set_orders(Vec::new());
+    world.venue = Box::new(refused_by_venue);
+    world.orders_stale = true;
+    let look = |world: &mut World| {
+        begin_account_round(world);
+        world.pass();
+        world.maintainer.check_unprotected(world.now);
+        world.events.extend(world.maintainer.take_events());
+        let records = world.records();
+        let windows = of_type(&records, "unprotected");
+        let phases = windows
+            .iter()
+            .map(|r| r["phase"].as_str().unwrap().to_owned());
+        phases.collect::<Vec<_>>()
+    };
+    assert!(look(&mut world).is_empty(), "still waited on");
+    world.advance(ORDERS_WAIT_MS);
+    assert_eq!(look(&mut world), ["start"]);
+    world.advance(UNPROTECTED_REPORT_AFTER_MS);
+    assert_eq!(look(&mut world), ["start", "overdue"]);
+}
+
 // TEAL-1036: a restarted resident is delivered the ids of its own untagged stops, so it takes none of
 // them over. The page keeps the web's record of it.
 #[test]
@@ -5734,6 +5762,181 @@ fn orderly_resident_leaves_a_stop_no_rebuild_explains() {
     assert!(orderly_moves(&mut world, &pair).is_empty(), "another trade");
 }
 
+/// The records of stops gone or taken over.
+fn gone_or_adopted(world: &World) -> Vec<(String, String)> {
+    let mut told = lifecycle_of(world);
+    told.retain(|(event, _)| event == "stopGone" || event == "adopted");
+    told
+}
+
+/// The next frame lists `orders`; how many writes the resident has then sent.
+fn orderly_frame(world: &mut World, orders: &[Order]) -> usize {
+    world.set_orders(orders.to_vec());
+    world.advance(1_000.0);
+    world.pass();
+    world.sent.len()
+}
+
+// TEAL-1005: the venue may list the new stop before the old one leaves. It is still the resident's, told as
+// neither gone nor taken over. The control has no take profit to explain a rebuild.
+#[test]
+fn orderly_resident_follows_a_stop_listed_before_its_own_leaves() {
+    let own = orderly_leg("stop", "g1", 58_000.0);
+    let rebuilt = orderly_leg("rebuilt", "g2", 58_000.0);
+    let before = orderly_leg("tp-1", "g1", 70_000.0);
+    let after = orderly_leg("tp-2", "g2", 70_000.0);
+    let pair = [rebuilt.clone(), after.clone()];
+    for (with, overlap) in [
+        (vec![], vec![own.clone(), rebuilt.clone(), after.clone()]),
+        (vec![], vec![own.clone(), rebuilt.clone()]),
+        (
+            vec![before.clone()],
+            vec![own.clone(), before.clone(), rebuilt.clone(), after],
+        ),
+    ] {
+        let mut world = orderly_resident(&with);
+        assert_eq!(orderly_frame(&mut world, &overlap), 0, "{:?}", world.sent);
+        assert_eq!(orderly_moves(&mut world, &pair), ["rebuilt"], "{overlap:?}");
+        assert_eq!(gone_or_adopted(&world), []);
+    }
+    let mut world = orderly_resident(&[]);
+    assert_eq!(orderly_frame(&mut world, &[own, rebuilt.clone()]), 0);
+    assert!(orderly_moves(&mut world, &[rebuilt]).is_empty());
+}
+
+// TEAL-1005: or the old stop leaves first, for a frame with none. A stop placed there would race the
+// rebuild and the take profit the trader just set, so none is, and the rebuilt one is followed.
+#[test]
+fn orderly_resident_places_no_stop_in_the_middle_of_a_rebuild() {
+    let before = orderly_leg("tp-1", "g1", 70_000.0);
+    let after = orderly_leg("tp-2", "g2", 70_000.0);
+    let pair = [orderly_leg("rebuilt", "g2", 58_000.0), after.clone()];
+    for (with, between) in [
+        (vec![], vec![]),
+        (vec![before.clone()], vec![]),
+        (vec![before.clone()], vec![before]),
+        (vec![], vec![after]),
+    ] {
+        let mut world = orderly_resident(&with);
+        assert_eq!(orderly_frame(&mut world, &between), 0, "{:?}", world.sent);
+        assert!(world.recheck().is_some_and(|ms| ms <= PUT_BACK_MS));
+        assert_eq!(orderly_frame(&mut world, &between), 0, "{:?}", world.sent);
+        assert_eq!(orderly_moves(&mut world, &pair), ["rebuilt"], "{between:?}");
+        assert_eq!(gone_or_adopted(&world), []);
+    }
+}
+
+// TEAL-1005: a side never goes without: once the bounded wait ends with no stop listed, a first one is
+// placed, also where every list since was out of date. The old one is then told gone.
+#[test]
+fn orderly_resident_places_a_stop_when_no_rebuilt_one_shows() {
+    for stale in [false, true] {
+        let mut world = orderly_resident(&[]);
+        world.orders_stale = stale;
+        assert_eq!(orderly_frame(&mut world, &[]), 0, "stale {stale}");
+        world.advance(PUT_BACK_MS - 1.0);
+        world.pass();
+        assert!(world.sent.is_empty(), "stale {stale}: {:?}", world.sent);
+        world.orders_stale = false;
+        world.advance(1.0);
+        world.pass();
+        assert_eq!(world.placed(), [(58_000.0, 0.0)], "stale {stale}");
+        assert_eq!(
+            gone_or_adopted(&world),
+            [("stopGone".to_owned(), "stop".to_owned())]
+        );
+    }
+}
+
+// TEAL-1005: an out-of-date list, of orders or of positions, settles nothing in the middle of a rebuild:
+// no stop is placed on it, and the rebuilt one is followed once a current list shows it, within the 30 s.
+#[test]
+fn orderly_resident_follows_a_rebuild_across_an_out_of_date_list() {
+    let pair = [
+        orderly_leg("rebuilt", "g2", 58_000.0),
+        orderly_leg("tp-2", "g2", 70_000.0),
+    ];
+    for of_orders in [true, false] {
+        for (waited, followed) in [(1_000.0, true), (OWNERSHIP_GIVE_UP_MS, false)] {
+            let mut world = orderly_resident(&[]);
+            world.orders_stale = of_orders;
+            world.positions_stale = !of_orders;
+            assert_eq!(orderly_frame(&mut world, &[]), 0, "orders {of_orders}");
+            assert_eq!(orderly_frame(&mut world, &pair), 0, "orders {of_orders}");
+            world.advance(waited);
+            world.orders_stale = false;
+            world.positions_stale = false;
+            let moved = orderly_moves(&mut world, &pair);
+            assert_eq!(!moved.is_empty(), followed, "orders {of_orders} {waited}");
+        }
+    }
+}
+
+// TEAL-1005: a move refused, or one whose answer was lost, while the pair is rebuilt changes nothing of
+// whose the rebuilt stop is, and sends nothing else.
+#[test]
+fn orderly_resident_follows_a_rebuild_past_a_refused_or_lost_move() {
+    let own = orderly_leg("stop", "g1", 58_000.0);
+    let pair = [
+        orderly_leg("rebuilt", "g2", 58_000.0),
+        orderly_leg("tp-2", "g2", 70_000.0),
+    ];
+    for lost in [false, true] {
+        let mut world = orderly_resident(&[]);
+        world.venue = Box::new(move |_, _| SendResult::Failed {
+            message: "no".into(),
+            may_have_taken_effect: lost,
+            fields: Default::default(),
+        });
+        world.pricing.price.set(58_500.0);
+        world.advance(OWNERSHIP_GIVE_UP_MS);
+        let overlap = [own.clone(), pair[0].clone(), pair[1].clone()];
+        assert_eq!(orderly_frame(&mut world, &overlap), 1, "lost {lost}");
+        assert_eq!(placed_ids(&world), ["stop"]);
+        orderly_frame(&mut world, &pair);
+        assert_eq!(world.amends().len(), world.sent.len(), "{:?}", world.sent);
+        let (rebuilt, orders) = (Rc::clone(&world.orders[0]), world.orders.clone());
+        let owns = |world: &World| {
+            world
+                .state
+                .owns_auto_stop(&rebuilt, &orders, ACCOUNT, world.now)
+        };
+        assert!(owns(&world), "lost {lost}");
+        // and a move of the rebuilt one that fails the same way
+        world.advance(OWNERSHIP_GIVE_UP_MS);
+        orderly_frame(&mut world, &pair);
+        assert!(lost || placed_ids(&world).contains(&"rebuilt".to_owned()));
+        assert_eq!(world.amends().len(), world.sent.len(), "{:?}", world.sent);
+        assert!(owns(&world), "lost {lost}");
+    }
+}
+
+// TEAL-1005: a stop that fills takes its position along, so no pass sees the side flat. The round that
+// finds nothing on the symbol ends the memory, as does a position that opened again between two looks.
+#[test]
+fn orderly_resident_forgets_its_stop_with_the_trade() {
+    let pair = [
+        orderly_leg("theirs", "g2", 58_000.0),
+        orderly_leg("tp-2", "g2", 70_000.0),
+    ];
+    for reopened in [false, true] {
+        let mut world = orderly_resident(&[]);
+        world.advance(1_000.0);
+        if reopened {
+            world.positions[0].position.entry_price += 100.0;
+        } else {
+            let positions = std::mem::take(&mut world.positions);
+            world.set_orders(Vec::new());
+            begin_account_round(&mut world);
+            world.positions = positions;
+        }
+        assert!(
+            orderly_moves(&mut world, &pair).is_empty(),
+            "reopened {reopened}"
+        );
+    }
+}
+
 // TEAL-1005: a trader's claim on the rebuilt stop, or on the one it stands for, wins whenever it is
 // heard, though its time is before the resident first saw the rebuilt one.
 #[test]
@@ -5834,7 +6037,7 @@ fn begin_account_round(world: &mut World) {
         true,
         true,
         true,
-        false,
+        world.orders_stale,
         world.positions_stale,
         &|_, _| false,
         world.now,
