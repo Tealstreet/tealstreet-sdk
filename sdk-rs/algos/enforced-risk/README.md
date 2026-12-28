@@ -69,6 +69,13 @@ whether the position holds a lot, it counts beside it: twice puts the stop too n
   filled when the host first saw it, and anything after a gap in the private feed. A venue `fill_event_units` does not
   list is followed by its rows alone. A move or fill still unmatched 15 s after the last change is dropped from the
   match, never credited; a fill of an order that has left the list stops counting then.
+  **An out-of-date positions list settles nothing (TEAL-1099)**, though it still reads complete and however long it
+  lasts: no 15 s, no credit, no known start. What an order filled keeps counting when it leaves the list, and
+  `count_may_be_low` holds every side. Its unfilled part counts too, on its last terms: it may have filled unheard,
+  and a row that reads cancelled does not say what filled. The first current list proves what showed before it was asked for.
+  Each leg ends its own wait: a row proves it, complete list or not; a missing row only on a complete list, or once the
+  exchange's own answer says flat (`ask_due`, `note_read`).
+  A list goes out of date with no row changed, and `observe` has to see that too (`out_of_date`).
   **While a lot stopped counting that the position has not moved by since it showed, the count may be low**
   (`count_may_be_low`): the side's stop may move nearer, never farther, until the position moves by it, the other
   order's fill comes, a read asked for after it lands, or the side closes. Time never ends that. The resident asks the
@@ -432,7 +439,20 @@ private connection is up and down, and started over once by an outage that long 
 steady minute. The host tells the connection with `note_connection`; without it the wait runs on the
 clock alone. A host that runs no round on every frame runs one when the wait ends
 (`stale_orders_wait_ends`). It never holds BloFin's `102114` over to the next trade: that refusal ends with
-its position, once a complete positions list shows the side closed, however old the order list is (TEAL-1011).
+its position, once the positions prove the side closed, however old the order list is (TEAL-1011): a complete list
+without it, or a row for it at zero, complete or not. The next trade's own refusal then starts with no delay built up.
+Nor does a stop that was sent and never listed: its 10 s wait (`WHOLE_PENDING_MS`) ends with the position it was sent
+for, on the same proof (`end_closed_waits`; web: `endClosedWaits`). A stop sent for an entry is still waited for,
+because its side is flat all along. A side merely missing from an incomplete positions list ends neither hold; a web
+without tealstreet-next #12532 drops BloFin's there.
+
+**Two things have the orders read at once, whatever else reads them (TEAL-1011):** a trade that begins on an out-of-date
+order list, where the stop shown may be the last trade's, and BloFin's `102114`, which says a stop rests. A host that
+reads orders (`reading_before_first_stop`) gets an `Event::ReadOrders`: 3 at most, 3 s apart, under one `read`, until a
+list read since shows (`ask_wanted_orders`; web: `askWantedOrders`). The stop shown still counts until then.
+An entry price that keeps moving never starts the 3 asks over: only a current list or a proven close does.
+Each refusal may ask 3 times of its own; the refusal's backoff spaces them. A read that is covered, or that the venue
+cannot prove, ends the asking early.
 
 ### A closed trade's max loss
 

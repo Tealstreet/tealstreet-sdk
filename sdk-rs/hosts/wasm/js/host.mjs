@@ -146,6 +146,9 @@ const UNANSWERED_OPS = new Set([
 const CHUNK_BYTES = 16 * 1024;
 const MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
+/** Reads that Kraken Spot, KuCoin and GRVT take as a POST. Any other older-style POST counts as a write. */
+const POSTED_READ = new RegExp('^https://[^/]+(?:/0/private/(?:Balance|OpenOrders|GetWebSocketsToken)|/api/v1/bullet-(?:private|public)'
+  + '|/(?:full|lite)/v1/(?:positions|order|open_orders|[a-z_]+_(?:history|summary)|get_[a-z_]+|all_instruments|book|mini|kline))$');
 const COMMAND_WAIT_ORDERS = 32;
 const COMMAND_WAIT_PER_ORDER_MS = 2_000;
 const MAX_COMMAND_WAIT_MS = 2_147_483_647;
@@ -753,7 +756,11 @@ export class EngineHost {
         receiptKey: `${this.receiptSession ??= receiptSession(this.entropy)}:${reply}`, commandId: reply, orderIdentities: [] };
     } catch (error) { return Promise.reject(error); }
     if (reply !== undefined && assertCurrent) this.commandAdmissions.set(reply, assertCurrent);
-    if (reply !== undefined && beforeSend) this.commandSendChecks.set(reply, { check: beforeSend, wrote: false });
+    const timed = this.transport.awaitAnswer && WRITE_COMMANDS.has(command.op) && typeof this.engine.httpCommandOwner === 'function';
+    if (reply !== undefined && (beforeSend || timed)) {
+      this.commandSendChecks.set(reply, { check: beforeSend, wrote: false,
+        ...(timed ? { wall: Date.now(), startedAt: this.transport.now() } : {}) });
+    }
     const promise = reply === undefined
       ? Promise.resolve()
       : new Promise((resolve, reject) => this.commands.set(reply, { resolve, reject, identity, onEvent, onStage,
@@ -777,10 +784,12 @@ export class EngineHost {
             ? this.transport : globalThis;
           const notify = () => {
             if (this.deferHttpNotification(notify)) return;
+            const early = this.sleptBefore(startedAt + timeoutMs);
+            if (early && this.commands.has(reply)) { timer = clock.setTimeout(notify, early); return; }
             const current = this.commands.get(reply);
             if (current) this.settleCommand(reply, new CommandTimeoutError(timeoutMs, current.identity, current.evidence), true);
           };
-          const timer = clock.setTimeout(notify, Math.max(0, timeoutMs - (this.transport.now() - startedAt)));
+          let timer = clock.setTimeout(notify, Math.max(0, timeoutMs - (this.transport.now() - startedAt)));
           pending.clearDeadline = () => clock.clearTimeout(timer);
           // Also tolerate synchronous timer adapters and disposal during scheduling.
           if (this.commands.get(reply) !== pending) {
@@ -835,6 +844,22 @@ export class EngineHost {
         if (evidence.stage === 'accepted') evidence.stage = 'sent';
       } else if (owner === undefined) evidence.unattributedSend = true;
     }
+  }
+
+  /** How long a timer that just fired still has to run, when the engine's time left something out. */
+  sleptBefore(at) {
+    if (!this.transport.awaitAnswer) return 0;
+    const early = at - this.transport.now();
+    // A browser's own timer may run a fraction of a millisecond early.
+    return early > 1 ? early : 0;
+  }
+
+  /**
+   * What the engine's time left out since `send`'s command began. An order still unsent does not get it:
+   * the engine cannot tell, so it would let the order go out that much late.
+   */
+  leftOut(send) {
+    return Math.max(0, Date.now() - send.wall - (this.transport.now() - send.startedAt));
   }
 
   /** A response arrived for a request `owner` owns. */
@@ -1304,6 +1329,7 @@ export class EngineHost {
     const id = action.request;
     const controller = new AbortController();
     this.requests.set(id, controller);
+    let answered;
     let prepared;
     let bound;
     try {
@@ -1317,6 +1343,8 @@ export class EngineHost {
         signal: controller.signal,
       };
       let response;
+      if (packet.method !== 'GET' && POSTED_READ.test(packet.url)) packet.requestClass = 'read';
+      else if (packet.method !== 'GET') answered = this.transport.awaitAnswer?.();
       if (action.deadlineMs === undefined) {
         response = await this.transport.request(packet);
       } else {
@@ -1352,6 +1380,7 @@ export class EngineHost {
         if (!this.disposed) this.run(this.invoke(this.engine.httpFailed, id, message, this.transport.now()));
       }
     } finally {
+      answered?.();
       bound?.cancel?.();
       prepared?.cancel?.();
       this.requests.delete(id);
@@ -1833,6 +1862,8 @@ export class EngineHost {
         break;
       }
       case 'wsSend':
+        // No venue sends orders here. One that did would need its own `transport.awaitAnswer` handling:
+        // only HTTP writes keep their answer when the device sleeps (TEAL-1280).
         try {
           const socket = this.sockets.get(action.socket);
           if (socket) {
@@ -1868,6 +1899,12 @@ export class EngineHost {
         const notify = () => {
           if (this.deferHttpNotification(notify)) return;
           if (fired || this.disposed || (armed && this.timers.get(id) !== handle)) return;
+          const early = this.sleptBefore(action.at);
+          if (early) {
+            handle = transport.setTimeout(notify, early);
+            this.timers.set(id, handle);
+            return;
+          }
           fired = true;
           this.timers.delete(id);
           this.run(this.invoke(engine.timer, id, transport.now()));

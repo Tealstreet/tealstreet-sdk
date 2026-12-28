@@ -16,16 +16,6 @@ fix(bingx): share bracket links between tabs and keep them after the browser clo
 | --- | ---: | ---: | ---: |
 | paradex | [2672694](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52183332015/job/161376384960) | 2672640 | 2683904 |
 
-## 2026-12-27 — #4729 merged with master `7a11a9ab5a`: combined ceiling
-
-Base `1df925b677` combined cap 20242432; #4729 20286464 (+44032); master 23003136 (+2760704). Both sides grew it, so
-combined = master + this PR's growth = 23047168. Each family keeps the higher cap. This is an estimate, not a
-measurement: CI's combined measurement on the merged head replaces it.
-
-| module | cap base | cap PR | cap master | cap after |
-| --- | ---: | ---: | ---: | ---: |
-| combined | 20242432 | 20286464 | 23003136 | 23047168 |
-
 ## 2026-12-27 — #4729 raises the combined ceiling
 
 #4729 CI measured `7c11addda3` at the size below. Each cap is rule 17 on that: plus the
@@ -34,6 +24,30 @@ measurement: CI's combined measurement on the merged head replaces it.
 | module | PR B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | [20276132](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52102234747/job/161106496768) | 20242432 | 20286464 |
+
+## 2026-12-26 — BingX and combined caps for bracket links shared between tabs (TEAL-501)
+
+Tabs of one account now merge their bracket links into one record, with removals and a closed check. Measured
+locally at `bf669814c6` with `sdk-rs/harness/build.sh` and binaryen 132, not by CI. Unstable sorts saved 1,373 B;
+B-tree maps instead of hash maps cost 17,109 B more and were not kept. Rule 17 adds the 10,240 B reserve and rounds
+up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| bingx | 2685684 | 2646016 | 2696192 | 10508 |
+| combined | 20183813 | 20145152 | 20194304 | 10491 |
+
+After merging master on 2026-12-27 the BingX cap is kept over master's 2,656,256 B, and master's higher combined
+cap of 20,242,432 B is kept over this one. Neither module was measured again at the merge.
+
+## 2026-12-27 — #4728 raises the combined ceiling
+
+SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [23012403](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52175441413/job/161342068858) | 23003136 | 23023616 |
 
 ## 2026-12-27 — combined ceiling for #4789 from CI's measurement on master
 
@@ -6440,21 +6454,6 @@ no hash.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | paradex | [2660490](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52001036129/job/160781809385) | 2660352 | 2671616 | 11126 | n/a |
-
-## 2026-12-26 — BingX and combined caps for bracket links shared between tabs (TEAL-501)
-
-Tabs of one account now merge their bracket links into one record, with removals and a closed check. Measured
-locally at `bf669814c6` with `sdk-rs/harness/build.sh` and binaryen 132, not by CI. Unstable sorts saved 1,373 B;
-B-tree maps instead of hash maps cost 17,109 B more and were not kept. Rule 17 adds the 10,240 B reserve and rounds
-up to a KiB.
-
-| module | measured B | cap before | cap after | reserve B |
-| --- | ---: | ---: | ---: | ---: |
-| bingx | 2685684 | 2646016 | 2696192 | 10508 |
-| combined | 20183813 | 20145152 | 20194304 | 10491 |
-
-After merging master on 2026-12-27 the BingX cap is kept over master's 2,656,256 B, and master's higher combined
-cap of 20,242,432 B is kept over this one. Neither module was measured again at the merge.
 
 ## 2026-12-27 — Bitget ticker interest on top of whole-position stops (#4620)
 
