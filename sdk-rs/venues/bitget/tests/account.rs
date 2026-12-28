@@ -288,6 +288,127 @@ fn uta_detection_uses_v3_topics_and_open_order_pagination() {
     assert_eq!(h.engine.store().orders().len(), 1);
 }
 
+fn uta_with_assets(assets: &str) -> Harness {
+    let mut h = Harness::private_started();
+    h.respond("/account/settings", 200, r#"{"code":"00000","data":{"holdMode":"hedge_mode","symbolConfigList":[{"symbol":"BTCUSDT","category":"USDT-FUTURES","leverage":"10","marginMode":"crossed"}]}}"#);
+    h.respond(
+        "/current-position",
+        200,
+        r#"{"code":"00000","data":{"list":[]}}"#,
+    );
+    uta_assets(&mut h, assets);
+    h.respond(
+        "/unfilled-orders",
+        200,
+        r#"{"code":"00000","data":{"list":[]}}"#,
+    );
+    h.respond(
+        "/unfilled-strategy-orders",
+        200,
+        r#"{"code":"00000","data":[]}"#,
+    );
+    h.respond("type=trailing_stop", 200, r#"{"code":"00000","data":[]}"#);
+    h.login();
+    h
+}
+
+fn uta_assets(h: &mut Harness, assets: &str) {
+    h.respond(
+        "/account/assets",
+        200,
+        &format!(r#"{{"code":"00000","data":{assets}}}"#),
+    );
+}
+
+/// TEAL-1189. Mainnet rows, 2026-12-24: XRPUSDT long 300 and a resting buy of 200 at 20x. Bitget
+/// itself reported 77.23 (cross) and 76.56 (isolated) available, and refused orders above it.
+#[test]
+fn uta_free_margin_leaves_out_margin_in_use() {
+    for (assets, free) in [
+        // Flat: the discount on collateral coins is still not available.
+        (
+            r#"{"accountEquity":"98.3893879","unrealisedPnl":"0","effEquity":"97.60862542","imr":"0","assets":[{"coin":"USDT","available":"96.1595569"}]}"#,
+            97.60862542,
+        ),
+        // Cross: `effEquity` and the coin's `available` both still hold the used margin.
+        (
+            r#"{"accountEquity":"98.18141646","unrealisedPnl":"-0.05993915","effEquity":"97.40076053","imr":"20.25","assets":[{"coin":"USDT","available":"95.9524969"}]}"#,
+            77.15076053,
+        ),
+        // Isolated: `effEquity` is already net and `imr` is 0.
+        (
+            r#"{"accountEquity":"98.1594329","unrealisedPnl":"0.1198786","effEquity":"76.49022548","imr":"0","assets":[{"coin":"USDT","available":"75.0191119"}]}"#,
+            76.49022548,
+        ),
+        // More margin in use than there is equity: nothing is free.
+        (
+            r#"{"accountEquity":"10","unrealisedPnl":"-80","effEquity":"9","imr":"12"}"#,
+            0.0,
+        ),
+        (
+            r#"{"accountEquity":"98","unrealisedPnl":"0","effEquity":"97"}"#,
+            97.0,
+        ),
+    ] {
+        let h = uta_with_assets(assets);
+        let balance = h.engine.store().balance();
+        let row: serde_json::Value = serde_json::from_str(assets).unwrap();
+        let equity: f64 = row["accountEquity"].as_str().unwrap().parse().unwrap();
+        assert!((balance.free - free).abs() < 1e-9, "{assets}: {balance:?}");
+        assert!((balance.used - (equity - free)).abs() < 1e-6, "{balance:?}");
+        // Percent risk limits read equity (`total + upnl`), which margin in use never changes.
+        assert!(
+            (balance.total + balance.upnl - equity).abs() < 1e-6,
+            "{balance:?}"
+        );
+    }
+}
+
+#[test]
+fn a_uta_resting_order_rereads_free_margin_without_a_fill() {
+    const FLAT: &str =
+        r#"{"accountEquity":"1000","effEquity":"1000","unrealisedPnl":"0","imr":"0"}"#;
+    let row = |status: &str, reduce_only: &str| {
+        format!(
+            r#"{{"arg":{{"topic":"order"}},"action":"snapshot","data":[{{"category":"usdt-futures","orderId":"1","symbol":"BTCUSDT","qty":"2","price":"90","holdMode":"hedge_mode","side":"buy","posSide":"{}","reduceOnly":"{reduce_only}","orderType":"limit","orderStatus":"{status}"}}]}}"#,
+            if reduce_only == "yes" {
+                "short"
+            } else {
+                "long"
+            }
+        )
+    };
+    let mut h = uta_with_assets(FLAT);
+    // The private login asks once more.
+    while h.requests.iter().any(|r| r.url.contains("/account/assets")) {
+        uta_assets(&mut h, FLAT);
+    }
+    let reads = |h: &Harness| {
+        h.requests
+            .iter()
+            .filter(|r| r.url.contains("/account/assets"))
+            .count()
+    };
+    h.private_message(&row("new", "yes"));
+    assert!(
+        !h.timers.iter().any(|(_, at)| *at == h.now + 300.0),
+        "a resting close holds no margin"
+    );
+    for (status, imr, free) in [("new", "18", 982.0), ("cancelled", "0", 1000.0)] {
+        h.private_message(&row(status, "no"));
+        h.private_message(&row(status, "no"));
+        h.timer_after(300.0);
+        assert_eq!(reads(&h), 1, "one read for a burst of {status}");
+        uta_assets(
+            &mut h,
+            &format!(
+                r#"{{"accountEquity":"1000","effEquity":"1000","unrealisedPnl":"0","imr":"{imr}"}}"#
+            ),
+        );
+        assert_eq!(h.engine.store().balance().free, free, "{status}");
+    }
+}
+
 #[test]
 fn probe_auth_error_does_not_fall_back_to_classic() {
     let mut h = Harness::private_started();
