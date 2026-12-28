@@ -13,7 +13,8 @@ import type { SpikeAnswer, SpikeExecutor } from './execute';
 import type { SpikeFirings } from './types';
 import type { SpikeElection } from './election';
 
-import { spikeRuleId } from './rules';
+import { isReadableSpikeRule, spikeRuleId, spikeRuleState } from './rules';
+import { spikeProblemText } from './ruleText';
 
 /** One ticker row as `store.subscribeTickerReceipts` reports it (SDK `ticker-interest.md`). */
 export type SpikePriceReceipt = {
@@ -45,6 +46,10 @@ export type SpikeOutcome = {
 
 export interface SpikeHostDeps {
   readonly engine: SpikeEngine;
+  /** The account the engine was made for: rules under other keys are never its to report. */
+  readonly accountKey: string;
+  /** Whether the exchange can report an order's fills; asked each time, since it is known only once the engine is. */
+  readonly provesFills: () => boolean;
   readonly createExecutor: (answer: SpikeAnswer) => SpikeExecutor;
   readonly election: Pick<SpikeElection, 'read' | 'noteFrame' | 'release' | 'leadsBrowser'>;
   readonly readSettings: () => SpikeSettings;
@@ -128,6 +133,22 @@ const namingSteps = (stopped: SpikeEventStep, before: SpikeMessage | null | unde
   };
 };
 
+const ONE_ACTION = { kind: 'oneActionOnly' } as const;
+const notRunning = (ruleId: string, symbol: string): SpikeEventStep => {
+  const reason = { key: 'trade.spike-problem-one-action-only', params: {}, text: spikeProblemText(ONE_ACTION) };
+  return {
+    step: 'event',
+    kind: 'ruleRefused',
+    feed: true,
+    ruleId,
+    message: {
+      key: 'trade.spike-trigger-rule-not-running',
+      params: { symbol, reason },
+      text: `The spike rule on ${symbol} is not running. ${reason.text}`,
+    },
+  };
+};
+
 /**
  * Runs one account's spike engine in this process: feeds it prices, the account and the settings, and carries out its
  * steps. It decides nothing itself: when a rule fires, what it sends and what the trader hears are all the engine's.
@@ -153,6 +174,9 @@ export const createSpikeHost = (deps: SpikeHostDeps) => {
   /** Symbols whose last trade is not yet known since prices were interrupted. */
   const awaitingTrade = new Set<string>();
   const traded = new Set<string>();
+  const firingSymbols = new Map<string, string>();
+  /** Refused rules the trader was told about, by the edit they were told for. */
+  const toldNotRunning = new Set<string>();
 
   /** Read once per call: it crosses into wasm on every price. */
   let viewed: SpikeAccountView | undefined;
@@ -187,7 +211,14 @@ export const createSpikeHost = (deps: SpikeHostDeps) => {
     // before anything is sent: the page may close at any point after
     if (steps.length > 0) keepUnfinished();
     for (const step of steps) {
-      if (step.step === 'record') deps.noteOutcome(step, {});
+      if (step.step === 'record') {
+        deps.noteOutcome(step, {});
+        const symbol = field(
+          configured?.find((rule) => spikeRuleId(rule) === step.ruleId),
+          'symbol',
+        );
+        if (typeof symbol === 'string') firingSymbols.set(step.id, symbol);
+      }
       if (step.step === 'send') deps.noteOutcome({ id: step.firingId, ruleId: step.ruleId }, { sent: true });
       if (step.step === 'event') report(step, before);
       else if (step.step === 'send') void executor.send(step);
@@ -220,6 +251,22 @@ export const createSpikeHost = (deps: SpikeHostDeps) => {
     });
   };
 
+  /** Every rule reaches the engine through here: one stored before its exchange was checked may already be armed. */
+  const refusingUnproven = (rules: readonly unknown[]): readonly unknown[] => {
+    if (deps.provesFills()) return rules;
+    return rules.filter((rule) => {
+      const actions = field(rule, 'actions');
+      if (!Array.isArray(actions) || actions.length <= 1) return true;
+      if (!isReadableSpikeRule(rule) || rule.accountKey !== deps.accountKey) return false;
+      const edit = `${rule.id} ${rule.updatedAt}`;
+      const { kind } = spikeRuleState(rule, firings, deps.wallNow());
+      if (kind === 'disarmed' || kind === 'fired' || toldNotRunning.has(edit)) return false;
+      toldNotRunning.add(edit);
+      deps.onEvent(notRunning(rule.id, rule.symbol));
+      return false;
+    });
+  };
+
   const interrupt = (now: number, symbols: Iterable<string> = engine.watchedSymbols()) => {
     for (const symbol of symbols) {
       awaitingTrade.add(symbol);
@@ -235,7 +282,7 @@ export const createSpikeHost = (deps: SpikeHostDeps) => {
     clockGap = gap;
 
     const settings = deps.readSettings();
-    const rules = rulesToRun(settings);
+    const rules = refusingUnproven(rulesToRun(settings));
     const changed =
       configured === undefined ||
       rules.length !== configured.length ||
@@ -260,7 +307,10 @@ export const createSpikeHost = (deps: SpikeHostDeps) => {
   };
 
   const settle = () => {
-    const symbols = engine.watchedSymbols();
+    const active = new Set(unfinished.map(({ firingId }) => firingId));
+    for (const id of firingSymbols.keys()) if (!active.has(id)) firingSymbols.delete(id);
+    // a once rule is spent as it fires, and its later orders are still checked against the price
+    const symbols = [...new Set([...engine.watchedSymbols(), ...firingSymbols.values()])];
     const key = symbols.join('\n');
     if (key !== watched) {
       watched = key;
@@ -329,6 +379,8 @@ export const createSpikeHost = (deps: SpikeHostDeps) => {
   return {
     onPrices: (receipts: readonly SpikePriceReceipt[]) => {
       for (const { symbol, last, lastIsTrade, lastReported } of receipts) {
+        // kept only for a running firing's orders
+        if (!engine.watchedSymbols().includes(symbol)) continue;
         call((now) => {
           const isTrade = lastIsTrade && Number.isFinite(last) && last > 0;
           // the last fell back to a mark or mid: a move between the two is no traded move

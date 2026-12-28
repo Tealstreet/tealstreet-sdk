@@ -31,6 +31,8 @@ export interface SpikeOrdersHost {
   readonly fatFingerCeiling: () => number;
   /** Whether Auto SL keeps a stop on this side of the symbol: without it nothing opens. */
   readonly autoStopActive: (symbol: string, side: 'long' | 'short') => boolean;
+  /** Whether the symbol's price stopped arriving, by the rule the trigger price is held to. */
+  readonly priceStalled: (symbol: string) => boolean;
   readonly isLocked: (symbol: string, side: 'long' | 'short') => boolean;
   readonly notice: (text: string) => void;
 }
@@ -43,6 +45,7 @@ export const createCliSpikeOrders = ({
   simulating,
   fatFingerCeiling,
   autoStopActive,
+  priceStalled,
   isLocked,
   notice,
 }: SpikeOrdersHost): SpikeOrders => {
@@ -62,6 +65,8 @@ export const createCliSpikeOrders = ({
     const market = exchange.store?.markets?.find((row) => row.symbol === symbol) as Market | undefined;
     const ticker = exchange.store?.tickers?.find((row) => row.symbol === symbol);
     const at = price || ticker?.mark || ticker?.last;
+    if (!price && priceStalled(symbol))
+      throw new Error('The price is out of date, so the fat finger limit could not be checked');
     if (!market || !at) throw new Error('The price is unknown, so the fat finger limit could not be checked');
     if (convertFromNativeSizeToQuote(amount, market, at) > ceiling)
       throw new Error(`Fat Finger Protection: Max allowed order size is $${ceiling}`);

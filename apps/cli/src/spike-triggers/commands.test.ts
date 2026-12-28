@@ -101,6 +101,22 @@ describe('spike add', () => {
     }
   });
 
+  it('says why a stored rule with several actions is not running there, and what to do', async () => {
+    await run(`${ADD} then close 100%`);
+    await run(`arm ${(stored()[0].id as string).slice(0, 8)}`);
+    expect((await run('')).text).not.toContain('not running');
+    Object.assign(exchange, { capabilities: { fillHistory: false } });
+    try {
+      expect((await run('')).text).toContain(
+        'not running. This exchange can’t confirm order fills, so a rule here can have only one action. Keep one, or make a separate rule for each.',
+      );
+    } finally {
+      Object.assign(exchange, { capabilities: undefined });
+    }
+    server.rules = stored().map((rule) => ({ ...rule, account: 'away' }));
+    expect((await run('')).text).toContain('away is not connected here to check');
+  });
+
   it('stops at the most rules an account may have, and keeps rules it cannot read', async () => {
     const newer = { id: 'newer', futureField: true };
     server.rules = [newer];

@@ -140,7 +140,7 @@ export const spikeProblemText = (problem: SpikeRuleProblem, text: SpikeText = en
     case 'oneActionOnly':
       return text(
         'trade.spike-problem-one-action-only',
-        'This exchange can’t confirm order fills, so a rule here can have only one action.',
+        'This exchange can’t confirm order fills, so a rule here can have only one action. Keep one, or make a separate rule for each.',
       );
   }
 };

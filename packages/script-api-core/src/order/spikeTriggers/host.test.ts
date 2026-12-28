@@ -62,6 +62,8 @@ const setup = async (over: Partial<SpikeHostDeps> = {}) => {
   const state = { settings, election, wallOffset: 1_000_000, leads: true };
   const deps: SpikeHostDeps = {
     engine: engine as unknown as SpikeEngine,
+    accountKey: 'asl:key',
+    provesFills: () => true,
     createExecutor: (say) => {
       answer = say;
       return executor;
@@ -266,6 +268,74 @@ describe('a firing', () => {
     await flush();
     expect(engine.resolve).toHaveBeenCalledWith(1, { kind: 'refused', reason: 'no' }, view, expect.any(Number));
   });
+});
+
+describe('a stored rule with several actions where fills cannot be proven', () => {
+  const single = armSpikeRule(spikeRule({ id: 'one', actions: spikeRule().actions.slice(0, 1) }), 1_000);
+
+  it('never reaches the engine, and its trader is told once per edit what to do', async () => {
+    const { host, engine, executor, deps, state } = await setup({ provesFills: () => false });
+    state.settings = { ...state.settings, rules: [armed, single, { ...armed, id: 'x', accountKey: 'asl:other' }] };
+    host.onSettingsChanged();
+    host.onPrices([price(100), price(500)]);
+    await host.refreshFirings();
+    for (const [rules] of engine.configure.mock.calls) expect(rules).not.toContain(armed);
+    expect(engine.configure.mock.lastCall?.[0]).toEqual([single]);
+    expect(deps.onEvent).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        kind: 'ruleRefused',
+        feed: true,
+        ruleId: 'r1',
+        message: expect.objectContaining({
+          text: expect.stringMatching(/BTCUSDT is not running\..*only one action\. Keep one, or make a separate rule/),
+        }),
+      }),
+    );
+    expect([executor.send, deps.claim].map((sent) => vi.mocked(sent).mock.calls)).toEqual([[], []]);
+
+    state.settings = { ...state.settings, rules: [armSpikeRule(armed, 9_000)] };
+    host.onSettingsChanged();
+    expect(deps.onEvent).toHaveBeenCalledTimes(2);
+  });
+
+  it('is not reported while turned off or already fired', async () => {
+    const quiet = async (rule: typeof armed, firings = {}) => {
+      const { deps, engine } = await setup({
+        provesFills: () => false,
+        readSettings: () => ({ rules: [rule], current: true, revision: 7 }),
+        readFirings: async () => firings,
+      });
+      expect(engine.configure.mock.lastCall?.[0]).toEqual([]);
+      expect(deps.onEvent).not.toHaveBeenCalled();
+    };
+    await quiet(disarmSpikeRule(armed, 3_000));
+    await quiet(armed, { r1: [{ id: 'f1', armedAt: armed.armedAt, firedAt: 5, host: 'web-1' }] });
+  });
+
+  it('leaves the engine as soon as the exchange says so', async () => {
+    let proves = true;
+    const { host, engine } = await setup({ provesFills: () => proves });
+    expect(engine.configure.mock.lastCall?.[0]).toEqual([armed]);
+    proves = false;
+    host.onPrices([price(100)]);
+    expect(engine.configure.mock.lastCall?.[0]).toEqual([]);
+  });
+});
+
+it('keeps a running firing’s prices arriving after its rule is spent, without feeding them to the engine', async () => {
+  const { host, engine, deps } = await setup();
+  engine.unfinished.mockReturnValue([{ firingId: 'f1', claimed: false, message: null, resting: [] }]);
+  engine.observe.mockReturnValueOnce([record]);
+  host.onPrices([price(100)]);
+  engine.watchedSymbols.mockReturnValue([]);
+  host.onSettingsChanged();
+  expect(deps.watch).toHaveBeenLastCalledWith(['BTCUSDT']);
+  engine.observe.mockClear();
+  host.onPrices([price(101)]);
+  expect(engine.observe).not.toHaveBeenCalled();
+  engine.unfinished.mockReturnValue([]);
+  host.onSettingsChanged();
+  expect(deps.watch).toHaveBeenLastCalledWith([]);
 });
 
 describe('settings', () => {

@@ -70,6 +70,9 @@ A host supplies `SpikeOrders` (its own gated order path), a `SpikeElection`, the
 translator. Never decide here whether a rule fires: `execute.ts` only reports what the venue proved, and an order
 with an unknown answer is reported `unknown`, never sent again. A host that watches a chase's start or must not reload
 between a stop and its confirmation supplies `releaseChase` / `trackWrites`; `noteOutcome` tells it how far a firing got.
+`refusingUnproven` in `host.ts` is the one gate on what `engine.configure` gets: where `capabilities.fillHistory` is
+false, a rule with several actions never reaches the engine, however it was stored. `priceAge.ts` repeats the engine's
+stall limit for prices read outside it; `apps/cli`'s `session.wasm.test.ts` holds the two together.
 
 **Enforced risk mode's policy is here** (TEAL-452,
 `docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):

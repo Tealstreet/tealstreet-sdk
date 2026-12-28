@@ -20,7 +20,7 @@ const market = {
 };
 
 const setup = () => {
-  const state = { simulating: false, autoStop: true, locked: false, ceiling: 0 };
+  const state = { simulating: false, autoStop: true, locked: false, ceiling: 0, stalled: false };
   const limits = new MemoryPreprocessStore();
   const exchange = {
     name: 'bybit',
@@ -41,6 +41,7 @@ const setup = () => {
     simulating: () => state.simulating,
     fatFingerCeiling: () => state.ceiling,
     autoStopActive: () => state.autoStop,
+    priceStalled: () => state.stalled,
     isLocked: () => state.locked,
     notice: vi.fn(),
   });
@@ -129,6 +130,12 @@ describe('a spike rule’s orders', () => {
       await expect(the.orders.market(action())).rejects.toMatchObject({
         outcome: 'notSent',
         message: expect.stringContaining('Max allowed order size is $1.5'),
+      });
+      the.exchange.store.tickers[0].last = 100;
+      whileWaiting = () => void (the.state.stalled = true);
+      await expect(the.orders.market(action())).rejects.toMatchObject({
+        outcome: 'notSent',
+        message: expect.stringContaining('The price is out of date'),
       });
       the.state.ceiling = 0;
       whileWaiting = () => void (the.state.simulating = true);
