@@ -90,6 +90,8 @@ pub struct Source {
     /// Whether the TP and SL types were carried over a row that omitted them: a carried type
     /// is never read-back proof, as master stored none there (TEAL-755).
     pub carried: [bool; 2],
+    /// The attached TP and SL levels' native ids; empty where the source did not carry them.
+    pub levels: [String; 2],
 }
 impl Source {
     /// Drops the leg of `kind` from a row that no longer has it.
@@ -1075,14 +1077,14 @@ impl Blofin {
         };
         // A TP/SL leg's source is only its per-leg field: a TP/SL row's generic
         // `triggerPriceType` read "last" for a mark stop (live, 2026-12-18).
-        let attached = o.attach_algo_orders.first();
+        let attached = |sl| crate::wire::attached_leg(&o.attach_algo_orders, sl);
         let tp_trigger_type = Self::reported_trigger(
             &o.tp_trigger_price_type,
-            attached.map(|leg| leg.tp_trigger_price_type.as_ref()),
+            attached(false).map(|leg| leg.tp_trigger_price_type.as_ref()),
         );
         let sl_trigger_type = Self::reported_trigger(
             &o.sl_trigger_price_type,
-            attached.map(|leg| leg.sl_trigger_price_type.as_ref()),
+            attached(true).map(|leg| leg.sl_trigger_price_type.as_ref()),
         );
         let base = Order {
             id: o.order_id.to_string(),
@@ -1236,17 +1238,23 @@ impl Blofin {
         }
     }
     fn source(o: &OrderRow<'_>) -> Source {
-        let attached = o.attach_algo_orders.first();
-        let (tp, sl, tp_order_price, sl_order_price, tp_type, sl_type) =
-            attached.map_or((0.0, 0.0, 0.0, 0.0, "", ""), |a| {
-                (
-                    a.tp_trigger_price.0,
-                    a.sl_trigger_price.0,
-                    a.tp_order_price.0,
-                    a.sl_order_price.0,
-                    a.tp_trigger_price_type.as_ref(),
-                    a.sl_trigger_price_type.as_ref(),
-                )
+        let [(tp, tp_order_price, tp_type), (sl, sl_order_price, sl_type)] =
+            [false, true].map(|sl| {
+                crate::wire::attached_leg(&o.attach_algo_orders, sl).map_or((0.0, 0.0, ""), |a| {
+                    if sl {
+                        (
+                            a.sl_trigger_price.0,
+                            a.sl_order_price.0,
+                            a.sl_trigger_price_type.as_ref(),
+                        )
+                    } else {
+                        (
+                            a.tp_trigger_price.0,
+                            a.tp_order_price.0,
+                            a.tp_trigger_price_type.as_ref(),
+                        )
+                    }
+                })
             });
         Source {
             execution_baseline: (
@@ -1293,6 +1301,11 @@ impl Blofin {
                 sl_order_price
             },
             carried: [false; 2],
+            levels: [false, true].map(|sl| {
+                crate::wire::attached_level(&o.attach_algo_orders, sl)
+                    .unwrap_or_default()
+                    .to_owned()
+            }),
         }
     }
     fn map_position(&self, cx: &Cx<'_, Pending>, p: &PositionRow<'_>) -> Option<Position> {
