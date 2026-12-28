@@ -860,6 +860,25 @@ describe('reconnecting', () => {
       expect(failed).toHaveBeenCalledTimes(times);
       if (times) expect(failure().result.code).toBe('COMMAND_TIMEOUT');
     });
+
+    it('still gives a lookup the answer that arrives just after its limit', async () => {
+      await connected();
+      // The limit then falls between two of the client's own checks.
+      await vi.advanceTimersByTimeAsync(2_000);
+      snapshot();
+      const { emitter } = engine;
+      failed.mockClear();
+      emitter.on('callMethod:done', failed);
+      emitter.emit('callMethod', { requestId: 'q1', method: 'findOrderByClientOrderId', args: [] });
+      await vi.advanceTimersByTimeAsync(20_000);
+      latest().receive('echo', { id: 1 });
+      await vi.advanceTimersByTimeAsync(10_500);
+      expect(failed).not.toHaveBeenCalled();
+      const { instanceId } = latest().of('init')[0];
+      const data = { requestId: 'q1', success: true, result: { found: false } };
+      latest().receive('msg', { op: 'callMethod:done', accountName: 'Main', instanceId, data });
+      expect(failed).toHaveBeenCalledExactlyOnceWith(data);
+    });
   });
 
   it('re-sends an init the server lost, and redials a silent socket', async () => {

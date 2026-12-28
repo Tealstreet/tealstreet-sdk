@@ -799,6 +799,8 @@ export function createCosignedClient({
     // What arrived before the sleep is delivered after it, and is old.
     if (closed || noticeSleep() || typeof raw !== 'string') return;
     handle(connection, raw);
+    // After it, so an answer that comes just past its limit still counts.
+    unanswered.checkLimits();
     checkMove();
   }
 
@@ -819,7 +821,6 @@ export function createCosignedClient({
     if (isMain) {
       renewIfDue();
       moveWhenQuiet();
-      unanswered.checkLimits();
       orders.retryRenewal();
     }
     if (answerEcho(raw, (message) => sendOn(connection, message))) return;

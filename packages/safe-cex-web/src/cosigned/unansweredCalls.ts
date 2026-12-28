@@ -1,6 +1,7 @@
 /**
  * Calls the server has been sent and not yet answered. An answer comes back only on the connection that
- * carried the call, so once that one is gone the caller is told, instead of waiting two minutes for nothing.
+ * carried the call: the server drops the ones it still owes when that socket ends (`Session::close` in
+ * `sdk-rs/hosts/server`), also when another takes the session over. The caller is then told at once.
  */
 import { WORKER_WRITE_METHODS } from '@tealstreet/safe-cex/src/exchanges/base';
 
@@ -23,8 +24,11 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 export function createUnansweredCalls<Connection>() {
   const calls = new Map<unknown, Call<Connection>>();
 
-  function fail(requestId: unknown, { op, method, reply }: Call<Connection>, cause: string, code: string): void {
+  function fail(requestId: unknown, call: Call<Connection>, cause: string, code: string): void {
+    // A listener told of an earlier failure may have settled this one meanwhile.
+    if (calls.get(requestId) !== call) return;
     calls.delete(requestId);
+    const { op, method, reply } = call;
     const isWrite = op === 'callMethod' && WORKER_WRITE_METHODS.has(method);
     let advice = 'Ask again.';
     if (isWrite) advice = 'It may have been carried out: check before you try again.';

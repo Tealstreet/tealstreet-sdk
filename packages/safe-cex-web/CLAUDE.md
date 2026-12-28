@@ -64,7 +64,8 @@ Usage is in [`README.md`](README.md).
   Every signature goes back on the socket that asked: the server asks again for what it had not read.
   Incoming messages drive this as well as timers, which a hidden page may run only once a minute.
 - **Every call the server owes an answer ends** (`unansweredCalls.ts`, TEAL-1324). An answer comes back only on
-  the connection that carried the call, so all calls of a connection fail once it is replaced, dropped, silent or
+  the connection that carried the call: the server drops what it still owes when a socket ends, also when the next
+  one resumes the session (`Session::close`, `sdk-rs/hosts/server/src/session.rs`). So all calls of a connection fail once it is replaced, dropped, silent or
   slept through; one that changes something fails as `unknown`. Nothing is sent again. Only
   `findOrderByClientOrderId` has a limit of its own here (30 s), because a bot waits for it with an open question;
   other calls keep the engine's 2 minutes, as a long history may need them. Never turn a failed lookup into a miss.
