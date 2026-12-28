@@ -133,6 +133,12 @@ const isAuthOperation = (value: unknown): boolean =>
 const sourceCoordinate =
   /^\s*(?:at (?:async )?(?:(?:[A-Za-z0-9_$.[\]<>]+ )+\()?|[A-Za-z0-9_$.[\]<>/*]*@)(?:(?:file|https?):\/\/)?[A-Za-z0-9_./@:~-]+\.[cm]?[jt]sx?:\d+(?::\d+)?\)?$/;
 
+// The same frames inside a wasm module: its URL or `wasm://wasm/<hash>`, the function's index and its offset.
+const wasmCoordinate =
+  /^\s*(?:at (?:async )?(?:[A-Za-z0-9_$.:[\]<>]+ \()?|[A-Za-z0-9_$.[\]<>/*]*@)(?:https?:\/\/[A-Za-z0-9_./@:~-]+\.wasm|wasm:\/\/wasm\/[A-Za-z0-9_.-]+):wasm-function\[\d+\]:0x[\da-f]+\)?$/i;
+
+const isCoordinate = (line: string): boolean => sourceCoordinate.test(line) || wasmCoordinate.test(line);
+
 type CredentialRole = { start: number; label: string };
 
 // Earliest credential role in free text. Its value boundary is ambiguous, so
@@ -386,6 +392,16 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
       .split('/')
       .map((segment) => redactValueShapes(redactEncodedCredentials(segment)))
       .join('/');
+  // A validated source coordinate is a code-location role, not a field label.
+  const stackLine = (line: string): string => {
+    if (!isCoordinate(line)) return text(line);
+    if (!isParserProjection(line)) return coordinateText(line);
+    // The parser's message is only the frame's function name: drop the name, keep the location.
+    const frame = /^(\s*(?:at (?:async )?)?)[^@(]+?( \(|@)(.+)$/.exec(line);
+    return frame && !isParserProjection(frame[3])
+      ? `${frame[1]}[REDACTED]${frame[2]}${coordinateText(frame[3])}`
+      : text(line);
+  };
   // Keep the text before a credential role; drop the role's value and everything after it.
   const scrubCredentialTail = (safe: string, beforeRecord = false): string | undefined => {
     const role = findCredentialRole(safe, beforeRecord);
@@ -437,13 +453,10 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
       if (sentryQueryRole)
         return text(stripDiagnosticUrlQueries(value.replaceAll('[REDACTED]', '%5BREDACTED%5D')));
       if (path.at(-1) === 'stack') {
-        return value.split('\n').map((line) =>
-          // A validated source coordinate is a code-location role, not a field label.
-          !isParserProjection(line) && sourceCoordinate.test(line) ? coordinateText(line) : text(line),
-        ).join('\n');
+        return value.split('\n').map(stackLine).join('\n');
       }
       // A single host frame carries no `at`.
-      if (path.at(-1) === 'frame' && !isParserProjection(value) && sourceCoordinate.test(`at ${value}`))
+      if (path.at(-1) === 'frame' && !isParserProjection(value) && isCoordinate(`at ${value}`))
         return coordinateText(value);
       const idRole = /^\d+$/.test(path.at(-1) ?? '') ? path.at(-2) : path.at(-1);
       if (isOrderIdKey(idRole) && onlyOrderIds.test(value) && !isParserProjection(value)) return value;

@@ -23,8 +23,8 @@ named as one stays: after `order`, `orders`, `order id` or `orderId=` in text, a
 field or list whose name ends in `orderId(s)`, `orderLinkId(s)` or `algoId(s)`. Its shape is
 bounded to `0x` plus at most 64 hex characters, or at most 40 word characters with a digit;
 the same run anywhere else, or a longer one, is redacted. A V8, Safari or Firefox frame with
-a source coordinate (`stack`, or a lone `frame`) is judged per path segment, so a chunk path
-survives. Error copies keep their `cause`. Snake-case field names are names at any length,
+a source or wasm coordinate (`stack`, or a lone `frame`) is judged per path segment, so a chunk
+path survives. Error copies keep their `cause`. Snake-case field names are names at any length,
 `parameterNames` is a list of names, and `receiptKey` keeps the host's
 `<uuid>:<instance>:<command>` form. A record after a `[venue]` tag is parsed like any other.
 
@@ -96,7 +96,8 @@ excerpt. Discovery includes non-enumerable Error causes and AggregateError membe
 using the same cycle and serialized-work bounds as enumerable children.
 Fixed parser metadata is stable across repeated passes and carries no
 stack excerpt. Validated source coordinates inside a non-parser stack retain
-frame structure, while their text still crosses value-shape and URL redaction.
+frame structure, while their text still crosses value-shape and URL redaction. A frame whose
+function name repeats a parser's message loses the name and keeps its location.
 
 Serialized parser context is pre-collected before sibling projections, independent
 of property order. Prefix text cannot hide a later valid serialized record.

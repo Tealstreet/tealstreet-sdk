@@ -86,6 +86,27 @@ describe('context a report needs', () => {
     expect(redactDiagnosticData({ frame: `t (${url}:1:23456)` })).toEqual({ frame: `t (${url}:1:23456)` });
   });
 
+  it('keeps the coordinates of wasm frames', () => {
+    const engine = 'https://app.example/_next/static/immutable/media/made_up_engine_bg.012abc3defgh_.wasm';
+    const stack = [
+      `    at ${engine}:wasm-function[1234]:0x45678`,
+      `    at made_up::step (${engine}:wasm-function[1234]:0x45678)`,
+      '    at wasm://wasm/0012abcd:wasm-function[77]:0x1ab2',
+      `step@${engine}:wasm-function[1234]:0x45678`,
+    ].join('\n');
+    expect(redactDiagnosticData({ stack })).toEqual({ stack });
+  });
+
+  it("drops a frame name that repeats a parser's message, not the frame's location", () => {
+    const copy = redactDiagnosticData({
+      parser: { name: 'SyntaxError', message: 'madeUpInput' },
+      stack: [`madeUpInput@${url}:2:8081`, `    at madeUpInput (${url}:2:8081)`, `    at a (https://app.example/madeUpInput/a.js:1:2)`].join('\n'),
+    });
+    expect(copy.stack.split('\n')).toEqual([`[REDACTED]@${url}:2:8081`, `    at [REDACTED] (${url}:2:8081)`, '[REDACTED]']);
+    // A second pass, as after the worker, changes nothing.
+    expect(redactDiagnosticData(copy)).toEqual(copy);
+  });
+
   it('judges each segment of a frame path', () => {
     const { stack } = redactDiagnosticData({ stack: `    at a (https://app.example/${hex32}${hex32}/a.js:1:2)` });
     expect(stack).toBe('    at a (https://app.example/[REDACTED]/a.js:1:2)');
