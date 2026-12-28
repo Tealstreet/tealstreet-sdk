@@ -14,6 +14,7 @@ import type { ConnectionCloseDiagnostic, TimerLatenessBucket } from './connectio
 import { HOWWebSocket } from './HOWWebSocket';
 import { CreateAxiosHttpOverWebsocketAdapterOptions, HOWWebSocketAuthState, LatencyEntry } from './types';
 
+import { startAnswerWait } from './answerWait';
 import { budgetDiagnostic, requestBudgetMs, requestClass, type RequestClass } from './requestBudget';
 
 export class UnsupportedVenueRouteError extends Error {
@@ -548,6 +549,7 @@ export type DisposableAxiosAdapter = AxiosAdapter & {
   prepare(config: InternalAxiosRequestConfig): Promise<PreparedTunnelRequest>;
   /** Opaque TS/legacy requests only; never managed engine release proof. */
   prepareLegacy(config: InternalAxiosRequestConfig): Promise<PreparedTunnelRequest>;
+  reconnect(): void;
   dispose(): void;
 };
 
@@ -635,6 +637,7 @@ const createAxiosHttpOverWebsocketAdapter = (
         websocketRequest.url,
         (config as InternalAxiosRequestConfig & { requestClass?: RequestClass }).requestClass,
       );
+      const isWrite = (config as InternalAxiosRequestConfig & { isWrite?: boolean }).isWrite === true;
       const timeoutMs = requestBudgetMs(kind, config.timeout);
       const deadline = startedAt + timeoutMs;
       // Set once the deadlines exist below; how far past its own deadline an expiry ran.
@@ -1009,16 +1012,20 @@ const createAxiosHttpOverWebsocketAdapter = (
                     return;
                   }
                   const onAbort = () => {
-                    clearTimeout(timeoutTimer);
+                    cancelTimeout();
                     howWebSocket.off('sub:' + nonce);
                     removeAbort(onAbort);
                     reject(abortError());
                   };
-                  const timeoutTimer = setTimeout(() => {
-                    removeAbort(onAbort);
-                    howWebSocket.off('sub:' + nonce);
-                    reject(createTimeoutError(routeContext));
-                  }, responseTimeoutMs);
+                  const cancelTimeout = startAnswerWait(
+                    responseTimeoutMs,
+                    () => {
+                      removeAbort(onAbort);
+                      howWebSocket.off('sub:' + nonce);
+                      reject(createTimeoutError(routeContext));
+                    },
+                    () => isWrite,
+                  );
                   addAbort(onAbort);
 
                   howWebSocket.once('sub:' + nonce, async (data: any) => {
@@ -1058,7 +1065,8 @@ const createAxiosHttpOverWebsocketAdapter = (
                       // Tunnel frames carry only {data, status, headers}, so without this
                       // the response config is empty and per-request suppression flags
                       // are lost.
-                      if (remainingTime() <= 0) throw createTimeoutError(routeContext);
+                      // A write's answer counts however late: it says what the venue did.
+                      if (remainingTime() <= 0 && !isWrite) throw createTimeoutError(routeContext);
                       resolve({ ...data, config });
                     } catch (error) {
                       if (
@@ -1077,7 +1085,7 @@ const createAxiosHttpOverWebsocketAdapter = (
                       (tunnelError as any).config = config;
                       reject(tunnelError);
                     } finally {
-                      clearTimeout(timeoutTimer);
+                      cancelTimeout();
                       removeAbort(onAbort);
                     }
                   });
@@ -1098,7 +1106,7 @@ const createAxiosHttpOverWebsocketAdapter = (
                       routeContext,
                     );
                   } catch (error) {
-                    clearTimeout(timeoutTimer);
+                    cancelTimeout();
                     removeAbort(onAbort);
                     howWebSocket.off('sub:' + nonce);
                     reject(error);
@@ -1118,6 +1126,10 @@ const createAxiosHttpOverWebsocketAdapter = (
     tunnelLatency: () => lastSocket?.tunnelLatency,
     prepare: (config: InternalAxiosRequestConfig) => prepare(config),
     prepareLegacy: (config: InternalAxiosRequestConfig) => prepare(config, true),
+    /** Replaces this adapter's own sockets. A request one already took and nobody answers fails, and is never sent again. */
+    reconnect: () => {
+      for (const socket of ownedSockets.values()) socket.replaceSocket();
+    },
     dispose: () => {
       if (disposed) return;
       disposed = true;

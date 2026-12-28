@@ -256,6 +256,55 @@ describe('HOWWebSocket reconnect recovery (real socket stack, fake tunnel)', () 
     expect(FakeTunnelSocket.latest().sent.filter((frame) => frame.type === 'rpc.http')).toHaveLength(1);
   });
 
+  it('replaces a socket that slept: a request nobody answered fails and is never sent again', async () => {
+    FakeTunnelSocket.nextModes = [{ holdHttp: true }];
+    const inFlight = track(adapter({ ...instrumentsInfo(), method: 'POST', data: '{}' }));
+    await advance(3_000);
+    const slept = FakeTunnelSocket.latest();
+    expect(slept.sent.filter((frame) => frame.type === 'rpc.http')).toHaveLength(1);
+    adapter.reconnect();
+    // The old socket takes nothing new while it waits for that answer.
+    const next = track(adapter(instrumentsInfo()));
+    await advance(1_900);
+    expect([inFlight.state(), next.state()]).toEqual(['pending', 'pending']);
+    await advance(200);
+    expect(inFlight.state()).toBe('rejected');
+    await expectOk(next);
+    const replacement = FakeTunnelSocket.latest();
+    expect(replacement).not.toBe(slept);
+    expect(replacement.sent.filter((frame) => frame.type === 'rpc.http')).toHaveLength(1);
+    expect(slept.sent.filter((frame) => frame.type === 'rpc.http')).toHaveLength(1);
+  });
+
+  it('keeps an answer that was already on its way when a slept socket is replaced', async () => {
+    FakeTunnelSocket.nextModes = [{ replyAfterMs: 3_000 }];
+    const inFlight = track(adapter({ ...instrumentsInfo(), method: 'POST', data: '{}' }));
+    while (!FakeTunnelSocket.latest()?.sent.some((frame) => frame.type === 'rpc.http')) await advance(100);
+    const slept = FakeTunnelSocket.latest();
+    await advance(2_000);
+    adapter.reconnect();
+    await expectOk(inFlight, 1_200);
+    await advance(100);
+    expect(FakeTunnelSocket.latest()).not.toBe(slept);
+  });
+
+  it('reads an answer that was waiting when the silence limit ran out, then still reconnects', async () => {
+    FakeTunnelSocket.nextModes = [{ holdHttp: true }];
+    const post = { ...instrumentsInfo(60_000), method: 'POST', data: '{}' };
+    const inFlight = track(adapter(post));
+    await advance(3_000);
+    const silent = FakeTunnelSocket.latest();
+    // No pong for 25 s after opening, as when the page sleeps: the timer runs before the answer is read.
+    silent.mode.silent = true;
+    await advance(23_000);
+    expect(inFlight.state()).toBe('pending');
+    const { nonce } = silent.sent.find((frame) => frame.type === 'rpc.http')!;
+    silent.serverSend({ type: 'rpc.http', nonce, data: { status: 200, headers: {}, data_raw: '{}' } });
+    await advance(2_000);
+    expect(inFlight.state()).toBe('resolved');
+    expect(FakeTunnelSocket.latest()).not.toBe(silent);
+  });
+
   it('stale native state waits under the original deadline and never sends expired work', async () => {
     const current = captureHOW();
     await expectOk(track(adapter(instrumentsInfo())));
