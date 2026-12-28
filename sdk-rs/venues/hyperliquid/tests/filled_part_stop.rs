@@ -132,8 +132,9 @@ impl Run {
             command: 90,
             ids: ids.iter().map(|id| (*id).into()).collect(),
         });
-        // Behind a waiting order it starts on the engine's next turn, at this same instant.
-        actions.extend(self.later(0.));
+        // Woken behind a waiting order, its first read is refused inside that callback and
+        // asked again 1 ms later.
+        actions.extend(self.later(1.));
         actions
     }
     fn answer(&mut self, request: &HttpRequest, body: &str) -> Vec<Action> {
