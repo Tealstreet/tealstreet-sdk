@@ -9,8 +9,8 @@ measurement tables, so new rows here are only needed for a hand-approved ceiling
 
 ## 2026-12-27 — #4835 raises the combined ceiling
 
-SDK #4835 CI measured `0d302fe9ce` at the size below. The commit after it changes only a few checks in the
-enforced-risk crate. The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
+#4835 (Auto SL waiting status in the CLI) CI measured `0d302fe9ce` at the size below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
 
 | module | PR B | cap before | cap after |
 | --- | ---: | ---: | ---: |
