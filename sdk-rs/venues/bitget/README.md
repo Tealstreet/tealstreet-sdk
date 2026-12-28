@@ -104,8 +104,8 @@ so an entry amend preserves its TP/SL before the next REST refresh.
 
 Trading uses sequenced jobs for orders, brackets, conditional stops and account
 settings. Native amendments send a fresh `newClientOid`; cancellation retains
-the original native `loss_plan` or `pos_loss` identity. Ambiguous writes halt the remaining writes of that action and are
-never retried. This is the recorded stop-after-UNKNOWN parity exception
+the original native `loss_plan` or `pos_loss` identity. Ambiguous writes are never retried and halt the
+remaining writes of that action, except the legs behind a placed stop (TEAL-1297). This is the recorded stop-after-UNKNOWN parity exception
 (Sean/daxx, 2026-11-08): legacy TS can continue after an unproven acknowledgement.
 Venue-authored terminal write failures retain acknowledged IDs and say
 `We couldn’t confirm this change. Check your open orders before trying again.`.
@@ -298,6 +298,59 @@ leave the stop unmovable. If the row is unlisted, ambiguous or malformed, the
 amend is refused `notSent` with `PROTECTIVE_AMEND_REFUSED`; it never borrows a
 live price or guesses market execution.
 See [Classic modify TPSL](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan).
+
+### Stops sent together with other orders (TEAL-1297)
+
+A batch goes out in three steps (`place_calls`): the orders that fill at once and the entries, then the
+stops and take profits, then the closing orders that rest. A sized stop is capped at the position plus
+the batch's entries on that side, less the closing orders of the first step (`plan_size`). It never goes
+above that sum, and a stop sent on its own keeps the position as its cap.
+
+Measured on a unified account in hedge mode, 2026-12-27:
+
+- A stop above the open size is refused whole, `25225`, while its entry still rests. Once the entry has
+  filled, a stop for the sum is accepted right after it.
+- A resting reduce-only limit counts against the size of a stop sent after it. A stop sent first keeps
+  its full size and the limits still rest, also when they add up to the whole position.
+- With no position, both a sized and a whole-position stop are refused, `31008`.
+
+A stop raised for an entry is sent once more at the position's own size after any definite refusal,
+as a new order with its own `clientOid`. An unknown answer is never followed by a second stop. An
+entry in a refused Classic batch is taken out of the stop's size.
+
+So an entry that fills at once is covered. An entry that rests is only reported: the user is told how
+much has no stop, or that none was placed when the second send does not land either. Those notices use
+`order.partially_filled`, the warning code that both page and hosted accounts show. Classic uses the
+same rules; its refusal of a too-large stop has not been measured.
+
+From the first stop on, every leg stands alone. A stop, take profit or resting close that is refused or
+gets no clear answer holds back nothing behind it, and is itself never sent again. The result reports
+each failure in the order it was sent, as "not placed" or "sent but not confirmed", and names any leg
+that was not sent. Going on after an unknown answer uses the engine's bounded lease
+(`plan_independent_placements`), taken before the stop goes out, for up to 39 legs behind it. Entries
+still stop at an unknown answer.
+
+### A stop for an entry that may rest (TEAL-1297)
+
+On a unified account the stop or take profit is put on the entry itself (`stops_on_entries`), and the
+separate stop keeps only the open position and what fills at once. From flat no separate stop is sent, so
+the command answers with the entry's ID alone. A client ID given for that stop is on no order: once the
+entry is accepted, a warning names it (`unusedClientOrderId` on the engine event), so nobody looks it up.
+
+Measured live 2026-12-28, XRPUSDT, hedge and one-way:
+
+- Nothing is listed until something fills. Then Bitget lists one stop for exactly the filled size, and
+  the same stop grows as more fills. A stop and a take profit on one entry share one order.
+- Cancelling the rest of the entry leaves that stop in place. It can be moved and cancelled by its ID.
+- When it triggers it closes only its own size; the rest of the position stays.
+- Its client ID is its own order ID and nothing on it names the entry, so after a fresh start it is an
+  ordinary sized stop. Bitget moves and cancels it by either ID. Auto SL claims a stop by its tag or its own record, so it never takes this one.
+- In one-way mode an entry that flips a position gets a stop for the whole order, more than what is left
+  open. A flip therefore keeps the separate stop.
+
+These also keep the separate stop: Classic (not measured), Auto SL's own stops, a stop smaller than the
+position and its entries together, several stops of one kind on a side, an entry that already has its own,
+and a price on the wrong side of the entry.
 
 ## Planned maintenance reconnect
 
