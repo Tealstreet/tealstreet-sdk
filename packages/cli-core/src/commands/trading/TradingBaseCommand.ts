@@ -1,7 +1,7 @@
 import { BaseCommand } from '../BaseCommand';
 import type { CommandContext, CommandResult } from '../Command';
 import type { ExchangeLike } from '../../types';
-import { OrderSide, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { add, adjust } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
 import { amountPrecisionOf } from '../../utils/marketPrecision';
@@ -11,7 +11,7 @@ import { nativeCloseSize, prepareCliAmendPrice } from '../../order/prepareCliOrd
 import { requireCliMarket } from '../../order/requireCliMarket';
 import type { Market } from '@tealstreet/safe-cex/src/types';
 import { nativeAmountRules } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
-import { roundPercentageCloseSize } from '@tealstreet/script-api-core/src/order/orderPricing';
+import { assertSendableOrderSize, roundPercentageCloseSize } from '@tealstreet/script-api-core/src/order/orderPricing';
 import {
   isPriceToken,
   isUsdSizeToken,
@@ -21,11 +21,22 @@ import {
   usdSizeAmount,
 } from '../../order/orderTokens';
 
-// Preserve MEXC's original native intent until shared preparation can validate it.
-const roundParsedSize = (exchange: ExchangeLike, market: Market, raw: number, roundDown = false): number => {
+// MEXC's published step is in coins. Order preparation rounds an opening size by contracts, but refuses a closing one
+// that isn't whole contracts, so that is rounded down here. It must not reach 0, a stop's whole position (TEAL-1207).
+const roundParsedSize = (
+  exchange: ExchangeLike,
+  market: Market,
+  raw: number,
+  roundDown = false,
+  closing = false,
+): number => {
   const rules = nativeAmountRules(market, exchange.name);
-  if (roundDown) return roundToNearestMultipleDown(raw, rules?.step ?? amountPrecisionOf(market));
-  return rules?.basePerContract !== undefined ? raw : adjust(raw, amountPrecisionOf(market));
+  if (roundDown) return roundToNearestMultipleDown(raw, rules.step);
+  if (rules.basePerContract === undefined) return adjust(raw, amountPrecisionOf(market));
+  if (!closing) return raw;
+  const size = roundToNearestMultipleDown(raw, rules.step);
+  assertSendableOrderSize(raw, size, { symbol: market.symbol, type: OrderType.Market });
+  return size;
 };
 
 class OrderArgumentError extends Error {
@@ -228,7 +239,8 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * @param defaultPercentScope which scope a bare `%` resolves to
    *        when no `%bal`/`%pos` suffix is present. Entry commands
    *        (`buy`, non-reduce `chase`) pass `'balance'`; exit commands
-   *        (`close`, reduce-only `stop`/`chase`) pass `'position'`.
+   *        (`close`, reduce-only `stop`/`chase`) pass `'position'`,
+   *        which also rounds a MEXC size down to whole contracts.
    * @param price resolved order price; omitted for market-price sizing.
    * @param sizeFraction share of the requested size, applied before lot rounding.
    * @param roundDown floor scale shares so lot rounding cannot exceed the allocation.
@@ -244,6 +256,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
     sizeFraction = 1,
     roundDown = false,
   ): number {
+    const closing = defaultPercentScope === 'position';
     const parsed = parseOrderSize(size, { allowPercent: allowPercentage, defaultPercentScope });
     if (!parsed.ok) {
       throw new Error(
@@ -268,7 +281,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
         // `contractSize`, so `close 50%` on an OKX-shaped market asked for a
         // multiple of the position rather than half of it.
         const full = nativeCloseSize(exchange, position);
-        return defaultPercentScope === 'position'
+        return closing
           ? roundPercentageCloseSize(full, Math.min(pct, 100) * sizeFraction, market, exchange.name)
           : roundParsedSize(exchange, market, (full * pct * sizeFraction) / 100, roundDown);
       }
@@ -291,7 +304,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
       // explanation in `notionalToSize`.
       if (market.isInverse) {
         const contractSize = market.contractSize && market.contractSize > 0 ? market.contractSize : 1;
-        return roundParsedSize(exchange, market, notional / contractSize, roundDown);
+        return roundParsedSize(exchange, market, notional / contractSize, roundDown, closing);
       }
       const conversionPrice =
         price === undefined
@@ -301,10 +314,16 @@ export abstract class TradingBaseCommand extends BaseCommand {
         throw new Error(`Price not available for ${symbol}`);
       }
       // See notionalToSize — linear venues can still carry a ctVal (OKX).
-      return roundParsedSize(exchange, market, baseToNativeContracts(market, notional / conversionPrice), roundDown);
+      return roundParsedSize(
+        exchange,
+        market,
+        baseToNativeContracts(market, notional / conversionPrice),
+        roundDown,
+        closing,
+      );
     }
 
-    return this.notionalToSize(exchange, symbol, parsed.size.usd * sizeFraction, price, roundDown);
+    return this.notionalToSize(exchange, symbol, parsed.size.usd * sizeFraction, price, roundDown, closing);
   }
 
   /**
@@ -338,13 +357,14 @@ export abstract class TradingBaseCommand extends BaseCommand {
     notional: number,
     price?: number,
     roundDown = false,
+    closing = false,
   ): number {
     // Without it a contract would be sized as one coin, and a chase would start unchecked by enforced risk mode.
     const market = requireCliMarket(exchange, symbol);
 
     if (market.isInverse) {
       const contractSize = market.contractSize && market.contractSize > 0 ? market.contractSize : 1;
-      return roundParsedSize(exchange, market, notional / contractSize, roundDown);
+      return roundParsedSize(exchange, market, notional / contractSize, roundDown, closing);
     }
 
     // Use the same validated tick-rounded price that order preparation sends.
@@ -359,7 +379,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
     // on its linear swaps (1000 DOGE, 0.01 BTC), so the base amount has to be
     // divided by it to get the native contract count.
     const baseAmount = notional / conversionPrice;
-    return roundParsedSize(exchange, market, baseToNativeContracts(market, baseAmount), roundDown);
+    return roundParsedSize(exchange, market, baseToNativeContracts(market, baseAmount), roundDown, closing);
   }
 
   /**
