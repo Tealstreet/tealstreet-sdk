@@ -327,7 +327,8 @@ fn generated_metadata_is_current_including_ts_inheritance_and_prompt_presets() {
 #[test]
 fn every_registered_ts_command_has_a_native_route_or_an_explicit_hosted_refusal() {
     let catalog: Vec<Value> = serde_json::from_str(include_str!("../src/catalog.json")).unwrap();
-    assert_eq!(catalog.len(), 59);
+    // 60 since TEAL-431 added `options`, which hosted EXEC refuses (display.rs).
+    assert_eq!(catalog.len(), 60);
     for row in catalog {
         let mut p = port();
         let name = row["name"].as_str().unwrap();

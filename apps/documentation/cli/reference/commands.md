@@ -605,6 +605,30 @@ Source: `MarginCommand.ts`.
 
 ---
 
+### `options` {#options}
+
+Read option chains and account greeks on the focused account. Read-only: it
+never places an order.
+
+| Form | Result |
+| ---- | ------ |
+| `options chains` | Every option chain the account lists, with its expiries and the next one |
+| `options chain BTC` | The nearest expiry's markets: strike, right, bid, ask, mark, mark IV, delta |
+| `options chain BTC --expiry 2026-12-26` | One expiry, as a UTC date (or epoch milliseconds) |
+| `options chain BTC --right put --min 90000 --max 110000` | Puts only, within a strike range |
+| `options chain ETH --chain ETH-USD` | One chain, when an underlying has more than one |
+| `options greeks` | Account greeks per underlying, with their convention and units |
+
+A `—` is a value the venue did not publish, never zero. A greek convention of
+`unmeasured` means its scale is not established, so do not compare it with
+another venue's. An account without option markets refuses with the venue's own
+message. Scripts get the same three reads as `api.getOptionChains`,
+`api.getOptionChain` and `api.getAccountGreeks`.
+
+Source: `packages/cli-core/src/commands/trading/OptionsCommand.ts`.
+
+---
+
 ### `spot`
 
 Spot balances when the exchange exposes them. `spot --all` for multi-account.
@@ -1091,7 +1115,7 @@ REPL. With a subcommand, it runs one-shot.
 | ------------------------------------------------------------------------------------- | --------------------- | ------------------------------------------------------------------------------------ |
 | `interactive` _(default)_                                                             | `i`                   | Launch REPL. `-a <name>`, `--simple`, `--disable-all` accepted                       |
 | `exec <command…>`                                                                     | —                     | One-shot. `-a <account>`, `-s <symbol>` for context scoping                          |
-| `buy` / `sell` / `close` / `cancel` / `scale` / `chase` / `nuke` / `balance` / `stop` | —                     | Shorthand wrappers around `exec <verb> …`. All accept `-a` / `-s`                    |
+| `buy` / `sell` / `close` / `cancel` / `scale` / `chase` / `nuke` / `balance` / `stop` / `options` | —                     | Shorthand wrappers around `exec <verb> …`. All accept `-a` / `-s`; `options` also takes its `--chain` / `--expiry` / `--right` / `--min` / `--max` |
 | `login` / `logout` / `auth`                                                           | `whoami` (for `auth`) | Sign in through the browser, sign out, show who is signed in                         |
 | `account` (group)                                                                     | `accounts`            | `list` / `add` / `remove` / `default` / `symbol` / `exchanges` / `import` / `export` |
 | `cross-trade` (group)                                                                 | `crosstrade`          | Manage and run the cross-trade engine (configs at `~/.tealstreet/cross-trade.json`)  |

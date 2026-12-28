@@ -422,6 +422,18 @@
     ]
   },
   {
+    "name": "options",
+    "aliases": [],
+    "description": "Option chains, one chain, and account greeks",
+    "examples": [
+      "options chains",
+      "options chain BTC",
+      "options chain BTC --expiry 2026-12-26 --right call --min 90000 --max 110000",
+      "options chain ETH --chain ETH-USD",
+      "options greeks"
+    ]
+  },
+  {
     "name": "last-price",
     "aliases": [
       "lp",

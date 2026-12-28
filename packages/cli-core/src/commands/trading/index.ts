@@ -23,6 +23,7 @@ export { LeverageCommand } from './LeverageCommand';
 export { MarginModeCommand } from './MarginModeCommand';
 export { MaxCommand } from './MaxCommand';
 export { SwarmCommand } from './SwarmCommand';
+export { OptionsCommand } from './OptionsCommand';
 
 // Price commands
 export { LastPriceCommand, MarkPriceCommand, IndexPriceCommand } from './PriceCommand';

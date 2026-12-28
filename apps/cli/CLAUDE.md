@@ -1045,6 +1045,13 @@ name}` footer segment auto-runs the named script ~1×/sec
   read an app position-history store, while CLI has no equivalent store.
   An on-demand `fetchHistoricalFills` call would be a thinner,
   venue-limited contract, not parity.
+- **Shorthand flags are forwarded, never allowed through wholesale.** The
+  `tealstreet options …` wrapper in `src/index.ts` declares each REPL flag it
+  passes on (`--chain`/`--expiry`/`--right`/`--min`/`--max`) and re-appends it
+  as `--flag=value`. Do not switch a
+  wrapper to `allowUnknownOption`: commander would then hand a mistyped flag to
+  the REPL parser, which ignores unknown names, and a one-shot order would go
+  out without it.
 - **Script retry idempotency is checked before the first attempt.**
   `retry N script:<name>` must refuse a non-idempotent script before
   user code runs at all. `runScriptStep` performs this preflight; the

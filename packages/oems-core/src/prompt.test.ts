@@ -218,6 +218,9 @@ describe('read tools in the prompt', () => {
     // And one that takes neither must not be sent round the same loop.
     expect(marker('getMarkets')).toContain('no way to page past this');
     expect(marker('getMarkets')).not.toContain('limit');
+    // An option chain is cut by rows; an expiry or a strike range reaches the rest.
+    expect(marker('getOptionChain')).toContain('expiry or a strike range');
+    expect(marker('getOptionChains')).toContain('no way to page past this');
     // A book LOOKS narrowable — it has `depth` — and is not: the cap is
     // applied after the venue answers.
     expect(marker('getOrderbook')).toContain('nearest the touch');

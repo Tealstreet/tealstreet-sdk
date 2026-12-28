@@ -367,6 +367,7 @@ describe('the allowlist matches the command registry', () => {
     'index-price',
     'chart',
     'chasers',
+    'options',
   ];
 
   it('carries buy, sell and close under every registered name', () => {

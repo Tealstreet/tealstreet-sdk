@@ -23,6 +23,7 @@ import type {
   PrintKind,
   RunCommandResult,
 } from '../api/CoreApi.types';
+import type { OptionReadExchange } from '../options/optionReads';
 import type { MaybePromise } from './AdapterContext';
 import type { classifyExposure } from '../order/enforcedRisk';
 
@@ -62,7 +63,7 @@ export type ClassifyExposure = typeof classifyExposure;
  * `ExchangeManager` and mobile through a bridge; none of them hands over the
  * same class, and the body only ever calls these members.
  */
-export interface HostExchange {
+export interface HostExchange extends OptionReadExchange {
   readonly name?: ExchangeName;
   /** Bitget's detected account mode; absent before detection and on every other venue. */
   readonly bitgetAccountMode?: 'classic' | 'uta';

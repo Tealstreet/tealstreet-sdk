@@ -41,10 +41,15 @@ Write both as plain object and array literals.
 | Positions, orders, balances                          |  ✅  | ✅  | ✅  |   ✅   |
 | Order book, candles                                  |  ✅  | ✅  | ✅  |   ✅   |
 | `getHistoricalPosition`                              |  —   | ✅  |  —  |   ✅   |
+| Option chains and account greeks ¹                   |  ✅  | ✅  | ✅  |   ✅   |
 | Utilities (`api.utils.*`), output (`api.io.*`)       |  ✅  | ✅  | ✅  |   ✅   |
 | React and components (`api.react`, `api.components`) |  —   | ✅  |  —  |   —    |
 | Click and size helpers (`api.ui.*`)                  |  —   | ✅  |  —  |   —    |
 | DOM hotkey registration (`api.domHotkey.*`)          |  —   | ✅  |  —  |   —    |
+
+¹ `getOptionChains`, `getOptionChain` and `getAccountGreeks`. Every runtime
+offers them; an account without option markets rejects the call with the venue's
+message rather than answering empty.
 
 The web extras are not favouritism — they are things that only mean something
 where there is a screen. `api.components` returns React elements; there is no

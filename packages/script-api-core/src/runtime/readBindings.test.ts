@@ -94,6 +94,35 @@ describe('invoke flattens a tool argument object onto the adapter signature', ()
     CORE_READ_BINDINGS.getCombinedBalance.invoke(adapter, { accounts: ['a', 'b'] });
     expect(calls).toEqual([{ method: 'getCombinedBalance', args: [{ accounts: ['a', 'b'] }] }]);
   });
+
+  it('passes getOptionChain a query of only the set filters, and the account separately', () => {
+    const { adapter, calls } = recordingAdapter();
+    CORE_READ_BINDINGS.getOptionChain.invoke(adapter, {
+      account: 'derive',
+      underlying: 'ETH',
+      chain: null,
+      expiry: 1_766_649_600_000,
+      right: 'call',
+      strikeMin: null,
+      strikeMax: 4_000,
+    });
+    expect(calls).toEqual([
+      {
+        method: 'getOptionChain',
+        args: [{ underlying: 'ETH', expiry: 1_766_649_600_000, right: 'call', strikeMax: 4_000 }, 'derive'],
+      },
+    ]);
+  });
+
+  it('passes getOptionChains and getAccountGreeks the account', () => {
+    const { adapter, calls } = recordingAdapter();
+    CORE_READ_BINDINGS.getOptionChains.invoke(adapter, { account: 'bybit' });
+    CORE_READ_BINDINGS.getAccountGreeks.invoke(adapter, { account: 'bybit' });
+    expect(calls).toEqual([
+      { method: 'getOptionChains', args: ['bybit'] },
+      { method: 'getAccountGreeks', args: ['bybit'] },
+    ]);
+  });
 });
 
 /**
@@ -118,5 +147,15 @@ describe('invoke refuses malformed arguments', () => {
     expect(() => CORE_READ_BINDINGS.getTickers.invoke(adapter, { symbols: 'BTCUSDT', account: 'main' })).toThrow(
       /must be an array of strings/,
     );
+  });
+
+  it('requires an option chain underlying and a known right', () => {
+    const { adapter } = recordingAdapter();
+    expect(() => CORE_READ_BINDINGS.getOptionChain.invoke(adapter, { account: 'main', underlying: null })).toThrow(
+      /"underlying" is required/,
+    );
+    expect(() =>
+      CORE_READ_BINDINGS.getOptionChain.invoke(adapter, { account: 'main', underlying: 'BTC', right: 'straddle' }),
+    ).toThrow(/"right" must be one of/);
   });
 });

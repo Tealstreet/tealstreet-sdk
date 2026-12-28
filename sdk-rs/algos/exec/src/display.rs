@@ -442,6 +442,8 @@ pub(crate) fn evaluate(
             Ok(position(&target,store))
         }
         "margin"=>Ok(margin(store)),"spot"=>Ok(spot(store)),"max"=>max(symbol,args,store),
+        // Option reads need a venue call the hosted store does not hold (TEAL-431): refuse visibly.
+        "options"=>return Some(failed("Option chains and greeks are not available through hosted EXEC; use the standalone CLI or a script".into())),
         "status"=>Ok(format!("Account: {}\nExchange: {}\nSymbol: {symbol}",store["accountName"].as_str().unwrap_or("Not connected"),store["venue"].as_str().unwrap_or("Not connected"))),
         "symbol"=>match args.get(1) {None=>Ok(format!("Current symbol: {symbol}\nUsage: symbol <symbol>")),Some(typed)=>resolve(store,typed).map(|s|format!("Symbol set to {s}")).ok_or_else(||format!("Unknown symbol \"{}\" on {}.",typed.to_uppercase(),s(store,"venue")))},
         "markets"=> {let mut symbols=rows(store,"markets").iter().map(|m|s(m,"symbol")).collect::<Vec<_>>();symbols.sort();Ok(format!("Available markets ({}):\n{}",symbols.len(),symbols.chunks(4).map(|chunk|format!("  {}",chunk.join("\t"))).collect::<Vec<_>>().join("\n")))},

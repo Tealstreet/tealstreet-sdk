@@ -5,6 +5,7 @@ export { CORE_API_VERSION } from './version';
 
 // API contract — types only, no runtime values.
 export type {
+  AccountGreeks,
   AccountInfo,
   AccountOpts,
   Balance,
@@ -33,6 +34,9 @@ export type {
   Market,
   OpeningOrderSizing,
   ReducedOrderCut,
+  OptionChainQuery,
+  OptionChainRow,
+  OptionChainSummary,
   Order,
   OrderPartResult,
   OrderBook,
