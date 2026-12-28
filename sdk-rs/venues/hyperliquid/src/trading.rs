@@ -693,7 +693,9 @@ impl Hyperliquid {
                     return;
                 }
                 let Some(old) = cx.store.order(&id).cloned() else {
-                    cx.refuse_command(Operation::Mutation, not_sent("Order not found"));
+                    let reason = self.unmatched_client_id(cx, &id, "changed");
+                    let reason = reason.unwrap_or_else(|| "Order not found".into());
+                    cx.refuse_command(Operation::Mutation, not_sent(reason));
                     return;
                 };
                 let target = self.amend_target(cx, &old);
@@ -2219,29 +2221,33 @@ impl Hyperliquid {
                 .iter()
                 .any(|o| o.client_order_id.as_deref() == Some(id))
     }
-    /// The order a cancel names, by its oid or by its cloid: a full-position trigger is
-    /// answered with no oid, so the cloid is the only ID its caller was given (TEAL-1121).
+    /// The order a cancel names. The engine has already swapped a listed row's cloid for its
+    /// oid, so a cloid seen here matched no single row.
     fn cancel_target<'s>(&self, cx: &'s Cx<'_, Pending>, id: &str) -> Result<&'s Order, String> {
-        if let Some(order) = cx.store.order(id).or_else(|| cx.store.lost_order(id)) {
-            return Ok(order);
-        }
+        cx.store
+            .order(id)
+            .or_else(|| cx.store.lost_order(id))
+            .ok_or_else(|| {
+                self.unmatched_client_id(cx, id, "cancelled")
+                    .unwrap_or_else(|| unreconciled_cancel(cx.store, id))
+            })
+    }
+    /// Why a cloid names no single open order, when the account can tell (TEAL-1121).
+    fn unmatched_client_id(&self, cx: &Cx<'_, Pending>, id: &str, done: &str) -> Option<String> {
         if !valid_cloid(id) {
-            return Err(unreconciled_cancel(cx.store, id));
+            return None;
         }
-        if let Some(order) = cx.store.order_by_client_id(id) {
-            return Ok(order);
-        }
+        // HL keeps no cloid unique, so two rows cannot say which one is meant.
         let shared = |o: &Order| o.client_order_id.as_deref() == Some(id);
-        Err(if cx.store.orders().iter().any(shared) {
+        if cx.store.orders().iter().any(shared) {
+            return Some(format!(
+                "More than one open order has the client ID {id}, so none was {done}. Use the order in Open Orders."
+            ));
+        }
+        (cx.store.loaded().orders && self.client_id_held(cx, id)).then(|| {
             format!(
-                "More than one open order has the client ID {id}, so none was cancelled. Cancel it from Open Orders."
+                "Hyperliquid hasn’t listed order {id} yet, so it can’t be matched and wasn’t {done}. Try again in a moment."
             )
-        } else if cx.store.loaded().orders && self.client_id_held(cx, id) {
-            format!(
-                "Hyperliquid hasn’t listed order {id} yet, so it can’t be matched and wasn’t cancelled. Try again in a moment."
-            )
-        } else {
-            unreconciled_cancel(cx.store, id)
         })
     }
     /// A refused placement never rested, so its record no longer holds its cloid.
