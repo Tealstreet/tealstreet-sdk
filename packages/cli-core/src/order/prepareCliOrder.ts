@@ -42,9 +42,6 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
   replacing: readonly Order[] = [],
 ): PlaceOrderOpts => {
   const market = requireCliMarket(exchange, opts.symbol);
-
-  // `ExchangeLike.name` is a plain string; every venue check downstream treats
-  // an unrecognised one as "not this venue" and fails closed.
   const exchangeName = exchange.name as ExchangeName;
 
   // Tradfi preflight. `classifyMarket` reads from `Market.info` with no new
@@ -57,6 +54,32 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
   const tradfiMsg = tradfiPreflightMessage(opts.symbol, exchangeName, classifyMarket(exchangeName, market));
   if (tradfiMsg) throw new ScriptValidationError(tradfiMsg);
 
+  return prepareUnasked(exchange, opts, notice, replacing);
+};
+
+/**
+ * A spike rule's reduce-only order: the same policy without the TradFi preflight. Nobody is there to answer it, and a
+ * position must not stay open over a warning; the venue decides.
+ */
+export const prepareRuleClose = <
+  T extends { symbol: string; type: PlaceOrderOpts['type']; amount: number; reduceOnly: true },
+>(
+  exchange: ExchangeLike,
+  opts: T,
+  notice: (cut: string) => void,
+): PlaceOrderOpts => prepareUnasked(exchange, opts, notice, []);
+
+const prepareUnasked = <T extends { symbol: string; type: PlaceOrderOpts['type']; amount: number }>(
+  exchange: ExchangeLike,
+  opts: T,
+  notice: (cut: string) => void,
+  replacing: readonly Order[],
+): PlaceOrderOpts => {
+  const market = requireCliMarket(exchange, opts.symbol);
+
+  // `ExchangeLike.name` is a plain string; every venue check downstream treats
+  // an unrecognised one as "not this venue" and fails closed.
+  const exchangeName = exchange.name as ExchangeName;
   const rounded = prepareOrder(opts, { market, exchangeName });
 
   const clamped = clampReduceOnlyOrder(rounded, {

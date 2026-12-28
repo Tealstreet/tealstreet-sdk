@@ -454,14 +454,18 @@ or in the web app. The rules come from the same engine in both.
   are always off until you turn them on.
 - **Opening needs [Auto SL](#auto-sl).** The order is sized down to your max
   loss and carries its stop. `fatfinger`, `budget` and a degraded connection
-  stop an opening order as they stop one you type; they never stop a close.
+  stop an opening order as they stop one you type; they never stop a close. The
+  web app's Fat Finger Protection limit is also checked when the order is sent.
 - **Locked positions are never closed** by a rule.
 - **After the price connection was interrupted**, a rule that was already
   running still sends its closing steps, but no opening ones.
 - **An order whose answer is lost is never sent again.** The CLI tells you it
   may still be open.
 - **Simulation turns rules off here**: `simulation on` gives the account's
-  rules up to another open device, and this CLI sends nothing for them.
+  rules up to another open device, and this CLI places nothing for them. It
+  still cancels a limit a rule left waiting and stops its chase. A partly
+  filled opening limit on Hyperliquid stays open with its own stop, and the CLI
+  says so, because cancelling it would need a new stop.
 - **Closing the CLI** cancels the limits its rules placed and stops their
   chases. If it ends without doing so, the next start names what may still be
   open.

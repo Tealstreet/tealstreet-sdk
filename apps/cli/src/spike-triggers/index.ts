@@ -100,6 +100,7 @@ const runAccount = (
     exchange,
     limits,
     simulating,
+    fatFingerCeiling: () => readSpikeSettings()?.fatFingerCeiling ?? 0,
     autoStopActive: (symbol, side) => autoStopActive(exchange, name, symbol, side),
     isLocked: (symbol, side) =>
       locks().some((lock) => lock.account === name && lock.symbol === symbol && lock.side === side),

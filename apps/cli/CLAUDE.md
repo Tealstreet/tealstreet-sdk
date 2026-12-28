@@ -469,7 +469,10 @@ The CLI HOSTS the crate's `SpikeEngineHost` through the host shared with the web
   engine's own 5 s wait ends the firing unsent. Keep the claim timeout under that wait.
 - **Orders take the typed command's path** (`orders.ts`): `prepareCliOrder`, `openingGuards`, `startCliChase`, the
   audit log. A deferred Auto SL opening is sized as it is sent, so the size told to the engine is `cliOrderAsSent`.
-- **Simulation is standing `off`**, and every send and cancel is refused `notSent`; stopping a chase still works.
+  `fatFingerCeiling` (USD, synced) is asked again at every opening send, as on the web. A rule's close skips the TradFi
+  preflight (`prepareRuleClose`); a typed close does not. No order id back is audited `sent, not confirmed`.
+- **Simulation is standing `off`**: every send is refused `notSent`, and so is every cancel except of a rule's own limit.
+  Stopping a chase still works.
 - **On exit** `stopAutoStop()` stops the hosts, then `spikeOrdersEnded()` waits up to 5 s for their cancels and chases
   before the exchanges stop. `left-behind.ts` files name their process, so a CLI still running is not taken for dead.
 - **Rules are saved whole against the critical revision** (`saveSpikeTriggers`); a rule this version cannot read is

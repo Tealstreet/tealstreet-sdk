@@ -4,7 +4,10 @@ import type { SpikeAction } from '@tealstreet/script-api-core/src/order/spikeTri
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MemoryPreprocessStore } from '@tealstreet/cli-core';
+import { recordSpikeEvent } from '../audit-log';
 import { createCliSpikeOrders } from './orders';
+
+vi.mock('../audit-log', () => ({ recordSpikeEvent: vi.fn() }));
 
 const market = {
   symbol: 'BTCUSDT',
@@ -15,7 +18,7 @@ const market = {
 };
 
 const setup = () => {
-  const state = { simulating: false, autoStop: true, locked: false };
+  const state = { simulating: false, autoStop: true, locked: false, ceiling: 0 };
   const limits = new MemoryPreprocessStore();
   const exchange = {
     name: 'bybit',
@@ -34,6 +37,7 @@ const setup = () => {
     exchange: exchange as unknown as ExchangeLike,
     limits,
     simulating: () => state.simulating,
+    fatFingerCeiling: () => state.ceiling,
     autoStopActive: () => state.autoStop,
     isLocked: () => state.locked,
     notice: vi.fn(),
@@ -46,6 +50,7 @@ const action = (over: Partial<SpikeAction> = {}) =>
 
 let the: ReturnType<typeof setup>;
 beforeEach(() => {
+  vi.clearAllMocks();
   the = setup();
 });
 
@@ -68,6 +73,57 @@ describe('a spike rule’s orders', () => {
     });
     expect(the.exchange.placeOrder).not.toHaveBeenCalled();
     expect(the.exchange.cancelOrders).not.toHaveBeenCalled();
+  });
+
+  it('cancels a rule’s own resting limit while simulating, and nothing else', async () => {
+    await the.orders.limit(action(), 99);
+    the.state.simulating = true;
+    await the.orders.cancel([{ id: 'o1', symbol: 'BTCUSDT' }] as never);
+    expect(the.exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith([{ id: 'o1', symbol: 'BTCUSDT' }]);
+    await expect(the.orders.cancel([{ id: 'o1' }, { id: 'other' }] as never)).rejects.toMatchObject({
+      outcome: 'notSent',
+    });
+    expect(the.exchange.cancelOrders).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks the USD fat finger ceiling as it sends an opening, and never on a close', async () => {
+    the.state.ceiling = 1.5;
+    await the.orders.market(action());
+    the.exchange.store.tickers[0].last = 200;
+    for (const send of [() => the.orders.market(action()), () => the.orders.limit(action(), 150)])
+      await expect(send()).rejects.toMatchObject({
+        outcome: 'notSent',
+        message: expect.stringContaining('Max allowed order size is $1.5'),
+      });
+    the.exchange.store.tickers = [];
+    await expect(the.orders.market(action())).rejects.toMatchObject({ outcome: 'notSent' });
+    expect(the.exchange.placeOrder).toHaveBeenCalledTimes(1);
+    await the.orders.market(action({ kind: 'reduceOnly', side: 'sell' }));
+    expect(the.exchange.placeOrder).toHaveBeenCalledTimes(2);
+  });
+
+  it('never holds up a close on a TradFi market, and refuses an opening there', async () => {
+    const stock = { ...market, symbol: 'SHOPUSDT', info: { symbolType: 'stock', underlyingTicker: 'SHOP' } };
+    the.exchange.store.markets = [stock];
+    const opening = action({ symbol: 'SHOPUSDT' });
+    const closing = action({ symbol: 'SHOPUSDT', kind: 'reduceOnly', side: 'sell' });
+    expect(the.orders.refusal(opening, stock as never)).toContain('agreement');
+    expect(the.orders.refusal(closing, stock as never)).toBeUndefined();
+    await the.orders.market(closing);
+    await the.orders.limit(closing, 100);
+    await the.orders.stop('SHOPUSDT', 'sell' as never, 90, 0.01);
+    expect(the.exchange.placeOrder).toHaveBeenCalledTimes(3);
+  });
+
+  it('records an order answered without an id as sent, not confirmed', async () => {
+    await the.orders.market(action());
+    expect(recordSpikeEvent).toHaveBeenLastCalledWith('main', expect.any(String), { orderIds: ['o1'] });
+    the.exchange.placeOrder.mockResolvedValueOnce([]);
+    await the.orders.market(action());
+    expect(recordSpikeEvent).toHaveBeenLastCalledWith('main', expect.any(String), {
+      ok: false,
+      error: 'sent, not confirmed',
+    });
   });
 
   it('holds an opening to the trader’s fat finger and budget limits, and never a close', async () => {

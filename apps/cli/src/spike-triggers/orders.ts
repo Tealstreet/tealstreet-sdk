@@ -1,17 +1,18 @@
 import type { ExchangeLike, PreprocessStore } from '@tealstreet/cli-core';
-import type { ExchangeName, OrderSide, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import type { ExchangeName, Market, OrderSide, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import type { SpikeAction } from '@tealstreet/script-api-core/src/order/spikeTriggers/engine';
 import type { SpikeOrders, SpikeSent } from '@tealstreet/script-api-core/src/order/spikeTriggers/execute';
 
 import { cliOrderAsSent, mayHaveTakenEffect } from '@tealstreet/cli-core/src/order/enforcedRisk/gate';
 import { accountHealthRefusal, checkBudget, enforceFatfinger } from '@tealstreet/cli-core/src/order/openingGuards';
-import { prepareCliOrder } from '@tealstreet/cli-core/src/order/prepareCliOrder';
+import { prepareCliOrder, prepareRuleClose } from '@tealstreet/cli-core/src/order/prepareCliOrder';
 import { startCliChase } from '@tealstreet/cli-core/src/order/startCliChase';
 import { tradfiPreflightMessage } from '@tealstreet/safe-cex/src/instrument-class/describe';
 import { classifyMarket } from '@tealstreet/safe-cex/src/instrument-class/resolve';
 import { OrderTimeInForce, OrderType } from '@tealstreet/safe-cex/src/types';
+import { convertFromNativeSizeToQuote } from '@tealstreet/safe-cex/src/utils/sizing';
 import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
-import { recordSpikeEvent } from '../audit-log';
+import { recordSpikeEvent, type SpikeAuditDetail } from '../audit-log';
 import { describeCause } from '../error-cause';
 
 const notSent = (error: unknown): Error =>
@@ -22,6 +23,8 @@ export interface SpikeOrdersHost {
   readonly exchange: ExchangeLike;
   readonly limits: PreprocessStore;
   readonly simulating: () => boolean;
+  /** The account settings' largest opening order in USD, as the web holds it; 0 when off. */
+  readonly fatFingerCeiling: () => number;
   /** Whether Auto SL keeps a stop on this side of the symbol: without it nothing opens. */
   readonly autoStopActive: (symbol: string, side: 'long' | 'short') => boolean;
   readonly isLocked: (symbol: string, side: 'long' | 'short') => boolean;
@@ -34,21 +37,36 @@ export const createCliSpikeOrders = ({
   exchange,
   limits,
   simulating,
+  fatFingerCeiling,
   autoStopActive,
   isLocked,
   notice,
 }: SpikeOrdersHost): SpikeOrders => {
   /** Chase ids by the job the executor knows them as. */
   const chases = new Map<string, string>();
+  /** The rules' own limits, the only orders cancelled while simulating. */
+  const limitIds = new Set<string>();
 
   const refuseSimulated = () => {
     if (simulating()) throw notSent(new Error('Simulation is on, so nothing is sent'));
   };
 
-  const audited = async <T>(summary: string, idsOf: (result: T) => readonly string[], run: () => Promise<T>) => {
+  /** The web's order path asks this at every send, so a rule armed under it is asked again as it fires. */
+  const enforceCeiling = ({ symbol, amount, price }: PlaceOrderOpts) => {
+    const ceiling = fatFingerCeiling();
+    if (!(ceiling > 0)) return;
+    const market = exchange.store?.markets?.find((row) => row.symbol === symbol) as Market | undefined;
+    const ticker = exchange.store?.tickers?.find((row) => row.symbol === symbol);
+    const at = price || ticker?.mark || ticker?.last;
+    if (!market || !at) throw new Error('The price is unknown, so the fat finger limit could not be checked');
+    if (convertFromNativeSizeToQuote(amount, market, at) > ceiling)
+      throw new Error(`Fat Finger Protection: Max allowed order size is $${ceiling}`);
+  };
+
+  const audited = async <T>(summary: string, detailOf: (result: T) => SpikeAuditDetail, run: () => Promise<T>) => {
     try {
       const result = await run();
-      recordSpikeEvent(account, summary, { orderIds: [...idsOf(result)] });
+      recordSpikeEvent(account, summary, detailOf(result));
       return result;
     } catch (error) {
       recordSpikeEvent(account, summary, { ok: false, error: describeCause(error) });
@@ -64,9 +82,12 @@ export const createCliSpikeOrders = ({
       exchange.syncAccountState?.();
       if (!opts.reduceOnly) {
         enforceFatfinger(limits, opts.symbol, opts.amount);
+        enforceCeiling(opts);
         notional = checkBudget(limits, exchange, opts.symbol, opts.amount, opts.price);
       }
-      prepared = prepareCliOrder(exchange, opts, notice);
+      prepared = opts.reduceOnly
+        ? prepareRuleClose(exchange, { ...opts, reduceOnly: true }, notice)
+        : prepareCliOrder(exchange, opts, notice);
     } catch (error) {
       throw notSent(error);
     }
@@ -82,7 +103,7 @@ export const createCliSpikeOrders = ({
       [opts.side, opts.amount, opts.symbol, opts.type, opts.price, opts.reduceOnly && 'reduce-only']
         .filter(Boolean)
         .join(' '),
-      ({ ids }) => ids,
+      ({ ids }) => (ids.length > 0 ? { orderIds: [...ids] } : { ok: false, error: 'sent, not confirmed' }),
       () => send(opts),
     );
 
@@ -95,8 +116,16 @@ export const createCliSpikeOrders = ({
 
   return {
     market: (action) => place({ ...base(action), type: OrderType.Market }),
-    limit: (action, price) =>
-      place({ ...base(action), type: OrderType.Limit, price, timeInForce: OrderTimeInForce.GoodTillCancel }),
+    limit: async (action, price) => {
+      const sent = await place({
+        ...base(action),
+        type: OrderType.Limit,
+        price,
+        timeInForce: OrderTimeInForce.GoodTillCancel,
+      });
+      sent.ids.forEach((id) => limitIds.add(id));
+      return sent;
+    },
     stop: async (symbol, side, price, amount) => {
       const { ids } = await place({
         symbol,
@@ -112,9 +141,10 @@ export const createCliSpikeOrders = ({
     cancel: (orders) =>
       audited(
         `cancel ${orders.map(({ id }) => id).join(',')}`,
-        () => [],
+        () => ({}),
         async () => {
-          refuseSimulated();
+          // turning simulation on ends the rules, and a limit left behind would still fill
+          if (!orders.every(({ id }) => limitIds.has(id))) refuseSimulated();
           if (!exchange.cancelOrders) throw notSent(new Error('This exchange cancels no orders here'));
           await exchange.cancelOrders([...orders]);
         },
@@ -122,7 +152,7 @@ export const createCliSpikeOrders = ({
     startChase: (action, job) =>
       audited(
         `chase ${action.side} ${action.size} ${action.symbol} reduce-only`,
-        () => [],
+        () => ({}),
         async () => {
           refuseSimulated();
           try {
@@ -144,8 +174,10 @@ export const createCliSpikeOrders = ({
     },
     refusal: (action, market) => {
       const venue = exchange.name as ExchangeName;
+      // a close is never held up by a warning nobody is there to answer
+      if (action.kind !== 'open') return undefined;
       const tradfi = tradfiPreflightMessage(action.symbol, venue, classifyMarket(venue, market));
-      if (tradfi || action.kind !== 'open') return tradfi ?? undefined;
+      if (tradfi) return tradfi;
       if (!autoStopActive(action.symbol, action.side === 'buy' ? 'long' : 'short'))
         return 'Auto SL is not running for this side, so the position would have no stop';
       return accountHealthRefusal(exchange);
