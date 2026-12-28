@@ -27,6 +27,8 @@ export interface World {
   infos: { at: number; message: string }[];
   answer: (kind: Send['kind']) => Answer;
   current: boolean;
+  /** The side whose count of orders may be low now, as a landed fill the position has not moved by leaves it. */
+  lowSide: 'long' | 'short' | undefined;
   /** `enforcedRiskGate.ts`'s, set once the oracle has loaded the module. */
   placementAmountOf: (order: Order, nativeSize: number) => number | undefined;
 }
@@ -40,6 +42,7 @@ export const world: World = {
   infos: [],
   answer: () => ({}),
   current: true,
+  lowSide: undefined,
   placementAmountOf: () => {
     throw new Error('the web gate is not loaded');
   },

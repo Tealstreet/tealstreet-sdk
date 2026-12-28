@@ -691,6 +691,10 @@ const FAMILIES: Record<string, Family> = {
     sample: { first: 140, keep: [147, 194, 235, 330, 362, 378] },
     run: (rng) => maintainerCase(rng, ['hyperliquid', 'bitrue'], LATE_KINDS),
   },
+  // the side's count may leave out an order of ours, so its stop only moves nearer until that is proven (TEAL-1214)
+  'web.lowCount': { cases: 240, run: (rng) => maintainerCase(rng, LOW_COUNT_VENUES, LOW_COUNT_KINDS) },
+  // the same while a replacement is on its way
+  'web.lowCountLate': { cases: 160, run: (rng) => maintainerCase(rng, ['hyperliquid', 'bitrue'], LOW_COUNT_LATE_KINDS) },
 };
 
 // --- the maintainer: seeded events on a clock ----------------------------------------------------------------
@@ -782,6 +786,18 @@ const LATE_KINDS = [
   'flat',
   'reopen',
 ];
+/** Two that amend a stop, and Coinbase, which places another and cancels the old one. */
+const LOW_COUNT_VENUES = ['bybit', 'kraken', 'coinbase', 'coinbase', 'coinbase'];
+const LOW_COUNT_KINDS = ['frame', 'low', 'low', 'proven', 'proven', 'balance', 'balance', 'balance', 'grow', 'resize', 'drop', 'entry'];
+/** Most cases are one of these: a first stop, one held and then let go, a nearer one, the other side's count, an entry. */
+const LOW_COUNT_SCRIPTS = [
+  ['lowHere', 'shrink', 'shrink', 'proven', 'frame'],
+  ['frame', 'lowHere', 'grow', 'grow', 'shrink', 'shrink', 'proven'],
+  ['frame', 'lowThere', 'shrink', 'shrink', 'proven'],
+  // the resting entry's own stop is held too
+  ['frame', 'entry', 'lowHere', 'shrink', 'shrink', 'proven'],
+];
+const LOW_COUNT_LATE_KINDS = [...LATE_KINDS, 'entry', 'low', 'low', 'proven', 'balance', 'balance', 'balance'];
 const SLOT_KINDS = [
   'frame',
   'occupy',
@@ -829,6 +845,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
   const resting = kinds === RESTING_KINDS;
   /** Bybit's API, the demo account's included: its slot rows carry `stopScope: 'position'`. */
   const bybitRows = venue.startsWith('bybit') || venue === 'paper';
+  const script = kinds === LOW_COUNT_KINDS && rng.chance(0.75) ? rng.pick(LOW_COUNT_SCRIPTS) : undefined;
   const mode = {
     ...genMode(rng),
     enabled: true,
@@ -954,8 +971,9 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
   const owned = rng.chance(0.4) ? { fresh: true } : rng.chance(0.5) ? undefined : { ids: {}, fresh: true };
   settle(mode, owned, T0);
   const sized = ['kraken', 'bitrue', 'hyperliquid', 'coinbase'].includes(venue);
-  const late = kinds === LATE_KINDS;
-  const echo = !late && (resting || rng.chance(0.7));
+  const late = kinds === LATE_KINDS || kinds === LOW_COUNT_LATE_KINDS;
+  const lowCount = kinds === LOW_COUNT_KINDS || kinds === LOW_COUNT_LATE_KINDS;
+  const echo = script !== undefined || (!late && (resting || rng.chance(0.7)));
   /** The sends no list shows yet, each as the rows the venue's engine made of it, and the stops whose cancel it took. */
   let unlisted: Order[][] = [];
   let taken: string[] = [];
@@ -963,6 +981,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
   world.engine = engine;
   world.book = book;
   world.current = true;
+  world.lowSide = undefined;
   world.sends = [];
   world.warnings = [];
   world.infos = [];
@@ -992,6 +1011,13 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
       const refused = { error: 'the slot is taken', outcome: 'rejected', venueCode: '102114' };
       answers.push(refused);
       return refused;
+    }
+    // a scripted case's venue takes every write and lists it at once
+    if (script) {
+      const taken: Answer = { ids: kind === 'place' ? [`p${++seq}`] : [] };
+      answers.push(taken);
+      echoed(kind, taken);
+      return taken;
     }
     const roll = kind === 'cancel' && (venue === 'coinbase' || late) ? rng.next() / 6 : rng.next();
     if (late && kind === 'place' && roll >= 0.08) {
@@ -1059,7 +1085,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
 
   // the side's first stops, around the price the core gives it now
   const price0 = priced();
-  const first = kinds === COINBASE_ENTRY_KINDS || oneSlot || resting ? 0 : rng.int(0, 3);
+  const first = kinds === COINBASE_ENTRY_KINDS || oneSlot || resting || script ? 0 : rng.int(0, 3);
   for (let i = 0; i < first; i += 1) {
     const own = rng.chance(0.7);
     engine.store.orders.push(
@@ -1082,6 +1108,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
     balance?: number;
     pending?: typeof extraEntries;
     incomplete?: boolean;
+    low?: typeof world.lowSide;
     stale?: boolean;
   }[] = [];
   let leg: { trigger: number; restless: boolean } | undefined;
@@ -1342,6 +1369,18 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
         missing = store.loaded.positionsComplete || rng.chance(0.3) ? undefined : store.positions;
         if (missing) store.positions = [];
         break;
+      case 'low':
+        world.lowSide = rng.chance(0.75) === (side === PositionSide.Long) ? 'long' : 'short';
+        break;
+      case 'lowHere':
+        world.lowSide = sideName(side);
+        break;
+      case 'lowThere':
+        world.lowSide = side === PositionSide.Long ? 'short' : 'long';
+        break;
+      case 'proven':
+        world.lowSide = undefined;
+        break;
       case 'resizeUp':
         changeResting(rng.pick([1.5, 2, 4]));
         break;
@@ -1371,6 +1410,11 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
         store.positions = [position(held + size())];
         break;
       }
+      case 'shrink': {
+        const held = (store.positions[0]?.extra as { contractsNative?: number } | undefined)?.contractsNative ?? 0;
+        store.positions = [position(Math.max(1, Math.floor(held / lot / 2)) * lot)];
+        break;
+      }
       case 'resize':
         store.positions = [position(size())];
         break;
@@ -1389,18 +1433,18 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
         break;
     }
   };
-  const firstKind = oneSlot ? 'occupy' : kinds === KINDS || kinds === BOOK_KINDS || kinds === COINBASE_KINDS || late ? 'frame' : 'entry';
+  const firstKind = oneSlot ? 'occupy' : lowCount ? rng.pick(['frame', 'low']) : kinds === KINDS || kinds === BOOK_KINDS || kinds === COINBASE_KINDS || late ? 'frame' : 'entry';
   // a list that keeps dropping and showing the trader's order, which rests all along
   const flickers = oneSlot && rng.chance(0.5);
   const drawKind = () => {
     if (!flickers || rng.chance(0.1)) return rng.pick(kinds);
     return filler && engine.store.orders.includes(filler) ? 'hide' : 'show';
   };
-  const steps = oneSlot || late || resting ? rng.int(10, 24) : rng.int(4, 10);
+  const steps = script ? script.length : oneSlot || late || resting ? rng.int(10, 24) : rng.int(4, 10);
   for (let i = 0; i < steps; i += 1) {
     // Coinbase starts closed at times: a leftover stop on a side never seen open is named, not cancelled
     const closed = i === 0 && kinds === COINBASE_KINDS && rng.chance(0.15);
-    const kind = i > 0 ? drawKind() : closed ? 'closed' : firstKind;
+    const kind = script ? script[i] : i > 0 ? drawKind() : closed ? 'closed' : firstKind;
     leg = undefined;
     entries = undefined;
     takeProfit = undefined;
@@ -1414,8 +1458,9 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
       ...(entries ? { entries } : {}),
       ...(takeProfit ? { takeProfit } : {}),
       ...(ordersReadAt === undefined ? {} : { ordersReadAt }),
+      ...(world.lowSide ? { low: world.lowSide } : {}),
       ...(resting ? { stale: engine.store.loaded.ordersStale } : {}),
-      ...(kinds === BOOK_KINDS || resting
+      ...(kinds === BOOK_KINDS || lowCount || resting
         ? {
             balance: adjustedBalance,
             pending: extraEntries,
@@ -1424,7 +1469,8 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
         : {}),
     });
     (maintainer.scheduleAutoStopMaintenance as (account: string) => void)(ACCOUNT);
-    await clock.tickAsync(rng.pick(STEPS));
+    // past the 15 s a move nearer holds the stop there anyway
+    await clock.tickAsync(script ? 31_000 : rng.pick(STEPS));
   }
   await clock.tickAsync(40_000);
   const ownerNow = String(
