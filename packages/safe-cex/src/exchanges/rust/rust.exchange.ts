@@ -162,6 +162,7 @@ import { parseLighterApiKeyIndex } from '../lighter/lighter.utils';
 import { BROKER_ID as OKX_BROKER_ID } from '../okx/okx.types';
 import { BROKER_ID as PHEMEX_BROKER_ID } from '../phemex/phemex.types';
 import { txflowClientOrderIdRule } from '../txflow/txflow.client-id';
+import { createAwakeClock } from './awakeClock';
 import { captureAccountData } from './accountDataGate';
 import { AlgoControlWatch, tabSeenEnds } from './algoControlWatch';
 import { mapAsterDEXSignerSetup } from './asterdexSignerSetup';
@@ -397,13 +398,15 @@ const synchronizedEngineTransport = (noteClockJump: (now: number, utc: number) =
   // suspend. Clock reads record a correction and defer resync; EngineHost
   // applies protocol time outside the physical HTTP handoff.
   const origin = virtualClock.getCurrentTimeMs();
-  const started = performance.now();
+  const clock = createAwakeClock();
+  const started = clock.now();
   let sampledMonotonic = started;
   let sampledWall = Date.now();
   return {
     ...nativeTransport(),
+    awaitAnswer: clock.awaitAnswer,
     now: () => {
-      const monotonic = performance.now();
+      const monotonic = clock.now();
       const wall = Date.now();
       const now = origin + (monotonic - started);
       if (Number.isFinite(monotonic) && Number.isFinite(wall)) {
