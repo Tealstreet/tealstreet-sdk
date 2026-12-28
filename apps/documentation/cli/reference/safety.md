@@ -250,6 +250,10 @@ the web app would be:
   or for the reasons the web app refuses an order (for example, the trade has
   no stop loss, or it already risks more than the max loss). The refusal says
   why, and nothing is sent.
+- **A percentage max loss waits for your balance.** If the balance of the coin
+  the market is margined in has not arrived yet, an opening order is refused
+  with `Not sent. The account’s data is not loaded yet.` Try again once it has.
+  A fixed max loss does not wait.
 - **An order that would flip your position** is handled in one of two ways. If
   its new position fits nothing, only the closing part is sent, reduce-only,
   and the CLI says so:
@@ -433,6 +437,45 @@ stop. With Auto SL on:
   says why.
 - **An opening `chase` or `twap` is refused.** The stop has to move as it fills,
   which only the interactive CLI does. Closing ones start as usual.
+
+---
+
+## Spike rules {#spike-rules}
+
+A spike rule watches one symbol's last traded price and places orders when it
+moves by a set amount within a set time, for example "if BTC falls 1% within
+30 seconds, close half". Write and turn on rules with [`spike`](./commands.md#spike)
+or in the web app. The rules come from the same engine in both.
+
+- **They run while the interactive CLI or the web app is open**, on one device
+  at a time per account. An open web app tab takes over from the CLI at once.
+  With both closed, no rule runs.
+- **A rule fires once per time you turn it on**, or once per cooldown if it
+  repeats. Before any order goes out, the firing is claimed on the server, so
+  the CLI and the web app can never both fire it. If the claim gets no answer,
+  nothing is sent.
+- **A rule turned on places real orders without asking.** New and changed rules
+  are always off until you turn them on.
+- **Opening needs [Auto SL](#auto-sl).** The order is sized down to your max
+  loss and carries its stop. `fatfinger`, `budget` and a degraded connection
+  stop an opening order as they stop one you type; they never stop a close. The
+  web app's Fat Finger Protection limit is also checked when the order is sent.
+- **Locked positions are never closed** by a rule.
+- **After the price connection was interrupted**, a rule that was already
+  running still sends its closing steps, but no opening ones.
+- **An order whose answer is lost is never sent again.** The CLI tells you it
+  may still be open.
+- **Simulation turns rules off here**: `simulation on` gives the account's
+  rules up to another open device, and this CLI places nothing for them. It
+  still cancels a limit a rule left waiting and stops its chase. A partly
+  filled opening limit on Hyperliquid stays open with its own stop, and the CLI
+  says so, because cancelling it would need a new stop.
+- **Closing the CLI** cancels the limits its rules placed and stops their
+  chases. If it ends without doing so, the next start names what may still be
+  open.
+
+Every firing and its orders are printed in the terminal, listed by `spike list`
+and, with [`audit on`](./commands.md#audit), kept in the audit log.
 
 ---
 

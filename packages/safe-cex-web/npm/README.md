@@ -28,7 +28,7 @@ import { hyperliquid } from '@tealstreet/cosigned-client/hyperliquid';
 
 export async function connect(server: {
   url: string; // wss://host/account
-  getToken: () => Promise<string>; // asked for on every connection attempt
+  getToken: () => Promise<string>; // asked for on every connection attempt and before a token runs out
   wallet: string; // the 0x address that holds the funds
   apiWallet: string; // the address of an API wallet approved for it
   apiWalletKey: string; // that API wallet's private key; it stays in the page
@@ -82,6 +82,11 @@ export async function buyLimit(exchange: BaseExchange, symbol: string, amount: n
   never sent again: check the open orders first.
 - `getToken` is asked for each connection and renewal, of the server and of the tunnel. Always return
   a current token.
+- From 2 minutes before a token runs out, the client asks for the next one and changes to a new
+  connection without a gap: `onConnection` and `current` stay true, and chasers and TWAPs keep running.
+  It asks again every 5 to 20 seconds until `getToken` returns a token that ends later, so return a new
+  one while the old one still has a minute left. A token that isn't a JWT with an `exp` is used until
+  the server closes the connection; the client then reconnects.
 - One client per page. Add every account to it; `close()` ends their sessions on the server.
 - A dropped connection resumes the same session if it returns within 60 seconds of the server
   noticing the drop, which can itself take about 30 seconds. After that the server disposes of the

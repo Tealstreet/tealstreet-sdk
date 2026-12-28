@@ -75,6 +75,10 @@ quantity. For amount 11/max 5/step 1, the primary entry is `[3,3,3,1]` (sum 10),
 while SL and TP are each `[11]`. The kept entry under-allocation does not change
 attached protection quantities; standalone stops retain the primary split policy.
 
+A Spot limit order, IOC and FOK included, refuses attached SL/TP before anything is sent
+(`refusesRestingEntryLegs`, TEAL-1285): the children are orders of their own, sent without
+waiting for the fill, so one could fill although the entry never did. Market orders keep them.
+
 After a definite native batch item refusal in a successful HTTP response, USD-M
 and COIN-M continue later chunks and attached children, matching the reference's
 per-item logging loop. Returned signature-error rows also continue without

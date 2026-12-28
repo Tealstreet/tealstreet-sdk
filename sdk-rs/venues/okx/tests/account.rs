@@ -282,6 +282,157 @@ fn position_tombstone_and_new_equity_win_over_inflight_rest() {
     assert_eq!(e.store().balance().total, 6000.0);
 }
 
+/// A BTC-USDT-SWAP row; `pos` "0" is what OKX sends for a position that is flat.
+fn position_row(hedged: bool, mode: &str, pos: &str) -> String {
+    let side = if hedged { "long" } else { "net" };
+    let (margin, lever) = if pos == "0" {
+        ("0", "3")
+    } else {
+        ("200", "10")
+    };
+    format!(
+        r#"{{"instId":"BTC-USDT-SWAP","pos":"{pos}","posSide":"{side}","avgPx":"39000","lever":"{lever}","upl":"50","liqPx":"30000","mgnMode":"{mode}","imr":"{margin}","mmr":"20"}}"#
+    )
+}
+
+fn push_position(
+    e: &mut Engine<Okx>,
+    private: safe_cex_engine::SocketId,
+    hedged: bool,
+    mode: &str,
+    pos: &str,
+) {
+    let row = position_row(hedged, mode, pos);
+    ws(
+        e,
+        private,
+        &format!(r#"{{"arg":{{"channel":"positions"}},"data":[{row}]}}"#),
+    );
+    prepared(e, 6.0);
+}
+
+/// An engine whose only position arrived on the stream, in this mode.
+fn holding(hedged: bool, mode: &str) -> (Engine<Okx>, safe_cex_engine::SocketId) {
+    let (mut e, private, _, pending) = startup();
+    complete(&mut e, pending, "", 5.0);
+    push_position(&mut e, private, false, "cross", "0");
+    assert!(e.store().positions().is_empty());
+    e.store_mut().set_hedged(hedged);
+    push_position(&mut e, private, hedged, mode, "5");
+    assert_eq!(e.store().positions().len(), 1);
+    (e, private)
+}
+
+const MODES: [(&str, &str); 2] = [("isolated", "cross"), ("cross", "isolated")];
+
+/// The position, the margin it uses and its setting: what a flat row for the other mode must leave.
+fn held(e: &Engine<Okx>) -> impl PartialEq + std::fmt::Debug + use<> {
+    let setting = e.store().setting("BTCUSDT").unwrap();
+    let balance = e.store().balance();
+    (
+        e.store().positions().to_vec(),
+        (balance.used, balance.upnl),
+        (setting.margin_type, setting.leverage),
+    )
+}
+
+/// Live OKX, TEAL-1313: a cross entry placed or cancelled beside an isolated position pushes a
+/// size-0 cross row, which must not close the isolated one.
+#[test]
+fn a_flat_row_for_the_other_mode_leaves_the_held_position_and_its_own_closes_it() {
+    for hedged in [false, true] {
+        for (mode, other) in MODES {
+            let (mut e, private) = holding(hedged, mode);
+            let before = held(&e);
+            push_position(&mut e, private, hedged, other, "0");
+            assert_eq!(held(&e), before, "hedged={hedged} {mode}");
+            push_position(&mut e, private, hedged, mode, "0");
+            assert!(e.store().positions().is_empty(), "hedged={hedged} {mode}");
+            assert_eq!(e.store().balance().used, 0.0, "hedged={hedged} {mode}");
+        }
+    }
+}
+
+/// A full list may also name the other mode's flat position, before or after the live one. It must
+/// not replace what is stored for the live one, whose own close right after still lands.
+#[test]
+fn a_flat_row_beside_a_live_one_in_a_full_list_changes_nothing() {
+    for hedged in [false, true] {
+        for (mode, other) in MODES {
+            for flat_first in [false, true] {
+                let case = format!("hedged={hedged} {mode} flat_first={flat_first}");
+                let (mut e, private) = holding(hedged, mode);
+                let before = held(&e);
+                let mut rows = [
+                    position_row(hedged, mode, "5"),
+                    position_row(hedged, other, "0"),
+                ];
+                if flat_first {
+                    rows.reverse();
+                }
+                let private = resweep(
+                    &mut e,
+                    private,
+                    r#"{"balData":[{"ccy":"USDT","eq":"5000"}]}"#,
+                    &rows.join(","),
+                    "",
+                    10.0,
+                );
+                assert_eq!(held(&e), before, "{case}");
+                push_position(&mut e, private, hedged, mode, "0");
+                assert!(e.store().positions().is_empty(), "{case}");
+                assert_eq!(e.store().balance().used, 0.0, "{case}");
+            }
+        }
+    }
+}
+
+/// An unreadable row keeps the stored copy; the other mode's flat row is no proof it closed, its own is.
+#[test]
+fn only_its_own_flat_row_ends_a_position_whose_list_row_is_unreadable() {
+    for (mode, other) in MODES {
+        for (flat_mode, kept) in [(other, true), (mode, false)] {
+            let (mut e, private) = holding(false, mode);
+            let before = held(&e);
+            let rows = [
+                position_row(false, mode, "bad"),
+                position_row(false, flat_mode, "0"),
+            ];
+            resweep(
+                &mut e,
+                private,
+                r#"{"balData":[{"ccy":"USDT","eq":"5000"}]}"#,
+                &rows.join(","),
+                "",
+                10.0,
+            );
+            if kept {
+                assert_eq!(held(&e), before, "{mode}");
+            } else {
+                assert!(e.store().positions().is_empty(), "{mode}");
+            }
+        }
+    }
+}
+
+/// The ignored flat row keeps nothing alive: a full list without the position still ends it.
+#[test]
+fn a_full_list_without_the_position_ends_it_after_an_ignored_flat_row() {
+    let (mut e, private) = holding(false, "isolated");
+    push_position(&mut e, private, false, "cross", "0");
+    assert_eq!(e.store().positions().len(), 1);
+    resweep(
+        &mut e,
+        private,
+        r#"{"balData":[{"ccy":"USDT","eq":"5000"}]}"#,
+        "",
+        "",
+        10.0,
+    );
+    assert!(e.store().positions().is_empty());
+    assert_eq!(e.store().balance().used, 0.0);
+}
+
 #[test]
 fn failed_account_snapshot_preserves_existing_state() {
     let (mut e, _, _, pending) = startup();

@@ -41,6 +41,8 @@ export interface AutoStopSessionOptions {
   readonly createSocket?: (url: string) => RelaySocket;
   /** The REPL's persisted simulation mode: while it is on, Auto SL stands down and sends nothing to the venue. */
   readonly simulating?: () => boolean;
+  /** Runs what shares this session's socket (the spike rules); the answer stops it, before the socket closes. */
+  readonly onGateway?: (gateway: GatewaySocket, deviceId: string) => () => void;
 }
 
 interface Session {
@@ -154,11 +156,13 @@ const build = (opts: AutoStopSessionOptions): Session => {
   const offSettings = onEnforcedRiskSettingsChanged(() => driver.sync());
   gateway.start();
   driver.start();
+  const stopSharing = opts.onGateway?.(gateway, deviceId);
   return {
     gateway,
     leases,
     driver,
     dispose: () => {
+      stopSharing?.();
       // releases go out on the socket before it closes, so another device takes over at once
       driver.stop();
       leases.leaveAll();

@@ -26,6 +26,16 @@ describe('buildHostedInitPayload', () => {
     ).not.toHaveProperty('passphrase');
   });
 
+  it("sends a private account's own builder rate, and null while it is unknown", () => {
+    const sent = (builderFeeBps: unknown, key = 'k') =>
+      buildHostedInitPayload('L', 'lighter', { key, builderFeeBps }).builderFeeBps;
+    expect(sent(1)).toBe(1);
+    expect(sent(0)).toBe(0);
+    expect(sent(null)).toBeNull();
+    for (const unnamed of [undefined, '1', Number.NaN]) expect(sent(unnamed)).toBeUndefined();
+    expect(sent(1, '')).toBeUndefined();
+  });
+
   it('asks for diagnostics only when told to', () => {
     expect(buildHostedInitPayload('Main', 'bybit', { key: 'k' })).not.toHaveProperty('verbose');
     expect(buildHostedInitPayload('Main', 'bybit', { key: 'k' }, { verbose: true }).verbose).toBe(true);

@@ -31,6 +31,8 @@ export class WasmEngine implements WasmEngineLike {
   httpChunk(request: number, data: Uint8Array, now: number): string;
   httpEnd(request: number, now: number): string;
   httpFailed(request: number, error: string, now: number): string;
+  /** Our proxy refused the login before forwarding: a write settles `notSent`, a read as `httpFailed`. */
+  httpProxyRefused?(request: number, error: string, now: number): string;
   reconnectRoutes(now: number): string;
   signingPending(attempt: number): boolean;
   /** Trusted pre-start negotiation; absent on builds without address-nonce. */
@@ -178,7 +180,7 @@ export class SpikeEngineHost {
  * reduceOnlyMarket, balanceInQuote, adjustedBalance, positions, positionsLoaded,
  * positionsComplete (`=== true`), positionsStale (`=== true`: no size proves anything), accountHedged (`store.options.isHedged === true`), orders, nativeRemaining: {[orderId]: number}, referencePrice?, lotStep?, bid?, ask?, btcPrice?}`, where
  * `adjustedBalance` is the margin-currency slice plus its uPnL (NaN unloaded), `referencePrice` the
- * ticker's positive last, `lotStep` `cliNativeLotStep`, and `bid`/`ask` the raw ticker touch.
+ * ticker's positive last, `minimumAmount` the smallest order in the units orders are sized in (`sliceMinimum`; never `limits.amount.min`, which OKX, BloFin and MEXC publish in coins), `lotStep` `cliNativeLotStep`, and `bid`/`ask` the raw ticker touch.
  * `RunningChase`: `{id, symbol, side, reduceOnly, twapId?, isStopped, remainingSize}`;
  * `RunningTwap`: `{id, symbol, side, reduceOnly, completed, ordersSizes, inFlight?: number}`.
  */

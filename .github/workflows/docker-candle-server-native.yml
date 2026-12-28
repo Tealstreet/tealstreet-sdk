@@ -34,6 +34,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # A fetch that goes silent ends after a minute, and actions/checkout then tries again.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1
+  GIT_HTTP_LOW_SPEED_TIME: 60
   IMAGE: ghcr.io/tealstreet/candle-server-native
   COSIGN_VERSION: v3.1.4
   COSIGN_SHA256: 424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa
@@ -44,7 +47,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - name: Rust 1.99.0
         run: rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0
       - name: Test native candle server
@@ -61,7 +65,8 @@ jobs:
       packages: write
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - timeout-minutes: 5
+        uses: actions/checkout@v7
       - name: Login to GHCR
         env:
           REGISTRY_TOKEN: ${{ github.token }}
