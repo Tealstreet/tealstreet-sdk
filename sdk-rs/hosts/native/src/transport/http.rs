@@ -47,6 +47,8 @@ pub enum SendRefusal {
     Expired,
     /// The tunnel had no open socket to hand the request to.
     Tunnel,
+    /// The tunnel answered that its sign-in had ended, so it forwarded nothing.
+    TunnelSignIn,
 }
 impl SendRefusal {
     pub fn message(&self) -> &'static str {
@@ -55,6 +57,7 @@ impl SendRefusal {
             Self::AccountAuthority => "account IO authority expired",
             Self::Expired => "transport request timed out",
             Self::Tunnel => "HTTP tunnel handoff failed",
+            Self::TunnelSignIn => "HTTP tunnel sign-in ended before the request was sent",
         }
     }
     pub(crate) fn into_parts(
@@ -69,7 +72,7 @@ impl SendRefusal {
         match self {
             Self::Authority(_) | Self::AccountAuthority => (Error::Revoked, error),
             Self::Expired => (Error::TimedOut, error.kind(ErrorKind::Timeout)),
-            Self::Tunnel => (Error::State, error.kind(ErrorKind::Network)),
+            Self::Tunnel | Self::TunnelSignIn => (Error::State, error.kind(ErrorKind::Network)),
         }
     }
 }

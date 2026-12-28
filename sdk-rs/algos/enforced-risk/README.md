@@ -85,6 +85,17 @@ whether the position holds a lot, it counts beside it: twice puts the stop too n
   the store proves (`reserve_from_proven`), and its Auto SL reads the same ledger. It holds a loosening more simply than
   the web and the box: any fill it hears holds it until the position moves by it, a read asked for after it lands, or the
   leg is flat (`unprovenFills` in the maintainer's view). That can hold a stop a second or two longer, never less.
+  A list a stream gap may have outdated (`TradeRead::positions_stale`) proves no size, zero or not (`proven_legs`,
+  TEAL-1180): it opens no journal and releases nothing. `cli_ledger` holds the rest of the box's out-of-date rules over
+  reservations (TEAL-1099): a gap forgets every journal's starting position, an opening row that leaves in it is reserved
+  for its unfilled part, and the first current list settles each leg it shows by itself, proving only what was heard before.
+  The host names the held sends (`CliLedger::held`), and a refusal or a cut they cause says so (`messages::counts_held`).
+
+An order and its fill must also be on the same ledger leg, or each counts beside the position (TEAL-1266). `is_hedged_trade`
+is the one rule for both (web `isHedgedTrade`): a listed hedge row, else the leg the ledger holds on the symbol, else a listed
+one-way row, else the mode the account reports (`TradeRead::account_hedged`). The gate and the CLI's live book call it, and
+the CLI asks it for a fill's leg through the `isHedgedTrade` op. The resident reserves on a fresh ledger and books no fill on
+a leg, so it reports no account mode.
 
 ## Parity: the TypeScript is the oracle
 
@@ -295,7 +306,7 @@ TS hosts run the crate through the combined wasm engine (`sdk-rs/hosts/wasm`,
 feature `enforced-risk`): `enforcedRiskCall(op, input)` is `js::call`, and the
 `AutoStopMaintainer` class wraps `js::maintainer::Maintainer`. Every parity family is
 an op by its own name; the host ops (`cliAdmitOrder`, `cliAlgoStart`,
-`cliGovernedAccount`, `reservationOp`, `legPositions`, `isWorkingOpeningRow`,
+`cliGovernedAccount`, `reservationOp`, `legPositions`, `isHedgedTrade`, `isWorkingOpeningRow`,
 `withEnforcedRiskDefaults`, `tagAutoStopClientOrderId`) and the maintainer's methods
 are documented in `sdk-rs/hosts/wasm/js/engine.d.mts`. Non-finite numbers travel as
 `{"$f": …}` both ways. The adapters live here so they are tested natively
