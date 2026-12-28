@@ -34,7 +34,11 @@ impl Harness {
         Self::from_engine(super::engine(options))
     }
     /// The scripted startup over a caller-built engine, such as one with a wrapped signer.
-    pub fn from_engine(mut e: Engine<Bitrue>) -> Self {
+    pub fn from_engine(e: Engine<Bitrue>) -> Self {
+        Self::listing(e, CONTRACT)
+    }
+    /// The scripted startup on a market list of the caller's own.
+    pub fn listing(mut e: Engine<Bitrue>, contracts: &str) -> Self {
         e.start(0.0);
         let mut h = Self {
             e,
@@ -48,7 +52,7 @@ impl Harness {
         };
         h.collect();
         let request = h.take(Method::Get, "/fapi/v1/contracts");
-        h.reply(request, CONTRACT);
+        h.reply(request, contracts);
         h.e.store_mut().update_setting("E-BTC-USDT", |setting| {
             *setting = MarketSetting {
                 leverage: 20.0,
@@ -241,8 +245,8 @@ impl Harness {
             take_profit: None,
             stop_loss: None,
             extra: Some(OrderExtra {
-                remaining_native: Some(0.01 - filled),
-                filled_in_placement_units: Some(filled),
+                remaining_native: Some(((0.01 - filled) * 1000.0).round()),
+                filled_in_placement_units: Some((filled * 1000.0).round()),
                 ..OrderExtra::default()
             }),
         });
@@ -259,8 +263,9 @@ impl Harness {
 pub fn body(request: &HttpRequest) -> serde_json::Value {
     serde_json::from_str(request.body.as_ref().unwrap()).unwrap()
 }
+/// `filled` counts contracts, as Bitrue reports them.
 pub fn detail(status: &str, filled: f64, extra: &str) -> String {
     format!(
-        r#"{{"code":"0","data":[{{"orderId":2334151155877155281,"origQty":0.01,"executedQty":{filled},"type":"LIMIT","status":"{status}","side":"BUY","action":"OPEN"{extra}}}]}}"#
+        r#"{{"code":"0","data":[{{"orderId":2334151155877155281,"origQty":10,"executedQty":{filled},"type":"LIMIT","status":"{status}","side":"BUY","action":"OPEN"{extra}}}]}}"#
     )
 }

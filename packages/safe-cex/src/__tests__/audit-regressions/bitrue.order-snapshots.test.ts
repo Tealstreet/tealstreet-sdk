@@ -20,8 +20,8 @@ const fixture = () => {
             quote: 'USDT',
             active: true,
             contractSize: 10,
-            precision: { amount: 10, price: 0.1 },
-            limits: { amount: { min: 10, max: 10000 }, leverage: { min: 1, max: 100 } },
+            precision: { amount: 1, price: 0.1 },
+            limits: { amount: { min: 1, max: 1000 }, leverage: { min: 1, max: 100 } },
           },
         ],
       },
@@ -39,7 +39,7 @@ const parent = {
   status: 'NEW',
   action: 'OPEN',
   price: 100,
-  origQty: 100,
+  origQty: 10,
   executedQty: 0,
 };
 const child = {
@@ -53,7 +53,7 @@ const child = {
   side: 'BUY',
   status: 'NEW',
   action: 'OPEN',
-  origQty: 100,
+  origQty: 10,
   executedQty: 0,
 };
 afterEach(() => vi.useRealTimers());
@@ -112,7 +112,7 @@ it('classifies standalone conditionals before their MARKET execution type', asyn
     }),
   } as any;
   expect(await exchange.fetchOrdersForSymbol('E-BTC-USDT')).toMatchObject([
-    { type: OrderType.StopLoss, amount: 2, filled: 0, remaining: 2 },
+    { type: OrderType.StopLoss, amount: 20, filled: 0, remaining: 20 },
   ]);
 });
 it('retains the complete previous symbol snapshot when any child is malformed', async () => {

@@ -4,7 +4,7 @@ use serde_json::json;
 use support::trading::*;
 
 // TS: packages/safe-cex/src/__tests__/reference/bitrue/bitrue.exchange.ts:1114,1180-1196.
-// Use reduce-only market orders for base-unit wire volume; limit coverage follows too.
+// Use reduce-only market orders for a `volume` on the wire; limit coverage follows too.
 fn assert_ts_split(kind: &str, amount: f64, max: f64, step: f64, expected: &[f64], sum: f64) {
     let mut h = Harness::new();
     h.e.store_mut().update_markets(|market| {
@@ -103,15 +103,8 @@ fn ts_split_under_limit_control() {
 }
 #[test]
 fn ts_split_limit_wire_volume_uses_the_same_legacy_rounding() {
-    // KNOWN-ISSUE: legacy TS over-allocates (sum 0.026 of requested 0.025); kept for parity per Sam.
-    assert_ts_split(
-        "limit",
-        0.025,
-        0.01,
-        0.001,
-        &[0.007, 0.007, 0.007, 0.005],
-        0.026,
-    );
+    // KNOWN-ISSUE: legacy TS over-allocates (sum 26 of requested 25); kept for parity per Sam.
+    assert_ts_split("limit", 25., 10., 1., &[7., 7., 7., 5.], 26.);
 }
 #[test]
 fn ts_split_does_not_add_a_thousand_lot_limit_before_first_request() {

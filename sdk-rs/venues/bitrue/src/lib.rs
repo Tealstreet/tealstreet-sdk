@@ -252,6 +252,13 @@ fn singapore_seconds(s: &str) -> Option<f64> {
     }
     Some((time::days_from_civil(y, m, d) * 86400 + h * 3600 + min * 60 + sec - 28800) as f64)
 }
+/// Coins in one contract.
+pub(crate) fn contract_size(store: &safe_cex_engine::Store, symbol: &str) -> f64 {
+    store
+        .market(symbol)
+        .and_then(|market| market.contract_size)
+        .unwrap_or(1.0)
+}
 fn candle(row: &CandleWire<'_>, multiplier: f64) -> Option<Candle> {
     let timestamp = if row.ds.is_empty() {
         let t = row.id.0;
@@ -818,10 +825,7 @@ impl Bitrue {
         let read = queue.remove(0);
         {
             cx.clear_timer(read.timer);
-            let multiplier = cx
-                .store
-                .market(&read.symbol)
-                .map_or(1.0, |m| m.precision.amount);
+            let multiplier = contract_size(cx.store, &read.symbol);
             let result = match read.kind {
                 SocketReadKind::Trades { limit } => {
                     history::trade_result(&read.symbol, multiplier, text, limit)
@@ -960,6 +964,7 @@ impl Venue for Bitrue {
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
+            quantity_units: safe_cex_engine::QuantityUnits::NativePlacement,
             cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
             client_order_lookup: true,
             order_read_covers: true,
@@ -969,6 +974,14 @@ impl Venue for Bitrue {
             max_leverage: safe_cex_engine::MaxLeverage::Query,
             ..safe_cex_engine::Capabilities::BASE
         }
+    }
+    // Bitrue futures orders and `minOrderVolume` count contracts.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum::of_contract_market(market)
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
         if let Some(read) = &self.options.read_credentials
@@ -1064,8 +1077,7 @@ impl Venue for Bitrue {
                     .store
                     .tickers()
                     .get(*index as usize)
-                    .and_then(|t| cx.store.market(&t.symbol))
-                    .map_or(1.0, |m| m.precision.amount);
+                    .map_or(1.0, |t| contract_size(cx.store, &t.symbol));
                 // `close` is both last and mark: when the frame carries it, an unchanged value
                 // was still observed, so a quiet mark stays fresh for protective edits.
                 let observed = if data.close.is_some() {
@@ -1092,7 +1104,7 @@ impl Venue for Bitrue {
                 {
                     return;
                 }
-                let multiplier = cx.store.market(symbol).map_or(1.0, |m| m.precision.amount);
+                let multiplier = contract_size(cx.store, symbol);
                 if let Some(state) = self.books.get_mut(symbol) {
                     state.book.load_sorted(
                         BookSide::Bids,
@@ -1119,7 +1131,7 @@ impl Venue for Bitrue {
             }
             Some(Channel::Candle(symbol, i)) => {
                 if let Some(row) = data.into_candle() {
-                    let multiplier = cx.store.market(symbol).map_or(1.0, |m| m.precision.amount);
+                    let multiplier = contract_size(cx.store, symbol);
                     if let Some(c) = candle(&row, multiplier) {
                         cx.candle(symbol, *i, c);
                     }
@@ -1179,7 +1191,7 @@ impl Venue for Bitrue {
                         row.symbol.to_string(),
                         ContractInfo {
                             min_order_money: row.min_order_money.0,
-                            max_limit_volume: row.max_limit_volume.0 * row.multiplier.0,
+                            max_limit_volume: row.max_limit_volume.0,
                         },
                     );
                     rows.push(Market {
@@ -1189,14 +1201,15 @@ impl Venue for Bitrue {
                         base: parts[1].to_owned(),
                         quote: parts[2].to_owned(),
                         active: row.status.0 == 1.0,
+                        // `volume` counts whole contracts, and so do the listed limits.
                         precision: Precision {
-                            amount: row.multiplier.0,
+                            amount: 1.0,
                             price: 10f64.powi(-(row.price_precision as i32)),
                         },
                         limits: Limits {
                             amount: MinMax {
-                                min: row.min_order_volume.0 * row.multiplier.0,
-                                max: row.max_market_volume.0 * row.multiplier.0,
+                                min: row.min_order_volume.0,
+                                max: row.max_market_volume.0,
                             },
                             leverage: MinMax {
                                 min: 1.0,

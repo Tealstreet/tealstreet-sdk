@@ -263,7 +263,7 @@ For non-reduce-only market orders, Bitrue expects quote-denominated `amount` ins
 
 1. Get reference price from ticker (`mark || last || bid || ask`)
 2. Replace `volume` with `amount` in payload
-3. Calculate: `amount = adjust((parseFloat(volume) + market.precision.amount / 3) * referencePrice, 0.0001)`
+3. Calculate: `amount = adjust((parseFloat(volume) + 1 / 3) * contractSize * referencePrice, 0.0001)`
 4. The `precision.amount / 3` buffer prevents rounding-down rejections
 5. Floor to `market.info.minOrderMoney` minimum
 
@@ -362,10 +362,10 @@ reconciliation; a final Filled update may upgrade Canceled.
 
 ### Market Precision (`fetchMarkets`, `bitrue.exchange.ts:587-618`)
 
-- `precision.amount` and `contractSize`: `market.multiplier` (contract multiplier, used as step size)
+- `precision.amount`: `1` (whole contracts); `contractSize`: `market.multiplier` (coins in one contract)
 - `precision.price`: `1 / 10 ** market.pricePrecision` (e.g., pricePrecision=2 -> 0.01)
-- `limits.amount.min`: `market.minOrderVolume * multiplier`
-- `limits.amount.max`: `market.maxMarketVolume * multiplier`
+- `limits.amount.min`: `market.minOrderVolume` (contracts)
+- `limits.amount.max`: `market.maxMarketVolume` (contracts)
 - `limits.leverage.max`: conservative startup value `100`; Bitrue's venue ceiling is 125x, while the contract-specific value is corrected lazily from `/fapi/v2/leverageBracket`
 
 ### Price Rounding
@@ -393,7 +393,7 @@ Outputs timestamp in seconds (divided by 1000).
 Calculated locally rather than from API:
 
 ```
-unrealizedPnl = (side === Long ? 1 : -1) * (lastPrice - entryPrice) * volume
+unrealizedPnl = (side === Long ? 1 : -1) * (lastPrice - entryPrice) * volume * contractSize
 ```
 
 Uses ticker's last price from store.
@@ -515,7 +515,7 @@ order downsizing".
 
 8. **API response format**: Success responses have `code: '0'` (string, not number). Non-zero codes indicate errors. Listen key endpoint uses `code: 200` (number).
 
-9. **Market order amount**: For non-reduce-only market orders, Bitrue expects quote-denominated `amount` instead of base-denominated `volume`. A buffer of `precision.amount / 3` is added to prevent rounding-down rejections (`bitrue.exchange.ts:871-883`).
+9. **Market order amount**: For non-reduce-only market orders, Bitrue expects quote-denominated `amount` instead of base-denominated `volume`. Contracts go through `contractSize`, and a buffer of a third of a contract is added to prevent rounding-down rejections (`bitrue.exchange.ts:871-883`).
 
 10. **Listen key refresh**: Must be refreshed every 30 minutes or the private WebSocket will disconnect. Scheduled via `setTimeout` in both `fetchListenKey()` and `updateListenKey()`.
 
@@ -649,9 +649,9 @@ cannot be recovered. Without native last quantity, only proven cumulative quote
 prefixes may supply an interval VWAP; a last trade price never prices an entire
 blind cumulative gap.
 
-REST account positions and `origQty` / `executedQty` retain the existing base-unit
-contract. Only private WebSocket `z` / `l` and public contract volumes scale by the
-multiplier. Metadata lookups read account leverage and position type. Unknown flat leverage
+REST position `volume`, `origQty` and `executedQty` count contracts, like private
+WebSocket `z` / `l` and public contract volumes, and are multiplied by the contract size
+before publishing; `q` alone is already in coins. Metadata lookups read account leverage and position type. Unknown flat leverage
 fails rather than probing with a write or guessing the market maximum. An explicit
 successful `setLeverage` acknowledgement supplies the selected leverage for a fresh
 symbol and survives empty account position snapshots; absent margin metadata defaults

@@ -93,7 +93,7 @@ it('preserves Bitrue private IDs, fill units, leverage and exact signed writes a
         });
       if (path.endsWith('/openOrders'))
         return raw(
-          `{"code":"0","data":[{"orderId":${orderId},"clientOrderId":"seed-caller","contractName":"${symbol}","type":"LIMIT","side":"BUY","status":"NEW","action":"OPEN","price":100,"origQty":100,"executedQty":${cumulative},"transactTime":1}]}`,
+          `{"code":"0","data":[{"orderId":${orderId},"clientOrderId":"seed-caller","contractName":"${symbol}","type":"LIMIT","side":"BUY","status":"NEW","action":"OPEN","price":100,"origQty":10,"executedQty":${cumulative},"transactTime":1}]}`,
         );
       if (path.endsWith('/order') && request.method === 'POST') {
         placements += 1;
@@ -141,7 +141,7 @@ it('preserves Bitrue private IDs, fill units, leverage and exact signed writes a
     });
   try {
     await bounded(exchange.start(), 'startup');
-    expect(store.markets[0]).toMatchObject({ symbol, precision: { amount: 10 } });
+    expect(store.markets[0]).toMatchObject({ symbol, precision: { amount: 1 }, contractSize: 10 });
     expect(store.orders[0]).toMatchObject({ id: orderId, amount: 100, filled: 0, remaining: 100 });
     expect(main.store.orders[0].id).toBe(orderId);
     expect(await bounded(exchange.fetchSymbolMaxLeverage(symbol), 'native bracket')).toBe(125);
@@ -239,7 +239,7 @@ it('preserves Bitrue private IDs, fill units, leverage and exact signed writes a
     // l is this event's native fill quantity and cannot exceed cumulative z.
     // The replay and late event overlap execution ranges already delivered.
     const update = (nativeFilled: number, lastNativeFilled: number, executionPrice: number) => {
-      cumulative = Math.max(cumulative, nativeFilled * 10);
+      cumulative = Math.max(cumulative, nativeFilled);
       const socket = privateSocket;
       if (socket === undefined) throw new Error('Expected the private socket');
       socket.onMessage(

@@ -19,13 +19,13 @@ fn engine() -> Engine<Bitrue> {
         quote: "USDT".into(),
         active: true,
         precision: Precision {
-            amount: 0.001,
+            amount: 1.0,
             price: 0.1,
         },
         limits: Limits {
             amount: MinMax {
-                min: 0.001,
-                max: 100.0,
+                min: 1.0,
+                max: 100_000.0,
             },
             leverage: MinMax {
                 min: 1.0,
@@ -371,7 +371,7 @@ struct LookupOrder {
     time_in_force: Option<String>,
     extra: Option<std::collections::BTreeMap<String, f64>>,
 }
-const LOOKUP_ROW: &str = r#"{"orderId":2334151155877155281,"clientOrderId":"caller-id","price":59000,"origQty":0.004,"executedQty":0.001,"status":"PART_FILLED","type":"LIMIT","side":"BUY","action":"OPEN","transactTime":1700000000123}"#;
+const LOOKUP_ROW: &str = r#"{"orderId":2334151155877155281,"clientOrderId":"caller-id","price":59000,"origQty":4,"executedQty":1,"status":"PART_FILLED","type":"LIMIT","side":"BUY","action":"OPEN","transactTime":1700000000123}"#;
 fn lookup(e: &mut Engine<Bitrue>, symbol: &str, client_order_id: &str) {
     query(
         e,
@@ -414,8 +414,8 @@ fn fetched_order() -> Order {
         take_profit: None,
         stop_loss: None,
         extra: Some(safe_cex_engine::model::OrderExtra {
-            remaining_native: Some(0.003),
-            filled_in_placement_units: Some(0.001),
+            remaining_native: Some(3.0),
+            filled_in_placement_units: Some(1.0),
             ..Default::default()
         }),
     }
@@ -450,7 +450,9 @@ fn client_lookup_reads_native_open_orders_exactly_without_mutating_account_state
     assert_eq!(order.filled, 0.001);
     assert_eq!(order.remaining, 0.003);
     assert_eq!(order.time_in_force.as_deref(), Some("GoodTillCancel"));
-    assert!(order.extra.is_none());
+    let extra = order.extra.unwrap();
+    assert_eq!(extra["remainingNative"], 3.0);
+    assert_eq!(extra["filledInPlacementUnits"], 1.0);
     assert!(e.store().orders().is_empty());
     assert!(!e.store().loaded().orders);
 }
@@ -574,7 +576,7 @@ fn client_lookup_preserves_ts_native_and_parent_identity_aliases() {
 }
 
 #[test]
-fn lookup_copy_retains_other_extra_fields_and_does_not_clear_store_unit_metadata() {
+fn lookup_copy_keeps_contract_counts_and_other_extra_fields() {
     let mut e = engine();
     let mut order = fetched_order();
     order.extra.as_mut().unwrap().remaining_notional = Some(177.0);
@@ -583,7 +585,11 @@ fn lookup_copy_retains_other_extra_fields_and_does_not_clear_store_unit_metadata
     let found = lookup_result(&mut e).order.unwrap();
     assert_eq!(
         found.extra.unwrap(),
-        std::collections::BTreeMap::from([("remainingNotional".into(), 177.0)])
+        std::collections::BTreeMap::from([
+            ("filledInPlacementUnits".into(), 1.0),
+            ("remainingNative".into(), 3.0),
+            ("remainingNotional".into(), 177.0),
+        ])
     );
     assert_eq!(e.store().orders(), &[order]);
 }

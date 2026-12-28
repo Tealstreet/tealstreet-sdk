@@ -1677,7 +1677,7 @@ async fn the_start_gate_reads_the_venues_minimum_in_contracts() {
                 "half a contract per slice is still below one contract"
             );
 
-            // Bitrue: `contract_size` is the multiplier, but amounts are already in coin.
+            // WEEX: `contract_size` is the multiplier, but amounts are already in coin.
             let port = port_with_minimums(
                 |market| {
                     market.contract_size = Some(0.0001);

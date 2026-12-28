@@ -2,6 +2,7 @@
 //! amends and leverage run as one streamed serial Plan, and a cancel batch as
 //! one complete Plan of independent calls. Every call signs with the Primary.
 //! Replacements require final cancellation proof; a lost write never resends.
+use crate::account::coin_quantity;
 use crate::codes;
 use crate::wire::{Number, Str, Text, check};
 use crate::{Bitrue, Pending};
@@ -94,7 +95,7 @@ impl StopGuard {
         Ok(())
     }
 }
-/// The amended order as its Inspect read showed it.
+/// The amended order as its Inspect read showed it, in contracts.
 struct Original {
     amount: f64,
     filled: f64,
@@ -228,6 +229,7 @@ struct Target {
     id: String,
     contract: String,
     conditional: bool,
+    /// In coins, like the row and the fill progress it is compared with.
     filled: f64,
     amount: f64,
     store_ids: Vec<String>,
@@ -409,6 +411,7 @@ impl Target {
             effect: Effect::Cancel(self.clone()),
         }
     }
+    /// Original and filled quantity, in contracts.
     fn quantities(&self, detail: &Detail<'_>) -> Result<(f64, f64), String> {
         if detail.order_id.to_string() != self.id
             || detail
@@ -435,6 +438,18 @@ impl Target {
         }
         Ok((amount, filled))
     }
+}
+/// `Target::quantities` in coins.
+fn coin_pair(
+    store: &safe_cex_engine::Store,
+    symbol: &str,
+    (amount, filled): (f64, f64),
+) -> Result<(f64, f64), String> {
+    let coins = |contracts| {
+        coin_quantity(store, symbol, contracts)
+            .map_err(|_| "Bitrue order detail has an invalid quantity".to_owned())
+    };
+    Ok((coins(amount)?, coins(filled)?))
 }
 impl Work {
     fn new(command: CommandId) -> Self {
@@ -728,13 +743,15 @@ impl Bitrue {
                 if !minimum.is_finite() || minimum < 0.0 {
                     return Err("Invalid Bitrue minimum order money".into());
                 }
-                let quote =
-                    safe_cex_engine::num::adjust((quantity + step / 3.0) * reference, 0.0001)
-                        .max(minimum);
+                // This amount is money, so contracts go through the contract size.
+                let coins = (quantity + step / 3.0) * crate::contract_size(cx.store, &opts.symbol);
+                let quote = safe_cex_engine::num::adjust(coins * reference, 0.0001).max(minimum);
                 positive(quote, "market quote amount")?;
                 payload.volume = None;
                 payload.amount = Some(quote);
             }
+            let coins = coin_quantity(cx.store, &opts.symbol, quantity)
+                .map_err(|_| "Invalid Bitrue contract size")?;
             result.push((
                 payload,
                 Order {
@@ -745,9 +762,9 @@ impl Bitrue {
                     kind: opts.kind,
                     side: opts.side,
                     price: price.unwrap_or_default(),
-                    amount: quantity,
+                    amount: coins,
                     filled: 0.0,
-                    remaining: quantity,
+                    remaining: coins,
                     reduce_only: reduce,
                     close: opts.close,
                     client_order_id: Some(id),
@@ -838,7 +855,6 @@ impl Bitrue {
             // Never guess a rounded quantity/trigger or a split/grouped put-back.
             let exact = matches!(rows.as_slice(), [(payload, restored)]
                 if restored.kind == order.kind
-                    && restored.amount == original.amount
                     && payload.volume.as_ref().and_then(|value| value.parse::<f64>().ok()) == Some(original.amount)
                     && payload.trigger_price == Some(original.trigger)
                     && payload.trigger_order_create_params.is_empty());
@@ -1536,6 +1552,7 @@ impl Bitrue {
                     .map_err(|e| format!("Bitrue’s order details couldn’t be read: {e}"))?;
             let detail = data.one()?;
             let quantities = target.quantities(&detail)?;
+            let quantities = coin_pair(cx.store, &target.contract, quantities)?;
             Ok((detail.status.to_string(), quantities))
         });
         let Ok((status, (amount, filled))) = read else {
@@ -2433,7 +2450,8 @@ impl Bitrue {
         let detail = data.one()?;
         match &step.effect {
             Effect::Verify(target) => {
-                let (amount, filled) = target.quantities(&detail)?;
+                let quantities = target.quantities(&detail)?;
+                let (amount, filled) = coin_pair(cx.store, &target.contract, quantities)?;
                 if !matches!(detail.status.as_ref(), "CANCELED" | "CANCELLED")
                     || amount != target.amount
                     || filled != target.filled
@@ -2443,6 +2461,8 @@ impl Bitrue {
             }
             Effect::Inspect(amend) => {
                 let (amount, filled) = amend.target.quantities(&detail)?;
+                let (coin_amount, coin_filled) =
+                    coin_pair(cx.store, &amend.order.symbol, (amount, filled))?;
                 if !matches!(
                     detail.status.as_ref(),
                     "NEW" | "INIT" | "PARTIALLY_FILLED" | "PART_FILLED" | "PENDING_CREATE"
@@ -2453,8 +2473,8 @@ impl Bitrue {
                         } else {
                             "OPEN"
                         }
-                    || filled < amend.order.filled
-                    || filled < self.filled_native(&amend.target.id)
+                    || coin_filled < amend.order.filled
+                    || coin_filled < self.filled_native(&amend.target.id)
                     || cx
                         .store
                         .order(&amend.target.id)
@@ -2595,8 +2615,8 @@ impl Bitrue {
                     work.stop = Some(self.stop_protect(cx, amend, &opts, reference, original)?);
                 }
                 let mut target = amend.target.clone();
-                target.amount = amount;
-                target.filled = filled;
+                target.amount = coin_amount;
+                target.filled = coin_filled;
                 work.guard = Some(target.clone());
                 work.affected = target.store_ids.clone();
                 for id in &target.store_ids {

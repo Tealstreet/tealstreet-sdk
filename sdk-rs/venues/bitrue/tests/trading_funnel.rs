@@ -195,7 +195,7 @@ fn an_expired_parked_command_never_writes() {
     h.collect();
     assert_eq!(level_edits(&h), 0, "parked behind the amend");
     h.now += 1_000.0;
-    h.reply(inspect, &detail("FILLED", 0.01, ""));
+    h.reply(inspect, &detail("FILLED", 10.0, ""));
     let error = failure(&h, 8).expect("the parked command expired");
     assert_eq!(error.outcome, Some(Outcome::NotSent));
     assert_eq!(level_edits(&h), 0, "an expired command never writes");
@@ -222,7 +222,7 @@ fn a_dequeue_re_plan_refusal_is_not_sent() {
     assert!(failure(&h, 8).is_none(), "parked behind the amend");
     // Its order closes while command 8 is parked.
     h.e.store_mut().set_order_status("222", OrderStatus::Closed);
-    h.reply(inspect, &detail("FILLED", 0.01, ""));
+    h.reply(inspect, &detail("FILLED", 10.0, ""));
     let error = failure(&h, 8).expect("the re-plan refused");
     assert_eq!(error.outcome, Some(Outcome::NotSent));
     assert_eq!(h.writes(), 0);
@@ -237,7 +237,7 @@ fn amend_reads_sign_with_the_primary_inside_the_write_job() {
     h.amend();
     let inspect = h.take(Method::Get, "/fapi/v2/order?");
     assert_eq!(api_key(&inspect), "replay-key");
-    h.reply(inspect, &detail("PARTIALLY_FILLED", 0.004, ""));
+    h.reply(inspect, &detail("PARTIALLY_FILLED", 4.0, ""));
     let cancel = h.take(Method::Post, "/fapi/v2/cancel");
     assert_eq!(api_key(&cancel), "replay-key");
     h.reply(
@@ -283,14 +283,14 @@ fn an_unproven_verify_prepares_no_replacement() {
     h.order(0.004);
     h.amend();
     let inspect = h.take(Method::Get, "/fapi/v2/order?");
-    h.reply(inspect, &detail("PARTIALLY_FILLED", 0.004, ""));
+    h.reply(inspect, &detail("PARTIALLY_FILLED", 4.0, ""));
     let cancel = h.take(Method::Post, "/fapi/v2/cancel");
     h.reply(
         cancel,
         &format!(r#"{{"code":"0","data":{{"orderId":{ORDER}}}}}"#),
     );
     // A cancel still live is re-read to its bound, then unproven.
-    h.verify_until_unproven(&detail("PARTIALLY_FILLED", 0.004, ""));
+    h.verify_until_unproven(&detail("PARTIALLY_FILLED", 4.0, ""));
     assert!(
         !h.requests
             .iter()
@@ -320,7 +320,7 @@ fn an_unproven_verify_prepares_no_replacement() {
 #[test]
 fn a_signature_refusal_resends_a_write_once_with_its_client_id() {
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000}]"#);
     let first = h.take(Method::Post, "/fapi/v2/order");
     let client = body(&first)["clientOrderId"].clone();
     h.e.handle(
@@ -360,7 +360,7 @@ fn a_signature_refusal_resends_a_write_once_with_its_client_id() {
 #[test]
 fn a_malformed_write_answer_is_unknown() {
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000}]"#);
     let create = h.take(Method::Post, "/fapi/v2/order");
     h.reply(create, r#"{"code":"0","data":{}}"#);
     assert_eq!(
@@ -421,7 +421,7 @@ fn a_cancel_batch_continues_past_an_unknown_leg_and_skips_a_closed_child() {
 #[test]
 fn a_failure_after_an_accepted_placement_keeps_its_id() {
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000},{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":1990}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000},{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":1990}]"#);
     let first = h.take(Method::Post, "/fapi/v2/order");
     h.reply(first, r#"{"code":"0","data":{"orderId":111}}"#);
     let second = h.take(Method::Post, "/fapi/v2/order");
@@ -440,7 +440,7 @@ fn a_failure_after_an_accepted_placement_keeps_its_id() {
 fn the_protective_census_is_the_jobs_final_primary_read() {
     for clean in [true, false] {
         let mut h = keyed_with_read();
-        h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,"stopLoss":1800}]"#);
+        h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000,"stopLoss":1800}]"#);
         let create = h.take(Method::Post, "/fapi/v2/order");
         h.requests.clear();
         h.reply(create, r#"{"code":"0","data":{"orderId":999}}"#);
@@ -476,7 +476,9 @@ fn a_lost_protective_create_fences_cancel_all_until_a_primary_reconcile() {
         h.reply(startup, r#"{"code":"0","data":[]}"#);
     }
     position(&mut h);
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":0.001,"price":1800}]"#);
+    h.place(
+        r#"[{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":1,"price":1800}]"#,
+    );
     let create = h.take(Method::Post, "/fapi/v2/order");
     h.requests.clear();
     fail(&mut h, create);
@@ -526,7 +528,7 @@ fn a_lost_protective_create_fences_cancel_all_until_a_primary_reconcile() {
 #[test]
 fn a_503_restores_rows_and_the_next_queued_command_proceeds() {
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000}]"#);
     let create = h.take(Method::Post, "/fapi/v2/order");
     h.command(leverage(8));
     assert_eq!(level_edits(&h), 0, "parked behind the placement");
@@ -592,7 +594,7 @@ fn a_signature_refusal_then_a_lost_resend_keeps_cancel_all_fenced() {
     });
     let detail = |status| {
         format!(
-            r#"{{"code":"0","data":[{{"orderId":456,"contractName":"E-BTC-USDT","status":"{status}","origQty":0.001,"executedQty":0,"side":"SELL","type":"MARKET","action":"CLOSE","conditionOrder":true,"triggerType":1,"triggerPriceType":2}}]}}"#
+            r#"{{"code":"0","data":[{{"orderId":456,"contractName":"E-BTC-USDT","status":"{status}","origQty":1,"executedQty":0,"side":"SELL","type":"MARKET","action":"CLOSE","conditionOrder":true,"triggerType":1,"triggerPriceType":2}}]}}"#
         )
     };
     let inspect = h.take(Method::Get, "/fapi/v2/order?");
@@ -669,7 +671,7 @@ fn a_stop_whose_replacement_is_refused_says_the_position_is_unprotected() {
     });
     let detail = |status| {
         format!(
-            r#"{{"code":"0","data":[{{"orderId":456,"contractName":"E-BTC-USDT","status":"{status}","origQty":0.001,"executedQty":0,"side":"SELL","type":"MARKET","action":"CLOSE","conditionOrder":true,"triggerType":1,"triggerPriceType":2}}]}}"#
+            r#"{{"code":"0","data":[{{"orderId":456,"contractName":"E-BTC-USDT","status":"{status}","origQty":1,"executedQty":0,"side":"SELL","type":"MARKET","action":"CLOSE","conditionOrder":true,"triggerType":1,"triggerPriceType":2}}]}}"#
         )
     };
     let inspect = h.take(Method::Get, "/fapi/v2/order?");

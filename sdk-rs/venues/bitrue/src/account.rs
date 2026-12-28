@@ -35,6 +35,24 @@ const PRIVATE_URL: &str = "wss://fapiws.bitrue.com/stream";
 const REFRESH_MS: f64 = 30.0 * 60_000.0;
 const HISTORY_LIMIT: usize = 500;
 const EXECUTION_ROUNDING: ExecutionRounding = ExecutionRounding::Significant15;
+
+/// Contracts from a REST row or an order request, in coins as rows and positions keep them.
+/// Rounded as stream executions are, so the two compare exactly.
+pub(crate) fn coin_quantity(
+    store: &safe_cex_engine::Store,
+    symbol: &str,
+    contracts: f64,
+) -> Result<f64, Rejection> {
+    scaled_quantity(
+        contracts,
+        crate::contract_size(store, symbol),
+        EXECUTION_ROUNDING,
+    )
+}
+/// The whole contracts in a coin quantity Bitrue reported.
+fn whole_contracts(coins: f64, contract_size: f64) -> f64 {
+    safe_cex_engine::num::adjust(coins / contract_size, 1.0)
+}
 /// Consecutive event-fenced snapshots discarded before one commits anyway.
 const STALE_SNAPSHOT_LIMIT: u8 = 2;
 
@@ -864,14 +882,6 @@ impl Bitrue {
             order
                 .time_in_force
                 .get_or_insert(TimeInForce::GoodTillCancel);
-            if let Some(extra) = &mut order.extra {
-                // Bitrue uses base units for both placement and the public order.
-                extra.remaining_native = None;
-                extra.filled_in_placement_units = None;
-                if *extra == OrderExtra::default() {
-                    order.extra = None;
-                }
-            }
         }
         let definitive = order.is_none().then_some(false);
         let result = serde_json::to_string(&Lookup {
@@ -1102,11 +1112,11 @@ impl Bitrue {
         else {
             return;
         };
-        let scale = market.contract_size.unwrap_or(market.precision.amount);
+        let scale = market.contract_size.unwrap_or(1.0);
         let amount = if row.q.0 > 0.0 {
             row.q.0
         } else {
-            let Ok(amount) = scaled_quantity(row.volume.0, scale, ExecutionRounding::Binary) else {
+            let Ok(amount) = scaled_quantity(row.volume.0, scale, EXECUTION_ROUNDING) else {
                 return;
             };
             amount
@@ -1307,8 +1317,8 @@ impl Bitrue {
             take_profit: existing.as_ref().and_then(|o| o.take_profit),
             stop_loss: existing.as_ref().and_then(|o| o.stop_loss),
             extra: Some(OrderExtra {
-                filled_in_placement_units: Some(filled),
-                remaining_native: Some((amount - filled).max(0.0)),
+                filled_in_placement_units: Some(whole_contracts(filled, scale)),
+                remaining_native: Some(whole_contracts((amount - filled).max(0.0), scale)),
                 ..OrderExtra::default()
             }),
         });
@@ -1426,6 +1436,10 @@ impl Bitrue {
                     .map(|n| n.0)
                     .find(|n| *n > 0.0)
                     .unwrap_or_else(|| existing.map_or(0.0, |p| p.liquidation_price));
+                let Ok(quantity) = coin_quantity(cx.store, &symbol, row.volume.0) else {
+                    self.reject_position(cx, data, Some(&symbol));
+                    continue;
+                };
                 let mut valuation_pending = false;
                 let unrealized_pnl = cx
                     .store
@@ -1438,7 +1452,7 @@ impl Bitrue {
                         } else {
                             -1.0
                         }) * (last - row.open_price.0)
-                            * row.volume.0
+                            * quantity
                     })
                     .filter(|value| value.is_finite())
                     .unwrap_or_else(|| {
@@ -1462,7 +1476,7 @@ impl Bitrue {
                     position_mode: Some(PositionMode::Oneway),
                     unrealized_pnl,
                     realized_pnl: None,
-                    contracts: row.volume.0,
+                    contracts: quantity,
                     liquidation_price: liquidation,
                     margin_size: None,
                     last_update: None,
@@ -1525,6 +1539,9 @@ impl Bitrue {
         if amount < 0.0 || filled < 0.0 || filled > amount || row.price.0 < 0.0 {
             return Err(());
         }
+        let (native_amount, native_filled) = (amount, filled);
+        let amount = coin_quantity(cx.store, symbol, native_amount).map_err(|_| ())?;
+        let filled = coin_quantity(cx.store, symbol, native_filled).map_err(|_| ())?;
         let status = order_status(&row.status).ok_or(())?;
         let existing = cx
             .store
@@ -1562,8 +1579,8 @@ impl Bitrue {
             take_profit: existing.and_then(|o| o.take_profit),
             stop_loss: existing.and_then(|o| o.stop_loss),
             extra: Some(OrderExtra {
-                filled_in_placement_units: Some(filled),
-                remaining_native: Some(amount - filled),
+                filled_in_placement_units: Some(native_filled),
+                remaining_native: Some(native_amount - native_filled),
                 ..OrderExtra::default()
             }),
         })
@@ -1811,11 +1828,10 @@ impl Bitrue {
                         if row.avg_price.0 > 0.0
                             && !row.condition_order
                             && !matches!(&*row.kind, "STOP_MARKET" | "TAKE_PROFIT_MARKET")
-                            && let Ok(anchor) = Cursor::seed_with_average(
-                                row.executed_qty.0,
-                                None,
-                                Some(row.avg_price.0),
-                            )
+                            && let Ok(executed) =
+                                coin_quantity(cx.store, symbol, row.executed_qty.0)
+                            && let Ok(anchor) =
+                                Cursor::seed_with_average(executed, None, Some(row.avg_price.0))
                             && let Some(value) = anchor.value()
                         {
                             quotes.insert(row.order_id.to_string(), value);

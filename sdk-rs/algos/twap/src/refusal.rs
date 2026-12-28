@@ -8,7 +8,7 @@ use crate::types::TwapOptions;
 #[derive(Clone, Debug, PartialEq)]
 pub struct RefusalMarket {
     pub contract: Option<f64>,
-    /// `OrderMinimum::contracts`: amounts count contracts. False on Bitrue, WEEX and Coinbase
+    /// `OrderMinimum::contracts`: amounts count contracts. False on WEEX and Coinbase
     /// perps, whose amounts are in coin whatever `contract` says.
     pub contracts: bool,
     pub inverse: bool,

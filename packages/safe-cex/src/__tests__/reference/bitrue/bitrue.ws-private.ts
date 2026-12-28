@@ -5,6 +5,7 @@ import { bigIntAsStringJsonParse } from '@tealstreet/json-parse/src/jsonParse';
 import { BaseWebSocket } from '../../../exchanges/base.ws';
 import { LogSeverity, Order, OrderSide, OrderStatus, OrderTimeInForce, OrderType } from '../../../types';
 import { cleanFloat, createIncrementalFills } from '../../../utils/incrementalFills';
+import { adjust } from '../../../utils/safe-math';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { BASE_WS_URL, ENDPOINTS, ORDER_SIDE, ORDER_STATUS, ORDER_TYPE, WS_ORDER_TRADE_UPDATE } from './bitrue.types';
 import { reverseWsSymbol } from './bitrue.utils';
@@ -241,6 +242,10 @@ export class BitruePrivateWebsocket extends BaseWebSocket<BitrueExchange> {
       amount: total,
       filled: Math.max(previous, filled),
       remaining: Math.max(total - Math.max(previous, filled), 0),
+      extra: {
+        remainingNative: adjust(Math.max(total - Math.max(previous, filled), 0) / multiplier, 1),
+        filledInPlacementUnits: adjust(Math.max(previous, filled) / multiplier, 1),
+      },
       timeInForce:
         update.o === 'IOC'
           ? OrderTimeInForce.ImmediateOrCancel

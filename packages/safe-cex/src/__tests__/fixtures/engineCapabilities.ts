@@ -98,7 +98,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
     amendWithSymbol: is('kucoinspot'),
     orderBookQuery: is('asterdex', 'polymarket', 'mexc', 'backpack', 'cryptocom', 'grvt', 'paradex', 'weex'),
     options: false,
-    quantityUnits: is('mexc', 'blofin', 'kucoin', 'coinbase', 'coinbasespot')
+    quantityUnits: is('mexc', 'blofin', 'kucoin', 'coinbase', 'coinbasespot', 'bitrue')
       ? 'nativePlacement'
       : is('bitgetinverse')
         ? 'inverseNative'

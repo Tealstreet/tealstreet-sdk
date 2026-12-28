@@ -23,7 +23,7 @@ const contract = (symbol, multiplier) => ({ symbol, pricePrecision: 2, side: 1, 
   multiplierCoin: symbol.split('-')[1], minOrderMoney: 1, maxLimitMoney: 10000000, status: 1 });
 http('GET', '/fapi/v1/contracts', [contract('E-BTC-USDT', 0.001), contract('E-ETH-USDT', 0.01)]);
 http('POST', 'https://fapiws-auth.bitrue.com/user_stream/api/v1/listenKey', { code: 200, data: { listenKey: 'replay-listen-key' } });
-const position = { side: 'BUY', volume: 0.2, openPrice: 60000, avgPrice: 60000, leverageLevel: 20,
+const position = { side: 'BUY', volume: 200, openPrice: 60000, avgPrice: 60000, leverageLevel: 20,
   positionType: 1, positionBalance: 12000, forceLiquidationPrice: 30000 };
 http('GET', '/fapi/v2/account', ok({ account: [{ marginCoin: 'USDT', totalEquity: 1010, accountNormal: 1000,
   accountLock: 5, sumMaintenanceMargin: 4, totalPositionNormal: 10, totalCost: 1, sumOpenRealizedAmount: 0,
@@ -32,7 +32,7 @@ http('GET', '/fapi/v2/account', ok({ account: [{ marginCoin: 'USDT', totalEquity
     sumMaintenanceMargin: 1, totalPositionNormal: 3, totalCost: 0,
     sumOpenRealizedAmount: -0.5, positionVos: [],
   }] }));
-const normal = (id, patch = {}) => ({ orderId: id, clientOrderId: '', price: 59000, origQty: 0.004,
+const normal = (id, patch = {}) => ({ orderId: id, clientOrderId: '', price: 59000, origQty: 4,
   executedQty: 0, avgPrice: 0, status: 'NEW', type: 'LIMIT', side: 'BUY', action: 'OPEN',
   transactTime: 1700000000000, ...patch });
 http('GET', '/fapi/v2/openOrders?contractName=E-BTC-USDT', ok([normal('100')]));
@@ -56,9 +56,9 @@ orderEvent(fillId, 3, 130);
 orderEvent(fillId, 2, 120);
 orderEvent(fillId, 5, 170, 'FILLED');
 orderEvent(fillId, 5, 170, 'FILLED');
-const payload = (patch = {}) => ({ contractName: 'E-BTC-USDT', clientOrderId: 'generated-parent', leverage: 20, price: 59000, volume: '0.004',
+const payload = (patch = {}) => ({ contractName: 'E-BTC-USDT', clientOrderId: 'generated-parent', leverage: 20, price: 59000, volume: '4',
   type: 'LIMIT', side: 'BUY', open: 'OPEN', positionType: 1, futureModel: 'normal', ...patch });
-command({ op: 'placeOrders', orders: [{ symbol: 'E-BTC-USDT', type: 'limit', side: 'buy', amount: 0.004, price: 59000, clientOrderId: 'caller-bitrue-1' }] });
+command({ op: 'placeOrders', orders: [{ symbol: 'E-BTC-USDT', type: 'limit', side: 'buy', amount: 4, price: 59000, clientOrderId: 'caller-bitrue-1' }] });
 // A confirmed signature rejection permits exactly one newly signed resend.
 http('POST', '/fapi/v2/order', { code: '-1022', msg: 'Signature for this request is not valid.' }, payload({ clientOrderId: 'caller-bitrue-1' }));
 http('POST', '/fapi/v2/order', ok({ orderId: '300' }), payload({ clientOrderId: 'caller-bitrue-1' }));
@@ -69,18 +69,18 @@ command({ op: 'cancelOrders', ids: ['300'] });
 http('POST', '/fapi/v2/cancel', ok({ orderId: '300' }), { orderId: '300', contractName: 'E-BTC-USDT', conditionOrder: false });
 http('GET', '/fapi/v2/openOrders?contractName=E-BTC-USDT', ok([normal('100')]), undefined, 3);
 orderEvent('300', 0, 59000, 'CANCELED', { q: '0.004', p: '59000', c: 'caller-bitrue-1', x: 'CANCEL' });
-command({ op: 'placeOrders', orders: [{ symbol: 'E-BTC-USDT', type: 'limit', side: 'buy', amount: 0.004, price: 59000, stopLoss: 55000, takeProfit: 65000 }] });
+command({ op: 'placeOrders', orders: [{ symbol: 'E-BTC-USDT', type: 'limit', side: 'buy', amount: 4, price: 59000, stopLoss: 55000, takeProfit: 65000 }] });
 http('POST', '/fapi/v2/order', ok({ orderId: '301' }), payload({ triggerOrderCreateParams: [
   { clientOrderId: 'generated-child-sl', triggerType: 1, triggerPriceType: 2, triggerPrice: 55000, type: 'MARKET', price: 0 },
   { clientOrderId: 'generated-child-tp', triggerType: 2, triggerPriceType: 1, triggerPrice: 65000, type: 'MARKET', price: 0 },
 ] }));
 // New order snapshots become authoritative only after their placement command.
 http('GET', '/fapi/v2/openOrders?contractName=E-BTC-USDT', ok([normal('100'), normal('301')]), undefined, 4);
-command({ op: 'placeOrders', orders: [{ symbol: 'E-BTC-USDT', type: 'stop_market', side: 'sell', amount: 0.004, price: 55000, reduceOnly: true }] });
+command({ op: 'placeOrders', orders: [{ symbol: 'E-BTC-USDT', type: 'stop_market', side: 'sell', amount: 4, price: 55000, reduceOnly: true }] });
 http('POST', '/fapi/v2/order', ok({ orderId: 'unreliable-stop-id' }), payload({ price: 0, triggerPrice: 55000,
-  volume: '0.004', type: 'MARKET', side: 'SELL', open: 'CLOSE', conditionOrder: true,
+  volume: '4', type: 'MARKET', side: 'SELL', open: 'CLOSE', conditionOrder: true,
   triggerType: 1, triggerPriceType: 2 }));
-const stop = { orderId: '700', clientOrderId: 'stop-server-id', price: 0, origAmount: 240, executedQty: 0.004,
+const stop = { orderId: '700', clientOrderId: 'stop-server-id', price: 0, origAmount: 240, executedQty: 4,
   status: 'INIT', side: 'SELL', action: 'CLOSE', transactTime: 1700000000000, triggerPrice: 55000, triggerType: 1, conditionOrder: true };
 http('GET', '/fapi/v2/openOrders?contractName=E-BTC-USDT', ok([normal('100'), normal('301'), stop]), undefined, 5);
 command({ op: 'fetchFills', symbol: 'E-BTC-USDT', from: 1700000000000, to: 1700000100000, limit: 10 });

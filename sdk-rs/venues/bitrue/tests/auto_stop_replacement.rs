@@ -30,7 +30,7 @@ fn long_position(h: &mut Harness) {
 
 fn conditional_row(order_id: u64, client: &str, trigger: f64) -> String {
     format!(
-        r#"{{"orderId":{order_id},"clientOrderId":"{client}","contractName":"E-BTC-USDT","type":"MARKET","side":"SELL","status":"INIT","action":"CLOSE","origQty":0.01,"executedQty":0,"triggerPrice":{trigger},"triggerType":1,"triggerPriceType":2,"conditionOrder":true}}"#
+        r#"{{"orderId":{order_id},"clientOrderId":"{client}","contractName":"E-BTC-USDT","type":"MARKET","side":"SELL","status":"INIT","action":"CLOSE","origQty":10,"executedQty":0,"triggerPrice":{trigger},"triggerType":1,"triggerPriceType":2,"conditionOrder":true}}"#
     )
 }
 
@@ -61,7 +61,7 @@ fn resting_old_stop(h: &mut Harness) {
 
 fn place_new_stop(h: &mut Harness) -> HttpRequest {
     h.place(&format!(
-        r#"[{{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":0.01,"price":1850,"triggerPrice":1850,"reduceOnly":true,"clientOrderId":"{NEW_TAG}"}}]"#
+        r#"[{{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":10,"price":1850,"triggerPrice":1850,"reduceOnly":true,"clientOrderId":"{NEW_TAG}"}}]"#
     ));
     let create = h.take(Method::Post, "/fapi/v2/order");
     let row = body(&create);
@@ -107,7 +107,7 @@ fn the_tag_survives_the_conditional_create_and_a_reload() {
     let mut h = Harness::new();
     long_position(&mut h);
     h.place(&format!(
-        r#"[{{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":0.01,"price":1800,"triggerPrice":1800,"reduceOnly":true,"clientOrderId":"{OLD_TAG}"}}]"#
+        r#"[{{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":10,"price":1800,"triggerPrice":1800,"reduceOnly":true,"clientOrderId":"{OLD_TAG}"}}]"#
     ));
     let create = h.take(Method::Post, "/fapi/v2/order");
     assert_eq!(body(&create)["clientOrderId"], OLD_TAG);
