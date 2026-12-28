@@ -66,9 +66,10 @@ concurrency:
 # No global RUSTFLAGS: it would replace sdk-rs/.cargo/config.toml's flags,
 # including the wasm stack size. Warnings are denied per command instead.
 env:
-  # A fetch that goes silent ends after a minute, and actions/checkout then tries again.
-  GIT_HTTP_LOW_SPEED_LIMIT: 1
-  GIT_HTTP_LOW_SPEED_TIME: 60
+  # A stuck fetch ends after 45 seconds, and actions/checkout then tries again. The limit is in bytes a
+  # second: a stuck GitHub server still sends about 1, so a limit of 1 often never ends it.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 45
   CARGO_INCREMENTAL: 0
   CARGO_BUILD_JOBS: 4
   # libgit2 has dropped git-dependency fetches on transient TLS errors; the git CLI

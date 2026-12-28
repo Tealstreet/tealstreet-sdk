@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict')
 const { execFile } = require('node:child_process')
 const fs = require('node:fs')
-const net = require('node:net')
+const http = require('node:http')
 const path = require('node:path')
 const test = require('node:test')
 
@@ -17,8 +17,8 @@ const actions = fs.readdirSync(path.join(github, 'actions'))
 
 function check(text) {
   const env = /^env:\n((?: .*\n|\n)+)/m.exec(text)?.[1] ?? ''
-  assert.match(env, /^  GIT_HTTP_LOW_SPEED_LIMIT: 1$/m)
-  assert.match(env, /^  GIT_HTTP_LOW_SPEED_TIME: 60$/m)
+  assert.match(env, /^  GIT_HTTP_LOW_SPEED_LIMIT: 1000$/m)
+  assert.match(env, /^  GIT_HTTP_LOW_SPEED_TIME: 45$/m)
   assert.equal(text.match(/GIT_HTTP_LOW_SPEED_/g).length, 2, 'no job overrides the shared limit')
   const steps = text.split(/^(?= +- )/m)
   for (const step of steps.filter(value => /^ +(?:- )?uses: actions\/checkout@/m.test(value))) {
@@ -42,7 +42,8 @@ test('the check rejects a checkout without its limits', () => {
   const rust = Object.fromEntries(workflows)['rust.yml']
   const checkout = 'timeout-minutes: 5\n        uses: actions/checkout@v7'
   for (const [before, after] of [
-    ['  GIT_HTTP_LOW_SPEED_TIME: 60\n', ''],
+    ['  GIT_HTTP_LOW_SPEED_TIME: 45\n', ''],
+    ['  GIT_HTTP_LOW_SPEED_LIMIT: 1000\n', '  GIT_HTTP_LOW_SPEED_LIMIT: 1\n'],
     [checkout, 'uses: actions/checkout@v7'],
     [checkout, checkout.replace('\n', '\n        continue-on-error: true\n')],
   ]) {
@@ -51,15 +52,43 @@ test('the check rejects a checkout without its limits', () => {
   }
 })
 
-test('git gives up on a server that accepts the fetch and then says nothing', async t => {
-  const sockets = []
-  const server = net.createServer(socket => { sockets.push(socket); socket.on('error', () => {}) })
+// GitHub can prepare a full history for a minute before it sends any, so these wait longer, at the same speed limit.
+test('the full-history fetches wait longer than a checkout, and try three times', () => {
+  const [history, candidate] = ['fetch-rust-history', 'nx-candidate']
+    .map(name => fs.readFileSync(path.join(github, 'actions', name, 'action.yml'), 'utf8'))
+  for (const text of [history, candidate]) {
+    assert.deepEqual(text.match(/GIT_HTTP_LOW_SPEED_.*/g), ['GIT_HTTP_LOW_SPEED_TIME: 90'])
+  }
+  assert.match(history, /for _ in 1 2; do\n +python3 "\$GITHUB_ACTION_PATH\/fetch-history\.py" && exit 0\n/)
+  assert.match(candidate, /GIT_SSH_COMMAND="timeout -k 10 150 ssh /, 'the HTTP limits do not reach SSH')
+})
+
+// `every` is the pause between Git's 5-byte keep-alives, which a stuck server goes on sending; 0 sends nothing.
+async function lsRemote(t, every, limit) {
+  const timers = []
+  const server = http.createServer((request, response) => {
+    if (!every) return
+    response.writeHead(200, { 'content-type': 'application/x-git-upload-pack-advertisement' })
+    response.write('001e# service=git-upload-pack\n0000')
+    const beat = () => { response.write('0005\x01'); timers.push(setTimeout(beat, every)) }
+    timers.push(setTimeout(beat, every))
+  })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-  t.after(() => { for (const socket of sockets) socket.destroy(); server.close() })
-  const result = await new Promise(resolve => execFile('git',
-    ['ls-remote', `http://127.0.0.1:${server.address().port}/silent.git`],
-    { timeout: 20_000, env: { ...process.env, GIT_HTTP_LOW_SPEED_LIMIT: '1', GIT_HTTP_LOW_SPEED_TIME: '1' } },
-    (error, stdout, stderr) => resolve({ error, stderr })))
-  assert.equal(result.error?.killed, false)
-  assert.match(result.stderr, /too slow/i)
+  t.after(() => { timers.forEach(clearTimeout); server.closeAllConnections(); server.close() })
+  return new Promise(resolve => execFile('git',
+    ['ls-remote', `http://127.0.0.1:${server.address().port}/stuck.git`],
+    { timeout: 12_000, env: { ...process.env, GIT_HTTP_LOW_SPEED_LIMIT: limit, GIT_HTTP_LOW_SPEED_TIME: '3' } },
+    (error, stdout, stderr) => resolve({ killed: error?.killed, stderr })))
+}
+
+test('git gives up on a server that is stuck, whether silent or still sending keep-alives', async t => {
+  for (const every of [0, 1000]) {
+    const { killed, stderr } = await lsRemote(t, every, '1000')
+    assert.equal(killed, false)
+    assert.match(stderr, /too slow/i)
+  }
+})
+
+test('a limit of 1 byte a second never ends a fetch that only gets keep-alives', async t => {
+  assert.equal((await lsRemote(t, 1000, '1')).killed, true)
 })

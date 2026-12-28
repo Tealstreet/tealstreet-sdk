@@ -34,9 +34,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # A fetch that goes silent ends after a minute, and actions/checkout then tries again.
-  GIT_HTTP_LOW_SPEED_LIMIT: 1
-  GIT_HTTP_LOW_SPEED_TIME: 60
+  # A stuck fetch ends after 45 seconds, and actions/checkout then tries again. The limit is in bytes a
+  # second: a stuck GitHub server still sends about 1, so a limit of 1 often never ends it.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 45
   IMAGE: ghcr.io/tealstreet/candle-server-native
   COSIGN_VERSION: v3.1.4
   COSIGN_SHA256: 424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa
