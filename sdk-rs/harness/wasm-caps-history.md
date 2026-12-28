@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4403 raises the Bybit and Paradex and Backpack and combined ceilings
+
+#4403 (proxy-auth 403 attribution) CI measured `5e736e3604` at the sizes below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bybit | [3062007](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52199583930/job/161420749788) | 3061760 | 3073024 |
+| paradex | [2674548](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52199583930/job/161420749751) | 2672640 | 2684928 |
+| backpack | [2469685](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52199583930/job/161420749635) | 2468864 | 2480128 |
+| combined | [23031689](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52199583930/job/161420749135) | 23023616 | 23042048 |
+
 ## 2026-12-27 — #4728 raises the combined ceiling
 
 SDK #4728 (TEAL-1011) CI measured `c14f75c009` at the size below. Each cap is rule 17 on that: plus the
