@@ -1051,6 +1051,9 @@ impl Venue for Lighter {
     fn display_name(&self) -> Option<&str> {
         Some("Lighter")
     }
+    fn http_pacing(&self) -> &[safe_cex_engine::request_context::Pacing] {
+        &trading::PRICE_READ_PACING
+    }
     // lighter.exchange.ts:2540-2549 exempts market orders: Lighter accepts them below minimums.
     fn order_minimum(
         &self,
@@ -2057,10 +2060,39 @@ impl Venue for Lighter {
             let _ = cx.finish_http_context(&context);
             return;
         }
+        // An error in place of the price: its own code says whether to read again.
+        let pending = match pending {
+            Pending::Trade(trading::Request::Reference(read)) => {
+                self.trade_reference_unlisted(cx, *read, &response);
+                return;
+            }
+            other => other,
+        };
         self.public_failed(
             cx,
             pending,
             &format!("Missing Lighter response list: {}", response.status),
+        );
+    }
+    fn on_stream_malformed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        pending: Pending,
+        status: u16,
+        _headers: &str,
+        error: &str,
+    ) {
+        // These reasons are logged, and a price read's is shown: no raw page in them.
+        let error = match &pending {
+            Pending::Account { .. } | Pending::Trade(_) => {
+                format!("unreadable answer, HTTP {status}")
+            }
+            _ => error.to_owned(),
+        };
+        self.on_http_failed(
+            cx,
+            pending,
+            VenueError::new(error).kind(ErrorKind::Internal),
         );
     }
     fn on_request_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
