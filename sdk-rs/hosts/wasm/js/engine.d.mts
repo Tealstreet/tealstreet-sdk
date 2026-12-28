@@ -79,6 +79,49 @@ export default function init(module?: unknown): Promise<unknown>;
 export function resolveConstruction(venue: string, optionsJson: string): string;
 
 /**
+ * One account's spike rule engine (TEAL-750, `docs/plans/SPIKE_TRIGGERS_v1.md` in the web repo), in every
+ * build (feature `spike-triggers`). It sends nothing and reads no clock: the host feeds it prices
+ * and account state, performs the steps it answers and reports how each one ended. Both throw on an
+ * input they cannot read, an unknown field included (but not inside a `Market`, `Position` or stored
+ * rule); the engine is unchanged then.
+ *
+ * `call` takes `{now: number (monotonic ms), view, call}` and answers `{steps: Step[], nextWake:
+ * number | null (call `tick` then), watchedSymbols: string[], unfinished: Unfinished[]}`.
+ *
+ * `view`: `{venue, markets?, positions?, locked?: {symbol, side}[], hedged?, autoStopLabels?: string[]}`.
+ * `call`: `{op:'configure', rules (as stored), firings: {[ruleId]: {id, armedAt, firedAt?, host?}[]}}` |
+ * `{op:'setSettingsCurrent', current, revision}` | `{op:'setStanding', standing: 'holder' | 'standby' |
+ * 'pending' | 'fallback' | 'off', takeover}` | `{op:'observe', symbol, last: number | null}` (a trade
+ * price just delivered, equal ones included; null: a delivery without one) | `{op:'resetSymbol', symbol}`
+ * (its feed broke) | `{op:'recordResult', firing, result: 'landed' | 'claimedElsewhere' | 'ruleChanged' |
+ * 'settingsMoved' | 'failed'}` | `{op:'resolve', id, result}` | `{op:'onAccount'}` (the view changed) |
+ * `{op:'tick'}`.
+ *
+ * The host must call `resetSymbol` after a reconnect or a wake, and pass `observe` a price only when the
+ * ticker receipt says the last is a current trade (`lastIsTrade`, and `lastReported` once since the reset).
+ *
+ * `result` of a sent step: `{kind:'placed', orderIds, sent, filled?}` | `{kind:'chaseStarted', job, sent?}` |
+ * `{kind:'ended', filled, reason?, unprotected?}` (`unprotected`: the filled size left with no stop) |
+ * `{kind:'kept', filled, reason?}` (answers a cancel: the limit stays, its filled part's stop unconfirmed) |
+ * `{kind:'refused', reason}` | `{kind:'unknown', reason?}`.
+ *
+ * `Step`: `{step:'record', …the claim}` (nothing is sent before `landed`) | `{step:'send', id, ruleId,
+ * firingId, account, action}` | `{step:'cancel', id, ruleId, firingId, target}` | `{step:'event', kind,
+ * feed, message: RuntimeMessage, …}`.
+ *
+ * `Unfinished`: `{firingId, claimed, message: RuntimeMessage | null, resting: {orderIds, order:
+ * RuntimeMessage}[]}`: what a page closing now leaves behind. Store it on every change; the next page
+ * shows it. `claimed: false` fired only if the server holds the firing. A limit answered `kept` stays in
+ * `resting` for the engine's life: check it is still open before naming it.
+ */
+export class SpikeEngineHost {
+  /** `{host: string, account: string, accountKey?: string}`. */
+  constructor(setupJson: string);
+  call(inputJson: string): string;
+  free(): void;
+}
+
+/**
  * Enforced risk and Auto SL (TEAL-751), combined build only (feature `enforced-risk`): the
  * `safe-cex-enforced-risk` crate over JSON, so a TS host runs the one implementation. Every number
  * that is not finite travels as `{"$f": "NaN" | "Infinity" | "-Infinity"}`, in and out.
@@ -94,7 +137,8 @@ export function resolveConstruction(venue: string, optionsJson: string): string;
  *     order: {symbol, side, type, amount, price?, triggerPrice?, stopLoss?, reduceOnly?, close?,
  *       timeInForce?, opening?},
  *     sendId: string, at: number}`. `settings` absent is no registered host; `ledger` null is an
- *   account with no ledger yet. Output: `{kind:'ungoverned'}` (send the order unchanged) |
+ *   account with no ledger yet; `held?: string[]` names its sends kept counted through a lost connection, and a
+ *   refusal or sizing they cause says so. Output: `{kind:'ungoverned'}` (send the order unchanged) |
  *   `{kind:'refused', message, ledger?}` | `{kind:'admitted', amount, reduceOnly?: true,
  *   stopLoss?, reserved, sentBrackets, sizing?: {symbol, requestedSize, sentSize, maxLoss?,
  *   currency, reason}, autoStopPrice?, autoStopLeg?: {trigger, restless}, ledger}`. Send
@@ -115,9 +159,16 @@ export function resolveConstruction(venue: string, optionsJson: string): string;
  *   function's arguments as members: `{op:'reserveSend', send}`, `{op:'acknowledgeSend', id, ack}`,
  *   `{op:'releaseNotSent', id}`, `{op:'clearReservation', sendId, at}`, `{op:'reserveAmend', amend}`,
  *   `{op:'recordFill', event, positionBefore}`, `{op:'absorbFills', account, symbol, positions}`,
- *   `{op:'applyVenueRead', account, symbol, read}`. Output `{state}` | `{error: {code, message}}`.
- * - `legPositions` — `{positions, symbol, market}` → `{hedged, legs: {long, short, net}}`, a leg
- *   `null` where a row's size cannot be read.
+ *   `{op:'applyVenueRead', account, symbol, read}`. While the positions list is out of date (the CLI's own steps):
+ *   `{op:'positionsGap', account}` when it goes out of date, `{op:'holdUnlisted', account, trade, before, held, at}`
+ *   (`before` is `trade` with the rows seen last; `held` the send ids earlier calls added) for rows that left it, and
+ *   `{op:'currentList', account, symbol, asOf, positions, held}` once it is current, `asOf` the last time it was
+ *   before. Output `{state}` | `{error: {code, message}}`.
+ * - `legPositions` — `{positions, symbol, market}` → `{legs: {long, short, net}}`, a leg `null` where
+ *   a row's size cannot be read.
+ * - `isHedgedTrade` — `{positions, symbol, ledger: Reservations | null, accountHedged}` → boolean: the
+ *   one rule for the leg an order is held on and the leg its fill is booked on. A listed hedge row,
+ *   else the leg the ledger holds on the symbol, else a listed one-way row, else `accountHedged`.
  * - `isWorkingOpeningRow` — `{order, side, orders}` → boolean.
  * - `withEnforcedRiskDefaults` — the raw stored `trade.enforcedRiskMode` (any JSON) → ModeSettings.
  * - `tagAutoStopClientOrderId` — `{minted}` (the venue's `mintClientOrderId`) → the auto stop
@@ -125,7 +176,7 @@ export function resolveConstruction(venue: string, optionsJson: string): string;
  *
  * `TradeSpec`: one trade as the host's store shows it: `{exchangeName, market, minimumAmount,
  * reduceOnlyMarket, balanceInQuote, adjustedBalance, positions, positionsLoaded,
- * positionsComplete (`=== true`), orders, nativeRemaining: {[orderId]: number}, referencePrice?, lotStep?, bid?, ask?, btcPrice?}`, where
+ * positionsComplete (`=== true`), positionsStale (`=== true`: no size proves anything), accountHedged (`store.options.isHedged === true`), orders, nativeRemaining: {[orderId]: number}, referencePrice?, lotStep?, bid?, ask?, btcPrice?}`, where
  * `adjustedBalance` is the margin-currency slice plus its uPnL (NaN unloaded), `referencePrice` the
  * ticker's positive last, `lotStep` `cliNativeLotStep`, and `bid`/`ask` the raw ticker touch.
  * `RunningChase`: `{id, symbol, side, reduceOnly, twapId?, isStopped, remainingSize}`;
@@ -157,8 +208,9 @@ export function enforcedRiskCall(op: string, input: string): string;
  * `tagAutoStopClientOrderId`) | `{kind:'cancel', orders}` | `{kind:'pause', delayMs}` (no write:
  * answer `done` after it) | `{kind:'readOrders', symbol}` (no write: `done` only once the store holds
  * a read of the symbol's orders sent after this ask, else `failed`).
- * A result: `{kind:'done', ids?}` | `{kind:'failed', message, mayHaveTakenEffect, venueCode?}` (false only for
- * a definitive notSent/rejected) | `{kind:'accountChanged'}` | `{kind:'poll'}`.
+ * A result: `{kind:'done', ids?}` | `{kind:'failed', message, mayHaveTakenEffect, venueCode?, unprotected?}`
+ * (`mayHaveTakenEffect` false only for a definitive notSent/rejected; `unprotected` where the error's `protection`
+ * says so) | `{kind:'accountChanged'}` | `{kind:'poll'}`.
  * `RuntimeMessage`: `{key, params, text}`, the web's i18n key and its English text.
  */
 export class AutoStopMaintainer {

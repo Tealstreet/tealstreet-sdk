@@ -54,7 +54,7 @@ use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide
 use safe_cex_enforced_risk::venues::enforces_reduce_only;
 use safe_cex_engine::VenueAction;
 use safe_cex_engine::engine::{Command, CommandId, Fill};
-use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
+use safe_cex_engine::error::{ErrorKind, Outcome, Protection, VenueError};
 use safe_cex_engine::model::OrdersReadCover;
 use safe_cex_engine::model::{self as engine, CancelOrderRef, PlaceOrderOpts};
 use safe_cex_exec::native::{FreshRead, parse_fresh_read};
@@ -392,6 +392,7 @@ fn failure_fields(error: &VenueError) -> FailureFields {
         // as the venue sent it: the BloFin hold compares it, and the crate's `WriteError::of`
         // keeps only a short, plain one in a record
         venue_code: error.venue_code.clone(),
+        unprotected: error.protection == Some(Protection::Unprotected),
     }
 }
 

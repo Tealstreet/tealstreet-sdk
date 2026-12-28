@@ -20,7 +20,7 @@ use crate::settings::{
 use crate::types::{
     AutoStopAt, AutoStopOpening, AutoStopOpeningAt, AutoStopOpeningOptions, AutoStopOptions,
     AutoStopOrRefused, Book, Budget, Leg, Market, Order, OrderExtra, OrderSide, OrderStatus,
-    OrderStopScope, OrderType, PerSide, Position, PositionSide, Precision, StopState,
+    OrderStopScope, OrderType, PerSide, Position, PositionSide, Precision, StopState, WorkingEntry,
 };
 
 type PricedAnswer = Box<dyn Fn(&Book) -> AutoStopOrRefused>;
@@ -291,6 +291,8 @@ pub struct World {
     pub maintainer: MaintainerState,
     pub exchange: String,
     pub orders: Vec<Rc<Order>>,
+    /// Openings the live book holds that no list shows.
+    pub sending: Vec<Rc<WorkingEntry>>,
     /// Venue-native leaves by order id, as the resident's snapshot keeps them.
     pub native: BTreeMap<String, f64>,
     pub positions: Vec<HostPosition>,
@@ -334,6 +336,7 @@ impl World {
             maintainer: MaintainerState::default(),
             exchange: "bybit".into(),
             orders: vec![Rc::new(stop("a", 57_000.0)), Rc::new(stop("b", 57_000.0))],
+            sending: Vec::new(),
             native: BTreeMap::new(),
             positions: vec![long(1.0)],
             positions_complete: true,
@@ -387,6 +390,7 @@ impl World {
         pass: &mut SidePass,
     ) -> PassStep {
         let mut book = book(&self.orders, self.state.mode.max_loss.clone());
+        book.extra_entries = (!self.sending.is_empty()).then(|| self.sending.clone());
         book.adjusted_balance = self.adjusted_balance;
         book.positions = self.positions.iter().map(|p| p.position.clone()).collect();
         let remaining_native = |order: &Order| self.native.get(&order.id).copied();

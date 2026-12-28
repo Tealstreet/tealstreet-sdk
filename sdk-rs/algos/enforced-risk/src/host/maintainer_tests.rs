@@ -1449,7 +1449,7 @@ fn blofin_duplicate_stop_backs_off_across_relists_that_show_no_blocker() {
     // the refusal and BloFin's reason stay up across every retry
     assert!(world.warnings().iter().any(|w| {
         w.text
-            .contains("TP/SL orders for the entire position are already set.")
+            .contains("TP/SL orders for the entire position are already set)")
     }));
     assert!(
         !world
@@ -3053,6 +3053,58 @@ fn arriving_by_id_never_owns_a_stop_at_the_sent_price() {
     assert!(amended.is_empty(), "{amended:?}");
 }
 
+/// Hyperliquid answers a whole stop with its client id and lists it under another (TEAL-1124).
+/// Seconds until the hosted maintainer next writes, once that stop is listed.
+fn seconds_to_next_write(answered: &'static str, after: impl Fn(&mut World)) -> Option<u32> {
+    let mut world = World::new();
+    world.exchange = "hyperliquid".into();
+    world.maintainer = MaintainerState::arriving_by_id();
+    world.state.mark_auto_stop_ownership_fresh();
+    world.set_orders(Vec::new());
+    world.venue = Box::new(move |action, _| SendResult::Done {
+        ids: match action {
+            Action::PlaceStop { .. } => vec![answered.into()],
+            _ => Vec::new(),
+        },
+    });
+    world.pass();
+    assert_eq!(writes(&world), ["place"]);
+    world.set_orders(vec![listed("50", LISTED_CLIENT_ID)]);
+    world.pass();
+    world.clear();
+    after(&mut world);
+    (0..=12).find(|_| {
+        world.pass();
+        world.advance(1_000.0);
+        !world.sent.is_empty()
+    })
+}
+const LISTED_CLIENT_ID: &str = "0x74736173aaaaaaaaaaaaaaaaaaaaaaaa";
+fn listed(id: &str, client_order_id: &str) -> Order {
+    Order {
+        client_order_id: Some(client_order_id.into()),
+        ..full(id, 58_000.0)
+    }
+}
+
+#[test]
+fn a_stop_answered_with_its_client_id_is_recognised_once_listed() {
+    let second = "0x74736173bbbbbbbbbbbbbbbbbbbbbbbb";
+    let waits = |answered| {
+        [
+            // the trader cancelled it, so the side needs a new one
+            seconds_to_next_write(answered, |world| world.set_orders(Vec::new())),
+            // a second own stop beside it is an extra to cancel
+            seconds_to_next_write(answered, |world| {
+                world.set_orders(vec![listed("50", LISTED_CLIENT_ID), listed("51", second)]);
+            }),
+            seconds_to_next_write(answered, |world| world.pricing.price.set(58_500.0)),
+        ]
+    };
+    assert_eq!(waits(LISTED_CLIENT_ID), waits("50"));
+    assert_eq!(waits("50"), [Some(0), Some(3), Some(0)]);
+}
+
 fn writes(world: &World) -> Vec<&'static str> {
     world
         .sent
@@ -4042,6 +4094,7 @@ fn refused_by_venue(action: &Action, _: &mut Vec<Rc<Order>>) -> SendResult {
                 kind: Some("rejected".into()),
                 code: None,
                 venue_code: Some("110092".into()),
+                ..FailureFields::default()
             },
         },
         _ => SendResult::Done { ids: Vec::new() },
@@ -5593,7 +5646,15 @@ fn several_leftover_coinbase_stops_are_counted_and_the_last_is_named() {
         assert!(named[1].1.contains("at 58000"), "{}", named[1].1);
     }
     let perp = closed(true, "BTC_USDC-PERPETUAL");
-    assert!(perp.cancelled().len() > 2 && perp.warnings().is_empty());
+    assert!(perp.cancelled().len() > 2);
+    // nothing can open there, and the refusal is told all the same (TEAL-626)
+    let told = said(&perp);
+    assert_eq!(told.len(), 1, "said once, not on every retry");
+    assert!(
+        told[0]
+            .1
+            .contains("is no longer needed but is still open (cancel refused)")
+    );
 }
 
 // TEAL-1099, NX #12522: a positions list that is out of date proves a side neither open nor flat. What it shows is still
