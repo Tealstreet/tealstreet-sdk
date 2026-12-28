@@ -661,6 +661,16 @@
       "supportsTunnel": false,
       "privateProxyRegions": []
     },
+    "okxdemospot": {
+      "routing": {
+        "restPool": "jp",
+        "howEgress": "sg"
+      },
+      "requiresCors": true,
+      "enforceWsTunnel": false,
+      "supportsTunnel": false,
+      "privateProxyRegions": []
+    },
     "okxeu": {
       "routing": {
         "restPool": "jp",
@@ -687,6 +697,37 @@
         "howEgress": "sg"
       },
       "requiresCors": true,
+      "enforceWsTunnel": false,
+      "supportsTunnel": false,
+      "privateProxyRegions": []
+    },
+    "okxspot": {
+      "routing": {
+        "restPool": "jp",
+        "howEgress": "sg",
+        "ws": {
+          "public": {
+            "kind": "direct",
+            "fallback": "wss://okx-proxy-ja.tealstreet.io/ws/v5/public",
+            "mainnetOnly": true
+          },
+          "private": {
+            "kind": "proxyConditional",
+            "host": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Fws.okx.com%2Fws%2Fv5%2Fprivate",
+            "fallback": "wss://okx-proxy-ja.tealstreet.io/ws/v5/private",
+            "relayUpstream": "wss://ws.okx.com/ws/v5/private",
+            "mainnetOnly": true
+          },
+          "business": {
+            "kind": "proxyConditional",
+            "host": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Fws.okx.com%2Fws%2Fv5%2Fbusiness",
+            "fallback": "wss://okx-proxy-ja.tealstreet.io/ws/v5/business",
+            "relayUpstream": "wss://ws.okx.com/ws/v5/business",
+            "mainnetOnly": true
+          }
+        }
+      },
+      "requiresCors": false,
       "enforceWsTunnel": false,
       "supportsTunnel": false,
       "privateProxyRegions": []

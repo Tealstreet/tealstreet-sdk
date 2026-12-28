@@ -281,7 +281,7 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
       const builderFeeExempt = await readBuilderFeeExempt();
       assertStorageSession(ownerEpoch);
       exchangeManager?.assertCanConnect(account.name);
-      const exchange = await createExchangeFromAccount(account, { builderFeeExempt });
+      const exchange = await createExchangeFromAccount(account, { builderFeeExempt, confirmPlacements: true });
       try {
         assertStorageSession(ownerEpoch);
         exchangeManager?.assertCanConnect(account.name);

@@ -2152,10 +2152,7 @@ impl Trading {
                 // A caller ID shaped as a bracket link would cascade to foreign legs.
                 // Normalised as links are read, so padding or case can't slip one in.
                 if cascade::reserved(&id.trim().to_ascii_lowercase()) {
-                    return Err(format!(
-                        "BingX client order ids starting with {} are reserved",
-                        cascade::LINK_PREFIX
-                    ));
+                    return Err(cascade::RESERVED_TEXT.into());
                 }
                 if !(1..=40).contains(&id.chars().count()) || id.chars().any(|c| c.is_uppercase()) {
                     return Err(

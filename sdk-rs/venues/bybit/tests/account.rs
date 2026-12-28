@@ -1790,6 +1790,56 @@ fn income_ids_match_ts_and_hedge_legs_survive_while_page_repeats_collapse() {
 }
 
 #[test]
+fn a_usdc_settlement_reports_its_session_profit_apart_from_its_funding() {
+    let mut h = ready();
+    let result = query_result(
+        &mut h,
+        33,
+        Query::Income {
+            symbol: None,
+            kind: None,
+            from_ms: Some(1672120000000.0),
+            to_ms: Some(1672130000000.0),
+            limit: None,
+        },
+        "/v5/account/transaction-log",
+        &[
+            r#"{"retCode":0,"retMsg":"OK","result":{"nextPageCursor":"","list":[{"id":"s","symbol":"BTCPERP","side":"Buy","size":"1","funding":"-0.5","fee":"0","cashFlow":"10","transactionTime":"1672128000000","type":"SETTLEMENT","currency":"USDC","category":"linear"}]}}"#,
+        ],
+    );
+    let rows = serde_json::from_str::<Vec<serde_json::Value>>(&result).unwrap();
+    let terms: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["tranId"].as_str().unwrap(),
+                r["category"].as_str().unwrap(),
+                r["incomeType"].as_str().unwrap(),
+                r["income"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        terms,
+        [
+            (
+                "BTCPERP-SETTLEMENT-1672128000000:flow",
+                "realized_pnl",
+                "REALIZED_PNL",
+                10.0
+            ),
+            (
+                "BTCPERP-SETTLEMENT-1672128000000:funding",
+                "funding",
+                "FUNDING_FEE",
+                -0.5
+            ),
+        ],
+        "{result}"
+    );
+}
+
+#[test]
 fn omitted_order_history_limit_reads_every_page_instead_of_fifty() {
     let mut h = ready();
     let page = |from: usize, cursor: &str| {

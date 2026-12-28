@@ -1014,9 +1014,6 @@ impl BybitLinear {
             }
             None => None,
         };
-        if self.variant.is_spot() && opts.reduce_only == Some(true) {
-            return Err("Bybit spot does not support reduceOnly".into());
-        }
         if self.variant.is_spot()
             && (opts.stop_loss.is_some() || opts.take_profit.is_some())
             && opts.kind != OrderType::Limit

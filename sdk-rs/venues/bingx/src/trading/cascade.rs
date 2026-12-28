@@ -7,9 +7,9 @@ use super::*;
 use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::restart_state::Refusal;
 
-/// Every link starts here. Generated plain IDs are 24 characters and caller IDs
-/// starting with it are refused, so only bracket links carry its full shape.
-pub(super) const LINK_PREFIX: &str = "tslk";
+/// Every link starts here, and so can a plain `ts…` ID by chance (TEAL-1272): only
+/// a full stem marks a link. Generated plain IDs are at most 23 characters.
+const LINK_PREFIX: &str = "tslk";
 /// `tslk` and 32 lowercase hex digits.
 const STEM_LEN: usize = 36;
 /// Current All Open Orders, conditional orders included.
@@ -63,35 +63,34 @@ fn leg_name(kind: OrderType) -> &'static str {
         "take-profit"
     }
 }
+pub(super) const RESERVED_TEXT: &str =
+    "BingX client order ids starting with tslk and 32 hex digits are reserved for TP/SL links";
+/// The stem and what follows it.
+fn split_stem(id: &str) -> Option<(&str, &str)> {
+    let (stem, tail) = id.split_at_checked(STEM_LEN)?;
+    stem.strip_prefix(LINK_PREFIX)?
+        .bytes()
+        .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        .then_some((stem, tail))
+}
+/// A full stem, whatever follows: a link with a damaged mark is still no plain ID.
 pub(super) fn reserved(id: &str) -> bool {
-    id.starts_with(LINK_PREFIX)
+    split_stem(id).is_some()
 }
 /// A leg's link: the stem and its own mark.
 fn leg_link(id: &str) -> bool {
-    id.len() == STEM_LEN + 1
-        && reserved(id)
-        && id.as_bytes()[LINK_PREFIX.len()..STEM_LEN]
-            .iter()
-            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-        && matches!(id.as_bytes()[STEM_LEN], b's' | b't')
+    matches!(split_stem(id), Some((_, "s" | "t")))
 }
 /// A linked entry's stem and the legs it names.
 fn entry_link(client: Option<&str>) -> Option<(&str, &'static [OrderType])> {
-    let id = client.filter(|id| id.len() == STEM_LEN + 2 && reserved(id))?;
-    if !id.as_bytes()[LINK_PREFIX.len()..STEM_LEN]
-        .iter()
-        .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-        || id.as_bytes()[STEM_LEN] != b'e'
-    {
-        return None;
-    }
-    let legs: &'static [OrderType] = match id.as_bytes()[STEM_LEN + 1] {
-        b's' => &[OrderType::StopLoss],
-        b't' => &[OrderType::TakeProfit],
-        b'b' => &[OrderType::StopLoss, OrderType::TakeProfit],
+    let (stem, mark) = split_stem(client?)?;
+    let legs: &'static [OrderType] = match mark {
+        "es" => &[OrderType::StopLoss],
+        "et" => &[OrderType::TakeProfit],
+        "eb" => &[OrderType::StopLoss, OrderType::TakeProfit],
         _ => return None,
     };
-    Some((&id[..STEM_LEN], legs))
+    Some((stem, legs))
 }
 /// The links this client placed, by native ID: a store row whose update omitted
 /// the client ID still finds its legs, and each leg is found by its native ID,
@@ -1789,7 +1788,7 @@ fn linked_entry(order: &Order, links: &Links) -> Option<(String, &'static [Order
         .find_map(|id| entry_link(Some(&id)).map(|(stem, legs)| (stem.to_owned(), legs)))
 }
 /// A client ID that rules a link out: non-blank and outside the reserved
-/// namespace. A malformed `tslk…` id (caller ids there are refused) proves nothing.
+/// namespace. A full stem with a damaged mark (caller ids there are refused) proves nothing.
 fn plain_id(id: &str) -> bool {
     let id = id.trim().to_ascii_lowercase();
     !id.is_empty() && !reserved(&id)
