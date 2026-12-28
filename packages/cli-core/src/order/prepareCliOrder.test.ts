@@ -138,7 +138,7 @@ describe('prepareCliOrder', () => {
         type: OrderType.Market,
         amount: 1,
       }),
-    ).toThrow(/Market not found/);
+    ).toThrow(/Markets have not loaded yet/);
   });
 
   it('does not throw on an unrecognised venue — the clamp gate must not fail the write', () => {
@@ -350,7 +350,9 @@ describe('nativeCloseSize', () => {
     // would only make the old bug a tested behaviour and leave a future caller
     // one missed `prepareCliOrder` away from re-opening it.
     const noMarket = { name: 'okx', store: { markets: [] } } as unknown as ExchangeLike;
-    expect(() => nativeCloseSize(noMarket, { symbol: 'DOGEUSDT', contracts: 5000 })).toThrow(/Market not found/);
+    expect(() => nativeCloseSize(noMarket, { symbol: 'DOGEUSDT', contracts: 5000 })).toThrow(
+      /Markets have not loaded yet/,
+    );
   });
 });
 
