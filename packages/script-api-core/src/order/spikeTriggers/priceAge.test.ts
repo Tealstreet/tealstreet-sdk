@@ -3,26 +3,36 @@ import type { SpikePriceReceipt } from './host';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { trackPriceAge } from './priceAge';
+import { armSpikeRule } from './rules';
+import { spikeRule } from './testRule';
 
 beforeEach(() => void vi.useFakeTimers());
 afterEach(() => void vi.useRealTimers());
 
-it('calls a price stalled after 10 seconds of silence, or half a shorter window, and before its first row', () => {
+const rule = (id: string, windowMs: number) =>
+  armSpikeRule(spikeRule({ id, trigger: { ...spikeRule().trigger, windowMs } }), 1_000);
+
+it('calls a price stalled by the window of the rule that fired, not of another on the symbol', () => {
   let deliver!: (rows: readonly SpikePriceReceipt[]) => void;
   const unsubscribe = vi.fn();
-  const prices = trackPriceAge({ subscribeTickerReceipts: (listener) => ((deliver = listener), unsubscribe) });
+  const prices = trackPriceAge({ subscribeTickerReceipts: (listener) => ((deliver = listener), unsubscribe) }, () => [
+    rule('short', 10_000),
+    { unreadable: true },
+    rule('minute', 60_000),
+  ]);
+  const stalled = () => ['short', 'minute', 'gone'].map((id) => prices.stalled('BTCUSDT', id));
   const row = { symbol: 'BTCUSDT', last: 100, lastIsTrade: true, lastReported: false };
-  expect(prices.stalled('BTCUSDT', 60_000)).toBe(true);
+  expect(stalled()).toEqual([true, true, true]);
   deliver([row]);
   vi.advanceTimersByTime(4_999);
-  expect(prices.stalled('BTCUSDT', 10_000)).toBe(false);
+  expect(stalled()).toEqual([false, false, true]);
   vi.advanceTimersByTime(1);
-  expect([10_000, 60_000].map((windowMs) => prices.stalled('BTCUSDT', windowMs))).toEqual([true, false]);
+  expect(stalled()).toEqual([true, false, true]);
   vi.advanceTimersByTime(5_000);
-  expect(prices.stalled('BTCUSDT', 60_000)).toBe(true);
+  expect(stalled()).toEqual([true, true, true]);
   // the same price again is still a live feed
   deliver([row]);
-  expect(prices.stalled('BTCUSDT', 60_000)).toBe(false);
+  expect(stalled()).toEqual([false, false, true]);
   prices.stop();
   expect(unsubscribe).toHaveBeenCalledOnce();
 });

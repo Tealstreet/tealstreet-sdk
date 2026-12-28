@@ -141,7 +141,15 @@ impl CoreCx<'_> {
                 },
             ),
             ("amount", order.amount),
-            ("filled", order.filled),
+            // Only when some of it filled: a host waiting on a placement takes its presence for a fill.
+            (
+                "filled",
+                if order.filled > 0. {
+                    order.filled
+                } else {
+                    f64::NAN
+                },
+            ),
             // In the unit of the two above; a venue row's own `remaining` can be in another.
             ("remaining", (order.amount - order.filled).max(0.)),
         ] {

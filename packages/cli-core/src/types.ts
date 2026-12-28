@@ -59,7 +59,7 @@ export interface ExchangeLike {
   requestOrdersRead?: (symbols?: string[]) => Promise<string>;
   /** A positions read issued by this call, in the store when it resolves; only with `capabilities.freshPositions`. */
   readPositions?: () => Promise<PositionList>;
-  capabilities?: { freshPositions?: boolean; fillHistory?: boolean };
+  capabilities?: { freshPositions?: boolean };
   store?: {
     markets?: Market[];
     orders?: Order[];

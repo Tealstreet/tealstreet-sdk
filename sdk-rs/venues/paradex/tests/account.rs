@@ -1903,11 +1903,7 @@ fn every_order_decision_names_its_order_and_an_undecided_row_reports_none() {
     let accepted = vec![(ORDER_ACCEPTED, vec![id.clone()])];
     let refused = vec![(
         ORDER_REJECTED,
-        vec![
-            id.clone(),
-            ("orderType", "limit".into()),
-            ("filled", 0.0.into()),
-        ],
+        vec![id.clone(), ("orderType", "limit".into())],
     )];
     for (status, reason, remaining, expected) in [
         ("NEW", "", "2", vec![]),
@@ -2042,9 +2038,8 @@ fn a_refused_stop_is_named_and_one_closed_after_a_partial_fill_is_never_reported
             let decisions = order_decisions(&h);
             assert_eq!(decisions.len(), 1, "{kind} {remaining}: {decisions:?}");
             assert_eq!(decisions[0].0, ORDER_REJECTED);
-            // An exchange cancel always says how much filled; hosts read zero as nothing.
-            let filled = if remaining == "1" { 1.0 } else { 0.0 };
-            assert!(decisions[0].1.contains(&("filled", filled.into())));
+            let has_fill = decisions[0].1.iter().any(|(field, _)| *field == "filled");
+            assert_eq!(has_fill, remaining == "1");
             let expected = format!("Paradex {name} rejected: REDUCE_ONLY_WILL_INCREASE");
             assert!(h.actions.iter().any(|a| matches!(a,
                 Action::Notice(safe_cex_engine::Notice::Event(event)) if event.message == expected)));

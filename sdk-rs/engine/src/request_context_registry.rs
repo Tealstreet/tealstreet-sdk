@@ -1111,6 +1111,14 @@ impl ContextRegistry {
         }
     }
 
+    /// The command goes on under its next entry: this one's retirement leaves its authority.
+    #[cfg(all(feature = "cancel-split", not(target_arch = "wasm32")))]
+    pub(super) fn unbind_authority(&mut self, command: CommandId) {
+        if let Some(bound) = self.authorities.get_mut(&command) {
+            bound.generation = None;
+        }
+    }
+
     /// The authority a command joining an execution keeps there until it retires.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn command_authority(&self, command: CommandId) -> Option<super::CommandAuthority> {

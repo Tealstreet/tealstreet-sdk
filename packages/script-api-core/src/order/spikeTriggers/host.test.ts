@@ -312,13 +312,21 @@ describe('a stored rule with several actions where fills cannot be proven', () =
     await quiet(armed, { r1: [{ id: 'f1', armedAt: armed.armedAt, firedAt: 5, host: 'web-1' }] });
   });
 
-  it('leaves the engine as soon as the exchange says so', async () => {
-    let proves = true;
-    const { host, engine } = await setup({ provesFills: () => proves });
-    expect(engine.configure.mock.lastCall?.[0]).toEqual([armed]);
-    proves = false;
-    host.onPrices([price(100)]);
-    expect(engine.configure.mock.lastCall?.[0]).toEqual([]);
+  it.each([
+    [true, 1, 0],
+    [false, 0, 1],
+  ])('waits in silence while the exchange loads, then is decided: %o', async (answer, handedOver, told) => {
+    let proves: boolean | undefined;
+    const { host, engine, deps, state } = await setup({ provesFills: () => proves });
+    state.settings = { ...state.settings, rules: [armed, single] };
+    host.onPrices([price(100), price(500)]);
+    // a rule with one action needs no proof, so it runs meanwhile
+    expect(engine.configure.mock.lastCall?.[0]).toEqual([single]);
+    expect(deps.onEvent).not.toHaveBeenCalled();
+    proves = answer;
+    vi.advanceTimersByTime(SPIKE_TICK_MAX_MS);
+    expect(engine.configure.mock.lastCall?.[0]).toHaveLength(1 + handedOver);
+    expect(deps.onEvent).toHaveBeenCalledTimes(told);
   });
 });
 

@@ -171,7 +171,7 @@ describe('a market order', () => {
     const { send, deps, answers } = setup();
     void send(open());
     await pass(1_000);
-    expect(deps.market).toHaveBeenCalledExactlyOnceWith(open());
+    expect(deps.market).toHaveBeenCalledExactlyOnceWith(open(), 'r1');
     expect(answers).toEqual([{ kind: 'placed', orderIds: ['o1'], sent: 1, filled: 1 }]);
   });
 
