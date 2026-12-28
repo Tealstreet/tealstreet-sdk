@@ -2816,6 +2816,8 @@ fn rejections(h: &mut Harness) -> Vec<String> {
             Action::Notice(safe_cex_engine::Notice::Event(event))
                 if event.code == "order.rejected" =>
             {
+                let reason = ("exchangeCancel", "reduceOnly".into());
+                assert!(event.fields.contains(&reason), "{event:?}");
                 Some(event.message)
             }
             _ => None,

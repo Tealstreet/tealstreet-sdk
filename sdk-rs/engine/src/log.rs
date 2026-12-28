@@ -223,14 +223,15 @@ pub mod code {
     /// A price needed for valuation is missing; the previous value is kept.
     pub const VALUATION_UNAVAILABLE: &str = "valuation.unavailable";
     /// The venue rejected an order write. With an `orderId` field it is the venue's decision
-    /// on that acknowledged order (`Cx::order_rejected`).
+    /// on that acknowledged order (`Cx::exchange_cancelled`, `Cx::leg_dropped`).
     pub const ORDER_REJECTED: &str = "order.rejected";
     /// The venue's decision to take the acknowledged order named by `orderId`. Only a venue
     /// that decides after its placement answer sends it (`Cx::order_accepted`).
     pub const ORDER_ACCEPTED: &str = "order.accepted";
     /// The account's order stream is subscribed (`Cx::order_stream_live`).
     pub const ORDER_STREAM_LIVE: &str = "orders.stream_live";
-    /// A market order filled in part and the venue cancelled the rest. Hosts show it to the user.
+    /// An order was carried out only in part: a market order's rest was cancelled, or a stop does
+    /// not cover its whole size. Hosts show it to the user.
     pub const ORDER_PARTIALLY_FILLED: &str = "order.partially_filled";
     /// One leg of a multi-order command (bracket, close, replace) failed.
     pub const CHILD_LEG_FAILED: &str = "child_leg.failed";
