@@ -68,7 +68,11 @@ there is still cut without saying so (`clamp` in `sdk-rs/algos/exec/src/placemen
 (`SpikeEngineHost`); this folder feeds it one account's prices, orders and settings and carries out its steps.
 A host supplies `SpikeOrders` (its own gated order path), a `SpikeElection`, the claim and firing calls and a
 translator. Never decide here whether a rule fires: `execute.ts` only reports what the venue proved, and an order
-with an unknown answer is reported `unknown`, never sent again.
+with an unknown answer is reported `unknown`, never sent again. A host that watches a chase's start or must not reload
+between a stop and its confirmation supplies `releaseChase` / `trackWrites`; `noteOutcome` tells it how far a firing got.
+`refusingUnproven` in `host.ts` is the one gate on what `engine.configure` gets: where `capabilities.fillHistory` is
+false, a rule with several actions never reaches the engine, however it was stored. `priceAge.ts` repeats the engine's
+stall limit for prices read outside it; `apps/cli`'s `session.wasm.test.ts` holds the two together.
 
 **Enforced risk mode's policy is here** (TEAL-452,
 `docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):
@@ -1034,7 +1038,14 @@ entries } }` names every entry the trader can cancel (working rows and
   together) and scopes it to the order. Where the venue sends the bracket as
   separate orders after the fill, or where atomicity or scope is not known,
   the host passes no `attachedStop`, and a flat order with no planned stop
-  refuses `noStop`. TEAL-478 measured each venue on mainnet: the per-venue
+  refuses `noStop`. An `attachedStop` at or past the reference price on the
+  wrong side refuses `ownStopWrongSide` (TEAL-1281), where a planned stop
+  there refuses `noStop`; a
+  trigger ahead of the market is judged where its order fills, so a stop
+  between the market and a stop entry stays valid, attached or planned
+  (`plannedAtFill`). An order that fills only at or past its own stop refuses
+  `ownStopWrongSide` too, with or without an open position. That reason has no
+  auto stop loss wording: waiting for auto stop loss's stop never clears it. TEAL-478 measured each venue on mainnet: the per-venue
   matrix (atomic and order-scoped) is
   `docs/plans/callers/teal-478-attached-stop-scope.md`. Only Hyperliquid was
   measured through a partial fill and a position flatten; the resting remainder
@@ -1050,7 +1061,11 @@ entries } }` names every entry the trader can cancel (working rows and
   it says where auto stop loss cannot move such a stop afterwards, and why
   (TEAL-1004): a host whose stop follows the order refuses an add that needs one
   moved there. A venue admitted to the first list goes on the second until its
-  rows are proven to move; the test beside them enforces it. Its
+  rows are proven to move; the test beside them enforces it.
+  `entryStopRefusedOn` (TEAL-1038) says which entries the engine refuses when
+  they carry a stop: hosts pass it as the book's `entryStopRefused`, and a
+  resting one refuses `restingNeedsStop` even with its own `attachedStop`.
+  `marketEntryStopLimit` bounds a market entry's; the host refuses past it. Its
   `placesRealStopWhileFlat` (design Q8) is false everywhere: no venue was
   shown to keep a real full-position stop while flat, so a stop placed while
   flat stays a planned stop. Each entry cites its mainnet evidence; an unknown
@@ -2152,7 +2167,7 @@ amounts and amendments keep preserve-or-refuse; unknown native sizes refuse.
 `assertWholeSubLotClose` refuses any other as too small. On a store marked `positionsStale` nothing proves
 the whole position, so it is refused as out of date until the list is current: read first, or say it was not
 sent. Pass a store's `positions` and `loaded` together. The Rust `prepare_order_and_cut`
-(`sdk-rs/algos/exec/src/placement.rs`, hosted and web terminal closes) does not have this rule yet.
+(`sdk-rs/algos/exec/src/placement.rs`, hosted and web terminal closes) has the same rule and words.
 
 ## Combined exposure requires complete valuation
 

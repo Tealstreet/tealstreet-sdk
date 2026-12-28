@@ -1297,6 +1297,7 @@ fn owned_position_and_order_on_filtered_market_are_skipped_and_the_account_loads
     let store = h.engine.store();
     let loaded = store.loaded();
     assert!(loaded.positions && loaded.balance && loaded.orders);
+    assert_eq!(store.positions_complete_except().join(","), "ETHUSDCM");
     assert_eq!(store.balance().total, 1010.0);
     assert_eq!(store.positions().len(), 1);
     assert_eq!(store.positions()[0].symbol, "BTCUSDT");
@@ -2215,4 +2216,26 @@ fn an_order_that_opened_is_accepted_once_and_its_later_cancel_is_no_refusal() {
         .count();
     assert_eq!(accepted, 1);
     assert_eq!(order_rejections(&h.actions), Vec::<String>::new());
+}
+
+/// TEAL-1258: the list says which symbol it misses, and that nothing else is missing.
+#[test]
+fn an_unreadable_row_is_named_only_on_an_unlisted_market() {
+    for (row, missing) in [
+        (r#"{"symbol":"ETHUSDCM","currentQty":{}}"#, "ETHUSDCM"),
+        (r#"{"symbol":"XBTUSDTM","currentQty":{}}"#, ""),
+        (r#"{"currentQty":{}}"#, ""),
+    ] {
+        let mut h = Harness::with_markets(PARTIAL_MARKETS);
+        h.reply(
+            "/positions",
+            &format!(r#"{{"code":"200000","data":[{row}]}}"#),
+        );
+        let store = h.engine.store();
+        assert!(
+            store.loaded().positions && !store.positions_complete(),
+            "{row}"
+        );
+        assert_eq!(store.positions_complete_except().join(","), missing);
+    }
 }

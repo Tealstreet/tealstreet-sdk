@@ -44,6 +44,10 @@ export interface SpikeOrders {
   ) => Promise<'started' | 'claimed'>;
   /** False when the chase cannot be told apart, so it was not stopped. */
   readonly stopChase: (job: string) => boolean;
+  /** The chase is over, unknown or left behind: whatever still watches its start can stop. Called once per chase. */
+  readonly releaseChase?: (job: string) => void;
+  /** Runs a stop's placing and its confirmation as one write, for a host that must not end between them. */
+  readonly trackWrites?: <T>(run: () => Promise<T>) => Promise<T>;
   /** Why this market or account takes no order now. */
   readonly refusal: (action: SpikeAction, market: Market) => string | undefined;
   /** A position lock made since the firing was planned. */
@@ -241,7 +245,7 @@ export const createSpikeExecutor = (
     };
     const end = () => {
       exchange.emitter.off('chaser:complete', onComplete);
-      chases.delete(job);
+      if (chases.delete(job)) orders.releaseChase?.(job);
     };
     chases.set(job, end);
     exchange.emitter.on('chaser:complete', onComplete);

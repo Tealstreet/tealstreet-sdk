@@ -28,6 +28,7 @@ const facts: SpikeAccountFacts = {
   stopsRestingEntries: true,
   stopStartsWhenWhole: false,
   publishesLastTrade: true,
+  provesFills: true,
   autoStopOn: true,
   needsAcknowledgement: false,
   fatFingerLimit: 0,
@@ -83,6 +84,14 @@ it('refuses an opening limit only where it could not carry its stop', () => {
   expect(spikeSaveProblem(opening, none)).toEqual({ kind: 'openingLimit', action: 0 });
   expect(spikeSaveProblem(opening, facts)).toBeUndefined();
   expect(spikeSaveProblem(withAction({ ...close, execution: limit }), none)).toBeUndefined();
+});
+
+it('allows one action, and no more, where the exchange cannot prove a fill', () => {
+  const none = { ...facts, provesFills: false };
+  const armedAs = (...actions: SpikeActionSpec[]) => spikeArmProblem(withAction(...actions), none);
+  expect(spikeSaveProblem(spikeRule(), none)).toEqual({ kind: 'oneActionOnly' });
+  expect(armedAs(close, close)).toEqual({ kind: 'oneActionOnly' });
+  expect(armedAs(close)).toBeUndefined();
 });
 
 describe('arming', () => {
@@ -142,10 +151,10 @@ it('reads the state from the server record of what fired', () => {
   const once = armSpikeRule(spikeRule(), 5_000);
   const firing = { id: 'f', armedAt: 5_000, firedAt: 6_000, host: 'web' };
   expect(spikeRuleState(once, {}, 7_000)).toEqual({ kind: 'armed' });
-  expect(spikeRuleState(once, { r1: [firing] }, 7_000)).toEqual({ kind: 'fired', at: 6_000 });
+  expect(spikeRuleState(once, { r1: [firing] }, 7_000)).toEqual({ kind: 'fired', id: 'f', at: 6_000 });
   expect(spikeRuleState(once, { r1: [{ ...firing, armedAt: 1 }] }, 7_000)).toEqual({ kind: 'armed' });
   const repeat = { ...once, repeat: { mode: 'repeat' as const, cooldownMs: 60_000 } };
-  expect(spikeRuleState(repeat, { r1: [firing] }, 7_000)).toEqual({ kind: 'coolingDown', until: 66_000 });
+  expect(spikeRuleState(repeat, { r1: [firing] }, 7_000)).toEqual({ kind: 'coolingDown', id: 'f', until: 66_000 });
   expect(spikeRuleState(repeat, { r1: [firing] }, 66_000)).toEqual({ kind: 'armed' });
 });
 

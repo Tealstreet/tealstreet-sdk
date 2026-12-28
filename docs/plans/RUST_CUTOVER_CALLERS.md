@@ -3627,7 +3627,8 @@ projects every outcome.
   removed the row and continued.
   That's a behaviour change, under the shared absent-order rule: it now fences the
   symbol and queues one fresh order snapshot (deferred while a placing scope is
-  held), and a clean snapshot clears the fence. Under a dependent replacement,
+  held), and a clean snapshot clears the fence. TEAL-1279 dropped the fence for a
+  plain cancel: only the read is left. Under a dependent replacement,
   "gone" still stops with no replacement call.
 - **D-d.** Execution progress between steps ends the job before its next call.
 - **D-e, partial IDs.** IDs accepted before a later refusal now survive on the
@@ -6101,7 +6102,7 @@ No other venue inventory, shared checker, allowance or signer source changes.
 | --- | --- | --- |
 | Hyro `amendOrder`, `cancelOrders`, `cancelSymbolOrders`, `setLeverage`, `setMarginType`, `setPositionMode` run as managed Plan calls (placements stay legacy until H2) | Unchanged shapes; each write leg has its own managed window | None. |
 | Any of them while Hyro private state is reconnecting | Typed `NotSent` before any I/O; a later leg that finds it recovering fails `NotSent` with the legacy recovering text | None. |
-| Hyro "not modified" / "already gone" answers | Classified by native code only (`34040` Satisfied; `110001`/`170213` cancel Satisfied and fenced); text no longer decides | None. |
+| Hyro "not modified" / "already gone" answers | Classified by native code only (`34040` Satisfied; `110001`/`170213` cancel Satisfied and read again); text no longer decides | None. |
 | A Hyro write resend | Only on a native `10002`/`10004`; host-error text never resends | None. |
 | An unknown or absent-order Hyro write | One fresh full Hyro snapshot reconciles it and clears the order fence (Hyro never cleared it before) | None. |
 
@@ -10365,13 +10366,12 @@ Bitget inverse discovery with no contracts still terminates startup with
 `venueUnavailable`, and now emits the same cause through the standard classified
 error event. Contract/API selection and the terminal policy are unchanged.
 
-HyroTrader URLs remain SDK build-time configuration in `bybit.types.ts`, through
-`NEXT_PUBLIC_HYROTRADER_{PROD,SIMULATOR}_{REST,PUBLIC_WS,PRIVATE_WS}_URL`.
-Socket defaults remain derived from the configured REST origin. A missing URL
+HyroTrader URLs are fixed in `exchanges/bybit/hyrotrader-hosts.json`, one host for production and one
+for the shared demo, with no environment override. A missing URL
 for the selected mode/network, checked through the declared endpoint setup policy,
 now emits an `invalidInput/notSent` error and
-rejects before loading WASM or starting transport. Demo selection and the existing
-production-to-simulator fallback are unchanged; no destination is invented.
+rejects before loading WASM or starting transport. Neither mode
+falls back to the other's host; no destination is invented.
 
 ### Phemex history symbol input
 

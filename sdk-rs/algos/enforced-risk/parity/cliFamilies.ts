@@ -32,6 +32,8 @@ const OTHER = 'OTHER';
 /** Venues whose fill events count, so a send is never stuck uncountable. */
 const COUNTED_VENUES = ['binance', 'bybit', 'okx', 'hyperliquid'];
 const VENUES = ['binance', 'bybit', 'bybitinverse', 'okx', 'mexc', 'hyperliquid', 'phemex', 'bitget', 'blofin'];
+/** Venues whose engine refuses an entry carrying a stop: every one, a market one, or one past its largest order. */
+const STOP_REFUSING_VENUES = ['cryptocom', 'coinbase', 'kraken', 'apexomni'];
 
 interface ChaseSpec {
   readonly id: string;
@@ -130,6 +132,10 @@ const genStore = (rng: Rng, kept: boolean) => {
   // the Rust engine lists no quanto market, so a quanto scene is listed without its `info`
   const market = {
     ...listed,
+    limits: {
+      ...listed.limits,
+      amount: { ...listed.limits.amount, max: rng.pick([1e7, lot * 10, lot * 40]) },
+    },
     // what the venue publishes, beside what its engine says an order must be (in contracts on OKX, BloFin and MEXC)
     orderMinimum: rng.pick([lot, lot, lot * 5, lot * 40, 0]),
     ...(rng.chance(0.03) ? { option: { strike: center } } : {}),
@@ -450,7 +456,7 @@ export const CLI_FAMILIES: Record<string, Family> = {
     cases: 2500,
     input: (rng): OrderCase => {
       const kept = rng.chance(0.4);
-      const name = rng.pick(kept ? COUNTED_VENUES : VENUES);
+      const name = rng.pick(rng.chance(0.2) ? STOP_REFUSING_VENUES : kept ? COUNTED_VENUES : VENUES);
       const { store, market, center, lot } = genStore(rng, kept);
       const held = store.positions.find((p) => p.symbol === market.symbol);
       const adds = held && (kept || rng.chance(0.6));

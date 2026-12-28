@@ -25,6 +25,7 @@ import {
   reserveRestingEntries,
   withReservations,
 } from '@tealstreet/script-api-core/src/order/enforcedRiskReservations';
+import { marketEntryStopLimit } from '@tealstreet/script-api-core/src/order/enforcedRiskPlannedStopVenues';
 import { resolveEnforcedRiskAccount } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
 import { riskCurrencyOf } from '@tealstreet/script-api-core/src/order/riskCurrency';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
@@ -76,8 +77,11 @@ const CORE_RESTING_NEEDS_STOP = "This venue can't attach a stop loss to a restin
 const FLIP_REFUSED_PREFIX = 'Not sent: this order would flip the position, and its opening part is refused. ';
 const FLIP_REFUSED_SUFFIX = ' A reduce-only close of the existing position goes through.';
 
-/** The core's refusal as the CLI says it. */
-const refusalText = (message: string) => message.replace(CORE_RESTING_NEEDS_STOP, cliRiskMessages.restingNeedsStop());
+/** The core's refusal as the CLI says it: the venue's own limit is left as the core words it. */
+const refusalText = (message: string, book: EnforcedRiskBook) =>
+  book.entryStopRefused?.resting
+    ? message
+    : message.replace(CORE_RESTING_NEEDS_STOP, cliRiskMessages.restingNeedsStop());
 
 /** Only the reason a flip's opening part was refused: the close-only line already says what was sent. */
 const flipRefusalReason = (message: string) =>
@@ -287,7 +291,7 @@ const sizingOf = (
     reason = cliRiskMessages.closeOnly(
       decision.reducingSize,
       requested,
-      refused.send ? '' : ` ${refusalText(flipRefusalReason(refused.message))}`,
+      refused.send ? '' : ` ${refusalText(flipRefusalReason(refused.message), book)}`,
     );
   }
   return { requested, sent, reason, currency, ...(maxLoss !== undefined ? { maxLoss } : {}) };
@@ -364,7 +368,7 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   const leg = legOf(exchange, order);
   const { decisionBook, candidate, outcome } = openingWithOwnStop(book, { side: order.side, legs: [leg] }, own);
   if (waitsForBalance(book, policy, outcome)) return refuse(cliRiskMessages.accountNotLoaded());
-  if (!outcome.send) return refuse(refusalText(outcome.message));
+  if (!outcome.send) return refuse(refusalText(outcome.message, decisionBook));
   // one order in, one order out: a flip the core would split into a close and a new order is refused, as on web
   if (outcome.sends.length !== 1) return refuse(cliRiskMessages.flipRefused());
   const [part] = outcome.sends;
@@ -373,6 +377,12 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   if (typeof part.bracketStop === 'number') {
     if (own !== undefined && own !== part.bracketStop) refuse(cliRiskMessages.stopSlot());
     stopLoss = part.bracketStop;
+    // the engine refuses this order before sending it, so the gate says why and reserves nothing (TEAL-1038)
+    if (leg.marketFilled && leg.trigger === undefined) {
+      const limit = marketEntryStopLimit(exchange.name, market);
+      if (part.nativeSize > limit)
+        refuse(limit > 0 ? cliRiskMessages.marketStopOversized(limit) : cliRiskMessages.marketStopUnsupported());
+    }
   }
   const sizing = sizingOf(decisionBook, candidate, outcome, outcome.sends);
   assertAboveMinimum(sizing, exchange, market.symbol);
@@ -607,7 +617,7 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
         refused.decision.reason === 'noStop' &&
         book.plannedStops?.[sideKey] !== undefined
         ? cliRiskMessages.algoNeedsStop(input.kind)
-        : refusalText(refused.message),
+        : refusalText(refused.message, book),
     );
   let decisionBook = algoBook;
   let outcome = enforceOpeningRisk(decisionBook, candidate, 'cap');
