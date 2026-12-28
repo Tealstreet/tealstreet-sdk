@@ -1,6 +1,7 @@
 //! TEAL-919: Bitunix answers a TP/SL cancel with a typed receipt that only acknowledges the
 //! request. The cancel is Applied only when TP/SL history shows that exact order CANCELED, or,
-//! for a command that places nothing afterwards, SYSTEM_CANCELED or a clean `20007` answer.
+//! for a command that places nothing afterwards, SYSTEM_CANCELED. A clean `20007` answer needs
+//! the same history row (TEAL-1262).
 //! Anything else stays Unknown, as #11959's positive-only rule requires. History can list the
 //! cancelled order late (live, TEAL-1104), so an unproven answer is read again, a few times.
 mod support;
@@ -263,8 +264,32 @@ fn a_stop_already_gone_at_bitunix_counts_as_cancelled() {
     ] {
         let (mut e, ids, cancel) = cancel_stop(5);
         reply(&mut e, cancel.id, &body);
-        let (result, actions) = outcome(&mut e, 5);
-        assert!(result.is_ok(), "{body}: {result:?}");
+        let mut actions = prepared_now(&mut e);
+        // Each display leg of the one order is settled by its own read.
+        for _ in &ids {
+            let read = actions
+                .iter()
+                .find_map(|a| match a {
+                    Action::Http(r) if r.url.contains("/tpsl/get_history_orders?") => {
+                        Some(r.clone())
+                    }
+                    _ => None,
+                })
+                .expect("held until the TP/SL history says how it ended");
+            actions.retain(|a| !matches!(a, Action::Http(r) if r.id == read.id));
+            reply(
+                &mut e,
+                read.id,
+                &history(STOP, "BTCUSDT", "SYSTEM_CANCELED"),
+            );
+            actions.extend(prepared_now(&mut e));
+        }
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 5, .. }))),
+            "{body}: {actions:?}"
+        );
         assert!(
             !actions
                 .iter()

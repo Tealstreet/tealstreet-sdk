@@ -11,6 +11,8 @@ import {
   type EnforcedRiskModeSettings,
   type EnforcedRiskPlannedStops,
 } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
+import type { SpikePositionLock } from '@tealstreet/script-api-core/src/order/spikeTriggers/accountView';
+import type { SpikeTriggersSetting } from '@tealstreet/script-api-core/src/order/spikeTriggers/types';
 import { getAuthState, getProxyTokenFromConfig, getTealstreetApiBaseUrl } from './auth';
 import { logger } from './logger';
 import {
@@ -22,6 +24,7 @@ import {
 } from './storage-context';
 
 const ROUTE = '/api/cli/enforced-risk';
+const SPIKE_ROUTE = '/api/cli/spike-triggers';
 const FILE = 'enforced-risk.json';
 /** A command older than this re-reads first; the REPL refreshes in the background well inside it. */
 export const ENFORCED_RISK_MAX_AGE_MS = 30_000;
@@ -54,6 +57,12 @@ export interface EnforcedRiskPayload {
   readonly frozenRevision: number;
   /** The settings' critical revision, when the server publishes it. */
   readonly revision?: number;
+  /** The spike rules as stored (TEAL-1316), unreadable ones included. Undefined: the server predates them. */
+  readonly spikeTriggers: SpikeTriggersSetting | undefined;
+  /** The trader's position locks, empty while they are off: a spike rule never closes a locked position. */
+  readonly positionLocks: readonly SpikePositionLock[];
+  /** The synced fat finger limit in USD, 0 when off. */
+  readonly fatFingerCeiling: number;
 }
 
 interface Stored extends EnforcedRiskPayload {
@@ -62,6 +71,12 @@ interface Stored extends EnforcedRiskPayload {
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const isPositionLock = (value: unknown): value is SpikePositionLock =>
+  isRecord(value) &&
+  typeof value.account === 'string' &&
+  typeof value.symbol === 'string' &&
+  (value.side === 'long' || value.side === 'short');
 
 let cached: { epoch: number; stored: Stored | null } | null = null;
 let parsed: { stored: Stored; settings: EnforcedRiskModeSettings } | null = null;
@@ -124,6 +139,20 @@ export const parseEnforcedRiskPayload = (raw: unknown): EnforcedRiskPayload | nu
         ? (raw.enforcedRiskAutoStopFrozenRevision as number)
         : 0,
     ...(typeof raw.revision === 'number' && Number.isFinite(raw.revision) ? { revision: raw.revision } : {}),
+    spikeTriggers:
+      raw.spikeTriggers === null
+        ? { rules: [] }
+        : isRecord(raw.spikeTriggers) && Array.isArray(raw.spikeTriggers.rules)
+          ? { rules: raw.spikeTriggers.rules }
+          : undefined,
+    positionLocks:
+      raw.positionLocksEnabled === true && Array.isArray(raw.positionLocks)
+        ? raw.positionLocks.filter(isPositionLock)
+        : [],
+    fatFingerCeiling:
+      typeof raw.fatFingerProtectionCeiling === 'number' && raw.fatFingerProtectionCeiling > 0
+        ? raw.fatFingerProtectionCeiling
+        : 0,
   };
 };
 
@@ -158,6 +187,10 @@ const save = (stored: Stored): void => {
         ...(stored.frozen !== undefined ? { enforcedRiskAutoStopFrozen: stored.frozen } : {}),
         enforcedRiskAutoStopFrozenRevision: stored.frozenRevision,
         ...(stored.revision !== undefined ? { revision: stored.revision } : {}),
+        ...(stored.spikeTriggers !== undefined ? { spikeTriggers: stored.spikeTriggers } : {}),
+        positionLocksEnabled: stored.positionLocks.length > 0,
+        positionLocks: stored.positionLocks,
+        fatFingerProtectionCeiling: stored.fatFingerCeiling,
         readAt: stored.readAt,
       },
       null,
@@ -232,6 +265,10 @@ export const readEnforcedRiskSnapshot = (): EnforcedRiskSnapshot | null => {
   const stored = load();
   return stored ? { ...stored, settings: settingsOf(stored) } : null;
 };
+
+/** The stored read as the spike rules use it; unlike the snapshot it needs no engine. */
+export const readSpikeSettings = (): EnforcedRiskPayload | null =>
+  getAuthState().state === 'not_logged_in' ? null : load();
 
 /** Called after every read that landed, for the current user. */
 export const onEnforcedRiskSettingsChanged = (listener: () => void): (() => void) => {
@@ -330,7 +367,10 @@ const landed = (payload: EnforcedRiskPayload, seq: number): void => {
   if (resyncAfterSeq !== null && seq > resyncAfterSeq) resyncAfterSeq = null;
   // the installed answer's own number, so a takeover's freshness check reads the record actually in use
   installedSeq = seq;
-  save({ ...payload, readAt: Date.now() });
+  const kept = load()?.spikeTriggers;
+  // the same rules stay the same objects, so a read that changed none restarts nothing
+  const spikeTriggers = JSON.stringify(kept) === JSON.stringify(payload.spikeTriggers) ? kept : payload.spikeTriggers;
+  save({ ...payload, spikeTriggers, readAt: Date.now() });
 };
 
 /** The number of the request whose answer is installed (0 before any). */
@@ -398,82 +438,136 @@ export async function refreshEnforcedRiskSettingsIfStale(): Promise<void> {
   await (inFlight ?? refreshEnforcedRiskSettings());
 }
 
-type DisableAutoStopLossResult = { readonly ok: true } | { readonly ok: false; readonly message: string };
+export type SettingsChangeResult = { readonly ok: true } | { readonly ok: false; readonly message: string };
 
-const loginChanged = { ok: false, message: 'Your login changed while Auto SL was being turned off.' } as const;
+interface SettingsChange {
+  readonly route: string;
+  /** What to send, from the stored read whose revision the write is made against, or why nothing is sent. */
+  readonly body: (stored: EnforcedRiskPayload) => { readonly send: unknown } | { readonly refused: string };
+  /** Whether the server's answer shows the change stored. */
+  readonly confirmed: (payload: EnforcedRiskPayload) => boolean;
+  readonly texts: {
+    readonly loginChanged: string;
+    readonly noRevision: string;
+    readonly failed: (reason: string) => string;
+    /** Where to look when the write may have landed. */
+    readonly check: string;
+    readonly unsupported: string;
+    readonly moved: string;
+    readonly unconfirmed: string;
+  };
+}
 
-/** Stops Auto SL for the login that selected the command and the revision it read. */
-export async function disableAutoStopLoss(): Promise<DisableAutoStopLossResult> {
+/** One change to the synced critical settings, for the login that asked and the revision it read. */
+async function changeCriticalSettings({
+  route,
+  body,
+  confirmed,
+  texts,
+}: SettingsChange): Promise<SettingsChangeResult> {
   const session = captureStorageSession();
+  const no = (message: string) => ({ ok: false, message }) as const;
   const auth = getAuthState().state;
   const token = getProxyTokenFromConfig();
-  if (auth === 'not_logged_in' || !token) return { ok: false, message: 'Not logged in. Run "login" first.' };
-  if (auth !== 'signed_in') return { ok: false, message: 'Your login has expired. Run "login" first.' };
+  if (auth === 'not_logged_in' || !token) return no('Not logged in. Run "login" first.');
+  if (auth !== 'signed_in') return no('Your login has expired. Run "login" first.');
   await refreshEnforcedRiskSettingsIfStale();
-  if (!session.isCurrent()) return loginChanged;
-  const base = load()?.revision;
-  if (base === undefined)
-    return {
-      ok: false,
-      message: 'Could not read the synced settings revision. Turn Auto SL off in the web or mobile app.',
-    };
+  if (!session.isCurrent()) return no(texts.loginChanged);
+  const stored = load();
+  const base = stored?.revision;
+  if (!stored || base === undefined) return no(texts.noRevision);
+  const change = body(stored);
+  if ('refused' in change) return no(change.refused);
   const seq = ++requestSeq;
   let response: Response;
   try {
-    response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
+    response = await fetch(`${getTealstreetApiBaseUrl()}${route}`, {
       method: 'PATCH',
       headers: {
         authorization: `Bearer ${token}`,
         'content-type': 'application/json',
         [CRITICAL_BASE_HEADER]: String(base),
       },
-      body: JSON.stringify({ autoStopLoss: false }),
+      body: JSON.stringify(change.send),
       signal: AbortSignal.timeout(TIMEOUT_MS * 2),
     });
   } catch (error) {
-    if (!session.isCurrent()) return loginChanged;
-    return {
-      ok: false,
-      message: `Auto SL could not be changed (${error instanceof Error ? error.message : String(error)}). Check "autosl status" before trying again.`,
-    };
+    if (!session.isCurrent()) return no(texts.loginChanged);
+    return no(
+      `${texts.failed(error instanceof Error ? error.message : String(error))} ${texts.check} before trying again.`,
+    );
   }
-  if (!session.isCurrent()) return loginChanged;
-  if (response.status === 404)
-    return {
-      ok: false,
-      message: 'This server cannot turn Auto SL off from the CLI yet. Turn it off in the web or mobile app.',
-    };
+  if (!session.isCurrent()) return no(texts.loginChanged);
+  if (response.status === 404) return no(texts.unsupported);
   if (response.status === 409 || response.status === 412) {
     await refreshEnforcedRiskSettings();
-    if (!session.isCurrent()) return loginChanged;
-    return {
-      ok: false,
-      message: 'Your enforced risk settings changed on another device. Check "risk status" and try again.',
-    };
+    return no(session.isCurrent() ? texts.moved : texts.loginChanged);
   }
   if (response.status === 401 || response.status === 403)
-    return { ok: false, message: 'The server refused your login. Run "login" and try again.' };
-  if (!response.ok)
-    return { ok: false, message: `Auto SL could not be changed (the server answered ${response.status}).` };
+    return no('The server refused your login. Run "login" and try again.');
+  if (!response.ok) return no(texts.failed(`the server answered ${response.status}`));
   const payload = parseEnforcedRiskPayload(await response.json().catch(() => null));
-  if (!session.isCurrent()) return loginChanged;
-  if (
-    payload?.revision === undefined ||
-    payload.owned === undefined ||
-    !isRecord(payload.excluded) ||
-    Object.keys(payload.excluded).length !== 0 ||
-    (isRecord(payload.rawMode) && payload.rawMode.autoStopLoss === true)
-  ) {
+  if (!session.isCurrent()) return no(texts.loginChanged);
+  if (payload?.revision === undefined || !confirmed(payload)) {
     await refreshEnforcedRiskSettings();
-    if (!session.isCurrent()) return loginChanged;
-    return {
-      ok: false,
-      message: 'The server did not confirm Auto SL is off. Check "autosl status" or the app settings.',
-    };
+    return no(session.isCurrent() ? texts.unconfirmed : texts.loginChanged);
   }
   landed(payload, seq);
   return { ok: true };
 }
+
+/** Stops Auto SL for the login that selected the command and the revision it read. */
+export const disableAutoStopLoss = (): Promise<SettingsChangeResult> =>
+  changeCriticalSettings({
+    route: ROUTE,
+    body: () => ({ send: { autoStopLoss: false } }),
+    confirmed: (payload) =>
+      payload.owned !== undefined &&
+      isRecord(payload.excluded) &&
+      Object.keys(payload.excluded).length === 0 &&
+      !(isRecord(payload.rawMode) && payload.rawMode.autoStopLoss === true),
+    texts: {
+      loginChanged: 'Your login changed while Auto SL was being turned off.',
+      noRevision: 'Could not read the synced settings revision. Turn Auto SL off in the web or mobile app.',
+      failed: (reason) => `Auto SL could not be changed (${reason}).`,
+      check: 'Check "autosl status"',
+      unsupported: 'This server cannot turn Auto SL off from the CLI yet. Turn it off in the web or mobile app.',
+      moved: 'Your enforced risk settings changed on another device. Check "risk status" and try again.',
+      unconfirmed: 'The server did not confirm Auto SL is off. Check "autosl status" or the app settings.',
+    },
+  });
+
+/** The database reorders a rule's keys, so rules are compared by what every change moves. */
+const stampsOf = (setting: SpikeTriggersSetting | undefined): string =>
+  JSON.stringify(setting?.rules.map((rule) => (isRecord(rule) ? [rule.id, rule.updatedAt, rule.armed] : null)));
+
+/** Saves the spike rules `change` makes of the stored ones; a string is why it makes none. */
+export const saveSpikeTriggers = (
+  change: (stored: SpikeTriggersSetting) => SpikeTriggersSetting | string,
+): Promise<SettingsChangeResult> => {
+  const unsupported = 'This server does not serve spike rules to the CLI yet. Use them in the web app.';
+  let sent: SpikeTriggersSetting | undefined;
+  return changeCriticalSettings({
+    route: SPIKE_ROUTE,
+    body: ({ spikeTriggers }) => {
+      if (!spikeTriggers) return { refused: unsupported };
+      const next = change(spikeTriggers);
+      if (typeof next === 'string') return { refused: next };
+      sent = next;
+      return { send: { spikeTriggers: next } };
+    },
+    confirmed: ({ spikeTriggers }) => stampsOf(spikeTriggers) === stampsOf(sent),
+    texts: {
+      loginChanged: 'Your login changed while the spike rule was being saved.',
+      noRevision: 'Could not read your synced settings, so the spike rules were not changed. Try again in a moment.',
+      failed: (reason) => `The spike rules could not be saved (${reason}).`,
+      check: 'Check "spike list"',
+      unsupported,
+      moved: 'Your settings changed on another device. Check "spike list" and try again.',
+      unconfirmed: 'The server did not confirm the spike rules. Check "spike list".',
+    },
+  });
+};
 
 /**
  * Sends the frozen max loss sides this process's Auto SL rounds changed (TEAL-726, as web's `frozenWriter`), so a
