@@ -10,7 +10,7 @@ use std::rc::Rc;
 use safe_cex_num::{
     js_to_precision, math_max, math_max_of, math_min, math_min_of, number_from_string,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::client_order_id::is_auto_stop_client_order_id;
 use super::messages;
@@ -975,7 +975,7 @@ fn has_live_stop(
 }
 
 /// What auto stop loss waits for on a shown position, for a host to say. No refusal is one: those warn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WaitReason {
     BalanceUnread,
@@ -984,12 +984,13 @@ pub enum WaitReason {
     ListOutOfDate,
     /// The price or another part of the side's data.
     DataUnread,
+    /// A stop was sent and its outcome is still open: a second one is never invited.
     StopNotShown,
     Placing,
 }
 
 /// What the order list shows of a waiting side's stop. An out-of-date list proves neither way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WaitStop {
     Resting,
@@ -998,6 +999,28 @@ pub enum WaitStop {
     /// Not shown, but the list is out of date or the stop was just sent.
     NotSeen,
     None,
+}
+
+fn orders_current(view: &StoreView<'_>) -> bool {
+    view.orders_loaded && !view.orders_stale
+}
+
+fn wait_stop(
+    state: &AutoStopState,
+    account: &str,
+    view: &StoreView<'_>,
+    symbol: &str,
+    side: PositionSide,
+) -> WaitStop {
+    match (
+        has_live_stop(state, account, view, symbol, side),
+        orders_current(view),
+    ) {
+        (true, true) => WaitStop::Resting,
+        (true, false) => WaitStop::Unproven,
+        (false, true) => WaitStop::None,
+        (false, false) => WaitStop::NotSeen,
+    }
 }
 
 /// TS: waitsForBalance (TEAL-1035). The side's max loss is a share of a balance not read yet
@@ -1745,7 +1768,8 @@ impl MaintainerState {
     }
 
     /// Why the side's shown position waits, and what is known of its stop meanwhile. Reads only what the
-    /// passes left and the store as it is now; it decides and records nothing.
+    /// passes left and the store as it is now; it decides and records nothing. `sending`: a stop for the side is
+    /// with the venue, unanswered.
     #[allow(clippy::too_many_arguments)]
     pub fn side_wait(
         &self,
@@ -1756,6 +1780,7 @@ impl MaintainerState {
         view: &StoreView<'_>,
         symbol: &str,
         side: PositionSide,
+        sending: bool,
         now: f64,
     ) -> Option<(WaitReason, WaitStop)> {
         if !side_shown(view, symbol, side)
@@ -1764,16 +1789,10 @@ impl MaintainerState {
         {
             return None;
         }
-        let orders_current = view.orders_loaded && !view.orders_stale;
-        let stop = match (
-            has_live_stop(state, account, view, symbol, side),
-            orders_current,
-        ) {
-            (true, true) => WaitStop::Resting,
-            (true, false) => WaitStop::Unproven,
-            (false, true) => WaitStop::None,
-            (false, false) => WaitStop::NotSeen,
-        };
+        let stop = wait_stop(state, account, view, symbol, side);
+        if stop != WaitStop::Resting && (sending || self.sent_stop_open(k, view, now)) {
+            return Some((WaitReason::StopNotShown, WaitStop::NotSeen));
+        }
         if waits_for_balance(pricing, state, account, view, symbol, side, now) {
             return Some((WaitReason::BalanceUnread, stop));
         }
@@ -1785,7 +1804,7 @@ impl MaintainerState {
         if state.is_auto_stop_exclusion_pending(account, symbol, side) {
             return Some((WaitReason::TurnOnPending, stop));
         }
-        let stale = view.positions_stale || !orders_current;
+        let stale = view.positions_stale || !orders_current(view);
         match self.telemetry.open_window(k).map(|window| window.reason) {
             Some(
                 UnprotectedReason::Unknown
@@ -1807,6 +1826,56 @@ impl MaintainerState {
             }
             _ => None,
         }
+    }
+
+    /// A side already waiting that no whole, current position list shows or clears: its wait stands, and only what is
+    /// known of its stop is read again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kept_wait(
+        &self,
+        state: &AutoStopState,
+        account: &str,
+        k: &str,
+        view: &StoreView<'_>,
+        symbol: &str,
+        side: PositionSide,
+        (reason, stop): (WaitReason, WaitStop),
+        sending: bool,
+        now: f64,
+    ) -> Option<(WaitReason, WaitStop)> {
+        let off = view.market.is_some()
+            && !state.auto_stop_active(account, view.market, view.exchange_name);
+        if off || state.is_auto_stop_excluded(account, symbol, side) {
+            return None;
+        }
+        let shown = wait_stop(state, account, view, symbol, side);
+        if shown != WaitStop::Resting && (sending || self.sent_stop_open(k, view, now)) {
+            return Some((WaitReason::StopNotShown, WaitStop::NotSeen));
+        }
+        let reason = match reason {
+            WaitReason::StopNotShown => WaitReason::ListOutOfDate, // that stop's outcome is no longer open
+            other => other,
+        };
+        let stop = match (shown, stop) {
+            (WaitStop::Resting | WaitStop::Unproven, _) => shown,
+            (_, WaitStop::Resting) => WaitStop::Unproven,
+            (WaitStop::NotSeen, WaitStop::None) => WaitStop::NotSeen,
+            (_, known) => known,
+        };
+        Some((reason, stop))
+    }
+
+    /// Whether a stop sent for the side may still show: for a bounded time, or while the order list cannot tell.
+    fn sent_stop_open(&self, k: &str, view: &StoreView<'_>, now: f64) -> bool {
+        let open = |sent_at: f64| !orders_current(view) || now - sent_at < UNSEEN_STOP_READ_MS;
+        let prefix = side_entry(k, "");
+        self.whole_pending(k, now)
+            || self
+                .unseen_stops
+                .get(k)
+                .is_some_and(|sent| open(sent.sent_at))
+            || (self.unseen_replacements.iter())
+                .any(|(key, sent)| key.starts_with(&prefix) && open(sent.sent_at))
     }
 
     fn record_window_end(&mut self, k: &str, end: WindowEnd, now: f64) {

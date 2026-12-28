@@ -240,10 +240,11 @@ export class AutoStopMaintainer {
    */
   takeEvents(): string;
   /**
-   * `{account, owner?, lifetime?, view, now}`: the shown positions Auto SL waits on, for the host to show, as
+   * `{account, owner?, lifetime?, view, now, kept?}`: the shown positions Auto SL waits on, for the host to show, as
    * `[{symbol, side: 'long' | 'short', reason, stop}]`. `stop`: `resting | unproven` (only an
    * out-of-date list shows it) `| notSeen | none`. `reason`:
-   * `balanceUnread | turnOnPending | listOutOfDate | dataUnread | stopNotShown | placing`. Changes nothing.
+   * `balanceUnread | turnOnPending | listOutOfDate | dataUnread | stopNotShown | placing`. `kept`: earlier
+   * answers for sides the position list no longer shows but cannot clear, answered again. Changes nothing.
    */
   waits(inputJson: string): string;
   /** The frozen max loss record as held now (`trade.enforcedRiskAutoStopFrozen`), JSON. */

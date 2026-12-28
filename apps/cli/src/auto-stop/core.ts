@@ -239,7 +239,14 @@ export interface AutoStopCore {
   resolve(input: RunContext & { readonly result: AutoStopSendResult }): AutoStopStep;
   takeEvents(): AutoStopEvent[];
   /** What Auto SL waits on in this view. A read for the host to show, allowed mid-run. */
-  waits?(input: RunOwner & { readonly view: AutoStopStoreView; readonly now: number }): AutoStopSideWait[];
+  waits?(
+    input: RunOwner & {
+      readonly view: AutoStopStoreView;
+      readonly now: number;
+      /** Earlier answers for sides the position list no longer shows but cannot clear, to answer again. */
+      readonly kept?: readonly AutoStopSideWait[];
+    },
+  ): AutoStopSideWait[];
   /** The frozen max loss record as held now: what this process's rounds froze, to send to the server. */
   frozen(): unknown;
   /** The exclusions as held now: a side seen flat is forgotten here before any read says so. */

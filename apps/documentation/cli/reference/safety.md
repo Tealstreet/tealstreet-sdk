@@ -395,7 +395,8 @@ so two devices never place a stop for the same position:
   example because the exchange has not listed the balance of the coin your max
   loss is worked out from. After 15 seconds the CLI prints one warning that
   names each position without a stop and what Auto SL is waiting for, and one
-  line when the wait ends. If the wait does not end, place your own stop.
+  line when the wait ends. If the wait does not end, place your own stop. If it
+  says Auto SL sent a stop that is not confirmed yet, don't add a second one.
   `autosl status` lists every wait and when it began. While the exchange's lists
   are out of date, the CLI says it can't tell whether a stop is still there, and
   shows `unknown` when it may not see all your positions.

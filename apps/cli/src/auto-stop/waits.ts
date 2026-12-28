@@ -32,23 +32,30 @@ interface HeldWait {
   readonly dueAt: number;
 }
 
+/** The trader may need a stop of their own: never beside one that rests, or one sent whose outcome is open. */
+const wantsOwnStop = ({ reason, stop }: AutoStopWait): boolean => stop !== 'resting' && reason !== 'stopNotShown';
+
 /** How bad the stop's state is, so a notice repeats only for a worse one. */
 type Certainty = 0 | 1 | 2;
-const certaintyOf = ({ stop }: AutoStopWait): Certainty => (stop === 'resting' ? 0 : stop === 'none' ? 2 : 1);
+const certaintyOf = (wait: AutoStopWait): Certainty => (!wantsOwnStop(wait) ? 0 : wait.stop === 'none' ? 2 : 1);
 const untold = ({ wait, told }: HeldWait): boolean => told === undefined || certaintyOf(wait) > told;
 
-export const waitCause = ({ reason, currency }: AutoStopWait): string => {
+const LIST_OUT_OF_DATE = 'the list of positions or orders is out of date';
+
+export const waitCause = ({ reason, currency, stop }: AutoStopWait): string => {
   switch (reason) {
-    case 'balanceUnread':
-      return `the ${currency || 'account'} balance has not loaded`;
+    case 'balanceUnread': {
+      const balance = `the ${currency || 'account'} balance has not loaded`;
+      return stop === 'unproven' || stop === 'notSeen' ? `${balance}, and ${LIST_OUT_OF_DATE}` : balance;
+    }
     case 'turnOnPending':
       return 'it was open when Auto SL was turned on and has not been checked yet';
     case 'listOutOfDate':
-      return 'the list of positions or orders is out of date';
+      return LIST_OUT_OF_DATE;
     case 'dataUnread':
       return 'its price or position data has not loaded';
     case 'stopNotShown':
-      return 'the stop Auto SL sent has not shown up yet';
+      return 'it is not confirmed yet';
     case 'placing':
       return 'Auto SL has not placed it yet';
     case 'accountLoading':
@@ -59,6 +66,7 @@ export const waitCause = ({ reason, currency }: AutoStopWait): string => {
 /** What the wait means for the position `on` names. */
 export const waitEffect = (wait: AutoStopWait, on: string): string => {
   if (wait.symbol === undefined) return `No position is checked on ${on}`;
+  if (wait.reason === 'stopNotShown') return `Auto SL sent a stop on ${on}`;
   switch (wait.stop) {
     case 'resting':
       return `${on} keeps its stop, but Auto SL cannot move it yet`;
@@ -75,16 +83,24 @@ export const waitPosition = ({ symbol, side }: AutoStopWait): string => `${symbo
 
 const keyOf = ({ symbol, side }: AutoStopWait): string => JSON.stringify([symbol, side]);
 
+const onOf = (account: string, wait: AutoStopWait): string =>
+  wait.symbol === undefined ? account : `${waitPosition(wait)} (${account})`;
+
 const noticeOf = (told: readonly { readonly account: string; readonly wait: AutoStopWait }[]): string => {
   const groups = new Map<string, { readonly wait: AutoStopWait; readonly on: string[] }>();
   for (const { account, wait } of told) {
     const cause = JSON.stringify([waitEffect(wait, ''), waitCause(wait)]);
     const group = groups.get(cause) ?? { wait, on: [] };
-    group.on.push(wait.symbol === undefined ? account : `${waitPosition(wait)} (${account})`);
+    group.on.push(onOf(account, wait));
     groups.set(cause, group);
   }
   const lines = [...groups.values()].map(({ wait, on }) => `${waitEffect(wait, on.join(', '))}: ${waitCause(wait)}.`);
-  const action = told.some(({ wait }) => wait.stop !== 'resting') ? ' Place your own stop where you need one now.' : '';
+  const bare = told.filter(({ wait }) => wantsOwnStop(wait));
+  // beside a stop still unconfirmed the positions that lack one are named, so no second stop is placed there
+  const where = told.some(({ wait }) => wait.reason === 'stopNotShown')
+    ? `on ${bare.map(({ account, wait }) => onOf(account, wait)).join(', ')} if you need one now`
+    : 'where you need one now';
+  const action = bare.length > 0 ? ` Place your own stop ${where}.` : '';
   return `Auto SL is waiting. ${lines.join(' ')}${action}`;
 };
 
@@ -98,7 +114,7 @@ export interface AutoStopWaits {
   /** This process stopped maintaining the account; `say` it where a wait had been named. */
   drop(account: string, say: boolean): void;
   /** What waits now, dated from when it was first seen. */
-  list(account: string, looked?: readonly AutoStopWait[]): DatedWait[];
+  list(account: string, looked: readonly AutoStopWait[]): DatedWait[];
   /** What waited at the last round. */
   held(account: string): AutoStopWait[];
 }
@@ -107,8 +123,8 @@ export const createAutoStopWaits = (env: {
   readonly now: () => number;
   readonly warn: (text: string) => void;
   readonly info: (text: string) => void;
-  /** What waits in the store as it is now; undefined when that cannot be read. */
-  readonly look: (account: string) => readonly AutoStopWait[] | undefined;
+  /** What waits in the store as it is now. */
+  readonly look: (account: string) => readonly AutoStopWait[];
 }): AutoStopWaits => {
   const held = new Map<string, Map<string, HeldWait>>();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -134,11 +150,9 @@ export const createAutoStopWaits = (env: {
       const due = [...waits].filter(([, wait]) => untold(wait) && env.now() >= wait.dueAt);
       if (due.length === 0) continue;
       // it may have ended since the last round
-      const looked = env.look(account);
-      const fresh = looked && new Map(looked.map((wait) => [keyOf(wait), wait]));
+      const fresh = new Map(env.look(account).map((wait) => [keyOf(wait), wait]));
       for (const [key, before] of due) {
-        const { wait } = before;
-        const still = fresh ? fresh.get(key) : wait;
+        const still = fresh.get(key);
         if (!still || !untold({ ...before, wait: still })) continue;
         waits.set(key, { ...before, wait: still, told: certaintyOf(still) });
         told.push({ account, wait: still });
@@ -188,7 +202,7 @@ export const createAutoStopWaits = (env: {
       env.info(`This CLI no longer maintains Auto SL on ${account}.${waiting}`);
     },
     held: heldOf,
-    list: (account, looked = heldOf(account)) => {
+    list: (account, looked) => {
       const waits = held.get(account);
       return looked.map((wait) => ({ ...wait, since: waits?.get(keyOf(wait))?.since ?? env.now() }));
     },

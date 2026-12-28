@@ -18,6 +18,12 @@ import {
   type CliAdmitInput,
   type FrozenWriteOutcome,
 } from './maintainer';
+import {
+  cliLedgerOf,
+  noteCliFill,
+  resetCliLedgers,
+  symbolsWithUnprovenFills,
+} from '@tealstreet/cli-core/src/order/enforcedRisk/ledger';
 import { setEnforcedRiskPolicy, type CliAdmitOutcome } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
 
 /**
@@ -2725,21 +2731,95 @@ describe('Auto SL waits shown in the CLI', () => {
     expect(crate.core.beginRound).not.toHaveBeenCalled();
   });
 
-  it('says a cause it cannot read the waits for once, shortened, and again only when it changes', async () => {
+  it('says why it cannot read the waits once per account and cause, and again once it could', async () => {
     waiting();
-    let cause = `bad view\n${'x'.repeat(500)}`;
+    let error: Error | undefined = new Error('trades.BTCUSD: invalid type: null');
     crate.core.waits = vi.fn(() => {
-      throw new Error(cause);
+      if (error) throw error;
+      return [];
     });
+    const unread = "it could not read the account's data";
+    const crashed = 'its engine stopped working';
+    const said = () => warn.mock.calls.map(([text]) => String(text));
+    const notice = (cause: string) =>
+      `Auto SL can't tell what it is waiting for on main: ${cause}. Check that your positions have a stop.`;
     driver.start();
-    await run(120_000);
-    expect(warn.mock.calls).toEqual([['Auto stop loss could not tell what it waits for on main: bad view']]);
+    await run(60_000);
+    expect(said()).toEqual([notice(unread)]);
+    error = Object.assign(new Error('unreachable'), { name: 'RuntimeError' });
+    await run(60_000);
+    error = new Error('another text for the same thing');
+    await run(60_000);
+    expect(said()).toEqual([notice(unread), notice(crashed)]);
+    error = undefined;
+    await run(60_000);
+    error = new Error('bad view');
+    // asking for the status neither says it nor counts as having said it
     expect(driver.status().accounts).toMatchObject([{ waits: [], unknown: 'unreadable' }]);
-    cause = 'y'.repeat(500);
-    await run(120_000);
-    expect(warn.mock.calls.slice(1)).toEqual([
-      [`Auto stop loss could not tell what it waits for on main: ${'y'.repeat(120)}…`],
-    ]);
+    expect(said()).toHaveLength(2);
+    await run(60_000);
+    expect(said()).toEqual([notice(unread), notice(crashed), notice(unread)]);
+  });
+
+  it('reading the status writes nothing: a fill the store proves just then stays for the next run to settle', async () => {
+    // the ledger's own ops, as the crate answers them for a one-way account
+    setEnforcedRiskPolicy((op, raw) => {
+      if (op === 'reservationOp') return JSON.stringify({ ok: { state: { sends: [], journals: [] } } });
+      const { positions } = JSON.parse(raw) as { positions: { contracts: number }[] };
+      const net = positions.reduce((sum, { contracts }) => sum + contracts, 0);
+      return JSON.stringify({ ok: { hedged: false, legs: { net, long: net, short: 0 } } });
+    });
+    const { store } = venue.exchange;
+    const hold = (contracts: number) => (store.positions = [{ ...store.positions[0], contracts }]);
+    try {
+      crate.core.beginRound = vi.fn((): AutoStopStep => ({ finished: true }));
+      crate.core.waits = vi.fn(() => []);
+      store.markets = [{ symbol: 'BTCUSDT', contractSize: 1, isInverse: false }] as never;
+      driver.start();
+      await run(6_000);
+      await driver.idle();
+      const fill = { symbol: 'BTCUSDT', side: OrderSide.Buy, price: 60_000, amount: 1, orderId: 'v1' };
+      noteCliFill('main', venue.exchange, fill as never);
+      hold(2);
+      const before = structuredClone(cliLedgerOf('main'));
+      vi.mocked(crate.core.waits).mockClear();
+      driver.status();
+      expect(crate.core.waits).toHaveBeenCalledTimes(1);
+      expect(cliLedgerOf('main')).toEqual(before);
+      hold(1);
+      expect(symbolsWithUnprovenFills('main', venue.exchange)).toEqual(['BTCUSDT']);
+    } finally {
+      resetCliLedgers();
+      setEnforcedRiskPolicy(undefined);
+    }
+  });
+
+  it('no longer says a stop is kept once nothing current shows it', async () => {
+    waiting();
+    const resting = { ...unread, stop: 'resting' } as const;
+    crate.core.waits = vi.fn(() => [resting]);
+    driver.start();
+    await run(30_000);
+    expect(waitsShown()).toMatchObject([[{ stop: 'resting' }]]);
+    // the crate judges a side the position list cannot clear
+    const { loaded } = venue.exchange.store as { loaded: Record<string, boolean> };
+    loaded.positionsStale = true;
+    const waits = vi.fn<NonNullable<AutoStopCore['waits']>>(({ kept = [] }) =>
+      kept.map((wait) => ({ ...wait, stop: 'unproven' as const })),
+    );
+    crate.core.waits = waits;
+    expect(waitsShown()).toMatchObject([[{ symbol: 'BTCUSD', stop: 'unproven' }]]);
+    expect(waits.mock.calls[0][0].kept).toMatchObject([resting]);
+    // and without its answer nothing proves the stop
+    crate.core.waits = vi.fn(() => {
+      throw new Error('bad view');
+    });
+    expect(waitsShown()).toMatchObject([[{ symbol: 'BTCUSD', stop: 'unproven' }]]);
+    warn.mockClear();
+    await run(60_000);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringMatching(/can't tell whether the stop is still there.*Place your own stop/),
+    );
   });
 
   it('answers unknown while the position list is incomplete or out of date, and ends no wait on it', async () => {
@@ -2748,7 +2828,8 @@ describe('Auto SL waits shown in the CLI', () => {
     driver.start();
     await run(30_000);
     expect(driver.status().accounts[0]).not.toHaveProperty('unknown');
-    crate.core.waits = vi.fn(() => []);
+    // as the crate: a wait given back is answered again
+    crate.core.waits = vi.fn(({ kept = [] }) => [...kept]);
     loaded.positionsComplete = false;
     await run(60_000);
     expect(driver.status().accounts).toMatchObject([{ waits: [{ symbol: 'BTCUSD' }], unknown: 'positions' }]);

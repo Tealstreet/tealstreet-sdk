@@ -158,7 +158,7 @@ describe('what Auto SL waits for', () => {
       "Auto SL can't tell whether the stop is still there on X: the list of positions or orders is out of date",
     ],
     ['dataUnread', 'none', 'No stop on X: its price or position data has not loaded'],
-    ['stopNotShown', 'notSeen', 'No stop seen on X: the stop Auto SL sent has not shown up yet'],
+    ['stopNotShown', 'notSeen', 'Auto SL sent a stop on X: it is not confirmed yet'],
     ['placing', 'none', 'No stop on X: Auto SL has not placed it yet'],
     ['accountLoading', 'notSeen', 'No position is checked on X: its positions and orders have not loaded'],
   ] as const)('words %s', (reason, stop, text) => {
@@ -177,7 +177,36 @@ describe('what Auto SL waits for', () => {
     expect(warn.mock.calls).toEqual([
       [
         "Auto SL is waiting. Auto SL can't tell whether the stop is still there on BTCUSD long (main): " +
-          'the BTC balance has not loaded. Place your own stop where you need one now.',
+          'the BTC balance has not loaded, and the list of positions or orders is out of date. ' +
+          'Place your own stop where you need one now.',
+      ],
+    ]);
+  });
+
+  it('never asks for a second stop beside one sent and not confirmed, and warns once that one is lost', () => {
+    const sent: AutoStopWait = { ...long, reason: 'stopNotShown', stop: 'notSeen' };
+    store.main = [sent];
+    round();
+    pass(60_000);
+    expect(warn.mock.calls).toEqual([
+      ['Auto SL is waiting. Auto SL sent a stop on BTCUSD long (main): it is not confirmed yet.'],
+    ]);
+    store.main = [{ ...long, reason: 'listOutOfDate', stop: 'notSeen' }];
+    round();
+    pass(WAIT_NOTICE_MS + 2_000);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn.mock.calls[1][0]).toContain('Place your own stop');
+  });
+
+  it('names where a stop is missing when another position has one sent', () => {
+    store.main = [{ ...long, reason: 'stopNotShown', stop: 'notSeen' }, short];
+    round();
+    pass(60_000);
+    expect(warn.mock.calls).toEqual([
+      [
+        'Auto SL is waiting. Auto SL sent a stop on BTCUSD long (main): it is not confirmed yet. ' +
+          'No stop on ETHUSD short (main): the ETH balance has not loaded. ' +
+          'Place your own stop on ETHUSD short (main) if you need one now.',
       ],
     ]);
   });

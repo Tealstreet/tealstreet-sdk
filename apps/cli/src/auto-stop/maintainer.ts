@@ -48,6 +48,7 @@ import type {
   AutoStopEvent,
   AutoStopSendResult,
   AutoStopSide,
+  AutoStopSideWait,
   AutoStopStep,
   AutoStopStoreView,
 } from './core';
@@ -92,8 +93,6 @@ const BOOK_WAIT_MS = 1_000;
 const FROZEN_BATCH_BYTES = 32 * 1024;
 /** An exclusion forget write's size bound, in UTF-8 bytes of its sides, under the same 64 KiB limit. */
 const FORGET_BATCH_BYTES = 32 * 1024;
-/** An error's text in a notice, in characters. */
-const MAX_CAUSE = 120;
 const utf8 = new TextEncoder();
 const utf8Bytes = (text: string): number => utf8.encode(text).length;
 
@@ -388,11 +387,24 @@ export const mayHaveTakenEffect = (error: unknown): boolean => {
   return outcome !== 'notSent' && outcome !== 'rejected';
 };
 
-/** One line of an error, short enough for a notice. */
-const shortCause = (text: string): string => {
-  const [line] = text.trim().split('\n', 1);
-  return line.length > MAX_CAUSE ? `${line.slice(0, MAX_CAUSE)}…` : line;
-};
+interface WaitsRead {
+  readonly waits: AutoStopWait[];
+  readonly unknown?: AutoStopAccountStatus['unknown'];
+  /** Why the crate could not answer, in plain words. */
+  readonly problem?: string;
+  /** The crate answered. */
+  readonly read?: true;
+}
+
+const isSideWait = (wait: AutoStopWait): wait is AutoStopWait & AutoStopSideWait => wait.symbol !== undefined;
+/** A wait nothing current answers for: its stop is no longer known to rest. */
+const doubted = (wait: AutoStopWait): AutoStopWait => (wait.stop === 'resting' ? { ...wait, stop: 'unproven' } : wait);
+
+/** A trap in the engine throws `RuntimeError`; everything else is data it could not take. */
+const waitProblemOf = (error: unknown): string =>
+  error instanceof Error && error.name === 'RuntimeError'
+    ? 'its engine stopped working'
+    : "it could not read the account's data";
 
 type StoreOf = NonNullable<ExchangeLike['store']>;
 
@@ -554,58 +566,65 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   /** Every grant and loss takes the next number, across instances: a replaced account never reuses an old grant's. */
   let grantSeq = 0;
 
-  /** Why the waits could not be read, by account: a cause is said once, until it changes. */
-  const waitProblems = new Map<string, string>();
-  const noteWaitProblem = (name: string, error: unknown): void => {
-    const cause = shortCause(errorMessage(error));
-    const said = [...waitProblems.values()].includes(cause);
-    waitProblems.set(name, cause);
-    if (!said) env.warn(`Auto stop loss could not tell what it waits for on ${name}: ${cause}`);
+  /** The causes said of waits that could not be read, by account, until a read of them works again. */
+  const waitProblems = new Map<string, Set<string>>();
+  const noteWaitProblem = (name: string, cause: string): void => {
+    const said = waitProblems.get(name) ?? new Set();
+    if (said.has(cause)) return;
+    waitProblems.set(name, said.add(cause));
+    env.warn(`Auto SL can't tell what it is waiting for on ${name}: ${cause}. Check that your positions have a stop.`);
   };
 
-  /** What Auto SL waits for on the account in its store as it is now; undefined when the crate cannot say. */
-  const waitsOf = (name: string): AutoStopWait[] | undefined => {
+  /** What Auto SL waits for on the account in its store as it is now. Only reads: `autosl status` asks too. */
+  const readWaits = (name: string): WaitsRead => {
+    const held = waits.held(name);
     const entry = tracked.get(name);
-    if (!entry || !core) return undefined;
+    if (!entry || !core) return { waits: held.map(doubted), unknown: 'unreadable' };
     const { exchange } = entry.account;
     const store = exchange.store ?? {};
-    const shown = (wait: AutoStopWait) =>
+    const loading = !bookLoaded(store);
+    const account: AutoStopWait[] = loading ? [{ reason: 'accountLoading', stop: 'notSeen' }] : [];
+    const sides = held.filter(isSideWait);
+    const shown = (wait: AutoStopSideWait) =>
       store.positions?.some((p) => p.symbol === wait.symbol && p.side === wait.side) === true;
     // a list that is not whole and current proves no position gone, so a wait it does not show stays
-    const kept = positionsProven(store)
-      ? []
-      : waits.held(name).filter((wait) => wait.symbol !== undefined && !(bookLoaded(store) && shown(wait)));
-    if (!bookLoaded(store)) return [...kept, { reason: 'accountLoading', stop: 'notSeen' }];
+    const kept = positionsProven(store) ? [] : sides.filter((wait) => loading || !shown(wait));
+    if (loading && kept.length === 0) return { waits: account };
     try {
-      const view = storeViewOf(name, exchange, plannedStops);
-      const sides = core.waits?.({ account: name, owner: env.owner(), lifetime: env.lifetime(), view, now: now() });
-      const waiting = (sides ?? []).map((wait) => {
+      const symbols = kept.map(({ symbol }) => symbol);
+      const view = storeViewOf(name, exchange, plannedStops, symbols);
+      const run = { account: name, owner: env.owner(), lifetime: env.lifetime() };
+      const answered = core.waits?.({ ...run, view, now: now(), kept }) ?? [];
+      // no other position is judged from a book still loading
+      const waiting = answered.filter((wait) => !loading || symbols.includes(wait.symbol));
+      const named = waiting.map((wait) => {
         const market = store.markets?.find((m) => m.symbol === wait.symbol);
         const currency = wait.reason === 'balanceUnread' ? getMarginCurrency(market) : '';
         return { ...wait, ...(currency ? { currency } : {}) };
       });
-      return [...kept, ...waiting];
+      const unknown = !loading && !positionsProven(store) ? 'positions' : undefined;
+      return { waits: [...account, ...named], read: true, ...(unknown ? { unknown } : {}) };
     } catch (error) {
-      noteWaitProblem(name, error);
-      return undefined;
+      return { waits: [...account, ...sides.map(doubted)], unknown: 'unreadable', problem: waitProblemOf(error) };
     }
   };
   const waits = createAutoStopWaits({
     now,
     warn: env.warn,
     info: (text) => env.info?.(text),
-    look: waitsOf,
+    look: (name) => readWaits(name).waits,
   });
   const noteWaits = (name: string): void => {
-    const waiting = waitsOf(name);
-    if (waiting) waits.update(name, waiting);
+    if (!tracked.has(name)) return;
+    const { waits: waiting, problem, read } = readWaits(name);
+    if (problem) noteWaitProblem(name, problem);
+    else if (read) waitProblems.delete(name);
+    waits.update(name, waiting);
   };
-  const waitStatusOf = ({ account: { name, exchange } }: Tracked): Pick<AutoStopAccountStatus, 'waits' | 'unknown'> => {
+  const waitStatusOf = (name: string): Pick<AutoStopAccountStatus, 'waits' | 'unknown'> => {
     if (env.leases.standing(name) !== 'holder') return { waits: [] };
-    const looked = waitsOf(name);
-    const store = exchange.store ?? {};
-    const unknown = !looked ? 'unreadable' : bookLoaded(store) && !positionsProven(store) ? 'positions' : undefined;
-    return { waits: waits.list(name, looked), ...(unknown ? { unknown } : {}) };
+    const { waits: waiting, unknown } = readWaits(name);
+    return { waits: waits.list(name, waiting), ...(unknown ? { unknown } : {}) };
   };
 
   /** Simulation mode is on (an unreadable flag counts as on): nothing may reach the venue. */
@@ -1555,6 +1574,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     clearTimeout(entry.dueTimer);
     endMaintenance(name, false);
     waits.drop(name, false);
+    waitProblems.delete(name);
     entry.unsubscribe();
     env.leases.leave(name, release);
     for (const [key, { account }] of [...timers]) if (account === name) cancelTimer(key);
@@ -1922,7 +1942,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       accounts: [...tracked.values()].map((entry) => ({
         account: entry.account.name,
         standing: env.leases.standing(entry.account.name),
-        ...waitStatusOf(entry),
+        ...waitStatusOf(entry.account.name),
         ...(entry.lastAction ? { lastAction: entry.lastAction } : {}),
       })),
     }),

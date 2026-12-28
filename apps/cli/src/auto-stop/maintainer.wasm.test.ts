@@ -254,6 +254,15 @@ describe('Auto SL driver on the real crate', () => {
       expect(warn.mock.calls).toEqual([
         [expect.stringContaining('No stop on BTCUSD long (main): the BTC balance has not loaded.')],
       ]);
+      // a position an incomplete list drops still waits, by the crate's own answer
+      const { positions } = store;
+      const loaded = store.loaded as Record<string, boolean>;
+      [store.positions, loaded.positionsComplete] = [[], false];
+      expect(driver.status().accounts[0]).toMatchObject({
+        waits: [{ symbol: 'BTCUSD', reason: 'balanceUnread', stop: 'none', currency: 'BTC' }],
+        unknown: 'positions',
+      });
+      [store.positions, loaded.positionsComplete] = [positions, true];
       store.balance = { total: 10_000, free: 10_000, used: 0, upnl: 0, currencies: { ETH: row, BTC: row } };
       expect(driver.status().accounts[0].waits).toMatchObject([{ symbol: 'BTCUSD', reason: 'placing' }]);
       await run(31_000);
