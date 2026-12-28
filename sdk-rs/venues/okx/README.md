@@ -213,11 +213,12 @@ aggregate outcome rules are unchanged. Missing or unusable row diagnostics are
 explicitly unavailable; contradictory acknowledgements remain Unknown.
 
 Settings refusals OKX documents in its Account error range (59001, 59002, 59101, 59102,
-59104, 59105, 59107, 59109, 59112, 59128, 59132–59139, 59668, 59669, 59670; 59000, 59103
-and 59108 were listed already) are proven refusals: the setting is unchanged and the
+59104, 59105, 59107, 59109, 59112, 59128, 59132–59139, 59247, 59668, 59669, 59670; 59000,
+59103 and 59108 were listed already) are proven refusals: the setting is unchanged and the
 command fails Rejected with OKX's own reason. 59669 ("Cancel cross-margin TP/SL,
 trailing, trigger, and chase orders…") answered every leverage change on a symbol
-with resting cross algos and read as Unknown (TEALSTREET-NEXT-ECJ). An unlisted code
+with resting cross algos and read as Unknown (TEALSTREET-NEXT-ECJ); 59247 (the position is
+too large for the requested leverage) read the same way until it was listed. An unlisted code
 stays Unknown. When OKX's own reply leaves a leverage or position-mode write Unknown
 (a busy code, 50004, an unreadable 200), it says "Check your leverage" (or position
 mode) rather than open orders, and re-reads that one setting in the background so the
@@ -528,3 +529,46 @@ Missing, null, blank, malformed and non-finite monetary strings remain absent;
 a reported zero remains zero. Non-financial order fields, query scope, paging
 and write behavior are unchanged. Adding these fields does not promote the
 orders axis from unmeasured: an independent financial check is still required.
+
+## Global cash Spot
+
+`okxspot` and `okxdemospot` load the SPOT catalogue and use the same
+signer and broker tag as the corresponding Global swaps venue. Demo uses
+`openapi.okx.com`, `wspap.okx.com`, and `x-simulated-trading: 1`.
+Balances use trading-account cash and available amounts for each currency.
+An account push received during the balance read takes precedence for the
+currencies it contains. A refresh requested during a read, such as after a
+reconnect, is followed by another read. The USD total starts with the first
+full read, because OKX may split its first account push. It waits for a price
+only when OKX gives no valuation. A listed coin that OKX values at zero counts
+as zero until its first public price. The Spot position section is empty.
+
+Amounts are in base units. Regular market orders use `tgtCcy=base_ccy` and
+disable OKX's automatic size reduction for insufficient funds. Use a sized
+stop-loss or take-profit for a native `conditional` order. To send a
+standalone OCO, submit a sell `conditional` with a base amount, both
+`stopLoss` and `takeProfit`, and no separate `price` or `triggerPrice`.
+Both legs trigger on the last trade and execute at market. A generic buy
+trigger requires an execution limit because OKX documents base-currency
+market buy sizing for `conditional` and regular market orders only.
+A sell with `reduceOnly` or `close` is sent as a plain cash sell: it can only
+spend held coins, and OKX refuses more. A buy with either is refused before
+sending, whatever its kind, because Spot has no short to reduce. The engine
+refuses it for every Spot venue, and a batch holding one is refused whole.
+A stop needs a size, so `supportsInfinityStops` is false, and a resting sell
+stop holds its coins.
+See [OKX place order](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-place-order)
+and [OKX algo orders](https://www.okx.com/docs-v5/en/#order-book-trading-algo-trading-post-place-algo-order).
+
+Fills can be read for the whole account, unlike the swap venues: Spot has no
+income ledger to name the traded symbols. OKX trade IDs are unique per
+instrument only, so rows are keyed by instrument and trade ID. Fills of a pair
+OKX no longer lists are kept, since their sizes are already in base units.
+
+From the repository root, build the family's WASM with
+`bash sdk-rs/harness/build.sh --venue okx`. Generate a lifecycle tape with
+`node sdk-rs/harness/private-tape-okx-spot.mjs --venue okxspot --out /tmp/okxspot.jsonl`
+and run `node sdk-rs/harness/gate.mjs --venue okxspot --tape /tmp/okxspot.jsonl --books '' --correctness-only`.
+Use `okxdemospot` to replay demo. The gate compares signed requests and
+the expected account and command results. It reports its missing TypeScript
+oracle marker for both Spot variants.

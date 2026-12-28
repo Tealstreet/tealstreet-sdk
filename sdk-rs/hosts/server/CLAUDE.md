@@ -1,5 +1,26 @@
 # Hosted exchange server
 
+Resident Auto SL waits for a loaded, current order list before planning, writing or
+releasing an unresolved stop hold based on order evidence, but only on a venue that declares
+`Venue::reports_unreadable_orders` (OKX, Phemex): every order keeping its list stale is told
+there. Elsewhere the resident keeps its pre-TEAL-935 gate (a loaded list), since a stale list
+could hold it silently, until per-symbol coverage (TEAL-992). A wait's start and end (with
+its duration) are journal lines, at most one start a minute; a wait begun within that minute is
+logged once it is over. A wait lasting a minute while the resident writes sends `risk.autoStop.paused`
+(`ordersUnconfirmed`) once per maintained side, marked on that side's held-record entry, and the
+first resident (it or a successor) writing on a current list sends each marked side
+`risk.autoStop.resumed`; Auto SL off or another final exit ends the pause without one. Contract: `DESIGN.md` "Resident Auto SL". A frame that restores order
+freshness wakes a waiting resident even when the orders table has identical rows (TEAL-935).
+Native admission checks the resident's projected order view (`OrderView`: order revision plus
+the store's freshness generation, which every gap advances) and live freshness in the same actor
+turn as dispatch. A hold release needs that view unchanged on the port after the native read. When freshness drops during an await, the resident records the
+write's outcome and stops planning until the next covering frame.
+A matching native order read confirms each hold that was ready to release before that read.
+Outstanding `orders.unreadable` notices are engine state (`Engine::unreadable_order_events`): the
+native host replays them to every client that joins after they were told, right after its
+snapshot, so a client that was away still learns which orders hold Auto SL. `orders.readable`
+clears one; a client rebuilds its set from a join's replay.
+
 Read the repository root `AGENTS.md` and this directory's `DESIGN.md` before
 changing server behavior. Validate scoped Rust changes with
 `cargo test -p safe-cex-exchange-server` and
@@ -46,7 +67,7 @@ ownership, retry or resend authority; it is not forwarded to Sentry.
 
 Session command audit lines carry `stages_us` (µs offsets for received, admitted,
 queued, sent, responded, replied); `/health` `typedOutcomes` counts settled and
-unknown typed receipts. Contract and the `scripts/audit-latency.sh` report are in
+unknown typed receipts, and algo dispatches apart from unknown (TEAL-1265). Contract and the `scripts/audit-latency.sh` report are in
 `DESIGN.md` under "Order audit stage timings". The audit line is written after the
 reply is handed to the socket, so `replied` is real; keep that order. Add only
 numeric stages here, never identifiers, and never estimate a stage not observed.
@@ -443,7 +464,7 @@ ready records name their actual probe and Session test sources. The server build
 validates all declarations and derives runtime readiness and shared fixture
 cohorts. There is no shared list to edit when a venue proof lands. Follow
 `src/delegated/cosigned-proof-catalog.md` for the record schema and migration.
-The helper/production census is 41 / 40 / 33; disabled metadata remains visible
+The declared/helper/production census is 45 / 41 / 36; disabled metadata remains visible
 in accounting. Cargo signing features are only a family cross-check. The catalog
 changes no DELEGATED eligibility, client fallback or signing/origin policy.
 Partially-ready `asterdex.json` requires the closed `excludedShapes: ["v3"]` field;
@@ -1048,16 +1069,13 @@ DELEGATED account, behind `TEALSTREET_RESIDENT_AUTO_STOP` (on by default since S
 ship decision; `0` off), a delivered policy and no live holder. Contract and what is still missing:
 `DESIGN.md` "Resident Auto SL". Held placements outlive a box restart or move only through the
 ownership record's `holds` map, which clients are to save from `auto-stop-owned` (TEAL-875; TEAL-918).
+That frame's `ids` name the resident's live stops (TEAL-656), so call `keep_confirmed` before publishing.
 A failed stop placement sends `risk.autoStop.failed` once per side through the event link's
 outbox (TEAL-984; DESIGN "Resident Auto SL" -> Risk events); build risk events only
 through `host_notify::risk_event`, never a second envelope.
 A first stop waits about 3 s for a causal orders read that shows the side empty, then goes without
 one (a break in the watch stretches that, never for good; TEAL-1002, TEAL-1006): never make that wait unbounded, a position must not sit with no stop.
 Its decisions are the crate's; change policy in the crate (TS
-parity), never here. It is inert until TEAL-656 delivers a risk policy. **Do not ship TEAL-656**
-before the auto stop caller-id tag on every venue (it is sent only where the adapter keeps it on
-a stop; TEAL-871 stays open for the rest), TEAL-648 recording of resident stops and clients saving
-`auto-stop-owned` (TEAL-918) land; the box's fences for TEAL-872..875 and TEAL-898 and the TEAL-838
-stand-down are in place. #4425, which delivers it, is
-gated on them. Until then the resident and a page can both act on one side (DESIGN lists what
-each fences).
+parity), never here. A client starts it by reporting its whole risk policy (`risk.policy`, DESIGN
+"Hosted risk policy delivery"): a report without the exclusion, ownership, frozen and planned
+records never does. The settings route raises no revision for those records, so never drop an equal one.
