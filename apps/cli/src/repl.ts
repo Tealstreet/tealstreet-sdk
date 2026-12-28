@@ -138,6 +138,8 @@ import {
 } from './enforced-risk-settings';
 import { cliAutoStopHost, flushOneShotAutoStop, startAutoStop, stopAutoStop } from './auto-stop';
 import { runAutoStopCommand, runRiskCommand } from './auto-stop/commands';
+import { spikeOrdersEnded, startSpikeTriggers } from './spike-triggers';
+import { runSpikeCommand, spikeCommandWrites } from './spike-triggers/commands';
 import { cmdClientsList, cmdClientsRevoke } from './listener/clients';
 import { cmdHookList, cmdHookCreate, cmdHookRevoke, cmdHookRotate, cmdHookShow } from './listener/hook-repl';
 import { getAdapterContext, runWithAdapterContext } from './listener/adapter-context';
@@ -1293,6 +1295,20 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command === 'risk' || command.startsWith('risk ')) {
     if (!(await runRiskCommand(adapter, command.slice('risk'.length))))
       throw Object.assign(new Error('risk failed'), { alreadyReported: true });
+    return;
+  }
+  if (command === 'spike' || command.startsWith('spike ')) {
+    const args = command.slice('spike'.length);
+    const ctx = getAdapterContext();
+    if (spikeCommandWrites(args) && (ctx?.source === 'cmd-exec' || ctx?.source === 'webhook')) {
+      throw stepFailure('Spike rules place orders on their own, so they can only be changed at the CLI prompt.');
+    }
+    const ok = await runSpikeCommand(adapter, args, {
+      currentAccount: ctx?.accountOverride ?? session.currentAccountName,
+      exchangeOf: (name) =>
+        name === session.currentAccountName ? session.currentExchange : exchangeManager.getExchange(name),
+    });
+    if (!ok) throw Object.assign(new Error('spike failed'), { alreadyReported: true });
     return;
   }
 
@@ -2555,16 +2571,20 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   // before the first command can run, so none takes the one-shot path
   startEnforcedRiskRefresh();
   // Auto SL maintainer (TEAL-751): REPL only, and it writes only while this CLI holds the account's lease
+  const connectedAccounts = () =>
+    exchangeManager.getAll().map((running) => ({
+      name: running.accountName,
+      exchange: running.exchange,
+      accountConfig: running.accountConfig,
+    }));
   startAutoStop({
-    accounts: () =>
-      exchangeManager.getAll().map((running) => ({
-        name: running.accountName,
-        exchange: running.exchange,
-        accountConfig: running.accountConfig,
-      })),
+    accounts: connectedAccounts,
     warn: (text) => console.warn(text),
     // simulation covers every write: Auto SL places, moves and cancels nothing while it is on
     simulating: () => preprocessStore.getSimulation(),
+    // the spike rules (TEAL-1316) run for as long as Auto SL's gateway socket does, and end before it
+    onGateway: (gateway, deviceId) =>
+      startSpikeTriggers({ accounts: connectedAccounts, out: adapter, limits: preprocessStore }, gateway, deviceId),
   });
 
   rl.prompt();
@@ -2592,6 +2612,8 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     stopAutoStop();
     stopAliasSync();
     stopEnforcedRiskRefresh();
+    // the rules' own limits are cancelled over these connections
+    await spikeOrdersEnded();
 
     // Stop all exchanges (primary and enabled)
     await exchangeManager.stopAll();

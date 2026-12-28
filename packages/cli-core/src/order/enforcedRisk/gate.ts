@@ -478,6 +478,11 @@ const traderFullStopOf = (exchange: ExchangeLike, order: PlaceOrderOpts): Trader
     : undefined;
 };
 
+const admittedAtSend = new WeakMap<PlaceOrderOpts, PlaceOrderOpts>();
+
+/** What went to the venue for an order `prepareCliOrder` returned: Auto SL may size it and attach a stop at the send. */
+export const cliOrderAsSent = (prepared: PlaceOrderOpts): PlaceOrderOpts => admittedAtSend.get(prepared) ?? prepared;
+
 /** A deferred send admitted now: the order to send and the reservation to settle (none when ungoverned). */
 const resolvePending = async (
   exchange: ExchangeLike,
@@ -486,6 +491,7 @@ const resolvePending = async (
 ): Promise<{ order: PlaceOrderOpts; pending: PendingSend | undefined }> => {
   if (!pending?.deferred) return { order, pending };
   const held = await admitAtSend(exchange, pending.deferred);
+  if (held) admittedAtSend.set(order, held.sent);
   return held ? { order: held.sent, pending: pendingOf(exchange, held) } : { order, pending: undefined };
 };
 
@@ -696,7 +702,7 @@ const settleBatchFailure = (pending: PendingSend, error: unknown, outcome: Batch
 };
 
 /** web `mayHaveTakenEffect`: anything but a definitive refusal that placed nothing may be on the venue. */
-const mayHaveTakenEffect = (error: unknown): boolean => {
+export const mayHaveTakenEffect = (error: unknown): boolean => {
   const partial = (error as { partialOrderIds?: unknown; partialOrderCount?: unknown } | null) ?? {};
   if (
     (Array.isArray(partial.partialOrderIds) && partial.partialOrderIds.length > 0) ||

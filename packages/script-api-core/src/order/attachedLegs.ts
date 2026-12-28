@@ -1,6 +1,7 @@
-import type { Order } from '@tealstreet/safe-cex/src/types';
+import type { Order, OrderSide } from '@tealstreet/safe-cex/src/types';
 
 import { OrderStatus, OrderStopScope, OrderType } from '@tealstreet/safe-cex/src/types';
+import { isStopLikeOrderType } from './orderPricing';
 
 /**
  * Bybit reports an entry's attached stop or take profit as its own row (`<entry>__stop_loss`), cloned from the
@@ -46,8 +47,8 @@ const entryIdOf = (order: Order): string | undefined => {
 /**
  * The stop or take profit of an entry still waiting in `orders`: it protects that entry, not the open position, so
  * replacing the position's stop must leave it (TEAL-1183). A venue's own child order that is not reduce-only may
- * already guard a partly filled entry, so only the SDK's copy of the entry's fields stays without that flag. The web
- * host's close cleanup in `createMarketOrder.ts` and the Rust exec's `resting_entry_leg` follow this same rule.
+ * already guard a partly filled entry, so only the SDK's copy of the entry's fields stays without that flag. The Rust
+ * exec's `resting_entry_leg` follows this same rule.
  */
 export const isRestingEntryLeg = (order: Order, orders: readonly Order[]): boolean => {
   if (!LEG_TYPES.has(order.type)) return false;
@@ -66,3 +67,15 @@ export const isRestingEntryLeg = (order: Order, orders: readonly Order[]): boole
     entry.close !== true
   );
 };
+
+/** The side's stops, take profits and other close orders, which a proven full close leaves with nothing to protect. */
+export const closeOrdersLeftBy = (orders: readonly Order[], symbol: string, closeSide: `${OrderSide}`): Order[] =>
+  orders.filter(
+    (order) =>
+      order.symbol === symbol &&
+      order.side === closeSide &&
+      order.status === OrderStatus.Open &&
+      order.type !== OrderType.Market &&
+      (isStopLikeOrderType(order.type) || order.reduceOnly || order.close) &&
+      !isRestingEntryLeg(order, orders),
+  );
