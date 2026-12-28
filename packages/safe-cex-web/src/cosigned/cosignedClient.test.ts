@@ -1212,3 +1212,321 @@ describe('a connection that cannot open', () => {
     latest().open();
   }
 });
+
+describe('an access token about to run out', () => {
+  const LIFE_MS = 400_000;
+  const LEAD_MS = 120_000;
+  const LOADED = { tickers: true, orders: true, ordersStale: false, positions: true, positionsComplete: true };
+  const onConnection = vi.fn();
+  const onCurrent = vi.fn();
+  const getToken = vi.fn<() => Promise<string>>();
+  const jwt = (lifeMs: number) => `h.${btoa(JSON.stringify({ exp: (Date.now() + lifeMs) / 1000 }))}.s`;
+  const tokenOf = (socket: FakeSocket) => new URL(socket.url).searchParams.get('proxyToken');
+  const kinds = (socket: FakeSocket) => socket.sent.map(({ t }) => t);
+  const chase = () => engine.emitter.emit('chaser:start', { symbol: 'BTC-PERP', side: 'buy' });
+  const frame = (socket: FakeSocket, over: object = {}) =>
+    socket.receive('msg', { op: 'frame', accountName: 'Main', seq: 1, snapshot: true, data: frameData, ...over });
+  const pong = (socket: FakeSocket) => socket.receive('pong', { accounts: ['Main'] });
+  /** Time in which `socket` is heard and answers every ping, as a live server's does. */
+  async function pass(ms: number, socket: FakeSocket) {
+    for (let gone = 0; gone < ms; gone += 1_000) {
+      const pings = socket.of('ping').length;
+      await vi.advanceTimersByTimeAsync(1_000);
+      if (socket.readyState !== FakeSocket.OPEN) continue;
+      socket.receive('echo', { id: gone });
+      for (let n = pings; n < socket.of('ping').length; n++) pong(socket);
+    }
+  }
+  let old: FakeSocket;
+  let current: Awaited<ReturnType<typeof add>>;
+
+  beforeEach(async () => {
+    client.close();
+    FakeSocket.all = [];
+    onConnection.mockClear();
+    onCurrent.mockClear();
+    getToken.mockReset().mockResolvedValue(jwt(LIFE_MS));
+    client = createCosignedClient({ url: 'wss://host/account', getToken, onConnection, onSignIssue, onRemovedAlgos });
+    await flush();
+    old = latest();
+    old.open();
+    current = await add({ onCurrent });
+    old.receive('session', { resumeId: 'r1', resumeProof: 'p1' });
+    engine.store.loaded = LOADED;
+    frame(old);
+    expect(current.current).toBe(true);
+    await pass(LIFE_MS - LEAD_MS - 5_000, old);
+    expect(getToken).toHaveBeenCalledOnce();
+  });
+  /** Until the new connection is open, and the old one still in use. */
+  async function dialed() {
+    getToken.mockResolvedValue(jwt(LIFE_MS * 2));
+    await pass(10_000, old);
+    expect(FakeSocket.all).toHaveLength(2);
+    latest().open();
+    return latest();
+  }
+  /** Until the server has been asked to move the accounts. */
+  async function asked() {
+    const fresh = await dialed();
+    await pass(3_000, old);
+    expect(kinds(fresh)).toEqual(['resume', 'init']);
+    return fresh;
+  }
+  const unbroken = () => {
+    expect(onConnection.mock.calls).toEqual([[true]]);
+    expect(onCurrent.mock.calls).toEqual([[true]]);
+  };
+
+  it('moves to a new connection without a drop, and closes the old one only once the new one serves', async () => {
+    const fresh = await dialed();
+    expect(tokenOf(fresh)).not.toBe(tokenOf(old));
+    expect(new URL(fresh.url).searchParams.get('resume')).toBe('r1');
+    // A refused token would close it now, so the old one stays in use.
+    expect(fresh.sent).toEqual([]);
+    frame(old, { seq: 2, snapshot: false });
+    await pass(3_000, old);
+    expect(fresh.of('resume')).toEqual([{ resumeProof: 'p1' }]);
+    expect(fresh.of('init')[0].instanceId).toBe(old.of('init')[0].instanceId);
+
+    engine.ingestSourceFrame.mockClear();
+    frame(old, { seq: 3, snapshot: false });
+    expect(engine.ingestSourceFrame).toHaveBeenCalledOnce();
+    fresh.receive('session', { resumeId: 'r2', resumeProof: 'p2' });
+    expect(old.readyState).toBe(FakeSocket.OPEN);
+    frame(fresh);
+    expect(old.readyState).toBe(FakeSocket.CLOSED);
+    frame(fresh, { seq: 2, snapshot: false });
+    expect(engine.ingestSourceFrame).toHaveBeenCalledTimes(3);
+    unbroken();
+
+    // The new token is in use: nothing is asked again until it runs out, and a later drop resumes its session.
+    const asks = getToken.mock.calls.length;
+    await pass(LIFE_MS - LEAD_MS, fresh);
+    expect(getToken).toHaveBeenCalledTimes(asks);
+    expect(FakeSocket.all).toHaveLength(2);
+    fresh.close(1006);
+    await nextDial();
+    expect(new URL(latest().url).searchParams.get('resume')).toBe('r2');
+  });
+
+  it('stays connected when the server ends the old connection first', async () => {
+    const fresh = await asked();
+    old.close(1006);
+    await pass(2_000, fresh);
+    fresh.receive('session', { resumeId: 'r2', resumeProof: 'p2' });
+    frame(fresh);
+    await pass(30_000, fresh);
+    expect(FakeSocket.all).toHaveLength(2);
+    unbroken();
+  });
+
+  it.each([
+    ['fails', () => Promise.reject(new Error('HTTP 503'))],
+    ['returns the same token', () => Promise.resolve(tokenOf(old)!)],
+    ['returns one that ends sooner', () => Promise.resolve(jwt(20_000))],
+    ['returns one with no expiry to read', () => Promise.resolve('opaque')],
+    ['never answers', () => new Promise<string>(() => {})],
+  ])('keeps the connection, and asks again with growing pauses, when getToken %s', async (_, answer) => {
+    const askedAt: number[] = [];
+    getToken.mockClear().mockImplementation(() => {
+      askedAt.push(Date.now());
+      return answer();
+    });
+    await pass(LEAD_MS, old);
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(askedAt.length).toBeGreaterThan(3);
+    expect(askedAt.length).toBeLessThan(10);
+    const pauses = askedAt.slice(1).map((at, n) => at - askedAt[n]);
+    expect(pauses[0]).toBeGreaterThanOrEqual(5_000);
+    expect(pauses[1]).toBeGreaterThan(pauses[0]);
+    expect(pauses.at(-1)).toBeGreaterThanOrEqual(20_000);
+    unbroken();
+
+    // Run out: the server closes the connection, and the client reconnects as it always has.
+    await pass(20_000, old);
+    const asks = askedAt.length;
+    await pass(10_000, old);
+    expect(askedAt).toHaveLength(asks);
+    getToken.mockResolvedValue(jwt(LIFE_MS));
+    old.close(1008);
+    await redial();
+    expect(onConnection.mock.calls).toEqual([[true], [false], [true]]);
+  });
+
+  it('never dials early for a token whose expiry it cannot read', async () => {
+    client.close();
+    FakeSocket.all = [];
+    getToken.mockReset().mockResolvedValue('opaque');
+    client = createCosignedClient({ url: 'wss://host/account', getToken });
+    await flush();
+    latest().open();
+    latest().receive('session', { resumeId: 'r1', resumeProof: 'p1' });
+    await pass(LIFE_MS, latest());
+    expect(getToken).toHaveBeenCalledOnce();
+    expect(FakeSocket.all).toHaveLength(1);
+  });
+
+  it.each([
+    ['refuses the new token', 1008],
+    ['is full', 1006],
+  ])('keeps the connection when the server %s, and never sends a refused token again', async (_, code) => {
+    const fresh = await dialed();
+    fresh.close(code);
+    await pass(60_000, old);
+    expect(FakeSocket.all.length > 2).toBe(code === 1006);
+    if (code === 1006) return;
+    getToken.mockResolvedValue(jwt(LIFE_MS * 3));
+    await pass(21_000, old);
+    expect(FakeSocket.all).toHaveLength(3);
+    unbroken();
+  });
+
+  it('answers each signing request where it was asked, and only there', async () => {
+    const fresh = await asked();
+    const ask = (socket: FakeSocket) =>
+      socket.receive('sign-req', { id: 's1', type: 'http', accountName: 'Main', instanceId: instanceId() });
+    ask(old);
+    await flush();
+    expect(old.of('sign-res')).toMatchObject([{ id: 's1' }]);
+    expect(fresh.of('sign-res')).toEqual([]);
+    // The server asks again for what it had not read when the accounts moved.
+    fresh.receive('session', { resumeId: 'r2', resumeProof: 'p2' });
+    ask(fresh);
+    frame(fresh);
+    await flush();
+    expect(old.of('sign-res')).toHaveLength(1);
+    expect(fresh.of('sign-res')).toMatchObject([{ id: 's1' }]);
+  });
+
+  it('holds a command given during the change, and sends it once', async () => {
+    const onError = vi.fn();
+    current.exchange.on('error', onError);
+    const fresh = await asked();
+    chase();
+    await flush();
+    expect([...old.of('msg'), ...fresh.of('msg')]).toEqual([]);
+    fresh.receive('session', { resumeId: 'r2', resumeProof: 'p2' });
+    expect(fresh.of('msg')).toEqual([]);
+    frame(fresh);
+    expect(fresh.of('msg')).toMatchObject([{ op: 'chaser:start', accountName: 'Main' }]);
+    expect(old.of('msg')).toEqual([]);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('changes only once the server has read every command and answered every call', async () => {
+    const fresh = await dialed();
+    engine.emitter.emit('callMethod', { requestId: 'q1' });
+    await pass(8_000, old);
+    expect(fresh.sent).toEqual([]);
+    const pings = old.of('ping').length;
+    old.receive('msg', {
+      op: 'callMethod:done',
+      accountName: 'Main',
+      instanceId: instanceIdOf(old),
+      data: { requestId: 'q1', success: true },
+    });
+    // The answer lets it go on; the ping shows whether anything sent before it is still unread.
+    expect(old.of('ping')).toHaveLength(pings + 1);
+    chase();
+    expect(old.of('msg').map(({ op }) => op)).toEqual(['callMethod']);
+    expect(fresh.sent).toEqual([]);
+    pong(old);
+    expect(kinds(fresh)).toEqual(['resume', 'init']);
+  });
+
+  it('sends a held command on the old connection when that one stays', async () => {
+    await dialed();
+    // Its answers are late: no pong.
+    await vi.advanceTimersByTimeAsync(2_500);
+    chase();
+    expect(old.of('msg')).toEqual([]);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(old.of('msg')).toMatchObject([{ op: 'chaser:start' }]);
+    expect(latest().readyState).toBe(FakeSocket.CLOSED);
+    unbroken();
+  });
+
+  it('says so, and refuses what it held, when the new connection never serves', async () => {
+    const onError = vi.fn();
+    current.exchange.on('error', onError);
+    const fresh = await asked();
+    chase();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(onError).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining('nothing was sent'),
+      expect.objectContaining({ outcome: 'notSent' }),
+    );
+    expect(onConnection.mock.calls).toEqual([[true], [false]]);
+    expect(current.current).toBe(false);
+    expect([old.readyState, fresh.readyState]).toEqual([FakeSocket.CLOSED, FakeSocket.CLOSED]);
+    await redial();
+    expect(new URL(latest().url).searchParams.get('resume')).toBe('r1');
+    expect(latest().of('msg')).toEqual([]);
+  });
+
+  it('calls an account stale while the new connection still reads it', async () => {
+    const fresh = await asked();
+    fresh.receive('session', { resumeId: 'r2', resumeProof: 'p2' });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(current.current).toBe(false);
+    expect(old.readyState).toBe(FakeSocket.CLOSED);
+    frame(fresh);
+    expect(current.current).toBe(true);
+    expect(onConnection.mock.calls).toEqual([[true]]);
+  });
+
+  it('waits for a removed account to finish signing', async () => {
+    engine.store.activeChasers = [{ symbol: 'BTC-PERP', side: 'buy' }];
+    const fresh = await dialed();
+    const removed = instanceIdOf(old);
+    current.dispose();
+    expect(old.of('dispose')).toEqual([{ accountName: 'Main', signStop: true }]);
+    await pass(5_000, old);
+    expect(fresh.sent).toEqual([]);
+    old.receive('msg', { op: 'account:stopped', instanceId: removed, data: { outcome: 'stopped', open: [] } });
+    expect(onRemovedAlgos).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outcome: 'stopped' }));
+    pong(old);
+    expect(kinds(fresh)[0]).toBe('resume');
+  });
+
+  it.each([
+    ['before the change', dialed],
+    ['during the change', asked],
+  ])('starts over when the page slept past the expiry, %s', async (_, until) => {
+    const fresh = await until();
+    vi.setSystemTime(Date.now() + LIFE_MS);
+    getToken.mockResolvedValue(jwt(LIFE_MS));
+    fresh.receive('session', { resumeId: 'late', resumeProof: 'late' });
+    await flush();
+    expect([old.readyState, fresh.readyState]).toEqual([FakeSocket.CLOSED, FakeSocket.CLOSED]);
+    expect(FakeSocket.all).toHaveLength(3);
+    expect(current.current).toBe(false);
+    latest().open();
+    expect(latest().of('resume')).toEqual([{ resumeProof: 'p1' }]);
+    frame(latest());
+    expect(current.current).toBe(true);
+    await pass(60_000, latest());
+    expect(FakeSocket.all).toHaveLength(3);
+    expect(onConnection.mock.calls).toEqual([[true], [false], [true]]);
+  });
+
+  it('drops the new connection when the old one is lost before the change', async () => {
+    const fresh = await dialed();
+    old.close(1006);
+    expect(fresh.readyState).toBe(FakeSocket.CLOSED);
+    await redial();
+    expect(latest().of('resume')).toEqual([{ resumeProof: 'p1' }]);
+    expect(onConnection.mock.calls).toEqual([[true], [false], [true]]);
+  });
+
+  it('leaves nothing open when the client is closed during the change', async () => {
+    const fresh = await asked();
+    client.close();
+    expect([old.readyState, fresh.readyState]).toEqual([FakeSocket.CLOSED, FakeSocket.CLOSED]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeSocket.all).toHaveLength(2);
+  });
+
+  const instanceIdOf = (socket: FakeSocket) => socket.of('init')[0].instanceId as string;
+});

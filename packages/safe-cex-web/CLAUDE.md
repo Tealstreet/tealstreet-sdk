@@ -49,6 +49,15 @@ Usage is in [`README.md`](README.md).
 - **`onConnection` is the only connection status**; its `problem` tells a refused token from a server
   out of reach (`accessTokens.ts`). A refused token is never dialed again, but `getToken` is still
   asked with backoff, so a new one brings the same accounts back. Only a pending `ready` rejects.
+- **The connection is replaced 2 minutes before its token runs out** (`tokenRenewal.ts`; `renewIfDue`,
+  `moveWhenQuiet`, `move` in `cosignedClient.ts`, TEAL-1302). Waiting for it to run out would cost
+  signatures, and with them a running chaser. The new socket opens beside the old one and stays
+  silent for 2 s, because a refused token closes it at once. Its `resume` proof then makes the server end
+  the old socket and hand the accounts over, so before it is sent, no call may be unanswered, no removed
+  account may still be signing, and a last ping must be answered. Commands given from then on wait, and are
+  sent once or refused as not sent. The old socket feeds each account until its snapshot on the new one.
+  Every signature goes back on the socket that asked: the server asks again for what it had not read.
+  Incoming messages drive this as well as timers, which a hidden page may run only once a minute.
 - **`current` is the only word on whether an account's data is fresh** (`updateCurrent`, TEAL-1245): the
   store's own `positionsComplete` and `ordersStale`, on a snapshot of this connection with no frame
   missed or refused since. Removing the account turns it false for good, and `onCurrent` hears that too.
@@ -101,6 +110,7 @@ directories, and a new `packages/*` one would be outside the slice.
 GH_TOKEN=$(gh auth token) node npm/build.mjs [--newest-wasm]  # dist/*.tgz, with its file list
 node --import tsx npm/test-consumer.mts [--chrome <path>]     # installs it outside the repo
 node --import tsx npm/test-requests.mts                       # the orders it really sends, no browser
+node --import tsx npm/test-renewal.mts                        # a new connection before its token ends
 node --import tsx npm/test-accounts.mts                       # whether its data is current and its key approved
 ```
 

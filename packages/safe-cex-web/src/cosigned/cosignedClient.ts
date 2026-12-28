@@ -46,6 +46,7 @@ import { createPulse } from './pulse';
 import { forgetSigningAccount, isSignRequestFrame, keepSignerForStop, registerSigningExchange } from './signingHost';
 import { algosRunning, createSentAlgoStarts, createSigningStops, type AlgoStopReport } from './signingStops';
 import { createSignRequestResponder, type SignResponderAccount } from './signRequestResponder';
+import { createTokenRenewal } from './tokenRenewal';
 
 /** Engine events the server acts on. Order calls are not among them: the page sends those itself. */
 const FORWARDED_OPS = [
@@ -77,6 +78,17 @@ const LIST_EVENTS: ReadonlySet<unknown> = new Set([
 /** An account the server still does not list this long after its init is sent again. */
 const REINIT_AFTER_MS = 30_000;
 
+/** A server that refuses a token closes the new socket at once; one still open after this accepted it. */
+const NEW_SOCKET_PROOF_MS = 2_000;
+/** Commands wait at most this long for the old connection to confirm it has read the earlier ones. */
+const OLD_SOCKET_READ_MS = 3_000;
+/** And this long for an account's first snapshot on the new connection. */
+const TAKEOVER_MS = 5_000;
+/** A call to the server unanswered for this long no longer holds the change of connection back. */
+const CALL_ANSWER_MS = 15_000;
+/** Calls whose answer comes back on the connection they were sent on. */
+const ANSWERED_OPS: ReadonlySet<string> = new Set(['callMethod', 'updatePositions']);
+
 /** What became of the algos of an account that was removed while they ran. */
 export interface RemovedAlgosReport extends AlgoStopReport {
   accountName: string;
@@ -87,9 +99,10 @@ export interface CosignedClientOptions {
   /** The hosted account socket, e.g. `wss://host/account`. */
   url: string;
   /**
-   * A current access token for that server; asked for on every connection attempt, and for a
-   * Flowstack session also when the order route signs in or renews. An error it throws counts as
-   * temporary, except a `TokenRefusedError`.
+   * A current access token for that server; asked for on every connection attempt, from 2 minutes
+   * before a token runs out until it returns one that ends later, and for a Flowstack session also when
+   * the order route signs in or renews. An error it throws counts as temporary, except a
+   * `TokenRefusedError`.
    */
   getToken: () => string | Promise<string>;
   /**
@@ -152,6 +165,8 @@ interface Entry extends SignResponderAccount {
   attached: boolean;
   /** The store's rows follow a snapshot of this connection, with nothing missed since. */
   baseline: boolean;
+  /** The connection is changing: the old one still feeds the account until the new one's snapshot. */
+  moving: boolean;
   current: boolean;
   /** The page has slept, and no snapshot has come since: the rows and prices are from before. */
   slept: boolean;
@@ -163,6 +178,25 @@ interface Entry extends SignResponderAccount {
   refuse(error: Error): void;
   dispose(): void;
 }
+
+/** One socket to the server, and what belongs to it alone. */
+interface Connection {
+  ws: ReconnectingWebSocket;
+  /** The token of its latest dial. */
+  token: string;
+  /** Moves on at every open and close. */
+  generation: number;
+  responder: ReturnType<typeof createSignRequestResponder<Entry>>;
+  lastInboundAt: number;
+  /** The server spoke on it, so it had accepted the token. */
+  served: boolean;
+  /** The server has said which session it is. */
+  sessionKnown: boolean;
+  pings: number;
+  pongs: number;
+}
+
+type Timer = ReturnType<typeof setTimeout>;
 
 const TOKEN_REFUSED = 'The exchange server refused the access token';
 // A browser never learns why a WebSocket failed to open, so this names both causes.
@@ -192,26 +226,30 @@ export function createCosignedClient({
   let closing = false;
   let closed = false;
   let connected = false;
-  let generation = 0;
   let nextPortId = 0;
   let resumeId: string | null = null;
   let resumeProof: string | null = null;
-  let lastInboundAt = 0;
   let tickTimer: ReturnType<typeof setTimeout> | undefined;
   const pulse = createPulse();
   /** How often the page has slept. */
   let sleeps = 0;
   let redialing = false;
-  /** The token of the latest dial, and the last one known to be refused: that one is never dialed again. */
-  let dialedToken = '';
+  /** The last token known to be refused: it is never dialed again. */
   let refusedToken: string | undefined;
-  /** The server spoke on this connection, so it had accepted the token. */
-  let served = false;
+  const renewal = createTokenRenewal(getToken);
+  /** The connection that will replace `main`, until it is ready to. */
+  let next: { connection: Connection; openedAt?: number; awaitedPong?: number; timer?: Timer } | undefined;
+  /** The connection `main` has just replaced, until every account has its snapshot on `main`. */
+  let old: { connection: Connection; timer: Timer } | undefined;
+  /** Commands for the server that wait while the connection changes. */
+  let held: Array<{ entry: Entry; op: string; data: unknown }> = [];
+  /** When each call still unanswered was sent, by its request id. */
+  const unanswered = new Map<unknown, number>();
   let problem: ConnectionProblem | undefined;
 
   const orders = createOrderRoute(
     getToken,
-    () => isFlowstackToken(dialedToken),
+    () => isFlowstackToken(main.token),
     (open) => {
       try {
         onOrderRoute?.(open);
@@ -232,7 +270,7 @@ export function createCosignedClient({
   }
 
   /** The socket retries with backoff when this throws. */
-  async function nextUrl(): Promise<string> {
+  async function nextUrl(connection: Connection): Promise<string> {
     let token: string;
     try {
       token = await getToken();
@@ -247,55 +285,86 @@ export function createCosignedClient({
       reportProblem('tokenRefused', TOKEN_REFUSED);
       throw new TokenRefusedError(TOKEN_REFUSED);
     }
-    dialedToken = token;
-    return withResumeParams(appendQueryParam(url, 'proxyToken', token), resumeId);
+    connection.token = token;
+    renewal.use(token);
+    return urlWith(token);
   }
 
-  const ws = new ReconnectingWebSocket(nextUrl, undefined, {
-    minReconnectionDelay: 1000 + Math.random() * 2000,
-    maxReconnectionDelay: 10_000,
-    connectionTimeout: 10_000,
-    // Every open re-sends what the session needs, and a command must never reach a later connection.
-    maxEnqueuedMessages: 0,
-  });
-  const isOpen = () => !closed && ws.readyState === ws.OPEN;
-  const send = (message: object): boolean => {
-    if (!isOpen()) return false;
-    ws.send(JSON.stringify(message));
+  const urlWith = (token: string): string => withResumeParams(appendQueryParam(url, 'proxyToken', token), resumeId);
+
+  const isOpenOn = ({ ws }: Connection): boolean => !closed && ws.readyState === ws.OPEN;
+  const sendOn = (connection: Connection, message: object): boolean => {
+    if (!isOpenOn(connection)) return false;
+    connection.ws.send(JSON.stringify(message));
     return true;
   };
-  const removals = createOwedRemovals(send);
 
-  const responder = createSignRequestResponder<Entry>({
-    accounts,
-    stopping: stops.signing,
-    isPage: true,
-    generation: () => generation,
-    isOpen,
-    send,
-    removalOwed: removals.has,
-    report: (report) => onSignIssue?.(report),
-    forward(portId, payload) {
-      const entry = [...accounts.values()].find((candidate) => candidate.portId === portId);
-      if (!entry) return;
-      const { instanceId } = entry;
-      // `isPage` leaves only admission proofs to hand on; anything else is refused, never left waiting.
-      if (payload.op !== 'join_proof_request') {
-        const id = isRecord(payload.data) ? payload.data.id : undefined;
-        const data = { id, error: 'This page cannot sign this kind of request', reason: 'unsupported_type' };
-        responder.acceptReply(portId, { instanceId, data, signRoute: payload.signRoute });
-        return;
-      }
-      const token = payload.joinProofToken as number;
-      void respondToJoinProof(
-        payload.data as string,
-        { accountName: entry.accountName, exchangeName: entry.exchangeName, instanceId },
-        entry.exchange,
-        () => accounts.get(entry.accountName) === entry,
-        (response) => responder.acceptJoinProof(portId, token, instanceId, response),
-      );
-    },
-  });
+  /** Dials at once, with `firstToken` if there is one, and with a token of its own whenever it redials. */
+  function connect(firstToken?: string): Connection {
+    const connection = {
+      ...{ token: firstToken ?? '', generation: 0, lastInboundAt: 0, served: false, sessionKnown: false },
+      ...{ pings: 0, pongs: 0 },
+    } as Connection;
+    let first = firstToken;
+    const dialUrl = (): Promise<string> => {
+      const token = first;
+      first = undefined;
+      return token === undefined ? nextUrl(connection) : Promise.resolve(urlWith(token));
+    };
+    connection.responder = createResponder(connection);
+    connection.ws = new ReconnectingWebSocket(dialUrl, undefined, {
+      minReconnectionDelay: 1000 + Math.random() * 2000,
+      maxReconnectionDelay: 10_000,
+      connectionTimeout: 10_000,
+      // Every open re-sends what the session needs, and a command must never reach a later connection.
+      maxEnqueuedMessages: 0,
+    });
+    connection.ws.onopen = () => opened(connection);
+    connection.ws.onclose = (event) => lost(connection, event.code);
+    connection.ws.onmessage = (event: MessageEvent) => received(connection, event.data);
+    return connection;
+  }
+
+  /** A signature goes back on the connection that asked, so each has its own responder. */
+  function createResponder(connection: Connection): Connection['responder'] {
+    const responder = createSignRequestResponder<Entry>({
+      accounts,
+      stopping: stops.signing,
+      isPage: true,
+      generation: () => connection.generation,
+      isOpen: () => isOpenOn(connection),
+      send: (message) => sendOn(connection, message),
+      removalOwed: (accountName) => removals.has(accountName),
+      report: (report) => onSignIssue?.(report),
+      forward(portId, payload) {
+        const entry = [...accounts.values()].find((candidate) => candidate.portId === portId);
+        if (!entry) return;
+        const { instanceId } = entry;
+        // `isPage` leaves only admission proofs to hand on; anything else is refused, never left waiting.
+        if (payload.op !== 'join_proof_request') {
+          const id = isRecord(payload.data) ? payload.data.id : undefined;
+          const data = { id, error: 'This page cannot sign this kind of request', reason: 'unsupported_type' };
+          responder.acceptReply(portId, { instanceId, data, signRoute: payload.signRoute });
+          return;
+        }
+        const token = payload.joinProofToken as number;
+        void respondToJoinProof(
+          payload.data as string,
+          { accountName: entry.accountName, exchangeName: entry.exchangeName, instanceId },
+          entry.exchange,
+          () => accounts.get(entry.accountName) === entry,
+          (response) => responder.acceptJoinProof(portId, token, instanceId, response),
+        );
+      },
+    });
+    return responder;
+  }
+
+  /** The connection in use. */
+  let main: Connection = connect();
+  const isOpen = () => isOpenOn(main);
+  const send = (message: object): boolean => sendOn(main, message);
+  const removals = createOwedRemovals(send);
 
   configureFrameClient({
     requestSnapshot(accountName) {
@@ -333,8 +402,11 @@ export function createCosignedClient({
 
   /** Nothing sent, signed or decoded on one connection carries over to another. */
   function connectionChanged(): void {
-    generation++;
-    responder.connectionChanged();
+    main.generation++;
+    main.responder.connectionChanged();
+    dropNext();
+    dropOld();
+    unanswered.clear();
     stops.connectionLost();
     // A closing client's frame state already belongs to the next one.
     if (closing) return;
@@ -343,9 +415,118 @@ export function createCosignedClient({
       entry.admissionRevision++;
       entry.attached = false;
       entry.baseline = false;
+      entry.moving = false;
       entry.exchange.store.invalidateOrdersReadProof();
       updateCurrent(entry);
     }
+    releaseHeld();
+  }
+
+  /** Sends what waited, or refuses it as not sent if the account lost its connection meanwhile. */
+  function releaseHeld(): void {
+    const waiting = held;
+    held = [];
+    for (const { entry, op, data } of waiting) forwardToServer(entry, op, data);
+  }
+
+  function dropNext(): void {
+    if (!next) return;
+    const { connection, timer } = next;
+    next = undefined;
+    clearTimeout(timer);
+    connection.ws.close();
+  }
+
+  function dropOld(): void {
+    if (!old) return;
+    const { connection, timer } = old;
+    old = undefined;
+    clearTimeout(timer);
+    connection.ws.close();
+  }
+
+  /** Opens the connection that will replace this one, once a token that ends later is to be had. */
+  function renewIfDue(): void {
+    // Without a session to resume, a second connection could not take the accounts over.
+    if (closing || next || old || !connected || !resumeId || !resumeProof || !renewal.due()) return;
+    const from = main;
+    const { generation } = from;
+    void renewal.ask(refusedToken).then((token) => {
+      if (!token || closing || next || old || !connected || main !== from || from.generation !== generation) return;
+      next = { connection: connect(token) };
+    });
+  }
+
+  function giveUpNext(): void {
+    dropNext();
+    renewal.failed();
+    releaseHeld();
+  }
+
+  /**
+   * Changes the connection at a moment when nothing can be lost: no call unanswered, no removed account
+   * still signing, and every command sent so far read, which the answer to one last ping shows.
+   */
+  function moveWhenQuiet(): void {
+    if (next?.openedAt === undefined || next.awaitedPong !== undefined || stops.size > 0) return;
+    const now = performance.now();
+    if (now - next.openedAt < NEW_SOCKET_PROOF_MS) return;
+    if ([...unanswered.values()].some((sentAt) => now - sentAt < CALL_ANSWER_MS)) return;
+    if (!ping()) return;
+    clearTimeout(next.timer);
+    next.awaitedPong = main.pings;
+    next.timer = setTimeout(giveUpNext, OLD_SOCKET_READ_MS);
+  }
+
+  /** The resume proof makes the server end the old connection and hand its accounts to this one. */
+  function move(): void {
+    if (!next) return;
+    if (stops.size > 0) {
+      clearTimeout(next.timer);
+      next.awaitedPong = undefined;
+      releaseHeld();
+      return;
+    }
+    const { connection, timer } = next;
+    next = undefined;
+    clearTimeout(timer);
+    old = { connection: main, timer: setTimeout(takeoverLate, TAKEOVER_MS) };
+    main = connection;
+    main.lastInboundAt = Date.now();
+    renewal.use(main.token);
+    for (const entry of accounts.values()) entry.moving = entry.attached;
+    startSession();
+  }
+
+  /** The old connection has done its part once every account is served by the new one. */
+  function finishMove(): void {
+    if (!old || !main.sessionKnown || [...accounts.values()].some(({ moving }) => moving)) return;
+    dropOld();
+    releaseHeld();
+  }
+
+  function takeoverLate(): void {
+    if (!main.sessionKnown) {
+      main.ws.reconnect();
+      return;
+    }
+    // Connected, but these accounts are still being read: they are not current until they arrive.
+    for (const entry of accounts.values()) {
+      if (!entry.moving) continue;
+      entry.moving = false;
+      entry.attached = false;
+      entry.baseline = false;
+      entry.exchange.store.invalidateOrdersReadProof();
+      updateCurrent(entry);
+    }
+    finishMove();
+  }
+
+  function ping(): boolean {
+    if (!send({ t: 'ping', d: { accounts: [...accounts.keys()] } })) return false;
+    main.pings++;
+    removals.pingSent();
+    return true;
   }
 
   /**
@@ -369,7 +550,7 @@ export function createCosignedClient({
     if (closed) return true;
     redialing = true;
     try {
-      ws.reconnect();
+      main.ws.reconnect();
     } finally {
       redialing = false;
     }
@@ -390,9 +571,11 @@ export function createCosignedClient({
       if (!noticeSleep() && isOpen()) {
         const now = Date.now();
         // A clock set back must not hide a silence.
-        lastInboundAt = Math.min(lastInboundAt, now);
-        if (now - lastInboundAt > PONG_TIMEOUT_MS) ws.reconnect();
-        else if (send({ t: 'ping', d: { accounts: [...accounts.keys()] } })) removals.pingSent();
+        main.lastInboundAt = Math.min(main.lastInboundAt, now);
+        if (now - main.lastInboundAt > PONG_TIMEOUT_MS) main.ws.reconnect();
+        else ping();
+        renewIfDue();
+        moveWhenQuiet();
       }
       if (!closed) scheduleTick();
     }, PING_INTERVAL_MS);
@@ -405,7 +588,10 @@ export function createCosignedClient({
   page?.addEventListener('visibilitychange', onVisibility);
   scheduleTick();
 
-  function ingestFrame(entry: Entry, data: ArrayBuffer, snapshot: boolean): void {
+  function ingestFrame(entry: Entry, data: ArrayBuffer, snapshot: boolean, connection: Connection): void {
+    const arrived = entry.moving && connection === main;
+    // What the old connection proved about orders does not hold on this one.
+    if (arrived) entry.exchange.store.invalidateOrdersReadProof();
     entry.publishing = true;
     try {
       const applied = ingestSourceFrame(entry.exchange, data, snapshot);
@@ -422,15 +608,16 @@ export function createCosignedClient({
     acceptFrameAccountSnapshot(entry.accountName, data);
     removals.readmitted(entry.accountName);
     entry.attached = true;
+    if (arrived) entry.moving = false;
     entry.resolve();
   }
 
-  function deliver(entry: Entry, payload: Record<string, unknown>): void {
+  function deliver(entry: Entry, payload: Record<string, unknown>, connection: Connection): void {
     const { exchange } = entry;
     const { op, data } = payload;
     if (op === 'frame' && data instanceof ArrayBuffer) {
       try {
-        ingestFrame(entry, data, payload.snapshot === true);
+        ingestFrame(entry, data, payload.snapshot === true, connection);
       } finally {
         updateCurrent(entry);
       }
@@ -439,6 +626,7 @@ export function createCosignedClient({
       exchange.store.invalidateOrdersReadProof();
       updateCurrent(entry);
     } else if (VALUE_EVENTS.has(op)) {
+      if (isRecord(data)) unanswered.delete(data.requestId);
       exchange.emitter.emit(op as string, data);
     } else if (op === 'engine-event') {
       const [event] = Array.isArray(data) ? data : [data];
@@ -450,25 +638,48 @@ export function createCosignedClient({
     }
   }
 
-  ws.onopen = () => {
-    const presentedProof = resumeProof;
+  function opened(connection: Connection): void {
+    if (connection === next?.connection) {
+      next.openedAt = performance.now();
+      next.timer = setTimeout(moveWhenQuiet, NEW_SOCKET_PROOF_MS);
+      return;
+    }
+    if (connection !== main) return;
     connectionChanged();
     connected = true;
-    served = false;
+    connection.served = false;
+    connection.sessionKnown = false;
+    connection.pings = 0;
+    connection.pongs = 0;
     problem = undefined;
     orders.warmUp();
-    lastInboundAt = Date.now();
-    // Always the first frame of a resumed session.
-    if (presentedProof) send({ t: 'resume', d: { resumeProof: presentedProof } });
-    removals.connectionOpened(resumeId !== null);
-    for (const entry of accounts.values()) sendInit(entry);
+    connection.lastInboundAt = Date.now();
+    startSession();
     scheduleTick();
     if (!closing) onConnection?.(true);
-  };
+  }
 
-  ws.onclose = (event) => {
+  /** The first frames of every connection in use. */
+  function startSession(): void {
+    // Always the first frame of a resumed session.
+    if (resumeProof) send({ t: 'resume', d: { resumeProof } });
+    removals.connectionOpened(resumeId !== null);
+    for (const entry of accounts.values()) sendInit(entry);
+  }
+
+  function lost(connection: Connection, code: number): void {
+    if (connection === next?.connection) {
+      if (code === TOKEN_REFUSED_CLOSE_CODE) refusedToken = connection.token;
+      giveUpNext();
+      return;
+    }
+    if (connection !== main) {
+      // Replaced: the server closes it, and it must not dial again.
+      connection.ws.close();
+      return;
+    }
     // A draining server released the session instead of parking it.
-    if (event.code === DRAINING_CLOSE_CODE) {
+    if (code === DRAINING_CLOSE_CODE) {
       resumeId = null;
       resumeProof = null;
     }
@@ -477,26 +688,38 @@ export function createCosignedClient({
     const dropped = connected;
     connected = false;
     if (dropped) connectionChanged();
-    const refused = event.code === TOKEN_REFUSED_CLOSE_CODE || (!dropped && isPastExpiry(dialedToken));
-    if (refused) refusedToken = dialedToken;
+    const refused = code === TOKEN_REFUSED_CLOSE_CODE || (!dropped && isPastExpiry(connection.token));
+    if (refused) refusedToken = connection.token;
     // A token that worked until now has only run out: the next attempt asks for a fresh one.
-    if (refused && !(dropped && served)) reportProblem('tokenRefused', TOKEN_REFUSED);
+    if (refused && !(dropped && connection.served)) reportProblem('tokenRefused', TOKEN_REFUSED);
     else if (!dropped) reportProblem('unavailable', UNREACHABLE);
     else if (!closing) onConnection?.(false);
-  };
+  }
 
-  ws.onmessage = (event: MessageEvent) => {
-    const raw: unknown = event.data;
+  function received(connection: Connection, raw: unknown): void {
     // What arrived before the sleep is delivered after it, and is old.
     if (closed || noticeSleep() || typeof raw !== 'string') return;
-    served = true;
+    // The first frame it is sent must be the resume proof, so nothing is answered before that.
+    if (connection === next?.connection) return;
+    const isMain = connection === main;
+    // One that was dropped, not replaced, has nothing more to say.
+    if (!isMain && connection !== old?.connection) return;
+    connection.served = true;
     // Every frame shows the socket is alive, echoes included.
-    lastInboundAt = Date.now();
-    if (answerEcho(raw, send)) return;
+    connection.lastInboundAt = Date.now();
+    // Here too, because a browser may run a hidden page's timers only once a minute.
+    if (isMain) {
+      renewIfDue();
+      moveWhenQuiet();
+    }
+    if (answerEcho(raw, (message) => sendOn(connection, message))) return;
     if (raw.startsWith(SESSION_FRAME_PREFIX)) {
       const session = readSessionFrame(raw);
+      if (!isMain) return;
       if (session?.resumeId) resumeId = session.resumeId;
       if (session) ({ resumeProof } = session);
+      connection.sessionKnown = true;
+      finishMove();
       return;
     }
     let frame: { t?: unknown; d?: unknown };
@@ -507,29 +730,45 @@ export function createCosignedClient({
     }
     const data = isRecord(frame.d) ? frame.d : undefined;
     if (isSignRequestFrame(raw)) {
-      responder.receive(raw, data);
+      connection.responder.receive(raw, data);
     } else if (raw.startsWith(PONG_FRAME_PREFIX)) {
+      if (!isMain) return;
       removals.pongReceived();
+      connection.pongs++;
+      if (next?.awaitedPong !== undefined && connection.pongs >= next.awaitedPong) move();
       if (!Array.isArray(data?.accounts)) return;
       const held = new Set<unknown>(data.accounts);
       for (const entry of accounts.values())
         if (!held.has(entry.accountName) && performance.now() - entry.initSentAt > REINIT_AFTER_MS) sendInit(entry);
     } else if (frame.t === 'msg' && data?.op === 'account:stopped') {
       stops.settle(data.instanceId, data.data);
+      moveWhenQuiet();
     } else if (frame.t === 'msg' && data) {
       const entry = accounts.get(data.accountName as string);
       if (!entry) return;
       // Until its removal is read, an unstamped frame may belong to the registration this one replaced.
       if (data.instanceId !== entry.instanceId && (data.instanceId !== undefined || removals.has(entry.accountName)))
         return;
-      for (const payload of processFrame(data, entry.accountName, entry.instanceId)) deliver(entry, payload);
+      // Frames count up on each connection, so one account follows one of them at a time.
+      if (data.op === 'frame' && (isMain ? entry.moving && data.snapshot !== true : !entry.moving)) return;
+      for (const payload of processFrame(data, entry.accountName, entry.instanceId))
+        deliver(entry, payload, connection);
+      finishMove();
+      // The answer to the last open call may be what it waited for.
+      moveWhenQuiet();
     }
-  };
+  }
 
   function forwardToServer(entry: Entry, op: string, data: unknown): void {
     const { accountName, instanceId, exchange } = entry;
     noticeSleep();
-    if (entry.attached && send({ t: 'msg', d: { op, data, instanceId, accountName } })) {
+    const known = accounts.get(accountName) === entry && entry.attached;
+    if (known && isOpen() && (entry.moving || next?.awaitedPong !== undefined)) {
+      held.push({ entry, op, data });
+      return;
+    }
+    if (known && send({ t: 'msg', d: { op, data, instanceId, accountName } })) {
+      if (ANSWERED_OPS.has(op) && isRecord(data)) unanswered.set(data.requestId, performance.now());
       entry.algoStarts.noteSent(op, data, exchange.store);
       return;
     }
@@ -603,6 +842,7 @@ export function createCosignedClient({
       exchange,
       attached: false,
       baseline: false,
+      moving: false,
       current: false,
       slept: false,
       onCurrent,
@@ -698,7 +938,9 @@ export function createCosignedClient({
         closed = true;
         clearTimeout(tickTimer);
         page?.removeEventListener('visibilitychange', onVisibility);
-        ws.close();
+        dropNext();
+        dropOld();
+        main.ws.close();
         orders.dispose();
       });
     },
