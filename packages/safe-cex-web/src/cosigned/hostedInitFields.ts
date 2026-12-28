@@ -40,6 +40,8 @@ export const INIT_FIELDS = [
   // The client stands its Auto SL maintainer down while the resident advertises it writes (TEAL-838), so the box
   // does not count it as a writer. Set by the controller for a DELEGATED registration; absent counts as a writer.
   'autoStopStandsDown',
+  // The trader's own rate on Lighter and AsterDEX (TEAL-758); null while unknown, absent for the standard fee.
+  'builderFeeBps',
 ] as const satisfies ReadonlyArray<
   | keyof ExchangeOptions
   | 'publicOnly'
@@ -48,12 +50,14 @@ export const INIT_FIELDS = [
   | 'activeTickerSymbols'
   | 'scxfSectionDeltas'
   | 'autoStopStandsDown'
+  | 'builderFeeBps'
 >;
 
 /** Apply the nested allowlist at both the delegated facade and hosted wire boundary. */
 export function projectHostedInitField(field: typeof INIT_FIELDS[number], value: unknown): unknown {
   if (field === 'scxfSectionDeltas') return Number.isInteger(value) && (value as number) >= 2 ? value : undefined;
   if (field === 'autoStopStandsDown') return value === true ? true : undefined;
+  if (field === 'builderFeeBps') return value === null || Number.isFinite(value) ? value : undefined;
   if (field !== 'tuning') return value;
   if (
     typeof value !== 'object' || value === null ||

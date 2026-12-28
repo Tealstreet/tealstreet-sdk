@@ -2071,6 +2071,49 @@ fn missing_position_feed_revokes_completeness() {
     }
 }
 
+/// TEAL-1296: a read sent before a live update opened a position can answer after it.
+#[test]
+fn a_list_older_than_a_live_position_neither_removes_it_nor_proves_anything() {
+    let mut h = Harness::new(true);
+    h.authenticate();
+    h.open();
+    h.ws(r#"{"s":"v1.position","f":{"i":"BTC_USDT_Perp","s":"2","ep":"100","n":"200","l":"20","el":"50","up":"0","mt":"CROSS","et":"1700000000100000000"}}"#);
+    h.reply("positions", r#"{"r":[]}"#, "");
+    assert_eq!(h.engine.store().positions().len(), 1);
+    assert!(!h.engine.store().positions_complete());
+    h.relist_positions(500.);
+    assert!(h.engine.store().positions_complete());
+}
+
+/// TEAL-1296: a re-read that falls due while a read is out runs once that read ends.
+#[test]
+fn a_position_reread_due_while_a_read_is_out_runs_after_it() {
+    for held in [r#"{"r":[]}"#, r#"{"message":"unavailable"}"#] {
+        let mut h = Harness::new(true);
+        h.authenticate();
+        h.open();
+        h.ws(r#"{"s":"v1.position","f":{"i":"BTC_USDT_Perp","s":"2","ep":"100","n":"200","l":"20","el":"50","up":"0","mt":"CROSS","et":"1700000000100000000"}}"#);
+        let first = h.take("positions");
+        let until = h.now + 500.;
+        let due: Vec<_> = h
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::SetTimer { timer, at_ms } if *at_ms <= until => Some(*timer),
+                _ => None,
+            })
+            .collect();
+        for timer in due {
+            h.timer(timer, until);
+        }
+        h.respond(first, held, "");
+        assert_eq!(h.engine.store().positions().len(), 1);
+        assert!(!h.engine.store().positions_complete());
+        h.reply("positions", r#"{"r":[]}"#, "");
+        assert!(h.engine.store().positions_complete());
+    }
+}
+
 /// TEAL-1258: nothing polls positions, so a failed read is asked again on a healthy stream too.
 #[test]
 fn a_failed_position_read_is_asked_again_without_a_gap() {

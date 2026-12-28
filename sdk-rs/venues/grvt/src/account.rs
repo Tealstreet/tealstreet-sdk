@@ -2339,7 +2339,9 @@ impl Grvt {
                     self.sync_balance_upnl(cx);
                 } else {
                     cx.store.set_positions(cx.store.positions().to_vec());
-                    self.relist_positions_in(cx, 500.);
+                    if !self.account.positions_pending {
+                        self.relist_positions_in(cx, 500.);
+                    }
                 }
             }
             Request::Orders {
@@ -2656,7 +2658,9 @@ impl Grvt {
                     self.refresh_positions(cx);
                 }
                 cx.store.set_positions(cx.store.positions().to_vec());
-                self.relist_positions_in(cx, RELIST_MS);
+                if !self.account.positions_pending {
+                    self.relist_positions_in(cx, RELIST_MS);
+                }
             }
             Request::Orders { .. } => {
                 self.account.orders_pending = false;
@@ -3033,6 +3037,8 @@ impl Grvt {
             self.refresh_orders(cx);
         } else if self.account.positions_timer == Some(timer) {
             self.account.positions_timer = None;
+            // A read still out may predate the update this one was asked for (TEAL-1296).
+            self.account.positions_again |= self.account.positions_pending;
             self.refresh_positions(cx);
         } else {
             return false;

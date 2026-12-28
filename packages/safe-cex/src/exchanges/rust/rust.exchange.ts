@@ -17,6 +17,7 @@ import type {
 import type { ExchangeErrorKind } from '../../commandOutcome';
 import type { JoinProofResponse } from '../../joinProof.types';
 import type { BybitEvidence } from '../../journal/bybit.evidence';
+import type { VenuePositionHistory } from '../../journal/venueRecords';
 import type { CancelTelemetry } from '../../telemetry';
 import type {
   AccountGreeks,
@@ -80,7 +81,7 @@ import {
   ExchangeError,
   nativeTransport,
 } from '@tealstreet/safe-cex-wasm/host';
-import { Frame, LOADED_FLAG, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
+import { Frame, LOADED_FLAG, TICKER_FIELDS, unknownCapabilityFields } from '@tealstreet/safe-cex-wasm/wire';
 import {
   classifiedError,
   engineEventClassified,
@@ -92,8 +93,6 @@ import {
 } from '../../commandOutcome';
 import { exchangeMetadata, getExchangeMetadata } from '../../exchangeMetadata';
 import { copyHistoryCompleteness, historyCompletenessOf, withHistoryCompleteness } from '../../historyCompleteness';
-import { mapBitunixPositionHistory } from '../../journal/bitunix.position-adapter';
-import { mapBlofinPositionHistory } from '../../journal/blofin.position-adapter';
 import {
   BYBIT_EVIDENCE_SPAN_MS,
   BYBIT_HISTORY_MS,
@@ -101,8 +100,7 @@ import {
   proveBybitLifecycles,
 } from '../../journal/bybit.evidence';
 import { aggregateBybitClosedLifecycles, aggregateBybitClosedPnl } from '../../journal/bybit.position-adapter';
-import { mapOkxPositionHistory } from '../../journal/okx.position-adapter';
-import { wooOrdersToPositionRecords } from '../../journal/woo.position-adapter';
+import { buildVenuePositionRecords } from '../../journal/venueRecords';
 import { SECONDARY_READ_KEYS_ENABLED } from '../../secondaryReadKeys';
 import { FrameApplyError, FrameStore } from '../../store/frameStore';
 import { WorkerFrameRecoveryScopes } from '../../store/workerFrameRecoveryScopes';
@@ -116,7 +114,6 @@ import { LogSeverity, OrderSide, OrderStatus, OrderType, PositionSide } from '..
 import { algoActionLabel } from '../../utils/algoActionLabel';
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { nativePositionSize } from '../../utils/nativePositionSize';
-import { multiply } from '../../utils/safe-math';
 import { subscribeTickIntervalMultipliers } from '../../utils/tickIntervalOverride';
 import { uuid } from '../../utils/uuid';
 import { virtualClock } from '../../utils/virtualClock';
@@ -140,6 +137,7 @@ import {
   workerCallClientOrderIds,
 } from '../base';
 import { BROKER_ID as BLOFIN_BROKER_ID } from '../blofin/blofin.types';
+import { builderFeeRateProtocol, isBuilderFeeBps } from '../builderFeeRate';
 import {
   HYROTRADER_PROD_URL,
   HYROTRADER_PROD_WS_URL,
@@ -196,7 +194,7 @@ import {
   rustPublicFeedIdentity,
   serveInProcessPublicData,
 } from './publicFeed';
-import { releaseRestartState, restartStateScope, restoreRestartState, saveRestartState } from './restartState';
+import { restartStateScope, restoreRestartState, saveRestartState } from './restartState';
 import { RUST_SOCKET_STALE_MS, RustSocketHandle } from './rustSockets';
 import { failedPrivateReadKind, startupDiagnosticTags } from './startupDiagnostics';
 
@@ -343,7 +341,18 @@ export type WasmEngineModule = {
 const frameFedSupported = (wasm: WasmEngineModule, venue: string): boolean =>
   wasm.WasmEngine.frameFedSupported?.(venue) === true;
 
-/** Preserve native constructor classification at the same boundary as command failures. */
+/** Preserve the classification of an error the engine threw, as command failures keep theirs. */
+const engineError = (error: unknown): unknown => {
+  const encoded = (error as { venueError?: unknown } | null)?.venueError;
+  if (typeof encoded !== 'string') return error;
+  try {
+    const detail = JSON.parse(encoded) as VenueErrorDetail;
+    if (detail && typeof detail.message === 'string') return new ExchangeError(detail.message, detail);
+  } catch {
+    /* Older or custom loaders retain their original error. */
+  }
+  return error;
+};
 type SignerSetup = LocalSignerSetup | DelegatedSignerSetup;
 const constructEngine = (
   Constructor: WasmEngineModule['WasmEngine'],
@@ -354,17 +363,7 @@ const constructEngine = (
   try {
     return setup ? setup.construct(Constructor, venue, options) : new Constructor(venue, options);
   } catch (error) {
-    const encoded = (error as { venueError?: unknown } | null)?.venueError;
-    let detail: VenueErrorDetail | undefined;
-    if (typeof encoded === 'string') {
-      try {
-        detail = JSON.parse(encoded) as VenueErrorDetail;
-      } catch {
-        /* Older or custom loaders retain their original error. */
-      }
-    }
-    if (detail && typeof detail.message === 'string') throw new ExchangeError(detail.message, detail);
-    throw error;
+    throw engineError(error);
   }
 };
 
@@ -558,6 +557,12 @@ const PRIVATE_HISTORY_READS: ReadonlySet<string> = new Set([
 
 /** The engine commands behind those reads, refused the same way after the caller's input is checked. */
 const PRIVATE_HISTORY_OPS: ReadonlySet<string> = new Set(['fetchFills', 'fetchOrderHistory', 'fetchIncome']);
+
+/** Said when a server's newer value leaves this build unable to read something. */
+const olderThanServer = (what: string): ExchangeError => {
+  const message = `${what} not read: this app is older than the server. Update the app to read them.`;
+  return new ExchangeError(message, { message, kind: 'unsupported', outcome: 'notSent' });
+};
 
 const notReadOnPublicData = (what: string): ExchangeError => {
   const message = `${what} was not read: this account is on public data`;
@@ -840,7 +845,10 @@ export class RustEngineExchange extends BaseExchange {
   private declaredTickers?: readonly string[] | 'all';
   /** Under `'all'`, the symbols that need a live price. */
   private visibleTickers: readonly string[] = [];
+  /** The trader's builder rate once a host names one; null while it does not know it. */
+  private declaredBuilderFeeBps?: number | null;
   private accountTickers: readonly string[] = [];
+  private receiptTickers: readonly string[] = [];
   private stopAccountTickers?: () => void;
   /** The held and working options last named to the shared public feed. */
   private sharedHeldOptions: readonly string[] = [];
@@ -864,7 +872,9 @@ export class RustEngineExchange extends BaseExchange {
       },
       hostedJoinProof: async (input) => {
         assertCurrent();
-        const result = await host.hostedJoinProof(input);
+        const result = await host.hostedJoinProof(input).catch((error: unknown) => {
+          throw engineError(error);
+        });
         assertCurrent();
         return result;
       },
@@ -1021,6 +1031,8 @@ export class RustEngineExchange extends BaseExchange {
   /** This page engine's account scope for restart state; undefined keeps none. */
   private restartScope?: string;
   private restartStateSaved?: string;
+  /** Why the last save failed, so one HTTP handoff or full storage is logged once. */
+  private restartSaveError?: string;
   private restartRestore?: RestartRestore & { at: number };
   private sourceBaseline = false;
   /** The page write engine's own baseline: it takes frames the UI rejected for display (TEAL-290). */
@@ -1096,6 +1108,17 @@ export class RustEngineExchange extends BaseExchange {
     return this.capabilityRecord;
   }
   private capabilityRecord?: EngineCapabilities;
+  /** The fields whose value only a newer server knows. */
+  private readonly unknownCapabilities = new Set<string>();
+
+  /** Why `method` can't be read, if the server describes it in a way this build does not know. */
+  private readTooNew(method: string): ExchangeError | undefined {
+    if (method === 'fetchHistoricalFills' && this.unknownCapabilities.has('fillHistoryTime'))
+      return olderThanServer('Past fills were');
+    if (method === 'fetchAccountGreeks' && this.unknownCapabilities.has('accountGreeks'))
+      return olderThanServer('Account greeks were');
+    return undefined;
+  }
 
   override get capabilities() {
     const answers = super.capabilities;
@@ -1180,9 +1203,22 @@ export class RustEngineExchange extends BaseExchange {
   // History axes the engine lacks take the branded base fallbacks, which
   // `exchange.capabilities` reports absent. A main-thread mirror adopts the
   // record from the worker's snapshot frame; the record never changes.
-  protected override adoptEngineCapabilities(capabilities: EngineCapabilities) {
+  protected override adoptEngineCapabilities(
+    capabilities: EngineCapabilities,
+    unknown: ReadonlyArray<{ field: string; value: number }> = [],
+  ) {
     if (this.capabilityRecord) return;
     this.capabilityRecord = capabilities;
+    // A frame numbers what it could not read; a JSON record only names the field.
+    const numbers = new Map(unknown.map(({ field, value }) => [field, value]));
+    for (const field of new Set([...numbers.keys(), ...unknownCapabilityFields(capabilities)])) {
+      this.unknownCapabilities.add(field);
+      const number = numbers.has(field) ? ` (${numbers.get(field)})` : '';
+      this.log(
+        `The server's ${field}${number} is newer than this app, which can't use it`,
+        LogSeverity.Warning,
+      );
+    }
     if (!capabilities.fillHistory)
       this.fetchHistoricalFills = markBaseCapabilityFallback('fetchHistoricalFills', async () => []);
     if (!capabilities.orderHistory)
@@ -1466,29 +1502,31 @@ export class RustEngineExchange extends BaseExchange {
       case 'bybitLifecycles':
         return this.bybitJournal(opts, true);
       case 'okx':
-        return this.okxJournal(opts);
       case 'blofin':
-        return this.blofinJournal(opts);
-      case 'wooOrders':
-        return this.wooJournal(opts);
       case 'bitunix':
-        return this.bitunixJournal(opts);
+        if (this.isPublicDataOnly) return [];
+        return this.venueJournal(capabilities.positionHistory, opts);
+      case 'wooOrders':
+        return this.venueJournal(capabilities.positionHistory, opts);
       case 'unsupported':
+      // A newer server's JSON record can carry a reader this build does not know.
+      default:
         return this.defaultHistoricalPositions(opts);
     }
   };
 
-  private wooJournal = async (opts: Parameters<BaseExchange['fetchHistoricalPositions']>[0]) => {
-    const to = opts.to ?? this.utcNow();
-    const from = opts.from ?? to - 30 * 24 * 60 * 60 * 1000;
-    const orders = await this.fetchHistoricalOrders({ from, to });
-    const records = wooOrdersToPositionRecords(orders, {
-      account: opts.account,
-      from,
-      resolveSettleCurrency: (symbol) => this.store.marketsBySymbol[symbol]?.quote || 'USDT',
-    });
-    return copyHistoryCompleteness(orders, records);
-  };
+  private venueJournal = (
+    history: VenuePositionHistory,
+    opts: Parameters<BaseExchange['fetchHistoricalPositions']>[0],
+  ) =>
+    buildVenuePositionRecords(
+      history,
+      {
+        fetchClosedPositions: (range) => this.fetchClosedPositionRows(range, false),
+        fetchHistoricalOrders: (range) => this.fetchHistoricalOrders(range),
+      },
+      { account: opts.account, from: opts.from, to: opts.to, markets: this.store, now: () => this.utcNow() },
+    );
 
   get isPublicDataOnly(): boolean {
     return (
@@ -1573,14 +1611,50 @@ export class RustEngineExchange extends BaseExchange {
     return true;
   };
 
+  /**
+   * Reports every delivery of these tickers, equal prices included, to
+   * `store.subscribeTickerReceipts`, and keeps them streaming whatever else is named.
+   * An account on a shared public feed, or a hosted one, has no receipts yet: the engine says so
+   * with an `engine-event` of code `ticker_receipts.unsupported`. No receipt means no price.
+   */
+  setTickerReceipts = (symbols: readonly string[]) => {
+    const next = [...new Set(symbols.filter((symbol) => typeof symbol === 'string' && symbol.trim()))].sort();
+    if (this.isWorkerMirror) this.emitter.emit('ui:state', { tickerReceipts: next });
+    if (sameSymbols(this.receiptTickers, next)) return;
+    this.receiptTickers = next;
+    this.subscriptionCommand({ op: 'setTickerReceipts', symbols: next });
+    if (this.getActiveTickerSymbols().length) this.updateTickerSymbols();
+    this.sendTickerInterest();
+  };
+
+  /** What `setTickerReceipts` last named. */
+  getTickerReceipts = (): readonly string[] => this.receiptTickers;
+
   /** What `setTickerInterest` last named; undefined while every ticker streams by default. */
   getTickerInterest = (): readonly string[] | 'all' | undefined => this.declaredTickers;
+
+  /**
+   * The rate this trader pays Tealstreet, for orders not yet being signed; `null` while the
+   * host does not know it, and those orders carry no fee (TEAL-758). Never called, the venue's
+   * standard fee applies. Lighter and AsterDEX only: other venues ignore it.
+   */
+  setBuilderFeeBps = (bps: number | null) => {
+    if (builderFeeRateProtocol(this.name) === undefined) return;
+    if (bps !== null && !isBuilderFeeBps(bps)) throw new Error(`${this.name} builder rate is out of range`);
+    // As the engine: a failed read never clears a rate already known.
+    const next = bps ?? this.declaredBuilderFeeBps ?? null;
+    // Sent every time: a worker that attached since the last call has not heard it.
+    if (this.isWorkerMirror) this.emitter.emit('ui:state', { builderFeeBps: next });
+    if (next === this.declaredBuilderFeeBps) return;
+    this.declaredBuilderFeeBps = next;
+    this.subscriptionCommand({ op: 'setBuilderFee', bps: next });
+  };
 
   private sendTickerInterest() {
     if (this.declaredTickers === undefined || this.helperCapabilities.tickerInterest !== true) return;
     const all = this.declaredTickers === 'all';
     const named = this.declaredTickers === 'all' ? this.visibleTickers : this.declaredTickers;
-    const symbols = [...new Set([...named, ...this.accountTickers])];
+    const symbols = [...new Set([...named, ...this.accountTickers, ...this.receiptTickers])];
     this.subscriptionCommand({ op: 'setTickerInterest', symbols, ...(all && { all }) });
   }
 
@@ -1609,6 +1683,10 @@ export class RustEngineExchange extends BaseExchange {
   private activeTickers(): string[] {
     const symbols = new Set(this.getActiveTickerSymbols());
     for (const window of this.optionViews.values()) for (const symbol of window) symbols.add(symbol);
+    // A set naming only options still means every other ticker, so a receipt must not narrow it.
+    const markets = this.store.marketsBySymbol;
+    if ([...symbols].some((symbol) => !markets[symbol]?.option))
+      for (const symbol of this.receiptTickers) symbols.add(symbol);
     return [...symbols];
   }
 
@@ -2440,6 +2518,7 @@ export class RustEngineExchange extends BaseExchange {
         hyperliquidBuilder,
         hyperliquidFastBook: options.hyperliquidFastBook === true,
         builderFeeExempt: options.builderFeeExempt === true,
+        builderFeeBps: this.declaredBuilderFeeBps,
         enableSpotMarkets: Boolean(enableSpotMarkets),
         enableInverseMarkets: Boolean(options.enableInverseMarkets && !options.externalPublicData),
         enableOptionMarkets: Boolean(options.enableOptionMarkets),
@@ -2982,6 +3061,9 @@ export class RustEngineExchange extends BaseExchange {
         // The explicit flag, not isPublicDataOnly: a keyed account's mirror holds no key and derives public.
         if (this.routesToWorker && this.options.publicDataOnly === true && PRIVATE_HISTORY_READS.has(method))
           return Promise.reject(notReadOnPublicData(method));
+        // Not fills: a server that runs the read converts their window by its own rule.
+        const tooNew = method === 'fetchAccountGreeks' ? this.readTooNew(method) : undefined;
+        if (tooNew) return Promise.reject(tooNew);
         if (
           method === 'fetchOHLCV' &&
           this.routesToWorker &&
@@ -3159,6 +3241,7 @@ export class RustEngineExchange extends BaseExchange {
     if (this.isDisposed || !this.host) throw new Error('Exchange disposed during startup');
     this.updateTickerSymbols();
     this.sendTickerInterest();
+    if (this.receiptTickers.length) this.subscriptionCommand({ op: 'setTickerReceipts', symbols: this.receiptTickers });
     if (this.engineFailure) throw this.engineFailure;
     // Books, candles and fills go out at the venue's book cadence, the rest
     // at the store's, matching what the TS worker posts today.
@@ -3859,9 +3942,13 @@ export class RustEngineExchange extends BaseExchange {
         this.receiveEngineFailure(error);
         throw error;
       }
-      return (await (Object.keys(options).length
-        ? this.host.command(command, options)
-        : this.host.command(command))) as T;
+      const linked = RESTART_STATE_OPS.has(command.op);
+      // Another tab may have placed the bracket this command is about.
+      if (linked) this.saveRestartState();
+      const sent = Object.keys(options).length ? this.host.command(command, options) : this.host.command(command);
+      // A leg being moved is pending from here, so no other tab takes its cancelled order for a closed leg.
+      if (linked) this.saveRestartState();
+      return (await sent) as T;
     } catch (error) {
       if (command.op === 'cancelOrders' || command.op === 'cancelOrdersWithSymbols') this.noteBracketLinks(error);
       // The web's placement failure names the order; a second raw report would only repeat it.
@@ -3901,30 +3988,35 @@ export class RustEngineExchange extends BaseExchange {
     const restore = this.restartRestore;
     if (!restore || !(error instanceof Error) || !Object.isExtensible(error)) return;
     const { at, ...facts } = restore;
-    let held: number | undefined;
+    let links: { held?: number; droppedOpen?: number } | undefined;
     try {
-      held = this.host?.restartLinks?.()?.held;
+      links = this.host?.restartLinks?.();
     } catch {
       /* A dead engine still reports its restore. */
     }
     const bracketLinks: BracketLinkFacts = {
       ...facts,
-      ...(held !== undefined ? { held } : {}),
+      ...(links?.held !== undefined ? { held: links.held } : {}),
+      ...(links?.droppedOpen !== undefined ? { droppedOpen: links.droppedOpen } : {}),
       engineAgeSeconds: Math.round((this.engineNow() - at) / 1000),
     };
     Object.assign(error, { bracketLinks });
   }
 
-  /** Keep this page engine's restart state for the next engine on this account. */
+  /** Share this page engine's restart state with the account's other and later engines. */
   private saveRestartState() {
     const host = this.host;
     const scope = this.restartScope;
     if (!host || !scope) return;
     try {
       this.restartStateSaved = saveRestartState(host, scope, this.restartStateSaved);
+      this.restartSaveError = undefined;
     } catch (error) {
       // A restarted engine then names this account's bracket legs instead of cancelling them.
       this.restartStateSaved = undefined;
+      const reason = String(error);
+      if (reason === this.restartSaveError) return;
+      this.restartSaveError = reason;
       diagnosticConsole.warn(`${this.name} bracket links not saved for a restart`, error);
     }
   }
@@ -4764,6 +4856,8 @@ export class RustEngineExchange extends BaseExchange {
 
   fetchAccountGreeks = (): Promise<AccountGreeks[]> => {
     this.assertOptionQueries();
+    const tooNew = this.readTooNew('fetchAccountGreeks');
+    if (tooNew) return Promise.reject(tooNew);
     return this.command({ op: 'fetchAccountGreeks' });
   };
 
@@ -4949,6 +5043,8 @@ export class RustEngineExchange extends BaseExchange {
   fetchHistoricalFills = async (opts: ExecutionsOptions) => {
     const ready = this.capabilitiesFor('fetchHistoricalFills');
     const capabilities = ready instanceof Promise ? await ready : ready;
+    const tooNew = this.readTooNew('fetchHistoricalFills');
+    if (tooNew) throw tooNew;
     const nonnegative = capabilities.fillHistoryTime === 'nonnegativeSecondsOrMilliseconds';
     if (
       capabilities.finiteHistoryBounds &&
@@ -5304,65 +5400,6 @@ export class RustEngineExchange extends BaseExchange {
     return unsettled;
   };
 
-  private okxJournal = async (opts: { account: string; from?: number; to?: number }) => {
-    if (this.isPublicDataOnly) return [];
-    const rows = await this.fetchClosedPositionRows({ from: opts.from, to: opts.to }, false);
-    const records = [];
-    let unresolvedMarket = false;
-    for (const row of rows) {
-      const market = this.store.marketsById[String(row.instId ?? '')];
-      if (!market) {
-        unresolvedMarket = true;
-        continue;
-      }
-      // As TS: inverse rows need a reference price the adapter lacks, so they are skipped.
-      if (market.isInverse) continue;
-      const record = mapOkxPositionHistory(row, {
-        account: opts.account,
-        toBase: (contracts: number, instId: string) =>
-          this.okxContractsToBase(contracts, this.store.marketsById[instId] ?? market),
-        resolveSymbol: (instId: string) => this.store.marketsById[instId]?.symbol,
-        resolveSettleCurrency: (instId: string) => this.store.marketsById[instId]?.quote,
-      });
-      if (record) records.push(record);
-    }
-    if (unresolvedMarket) withHistoryCompleteness(records, { incomplete: true, reason: 'coverageGap' });
-    return copyHistoryCompleteness(rows, records);
-  };
-
-  private blofinJournal = async (opts: { account: string; from?: number; to?: number }) => {
-    if (this.isPublicDataOnly) return [];
-    const rows = await this.fetchClosedPositionRows({ from: opts.from, to: opts.to }, false);
-    const records = [];
-    for (const row of rows) {
-      const record = mapBlofinPositionHistory(row, {
-        account: opts.account,
-        resolveSymbol: (instId: string) => this.store.marketsById[instId]?.symbol,
-        resolveSettleCurrency: (instId: string) => this.store.marketsById[instId]?.quote,
-      });
-      if (record) records.push(record);
-    }
-    return copyHistoryCompleteness(rows, records);
-  };
-
-  /**
-   * The reported closed axis TS `BitunixExchange.fetchHistoricalPositions` reads (fills fold to nothing).
-   * Unlike TS, which returned [] or partial rows, a failed read throws under the journal rule above.
-   */
-  private bitunixJournal = async (opts: { account: string; from?: number; to?: number }) => {
-    if (this.isPublicDataOnly) return [];
-    const rows = await this.fetchClosedPositionRows({ from: opts.from, to: opts.to }, false);
-    const records = [];
-    for (const row of rows) {
-      const record = mapBitunixPositionHistory(row, {
-        account: opts.account,
-        resolveSettleCurrency: (symbol: string) => this.store.marketsBySymbol[symbol]?.quote || 'USDT',
-      });
-      if (record) records.push(record);
-    }
-    return copyHistoryCompleteness(rows, records);
-  };
-
   /** Reported rows only, newest close first; failures propagate so refreshes keep their last result. */
   private fetchReportedClosedPnl = async (opts: HistoricalTradeOptions): Promise<ClosedPnlEntry[]> => {
     if (this.routesToWorker) {
@@ -5381,20 +5418,6 @@ export class RustEngineExchange extends BaseExchange {
       to: opts.to,
       account: opts.accountName || '',
     });
-  };
-
-  /**
-   * OKX `contractsToBase`. Engine markets carry no `ctValCcy`; an OKX inverse swap's
-   * contract value is always quote-denominated, which is the case TS converts by price.
-   */
-  private okxContractsToBase = (contractsNative: number, market: Market, referencePrice?: number) => {
-    const contractSize = market.contractSize || 1;
-    if (!market.isInverse) return multiply(contractsNative, contractSize);
-    const ticker = this.store.tickersById[market.id] ?? this.store.tickersBySymbol[market.symbol];
-    const price = [referencePrice, ticker?.mark, ticker?.last].find(
-      (value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0,
-    );
-    return price ? (contractsNative * contractSize) / price : 0;
   };
 
   fetchPublicTrades = (symbol: string, limit?: number) =>
@@ -5554,7 +5577,6 @@ export class RustEngineExchange extends BaseExchange {
     this.flushTimers = [];
     this.saveRestartState();
     const host = this.host;
-    if (host && this.restartScope) releaseRestartState(host, this.restartScope);
     this.host = undefined;
     // Running chases cancel their resting orders first (bounded by the engine).
     if (host?.algosRunning) {

@@ -61,6 +61,7 @@ fn rejected() -> WriteAnswer {
                 kind: Some("rejected".into()),
                 code: None,
                 venue_code: Some("110092".into()),
+                ..FailureFields::default()
             },
             "TriggerPrice too far from mark price",
         ),

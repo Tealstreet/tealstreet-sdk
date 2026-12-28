@@ -206,6 +206,8 @@ pub struct Applied {
 /// account cover, and each symbol's newer one. A full table each frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReadCovers {
+    /// Send times of real order reads, not a frame's own stamp.
+    pub from_reads: bool,
     pub account: Option<f64>,
     pub symbols: Vec<(String, f64)>,
 }
@@ -415,7 +417,11 @@ fn orders_read(frame: &Frame<'_>, section: &Section<'_>) -> Option<ReadCovers> {
             return None;
         }
     }
-    (cursor.at == section.payload.len()).then_some(ReadCovers { account, symbols })
+    (cursor.at == section.payload.len()).then_some(ReadCovers {
+        from_reads: true,
+        account,
+        symbols,
+    })
 }
 
 /// `POSITIONS_COMPLETE_EXCEPT` (`Store::write`): what the STATUS before it calls incomplete.
@@ -1548,6 +1554,7 @@ pub(crate) mod tests {
         assert_eq!(
             applied.orders_read,
             Some(ReadCovers {
+                from_reads: true,
                 account: Some(7.),
                 symbols: vec![]
             })

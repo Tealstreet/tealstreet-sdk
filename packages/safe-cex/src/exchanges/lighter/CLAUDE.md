@@ -691,7 +691,8 @@ This section supersedes older notes that reference direct `transactionClient` us
   - `attrFp5 = poseidon2HashFp5(l2AttributesPreimage)`
   - `aggregatedPreimage = baseFp5 + attrFp5`
   - `sig = schnorrSign(aggregatedPreimage, privateKey)`
-- Current default runtime attribution is maker-free and taker-priced:
+- A trader's own rate (`setBuilderFeeBps`, TEAL-758) replaces the taker fee only; makers stay at 0. An unknown or zero rate signs no attributes and skips the tier and approval checks.
+- The standard attribution, when no rate is named, is maker-free and taker-priced:
   - `IntegratorMakerFee = 0` (`0 bps`)
   - `IntegratorTakerFee = 250` (`2.5 bps`)
 - Starting with Lighter's September 2026 partner-attribution rule, non-zero
@@ -710,7 +711,7 @@ This section supersedes older notes that reference direct `transactionClient` us
 - Existing/legacy saved Lighter accounts may predate Tealstreet's builder-fee approval flow. Do not assume an account is approved just because it can trade or has an API key.
 - Lighter rejects attributed create-order transactions with `21149 integrator is not approved` when `L2TxAttributes` are present but the account has no valid approval for the configured integrator/fee caps.
 - Lighter rejects Standard accounts for integrator approval with the same Plus/Premium account-tier policy. Approval helpers use authenticated `/api/v1/accountLimits` when the API private key is available, skip the check when it is not, and normalize `21520` responses from submission.
-- Approval checks must validate expiry and each fee cap against the runtime maker/taker fee requirements, not merely that any non-zero approval exists. Existing approvals capped at `300` still cover the current `0` maker / `250` taker split.
+- Approval checks must validate expiry and each fee cap against the runtime maker/taker fee requirements, not merely that any non-zero approval exists. Existing approvals capped at `300` still cover the standard `0` maker / `250` taker split; a trader's own rate is compared with the same cap.
 
 ### Account-form approval wiring
 

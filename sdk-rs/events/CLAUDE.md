@@ -60,7 +60,7 @@ implementations, so nothing restates these types by hand.
 - **`sum_upnl` is the one summing rule** for rows and accounts: one currency,
   or the USD stablecoin class reported as `USD`; anything else is null.
 - **The event link's frames are here too** (§7, §8): `BoxFrame` (`hello`,
-  `events`, `state`, `gap`, `epoch`) and `HubFrame` (`ack`, `interest`, `slow`; any other
+  `events`, `state`, `gap`, `epoch`) and `HubFrame` (`ack`, `interest`, `slow`, `replay`; any other
   type parses as `Unknown`, which the box ignores). Box and hub only, so no
   TypeScript; `tests/link.rs` pins every spelling. `interest` names its owner,
   an account digest or `*`, one state kind, `cadenceMs`, `t1` and `leaseMs` (0

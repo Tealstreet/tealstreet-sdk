@@ -257,7 +257,7 @@ struct PositionRow<'a> {
 }
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct OrderRow<'a> {
+pub(super) struct OrderRow<'a> {
     #[serde(borrow)]
     symbol: Str<'a>,
     #[serde(deserialize_with = "id")]
@@ -265,7 +265,7 @@ struct OrderRow<'a> {
     #[serde(deserialize_with = "id", rename = "orderId")]
     order_id_camel: String,
     #[serde(deserialize_with = "id", alias = "algoOrderId")]
-    algo_order_id: String,
+    pub(super) algo_order_id: String,
     #[serde(deserialize_with = "id", alias = "rootAlgoOrderId")]
     root_algo_order_id: String,
     #[serde(deserialize_with = "id")]
@@ -273,7 +273,7 @@ struct OrderRow<'a> {
     #[serde(borrow)]
     status: Str<'a>,
     #[serde(borrow, rename = "algoStatus")]
-    algo_status: Str<'a>,
+    pub(super) algo_status: Str<'a>,
     #[serde(borrow)]
     side: Str<'a>,
     #[serde(borrow, rename = "type")]
@@ -281,7 +281,11 @@ struct OrderRow<'a> {
     #[serde(borrow, alias = "orderType")]
     order_type: Str<'a>,
     #[serde(borrow, rename = "algoType")]
-    algo_type: Str<'a>,
+    pub(super) algo_type: Str<'a>,
+    #[serde(rename = "isTriggered")]
+    pub(super) is_triggered: Option<bool>,
+    #[serde(rename = "isActivated")]
+    is_activated: Option<bool>,
     #[serde(deserialize_with = "optional_number")]
     quantity: Option<f64>,
     #[serde(deserialize_with = "optional_number", alias = "orderQuantity")]
@@ -289,19 +293,19 @@ struct OrderRow<'a> {
     #[serde(deserialize_with = "optional_number")]
     executed: Option<f64>,
     #[serde(deserialize_with = "optional_number", rename = "totalExecutedQuantity")]
-    total_executed: Option<f64>,
+    pub(super) total_executed: Option<f64>,
     #[serde(deserialize_with = "optional_number")]
     price: Option<f64>,
     #[serde(deserialize_with = "optional_number", alias = "orderPrice")]
     order_price: Option<f64>,
     #[serde(deserialize_with = "optional_number", rename = "triggerPrice")]
-    trigger_price: Option<f64>,
+    pub(super) trigger_price: Option<f64>,
     #[serde(deserialize_with = "optional_number", rename = "extremePrice")]
     extreme_price: Option<f64>,
     #[serde(deserialize_with = "optional_number", rename = "callbackValue")]
     callback_value: Option<f64>,
     #[serde(borrow, rename = "triggerPriceType")]
-    trigger_price_type: Str<'a>,
+    pub(super) trigger_price_type: Str<'a>,
     #[serde(alias = "reduceOnly")]
     reduce_only: Option<bool>,
     /// `None` when the row omits the field; a plain order reports null or 0.
@@ -316,7 +320,13 @@ struct OrderRow<'a> {
     #[serde(deserialize_with = "id", alias = "tradeId")]
     trade_id: String,
     #[serde(borrow, rename = "childOrders")]
-    children: Option<Vec<OrderRow<'a>>>,
+    pub(super) children: Option<Vec<OrderRow<'a>>>,
+}
+impl OrderRow<'_> {
+    /// The leg a whole-position algo lists but doesn't have: an ID and no trigger price.
+    pub(super) fn inactive(&self) -> bool {
+        self.is_activated == Some(false) && self.trigger_price.is_none_or(|p| p <= 0.0)
+    }
 }
 #[derive(Deserialize, Default)]
 struct Page {
@@ -371,7 +381,7 @@ fn side(s: &str) -> Option<OrderSide> {
         _ => None,
     }
 }
-fn terminal(s: &str) -> Option<OrderStatus> {
+pub(super) fn terminal(s: &str) -> Option<OrderStatus> {
     match s {
         "FILLED" => Some(OrderStatus::Closed),
         "CANCELLED" | "CANCELED" | "REJECTED" | "EXPIRED" => Some(OrderStatus::Canceled),
@@ -1146,7 +1156,7 @@ impl Woo {
                             leaf.algo_type.as_ref(),
                             "STOP" | "STOP_LOSS" | "TAKE_PROFIT" | "TRAILING_STOP"
                         );
-                    if !relevant {
+                    if !relevant || *algo && leaf.inactive() {
                         continue;
                     }
                     if *algo
@@ -1812,6 +1822,9 @@ impl Woo {
         algo: bool,
         parent: Option<&OrderRow<'_>>,
     ) {
+        if algo && r.inactive() {
+            return;
+        }
         let status = leaf_status(r, algo, parent);
         let mapped = self.account_map_order(cx, r, algo, parent);
         if let Some(order) = &mapped
