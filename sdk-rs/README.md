@@ -45,6 +45,28 @@ Position population proof and the venue rejection audit are documented in
 [`POSITION_COMPLETENESS.md`](POSITION_COMPLETENESS.md). Consumers must require
 `loaded.positionsComplete` before interpreting an empty table as flat.
 
+`positionsCompleteExcept`, beside `loaded` (section 39 `POSITIONS_COMPLETE_EXCEPT`, sent after
+STATUS), names the only symbols a list that is otherwise whole can't show: positions on markets
+the SDK doesn't list, by the symbol or id they would be listed under (TEAL-1258).
+`positionsComplete` stays unset beside it, so a reader that knows only that flag proves nothing,
+as before.
+
+- A listed symbol with no row is flat when the list is current (`positionsStale` clear) and either
+  `positionsComplete` is set, or the names are present and neither its symbol nor its market id is
+  among them (`Store::positions_complete_for`). A named symbol, and any symbol the SDK doesn't
+  list, proves nothing.
+- Absent beside an unset `positionsComplete` means nothing is proven: a row nobody could read well
+  enough to name, a row of a listed market that couldn't be read, a read that didn't hold, more
+  than 64 names, or an older source.
+- A venue passes what it couldn't show to `reconcile_positions_except`: the symbol or id the store
+  would list the market under, only where its own market lookup found nothing, and `""` for any
+  other row it couldn't map (`RowAdmission::reject_in` keeps both). It answers `readPositions` after
+  such a list with `FreshPositions::unmapped`; `failed` would take the names away again.
+- A market listed later ends the exception until the next list, since its row can be shown now. A
+  list whose read was sent before the listing can't name anything either: the store refuses the
+  names, so its list is plainly incomplete. OKX and GRVT then list again themselves
+  (`Store::positions_outlisted`); the others poll.
+
 `loaded.ordersStale` (STATUS loaded bit 6) means a socket that carries account
 orders closed or reopened, and the account has not been listed whole since.
 `loaded.orders` stays true and the last rows stay visible, so reads and cancels

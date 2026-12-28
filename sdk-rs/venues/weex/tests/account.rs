@@ -1922,3 +1922,22 @@ fn an_account_with_120_orders_keeps_them_all_and_can_still_cancel_all() {
     page.apply_frame(NOW + 60_000.0, &frame, false).unwrap();
     assert_eq!(page.store().orders().len(), 120);
 }
+
+/// TEAL-1258: the list says which symbol it misses, and that nothing else is missing.
+#[test]
+fn an_unreadable_position_row_is_named_only_on_an_unlisted_market() {
+    let row = POSITIONS.trim_matches(['[', ']']);
+    let broken = row.replace(r#""size":"0.02""#, r#""size":{}"#);
+    let gone = broken.replace("BTCUSDT", "GONEUSDT");
+    for (rows, missing) in [
+        (format!("[{row},{gone}]"), "GONEUSDT"),
+        (format!("[{gone},{broken}]"), ""),
+        (format!(r#"[{gone},{{"side":"LONG","size":"7"}}]"#), ""),
+    ] {
+        let (mut e, actions) = started(false);
+        response(&mut e, request(&actions, "allPosition"), 200, &rows);
+        complete_except_positions(&mut e, &actions);
+        assert!(e.store().loaded().positions && !e.store().positions_complete());
+        assert_eq!(e.store().positions_complete_except().join(","), missing);
+    }
+}

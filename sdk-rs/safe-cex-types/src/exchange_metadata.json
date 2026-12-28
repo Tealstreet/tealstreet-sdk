@@ -621,7 +621,7 @@
       "exchangeName": "hyrotrader",
       "supportsOptionsToggle": false,
       "supportsInverseToggle": false,
-      "latencyDomain": "sim-tealstreet.hyro.site",
+      "latencyDomain": "sim-bybit.hyro.trade",
       "features": {
         "kline": true,
         "orderbook": true,

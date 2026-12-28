@@ -78,8 +78,9 @@ pub enum OrderStopScope {
 
 /// Which quantity an entry's attached stop-loss/take-profit covers once the entry fills.
 /// `position` asks for one whole-position stop the fill replaces; `order` covers only
-/// the filled order. Only Bybit linear/inverse acts on it (TEAL-644); every other venue
-/// ignores it.
+/// the filled order. Bybit linear/inverse acts on it (TEAL-644). On a standalone Hyperliquid
+/// stop, `order` keeps the size as sent, where a reduce-only stop at least as large as the
+/// position otherwise covers the whole position. Every other venue ignores it.
 /// @ts-union
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 pub enum AttachedStopScope {
