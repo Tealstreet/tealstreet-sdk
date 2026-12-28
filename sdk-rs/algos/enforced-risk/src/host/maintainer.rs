@@ -851,7 +851,7 @@ impl MaintainerState {
             view.orders_stale,
             view.positions_loaded,
             view.positions_stale,
-        ) && (view.positions_cover)("");
+        ) && (view.positions_cover)(symbol);
         if !current
             || !(since(view.positions_requested_at) || view.positions_undated > over.undated)
         {
@@ -865,9 +865,12 @@ impl MaintainerState {
         if !all && !covered {
             return false;
         }
-        let shown = view.orders.iter().filter(|o| all || o.symbol == symbol);
+        // the whole account only by a list that misses nothing: no other covers "", which is no market. One that
+        // names what it misses counts for this symbol alone (TEAL-1258)
+        let whole = all && (view.positions_cover)("");
+        let shown = view.orders.iter().filter(|o| whole || o.symbol == symbol);
         over.found.extend(shown.map(|o| o.id.clone()));
-        if all {
+        if whole {
             over.read_all = true;
             over.asked.clear();
         } else {

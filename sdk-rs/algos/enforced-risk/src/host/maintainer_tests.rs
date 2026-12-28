@@ -305,6 +305,62 @@ fn after_a_takeover_a_whole_account_read_needs_no_read_of_its_own() {
     assert_eq!(world.cancelled(), vec!["far".to_owned()]);
 }
 
+// TEAL-1258: a list that names what it misses speaks only for the markets it covers
+#[test]
+fn after_a_takeover_only_a_newer_list_that_covers_the_market_counts() {
+    const ETH: &str = "ETHUSDT";
+    let mut world = World::new();
+    let owned = json!({ "btcf": 1, "ethf": 1 });
+    world
+        .state
+        .set_stored_owned(&json!({ "ids": { ACCOUNT: owned }, "fresh": true }));
+    world.maintainer.take_over(world.now, 0);
+    world.advance(1.0);
+    world.orders_read_at = Some(world.now);
+    world.positions_missed = vec![ETH.into()];
+    let shown = |world: &mut World, symbol: &str, tag: &str| {
+        let mut position = long(0.002);
+        position.position.symbol = symbol.into();
+        world.positions = vec![position];
+        let of_symbol = |order: Order| Order {
+            symbol: symbol.into(),
+            ..order
+        };
+        world.market.symbol = symbol.into();
+        world.set_orders(vec![
+            of_symbol(full(&format!("{tag}f"), 58_000.0)),
+            of_symbol(partial(&format!("{tag}near"), 0.001, 59_000.0)),
+            of_symbol(partial(&format!("{tag}far"), 0.001, 57_000.0)),
+        ]);
+    };
+    shown(&mut world, SYMBOL, "btc");
+    settled_pass(&mut world);
+    assert!(
+        world.cancelled().is_empty(),
+        "a list from before proves nothing"
+    );
+    world.positions_undated = 1;
+    settled_pass(&mut world);
+    let mut gone = vec!["btcfar".to_owned()];
+    assert_eq!(world.cancelled(), gone);
+    let eth_pass = |world: &mut World| {
+        for _ in 0..2 {
+            let (k, m) = (K.replace(SYMBOL, ETH), M.replace(SYMBOL, ETH));
+            world.pass_for(ETH, PositionSide::Long, &k, &m);
+            world.advance(3_500.0);
+        }
+    };
+    shown(&mut world, ETH, "eth");
+    eth_pass(&mut world);
+    assert_eq!(world.cancelled(), gone, "no list since covers it");
+    (world.positions_missed, world.positions_undated) = (Vec::new(), 2);
+    eth_pass(&mut world);
+    eth_pass(&mut world);
+    // the nearer one may be the other writer's: it stays
+    gone.push("ethfar".to_owned());
+    assert_eq!(world.cancelled(), gone);
+}
+
 // TS: "places one Full stop where an add outgrew the Partial, never a sized stop for the added part"
 #[test]
 fn places_one_full_stop_and_cancels_the_partial_once_it_shows() {

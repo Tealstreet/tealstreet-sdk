@@ -241,6 +241,11 @@ fn a_wait_from_before_the_row_showed_never_delays_the_ask_when_it_leaves() {
     trade.answer = Some(SidePosition::Open);
     trade.frame(vec![], vec![]);
     trade.wait(100_000.0);
+    let due = trade.scene.state.closed_trades_due(ACCOUNT);
+    assert!(
+        due.is_some_and(|due| due > trade.scene.now + 1_000.0),
+        "a wait runs"
+    );
     trade.frame(vec![long(0.1)], trade_stop(59_000.0));
     let before = trade.reads;
     trade.answer = Some(SidePosition::Flat);
