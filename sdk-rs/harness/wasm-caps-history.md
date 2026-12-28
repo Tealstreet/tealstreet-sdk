@@ -12,12 +12,12 @@ measurement tables, so new rows here are only needed for a hand-approved ceiling
 Under a 10 KiB reserve almost every engine change needed its own cap raise. Every cap is now the size
 [master CI](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52198732113) measured at `5b3024dc21`, plus the
 131072 B reserve, rounded up to a KiB by `update-wasm-caps.mjs`. The combined size also counts the 7250 B that #4671 adds
-(its row is below): 23019195 B measured, 23026445 B expected. From here a PR touches the caps only when CI fails it for
+(its row is below): 23019195 B measured, 23026445 B expected. #4747 merged first and adds 31380 B (its row is below), so the combined cap is rule 17 on 23057825 B. From here a PR touches the caps only when CI fails it for
 exceeding one.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined (expected) | 23026445 | 23036928 | 23157760 |
+| combined (expected) | 23057825 | 23068672 | 23189504 |
 | apexomni | 2432974 | 2438144 | 2564096 |
 | asterdex | 2636401 | 2642944 | 2767872 |
 | backpack | 2467997 | 2468864 | 2599936 |
@@ -46,6 +46,17 @@ exceeding one.
 | txflow | 2456352 | 2462720 | 2587648 |
 | weex | 2333850 | 2337792 | 2465792 |
 | woo | 3189384 | 3197952 | 3320832 |
+
+## 2026-12-28 — #4747 combined ceiling after #4671
+
+The expected size adds CI figures; it is not a measurement of the merge. This PR (TEAL-1266, TEAL-1163, TEAL-1099)
+adds 31380 B: `a09eebb11a` at [23050575](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52202792085/job/161436569356) B
+over its master `5b3024dc21` at 23019195 B. Master with #4671 is expected at 23026445 B. The cap is rule 17 on the sum: plus
+the 10240 B reserve, rounded up to a KiB. No family cap changes.
+
+| module | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 23057825 | 23036928 | 23068672 |
 
 ## 2026-12-28 — #4671 raises the combined ceiling after #4728
 

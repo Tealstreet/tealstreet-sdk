@@ -41,6 +41,7 @@ import {
   setTokenRefreshFunction,
   setContextualProxyTokenProvider,
 } from '@tealstreet/safe-cex/src/accessToken';
+import { forgetCliExchange } from '@tealstreet/cli-core/src/order/enforcedRisk/ledger';
 import { getExchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
@@ -334,6 +335,7 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
     },
 
     async stopExchange(exchange: ExchangeLike): Promise<void> {
+      forgetCliExchange(exchange);
       const phemex = exchange.name === 'phemex';
       // Admission closes synchronously, before any TWAP timer can fire again.
       const admissionClosed = phemex ? exchange.stopAcceptingNewOrders?.() : undefined;
