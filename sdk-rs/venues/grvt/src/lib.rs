@@ -1652,6 +1652,7 @@ impl Venue for Grvt {
             Command::SetTickerSymbols { .. }
             | Command::SetTickerReceipts { .. }
             | Command::SetTickerInterest { .. }
+            | Command::SetBuilderFee { .. }
             | Command::RepairSubscription(_) => {}
             Command::Venue { command, .. } => {
                 safe_cex_engine::unsupported_venue_action(cx, command)

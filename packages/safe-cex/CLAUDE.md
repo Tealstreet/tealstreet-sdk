@@ -2523,6 +2523,12 @@ other venue keeps the set `setActiveTickerSymbols` gives it, because only those 
 price again before trading on it. Bitget never streams a whole list: under `'all'` it streams
 `visible` and reads the rest every 2 s. Contract: `docs/plans/callers/ticker-interest.md`.
 
+**`setBuilderFeeBps(bps | null)` names the trader's own builder rate on Lighter and AsterDEX**
+(TEAL-758; worker: `ui:state` with `builderFeeBps`, which a page mirror emits itself). Never
+called, the venue's standard fee applies; `null` (unknown) and 0 send no builder fields. It
+reaches a running engine, and an order already being prepared keeps its rate. Contract:
+`docs/plans/callers/teal-758-lighter-aster-link-rates.md`.
+
 **`setTickerReceipts(symbols)` reports every delivery of those tickers**, equal prices included, to
 `store.subscribeTickerReceipts`, saying whether `last` is a trade print (TEAL-750). LOCAL with its own
 feed only. Contract: the last section of `docs/plans/callers/ticker-interest.md`.

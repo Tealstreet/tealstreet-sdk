@@ -3477,6 +3477,8 @@ mod tests {
             r#"{"op":"setTickerSymbols","symbols":["BTCUSDT"]}"#,
             r#"{"op":"setTickerInterest","symbols":["BTCUSDT"]}"#,
             r#"{"op":"setTickerInterest","symbols":null}"#,
+            r#"{"op":"setBuilderFee","bps":2.5}"#,
+            r#"{"op":"setBuilderFee","bps":null}"#,
             r#"{"op":"setPollScale","scale":4}"#,
             r#"{"op":"setPollScale","scale":null}"#,
             r#"{"op":"publicFeedUpdate","tickers":[]}"#,

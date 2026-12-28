@@ -320,11 +320,26 @@ export type {
 } from './exchanges/hyperliquid/hyperliquid.types';
 
 /**
+ * Per-trader builder rates (Lighter and AsterDEX)
+ */
+export {
+  asterBuilderFeeRate,
+  builderFeeRateProtocol,
+  chargeableBuilderFeeBps,
+  isBuilderFeeBps,
+  lighterApprovalFeeCaps,
+  MAX_BUILDER_FEE_BPS,
+  STANDARD_BUILDER_FEE_BPS,
+} from './exchanges/builderFeeRate';
+export type { BuilderFeeRateProtocol } from './exchanges/builderFeeRate';
+
+/**
  * Aster builder attribution and approval utilities
  */
 export {
   approveAsterBuilderFeeWithBrowserWallet,
   buildAsterApproveBuilderTypedData,
+  buildAsterUpdateBuilderTypedData,
   checkAsterBuilderApproved,
   getAsterBuilderApprovalConfig,
 } from './exchanges/asterdex/asterdex.builder-approval';

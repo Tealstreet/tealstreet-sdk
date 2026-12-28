@@ -1890,6 +1890,24 @@ fn exempt_from_builder_fees(options: String) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+/// Built engine options with the trader's builder rate, when the client named one. Kept out of
+/// `engine_options`, so two devices that know different rates still share the account.
+fn with_builder_fee(
+    options: String,
+    fee: safe_cex_engine::builder_fee::BuilderFee,
+) -> Result<String, String> {
+    let Some(bps) = fee.bps() else {
+        return Ok(options);
+    };
+    let mut value: Value =
+        serde_json::from_str(&options).map_err(|_| "Invalid engine options".to_owned())?;
+    value
+        .as_object_mut()
+        .ok_or("Invalid engine options")?
+        .insert("builderFeeBps".into(), bps.into());
+    Ok(value.to_string())
+}
+
 pub fn engine_options(init: &InitPayload, public_only: bool) -> Value {
     let mut options = Map::new();
     if let Some(tuning) = &init.tuning {
@@ -3284,6 +3302,11 @@ impl Registry {
             exempt_from_builder_fees(options)?
         } else {
             options
+        };
+        let options = if public_only {
+            options
+        } else {
+            with_builder_fee(options, init.builder_fee_bps)?
         };
         let options = with_session_blofin_broker_id(
             options,
@@ -8173,6 +8196,38 @@ pub(crate) mod tests {
             json!({"other": 1, "blofinBrokerId": "SyntheticAffil02"})
         );
         assert!(with_session_blofin_broker_id("[]".into(), "blofin", false, broker()).is_err());
+    }
+
+    #[test]
+    fn a_builder_rate_reaches_the_build_but_never_the_fingerprint() {
+        let plain = init_frame("");
+        for (field, expected) in [
+            ("2.5", json!(2.5)),
+            ("0", json!(0.0)),
+            ("null", Value::Null),
+            ("11", Value::Null),
+            (r#""1""#, Value::Null),
+        ] {
+            let init = init_frame(&format!(r#","builderFeeBps":{field}"#));
+            let built = with_builder_fee("{}".into(), init.builder_fee_bps).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&built).unwrap(),
+                json!({ "builderFeeBps": expected }),
+                "{field}"
+            );
+            assert_eq!(build_fingerprint(&init), build_fingerprint(&plain));
+        }
+        assert_eq!(
+            with_builder_fee("{}".into(), plain.builder_fee_bps).unwrap(),
+            "{}"
+        );
+        assert!(
+            with_builder_fee(
+                "[]".into(),
+                init_frame(r#","builderFeeBps":1"#).builder_fee_bps
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]

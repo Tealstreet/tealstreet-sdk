@@ -781,6 +781,7 @@ All application messages are JSON text frames of the form `{"t": <type>, "d": <d
 | `sendSnapshot`                               | Sends a full `snapshot: true` frame to this socket                                                                                   |
 | `set-publish-interval`                       | `data: {publishIntervalMs}`. Changes public output cadence for this connection’s admitted `accountName` only                         |
 | `set-active-ticker-symbols`                  | `data: {activeTickerSymbols}`. Changes which ticker rows this connection’s admitted `accountName` receives; `null` is the full table |
+| `set-builder-fee`                            | `data: {builderFeeBps}`. The trader’s own rate for the account’s later orders; `null` while unknown                                  |
 | `updatePositions`                            | Answered `updatePositions:done`. Positions are already engine-owned                                                                  |
 | `exec`, `chaser:*`, `twap:*`                 | v1 replies `error` "not supported on the Rust exchange server". These are TS worker features; the post-cutover work is listed below  |
 
@@ -889,6 +890,16 @@ Re-snapshots and settings rebuilds retain this connection's interval; retired
 pumps only finish pending replies and cannot publish cached public state.
 A resumed socket starts at the absent/default rate until its own init or live
 update reapplies a preference. No preference is inherited from a shared account.
+
+### The trader's own builder rate
+
+`init.d.builderFeeBps` is optional (TEAL-758), on Lighter and AsterDEX accounts. Absent keeps
+the venue's standard fee; `null` means the client does not know the rate yet, and orders carry
+no fee; a number is the rate in basis points. The live form is `set-builder-fee`. Unlike the
+interval and the ticker selection it belongs to the whole account: every device of one trader
+has the same rate, so the newest number wins and a `null` never clears one. It is not in the
+fingerprint and never rebuilds an account. A Flowstack account's rate is dropped, and an
+unauthenticated public init that names one is refused.
 
 ### Connection-local ticker selection
 
