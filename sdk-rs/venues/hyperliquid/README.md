@@ -299,7 +299,10 @@ so a later frame for the unchanged order never adopts the refused price or ALO.
 **Client IDs.** `orderStatus` by cloid answered with the *cancelled* original after an
 accepted modify, while the new oid held the cloid. So nothing after a modify is read
 by cloid. Every check is keyed by oid, and a client-ID lookup is answered from the
-held successor. HL also accepts a cloid already on a live order, which would leave
+held successor. The answer also carries `attached`: the TP/SL orders last listed under
+that entry's `children`, each with its ID, client ID, trigger price and size. A waiting stop
+has no row of its own and its client ID is minted here, so this is how an algo finds it. It
+says the stop was placed, not that it is still there. HL also accepts a cloid already on a live order, which would leave
 two live orders sharing it. So a caller client ID is held, account-wide, by a stored
 order or by the record of a sent placement, and a placement carrying a held or
 queued cloid is refused `notSent` (TEAL-48). The check runs when the placement is
