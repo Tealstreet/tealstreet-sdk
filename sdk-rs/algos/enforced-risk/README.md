@@ -209,6 +209,9 @@ stop). Once a move lands its warning goes, and a stop still refused is warned ab
 kept on its backoff. A replacement with
 no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
 
+On Coinbase perps (`-PERP-INTX`, `_USDC-PERPETUAL`) a refused cancel of extra stops is no failed move (TEAL-626): it only warns and
+emits no `Event::RetryAfter`, so the next pass follows the consolidation backoff alone (10 s, doubling to 180 s), as on the web.
+
 **Every pass waits for a refused move, not only the retry** (`move_holds`, TEAL-1176; the web's `moveRetries.held`). The
 stop whose move or resize was refused is left as it is until that move's own wait ends, while its warning stays; the side's
 other stops are still moved, and none stretches another's wait. A stop's price moves and resizes are held apart (`move_key`):
