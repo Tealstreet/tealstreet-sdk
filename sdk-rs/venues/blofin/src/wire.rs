@@ -372,7 +372,15 @@ pub struct ModeRow<'a> {
     #[serde(borrow, default)]
     pub position_mode: Str<'a>,
     #[serde(borrow, default)]
+    multi_position: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, default)]
     pub margin_mode: Str<'a>,
+}
+impl ModeRow<'_> {
+    pub fn multi_position(&self) -> bool {
+        self.multi_position
+            .is_some_and(|flag| flag.get().trim_matches('"') == "true")
+    }
 }
 
 #[derive(Deserialize)]
