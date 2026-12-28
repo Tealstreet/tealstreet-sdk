@@ -296,8 +296,7 @@ closed.** That is when the one you name isn't listed, when only one side is list
 mode, and always for the global variants. It closes what is listed first (a partial close checks
 first), asks the exchange again where it can, and closes what that shows too. If the list
 can't be confirmed, `close` says a position may still be open and exits 1, even when it closed
-others. On Derive the list never counts as complete, so every full close there, and any close with
-nothing listed, ends this way.
+others.
 
 Plain `close` closes both legs in hedge mode.
 

@@ -894,6 +894,10 @@ pub enum Command {
     SetTickerSymbols {
         symbols: Vec<String>,
     },
+    /// Counts ticker deliveries for these symbols alone (`section::TICKER_RECEIPTS`).
+    SetTickerReceipts {
+        symbols: Vec<String>,
+    },
     /// Which non-option tickers stream (TEAL-943); reaches `Venue::on_ticker_interest`.
     SetTickerInterest {
         interest: TickerInterest,
@@ -1047,6 +1051,7 @@ impl Command {
             | Self::FetchOptionChains { .. }
             | Self::FetchAccountGreeks { .. }
             | Self::SetTickerSymbols { .. }
+            | Self::SetTickerReceipts { .. }
             | Self::SetTickerInterest { .. }
             | Self::SubscribeOrderBook { .. }
             | Self::UnsubscribeOrderBook { .. }
@@ -5591,6 +5596,11 @@ pub trait Venue {
     fn cancel_needs_stored_order(&self) -> bool {
         false
     }
+    /// A placement may answer with its client id, so a cancel or amend may name one. It is
+    /// swapped for the listed row's id before any check, lock or venue sees it (TEAL-1124).
+    fn orders_named_by_client_id(&self) -> bool {
+        false
+    }
     /// The venue judges this stop or take profit edit's trigger itself: it may turn
     /// the order into the other kind by where the new price lies, or check a native
     /// kind the stored one does not show. The engine then keeps only its implausible-price guard.
@@ -5913,6 +5923,11 @@ pub trait Venue {
     /// The host named the tickers it reads. A venue that streams by interest must add
     /// every symbol the account holds, works or has a feed open on; others ignore it.
     fn on_ticker_interest(&mut self, _cx: &mut Cx<'_, Self::Pending>, _interest: TickerInterest) {}
+    /// Whether this symbol's stored `last` is a trade print. A venue that ever fills it
+    /// with a mid or mark must say so; a price trigger never acts on one (TEAL-750).
+    fn last_is_trade(&self, _store: &Store, _symbol: &str) -> bool {
+        true
+    }
     /// Revalue account-derived state after host-owned public prices change.
     fn on_public_feed(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
     fn on_timer(&mut self, cx: &mut Cx<'_, Self::Pending>, timer: TimerId);
@@ -7473,6 +7488,11 @@ impl<V: Venue> Engine<V> {
                 }
             }
         }
+        if self.venue.orders_named_by_client_id()
+            && let Event::Command(command) = &mut event
+        {
+            crate::placement_acks::resolve_client_ids(&self.store, command);
+        }
         if self.public_feed_policy() != PublicFeedPolicy::Direct
             && matches!(&event, Event::WsOpened { socket } | Event::WsBinary { socket, .. }
             | Event::WsMessage { socket, .. } | Event::WsClosed { socket, .. }
@@ -7510,6 +7530,21 @@ impl<V: Venue> Engine<V> {
                 Event::Command(Command::SetTickerInterest { .. }) if self.io.core.frame_fed => {}
                 Event::Command(Command::UnsubscribeOrderBook { symbol }) => {
                     self.shared_books.remove(symbol);
+                    return;
+                }
+                Event::Command(Command::SetTickerReceipts { symbols }) => {
+                    if !symbols.is_empty() {
+                        let mut cx = Cx {
+                            now,
+                            store: &mut self.store,
+                            io: &mut self.io,
+                        };
+                        cx.notice(
+                            Level::Warn,
+                            log_code::TICKER_RECEIPTS_UNSUPPORTED,
+                            "Ticker receipts are not supported on an account without its own price feed",
+                        );
+                    }
                     return;
                 }
                 Event::Command(
@@ -7556,6 +7591,9 @@ impl<V: Venue> Engine<V> {
                 .on_background_read_admission(&mut cx, token, expires_at),
             Event::Command(Command::RepairSubscription(topic)) => {
                 self.repair_subscription(now, &topic);
+            }
+            Event::Command(Command::SetTickerReceipts { symbols }) => {
+                cx.store.set_ticker_receipts(symbols);
             }
             Event::Command(Command::SetTickerInterest { interest }) => {
                 self.venue.on_ticker_interest(&mut cx, interest)
@@ -9822,6 +9860,9 @@ impl<V: Venue> Engine<V> {
         }
         if let Some(pending) = &pending {
             self.store.write(pending, &mut w);
+            self.store.write_ticker_receipts(pending, &mut w, |symbol| {
+                self.venue.last_is_trade(&self.store, symbol)
+            });
             if let Some(state) = self.venue.export_venue_state_for(&self.store)
                 && self.venue_state_sent.as_deref() != Some(state.as_slice())
             {

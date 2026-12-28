@@ -167,7 +167,7 @@ export class StopCommand extends TradingBaseCommand {
       }
 
       let sizedAmount = hasExplicitSize
-        ? this.notionalToSize(exchange, targetSymbol, this.parseUsdAmount(args[sizePosition]), limitPrice)
+        ? this.notionalToSize(exchange, targetSymbol, this.parseUsdAmount(args[sizePosition]), limitPrice, false, true)
         : undefined;
       // Exchanges run a whole-position stop at market only, so a limit stop is sized to the position (TEAL-1178).
       if (!hasExplicitSize && triggerPrice !== prepareCliAmendPrice(exchange, targetSymbol, limitPrice)) {
