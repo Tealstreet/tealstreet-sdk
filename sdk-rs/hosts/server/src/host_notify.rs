@@ -15,8 +15,11 @@ use tealstreet_events::v1::{
 
 /// Drain/SIGTERM waits at most this long for queued transitions.
 pub const RESTART_FLUSH: Duration = Duration::from_secs(3);
-/// `delegated.shutdownWarning` fires this long before the retention deadline.
-pub const WARNING_LEAD: Duration = Duration::from_secs(60 * 60);
+/// `delegated.shutdownWarning` fires this long before the retention deadline, once per lead.
+pub const WARNING_LEADS: [Duration; 2] = [
+    Duration::from_secs(12 * 60 * 60),
+    Duration::from_secs(60 * 60),
+];
 
 const ACCOUNT_DOMAIN: &[u8] = b"tealstreet/host-notify/account/v1";
 const FILL_DOMAIN: &[u8] = b"tealstreet/host-notify/fill/v1";
@@ -245,13 +248,14 @@ fn retention_cause(proxy_expired: bool) -> ShutdownCause {
     }
 }
 
-/// Once per retention interval, keyed by its deadline.
-pub fn shutdown_warning(proxy_expired: bool, deadline_ms: u64) -> Draft {
+/// Once per retention interval and lead. The lead is in the key only: the event's `deadline` says
+/// how long is left, and a reader that knows one warning reads each of them.
+pub fn shutdown_warning(proxy_expired: bool, deadline_ms: u64, lead: Duration) -> Draft {
     Draft::new(
         AccountBody::ShutdownWarning {
             t0: shutdown(retention_cause(proxy_expired), Some(deadline_ms)),
         },
-        deadline_ms.to_string(),
+        format!("{deadline_ms}:{}", lead.as_secs()),
         Source::System,
     )
 }

@@ -20,9 +20,9 @@ safe-cex-position-math.workspace = true
 safe-cex-venues.workspace = true
 safe-cex-native = { workspace = true, features = ["address-nonce"] }
 safe-cex-remote-signer = { path = "../remote-signer" }
-safe-cex-algos = { path = "../../algos/runtime", features = ["product-semantics"] }
-safe-cex-chaser = { path = "../../algos/chaser", features = ["options"] }
-safe-cex-algo-twap = { path = "../../algos/twap", features = ["options"] }
+safe-cex-algos = { path = "../../algos/runtime", features = ["product-semantics", "late-decisions"] }
+safe-cex-chaser = { path = "../../algos/chaser", features = ["options", "late-decisions"] }
+safe-cex-algo-twap = { path = "../../algos/twap", features = ["options", "late-decisions"] }
 safe-cex-exec = { path = "../../algos/exec", features = ["options"] }
 # TEAL-835: the enforced-risk policy and Auto SL maintainer the resident runs natively.
 safe-cex-enforced-risk = { path = "../../algos/enforced-risk" }

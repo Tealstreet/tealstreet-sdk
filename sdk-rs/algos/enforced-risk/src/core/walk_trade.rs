@@ -3187,6 +3187,7 @@ mod tests {
             farthest_brackets: PerSide::default(),
             reduce_only_market: true,
             attached_stop_on_resting: true,
+            entry_stop_refused: None,
             entry_stop_replacement_of: None,
             bracket_stop_of: None,
             known_stops_of: None,

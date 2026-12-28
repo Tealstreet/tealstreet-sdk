@@ -1,5 +1,6 @@
 // How the harness drives each venue: the TS exchange class it replays
 // against, and the name the Rust engine is built with.
+import { readFileSync } from 'node:fs';
 import { createHash, createHmac, createPrivateKey, createPublicKey, verify } from 'node:crypto';
 import {
   COINBASE_REPLAY,
@@ -2153,19 +2154,11 @@ export const axiosClients = (exchange) =>
     ...Object.values(value && typeof value === 'object' ? value : {}),
   ]))].filter((value) => value?.defaults && value?.interceptors);
 
-/** Native Hyro callers supply endpoints; the harness uses the same public config as TS. */
+/** Native Hyro callers supply endpoints; the harness records from the same production host as TS. */
 export const configuredOptions = (name) => {
   if (name !== 'hyrotrader') return { ...venueOf(name).options };
-  const env = process.env;
-  const mode = env.NEXT_PUBLIC_HYROTRADER_PROD_REST_URL ? 'PROD' : 'SIMULATOR';
-  const rest = env[`NEXT_PUBLIC_HYROTRADER_${mode}_REST_URL`]?.trim().replace(/\/+$/, '');
-  if (!rest) throw new Error('HyroTrader endpoints are not configured');
-  const ws = rest.replace(/^http/i, 'ws');
-  return {
-    endpoints: {
-      rest,
-      publicWs: env[`NEXT_PUBLIC_HYROTRADER_${mode}_PUBLIC_WS_URL`] || `${ws}/v5/public/linear`,
-      privateWs: env[`NEXT_PUBLIC_HYROTRADER_${mode}_PRIVATE_WS_URL`] || `${ws}/v5/private`,
-    },
-  };
+  const hosts = new URL('../../packages/safe-cex/src/exchanges/bybit/hyrotrader-hosts.json', import.meta.url);
+  const rest = JSON.parse(readFileSync(hosts, 'utf8')).production;
+  const ws = rest.replace('https:', 'wss:');
+  return { endpoints: { rest, publicWs: `${ws}/v5/public/linear`, privateWs: `${ws}/v5/private` } };
 };

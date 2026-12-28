@@ -81,9 +81,11 @@ export const cliTradeSpec = (exchange: ExchangeLike, market: Market): CliTradeSp
   const ticker = store.tickers?.find((t) => t.symbol === symbol);
   const orders = (store.orders ?? []).filter((o) => o.symbol === symbol);
   const lotStep = cliNativeLotStep(market, exchange.name);
+  const { max } = market.limits?.amount ?? {};
   return {
     exchangeName: exchange.name,
     market,
+    maximumAmount: positive(max) ? max : 0,
     reduceOnlyMarket: reduceOnlyMarket(market),
     balanceInQuote: cliBalanceInQuote(exchange.name, market, store.balance),
     // the margin-currency slice plus its unrealized PnL (§3.1); NaN while unread, which the gate refuses as not loaded

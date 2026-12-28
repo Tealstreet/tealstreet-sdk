@@ -133,7 +133,53 @@ const getBitgetApiErrorMessage = (payload: { code?: string | number; msg?: strin
 const isBitgetEnvironmentMismatch = (message?: string): boolean =>
   message?.toLowerCase().includes('environment is incorrect') ?? false;
 
+// Answers that do not say whether a write was done, as the Rust engine's code table.
+const UNPROVEN_WRITE_CODES = new Set([429, 25000, 25001, 40010, 40015, 40200, 40604, 40725, 45001, 50008]);
+
+const isDefiniteRefusal = (code: unknown, status: number) =>
+  status < 500 &&
+  status !== 408 &&
+  status !== 429 &&
+  !UNPROVEN_WRITE_CODES.has(Number(code)) &&
+  (status >= 400 || Number(code || 0) !== 0);
+
+/** One plain order of a batch, as the stops sent with it see it. */
+type BatchPart = { side: OrderSide; isReducing: boolean; amount: number };
+
+type StopCover = {
+  side: OrderSide;
+  isHedged: boolean;
+  requested: number;
+  /** The position the stop can close without the entries sent with it. */
+  held: number;
+  entries: number;
+  leg: 'stop loss' | 'take profit';
+  unit: string;
+};
+
+/** An order as the user would name it. */
+const legName = ({ symbol, type, side, price }: PlaceOrderOpts) => {
+  const at = price === undefined ? '' : ` at ${price}`;
+  if (type === OrderType.StopLoss) return `${symbol} stop loss${at}`;
+  if (type === OrderType.TakeProfit) return `${symbol} take profit${at}`;
+  if (type === OrderType.TrailingStopLoss) return `${symbol} trailing stop${at}`;
+  return `${symbol} ${side} ${type} order${at}`;
+};
+
+const isReducing = (order: PlaceOrderOpts) => Boolean(order.reduceOnly || order.close);
+
+const partEffect = ({ side, isReducing: reduces }: Omit<BatchPart, 'amount'>, stop: OrderSide, isHedged: boolean) => {
+  if (side !== stop) return reduces ? undefined : 'opens';
+  return reduces || !isHedged ? 'closes' : undefined;
+};
+
 export class BitgetExchange extends BaseExchange {
+  /** Local facts about a stop sent with other orders; never part of the request. */
+  protected stopCovers = new WeakMap<object, StopCover>();
+  private batchParts = new WeakMap<object, BatchPart>();
+  /** Errors that are Bitget's definite refusal of a stop. */
+  private definiteRefusals = new WeakSet<object>();
+
   protected readonly clientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/);
 
   /** Journal records: this venue has no reported closed axis, so round trips fold from fills. */
@@ -2075,6 +2121,7 @@ export class BitgetExchange extends BaseExchange {
     if (orders.some(stopEntryWithAttachedLegs)) this.rejectPreflight(stopEntryLegsRefusal('Bitget'));
     await this.ensureAccountTypeDetected();
     const [algoOrders, normalOrders] = partition(orders, this.isAlgoOrder);
+    const [resting, first] = await this.splitRestingCloses(normalOrders, algoOrders);
 
     if (this.usesUtaRouting) {
       const trailingStopOrder = algoOrders.find((order) => order.type === OrderType.TrailingStopLoss);
@@ -2084,24 +2131,119 @@ export class BitgetExchange extends BaseExchange {
         throw new Error(msg);
       }
 
-      const normalOrdersOptsWithEmpty = (
-        await Promise.all(normalOrders.map((o) => this.formatUtaCreateOrder(o)))
-      ).flat();
-      const normalOrdersOpts = normalOrdersOptsWithEmpty.filter((o) => this.toFiniteNumber(o.qty) > 0);
-      const strategyOrdersOpts = await Promise.all(algoOrders.map((o) => this.formatUtaStrategyOrder(o)));
+      const format = async (batch: PlaceOrderOpts[]) =>
+        (await Promise.all(batch.map((o) => this.formatUtaCreateOrder(o))))
+          .flat()
+          .filter((o) => this.toFiniteNumber(o.qty) > 0);
+      const firstPayloads = await format(first);
+      const restingLegs = await Promise.all(
+        resting.map(async (order) => ({ name: legName(order), payloads: await format([order]) })),
+      );
+      const strategyPayloads = await Promise.all(algoOrders.map((o) => this.formatUtaStrategyOrder(o, first)));
       return [
-        ...(await this.placeUtaOrders(normalOrdersOpts)),
-        ...(await this.placeUtaStrategyOrders(strategyOrdersOpts)),
+        ...(await this.placeUtaOrders(firstPayloads)),
+        ...(await this.placeStandaloneLegs([
+          ...strategyPayloads.map((payload, i) => ({
+            name: legName(algoOrders[i]),
+            place: () => this.placeUtaStrategyOrders([payload]),
+          })),
+          ...restingLegs.flatMap(({ name, payloads }) =>
+            payloads.map((payload) => ({ name, place: () => this.placeUtaOrders([payload]) })),
+          ),
+        ])),
       ];
     }
 
-    const normalOrdersOptsWithEmpty = (await Promise.all(normalOrders.map((o) => this.formatCreateOrder(o)))).flat();
-    const normalOrdersOpts = normalOrdersOptsWithEmpty.filter((o) => o.size > 0);
+    const format = async (batch: PlaceOrderOpts[]) => {
+      const rows = await Promise.all(
+        batch.map(async (order) => {
+          const payloads = (await this.formatCreateOrder(order)).filter((o: any) => o.size > 0);
+          for (const payload of payloads)
+            this.batchParts.set(payload, {
+              side: order.side,
+              isReducing: isReducing(order),
+              amount: Number(payload.size),
+            });
+          return payloads;
+        }),
+      );
+      return rows.flat();
+    };
+    const firstPayloads = await format(first);
+    const restingPayloads = await format(resting);
+    const algoPayloads = await Promise.all(algoOrders.map((o) => this.formatAlgoOrder(o, first)));
 
-    // const derivedAlgoOrders = this.deriveAlgoOrdersFromNormalOrdersOpts(orders);
-    const algoOrdersOpts = await Promise.all(algoOrders.map((o) => this.formatAlgoOrder(o)));
+    return [
+      ...(await this.placeOrderBatch(firstPayloads, (rows) => this.dropRefused(rows, algoPayloads))),
+      ...(await this.placeStandaloneLegs([
+        ...algoPayloads.map((payload, i) => ({
+          name: legName(algoOrders[i]),
+          place: () => this.placeAlgoOrders([payload]),
+        })),
+        ...(restingPayloads.length > 0
+          ? [{ name: resting.map(legName).join(', '), place: () => this.placeOrderBatch(restingPayloads) }]
+          : []),
+      ])),
+    ];
+  };
 
-    return [...(await this.placeOrderBatch(normalOrdersOpts)), ...(await this.placeAlgoOrders(algoOrdersOpts))];
+  // A closing order that rests is sent after the stop on its side: Bitget takes it off what a
+  // later stop may cover, but leaves an earlier stop at its full size.
+  private splitRestingCloses = async (normalOrders: PlaceOrderOpts[], algoOrders: PlaceOrderOpts[]) => {
+    const stops = algoOrders.filter((order) => order.type !== OrderType.TrailingStopLoss && order.amount > 0);
+    const hedged = new Map<string, boolean>();
+    for (const { symbol } of stops)
+      hedged.set(symbol, (await this.getOrFetchPositionMode(symbol)) === PositionMode.Hedged);
+    return partition(
+      normalOrders,
+      (order) =>
+        order.type === OrderType.Limit &&
+        order.timeInForce !== OrderTimeInForce.ImmediateOrCancel &&
+        order.timeInForce !== OrderTimeInForce.FillOrKill &&
+        stops.some(
+          (stop) =>
+            stop.symbol === order.symbol &&
+            partEffect({ side: order.side, isReducing: isReducing(order) }, stop.side, hedged.get(stop.symbol)!) ===
+              'closes',
+        ),
+    );
+  };
+
+  /**
+   * Stops, then resting closes. None depends on another, so a refused or unconfirmed one holds back
+   * nothing and is never sent again. Every failure is reported, in order.
+   */
+  private placeStandaloneLegs = async (legs: Array<{ name: string; place: () => Promise<string[]> }>) => {
+    const ids: string[] = [];
+    const failures: Array<{ err: any; text: string }> = [];
+    for (const { name, place } of legs) {
+      try {
+        ids.push(...(await place()));
+      } catch (err: any) {
+        const result = this.definiteRefusals.has(err) ? 'not placed' : 'sent but not confirmed';
+        failures.push({ err, text: `${name} ${result}: ${err?.response?.data?.msg || err?.message}` });
+      }
+    }
+    if (failures.length === 1) throw failures[0].err;
+    if (failures.length > 1) throw new Error(failures.map(({ text }) => text).join('; '));
+    return ids;
+  };
+
+  /** Takes orders Bitget refused out of the size of the stops still to be sent with them. */
+  private dropRefused = (rows: Array<Record<string, any>>, stops: Array<Record<string, any>>) => {
+    for (const stop of stops) {
+      const cover = this.stopCovers.get(stop);
+      if (!cover) continue;
+      for (const row of rows) {
+        const part = this.batchParts.get(row);
+        if (!part || row.symbol !== stop.symbol) continue;
+        const effect = partEffect(part, cover.side, cover.isHedged);
+        if (effect === 'closes') cover.held += part.amount;
+        if (effect === 'opens') cover.entries -= part.amount;
+      }
+      const size = this.coverSize(stop.symbol, cover, cover.held + cover.entries);
+      if (size > 0) stop.size = `${size}`;
+    }
   };
 
   formatCreateOrder = async (opts: PlaceOrderOpts) => {
@@ -2243,7 +2385,10 @@ export class BitgetExchange extends BaseExchange {
     return payloads;
   };
 
-  private formatUtaStrategyOrder = async (opts: PlaceOrderOpts): Promise<Record<string, any>> => {
+  private formatUtaStrategyOrder = async (
+    opts: PlaceOrderOpts,
+    batch: PlaceOrderOpts[] = [],
+  ): Promise<Record<string, any>> => {
     if (opts.type !== OrderType.StopLoss && opts.type !== OrderType.TakeProfit) {
       const msg = 'Bitget UTA currently supports only standalone stop-loss and take-profit strategy orders.';
       this.emitAndLogError(msg);
@@ -2261,7 +2406,7 @@ export class BitgetExchange extends BaseExchange {
 
     const positionMode = await this.getOrFetchPositionMode(opts.symbol);
     const { side, posSide } = this.getUtaStrategyOrderSide(opts, positionMode);
-    const [, rawAmount] = await this.getOrderPlanTypeAndAmount(opts);
+    const [, rawAmount, cover] = await this.getOrderPlanTypeAndAmount(opts, batch);
     let qty = rawAmount > 0 ? adjust(rawAmount, market.precision.amount) : 0;
 
     // Infinity-stops marker from the UI (amount = 0) means "close the whole position".
@@ -2285,7 +2430,7 @@ export class BitgetExchange extends BaseExchange {
 
     const triggerPrice = `${adjust(opts.price, market.precision.price)}`;
 
-    return omitUndefined({
+    const payload = omitUndefined({
       category: this.apiUtaCategory,
       symbol: market.id,
       type: 'tpsl',
@@ -2302,9 +2447,11 @@ export class BitgetExchange extends BaseExchange {
       tpOrderType: opts.type === OrderType.TakeProfit ? 'market' : undefined,
       slOrderType: opts.type === OrderType.StopLoss ? 'market' : undefined,
     });
+    if (cover) this.stopCovers.set(payload, cover);
+    return payload;
   };
 
-  formatAlgoOrder = async (opts: PlaceOrderOpts) => {
+  formatAlgoOrder = async (opts: PlaceOrderOpts, batch: PlaceOrderOpts[] = []) => {
     const market = this.store.marketsBySymbol[opts.symbol];
     if (!market) throw new Error(`Market ${opts.symbol} not found`);
 
@@ -2326,9 +2473,10 @@ export class BitgetExchange extends BaseExchange {
       const price = adjust(opts.price, market.precision.price);
       payload.triggerPrice = `${price}`;
       payload.holdSide = this.getAlgoOrderSide(opts, positionMode);
-      const [planType, amount] = await this.getOrderPlanTypeAndAmount(opts);
+      const [planType, amount, cover] = await this.getOrderPlanTypeAndAmount(opts, batch);
       payload.planType = planType;
       if (amount) payload.size = `${adjust(amount, market.precision.amount)}`;
+      if (cover) this.stopCovers.set(payload, cover);
       // Bitget V2 API: mark_price (default) or fill_price (last price)
       payload.triggerType = opts.tpTriggerType === OrderStopTriggerType.LastPrice ? 'fill_price' : 'mark_price';
     }
@@ -2337,9 +2485,10 @@ export class BitgetExchange extends BaseExchange {
       const price = adjust(opts.price, market.precision.price);
       payload.triggerPrice = `${price}`;
       payload.holdSide = this.getAlgoOrderSide(opts, positionMode);
-      const [planType, amount] = await this.getOrderPlanTypeAndAmount(opts);
+      const [planType, amount, cover] = await this.getOrderPlanTypeAndAmount(opts, batch);
       payload.planType = planType;
       if (amount) payload.size = `${adjust(amount, market.precision.amount)}`;
+      if (cover) this.stopCovers.set(payload, cover);
       // Bitget V2 API: mark_price (default) or fill_price (last price)
       payload.triggerType = opts.slTriggerType === OrderStopTriggerType.LastPrice ? 'fill_price' : 'mark_price';
     }
@@ -2373,7 +2522,10 @@ export class BitgetExchange extends BaseExchange {
     return payload;
   };
 
-  placeOrderBatch = async (payloads: Array<Record<string, any>>) => {
+  placeOrderBatch = async (
+    payloads: Array<Record<string, any>>,
+    onRefused?: (rows: Array<Record<string, any>>) => void,
+  ) => {
     const newOrderIds: string[] = [];
     const grouped = groupBy(payloads, 'symbol');
 
@@ -2383,7 +2535,7 @@ export class BitgetExchange extends BaseExchange {
       for (const lot of lots) {
         try {
           const {
-            data: { data },
+            data: { code, data },
           } = await this.unlimitedXHR.post(ENDPOINTS.BATCH_ORDERS, {
             symbol,
             productType: this.apiProductType,
@@ -2394,12 +2546,14 @@ export class BitgetExchange extends BaseExchange {
 
           const oIds = data?.successList?.map?.((obj: any) => obj.orderId);
           if (oIds) newOrderIds.push(...oIds);
+          if (!data && isDefiniteRefusal(code, 200)) onRefused?.(lot);
 
           data?.failureList?.forEach?.((obj: any) => {
             this.emitAndLogError(obj.errorMsg);
-            throw new Error(obj.errorMsg);
+            throw this.noteRefusal(new Error(obj.errorMsg), obj.errorCode, 200);
           });
         } catch (err: any) {
+          if (err?.response?.data) this.noteRefusal(err, err.response.data.code, err.response.status);
           this.emitAndLogError(err?.response?.data?.msg || err?.message);
           throw err;
         }
@@ -2420,12 +2574,14 @@ export class BitgetExchange extends BaseExchange {
         const { data } = await this.unlimitedXHR.post(ENDPOINTS.UTA_PLACE_ORDER, payload);
 
         if (!isBitgetSuccessCode(data?.code)) {
-          throw new Error(data?.msg || 'Bitget UTA place order request failed');
+          const error = new Error(data?.msg || 'Bitget UTA place order request failed');
+          throw this.noteRefusal(error, data?.code, 200);
         }
 
         const orderId = data?.data?.orderId || data?.data?.clientOid || payload.clientOid;
         if (orderId) newOrderIds.push(orderId);
       } catch (err: any) {
+        if (err?.response?.data) this.noteRefusal(err, err.response.data.code, err.response.status);
         this.emitAndLogError(err?.response?.data?.msg || err?.message);
         throw err;
       }
@@ -2437,16 +2593,74 @@ export class BitgetExchange extends BaseExchange {
     return newOrderIds;
   };
 
+  /** Marks an error as Bitget's own refusal, when its answer proves nothing was placed. */
+  private noteRefusal = (error: any, code: unknown, status: number) => {
+    if (isDefiniteRefusal(code, status)) this.definiteRefusals.add(error);
+    return error;
+  };
+
+  private coverSize = (symbol: string, cover: StopCover, cap: number) =>
+    Math.min(
+      cover.requested,
+      this.floorToLot(symbol, adjust(cap, this.store.marketsBySymbol[symbol].precision.amount)),
+    );
+
+  private postStopOnce = async (endpoint: string, payload: Record<string, any>, sizeKey: 'qty' | 'size') => {
+    let data: any;
+    try {
+      ({ data } = await this.unlimitedXHR.post(endpoint, payload));
+    } catch (err: any) {
+      const answer = err?.response;
+      throw answer?.data ? this.noteRefusal(err, answer.data.code, answer.status) : err;
+    }
+    const isPlaced = sizeKey === 'qty' ? isBitgetSuccessCode(data?.code) : parseInt(data.code || '0') === 0;
+    if (isPlaced) return data;
+    const error = new Error(data?.msg || 'Bitget did not confirm the stop');
+    throw this.noteRefusal(error, data?.code, 200);
+  };
+
+  // Bitget refuses a stop above the open size, so one raised for an entry that has not filled is
+  // sent once more, as a new order, at the position's own size. Only after a definite refusal.
+  private postStop = async (endpoint: string, payload: Record<string, any>, sizeKey: 'qty' | 'size') => {
+    try {
+      return await this.postStopOnce(endpoint, payload, sizeKey);
+    } catch (err: any) {
+      const cover = this.stopCovers.get(payload);
+      if (!cover || !this.definiteRefusals.has(err)) throw err;
+      const { symbol } = payload;
+      const { leg, unit } = cover;
+      const full = this.coverSize(symbol, cover, cover.held + cover.entries);
+      const smaller = this.coverSize(symbol, cover, cover.held);
+      if (!(smaller > 0 && smaller < full)) throw err;
+      payload[sizeKey] = `${smaller}`;
+      payload.clientOid = uuid();
+      let data: any;
+      try {
+        data = await this.postStopOnce(endpoint, payload, sizeKey);
+      } catch (second: any) {
+        this.emitter.emit(
+          'warning',
+          this.definiteRefusals.has(second)
+            ? `Your ${symbol} ${leg} was not placed, so ${full} ${unit} has no ${leg}. Check your position and add one.`
+            : `We couldn’t confirm your ${symbol} ${leg}, so ${full} ${unit} may have no ${leg}. Check your open orders and position.`,
+        );
+        throw second;
+      }
+      const missing = adjust(full - smaller, this.store.marketsBySymbol[symbol].precision.amount);
+      this.emitter.emit(
+        'warning',
+        `Your ${symbol} ${leg} covers ${smaller} ${unit}. The other ${missing} ${unit} has no ${leg}. Check your position and add one if you need it.`,
+      );
+      return data;
+    }
+  };
+
   private placeUtaStrategyOrders = async (payloads: Array<Record<string, any>>) => {
     const newOrderIds: string[] = [];
 
     for (const payload of payloads) {
       try {
-        const { data } = await this.unlimitedXHR.post(ENDPOINTS.UTA_PLACE_STRATEGY_ORDER, payload);
-
-        if (!isBitgetSuccessCode(data?.code)) {
-          throw new Error(data?.msg || 'Bitget UTA place strategy order request failed');
-        }
+        const data = await this.postStop(ENDPOINTS.UTA_PLACE_STRATEGY_ORDER, payload, 'qty');
 
         const orderId = data?.data?.orderId || data?.data?.clientOid || payload.clientOid;
         if (orderId) newOrderIds.push(orderId);
@@ -2470,11 +2684,7 @@ export class BitgetExchange extends BaseExchange {
         const endpoint =
           payload.planType === 'track_plan' ? ENDPOINTS.PLACE_TRAILING_STOP_ORDER : ENDPOINTS.PLACE_ALGO_ORDER;
 
-        const { data } = await this.unlimitedXHR.post(endpoint, payload);
-
-        if (parseInt(data.code || '0') !== 0) {
-          throw new Error(data.msg);
-        }
+        const data = await this.postStop(endpoint, payload, 'size');
 
         if (data?.data?.orderId) {
           newOrderIds.push(data.data.orderId);
@@ -3391,6 +3601,49 @@ export class BitgetExchange extends BaseExchange {
     return rounded > value ? adjust(rounded - step, step) : rounded;
   };
 
+  // What a stop sent after `batch` may cover: the position plus the entries on its side, less the
+  // orders that close it. Undefined when nothing in the batch changes the size.
+  private stopCoverFor = (
+    opts: PlaceOrderOpts | Order,
+    positions: Position[],
+    batch: PlaceOrderOpts[],
+    isHedged: boolean,
+  ): StopCover | undefined => {
+    const market = this.store.marketsBySymbol[opts.symbol];
+    if (!market || opts.amount === 0) return undefined;
+    const protectedSide = opts.side === OrderSide.Buy ? PositionSide.Short : PositionSide.Long;
+    let entries = 0;
+    let closes = 0;
+    for (const order of batch) {
+      if (order.symbol !== opts.symbol) continue;
+      const amount = this.planTypeComparableAmount(order);
+      const effect = partEffect({ side: order.side, isReducing: isReducing(order) }, opts.side, isHedged);
+      if (effect === 'opens') entries += amount;
+      if (effect === 'closes') closes += amount;
+    }
+    if (entries === 0 && closes === 0) return undefined;
+    const sizeOf = (isProtected: boolean) => {
+      const position = positions.find(
+        (p) => p.symbol === opts.symbol && (p.side === protectedSide) === isProtected && p.contracts > 0,
+      );
+      return position ? this.floorToLot(opts.symbol, this.stopPositionSize(position)) : 0;
+    };
+    return {
+      side: opts.side,
+      isHedged,
+      requested: this.planTypeComparableAmount(opts),
+      // One-way: an opposite position is closed by the entries first.
+      held: sizeOf(true) - (isHedged ? 0 : sizeOf(false)) - closes,
+      entries,
+      leg: opts.type === OrderType.TakeProfit ? 'take profit' : 'stop loss',
+      unit: this.stopSizeUnit(market),
+    };
+  };
+
+  // The unit an order's amount is in, and the position's size in that unit.
+  protected stopSizeUnit = (market: Market): string => market.base;
+  protected stopPositionSize = (position: Position): number => position.contracts;
+
   // amount === 0 is the product's "full position" sentinel (isFullStop) and must
   // keep mapping to pos_loss/pos_profit — do not size it from the position.
   protected selectPlanTypeAndAmount = (opts: PlaceOrderOpts | Order, positions: Position[]): [string, number] => {
@@ -3443,7 +3696,10 @@ export class BitgetExchange extends BaseExchange {
     throw new Error(`Unknown order type: ${opts.type}`);
   };
 
-  protected getOrderPlanTypeAndAmount = async (opts: PlaceOrderOpts | Order): Promise<[string, number]> => {
+  protected getOrderPlanTypeAndAmount = async (
+    opts: PlaceOrderOpts | Order,
+    batch: PlaceOrderOpts[] = [],
+  ): Promise<[string, number, StopCover?]> => {
     const positions =
       opts.amount === 0 || opts.type === OrderType.TrailingStopLoss
         ? this.store.positions
@@ -3452,6 +3708,12 @@ export class BitgetExchange extends BaseExchange {
             opts.side === OrderSide.Buy ? PositionSide.Short : PositionSide.Long,
           );
 
+    if (batch.length > 0 && opts.type !== OrderType.TrailingStopLoss) {
+      const isHedged = (await this.getOrFetchPositionMode(opts.symbol)) === PositionMode.Hedged;
+      const cover = this.stopCoverFor(opts, positions, batch, isHedged);
+      const size = cover ? this.coverSize(opts.symbol, cover, cover.held + cover.entries) : 0;
+      if (size > 0) return [opts.type === OrderType.TakeProfit ? 'profit_plan' : 'loss_plan', size, cover];
+    }
     return this.selectPlanTypeAndAmount(opts, positions);
   };
 }
