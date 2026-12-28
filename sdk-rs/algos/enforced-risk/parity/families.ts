@@ -335,8 +335,9 @@ export const CORE_FAMILIES: Record<string, Family> = {
     run: ({ book, candidate }: { book: BookSpec; candidate: never }) => decideEnforcedRisk(buildBook(book), candidate),
   },
   enforceOpeningRisk: {
-    cases: 2500,
+    cases: 3100,
     input: (rng) => {
+      if (rng.chance(0.2)) return restingBesideStopsInput(rng);
       if (rng.chance(0.04)) {
         const book = entryStopRepairDraw(rng);
         const { center, lot } = sceneOf(book);
@@ -772,6 +773,59 @@ const partialBesideFullInput = (rng: Rng) => {
       attachedStop: at(rng.int(80, 98)),
     },
     edit: { orderId: 'full', fromPrice: at(full), toPrice: at(rng.int(76, 97)), reduceOnly: true },
+  };
+};
+
+/**
+ * A limit with its own stop that adds to a position closed by a whole stop, sized stops left beside it, which `genBook`
+ * seldom draws: the strict count prices every lot at the farthest stop, and the venue's listed worlds decide.
+ */
+const restingBesideStopsInput = (rng: Rng) => {
+  const side = sideOf(rng);
+  const at = (price: number) => (side === PositionSide.Long ? price : 200 - price);
+  const market = { ...LINEAR_BTCUSDT, takerFee: rng.pick([0, 0.0005]), precision: { amount: 0.5, price: 0.01 } };
+  const position = { extra: { stopScope: OrderStopScope.Position } };
+  const held = rng.int(1, 2);
+  const orders = [
+    ...(rng.chance(0.85)
+      ? [stopOrder(side, at(rng.int(75, 94)), 0, { id: 'whole', ...(rng.chance(0.5) ? position : {}) })]
+      : []),
+    ...Array.from({ length: rng.int(1, 2) }, (_, i) =>
+      stopOrder(side, at(rng.int(60, 96) + 0.5), rng.chance(0.6) ? held : rng.pick([0.5, 1, 3]), { id: `sized${i}` }),
+    ),
+    ...Array.from({ length: rng.pick([0, 0, 1]) }, (_, i) => {
+      const price = rng.int(80, 98);
+      return limitEntry(side, at(price), 1, { id: `entry${i}`, stopLoss: at(rng.int(70, price - 1) + 0.25) });
+    }),
+  ];
+  const { nativeRemaining: remaining, ...data } = enforcedRiskBook({
+    market,
+    bufferBps: rng.pick([0, 5]),
+    referencePrice: 100,
+    maxLoss: { kind: 'amount', value: rng.int(20, 100) },
+    positions: [openPosition(side, held, 100, market)],
+    orders,
+    farthestBrackets: side === PositionSide.Long ? { long: at(60) } : { short: at(60) },
+  });
+  const price = rng.int(80, 98) + 0.75;
+  // a second leg, a leg past the market or a stop on the wrong side of it is no listed world
+  const legs = [
+    { price: at(rng.chance(0.05) ? 101 : price), nativeSize: rng.pick([0.5, 1, 2, 4]), marketFilled: false },
+    ...(rng.chance(0.2) ? [{ price: at(price - 1), nativeSize: 1, marketFilled: false }] : []),
+  ];
+  const book: BookSpec = {
+    ...data,
+    hooks: { nativeRemaining: Object.fromEntries(orders.map((order) => [order.id, remaining(order)])) },
+  };
+  return {
+    book,
+    candidate: {
+      side: entrySideOf(side),
+      legs,
+      attachedStop: at(rng.int(70, 97)),
+      ...(rng.chance(0.5) ? { ownStop: true } : {}),
+    },
+    mode: rng.pick(['cap', 'refuse']),
   };
 };
 

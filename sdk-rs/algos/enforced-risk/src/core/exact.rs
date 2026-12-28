@@ -129,7 +129,7 @@ pub(crate) struct ExactWorlds {
     pub(crate) max_loss: f64,
 }
 
-/// `exactVenueWorlds`'s `opening`: an at-once opening held from the start with its own attached stop.
+/// `exactVenueWorlds`'s `opening`, with its own attached stop: held from the start, or resting on the loss side.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ExactOpening {
     pub(crate) legs: Vec<Leg>,
@@ -1060,14 +1060,29 @@ pub(crate) fn exact_venue_worlds(
             if leg.native_size == 0.0 {
                 continue;
             }
-            if !valid_size(Some(leg.native_size)) || !leg.market_filled || leg.trigger.is_some() {
+            if !valid_size(Some(leg.native_size)) || leg.trigger.is_some() {
+                return None;
+            }
+            let rests = !leg.market_filled;
+            if rests
+                && (!valid_price(Some(leg.price))
+                    || !after(leg.price, reference)
+                    || bracket.is_some_and(|bracket| !after(bracket, leg.price)))
+            {
                 return None;
             }
             entries.push(ExactEntry {
                 id: format!("opening:{}", entries.len()),
-                index: None,
-                price: None,
-                fill_price: at_once_fill(leg.price),
+                index: rests.then(|| {
+                    optional += 1;
+                    optional - 1
+                }),
+                price: rests.then_some(leg.price),
+                fill_price: if rests {
+                    leg.price
+                } else {
+                    at_once_fill(leg.price)
+                },
                 size: leg.native_size,
                 partial: may_part(leg.native_size),
                 bracket,
