@@ -93,8 +93,8 @@ export const EMPTY_RESERVATIONS: EnforcedRiskReservations = { sends: [], journal
 export interface CliTradeSpec {
   readonly exchangeName: string;
   readonly market: Market;
-  /** `market.limits.amount.min`, in the venue's published units; 0 when unpublished. */
-  readonly minimumAmount: number;
+  /** The smallest order the venue takes, in order units (`cliSmallestOrder`); only a gate decision reads it. */
+  readonly minimumAmount?: number;
   readonly reduceOnlyMarket: boolean;
   readonly balanceInQuote: boolean;
   /** The margin-currency slice plus its unrealized PnL; NaN while no balance is loaded. */

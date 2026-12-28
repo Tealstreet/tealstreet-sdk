@@ -84,8 +84,6 @@ const SOCKET: Config = Config {
 /// A book that skipped an update is unsubscribed, then subscribed again for a
 /// fresh snapshot this long after.
 const RESUBSCRIBE_DELAY_MS: f64 = 100.0;
-/// A public feed carrying tickers or books with no data this long has lost its subscriptions.
-const PUBLIC_SILENCE_MS: f64 = 60_000.0;
 /// Bybit closes a public socket that subscribes too fast: ten topics per
 /// message, one message per pace interval.
 const TOPICS_PER_SUBSCRIBE: usize = 10;
@@ -1474,7 +1472,7 @@ impl BybitLinear {
                     close_floors: &[],
                     // Tickers and books stream all session; a socket with only those gone quiet is dead.
                     data_silence: matches!(channel, Channel::Public).then_some(DataSilence {
-                        after_ms: PUBLIC_SILENCE_MS,
+                        after_ms: DataSilence::AFTER_MS,
                         streams: &["tickers.", "orderbook."],
                     }),
                 });
@@ -3640,6 +3638,34 @@ impl Venue for BybitLinear {
 
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_ordinary(cx);
+    }
+
+    /// By order id Bybit answers any status, up to the last 500 closed orders
+    /// (docs/v5/order/open-order).
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        // An unnamed symbol maps to linear, which an inverse-only account does not hold.
+        let category = self.category_for(&read.symbol);
+        if read.symbol.is_empty() || !self.category_enabled(category) {
+            cx.gone_order_read(read.token, None);
+            return;
+        }
+        self.select_category(category);
+        let query = sign::Query::new()
+            .str("category", self.paths.category)
+            .str("symbol", &read.symbol)
+            .str("orderId", &read.id);
+        self.send_read(
+            cx,
+            Rest::get("/v5/order/realtime", query).signed(),
+            Then::Account(account::Request::GoneOrder {
+                token: read.token,
+                id: read.id,
+            }),
+        );
     }
 
     fn refreshes_orders(&self) -> bool {
