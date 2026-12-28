@@ -1428,7 +1428,7 @@ fn an_option_amend_acknowledging_another_order_is_unknown() {
 
 /// O4 (D2): an absent option cancels nothing locally; one fresh read decides.
 #[test]
-fn an_absent_option_cancel_fences_and_reads_instead_of_cancelling_locally() {
+fn an_absent_option_cancel_reads_instead_of_cancelling_locally() {
     let mut h = ready(true);
     h.message("/private", EXISTING_OPTION);
     h.command(Command::CancelOrders {

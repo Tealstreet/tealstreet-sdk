@@ -598,6 +598,26 @@ fn cfm_contracts_are_normalized_and_settings_are_cross_oneway() {
     );
     assert!(s.e.store().market("BTC-USD").is_some());
 }
+/// TEAL-1258: a contract the SDK does not list is named; one it lists but cannot read is not.
+#[test]
+fn a_position_on_an_unlisted_contract_leaves_the_others_proven() {
+    let listed = CFM_POSITIONS;
+    let unlisted = listed.replace(
+        "[{",
+        r#"[{"product_id":"NEW-CDE","side":"LONG","number_of_contracts":"1","avg_entry_price":"1","current_price":"1","unrealized_pnl":"0"},{"#,
+    );
+    let unreadable = unlisted.replace("SHORT", "SIDEWAYS");
+    for (body, except, proven) in [(unlisted, "NEW-CDE", true), (unreadable, "", false)] {
+        let mut s = Session::new("DEFAULT", false);
+        s.positions = Some(body);
+        let s = s.ready();
+        let store = s.e.store();
+        assert!(!store.positions_complete());
+        assert_eq!(store.positions_complete_except().join(","), except);
+        assert_eq!(store.positions_complete_for("BTC-CDE"), proven);
+        assert!(!store.positions_complete_for("NEW-CDE"));
+    }
+}
 #[test]
 fn intx_balance_upnl_is_recomputed_from_positions() {
     let s = Session::new("INTX", false).ready();

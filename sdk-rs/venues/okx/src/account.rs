@@ -1558,7 +1558,19 @@ impl Okx {
                 (p.clone(), risk)
             })
             .collect();
-        let rows = builder.commit(current, |(p, _)| p.id.clone());
+        // Another mode's flat row must not stand in for a stored position whose own row was rejected.
+        let rows = builder.commit(current, |(p, _)| {
+            if closes_another(cx.store, p) {
+                String::new()
+            } else {
+                p.id.clone()
+            }
+        });
+        let live: HashSet<_> = rows
+            .iter()
+            .filter(|(p, _)| !flat(p))
+            .map(|(p, _)| p.id.clone())
+            .collect();
         let changed: HashSet<_> = self
             .account
             .position_versions
@@ -1568,12 +1580,12 @@ impl Okx {
             .collect();
         self.account.risk.retain(|id, _| changed.contains(id));
         for (position, risk) in rows {
-            if changed.contains(&position.id) {
+            if changed.contains(&position.id) || (flat(&position) && live.contains(&position.id)) {
                 continue;
             }
             Self::setting(cx, &position);
             self.account.risk.insert(position.id.clone(), risk);
-            if position.contracts != 0.0 || position.notional != 0.0 {
+            if !flat(&position) {
                 positions.push(position);
             }
         }
@@ -1585,12 +1597,12 @@ impl Okx {
                 .cloned(),
         );
         // Clean pushes that overtook this read are merged above, so a proven list stays proven.
-        let kept = cx.store.positions_complete();
-        let whole = !rejected && join.unlisted.is_empty();
+        let kept = !self.positions_prove_nothing(cx);
         let proven = kept || self.account.positions_heard == join.positions_heard;
         cx.store.set_positions(positions);
-        cx.store.reconcile_positions(whole && proven);
-        if !proven {
+        cx.store
+            .reconcile_positions_except(!rejected && proven, &join.unlisted);
+        if !proven || cx.store.positions_outlisted() {
             self.reread_positions(cx);
         }
         if self.account.balance_version <= join.balance_version {
@@ -1643,8 +1655,13 @@ impl Okx {
         }
     }
 
+    /// The list says nothing of absence, not even for the listed markets.
+    fn positions_prove_nothing(&self, cx: &Cx<'_, Pending>) -> bool {
+        !cx.store.positions_complete() && cx.store.positions_complete_except().is_empty()
+    }
+
     /// Until a list lands with no position frame meanwhile, a missing row proves nothing (TEAL-1258).
-    fn reread_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+    pub(crate) fn reread_positions(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.positions_reread.is_none() && !cx.frame_fed() {
             self.account.positions_reread = Some(cx.set_timer(POSITIONS_REREAD_MS));
         }
@@ -2032,7 +2049,7 @@ impl Okx {
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
         if self.account.positions_reread == Some(timer) {
             self.account.positions_reread = None;
-            if !cx.store.positions_complete() {
+            if cx.store.loaded().positions && self.positions_prove_nothing(cx) {
                 self.reconcile(cx, false);
             }
             return true;
@@ -2755,6 +2772,7 @@ impl Okx {
                 let mut valid = false;
                 let mut unread = false;
                 let mut named = HashSet::new();
+                let missing = cx.store.positions_complete_except().to_vec();
                 let readable = serde_json::from_str::<Vec<PositionRow<'_>>>(data.get())
                     .is_err()
                     .then(|| readable_rows(data.get()))
@@ -2763,6 +2781,9 @@ impl Okx {
                 let decoded =
                     json::each::<PositionRow<'_>>(rows, |row| {
                         if let Some((p, risk)) = self.position(cx, &row) {
+                            if closes_another(cx.store, &p) {
+                                return;
+                            }
                             valid = true;
                             named.insert(p.id.clone());
                             self.account.revision += 1;
@@ -2778,6 +2799,10 @@ impl Okx {
                             cx.store.upsert_position(p);
                         } else if cx.store.market_by_id(row.inst_id).is_some() {
                             unread = true;
+                        } else if missing.iter().any(|name| **name == *row.inst_id) {
+                            // The list already misses it: only its end needs a new one.
+                            let size = row.pos.parse::<f64>();
+                            unread |= !size.is_ok_and(|size| size.is_finite() && size != 0.0);
                         } else if row.pos.parse::<f64>().ok() != Some(0.0) {
                             unread = true;
                             cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED,
@@ -2980,10 +3005,11 @@ impl Okx {
                     pos.abs() * mark * m.contract_size.unwrap_or(1.0)
                 },
                 leverage,
-                margin_type: Some(if p.mgn_mode == "cross" {
-                    MarginType::Cross
-                } else {
+                // It decides a closing order's `tdMode`, so a row that names no mode stays cross.
+                margin_type: Some(if p.mgn_mode == "isolated" {
                     MarginType::Isolated
+                } else {
+                    MarginType::Cross
                 }),
                 position_mode: Some(if cx.store.hedged() {
                     PositionMode::Hedged
@@ -3228,6 +3254,13 @@ impl Okx {
                         } else {
                             None
                         },
+                        // Hedge mode ignores `reduceOnly`, so only the row's own leg says what
+                        // it closes (TEAL-487). Net-mode rows name `net`.
+                        position_side: match o.pos_side {
+                            "long" => Some(PositionSide::Long),
+                            "short" => Some(PositionSide::Short),
+                            _ => None,
+                        },
                         ..OrderExtra::default()
                     }),
                 }
@@ -3249,6 +3282,20 @@ pub(crate) fn trigger(value: &str) -> StopTriggerType {
         "index" => StopTriggerType::IndexPrice,
         _ => StopTriggerType::LastPrice,
     }
+}
+
+fn flat(position: &Position) -> bool {
+    position.contracts == 0.0 && position.notional == 0.0
+}
+
+/// OKX sends a size-0 row for the cross position when an entry is placed or cancelled beside an
+/// isolated one. Both share our position id, so only a row in the held mode closes it (TEAL-1313).
+fn closes_another(store: &safe_cex_engine::Store, row: &Position) -> bool {
+    flat(row)
+        && store
+            .positions()
+            .iter()
+            .any(|held| held.id == row.id && held.margin_type != row.margin_type)
 }
 
 /// An open position row on a listed market whose only missing input is a price.

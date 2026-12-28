@@ -390,6 +390,9 @@ pub struct Candidate {
     pub position_side: Option<PositionSide>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_stop: Option<f64>,
+    /// `ownStop?: true`. `attached_stop` is the trader's own, on a side Auto SL does not manage.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_stop: bool,
 }
 
 /// `Omit<EnforcedRiskCandidate, 'legs' | 'attachedStop'>` (`EnforcedRiskAutoStopOptions.candidate`).
@@ -417,6 +420,14 @@ pub struct ReservationRef {
 pub type OrderHook<T> = Rc<dyn Fn(&Rc<Order>) -> T>;
 pub type EntryHook<T> = Rc<dyn Fn(&Rc<WorkingEntry>) -> T>;
 
+/// TS: `EnforcedRiskBook.entryStopRefused`: the entries the venue's engine refuses, before sending, when they carry a
+/// stop loss (TEAL-1038).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryStopRefused {
+    pub resting: bool,
+    pub market: bool,
+}
+
 /// TS: EnforcedRiskBook. Not serde: the parity layer builds books itself. Hooks receive the very
 /// `Rc` stored in `orders` / `extra_entries`, so identity-keyed hooks (`withReservations`) resolve.
 #[derive(Clone)]
@@ -434,6 +445,7 @@ pub struct Book {
     pub farthest_brackets: PerSide,
     pub reduce_only_market: bool,
     pub attached_stop_on_resting: bool,
+    pub entry_stop_refused: Option<EntryStopRefused>,
     pub entry_stop_replacement_of: Option<OrderHook<Option<EntryStopReplacement>>>,
     /// `number | null | undefined`: `None` undefined, `Some(None)` null.
     pub bracket_stop_of: Option<OrderHook<Option<Option<f64>>>>,
@@ -466,6 +478,7 @@ impl fmt::Debug for Book {
             .field("farthest_brackets", &self.farthest_brackets)
             .field("reduce_only_market", &self.reduce_only_market)
             .field("attached_stop_on_resting", &self.attached_stop_on_resting)
+            .field("entry_stop_refused", &self.entry_stop_refused)
             .field(
                 "entry_stop_replacement_of",
                 &hook(self.entry_stop_replacement_of.is_some()),

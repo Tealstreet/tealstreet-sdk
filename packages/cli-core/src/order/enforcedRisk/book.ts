@@ -64,6 +64,16 @@ export const cliNativeLotStep = (market: Market, exchangeName: string): number |
 export const nativeRemainingOf = (orders: readonly Order[]): Record<string, number> =>
   Object.fromEntries(orders.map((o) => [o.id, o.extra?.remainingNative ?? o.remaining]));
 
+/**
+ * The smallest order the venue takes, in the units orders are sized in, or 0 while its engine states none. Only the
+ * engine knows it: OKX, BloFin and MEXC publish `limits.amount.min` in coins but count orders in contracts. The engine
+ * still holds each order to its own type's minimum, so the smaller one is enough here.
+ */
+export const cliSmallestOrder = (exchange: ExchangeLike, symbol: string): number => {
+  const of = (market: boolean) => exchange.sliceMinimum?.(symbol, { market, reduceOnly: true })?.minimum ?? 0;
+  return Math.min(of(true), of(false));
+};
+
 export const cliTradeSpec = (exchange: ExchangeLike, market: Market): CliTradeSpec => {
   const store = exchange.store ?? {};
   const { symbol } = market;
@@ -71,11 +81,11 @@ export const cliTradeSpec = (exchange: ExchangeLike, market: Market): CliTradeSp
   const ticker = store.tickers?.find((t) => t.symbol === symbol);
   const orders = (store.orders ?? []).filter((o) => o.symbol === symbol);
   const lotStep = cliNativeLotStep(market, exchange.name);
-  const min = market.limits?.amount?.min;
+  const { max } = market.limits?.amount ?? {};
   return {
     exchangeName: exchange.name,
     market,
-    minimumAmount: positive(min) ? min : 0,
+    maximumAmount: positive(max) ? max : 0,
     reduceOnlyMarket: reduceOnlyMarket(market),
     balanceInQuote: cliBalanceInQuote(exchange.name, market, store.balance),
     // the margin-currency slice plus its unrealized PnL (§3.1); NaN while unread, which the gate refuses as not loaded

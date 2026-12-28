@@ -345,6 +345,7 @@ export const genBook = (rng: Rng, scene: Scene = genScene(rng)): BookSpec => {
     farthestBrackets: sideRecord(0.4, stopFor) ?? {},
     reduceOnlyMarket: rng.chance(0.6),
     attachedStopOnResting: rng.chance(0.5),
+    ...(rng.chance(0.15) ? { entryStopRefused: { resting: rng.chance(0.7), market: rng.chance(0.7) } } : {}),
     ...(extraEntries.length > 0 ? { extraEntries } : {}),
     ...(rng.chance(0.2) ? { frozenMaxLoss: sideRecord(1, () => rng.pick([5, 50, 200, -1])) } : {}),
     ...(rng.chance(0.15) ? { autoStopMaxAdverseMoveBps: sideRecord(1, () => rng.pick([100, 500, 2000, 0])) } : {}),
@@ -391,6 +392,15 @@ export const genCandidate = (rng: Rng, book: BookSpec): EnforcedRiskCandidate =>
       ? { attachedStop: priceAt(scene, scene.center, rng.range(0.5, 10), lossSign(positionSide)) }
       : {}),
   };
+};
+
+/**
+ * The candidate, half the time marked as carrying the trader's own stop: only where auto stop loss takes no part. Read
+ * off the size, not drawn, so no case after it moves.
+ */
+export const withOwnStopMark = (candidate: EnforcedRiskCandidate, book: BookSpec): EnforcedRiskCandidate => {
+  const lots = Math.round(candidate.legs[0].nativeSize / book.ctx.market.precision.amount);
+  return candidate.attachedStop !== undefined && lots % 2 === 0 ? { ...candidate, ownStop: true } : candidate;
 };
 
 /**

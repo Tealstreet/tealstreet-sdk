@@ -45,6 +45,28 @@ Position population proof and the venue rejection audit are documented in
 [`POSITION_COMPLETENESS.md`](POSITION_COMPLETENESS.md). Consumers must require
 `loaded.positionsComplete` before interpreting an empty table as flat.
 
+`positionsCompleteExcept`, beside `loaded` (section 39 `POSITIONS_COMPLETE_EXCEPT`, sent after
+STATUS), names the only symbols a list that is otherwise whole can't show: positions on markets
+the SDK doesn't list, by the symbol or id they would be listed under (TEAL-1258).
+`positionsComplete` stays unset beside it, so a reader that knows only that flag proves nothing,
+as before.
+
+- A listed symbol with no row is flat when the list is current (`positionsStale` clear) and either
+  `positionsComplete` is set, or the names are present and neither its symbol nor its market id is
+  among them (`Store::positions_complete_for`). A named symbol, and any symbol the SDK doesn't
+  list, proves nothing.
+- Absent beside an unset `positionsComplete` means nothing is proven: a row nobody could read well
+  enough to name, a row of a listed market that couldn't be read, a read that didn't hold, more
+  than 64 names, or an older source.
+- A venue passes what it couldn't show to `reconcile_positions_except`: the symbol or id the store
+  would list the market under, only where its own market lookup found nothing, and `""` for any
+  other row it couldn't map (`RowAdmission::reject_in` keeps both). It answers `readPositions` after
+  such a list with `FreshPositions::unmapped`; `failed` would take the names away again.
+- A market listed later ends the exception until the next list, since its row can be shown now. A
+  list whose read was sent before the listing can't name anything either: the store refuses the
+  names, so its list is plainly incomplete. OKX and GRVT then list again themselves
+  (`Store::positions_outlisted`); the others poll.
+
 `loaded.ordersStale` (STATUS loaded bit 6) means a socket that carries account
 orders closed or reopened, and the account has not been listed whole since.
 `loaded.orders` stays true and the last rows stay visible, so reads and cancels
@@ -189,6 +211,14 @@ The historical `parity/MANIFEST-SPEC.md` was removed with the old JS-emulating
 port in `e3c58fb1eb`. Its representation and deliberate-divergence decisions
 do not require a second currency field here: AGT-391 already established this
 USD/native pair. The retained TS references mirror the mark-first policy.
+
+## Position and order places (TEAL-1263)
+
+A position or open order keeps its place in the store's list while it is listed, whatever
+order a venue, a fill handler or a frame lists it in; new rows go last. `Store::set_positions`,
+`set_orders`, `commit_orders_read` and frame ingest (across `reset_account` too) enforce it, so
+venues may rebuild a list in any order. A row that left the list and returns is new, and so is
+an order whose id changed. A restarted host has no earlier places and starts from the venue's order.
 
 ## Commands
 
@@ -646,6 +676,36 @@ The published WEEX and Orderly error tables contain no dedicated codes for eithe
 case; their command errors stay untyped. Backpack's REST error schema likewise
 has no documented dedicated code, so its new mapping uses documented stream
 expiry reasons only. No speculative code or message-substring mapping is added.
+
+### A cancel that finds its order already gone (TEAL-1262)
+
+"Order not found" proves only that an order is not open: it may have filled. A venue with the
+engine feature `gone-orders` names such an order with `Cx::cancel_found_gone` before it completes
+a plain cancel, and the engine (`engine/src/gone_order.rs`) holds that success until the venue's
+own status of the order says how it ended:
+
+- cancelled, expired or refused by the venue: the cancel succeeds;
+- filled: it is `Rejected` with `ORDER_GONE`, "already filled". Beside another order the same
+  command did cancel, the whole is Unknown and `elements` says which was which;
+- triggered, unreadable or not shown in time: Unknown, "check your fills". Nothing is guessed.
+
+The engine keeps each named order's row, or a symbol cancel-all's symbol, from when the cancel was
+sent, because a fill often takes the row before the cancel is answered; `GoneRead` carries them.
+Without the symbol its read needs, a venue answers `None` at once and sends nothing.
+
+An answer that already proves the end is passed as `end` and costs no read. Otherwise the venue
+answers `Venue::read_gone_order` with `Cx::gone_order_read`: one read at a time per engine, asked
+again after 400 ms, all inside 5 s per command or the caller's own deadline if sooner. A cancel-all
+of many gone orders therefore never sends one read per order at once.
+
+A leg attached to an entry goes with an entry cancelled unfilled; any fill may have armed it on the
+position. So where only the entry's row can speak for a leg, `OrderEnd::of_attached` takes it as
+cancelled only on an explicit zero fill; anything else leaves the leg Unknown.
+
+Edits and stop moves that cancel first are never held: they settle their own cancel. A command that
+fails for another reason ends at once without reads, so the venue must record its gone rows as
+Unknown (`closed_unconfirmed`), never as applied. Wired: AsterDEX, Binance, BingX, Bitget, Bitunix,
+BloFin, Bybit, Kraken futures, OKX, Paradex and Phemex. Hyperliquid has its own read (`trading/cancel_check.rs`) with the same words.
 
 ## Stop sizes that round to zero (TEAL-1165)
 

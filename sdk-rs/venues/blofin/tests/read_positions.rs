@@ -222,6 +222,10 @@ fn an_owned_row_outside_the_catalogue_is_named_and_a_flat_one_is_not() {
         "{:?}",
         done(&h, 70)
     );
+    assert_eq!(
+        h.e.store().positions_complete_except().join(","),
+        "DOGE-USDT"
+    );
 
     let flat = row.replace("\"positions\":\"4\"", "\"positions\":\"0\"");
     let mut h = started();

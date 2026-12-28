@@ -1887,6 +1887,31 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   what it was), and any other mode clears it. The algo host reads whether any live holder
   maintains, and a count of maintaining holds ever recorded (a held socket that stops standing
   down counts too); any other live holder makes the account the client's. It never takes the TEAL-648 lease.
+- **Says what it places to pages it cannot see (TEAL-1248).** A LOCAL page on another device never attaches here, so
+  neither side saw the other and an account could get two stops. A client's `risk.policy` may name the opaque `lease` key
+  its pages claim the TEAL-648 lease by. While the resident is the writer and Auto SL is on, the event link repeats
+  `writers {owner, lease, covers}` every 2 s (`event_link/writers.rs`); the hub shows it beside that lease and such a page
+  leaves the covered stops to the server. `covers` names every kind of stop the resident places, so a new kind must be
+  added in `say_cover`. Any end (a client takes over, Auto SL off, a stop, a drop or a panic) goes at once; a dead box or
+  link lapses in 8 s and the page places again. With no key nothing is said. Two stops for a while beat none.
+- **Says nothing it cannot do (TEAL-1248).** The resident drops the cover when a placement was refused or failed, and when
+  it has waited `COVER_KEPT_MS` (8 s) for current lists, for a placement's answer or for an unknown one's outcome; a
+  shorter wait never flips the maintainer. Either list out of date counts on every venue, also where the resident still
+  plans on it: a position opened meanwhile does not show there. A rate-limited placement counts as an unknown one. It keeps trying, and its `writers` entry says `asks`: the hub answers `pages`
+  with what the page holding the lease says it places. The resident stops writing only while such a page says `autoStop`
+  (`page_places`), so with no page, an older page or an older hub it writes as before. The cover comes back once the lists
+  are current and the failed side holds its stop, is flat or is excluded, with the takeover below. The settle is skipped
+  only when the hub just said no page places them and none did meanwhile.
+  **One write stays its own (`cancel_orphans`):** on Coinbase US futures, where reduce-only is not enforced, it still
+  cancels a stop it placed whose side is flat, once both lists were read again since it saw that. The page cannot: the
+  stop has no tag, so it takes it for the trader's. A refused cancel is told once and tried again after 2 s, then up to 60 s.
+- **Takeover from a page it could not see.** When it starts saying so, its first write waits `TAKEOVER_SETTLE`, and the
+  maintainer (`MaintainerState::take_over`) removes no extra stop on a symbol until a complete positions list and an
+  orders read, both later than that, are in. An extra that read shows goes only at the kept stop's price or farther: the
+  nearer one TEAL-692 would remove stays. Where the engine can prove no such read, the extra stays: the read is asked for
+  again with a capped backoff for as long as it is wanted, and logged once when that passes a minute.
+  A page's stop is known by the auto stop tag, or as the whole stop holding the side's one slot. Where a venue lists it
+  with neither, the resident waits `OWNERSHIP_GIVE_UP_MS` (30 s) and then places its own beside it, and both stay.
 - **Not on Coinbase spot (`refuses_auto_stops`).** It holds no position for a stop to protect. The resident sends nothing
   there, tells a joiner `client`, and logs why once per account host. Coinbase futures and perpetuals are maintained since
   TEAL-1122 ("Coinbase US futures" below).
@@ -2315,12 +2340,31 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
     the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,
     `adopt_own_legs_after_fill`), which is how the page knows its own stop after a take profit
     rebuilds it under a new id. The resident has it off (`is_own_leg_after_fill` under
-    `AutoStopState::resident`, TEAL-871), so there a rebuilt stop reads as the trader's: the
-    resident stands aside on that whole-stop slot rather than adopting by price. On the page the path
+    `AutoStopState::resident`, TEAL-871), so on Bitunix a rebuilt stop reads as the trader's: the
+    resident stands aside on that whole-stop slot rather than adopting by price.
+    **On Orderly it follows its own stop across a rebuild (TEAL-1005, `follow_rebuilt_slot_stop`).**
+    The price alone proves nothing, so all of this must hold on complete order lists: its own whole
+    stop was listed on that symbol and side at that trigger and is gone; the new one is the only whole
+    stop there and was not there before it; the pair's take profit changed with it, which is what
+    makes Orderly rebuild; it shows within 30 s, in the same open trade. Either row may change first. The new
+    stop may be listed before the old one leaves. Where the old one leaves first, no stop is placed for up to
+    5 s (`rebuild_wait_left`, `PUT_BACK_MS`), since it would race the rebuild and the trader's new take
+    profit; with none listed by then a first stop goes in as usual, so a stop the trader cancels is put back that
+    much later. As usual includes the 10 s a fresh placement has to show (`WHOLE_PENDING_MS`): a stop that leaves
+    within them is placed again only once they end. The memory ends with the trade, also one whose stop filled and left nothing on the symbol
+    for a pass to look at (`forget_ended_slot_stops`). A trader's claim on the new id
+    or on the one it replaced wins whenever it is heard, and a whole stop a client sends for the trader
+    ends the memory at once. What is left: a trader who, on Orderly's own site, replaces the stop
+    at exactly its price while also changing the take profit cannot be told apart, and that stop is
+    moved as Auto SL's, as it is on the page. The memory is this process's: a pair rebuilt while the box
+    was away, or before a rebuilt account's first look, reads as the trader's. After a restart the followed
+    id is still the resident's (it is in the saved ids), but a late claim on the stop it replaced no longer
+    ends that; a claim on the followed id does (the limit TEAL-931 has too).
+    On the page the path
     carries Auto SL's stop across the rebuild only at its own symbol, side and trigger price; a stop
     left at another price, or on the other side, stays the trader's (TEAL-956,
-    `orderly_keeps_its_stop_rebuilt_under_a_new_id_at_its_price`; the resident's stand-aside:
-    `orderly_resident_stands_aside_on_its_rebuilt_stop`).
+    `orderly_keeps_its_stop_rebuilt_under_a_new_id_at_its_price`). With no take profit changed, the
+    resident stands aside (`orderly_resident_stands_aside_on_its_rebuilt_stop`).
   - Orderly's amount-0 whole-position stop (TEAL-956). It cancels the side's proven
     `POSITIONAL_TP_SL` in the resolved margin mode and re-posts it at the resident's price with
     its take-profit, so the trader's stop price is lost and the new one can be looser. A quantity

@@ -128,7 +128,7 @@ fn size_splits_equally_and_rounds_down() {
 
 #[test]
 fn the_cheapest_planned_order_decides_the_minimum() {
-    // The stop is near 750, where $10 needs 0.014: three levels of 0.05, not four or five.
+    // The stop is near 750 and may fill 10% lower, where $10 needs 0.015: three levels of 0.05, not four or five.
     let params = GridParams {
         size: 0.05,
         max_loss: 10.0,
@@ -189,6 +189,25 @@ fn the_cheapest_planned_order_decides_the_minimum() {
             most_levels: 2,
         })
     );
+}
+
+/// A long's stop is a sell and can fill 10% below its trigger, where the venue checks it.
+#[test]
+fn a_levels_stop_must_still_be_worth_the_minimum_where_it_can_fill() {
+    for (base, slippage) in [(long(), 0.9), (short(), 1.0)] {
+        let stop = plan(&base, &context()).unwrap().stop_price;
+        let cheapest = if slippage < 1.0 {
+            stop * slippage
+        } else {
+            875.0
+        };
+        // The level is one unit, so this is its value at the worst price.
+        for (min_notional, starts) in [(cheapest - 0.01, true), (cheapest + 0.01, false)] {
+            let mut context = context();
+            context.market.min_notional = min_notional;
+            assert_eq!(plan(&base, &context).is_ok(), starts, "{min_notional}");
+        }
+    }
 }
 
 #[test]
@@ -426,6 +445,9 @@ fn unusable_numbers_are_refused() {
     unknown_fee.fees.taker = f64::NAN;
     let mut no_equity = context();
     no_equity.margin = Margin::Cross { equity: 0.0 };
+    // 0 would switch every minimum check off.
+    let mut unknown_minimum = context();
+    unknown_minimum.market.min_notional = 0.0;
     let mut no_digits = context();
     no_digits.market.price_digits = Some(0);
     let mut too_many_digits = context();
@@ -442,6 +464,7 @@ fn unusable_numbers_are_refused() {
         no_equity,
         no_digits,
         too_many_digits,
+        unknown_minimum,
     ] {
         assert_eq!(plan(&base, &context), Err(StartRefusal::InvalidMarket));
     }
@@ -615,8 +638,8 @@ fn a_reanchor_waits_for_flat_settled_and_a_minute() {
 #[test]
 fn a_new_range_below_the_minimum_pauses_and_any_other_failure_stays() {
     let small = GridParams {
-        size: 0.07,
-        max_loss: 14.0,
+        size: 0.076,
+        max_loss: 15.2,
         ..long()
     };
     let start = plan(&small, &context()).unwrap();

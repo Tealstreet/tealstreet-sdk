@@ -8,6 +8,10 @@ The one `21104` fresh-nonce retry belongs to each transaction, not each command;
 definitive lone `21104` refusal with nothing earlier acknowledged ends `Rejected` with cause
 `STALE_NONCE` (TEALSTREET-NEXT-FC5). Every other case: see the README and `Request::Submit`.
 
+Plain cancels (by id and by symbol) live in `src/trading/cancel.rs`: one transaction and one
+outcome per order. One order's failure never stops the others; a rate limit or a refusal of the
+account or key does. An ACK never proves a cancel; see README "Cancelling several orders" (TEAL-1303).
+
 **API key type.** A 64-hex secret is an ECDSA (secp256k1) key: Lighter setup
 (`LocalSigner::from_setup_with_lighter_principal`) declares it
 `Secp256k1Digest` instead of `SchnorrDigest`, and `load_credential` reads the

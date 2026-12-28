@@ -7,6 +7,26 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — combined after #4750 met the PRs merged before it
+
+#4750 raised the cap for the size CI measured on master `138caab4`. The PRs merged between that commit and #4750 (`git log
+--first-parent 138caab4..2db23ee3`) add another 146461 B, so master `673467dd` is 14909 B over. The cap is rule 17 on the size
+measured there: plus the 131072 B reserve, rounded up to a KiB. The family caps are the bot's from #4857.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [23976509](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52291844131/job/161717671075) | 23961600 | 24108032 |
+
+## 2026-12-28 — #4750 raises combined for the gone-order proofs
+
+A plain cancel now waits for proof of how an already gone order ended, with each venue's own read and parser (#4740, #4742,
+#4746, #4750). CI measured `9fa7e441` (master `138caab4` merged in) at the size below, 36384 B over. The cap is rule 17 on
+that: plus the 131072 B reserve, rounded up to a KiB. The family caps stay.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [23830048](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52270788103/job/161650317615) | 23793664 | 23961600 |
+
 ## 2026-12-28 — #4863 landing batch
 
 CI failed the combined module of the batch of reviewed PRs at `fb028417`. Rule 17 on that measured size: plus the 131072 B

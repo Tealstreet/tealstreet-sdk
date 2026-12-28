@@ -1,5 +1,9 @@
 # BingX agent notes
 
+An unread or BingX-refused position mode is unknown, never one-way: any write that picks a
+side or `reduceOnly` goes through `Trading::needs_mode` (TEAL-1164, README "Position mode").
+Commands share one read in flight; a blank answer is read once more, then the stored mode stands.
+
 Protective amend admission preserves the guard's `PROTECTIVE_AMEND_REFUSED` cause
 alongside `invalidInput` / `notSent` so callers can warn based on the typed refusal (TEAL-784).
 
@@ -45,3 +49,7 @@ Resolved proof chains compact at capacity, and proofs age with their retained
 or pending leg client. Routine confirmed moves must not exhaust global pending
 capacity; aged identity replay remains a per-client ambiguity.
 Proof membership uses per-query sets to avoid nested proof scans during import.
+
+The Spot public socket always subscribes `BTC-USDT@ticker`, followed or not, because the
+data-silence limit watches only that stream (TEAL-1312; same reason as Binance Spot's ticker
+connections). An unfollowed BTC price is recorded as received but never written to the store.

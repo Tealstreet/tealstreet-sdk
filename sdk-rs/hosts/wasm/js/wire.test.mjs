@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import { Frame, GREEK_CONVENTIONS, NONE, ORDER_COLUMNS, ORDER_TRIGGER_WORD, SECTION, TICKER_FIELDS, TickerState, marketQuantityUnits, orderEnums, positionEnums } from './wire.mjs';
+import { Frame as ReleasedFrame } from './wire-reference.fixture.mjs';
 
 test('account read markers survive transfer and do not change legacy frames', () => {
   const buffer = new ArrayBuffer(24);
@@ -130,6 +131,29 @@ function numericFrame(sections) {
   }
   return new Frame(structuredClone(buffer, { transfer: [buffer] }));
 }
+
+test('the symbols a position list misses are named, and anything unreadable proves nothing', () => {
+  const kind = SECTION.POSITIONS_COMPLETE_EXCEPT;
+  const words = (section, values, revision) => ({
+    kind: section,
+    revision,
+    length: values.length * 4,
+    write(view, offset) {
+      values.forEach((value, i) => view.setUint32(offset + i * 4, value, true));
+    },
+  });
+  // A one-string table holding "BTC".
+  const strings = words(SECTION.STRINGS, [1, 0, 3, 0x00435442]);
+  const read = (...sections) => numericFrame([strings, ...sections]).positionsCompleteExcept();
+  assert.deepEqual(read(words(kind, [1, 0])), ['BTC']);
+  assert.equal(read(), undefined, 'an older source');
+  for (const [values, revision] of [[[0]], [[0, 0]], [[2, 0]], [[1, 7]], [[1, 0], 1]]) {
+    assert.equal(read(words(kind, values, revision)), undefined);
+  }
+  const many = (count) => words(kind, [count, ...Array(count).fill(0)]);
+  assert.equal(read(many(64))?.length, 64);
+  assert.equal(read(many(65)), undefined, 'more than a list may name');
+});
 
 const tickerTable = (start) => ({
   kind: SECTION.TICKERS,
@@ -833,6 +857,34 @@ test("the venue's no-stop-loss bit (TEAL-963) is additive to triggers and scope"
   assert.equal(frame.orders().stopScope(0), 'position');
   assert.equal(frame.orders().tpTriggerType(0), 'mark_price');
   assert.equal(frame.orders().slTriggerType(0), 'index_price');
+});
+
+test('the hedge leg (TEAL-487) reads both ways across releases', () => {
+  const frame = withStrings(numericFrame([revisedTable(SECTION.ORDERS)]));
+  const count = 2;
+  const data = Math.ceil((frame.first(SECTION.ORDERS).offset + 4 + count * 20) / 8) * 8;
+  const words = data + count * ORDER_COLUMNS.length * 8 + count * 32;
+  const view = new DataView(frame.buffer);
+  // A reader from before the field, and everything the current one read before it.
+  const older = () => {
+    const table = new ReleasedFrame(frame.buffer).orders();
+    return [0, 1].map((i) => [table.tpTriggerType(i), table.slTriggerType(i), table.enums[i], table.price[i]]);
+  };
+  const others = () => {
+    const table = frame.orders();
+    return [0, 1].map((i) => [table.tpTriggerType(i), table.slTriggerType(i), table.stopScope(i), table.stopLossAbsent(i)]);
+  };
+  // An older server leaves the bits clear: the leg is unknown, never guessed.
+  const original = view.getUint32(words, true) | ORDER_TRIGGER_WORD.STOP_LOSS_ABSENT | (2 << ORDER_TRIGGER_WORD.STOP_SCOPE_SHIFT);
+  view.setUint32(words, original, true);
+  assert.equal(frame.orders().positionSide(0), undefined);
+  const before = [older(), others()];
+  for (const [bits, side] of [[1, 'long'], [2, 'short'], [3, undefined]]) {
+    view.setUint32(words, original | (bits << ORDER_TRIGGER_WORD.POSITION_SIDE_SHIFT), true);
+    assert.equal(frame.orders().positionSide(0), side);
+    assert.equal(frame.orders().positionSide(1), undefined);
+    assert.deepEqual([older(), others()], before);
+  }
 });
 
 test('revised table extensions cannot borrow bytes from a later section', () => {

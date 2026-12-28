@@ -2152,11 +2152,26 @@ A page engine's host rejection with no typed kind (the engine's `CommandFailed` 
 message-only text) gets that kind only for a `fetch*`/`refresh*` op whose text is an unanswered
 request (`Request timed out`, transport `disconnect`/`direct-fetch`/`timeout`), as the soft shape
 does. A typed kind stands, and writes stay unclassified (TEALSTREET-NEXT-EQV/EQZ).
+**A listed read lost to `HTTP transport request failed (cause: disconnect)` is sent once more**
+before its command failure is reported, when its caller states its own deadline (`timeoutMs`; today
+the page candle source) (TEAL-820, TEALSTREET-NEXT-EVS). One tunnel socket close fails every read in
+flight on it, and the host sink counted three such candle reads as a persistent outage. A
+worker-served read is never resent: it cannot see its mirror's wait. Only the host's untyped text
+qualifies (kind `network`, no venue code, no write command); an unreadable error does not. The
+resend carries a plain copy whose op must still be the op admitted at entry, which also keys
+reporting, and rechecks the public-data refusal. Its wait is what is left of the one deadline at
+handoff, floored, with elapsed time the larger of `performance.now()` and the host's own clock since
+the first handoff; under 1 s it is not sent. A second loss is reported as before; an expired or bare
+`COMMAND_TIMEOUT` resend (its shortened wait can expire before the engine's request budget, ED8)
+reports the original disconnect. Other causes, timeouts, writes and unlisted ops are never resent.
+The transport's relay outage notice (once per failure streak) is separate and unchanged: the relay
+really dropped.
 
 **A placement, amend or cancel-all the uncertain-order fence refuses carries
 `cause_code: ORDER_FENCED`** (engine `ErrorCause::OrderFenced`, TEAL-929). It is
 always `notSent`, and the same order may be sent again once orders are re-read.
 Match the code, not the message. Only break-even's replacement stop retries on it.
+A plain cancel that finds its order already gone never fences; it only asks for the read (TEAL-1279).
 A blocked placement emits no exchange `error`: its caller gets the rejection and reports it.
 
 **An edit or cancel of an order the venue says is already filled or cancelled carries
@@ -2819,7 +2834,7 @@ number.
   earlier than it looks.** `createStoreWorker` returns the exchange-server port
   _before_ it reaches `applyWorkerConfig`, so the setter is never called on that
   path at all — this is not a question of which ops the server forwards.
-  Independently, `ExchangeServerWorker`'s `INIT_FIELDS` omits `extra`, so the
+  Independently, `ExchangeServerWorker`'s `INIT_FIELDS` sends only the HyroTrader demo mark from `extra`, so the
   hosted server already ticks on raw metadata regardless. If rate limits show up
   in hosted mode the lever has to be built server-side; do not assume this one
   covers it.

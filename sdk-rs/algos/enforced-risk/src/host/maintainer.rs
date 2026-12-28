@@ -10,6 +10,7 @@ use std::rc::Rc;
 use safe_cex_num::{
     js_to_precision, math_max, math_max_of, math_min, math_min_of, number_from_string,
 };
+use serde::{Deserialize, Serialize};
 
 use super::client_order_id::is_auto_stop_client_order_id;
 use super::messages;
@@ -692,6 +693,34 @@ struct SharedStop {
     gone_at: Option<f64>,
 }
 
+/// Since when this host maintains an account another writer it could not see may have maintained
+/// ([`MaintainerState::take_over`]).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, Default)]
+struct Takeover {
+    at: f64,
+    /// [`StoreView::positions_undated`] then.
+    undated: u64,
+    /// Whether the whole account, or only these symbols, was read again since.
+    read_all: bool,
+    read_symbols: BTreeSet<String>,
+    /// The orders those reads showed.
+    found: BTreeSet<String>,
+    /// The orders read asked for, by symbol.
+    asked: BTreeMap<String, TakeoverRead>,
+    /// [`MaintainerState::late_takeover_read`] answered.
+    late: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+struct TakeoverRead {
+    read: u64,
+    asks: u32,
+    since: f64,
+    again_at: f64,
+}
+
 /// The maintainer's page memory, keyed as TS keys it: venue key `k`
 /// (`owner\0account\0symbol\0side`) or memory key `m` (`lifetime\0k`).
 #[derive(Clone, Debug, Default)]
@@ -778,11 +807,135 @@ pub struct MaintainerState {
     reads_first: bool,
     /// First stops waiting on an orders read, by `m`.
     first_stop_reads: BTreeMap<String, FirstStopRead>,
+    #[cfg(not(target_arch = "wasm32"))]
+    takeover: Option<Takeover>,
     last_read: u64,
     /// Orders wanted at once, by `k`.
     wanted_reads: BTreeMap<String, WantedRead>,
     /// The position each side was last seen with, by `k`: what tells a new trade from more of the same.
     trades_seen: BTreeMap<String, SeenPosition>,
+}
+
+/// TEAL-1248: only the server takes an account over from a writer it could not see, so the page's
+/// wasm carries none of it.
+#[cfg(not(target_arch = "wasm32"))]
+impl MaintainerState {
+    fn takeover_reads(&self) -> impl Iterator<Item = u64> + '_ {
+        let asked = self.takeover.iter().flat_map(|over| over.asked.values());
+        asked.map(|asked| asked.read)
+    }
+
+    /// TEAL-1248: this host starts to maintain the account, and a writer it could not see may have
+    /// until now. No extra stop is removed on a symbol until both of its lists were read again, and
+    /// one found by that read stays while it is nearer than the stop kept.
+    pub fn take_over(&mut self, now: f64, positions_undated: u64) {
+        self.takeover = Some(Takeover {
+            at: now,
+            undated: positions_undated,
+            ..Takeover::default()
+        });
+    }
+
+    /// Whether `symbol`'s lists were read whole since the takeover, noting what they showed.
+    fn read_since_takeover(&mut self, symbol: &str, view: &StoreView<'_>) -> bool {
+        let Some(over) = &mut self.takeover else {
+            return true;
+        };
+        if over.read_all || over.read_symbols.contains(symbol) {
+            return true;
+        }
+        let since = |at: Option<f64>| at.is_some_and(|at| at > over.at);
+        let current = both_lists_current(
+            view.orders_loaded,
+            view.orders_stale,
+            view.positions_loaded,
+            view.positions_stale,
+        ) && view.positions_complete;
+        if !current
+            || !(since(view.positions_requested_at) || view.positions_undated > over.undated)
+        {
+            return false;
+        }
+        let all = since(view.account_orders_read_at);
+        let covered = over
+            .asked
+            .get(symbol)
+            .is_some_and(|asked| (view.orders_read)(asked.read) == OrdersRead::Covers);
+        if !all && !covered {
+            return false;
+        }
+        let shown = view.orders.iter().filter(|o| all || o.symbol == symbol);
+        over.found.extend(shown.map(|o| o.id.clone()));
+        if all {
+            over.read_all = true;
+            over.asked.clear();
+        } else {
+            over.read_symbols.insert(symbol.to_owned());
+            over.asked.remove(symbol);
+        }
+        true
+    }
+
+    /// Asks for the orders read [`MaintainerState::read_since_takeover`] waits for.
+    fn ask_takeover_read(&mut self, k: &str, symbol: &str, now: f64) {
+        let Some(over) = &mut self.takeover else {
+            return;
+        };
+        let next = self.last_read + 1;
+        let asked = over.asked.entry(symbol.to_owned()).or_insert(TakeoverRead {
+            read: next,
+            asks: 0,
+            since: now,
+            again_at: now,
+        });
+        self.last_read = self.last_read.max(asked.read);
+        if now >= asked.again_at {
+            asked.again_at = now + FIRST_STOP_REASK_MS * f64::from(1u32 << asked.asks.min(8));
+            asked.asks += 1;
+            self.events.push(Event::ReadOrders {
+                symbol: symbol.to_owned(),
+                read: asked.read,
+            });
+        }
+        let left = asked.again_at - now;
+        self.recheck_after(k, left);
+    }
+
+    /// Once per takeover, whether a read it waits for has been asked for this long.
+    pub fn late_takeover_read(&mut self, now: f64, after_ms: f64) -> bool {
+        let Some(over) = self.takeover.as_mut().filter(|over| !over.late) else {
+            return false;
+        };
+        over.late = over
+            .asked
+            .values()
+            .any(|asked| now - asked.since >= after_ms);
+        over.late
+    }
+
+    /// Whether the read after a takeover showed the stop: another writer may have placed it.
+    fn found_at_takeover(&self, id: &str) -> bool {
+        self.takeover
+            .as_ref()
+            .is_some_and(|over| over.found.contains(id))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl MaintainerState {
+    fn takeover_reads(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::empty()
+    }
+
+    fn read_since_takeover(&mut self, _: &str, _: &StoreView<'_>) -> bool {
+        true
+    }
+
+    fn ask_takeover_read(&mut self, _: &str, _: &str, _: f64) {}
+
+    fn found_at_takeover(&self, _: &str) -> bool {
+        false
+    }
 }
 
 fn entry_side(side: PositionSide) -> OrderSide {
@@ -967,6 +1120,70 @@ pub fn side_shown(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> boo
         && view.positions.iter().map(|row| &row.position).any(|p| {
             p.symbol == symbol && p.side == side && p.contracts.is_finite() && p.contracts != 0.0
         })
+}
+
+/// A standalone loss stop works on the side now: one on an entry that still rests protects no position.
+fn has_live_stop(
+    state: &AutoStopState,
+    account: &str,
+    view: &StoreView<'_>,
+    symbol: &str,
+    side: PositionSide,
+) -> bool {
+    view.orders.iter().any(|o| {
+        !state.is_resting_entry_stop(o, view.orders, account)
+            && is_working(o)
+            && is_loss_stop_for(o, symbol, side)
+    })
+}
+
+/// What auto stop loss waits for on a shown position, for a host to say. No refusal is one: those warn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WaitReason {
+    BalanceUnread,
+    /// Open when auto stop loss was turned on, and not judged yet.
+    TurnOnPending,
+    ListOutOfDate,
+    /// The price or another part of the side's data.
+    DataUnread,
+    /// A stop was sent and its outcome is still open: a second one is never invited.
+    StopNotShown,
+    Placing,
+}
+
+/// What the order list shows of a waiting side's stop. An out-of-date list proves neither way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WaitStop {
+    Resting,
+    /// Shown by an out-of-date list only.
+    Unproven,
+    /// Not shown, but the list is out of date or the stop was just sent.
+    NotSeen,
+    None,
+}
+
+fn orders_current(view: &StoreView<'_>) -> bool {
+    view.orders_loaded && !view.orders_stale
+}
+
+fn wait_stop(
+    state: &AutoStopState,
+    account: &str,
+    view: &StoreView<'_>,
+    symbol: &str,
+    side: PositionSide,
+) -> WaitStop {
+    match (
+        has_live_stop(state, account, view, symbol, side),
+        orders_current(view),
+    ) {
+        (true, true) => WaitStop::Resting,
+        (true, false) => WaitStop::Unproven,
+        (false, true) => WaitStop::None,
+        (false, false) => WaitStop::NotSeen,
+    }
 }
 
 /// TS: waitsForBalance (TEAL-1035). The side's max loss is a share of a balance not read yet
@@ -1208,6 +1425,18 @@ pub fn plan_side(
     state.adopt_own_legs_after_fill(account, view.exchange_name, orders, now);
     state.adopt_own_stops_placed_again(account, view.exchange_name, orders, now);
     state.adopt_legacy_auto_stops(account, view.exchange_name, orders, view.orders_loaded, now);
+    if view.orders_loaded {
+        state.follow_rebuilt_slot_stop(
+            account,
+            view.exchange_name,
+            orders,
+            symbol,
+            side,
+            open,
+            !view.orders_stale,
+            now,
+        );
+    }
     let working: Vec<Rc<Order>> = orders.iter().filter(|o| is_working(o)).cloned().collect();
     let stops: Vec<Rc<Order>> = working
         .iter()
@@ -1649,6 +1878,7 @@ impl MaintainerState {
     /// stops (stops taken over, stops gone).
     fn record_plan(
         &mut self,
+        state: &AutoStopState,
         k: &str,
         view: &StoreView<'_>,
         plan: &SidePlan,
@@ -1665,11 +1895,21 @@ impl MaintainerState {
                 .stops
                 .iter()
                 .map(|o| {
-                    let tagged = is_auto_stop_client_order_id(o.client_order_id.as_deref());
-                    (o.id.clone(), tagged, stop_trigger_of(o))
+                    let own = is_auto_stop_client_order_id(o.client_order_id.as_deref())
+                        || state.resident_knows_own(&side.account, o);
+                    (o.id.clone(), own, stop_trigger_of(o))
                 })
                 .collect();
-            let complete = view.orders_loaded && !view.orders_stale;
+            for (id, ..) in &stops {
+                if let Some(old) = state.rebuilt_original(&side.account, id) {
+                    self.telemetry.stop_rebuilt(k, old, id);
+                }
+            }
+            // a stop gone in the middle of a rebuild is told once it is known not to come back
+            let rebuilding =
+                state.rebuild_wait_left(&side.account, &side.symbol, side.side, PUT_BACK_MS, now)
+                    > 0.0;
+            let complete = view.orders_loaded && !view.orders_stale && !rebuilding;
             self.telemetry.observe_stops(
                 k,
                 &side,
@@ -1696,11 +1936,7 @@ impl MaintainerState {
         let Some(side) = AutoStopWhere::of_key(k, view.exchange_name) else {
             return;
         };
-        let live = view.orders.iter().any(|o| {
-            !state.is_resting_entry_stop(o, view.orders, &side.account)
-                && is_working(o)
-                && is_loss_stop_for(o, &side.symbol, side.side)
-        });
+        let live = has_live_stop(state, &side.account, view, &side.symbol, side.side);
         match side_open(view, &side.symbol, side.side) {
             // unproven: neither starts nor ends a window. What an out-of-date list shows is only logged, once
             None => {
@@ -1720,6 +1956,13 @@ impl MaintainerState {
                     return self
                         .telemetry
                         .protected(k, WindowEnd::StopLive, now, &mut self.events);
+                }
+                // a list still loading, or out of date and still waited on, misses live stops (TEAL-1036)
+                let settled = !view.orders_stale
+                    || (self.stale_orders.contains_key(&side.account)
+                        && self.stale_orders_wait_ends(&side.account, now).is_none());
+                if !(view.orders_loaded && settled) {
+                    return self.telemetry.protection_unread(k);
                 }
                 let reason = reason.unwrap_or(if self.first_stop_refusals.contains_key(m) {
                     UnprotectedReason::PlacementRejected
@@ -1756,6 +1999,130 @@ impl MaintainerState {
         );
     }
 
+    /// Why the side's shown position waits, and what is known of its stop meanwhile. Reads only what the
+    /// passes left and the store as it is now; it decides and records nothing. `sending`: a stop for the side is
+    /// with the venue, unanswered.
+    #[allow(clippy::too_many_arguments)]
+    pub fn side_wait(
+        &self,
+        pricing: &dyn Pricing,
+        state: &AutoStopState,
+        account: &str,
+        k: &str,
+        view: &StoreView<'_>,
+        symbol: &str,
+        side: PositionSide,
+        sending: bool,
+        now: f64,
+    ) -> Option<(WaitReason, WaitStop)> {
+        if !side_shown(view, symbol, side)
+            || !state.auto_stop_active(account, view.market, view.exchange_name)
+            || state.is_auto_stop_excluded(account, symbol, side)
+        {
+            return None;
+        }
+        let stop = wait_stop(state, account, view, symbol, side);
+        if stop != WaitStop::Resting && (sending || self.sent_stop_open(k, now)) {
+            return Some((WaitReason::StopNotShown, WaitStop::NotSeen));
+        }
+        if waits_for_balance(pricing, state, account, view, symbol, side, now) {
+            return Some((WaitReason::BalanceUnread, stop));
+        }
+        match stop {
+            // the position may have outgrown the stop: only a current list of both ends a wait
+            WaitStop::Resting if !view.positions_stale => return None,
+            WaitStop::Resting | WaitStop::Unproven => {
+                return Some((WaitReason::ListOutOfDate, stop));
+            }
+            WaitStop::NotSeen | WaitStop::None => {}
+        }
+        if state.is_auto_stop_exclusion_pending(account, symbol, side) {
+            return Some((WaitReason::TurnOnPending, stop));
+        }
+        let stale = view.positions_stale || !orders_current(view);
+        // whatever the send's answer: one that timed out leaves a refusal's window, and the stop may not exist
+        if stale && self.sent_stops(k).next().is_some() {
+            return Some((WaitReason::ListOutOfDate, stop));
+        }
+        match self.telemetry.open_window(k).map(|window| window.reason) {
+            Some(
+                UnprotectedReason::Unknown
+                | UnprotectedReason::AwaitingConfirmation
+                | UnprotectedReason::Placing
+                | UnprotectedReason::BalanceUnread,
+            )
+            | None
+                if stale =>
+            {
+                Some((WaitReason::ListOutOfDate, stop))
+            }
+            Some(UnprotectedReason::Unknown) => Some((WaitReason::DataUnread, stop)),
+            Some(
+                UnprotectedReason::AwaitingConfirmation
+                | UnprotectedReason::Placing
+                | UnprotectedReason::BalanceUnread,
+            ) => Some((WaitReason::Placing, stop)),
+            _ => None,
+        }
+    }
+
+    /// A side already waiting that no whole, current position list shows or clears: its wait stands, and only what is
+    /// known of its stop is read again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kept_wait(
+        &self,
+        state: &AutoStopState,
+        account: &str,
+        k: &str,
+        view: &StoreView<'_>,
+        symbol: &str,
+        side: PositionSide,
+        (reason, stop): (WaitReason, WaitStop),
+        sending: bool,
+        now: f64,
+    ) -> Option<(WaitReason, WaitStop)> {
+        let off = view.market.is_some()
+            && !state.auto_stop_active(account, view.market, view.exchange_name);
+        if off || state.is_auto_stop_excluded(account, symbol, side) {
+            return None;
+        }
+        let shown = wait_stop(state, account, view, symbol, side);
+        if shown != WaitStop::Resting && (sending || self.sent_stop_open(k, now)) {
+            return Some((WaitReason::StopNotShown, WaitStop::NotSeen));
+        }
+        let reason = match reason {
+            WaitReason::StopNotShown => WaitReason::ListOutOfDate, // that stop's outcome is no longer open
+            other => other,
+        };
+        let stop = match (shown, stop) {
+            (WaitStop::Resting | WaitStop::Unproven, _) => shown,
+            (_, WaitStop::Resting) => WaitStop::Unproven,
+            (WaitStop::NotSeen, WaitStop::None) => WaitStop::NotSeen,
+            (_, known) => known,
+        };
+        Some((reason, stop))
+    }
+
+    /// When each stop sent for the side and not seen since went out.
+    fn sent_stops(&self, k: &str) -> impl Iterator<Item = f64> {
+        let prefix = side_entry(k, "");
+        let replacements = self.unseen_replacements.iter();
+        let replacements = replacements.filter(move |(key, _)| key.starts_with(&prefix));
+        (self
+            .unseen_stops
+            .get(k)
+            .map(|sent| sent.sent_at)
+            .into_iter())
+        .chain(replacements.map(|(_, sent)| sent.sent_at))
+    }
+
+    /// Whether a stop sent for the side may still show. Bounded whatever the lists' state: one that never landed
+    /// must not hide for a whole outage that the side has no stop.
+    fn sent_stop_open(&self, k: &str, now: f64) -> bool {
+        self.whole_pending(k, now)
+            || (self.sent_stops(k)).any(|sent_at| now - sent_at < UNSEEN_STOP_READ_MS)
+    }
+
     fn record_window_end(&mut self, k: &str, end: WindowEnd, now: f64) {
         self.telemetry.protected(k, end, now, &mut self.events);
     }
@@ -1765,6 +2132,17 @@ impl MaintainerState {
             self.telemetry
                 .retry(k, &side, action, delay, now, &mut self.events);
         }
+    }
+
+    /// The venue answered the amend of stop `old` on side `k` with the orders in its place (`ids`):
+    /// recorded as neither a stop gone nor one taken over (TEAL-1036).
+    pub fn note_stop_replaced(
+        &mut self,
+        k: &str,
+        old: &str,
+        ids: impl IntoIterator<Item = String>,
+    ) {
+        self.telemetry.stop_replaced(k, old, ids);
     }
 
     /// TEAL-631: records each unprotected window open `UNPROTECTED_REPORT_AFTER_MS` as overdue,
@@ -2513,7 +2891,9 @@ impl MaintainerState {
 
     /// Whether a side waits on an orders read or wants one, so a cover landing should run its pass.
     pub fn awaits_orders_read(&self) -> bool {
-        !self.first_stop_reads.is_empty() || self.wanted_reads.values().any(|wanted| !wanted.over)
+        !self.first_stop_reads.is_empty()
+            || self.takeover_reads().next().is_some()
+            || self.wanted_reads.values().any(|wanted| !wanted.over)
     }
 
     /// Whether the side of `m` still waits on an orders read.
@@ -2524,6 +2904,7 @@ impl MaintainerState {
     /// Whether a side still waits on this read or wants it.
     pub fn awaits_read(&self, read: u64) -> bool {
         self.first_stop_reads.values().any(|held| held.read == read)
+            || self.takeover_reads().any(|asked| asked == read)
             || self
                 .wanted_reads
                 .values()
@@ -2586,15 +2967,23 @@ impl MaintainerState {
         self.recheck_after(k, left);
     }
 
-    /// TS: noteNewTrades, for one side; a close is noted by the round ([`Self::end_closed_waits`]).
-    fn note_new_trade(&mut self, k: &str, symbol: &str, side: PositionSide, view: &StoreView<'_>) {
+    /// TS: noteNewTrades, for one side; a close is noted by the round ([`Self::end_closed_waits`]). Whether the
+    /// position closed and opened again since the last look.
+    fn note_new_trade(
+        &mut self,
+        k: &str,
+        symbol: &str,
+        side: PositionSide,
+        view: &StoreView<'_>,
+    ) -> bool {
         if !view.positions_loaded {
-            return;
+            return false;
         }
         let Some(seen) = seen_position(*view, symbol, side) else {
-            return;
+            return false;
         };
         let last = self.trades_seen.insert(k.to_owned(), seen);
+        let reopened = last.is_some_and(|last| last.reopened_as(&seen));
         // an entry can move on every view (TEAL-1063): only a proven close starts the asks over
         if view.orders_stale
             && last.is_none_or(|last| last.reopened_as(&seen))
@@ -2602,6 +2991,7 @@ impl MaintainerState {
         {
             self.want_orders(k, None);
         }
+        reopened
     }
 
     fn watch_first_stop(&mut self, since: f64, rewatched: bool, now: f64) -> FirstStopRead {
@@ -2813,7 +3203,9 @@ impl MaintainerState {
                     && !group.is_some_and(|group| group.parts.iter().any(|part| part.id == o.id))
                     && !state.is_resting_entry_stop(o, view.orders, account)
                     && is_working(o)
-                    && stop_trigger_of(o).is_some_and(|trigger| nearer_goes || !nearer(trigger))
+                    && stop_trigger_of(o).is_some_and(|trigger| {
+                        !nearer(trigger) || nearer_goes && !self.found_at_takeover(&o.id)
+                    })
                     && !self.consolidate_cancelled.contains(&side_entry(k, &o.id))
             })
             .cloned()
@@ -2888,6 +3280,15 @@ impl MaintainerState {
         ) {
             let live: BTreeSet<String> = symbols.iter().cloned().collect();
             state.forget_frozen_max_loss_beyond(account, &live, on_its_way);
+        }
+        // whatever the order list shows, and even an incomplete list: without the memory a side only stands aside
+        if positions_loaded && !positions_stale {
+            state.forget_ended_slot_stops(account, &|symbol, side| {
+                positions
+                    .iter()
+                    .map(|row| &row.position)
+                    .any(|p| p.symbol == symbol && p.side == side && p.contracts != 0.0)
+            });
         }
         if orders_read {
             self.replaced_by.retain(|key, _| !gone(key, 1));
@@ -2986,7 +3387,13 @@ impl MaintainerState {
                 now,
                 &mut self.events,
             );
-            self.telemetry.forget_sides_beyond(account, &kept);
+            self.telemetry.forget_sides_beyond(
+                account,
+                &kept,
+                orders_loaded && !orders_stale,
+                now,
+                &mut self.events,
+            );
         }
         symbols
     }
@@ -3855,7 +4262,9 @@ impl SidePass {
         }
         ctx.maintainer
             .note_blofin_position(&m, view, &symbol, side, now);
-        ctx.maintainer.note_new_trade(&k, &symbol, side, &view);
+        if ctx.maintainer.note_new_trade(&k, &symbol, side, &view) {
+            ctx.state.forget_slot_stop(&account, &symbol, side);
+        }
         ctx.maintainer.ask_wanted_orders(&k, &symbol, &view, now);
         // TEAL-1039: nothing is priced, frozen or written while the balance is unread, or on a side
         // not judged yet; the host rounds again once the balance or the price arrives
@@ -3885,7 +4294,8 @@ impl SidePass {
             now,
         );
         if let Some(plan) = &plan {
-            ctx.maintainer.record_plan(&k, &view, plan, true, now);
+            ctx.maintainer
+                .record_plan(ctx.state, &k, &view, plan, true, now);
             ctx.maintainer.observe_side_trigger(
                 ctx.state,
                 &k,
@@ -4431,6 +4841,7 @@ impl SidePass {
             ctx.now,
         )?;
         ctx.maintainer.record_plan(
+            ctx.state,
             &self.k,
             &view,
             &plan,
@@ -7064,6 +7475,7 @@ impl SidePass {
         if plan.open != Some(true) {
             return self.done(ctx);
         }
+        let read_since = ctx.maintainer.read_since_takeover(&self.symbol, &view);
         let extras: Vec<Rc<Order>> = ctx
             .maintainer
             .consolidation_extras(
@@ -7091,6 +7503,10 @@ impl SidePass {
         let shrink = parts_plan.shrink;
         if extras.is_empty() && shrink.is_none() {
             ctx.maintainer.forget_consolidation(&m);
+            return self.done(ctx);
+        }
+        if !read_since {
+            ctx.maintainer.ask_takeover_read(&k, &self.symbol, now);
             return self.done(ctx);
         }
         if ctx
@@ -7181,6 +7597,15 @@ impl SidePass {
         let put_back_left = ctx.maintainer.stop_put_back_left(&k, &account, &view, now);
         if put_back_left > 0.0 {
             ctx.maintainer.recheck_after(&k, put_back_left);
+            return self.done(ctx);
+        }
+        // Orderly cancels a pair before it places it again: a stop sent in between would race the rebuild and the
+        // trader's new take profit (TEAL-1005). A tighten's stop never waits, as below
+        let rebuild_left = ctx
+            .state
+            .rebuild_wait_left(&account, &symbol, side, PUT_BACK_MS, now);
+        if rebuild_left > 0.0 && self.candidate_legs.is_none() {
+            ctx.maintainer.recheck_after(&k, rebuild_left);
             return self.done(ctx);
         }
         // a stop another session may have placed and not yet recorded: none is placed beside it
