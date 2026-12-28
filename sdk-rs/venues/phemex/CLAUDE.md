@@ -114,3 +114,23 @@ Keep the stream open while a stop replacement still needs it for the cancel.
 
 An untriggered trigger order's `leavesQtyRq` is `0`, not its size; `OrderRow::orders` ignores it
 until the order fires, so `remaining` comes from the order size.
+
+**The balance is loaded only once USDT and USDC are both settled (TEAL-1133).** Each is its own
+`accountPositions` read. A currency is listed in `currency_balances` from its first read or `accounts_p`
+row; until both are settled, the account total and `loaded.balance` wait, because a USDC position judged on
+an unread balance of 0 gets a stop far too tight. A position push alone reads no balance. Once read, a
+currency keeps its last value through failed refreshes and reconnects. A currency never read is settled by:
+- **Code 11097 (`TE_CANNOT_FIND_WALLET_OF_THIS_CURRENCY`):** no wallet, so it is read and left out. While a
+  position in that currency is stored the answer is not believed. Phemex documents the code but not that this
+  endpoint sends it for an account with no USDC wallet, and no capture shows what it does send. For
+  `positionsStale` the answer lists its own currency only, like any other read.
+- **Three misses in a row** (any other error, rate limit or 20 s deadline), once the other currency is read:
+  it is listed as NaN, "no reading", never 0, and the total is the other currency's. NX's `balanceUnread`
+  and the Rust Auto SL resident (`BalanceReads`, TEAL-1091) then hold back that currency's markets alone.
+  Leaving the row out would not do: both read a missing dollar row as the account's total.
+Each miss is still the `Phemex <currency> account read: …` warning and is retried with backoff. With neither
+currency read, nothing loads and the startup watch names the missing balance after 60 s.
+Deliberate difference from the TypeScript reference (`fetchPositionsAndBalance`): it waits for both reads,
+but fills a failed currency it never read with zeros and still marks the balance loaded. Rust does not.
+No replay tape reproduces it, so `harness/accepted-differences.json`, which pins observed tape values,
+has no entry.
