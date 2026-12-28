@@ -60,8 +60,8 @@ implementations, so nothing restates these types by hand.
 - **`sum_upnl` is the one summing rule** for rows and accounts: one currency,
   or the USD stablecoin class reported as `USD`; anything else is null.
 - **The event link's frames are here too** (§7, §8): `BoxFrame` (`hello`,
-  `events`, `state`, `gap`, `epoch`) and `HubFrame` (`ack`, `interest`, `slow`, `replay`; any other
-  type parses as `Unknown`, which the box ignores). Box and hub only, so no
+  `events`, `state`, `gap`, `epoch`, `writers`) and `HubFrame` (`ack`, `interest`, `slow`, `replay`,
+  `pages`; any other type parses as `Unknown`, which the box ignores). Box and hub only, so no
   TypeScript; `tests/link.rs` pins every spelling. `interest` names its owner,
   an account digest or `*`, one state kind, `cadenceMs`, `t1` and `leaseMs` (0
   withdraws); naming both selectors, neither, or a selector as null does not
@@ -77,7 +77,12 @@ implementations, so nothing restates these types by hand.
   per-epoch `revision` (`LinkEpoch::frame_id`); `endedAt`, `end` and `clean` are
   present exactly when it is `ended`, and `clean` is false only for a `fence` or
   `signerFailure` end listing jobs. `jobs` is capped at `MAX_EPOCH_JOBS` with the
-  true `jobCount`. Frame `Debug` prints no owner and no amount.
+  true `jobCount`. `writers` (TEAL-1248) names the accounts whose stops the
+  box places, by owner and the opaque `lease` key their pages use, with the `covers` it
+  places: repeated every `WRITERS_REPEAT_MS`, never acked, at most `MAX_WRITERS` a frame, and
+  an empty `covers` ends it at once. An entry with `asks` is a box that cannot place its stops
+  now; the hub answers it in `pages` with what the page holding that lease places and
+  `expiresInMs`, at most `MAX_PAGE_HOLD_MS`. Frame `Debug` prints no owner and no amount.
 - **Restated enums, each pinned.** The gateway's copy needs nothing from this
   workspace, so four enums restate another crate's and a test pins each in both
   directions (a variant added or removed on either side fails to compile, a

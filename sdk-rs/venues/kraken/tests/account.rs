@@ -2087,6 +2087,10 @@ fn unlisted_positions_never_certify_a_flat_population() {
     assert!(e.store().loaded().positions);
     assert!(e.store().positions().is_empty());
     assert!(!e.store().positions_complete());
+    assert_eq!(
+        e.store().positions_complete_except().join(","),
+        "PF_UNKNOWNUSD"
+    );
     let reads = poll(&mut e, socket);
     let read = reads
         .iter()
@@ -2099,6 +2103,10 @@ fn unlisted_positions_never_certify_a_flat_population() {
         r#"{"result":"success","openPositions":[{"symbol":"PF_UNKNOWNUSD","size":2}]}"#,
     );
     assert!(!e.store().positions_complete());
+    assert_eq!(
+        e.store().positions_complete_except().join(","),
+        "PF_UNKNOWNUSD"
+    );
 }
 
 #[test]

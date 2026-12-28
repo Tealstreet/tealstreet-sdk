@@ -152,6 +152,8 @@ pub struct Account {
     order_revision: HashMap<String, u64>,
     settings_revision: HashMap<String, u64>,
     suppressed: HashSet<String>,
+    /// Orders the venue showed cancelled, not filled.
+    pub(crate) cancelled: HashSet<String>,
     pub snapshot_inflight: bool,
     snapshot_serial: u64,
     pub(crate) fresh_positions: FreshPositions,
@@ -621,6 +623,24 @@ fn client_order_index(raw: &RawValue) -> Option<String> {
         .and_then(|a| index(&a.0))
         .filter(|n| *n > 0)
         .map(|n| n.to_string())
+}
+/// Whether the row's native status is `expired`, which `OrderStatus::Closed` shares with
+/// `filled`.
+fn row_expired(raw: &RawValue) -> bool {
+    #[derive(Deserialize)]
+    struct Row<'a> {
+        #[serde(default, borrow)]
+        order: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        status: Cow<'a, str>,
+    }
+    let Ok(row) = serde_json::from_str::<Row<'_>>(raw.get()) else {
+        return false;
+    };
+    match row.order {
+        Some(order) => row_expired(order),
+        None => normalized(&row.status) == "EXPIRED",
+    }
 }
 fn index(text: &str) -> Option<u64> {
     let n = text.parse::<u64>().ok()?;
@@ -1137,6 +1157,12 @@ impl Lighter {
             },
             Some(sign::AuthPlacement::Query),
         );
+    }
+    pub(crate) fn note_cancelled(&mut self, id: &str) {
+        if self.account.cancelled.len() >= 1_000 {
+            self.account.cancelled.clear();
+        }
+        self.account.cancelled.insert(id.to_owned());
     }
     pub(crate) fn account_order_terminal(&self, id: &str) -> bool {
         self.account.suppressed.contains(id)
@@ -1706,6 +1732,16 @@ impl Lighter {
                     invalid_limits = true;
                     return;
                 }
+                // Neither name it carries is a market the store lists.
+                let unlisted = [symbol, self.symbol_for_id(market_id)]
+                    .into_iter()
+                    .flatten()
+                    .all(|symbol| cx.store.market(symbol).is_none());
+                let missing = if unlisted {
+                    symbol.unwrap_or(market_id).to_owned()
+                } else {
+                    String::new()
+                };
                 let known = margin(row.margin_mode.as_ref()).is_some()
                     && (row.leverage.as_ref().is_some_and(|n| n.0 > 0.0)
                         || row
@@ -1737,7 +1773,7 @@ impl Lighter {
                         },
                     );
                     snapshot.skipped.push((identity.clone(), pnl));
-                    snapshot.coverage.reject(identity);
+                    snapshot.coverage.reject_in(identity, &missing);
                 }
             })?;
             if invalid_limits {
@@ -2176,11 +2212,9 @@ impl Lighter {
             .collect::<Vec<_>>();
         positions.extend(kept);
         cx.store.set_positions(positions);
-        cx.store.reconcile_positions(
-            !rejected
-                && !held
-                && snapshot.unconfirmed_positions.is_empty()
-                && revision == self.account.revision,
+        cx.store.reconcile_positions_except(
+            !held && snapshot.unconfirmed_positions.is_empty() && revision == self.account.revision,
+            snapshot.coverage.unproven(),
         );
         let mut settings = snapshot
             .settings
@@ -2524,7 +2558,7 @@ impl Lighter {
                     let read = serial as u32;
                     if rejected {
                         let error = VenueError::new("Lighter positions: a row could not be mapped");
-                        self.account.fresh_positions.failed(cx, 0, read, &error);
+                        self.account.fresh_positions.unmapped(cx, 0, read, &error);
                     } else if !held {
                         self.account.fresh_positions.committed(cx, 0, read, &[]);
                     }
@@ -2887,6 +2921,9 @@ impl Lighter {
                         }
                     }
                     let group_leg = group_leg.is_some();
+                    if order.status == OrderStatus::Closed && row_expired(row) {
+                        self.note_cancelled(&order.id);
+                    }
                     self.trade_order_observed(
                         cx,
                         &order.id,

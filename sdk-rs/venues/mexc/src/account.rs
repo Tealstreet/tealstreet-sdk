@@ -935,7 +935,7 @@ impl MexcFutures {
                             format!("{symbol}:long"),
                             format!("{symbol}:short"),
                         ] {
-                            snapshot.positions.reject(Some(id));
+                            snapshot.positions.reject_in(Some(id), &r.symbol);
                         }
                         if self.malformed_markets.contains(&symbol) {
                             snapshot.bad = true;
@@ -957,10 +957,10 @@ impl MexcFutures {
                 // An unreadable position keeps its stored legs.
                 Err(_) => {
                     cx.store.invalidate_positions();
-                    let symbol = serde_json::from_str::<RowIdentity<'_>>(item)
-                        .ok()
-                        .map(|row| compact(&row.symbol))
-                        .filter(|symbol| !symbol.is_empty());
+                    let native = serde_json::from_str::<RowIdentity<'_>>(item)
+                        .map(|row| row.symbol.into_owned())
+                        .unwrap_or_default();
+                    let symbol = Some(compact(&native)).filter(|symbol| !symbol.is_empty());
                     let Some(symbol) = symbol else {
                         let level = if cx.store.positions().is_empty() {
                             Level::Error
@@ -988,6 +988,10 @@ impl MexcFutures {
                     } else {
                         Level::Error
                     };
+                    let missing = match cx.store.market(&symbol) {
+                        Some(_) => "",
+                        None => native.as_str(),
+                    };
                     let message = format!("MEXC skipped malformed {symbol} position row");
                     self.log_skip(cx, format!("position:{symbol}"), level, message);
                     for id in [
@@ -995,7 +999,7 @@ impl MexcFutures {
                         format!("{symbol}:long"),
                         format!("{symbol}:short"),
                     ] {
-                        snapshot.positions.reject(Some(id));
+                        snapshot.positions.reject_in(Some(id), missing);
                     }
                 }
             },
@@ -1322,8 +1326,8 @@ impl MexcFutures {
                         }
                     }
                     Scope::Positions => {
-                        let complete = s.positions.rejected() == 0
-                            && s.revision >= self.account.position_revision;
+                        let missing = s.positions.unproven().to_vec();
+                        let current = s.revision >= self.account.position_revision;
                         let mapped = mapped_ids(&s.positions, |p| &p.symbol);
                         self.rearm_skips("position:", s.positions.rejected() == 0, mapped);
                         // Rejected rows keep their stored legs; newer stream rows still win.
@@ -1375,7 +1379,7 @@ impl MexcFutures {
                         }
                         rows.retain(|p| p.contracts != 0.0 || p.notional != 0.0);
                         cx.store.set_positions(rows);
-                        cx.store.reconcile_positions(complete);
+                        cx.store.reconcile_positions_except(current, &missing);
                     }
                     scope => {
                         let mapped = mapped_ids(&s.orders, |o| &o.id);

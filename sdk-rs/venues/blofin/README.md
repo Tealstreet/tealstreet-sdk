@@ -348,10 +348,24 @@ attached to it inline, and for a tpsl the kept copies of its legs. An accepted c
 or an already-gone answer (`1000`, `102068`) ends that whole set, answering as for
 a listed row; an Unknown answer keeps all of it and is never resent. A copy is
 never marked Canceling or reopened.
+
+**Already gone.** `1000` is documented as already cancelled, and is that proof unless its text is the
+"filled, triggered, canceled or does not exist" one, which `102068` and `500` carry too. That text says
+only that the order ended, so a plain cancel then reads it (TEAL-1262, `src/gone_order.rs`): `order-detail`,
+`orders-tpsl-history` or `orders-algo-history`, by its id. A leg attached inline counts as cancelled only when
+its entry's `order-detail` says cancelled with a zero `filledSize`. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
 An id with no row, acknowledgement or routable copy is refused NotSent and never
 guessed onto a symbol: "Open orders are still loading" while the store's orders are
 unloaded, otherwise "isn’t among your open orders". BloFin does not answer
 `CancelOrdersWithSymbols`, so a named cancel is refused before planning.
+
+## A cancel that finds its order already gone (TEAL-1279)
+
+"Already gone" (1000, 102068, or 500 with BloFin's "does not exist" text) can mean the order
+filled. The engine reads the open orders once and new orders on the market go ahead meanwhile.
+An order that opens a position stays listed as `Canceling` until that read, so hosts keep
+counting its risk. A stop, take-profit or reduce-only order is removed at once: it adds no risk,
+and a new stop must not merge with one that is gone. An edit's own cancel is unchanged.
 
 ## Stale request timestamps (152405)
 

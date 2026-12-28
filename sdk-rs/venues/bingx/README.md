@@ -500,8 +500,8 @@ never cancelled.
 A second residual (accepted, maintainer ruling 5): an unfilled entry whose rows have
 never carried its client ID, which another client already cancelled at BingX
 without cascading (the BingX UI or a pre-change build). Cancelling the stale row
-gets 80016/109421 with no row to read the link from, so the command succeeds and
-does not name the legs. The other client's cancel left them open, as it would
+gets 80016/109421 with no row to read the link from, so a command whose entry proves
+cancelled succeeds and does not name the legs. The other client's cancel left them open, as it would
 without this change. Warning on every already-gone ID-less cancel, or reading
 each one back serially, was tried and dropped: both change ordinary cancels.
 
@@ -542,8 +542,10 @@ is a decimal ID, and an optional numeric status is restricted to 100–599. No
 other fields, request URLs, bodies or native error text enter this event.
 
 An ordinary cancel answered `109400` with exactly `order not exist`, or `109421`,
-uses the same satisfied-cancel path as `80016`: the command completes, but its
-symbols remain fenced until a fresh primary-key order snapshot reconciles them.
+is handled as `80016`: the order is not open, and its own status
+(`GET /openApi/swap/v2/trade/order`) decides how the command ends (TEAL-1262, "A cancel that finds its order already gone" in `sdk-rs/README.md`). A linked entry's
+read-back above serves as that read. Its symbols remain fenced until a fresh primary-key
+order snapshot reconciles them.
 Edits and protective cancels require their existing cancellation proof; a missing
 order reply never authorizes a replacement. Generic `109400`
 parameter and timestamp refusals keep their existing classifications.
@@ -646,3 +648,10 @@ See [protective edits](../../../../docs/plans/callers/bingx-protective-edits.md)
 for the native classes, proof requirements and frame-state version contract.
 The genuine <=5 s per-source proof is intentionally stricter than legacy TS,
 which optionally checked Store Mark without a receipt-age gate.
+
+## Hedge leg on order rows (TEAL-487)
+
+BingX takes no `reduceOnly` in hedge mode. Every swap order row therefore carries BingX's own
+`positionSide` / `ps` as `Order.positionSide`: `LONG` or `SHORT` only, else unset. A stream row
+that omits the field keeps the leg an earlier row of the same order named. Contract and
+frame bits: `sdk-rs/venues/binance/README.md` "Hedge leg on order rows".

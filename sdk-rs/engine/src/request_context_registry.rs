@@ -2500,17 +2500,36 @@ impl<P> Cx<'_, P> {
         receipt: crate::request_context::PendingPlacement,
         error: VenueError,
     ) -> Result<(), Error> {
+        self.reject_pending(&receipt.context, receipt.attempt, error)
+    }
+
+    /// `reject_pending_placement` for a cancellation: an authoritative read proves the
+    /// order had already filled, so this cancel took no effect (TEAL-1262).
+    pub fn reject_pending_cancel(
+        &mut self,
+        receipt: crate::request_context::PendingCancel,
+        error: VenueError,
+    ) -> Result<(), Error> {
+        self.reject_pending(&receipt.context, receipt.attempt, error)
+    }
+
+    fn reject_pending(
+        &mut self,
+        context: &Context,
+        attempt: RequestId,
+        error: VenueError,
+    ) -> Result<(), Error> {
         let registry = &mut self.io.core.request_contexts;
-        if registry.latest_write(&receipt.context)? != Some(receipt.attempt) {
+        if registry.latest_write(context)? != Some(attempt) {
             return Err(Error::Revoked);
         }
         registry
-            .owner_entry_mut(receipt.context.owner())
+            .owner_entry_mut(context.owner())
             .ok_or(Error::Revoked)?
             .writes
             .as_mut()
             .ok_or(Error::State)?
-            .reject_placement(receipt.attempt, error)
+            .reject_pending(attempt, error)
     }
 
     /// Check normalized native facts before synchronous codec-selected effects.
@@ -3029,8 +3048,9 @@ impl crate::engine::CoreCx<'_> {
         }
     }
 
-    /// A Satisfied(Cancel) answer is success without a store transition: fence
-    /// the command's symbols and ask the venue for exactly one fresh order read.
+    /// A Satisfied(Cancel) answer is success without a store transition: ask the venue
+    /// for exactly one fresh order read. Only a command that also places or amends stays
+    /// blocked until it: a plain cancel leaves no order to duplicate (TEAL-1279).
     fn fence_absent_orders(&mut self, context: &Context) {
         #[cfg(feature = "order-locks")]
         {
@@ -3038,12 +3058,17 @@ impl crate::engine::CoreCx<'_> {
                 Owner::Command { id, .. } => Some(id),
                 _ => None,
             };
-            let scope =
-                command.and_then(|id| self.io.core.order_locks.reconcile_scope(id).flatten());
-            self.io.core.order_locks.fence(scope.as_deref());
+            let plain = command.is_some_and(|id| {
+                self.io.core.request_contexts.owner_intent(id)
+                    == Some(crate::classify::Intent::Cancel)
+            });
+            let locks = &mut self.io.core.order_locks;
+            let scope = command.and_then(|id| locks.reconcile_scope(id).flatten());
             // A held placing scope would make a read now unable to clear the
-            // fence; finish queues it instead.
-            if !command.is_some_and(|id| self.io.core.order_locks.defer_absent(id)) {
+            // mark; finish queues it instead.
+            let deferred = command.is_some_and(|id| locks.defer_absent(id));
+            locks.mark_uncertain(scope.as_deref(), deferred || !plain);
+            if !deferred {
                 self.io.queue_reconcile(scope, self.now);
             }
         }

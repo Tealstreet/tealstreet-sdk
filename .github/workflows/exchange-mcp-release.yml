@@ -32,9 +32,10 @@ permissions:
   id-token: write
 
 env:
-  # A fetch that goes silent ends after a minute, and actions/checkout then tries again.
-  GIT_HTTP_LOW_SPEED_LIMIT: 1
-  GIT_HTTP_LOW_SPEED_TIME: 60
+  # A stuck fetch ends after 45 seconds, and actions/checkout then tries again. The limit is in bytes a
+  # second: a stuck GitHub server still sends about 1, so a limit of 1 often never ends it.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 45
   PACKAGE_DIR: packages/exchange-mcp
   PACKAGE_NAME: '@tealstreet/exchange-mcp'
 
@@ -45,6 +46,31 @@ jobs:
       contents: write # push the version tag after a dispatched release
       id-token: write
     steps:
+      - &git-limit
+        name: Limit each checkout fetch
+        shell: bash
+        working-directory: /
+        # curl has no limit of ours while it connects, so a whole fetch may take 75 seconds; actions/checkout then
+        # tries again. It does not repeat the file step, which can fetch too, so that is repeated here.
+        run: |
+          mkdir "$RUNNER_TEMP/git-limit"
+          printf '#!/bin/bash\ngit=%q\n' "$(command -v git)" > "$RUNNER_TEMP/git-limit/git"
+          cat >> "$RUNNER_TEMP/git-limit/git" <<'EOF'
+          case " $* " in
+            *' fetch --no-tags '*'--no-recurse-submodules '*) tries=1 ;;
+            *' checkout --progress --force '*) tries=3 ;;
+            *) exec "$git" "$@" ;;
+          esac
+          while :; do
+            timeout -k 5 "${GIT_LIMIT_SECONDS:-75}" "$git" "$@" && exit 0 || status=$?
+            [ "$status" = 124 ] || [ "$status" = 137 ] || exit "$status"
+            echo 'Git was stuck, so it was ended' >&2
+            tries=$((tries - 1))
+            [ "$tries" -gt 0 ] || exit "$status"
+          done
+          EOF
+          chmod +x "$RUNNER_TEMP/git-limit/git"
+          echo "$RUNNER_TEMP/git-limit" >> "$GITHUB_PATH"
       - timeout-minutes: 5
         uses: actions/checkout@v4
 

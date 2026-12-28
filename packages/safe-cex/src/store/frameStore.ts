@@ -123,6 +123,9 @@ export class FrameStore {
   get loaded(): StoreData['loaded'] {
     return this.state.loaded;
   }
+  get positionsCompleteExcept(): StoreData['positionsCompleteExcept'] {
+    return this.state.positionsCompleteExcept;
+  }
   get options(): StoreData['options'] {
     return this.state.options;
   }
@@ -219,6 +222,7 @@ export class FrameStore {
   /** The source venue's own VENUE_STATE bytes; undefined until a frame carries them. */
   private venueState?: Uint8Array;
   private statusLoaded = initialStoreData.loaded;
+  private statusPositionsExcept: StoreData['positionsCompleteExcept'];
   private managedOrders: NonNullable<ReturnType<Frame['managedOrders']>> = {};
   /** Decoded order rows kept across frames; unchanged rows keep their identity (TEAL-388). */
   private readonly orderRows = new OrderFrameReader();
@@ -510,6 +514,7 @@ export class FrameStore {
       this.clearBookBaselines();
       this.appliedSections = 0;
       this.statusLoaded = initialStoreData.loaded;
+      this.statusPositionsExcept = undefined;
       this.managedOrders = {};
       this.marketSymbols = [];
       this.marketIds = [];
@@ -532,6 +537,7 @@ export class FrameStore {
     this.needsSnapshot = false;
     this.appliedSections = 0;
     this.statusLoaded = initialStoreData.loaded;
+    this.statusPositionsExcept = undefined;
     this.managedOrders = {};
     this.orderRows.clear();
     this.marketSymbols = [];
@@ -809,6 +815,7 @@ export class FrameStore {
       if (status) {
         const statusUpdate = readStoreStatus(status);
         this.statusLoaded = { ...this.statusLoaded, ...statusUpdate.loaded };
+        this.statusPositionsExcept = frame.positionsCompleteExcept?.();
         update.latency = statusUpdate.latency;
         update.options = { ...this.options, ...statusUpdate.options };
         statusRead = true;
@@ -816,8 +823,10 @@ export class FrameStore {
     });
     // Producers send STATUS beside every positions table; a table that arrives
     // alone (a split route) cannot inherit the previous table's completeness.
-    if (positionsRead && !statusRead && this.statusLoaded.positionsComplete)
+    if (positionsRead && !statusRead) {
       this.statusLoaded = { ...this.statusLoaded, positionsComplete: false };
+      this.statusPositionsExcept = undefined;
+    }
 
     attempt(() => {
       if (marketsFailed) return;
@@ -894,6 +903,8 @@ export class FrameStore {
         ? { positionsStale: true }
         : {}),
     };
+    update.positionsCompleteExcept =
+      update.loaded.positions && !update.loaded.positionsComplete ? this.statusPositionsExcept : undefined;
 
     let changed = false;
     for (const _key in update) {
@@ -931,10 +942,11 @@ export class FrameStore {
     this.appliedSections &= ~(LOADED_FLAG.MARKETS | LOADED_FLAG.ORDERS | LOADED_FLAG.POSITIONS | LOADED_FLAG.TICKERS);
     this.marketsNeedSnapshot = true;
     this.bookFrames.clear();
-    if (this.loaded.positionsComplete) {
+    this.statusPositionsExcept = undefined;
+    if (this.loaded.positionsComplete || this.positionsCompleteExcept) {
       const loaded = { ...this.loaded };
       delete loaded.positionsComplete;
-      this.publish({ loaded });
+      this.publish({ loaded, positionsCompleteExcept: undefined });
     }
   }
 

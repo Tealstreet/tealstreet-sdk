@@ -622,7 +622,7 @@ impl Backpack {
                     } else {
                         self.report_unlisted_market(cx, &r.symbol);
                         for side in ["long", "short"] {
-                            rows.reject(Some(format!("{}-{side}", r.symbol)));
+                            rows.reject_in(Some(format!("{}-{side}", r.symbol)), &r.symbol);
                         }
                     }
                 } else if r.net_quantity != 0.0 || r.net_exposure_notional != 0.0 {
@@ -715,7 +715,7 @@ impl Backpack {
             } else {
                 self.report_unlisted_market(cx, &symbol);
                 for side in ["long", "short"] {
-                    rows.reject(Some(format!("{symbol}-{side}")));
+                    rows.reject_in(Some(format!("{symbol}-{side}")), &symbol);
                 }
             }
             return;
@@ -835,11 +835,11 @@ impl Backpack {
                             self.account.position_skips.clear();
                         }
                         // A rejected row cannot prove its position flat; keep the stored copy.
-                        let complete = rows.rejected() == 0;
+                        let missing = rows.unproven().to_vec();
                         let rows =
                             rows.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                         cx.store.set_positions(rows);
-                        cx.store.reconcile_positions(complete);
+                        cx.store.reconcile_positions_except(true, &missing);
                     }
                 }
                 ReadData::Balance {

@@ -27,6 +27,7 @@ fn completeness_rejected_first_position_never_proves_flat() {
     assert!(e.store().loaded().positions);
     assert!(e.store().positions().is_empty());
     assert!(!e.store().positions_complete());
+    assert_eq!(e.store().positions_complete_except().join(","), "");
 }
 
 #[test]
@@ -812,6 +813,7 @@ fn owned_position_on_filtered_market_is_skipped_and_the_snapshot_commits() {
     let positions = e.store().positions();
     assert_eq!(positions.len(), 1);
     assert_eq!(positions[0].symbol, "BTCUSDT");
+    assert_eq!(e.store().positions_complete_except().join(","), "HIDE_USDT");
     assert!(e.store().order("739113577038255617").is_some());
     assert!(e.drain_actions().any(|action| matches!(action,
         Action::Notice(safe_cex_engine::Notice::Event(safe_cex_engine::LogEvent { message, .. })) if message.contains("uncatalogued market HIDEUSDT"))));

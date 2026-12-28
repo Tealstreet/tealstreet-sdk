@@ -1,5 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #![allow(dead_code)]
+#[path = "trading/gone_order.rs"]
+mod gone_order;
 #[path = "trading/lost_row_cancel.rs"]
 mod lost_row_cancel;
 mod support;
@@ -524,6 +526,11 @@ fn an_idempotent_cancel_51400_completes_without_an_error_and_reconciles() {
         );
         let out = prepared(&mut e, 6.);
         assert!(
+            terminals(&out, 2).is_empty(),
+            "held until each order's status"
+        );
+        let out = support::gone_reads(&mut e, out, 6., "canceled");
+        assert!(
             !out.iter().any(|action| matches!(
                 action,
                 Action::Notice(
@@ -563,11 +570,11 @@ fn an_idempotent_cancel_51400_completes_without_an_error_and_reconciles() {
     }
 }
 
-/// TEAL-929: one stop already gone, its sibling cancelled. The replacement is refused with
-/// `OrderFenced` and nothing sent, then admitted once the orders are read again.
+/// TEAL-1279: one stop already gone, its sibling cancelled. The replacement goes out at once;
+/// it used to be refused with `OrderFenced` until the orders were read again (TEAL-929).
 #[test]
-fn a_gone_stop_blocks_the_replacement_only_until_orders_are_read_again() {
-    use safe_cex_engine::{ErrorCause, Method, Outcome, model::*};
+fn a_gone_stop_does_not_block_the_replacement() {
+    use safe_cex_engine::{Method, model::*};
     let mut e = trading_engine();
     for id in ["91_sl", "92_sl"] {
         e.store_mut().upsert_order(stored(id, OrderType::StopLoss));
@@ -586,41 +593,25 @@ fn a_gone_stop_blocks_the_replacement_only_until_orders_are_read_again() {
         r#"{"code":"0","data":[{"algoId":"91","sCode":"51400","sMsg":"gone"},{"algoId":"92","sCode":"0","sMsg":""}]}"#,
         6.,
     );
-    let mut reads = prepared(&mut e, 6.);
+    let reads = prepared(&mut e, 6.);
+    let reads = support::gone_reads(&mut e, reads, 6., "canceled");
     assert!(matches!(terminals(&reads, 2)[..], [Ok(_)]), "{reads:?}");
 
-    let stop = |command| {
+    let is = |method: Method| move |a: &&Action| matches!(a, Action::Http(r) if r.method == method);
+    assert!(reads.iter().any(|a| is(Method::Get)(&a)), "{reads:?}");
+
+    e.handle(
+        7.,
         Event::Command(Command::PlaceOrders {
-            command,
+            command: 3,
             orders: vec![order(
                 r#"{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":36500,"triggerPrice":36500,"reduceOnly":true}"#,
             )],
-        })
-    };
-    let is_write = |a: &Action| matches!(a, Action::Http(r) if r.method == Method::Post);
-    e.handle(7., stop(3));
-    let refused = prepared(&mut e, 7.);
-    let [Err(error)] = &terminals(&refused, 3)[..] else {
-        panic!("{refused:?}")
-    };
-    assert_eq!(error.outcome, Some(Outcome::NotSent));
-    assert_eq!(error.cause_code, Some(ErrorCause::OrderFenced));
-    assert!(!refused.iter().any(is_write));
-    reads.extend(refused);
-
-    let mut at = 8.;
-    while let Some(read) = (!reads.is_empty()).then(|| reads.remove(0)) {
-        if matches!(&read, Action::Http(r) if r.method == Method::Get) {
-            reply(&mut e, &read, r#"{"code":"0","data":[]}"#, at);
-            reads.extend(prepared(&mut e, at));
-            at += 1.;
-            assert!(at < 60., "the orders read never ends");
-        }
-    }
-    e.handle(at, stop(4));
-    let sent = prepared(&mut e, at);
-    assert!(terminals(&sent, 4).is_empty(), "{sent:?}");
-    assert_eq!(sent.iter().filter(|a| is_write(a)).count(), 1, "{sent:?}");
+        }),
+    );
+    let sent = prepared(&mut e, 7.);
+    assert!(terminals(&sent, 3).is_empty(), "{sent:?}");
+    assert_eq!(sent.iter().filter(is(Method::Post)).count(), 1, "{sent:?}");
 }
 
 #[test]
@@ -2943,7 +2934,8 @@ fn review_cancel_two_rows(data: &str) -> Vec<Action> {
         &format!(r#"{{"code":"0","data":{data}}}"#),
         6.,
     );
-    prepared(&mut e, 6.)
+    let out = prepared(&mut e, 6.);
+    support::gone_reads(&mut e, out, 6., "canceled")
 }
 
 #[test]
@@ -3238,12 +3230,9 @@ fn cancel_batch_unknown_reporting_distinguishes_satisfied_and_refused_rows() {
         );
         let elements = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
         if code == "51400" {
-            assert_eq!(
-                elements[0],
-                serde_json::json!({
-                    "index": 0, "status": "applied", "effect": "cancel", "targetOrderId": "1"
-                })
-            );
+            // 51400 covers a fill too, and a failed command asks nothing more (TEAL-1262).
+            assert_eq!(elements[0]["status"], "unknown");
+            assert_eq!(elements[0]["error"]["venueCode"], "51400");
         } else {
             assert_eq!(elements[0]["status"], "notSent");
             assert_eq!(elements[0]["error"]["outcome"], "rejected");

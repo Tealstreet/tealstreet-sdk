@@ -639,7 +639,7 @@ impl Account {
         }
     }
     /// A Background read Context for the account cycle.
-    fn background_context(&mut self, cx: &mut Cx<'_, Pending>) -> Option<Context> {
+    pub(crate) fn background_context(&mut self, cx: &mut Cx<'_, Pending>) -> Option<Context> {
         let context = cx.http_context(
             Scope::Background,
             Policy {
@@ -1855,9 +1855,8 @@ impl Account {
                         }
                     }
                     cx.store.set_positions(snapshot);
-                    cx.store.reconcile_positions(
-                        coverage.rejected() == 0 && !held && unlisted.is_empty(),
-                    );
+                    cx.store
+                        .reconcile_positions_except(coverage.rejected() == 0 && !held, &unlisted);
                     self.update_upnl(cx);
                     if coverage.rejected() != 0 {
                         let error = VenueError::new("Paradex positions: a row could not be mapped");

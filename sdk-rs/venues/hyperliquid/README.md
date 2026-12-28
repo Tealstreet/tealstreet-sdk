@@ -15,6 +15,8 @@ can still proceed to replacement.
 
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486), like the frontend's own position TP/SL frames.
+A sized reduce-only stop at least as large as the position goes out as one too, unless it
+says `attachedStopScope: "order"`, which keeps its size.
 
 A cancel-then-replace amend's replacement and its put-back are placements: their
 legs and journal rows classify as `Place`, so HL's documented place refusals
@@ -36,9 +38,40 @@ in an answer for several orders each row is judged on its own (TEAL-1325).
 A cancel answered "Order was never placed, already canceled, or filled" still
 continues to the replacement unfenced (TEAL-58), but HL cannot say whether the
 order filled. The amend's cancel row is `notSent` (rejected, HL's text), never an
-applied cancel; a plain cancel's row stays `applied`, which TWAP and the chaser read
-as gone. A failed replacement says the original "was already closed (filled or
+applied cancel. A failed replacement says the original "was already closed (filled or
 cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
+
+**A sent leverage or margin change holds only the orders that could open its coin**
+(`trading/setting_slot.rs`, TEAL-1338). Once sent it leaves the queue's one active place and waits
+beside it. Other coins, closes, reduce-only orders, cancels, stops and targets go out at once; before,
+all of them waited up to 20 s for its answer. An order that may open or grow a position in the same
+coin, or an amend of one, waits for every change asked for before it. A confirmed change lets it go,
+and so does a proven refusal, since the old setting is then still in force. A change that ends Unknown
+(20 s, or a 5xx) ends it `NotSent`: nobody knows which setting it would have opened with. An order sent
+after that goes out. One change is out at a time, none is ever resent, and a late answer finds no job.
+HL takes leverage and margin mode in one action, so sending one needs the other known. After an Unknown
+change the engine reads the coin's settings back (`activeAssetData`), a frame-fed page too, which also
+asks its source. Until that read lands, an engine that reads its own account refuses the coin's next
+change. A page refuses only the other kind, however long it takes, because it may have no address to
+read with; setting the unknown one again ends that. A proven refusal leaves a page as it was before.
+
+**A plain cancel never reports "cancelled" for an order that filled** (`trading/cancel_check.rs`,
+TEAL-1262). For the same answer it reads each such order's final `orderStatus` (a fence read,
+bounded by `AMEND_READ_MS`, asked again while it still says open) before the command ends:
+- cancelled (`canceled` and the like, e.g. a repeated cancel): the cancel resolves, quietly. As
+  with any cancel, part of the order may have filled first;
+- `filled`: the cancel rejects `ORDER_GONE` (Rejected), its row `notSent`, saying it had already
+  filled, with "N of M" when the status gives the sizes. When the same command did cancel another
+  order the whole is Unknown, as any partly applied batch, and the rows say which;
+- `triggered`, or no answer in the bound: Unknown, keeping HL's words and asking to check fills.
+
+Until that proof the row is `unknown`, never `applied`. A command that also had a row refused ends
+at once without the reads, so its gone rows stay `unknown`.
+
+A caller that cancels and places again therefore places only after a proven cancel. The store
+row goes either way, since HL proved the order is not open. Amends, stop moves and protection
+jobs read their own orders and are unchanged. TWAP and the chaser treat an `ORDER_GONE` row as
+ended, not as left open.
 
 **A whole-position stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158).
 Whole stops rest side by side on HL (live, TEAL-1182), so the old one is cancelled only
@@ -302,7 +335,9 @@ by cloid. Every check is keyed by oid, and a client-ID lookup is answered from t
 held successor. The answer also carries `attached`: the TP/SL orders last listed under
 that entry's `children`, each with its ID, client ID, trigger price and size. A waiting stop
 has no row of its own and its client ID is minted here, so this is how an algo finds it. It
-says the stop was placed, not that it is still there. HL also accepts a cloid already on a live order, which would leave
+says the stop was placed, not that it is still there. Until a list has shown it, the answer
+carries `attachedStopClientId` instead: the ID minted for the stop sent with that entry, which
+does not say HL took it, only what to look up. HL also accepts a cloid already on a live order, which would leave
 two live orders sharing it. So a caller client ID is held, account-wide, by a stored
 order or by the record of a sent placement, and a placement carrying a held or
 queued cloid is refused `notSent` (TEAL-48). The check runs when the placement is
@@ -430,14 +465,15 @@ publication; one correlated event retains the actual Unknown indices and placed 
 
 `tests/support/beta_batch_outcomes.rs` records the real cancel payload, checks
 store effects and empty created IDs, and pins journal, terminal guidance and
-diagnostics independently with the Unknown row first, middle and last. Confirmed
-and already-gone cancellations remain successful without Unknown diagnostics.
+diagnostics independently with the Unknown row first, middle and last. A
+confirmed cancellation succeeds without Unknown diagnostics; an already-gone one does once its
+final status shows it cancelled (TEAL-1262).
 
 `CancelOrdersWithSymbols` cancels an id the store holds no row for only when the
 command carries `own_orders`: the chaser or a TWAP naming an order it placed, so
 the asset is proven. Any other caller's rowless id is refused NotSent before
 sending (TEAL-25): on perps "Order was never placed, already canceled, or filled"
-on a wrong asset is already-gone, so it would read as cancelled while the order
+on a wrong asset is already-gone, so it would drop the row while the order
 rests on its real asset. A listed row's own asset routes its cancel.
 
 A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
