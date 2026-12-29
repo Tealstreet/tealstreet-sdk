@@ -1841,10 +1841,8 @@ impl Blofin {
                 return;
             }
             if usdc_account {
-                if let Request::UsdcBalance { .. } = request
-                    && balance::usdc_out_of_reach(response.body)
-                {
-                    self.account.balances.usdc_out_of_reach();
+                if balance::refused(&response) {
+                    self.account.balances.usdc_refused();
                 }
             } else if response.body.contains("152401") || response.body.contains("152406") {
                 self.account.auth_failures += 1;
@@ -2413,14 +2411,13 @@ impl Blofin {
                 self.read_fresh_positions_again(cx, read);
             }
             // Asked again at the next poll; until then the last known balance stands.
-            Request::Level => self.account.balances.reading = false,
-            Request::UsdcBalance { .. } => {
+            Request::Level | Request::UsdcBalance { .. } => {
                 self.account.balances.reading = false;
                 if self.account.balances.usdc_missed() {
                     cx.notice(
                         Level::Warn,
                         code::REQUEST_FAILED,
-                        "BloFin's USDC account could not be read; the balance covers USDT only",
+                        "BloFin's USDC account could not be read, so its balance is not shown",
                     );
                 }
                 self.account.balances.publish(cx);

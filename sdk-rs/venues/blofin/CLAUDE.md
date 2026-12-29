@@ -57,11 +57,13 @@ first, so an account holding USDC showed 0. Rules that are easy to break:
   row, as on Phemex, because an order can only spend its own account.
 - **A unified account has one account, counted once.** `account/config` `accountLevel` 1, 2 or 3 is unified: the USDC
   account is not read, its stream is ignored and no currency rows are listed. The level is read before every USDC
-  read. An unreadable or unknown level is never guessed: the last balance stays, or none is loaded.
+  read, and an unreadable or unknown one is never guessed: once known, the last level and balance stay.
 - **An unread USDC account is not zero.** The first balance waits for it. Once read, it keeps its last value through
-  failed reads and is asked again at the next poll. Never read, it stops holding back USDT after three misses, or at
-  once on 152404 or 150010 (the key or account cannot use it): its row is then NaN, "no reading", so hosts hold back
-  USDC markets alone, and the total is USDT's.
+  failed reads and is asked again at the next poll. Never read, it stops holding back the rest after three misses, or
+  at once on a refusal (152404, 150010, a key code or HTTP 401/403). A miss of the account level counts the same. The
+  `futures` read then stands alone, which is right for a normal account (its USDT) and a unified one (everything);
+  USDC is never added, and its row is NaN, "no reading", so hosts hold back USDC markets alone. While the level is
+  unknown, the futures part carries the margin of non-USDC positions only. A later read corrects all of it.
 - It is polled every 30 s, not 10 s: BloFin limits requests by IP address, which hosted accounts share, and the stream
   keeps it current.
 

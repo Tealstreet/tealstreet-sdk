@@ -95,9 +95,12 @@ http(
   'accountType=futures',
   ok([{ currency: 'USDT', balance: '1010', available: '1000', frozen: '10' }]),
 );
-// A normal account keeps USDC in an account of its own, empty here (TEAL-1380).
+// A normal account keeps USDC in an account of its own, empty here. The TS reference reads
+// neither of these (TEAL-1380).
 http('GET', '/api/v1/account/config', '', ok({ accountLevel: '0' }));
+records.at(-1).impl = 'rust';
 http('GET', '/api/v1/asset/balances', 'accountType=usdc_contract', ok([]));
+records.at(-1).impl = 'rust';
 const normal = (id, patch = {}) => ({
   instId: 'BTC-USDT',
   instType: 'SWAP',

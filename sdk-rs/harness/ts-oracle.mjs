@@ -367,6 +367,12 @@ const KNOWN_TS_FIXES = {
     // Rust closes/backoffs rejected login and enforces an independent deadline.
     // Native failure tests prove this; no replay liveness output is rewritten.
     if (ts.account) fixBlofinAccount(ts.account);
+    // TS never follows BloFin's separate USDC account (TEAL-1380). Expect exactly one more
+    // private subscription beside its own `account` one; the tape declares the two reads.
+    const withUsdcAccount = (keys) => [...new Set([...keys].flatMap((key) =>
+      key.includes('{"channel":"account"}')
+        ? [key, key.replace('{"channel":"account"}', '{"channel":"usdc-account"}')] : [key]))].sort();
+    for (const field of ['subscriptions', 'wsRequests']) if (ts[field]) ts[field] = withUsdcAccount(ts[field]);
   },
   mexc: (ts) => {
     // The official sub.tickers sparse all-contract feed prevents stale prices

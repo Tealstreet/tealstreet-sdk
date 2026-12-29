@@ -9,6 +9,7 @@ use support::*;
 const FUTURES: &str = "accountType=futures";
 const NORMAL: &str = r#"{"code":"0","data":{"accountLevel":"0"}}"#;
 const UNIFIED: &str = r#"{"code":"0","data":{"accountLevel":"3"}}"#;
+const FAILED: &str = r#"{"code":"103013","msg":"Internal error"}"#;
 const WALLET_USDC: &str =
     r#"{"code":"0","data":[{"currency":"USDC","balance":"500","available":"480","frozen":"0"}]}"#;
 
@@ -212,16 +213,22 @@ fn an_account_that_turns_unified_drops_its_usdc_part() {
 #[test]
 fn an_unread_account_level_is_never_guessed() {
     for answer in [
-        r#"{"code":"103013","msg":"Internal error"}"#,
+        FAILED,
         r#"{"code":"0","data":{"accountLevel":"9"}}"#,
         r#"{"code":"0","data":{}}"#,
     ] {
         let mut h = started();
         h.reply(FUTURES, &wallet("1000"));
-        h.reply(LEVEL, answer);
-        assert!(!h.pending.iter().any(|r| r.url.contains(USDC)), "{answer}");
-        assert!(!h.e.store().loaded().balance, "{answer}");
-        assert!(h.e.store().loaded().positions, "{answer}");
+        for miss in 1..=3 {
+            assert!(!h.e.store().loaded().balance, "{answer} before {miss}");
+            assert!(h.e.store().loaded().positions, "{answer}");
+            h.reply(LEVEL, answer);
+            assert!(!h.pending.iter().any(|r| r.url.contains(USDC)), "{answer}");
+            if miss < 3 {
+                poll(&mut h, 10_000.0);
+            }
+        }
+        futures_alone(&h, answer);
         // Once known, a failed check keeps the last balance.
         let mut h = loaded();
         let before = total(&h);
@@ -232,13 +239,93 @@ fn an_unread_account_level_is_never_guessed() {
     }
 }
 
+/// The futures account by itself: USDC is neither added nor shown as 0.
+fn futures_alone(h: &Harness, case: &str) {
+    assert_eq!(total(h), balance(0.72, 999.78, 1000.0, 0.5), "{case}");
+    assert_eq!(currency(h, "USDT"), total(h), "{case}");
+    assert!(currency(h, "USDC").free.is_nan(), "{case}");
+}
+
+#[test]
+fn a_refused_account_level_shows_the_futures_account_at_once() {
+    for code in ["152404", "152406", "152401"] {
+        for level_first in [true, false] {
+            let mut h = started();
+            let refusal = format!(r#"{{"code":"{code}","msg":"refused"}}"#);
+            if level_first {
+                h.reply(LEVEL, &refusal);
+                h.reply(FUTURES, &wallet("1000"));
+            } else {
+                h.reply(FUTURES, &wallet("1000"));
+                h.reply(LEVEL, &refusal);
+            }
+            futures_alone(&h, code);
+            assert!(!h.pending.iter().any(|r| r.url.contains(USDC)), "{code}");
+            // Its own stream still moves it; the other account's changes nothing.
+            h.ws(r#"{"arg":{"channel":"usdc-account"},"data":{"totalEquity":"620"}}"#);
+            futures_alone(&h, code);
+            h.ws(r#"{"arg":{"channel":"account"},"data":{"totalEquity":"900.5"}}"#);
+            assert_eq!(total(&h), balance(0.72, 899.78, 900.0, 0.5), "{code}");
+        }
+    }
+}
+
+#[test]
+fn a_later_account_level_corrects_the_futures_account_shown_alone() {
+    let refused = || {
+        let mut h = started();
+        h.reply(FUTURES, &wallet("1000"));
+        h.reply(LEVEL, r#"{"code":"152404","msg":"refused"}"#);
+        poll(&mut h, 10_000.0);
+        h
+    };
+    let mut h = refused();
+    h.reply(LEVEL, NORMAL);
+    futures_alone(&h, "USDC is still unread");
+    h.reply(USDC, WALLET_USDC);
+    assert_eq!(total(&h), balance(3.72, 1516.78, 1500.0, 20.5));
+    assert_eq!(currency(&h, "USDC"), balance(3.0, 517.0, 500.0, 20.0));
+
+    let mut h = refused();
+    h.reply(LEVEL, UNIFIED);
+    assert_eq!(total(&h), balance(3.72, 1016.78, 1000.0, 20.5));
+    assert!(h.e.store().currency_balances().unwrap().is_empty());
+}
+
+#[test]
+fn a_usdc_push_before_the_first_futures_read_does_not_drop_its_margin() {
+    let mut h = started();
+    h.reply(LEVEL, NORMAL);
+    h.reply(USDC, WALLET_USDC);
+    h.ws(r#"{"arg":{"channel":"usdc-account"},"data":{"totalEquity":"520"}}"#);
+    h.reply(FUTURES, &wallet("1000"));
+    assert_eq!(currency(&h, "USDC"), balance(3.0, 517.0, 500.0, 20.0));
+}
+
+#[test]
+fn the_usdc_account_holds_through_a_reconnect_and_is_read_again() {
+    let mut h = loaded();
+    let before = (total(&h), currency(&h, "USDC"));
+    h.reconnect_private();
+    assert_eq!((total(&h), currency(&h, "USDC")), before);
+    h.ws(r#"{"event":"login","code":"0","msg":""}"#);
+    assert_eq!((total(&h), currency(&h, "USDC")), before);
+    // At once, not at the next 30 s poll: pushes were missed.
+    h.reply(LEVEL, NORMAL);
+    h.reply(USDC, &WALLET_USDC.replace("500", "700"));
+    assert_eq!(currency(&h, "USDC").total, 700.0);
+    h.ws(r#"{"arg":{"channel":"usdc-account"},"data":{"totalEquity":"620"}}"#);
+    assert_eq!(currency(&h, "USDC").total, 600.0);
+    assert_eq!(currency(&h, "USDT").total, 1000.0);
+}
+
 #[test]
 fn a_failed_usdc_read_keeps_the_last_value_and_is_retried_at_the_next_poll() {
     let mut h = loaded();
     let before = (total(&h), currency(&h, "USDC"));
     poll(&mut h, 30_000.0);
     h.reply(LEVEL, NORMAL);
-    h.reply(USDC, r#"{"code":"103013","msg":"Internal error"}"#);
+    h.reply(USDC, FAILED);
     assert_eq!((total(&h), currency(&h, "USDC")), before);
     poll(&mut h, 10_000.0);
     h.reply(LEVEL, NORMAL);
@@ -253,7 +340,7 @@ fn a_usdc_account_never_read_stops_holding_back_usdt_after_three_misses() {
     for miss in 1..=3 {
         assert!(!h.e.store().loaded().balance, "before miss {miss}");
         h.reply(LEVEL, NORMAL);
-        h.reply(USDC, r#"{"code":"103013","msg":"Internal error"}"#);
+        h.reply(USDC, FAILED);
         if miss < 3 {
             poll(&mut h, 10_000.0);
         }

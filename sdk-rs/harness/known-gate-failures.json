@@ -154,7 +154,7 @@
       "note": "TEAL-969 (SDK #4481) requires the exact clientOrderId echo on BloFin placement acknowledgements, and the BloFin private-tape generator now echoes it, as live BloFin did on 2026-12-22. The tape differs from its predecessor only in those echoes. Rehashed blofin 9276017a.. -> 32f9c493..; the declared paths are unchanged."
     },
     "blofinUsdcAccount20261229": {
-      "note": "TEAL-1380 also reads BloFin's account level and its separate USDC account, so the BloFin private-tape generator now answers both, with a normal account whose USDC account is empty. The tape differs from its predecessor only by those two HTTP records. Rehashed blofin c88c2527.. -> 97e0069e..; the declared paths are unchanged."
+      "note": "TEAL-1380 also reads BloFin's account level and its separate USDC account, so the BloFin private-tape generator now answers both, with a normal account whose USDC account is empty. The tape differs from its predecessor only by those two HTTP records. Rehashed blofin c88c2527.. -> 2116fece..; the declared paths are unchanged."
     }
   },
   "failures": [
@@ -3972,7 +3972,7 @@
     },
     {
       "venue": "blofin",
-      "tapeSha256": "97e0069eeb747e52a60a663e99d025a4c806df7b2c80f6f2ed130fefbc0895f3",
+      "tapeSha256": "2116fece7d9e5835786f8bab10ade3f940893d0a18578c26ce11d67dcbddb127",
       "tape": "sdk-rs/harness/tapes/blofin-private.jsonl",
       "diagnostics": [
         {
