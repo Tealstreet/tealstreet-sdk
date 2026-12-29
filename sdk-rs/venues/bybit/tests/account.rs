@@ -5907,3 +5907,30 @@ fn a_position_list_that_fails_after_a_reopen_is_asked_for_again() {
     }
     assert!(!h.engine.store().loaded().positions_stale);
 }
+
+/// TEAL-1370: a close goes out reduce-only, and in hedge mode on the leg it closes.
+#[test]
+fn a_close_order_reduces_the_held_side_in_both_position_modes() {
+    for (hedged, side, index) in [
+        (false, OrderSide::Sell, 0),
+        (false, OrderSide::Buy, 0),
+        (true, OrderSide::Sell, 1),
+        (true, OrderSide::Buy, 2),
+    ] {
+        let mut h = ready();
+        if hedged {
+            h.message(
+                "/v5/private",
+                &position_frame("0").replace(r#""positionIdx":0"#, r#""positionIdx":1"#),
+            );
+        }
+        let mut order = limit("BTCUSDT", side, 0.001, 90_000.0);
+        order.close = Some(true);
+        place(&mut h, 71, vec![order]);
+        let request = h.take("/v5/order/create-batch");
+        let body = body(&request);
+        assert!(body.contains(r#""reduceOnly":true"#), "{body}");
+        let index = format!(r#""positionIdx":{index}"#);
+        assert!(body.contains(&index), "{body}");
+    }
+}

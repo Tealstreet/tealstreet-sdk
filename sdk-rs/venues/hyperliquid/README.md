@@ -66,8 +66,8 @@ of such a stop, and cancels. Before, every coin waited up to 20 s for one lost a
   second copy, and behind a cancel that is placing a separate stop. A cancel, an amend or a stop move
   never passes in its own coin, so a new stop still goes before the old one's cancel.
 - An order that could open waits until nothing is unanswered. What counts is the reduce-only flag that
-  is sent (`sent_reduce_only`, the function `wires()` uses), so a stop without it waits, and so does an
-  order with only `close`: Hyperliquid is never told about `close`. Spot has no flag, so it waits too.
+  is sent (`sent_reduce_only`, the function `wires()` uses), so a stop without it waits. An order with
+  only `close` counts as a close: the engine marks it reduce-only. Spot has no flag, so it waits.
 - A cancel that only waits for its next look at a separate stop holds nothing back, as before.
 - Four trades are under way at most: one ordinary and three that passed. With a sent leverage change
   that is five writes, one short of the six connections a browser opens to one host. Each has its own

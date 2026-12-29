@@ -1164,7 +1164,7 @@ impl Hyperliquid {
                 .is_some_and(|m| m.is_spot == Some(true))
     }
     /// Whether this order leaves as reduce-only. A position TP/SL always closes, so it says so
-    /// (TEAL-486); spot has no flag, and `close` is never sent, so it does not count.
+    /// (TEAL-486); spot has no flag, and the engine marks a `close` reduce-only (TEAL-1370).
     fn sent_reduce_only(&self, opts: &PlaceOrderOpts) -> bool {
         let trigger = matches!(opts.kind, OrderType::TakeProfit | OrderType::StopLoss);
         !self.spot_asset(&opts.symbol)
