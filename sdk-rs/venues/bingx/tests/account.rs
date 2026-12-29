@@ -4690,6 +4690,8 @@ fn trigger_market_keeps_native_guarantee_flags_on_its_replacement() {
     );
 }
 
+#[path = "account/leftover_stop.rs"]
+mod leftover_stop;
 #[path = "account/protective_reference.rs"]
 mod protective_reference;
 

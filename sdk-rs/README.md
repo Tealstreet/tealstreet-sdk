@@ -719,6 +719,12 @@ The engine keeps each named order's row, or a symbol cancel-all's symbol, from w
 sent, because a fill often takes the row before the cancel is answered; `GoneRead` carries them.
 Without the symbol its read needs, a venue answers `None` at once and sends nothing.
 
+A refusal that only may mean the order is gone is named with `Cx::cancel_doubted` and the error to
+report instead. It is held the same way, and `GoneRead::doubted` tells the venue that the order may
+still be open. Missing from the open orders is no end either, because the order may have filled: only
+its own status is. Without one that error stands. It returns false for an edit or stop move, whose
+venue then reports its own answer. A venue that needs a second request asks `Cx::gone_order_waits` first.
+
 An answer that already proves the end is passed as `end` and costs no read. Otherwise the venue
 answers `Venue::read_gone_order` with `Cx::gone_order_read`: one read at a time per engine, asked
 again after 400 ms, all inside 5 s per command or the caller's own deadline if sooner. A cancel-all
@@ -762,6 +768,10 @@ same command ID. The caller still hears one terminal, with every order's result 
   something stops the rest.
 - A named stop-loss or take-profit whose own entry's cancel was refused is not sent (`HELD_LEG`), so a
   live entry keeps it.
+- An unlisted order may be the entry of a stop whose own entry isn't listed (TEAL-1361): always when the
+  stop names it, and by symbol when they share only a link. It then goes before that stop, which is
+  sent only if the venue accepts that cancel. Any other end keeps the stop, a gone order read as
+  cancelled included, since part of it may have filled. The stop can still be cancelled by itself.
 - BloFin also stops after an unclear answer (`Venue::unclear_cancel_stops_the_rest`); the others go on.
 - Entries go before stops and take-profits, so a cancel cut short leaves no live entry without its
   stop. What a venue left open besides the named orders gets a row after theirs, and its text is

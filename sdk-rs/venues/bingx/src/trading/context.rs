@@ -68,7 +68,7 @@ pub(super) const TABLE: CodeTable = CodeTable {
         place_refused(Key::Int(101479), ErrorKind::Rejected),
         place_refused(Key::Range(101483, 101485), ErrorKind::Rejected),
         place_refused(Key::Int(109417), ErrorKind::Rejected),
-        place_refused(Key::Int(109425), ErrorKind::InvalidInput),
+        place_refused(Key::Int(SYMBOL_NOT_EXIST), ErrorKind::InvalidInput),
         place_refused(Key::Int(110203), ErrorKind::Rejected),
         place_refused(Key::Int(110206), ErrorKind::Rejected),
         place_refused(Key::Int(110280), ErrorKind::Rejected),
@@ -151,7 +151,12 @@ pub(super) const TABLE: CodeTable = CodeTable {
     status: &[],
 };
 
-/// Selected only for missing-order replies on cancels or edits, never generic 109400.
+/// "symbol not exist". BingX also answers it to the cancel of a stop left over from a closed
+/// position, on a live market (TEALSTREET-NEXT-FK9), so it proves nothing by itself.
+pub(super) const SYMBOL_NOT_EXIST: i64 = 109425;
+
+/// Selected only for missing-order replies on cancels or edits, never generic 109400, and for
+/// [`SYMBOL_NOT_EXIST`] once the engine holds the cancel for a read.
 pub(super) const MISSING_ORDER_TABLE: CodeTable = CodeTable {
     rows: &[
         Row {
@@ -161,6 +166,11 @@ pub(super) const MISSING_ORDER_TABLE: CodeTable = CodeTable {
         },
         Row {
             key: Key::Int(109421),
+            verdict: Verdict::Satisfied(SatisfiedIntent::Cancel),
+            only: Some(Intent::Cancel),
+        },
+        Row {
+            key: Key::Int(SYMBOL_NOT_EXIST),
             verdict: Verdict::Satisfied(SatisfiedIntent::Cancel),
             only: Some(Intent::Cancel),
         },

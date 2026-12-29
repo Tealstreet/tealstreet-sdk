@@ -267,6 +267,13 @@ own row says (TEAL-1262, `src/gone_order.rs`): `GET /trade/order`, or `/trade/or
 algo. `canceled` succeeds, `filled` is `ORDER_GONE`, and an `effective` algo stays Unknown, since it
 does not say what its order filled. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
 
+An entry answered `51400` whose own stop-loss or take-profit the same cancel names is read before
+any of those (TEAL-1361): it may have filled, and then they protect a position. They are cancelled
+only when its row reads cancelled with a fill of exactly zero. Anything else keeps them, each reported
+as not sent, and the entry gets the result its row proves. A read that fails in any way (an error
+status, an unreadable answer, a timeout, a dropped connection) keeps only that entry's own legs; the
+other cancels still go out.
+
 `51400` stays quiet behind any genuine sibling failure, its row Unknown. On the protective cancel/replace path, which still
 stops on a nonzero envelope, an already-absent row supplies the native code/reason
 instead of an empty `OKX 1:`. Complete identity-validated cancellation batches
@@ -644,9 +651,17 @@ steps:
 - Refused before the cancel: the order changed, already has two sides, executes at a
   limit price, or the last price is stale or not between the two prices.
 - A cancel that is refused, unconfirmed or finds the order gone (`51400`, it may just have
-  fired) places nothing.
-- A refused pair puts the old order back, under a new algo ID, and the command still fails.
-- An unconfirmed pair or restore sends nothing more and says both may be gone.
+  fired) places nothing. A gone order is read again at once, so its
+  row does not stay open; a trailing stop's edit does the same.
+- A pair that is refused, or that never left, puts the old order back once, under a new algo
+  ID, and the command still fails. A moved trailing stop does the same.
+- The put-back keeps the old order's `algoClOrdId`. OKX refuses it only while the first order
+  is live (`51068`) and takes it again right after the cancel (checked live on Spot,
+  2026-12-29, for a stop and a take profit). If OKX still answers `51068`, the put-back goes
+  out once more under a fresh ID and the orders are read again.
+- An unconfirmed pair or restore sends nothing more and says which of the two is in doubt.
+- A pair or put-back that never left is not called refused. A plan the engine has ended
+  refuses the put-back as well as the pair; the trader is then told there is no protection.
 
 `tests/fixtures/spot-linked-pair.json` holds the recorded replies.
 
