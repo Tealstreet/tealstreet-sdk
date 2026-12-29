@@ -15,12 +15,14 @@ import {
   gateCliAlgoStart,
   installCliEnforcedRiskSettlement,
   noteCliEnforcedRiskFill,
+  releaseUnsentCliOrders,
   resetCliEnforcedRiskLedgers,
 } from './gate';
 import { setCliEnforcedRiskHost } from './host';
-import { cliLedgerOf, noteCliPositions } from './ledger';
+import { cliLedgerOf, noteCliPositions, noteCliStore } from './ledger';
 import { cliClassifyExposure, setEnforcedRiskPolicy, withEnforcedRiskDefaults } from './policy';
 import { classifyExposure } from '@tealstreet/script-api-core/src/order/enforcedRisk';
+import { withReservations } from '@tealstreet/script-api-core/src/order/enforcedRiskReservations';
 import { attachedStopHeldBy } from '@tealstreet/script-api-core/src/order/enforcedRiskPlannedStopVenues';
 
 /**
@@ -114,7 +116,7 @@ const exchangeWith = (
       positions: over.positions ?? [],
       orders: (over.orders ?? []).map((order) => ({ ...order, symbol: MARKET.symbol })),
       balance: { total: 10_000, free: 10_000, used: 0, upnl: 0 },
-      loaded: { positions: true },
+      loaded: { orders: true, positions: true },
     },
     placeOrder: over.placeOrder ?? vi.fn(async () => ['venue-1']),
   }) as unknown as ExchangeLike;
@@ -219,6 +221,36 @@ describe('openings cap through the crate (Sam, 2026-12-11)', () => {
     expect(sent.amount).toBe(0.01);
     expect(report).not.toHaveBeenCalled();
   });
+
+  // OKX, BloFin and MEXC publish the minimum in coins, KuCoin in contracts; the engine states all of them in order units
+  it.each([
+    { name: 'okx', contractSize: 0.01, published: 0.001, lot: 0.01, minimum: 0.1 },
+    { name: 'blofin', contractSize: 0.001, published: 0.0001, lot: 0.1, minimum: 0.1 },
+    { name: 'mexc', contractSize: 0.0001, published: 0.0001, lot: 0.0001, minimum: 1 },
+    { name: 'kucoin', contractSize: 0.001, published: 1, lot: 1, minimum: 1 },
+    { name: 'bitrue', contractSize: 1, published: 0.001, lot: 0.001, minimum: 0.001 },
+  ])(
+    'holds a sized-down order to the minimum in the units $name takes',
+    ({ name, contractSize, published, lot, minimum }) => {
+      const market = {
+        ...MARKET,
+        contractSize,
+        precision: { ...MARKET.precision, amount: lot },
+        limits: { ...MARKET.limits, amount: { min: published, max: 1_000_000 } },
+      };
+      const venue = (smallest: number) =>
+        Object.assign(exchangeWith({ market }), {
+          name,
+          sliceMinimum: () => ({ step: lot, minimum: smallest, contracts: true }),
+        }) as ExchangeLike;
+      const size = 1 / contractSize;
+      const { amount } = prepareCliOrder(venue(minimum), marketBuy(size));
+      expect(amount).toBeGreaterThanOrEqual(minimum);
+      expect(amount).toBeLessThan(size);
+      resetCliEnforcedRiskLedgers();
+      expect(() => prepareCliOrder(venue(amount * 2), marketBuy(size))).toThrow(/below the market's minimum of/);
+    },
+  );
 
   it('refuses with the crate message when the trade has no stop', () => {
     settings = { ...settings, plannedStops: {} } as typeof settings;
@@ -352,6 +384,187 @@ describe('reservations price the next order beside the last', () => {
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
   });
 
+  // The engine keeps `positionsComplete` when the private stream drops: only `positionsStale` says the rows are old.
+  it.each([
+    { name: 'an empty', held: 0 },
+    { name: 'an old nonzero', held: 0.02 },
+  ])('never takes $name out-of-date list for the position before a send', async ({ held }) => {
+    const orders = held > 0 ? [stopOrder(PositionSide.Long, 59_000, 0, { id: 'stop' })] : [];
+    const listed = held > 0 ? [openPosition(PositionSide.Long, held, 60_000)] : [];
+    const exchange = exchangeWith({ positions: listed, orders });
+    Object.assign(exchange.store!.loaded!, { positionsComplete: true, positionsStale: true });
+    const sent = prepareCliOrder(exchange, marketBuy(0.05));
+    await exchange.placeOrder!(sent);
+    noteCliEnforcedRiskFill(exchange, {
+      symbol: MARKET.symbol,
+      side: OrderSide.Buy,
+      price: 60_000,
+      amount: sent.amount,
+      orderId: 'venue-1',
+    } as OrderFillEvent);
+    // the account is listed again, as it was before our fill: the size grew in the gap, not from our order
+    exchange.store!.positions = [openPosition(PositionSide.Long, held + sent.amount, 60_000)];
+    Object.assign(exchange.store!.loaded!, { positionsStale: false });
+    noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+  });
+
+  it('keeps an order counted while the list is out of date, and releases it once listed again', async () => {
+    const exchange = exchangeWith();
+    Object.assign(exchange.store!.loaded!, { positionsComplete: true });
+    const sent = prepareCliOrder(exchange, marketBuy(0.05));
+    await exchange.placeOrder!(sent);
+    noteCliEnforcedRiskFill(exchange, {
+      symbol: MARKET.symbol,
+      side: OrderSide.Buy,
+      price: 60_000,
+      amount: sent.amount,
+      orderId: 'venue-1',
+    } as OrderFillEvent);
+    exchange.store!.positions = [openPosition(PositionSide.Long, sent.amount, 60_000)];
+    Object.assign(exchange.store!.loaded!, { positionsStale: true });
+    noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+    Object.assign(exchange.store!.loaded!, { positionsStale: false });
+    noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
+  // TEAL-1099: a limit that leaves the list during a stream gap may have filled unheard
+  it.each([
+    { name: 'long', side: PositionSide.Long },
+    { name: 'short', side: PositionSide.Short },
+  ])('keeps counting a $name entry that left during a gap, until its own leg is listed', ({ side }) => {
+    const row = limitEntry(side, 60_000, 0.05, { id: 'e1' });
+    const exchange = exchangeWith({ orders: [row] });
+    const { loaded } = exchange.store!;
+    Object.assign(loaded!, { positions: true, positionsComplete: true });
+    const counted = () => cliLedgerOf(ACCOUNT).sends.map((r) => [r.venueOrderIds, r.nativeSize]);
+    noteCliStore(ACCOUNT, exchange);
+    exchange.store!.orders = [];
+    Object.assign(loaded!, { positionsStale: true });
+    noteCliStore(ACCOUNT, exchange);
+    expect(counted()).toEqual([[['e1'], 0.05]]);
+    // current, but an incomplete list says nothing about a trade it leaves out
+    Object.assign(loaded!, { positionsStale: false, positionsComplete: false });
+    noteCliStore(ACCOUNT, exchange);
+    expect(counted()).toHaveLength(1);
+    exchange.store!.positions = [openPosition(side, 0.05, 60_000)];
+    noteCliStore(ACCOUNT, exchange);
+    expect(counted()).toEqual([]);
+  });
+
+  describe('an order sized or refused because of one held through a lost connection', () => {
+    const NAMED = 'This counts a BTCUSDT order that disappeared while the connection was down';
+    const row = () => limitEntry(PositionSide.Long, 60_000, 0.05, { id: 'e1', stopLoss: 59_000 });
+    const listed = (orders: Order[] = [row()]) => {
+      const exchange = exchangeWith({ orders });
+      Object.assign(exchange.store!.loaded!, { positions: true, orders: true, positionsComplete: true });
+      exchange.store!.socketHealth = { privateCloseCountTotal: 0 } as never;
+      noteCliStore(ACCOUNT, exchange);
+      return exchange;
+    };
+    /** The private stream closed and the lists were read again, with `orders` on the list. */
+    const reconnect = (exchange: ExchangeLike, orders: Order[], complete = true) => {
+      const { loaded } = exchange.store!;
+      exchange.store!.socketHealth = { privateCloseCountTotal: 1 } as never;
+      Object.assign(loaded!, { positionsStale: true });
+      noteCliStore(ACCOUNT, exchange);
+      exchange.store!.orders = orders;
+      noteCliStore(ACCOUNT, exchange);
+      Object.assign(loaded!, { positionsStale: false, positionsComplete: complete });
+      noteCliStore(ACCOUNT, exchange);
+    };
+    const sizeOf = (exchange: ExchangeLike) => prepareCliOrder(exchange, marketBuy(10)).amount!;
+
+    it('is not touched by a routine reconnect that changes nothing', () => {
+      const before = sizeOf(listed());
+      resetCliEnforcedRiskLedgers();
+      report.mockReset();
+      const exchange = listed();
+      reconnect(exchange, exchange.store!.orders!);
+      expect(sizeOf(exchange)).toBe(before);
+      expect(report).toHaveBeenCalledTimes(1);
+      expect(report.mock.calls[0][0]).not.toContain('disappeared');
+    });
+
+    it('says so while an incomplete list keeps the hold, and stops once the leg is listed', () => {
+      const exchange = listed();
+      reconnect(exchange, [], false);
+      const held = sizeOf(exchange);
+      expect(report).toHaveBeenCalledTimes(1);
+      expect(report.mock.calls[0][0]).toContain(NAMED);
+      expect(report.mock.calls[0][0]).toContain('or confirms there is none.');
+
+      resetCliEnforcedRiskLedgers();
+      report.mockReset();
+      const settled = listed();
+      reconnect(settled, []);
+      expect(sizeOf(settled)).toBeGreaterThan(held);
+      expect(report.mock.calls[0][0]).not.toContain('disappeared');
+    });
+
+    it('names it in a refusal it causes, and in no other', () => {
+      // twice the max loss by itself
+      const exchange = listed([{ ...row(), amount: 0.2, remaining: 0.2 }]);
+      reconnect(exchange, [], false);
+      expect(() => sizeOf(exchange)).toThrow(NAMED);
+      // no planned stop: refused with or without it
+      settings = { status: 'known', settings: ENABLED, plannedStops: {} };
+      expect(() => sizeOf(exchange)).toThrow(EnforcedRiskRefusalError);
+      expect(() => sizeOf(exchange)).not.toThrow(NAMED);
+    });
+
+    it.each(['positions', 'orders'])('counts a resting order until both lists are read, with the %s first', (first) => {
+      const exchange = listed();
+      const free = sizeOf(listed([]));
+      resetCliEnforcedRiskLedgers();
+      noteCliStore(ACCOUNT, exchange);
+      const store = exchange.store!;
+      const arrive = (loaded: object) => {
+        Object.assign(store.loaded!, loaded);
+        noteCliStore(ACCOUNT, exchange);
+      };
+      const counted = () => cliLedgerOf(ACCOUNT).sends.some((r) => r.venueOrderIds.includes('e1'));
+      store.orders = [];
+      arrive({ orders: false, positions: false, positionsComplete: false });
+      const lists = [{ positions: true, positionsComplete: true }, { orders: true }];
+      if (first === 'orders') lists.reverse();
+      arrive(lists[0]);
+      expect(counted()).toBe(true);
+      // the size a gate admits while one list is out
+      if (first === 'positions') expect(sizeOf(exchange)).toBeLessThan(free);
+      arrive(lists[1]);
+      expect(counted()).toBe(false);
+    });
+
+    it('lets go of a row an earlier gate had counted, with no fresh read to do it', () => {
+      const exchange = listed();
+      sizeOf(exchange);
+      const counted = () => cliLedgerOf(ACCOUNT).sends.some((r) => r.venueOrderIds.includes('e1'));
+      expect(counted()).toBe(true);
+      reconnect(exchange, [], false);
+      expect(counted()).toBe(true);
+      Object.assign(exchange.store!.loaded!, { positionsComplete: true });
+      noteCliStore(ACCOUNT, exchange);
+      expect(counted()).toBe(false);
+    });
+  });
+
+  it('lets a row that comes back speak for itself', () => {
+    const row = limitEntry(PositionSide.Long, 60_000, 0.05, { id: 'e1' });
+    const exchange = exchangeWith({ orders: [row] });
+    Object.assign(exchange.store!.loaded!, { positions: true, positionsComplete: true });
+    noteCliStore(ACCOUNT, exchange);
+    Object.assign(exchange.store!.loaded!, { positionsStale: true });
+    exchange.store!.orders = [];
+    noteCliStore(ACCOUNT, exchange);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+    exchange.store!.orders = [row];
+    noteCliStore(ACCOUNT, exchange);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
   it('binds the venue id to the send when the venue answers', async () => {
     const exchange = exchangeWith();
     installCliEnforcedRiskSettlement(exchange);
@@ -431,6 +644,38 @@ describe('reservations price the next order beside the last', () => {
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
   });
 
+  it('gives a cancelled resting order’s room to the first opening after it', async () => {
+    vi.useFakeTimers();
+    const sizeOf = (exchange: ExchangeLike) => {
+      const prepared = prepareCliOrder(exchange, marketBuy(10));
+      releaseUnsentCliOrders([prepared]);
+      return prepared.amount!;
+    };
+    const free = sizeOf(exchangeWith());
+    const resting = limitEntry(PositionSide.Long, 59_500, 0.05, { id: 'e1', stopLoss: 59_000 });
+    const exchange = Object.assign(exchangeWith({ orders: [resting] }), {
+      capabilities: { freshPositions: true },
+      refreshAccountOrders: vi.fn(async () => {}),
+      readPositions: vi.fn(async () => ({ skipped: [], open: [] })),
+    });
+    expect(sizeOf(exchange)).toBeLessThan(free);
+    // it rests longer than any read its answer asked for
+    await vi.advanceTimersByTimeAsync(60_000);
+    exchange.store!.orders = [];
+    noteCliStore(ACCOUNT, exchange);
+    // one update without it proves nothing by itself
+    expect(sizeOf(exchange)).toBeLessThan(free);
+    await vi.advanceTimersByTimeAsync(60_000);
+    exchange.store!.orders = [resting];
+    noteCliStore(ACCOUNT, exchange);
+    expect(sizeOf(exchange)).toBeLessThan(free);
+    await vi.advanceTimersByTimeAsync(60_000);
+    exchange.store!.orders = [];
+    noteCliStore(ACCOUNT, exchange);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(sizeOf(exchange)).toBe(free);
+  });
+
   it('reserves a resting opening order placed elsewhere before pricing beside it', () => {
     const exchange = exchangeWith({
       positions: [openPosition(PositionSide.Long, 0.01, 60_000)],
@@ -441,6 +686,119 @@ describe('reservations price the next order beside the last', () => {
     });
     prepareCliOrder(exchange, marketBuy(0.01));
     expect(cliLedgerOf(ACCOUNT).sends.some((r) => r.venueOrderIds.includes('web-entry'))).toBe(true);
+  });
+});
+
+type Arrival = 'answer' | 'fill' | 'position';
+const ARRIVALS: Arrival[][] = [
+  ['answer', 'fill', 'position'],
+  ['answer', 'position', 'fill'],
+  ['fill', 'answer', 'position'],
+  ['fill', 'position', 'answer'],
+  ['position', 'answer', 'fill'],
+  ['position', 'fill', 'answer'],
+];
+
+/**
+ * TEAL-1266 (web TEAL-1252): a flat hedge-mode account may list no row to read the mode from. The order went on the
+ * one-way leg and its fill on the hedge leg once a row showed, so the entry counted beside itself and its position.
+ */
+describe('the first entry of a flat account counts once, whatever arrives first (TEAL-1266)', () => {
+  const SIZE = 0.05;
+
+  const firstEntry = (side: PositionSide, { listed, reported }: { listed: PositionMode; reported?: boolean }) => {
+    vi.useFakeTimers();
+    settings = {
+      status: 'known',
+      settings: ENABLED,
+      plannedStops: { [ACCOUNT]: { [MARKET.symbol]: { long: 59_000, short: 61_000 } } },
+    };
+    let answer!: (ids: string[]) => void;
+    const answered = new Promise<string[]>((resolve) => (answer = resolve));
+    const exchange = exchangeWith({ placeOrder: vi.fn(() => answered) });
+    Object.assign(exchange, {
+      capabilities: { freshPositions: true },
+      refreshAccountOrders: vi.fn(async () => undefined),
+      readPositions: vi.fn(async () => ({ open: [], skipped: [] })),
+    });
+    const store = exchange.store!;
+    Object.assign(store.loaded!, { positionsComplete: true });
+    if (reported !== undefined) store.options = { isHedged: reported };
+    const entry = side === PositionSide.Long ? OrderSide.Buy : OrderSide.Sell;
+
+    const show = (size: number) => {
+      store.positions = [{ ...openPosition(side, size, 60_000), positionMode: listed }];
+    };
+    const hear = (orderId: string) =>
+      noteCliEnforcedRiskFill(exchange, {
+        symbol: MARKET.symbol,
+        side: entry,
+        price: 60_000,
+        amount: SIZE,
+        orderId,
+      } as OrderFillEvent);
+    /** What the max loss is checked against: the position and everything the ledger holds beside it. */
+    const counted = () => {
+      noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+      const bare = { orders: [], extraEntries: [] } as never;
+      const book = withReservations(bare, cliLedgerOf(ACCOUNT) as never, ACCOUNT, MARKET.symbol);
+      const beside = (book.extraEntries ?? []).reduce((sum, e) => sum + e.nativeSize, 0);
+      const held = store.positions!.reduce((sum, p) => sum + p.contracts, 0);
+      return Number((held + beside).toFixed(9));
+    };
+    const sent = prepareCliOrder(exchange, { ...marketBuy(SIZE), side: entry });
+    expect(sent.amount).toBe(SIZE);
+    const placed = exchange.placeOrder!(sent);
+    const arrive = async (what: Arrival) => {
+      if (what === 'position') show(SIZE);
+      else if (what === 'fill') hear('venue-1');
+      else {
+        answer(['venue-1']);
+        await placed;
+      }
+      return counted();
+    };
+    return { arrive, counted, hear, show };
+  };
+
+  const SIDES = [PositionSide.Long, PositionSide.Short];
+  const cases = SIDES.flatMap((side) => ARRIVALS.map((order) => ({ side, order })));
+
+  it.each(cases)('hedge mode: $side $order', async ({ side, order }) => {
+    const { arrive } = firstEntry(side, { listed: PositionMode.Hedged, reported: true });
+    const counts: number[] = [];
+    for (const what of order) counts.push(await arrive(what));
+    expect(Math.min(...counts)).toBeGreaterThanOrEqual(SIZE);
+    expect(counts.at(-1)).toBe(SIZE);
+  });
+
+  it.each(cases)('one-way, where the account reports hedge mode: $side $order', async ({ side, order }) => {
+    const { arrive } = firstEntry(side, { listed: PositionMode.OneWay, reported: true });
+    const counts: number[] = [];
+    for (const what of order) counts.push(await arrive(what));
+    expect(Math.min(...counts)).toBeGreaterThanOrEqual(SIZE);
+    expect(counts.at(-1)).toBe(SIZE);
+  });
+
+  it.each(cases)(
+    'hedge mode not reported is never under one count, and right after a read: $side $order',
+    async (c) => {
+      const { arrive, counted } = firstEntry(c.side, { listed: PositionMode.Hedged });
+      const counts: number[] = [];
+      for (const what of c.order) counts.push(await arrive(what));
+      expect(Math.min(...counts)).toBeGreaterThanOrEqual(SIZE);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(counted()).toBe(SIZE);
+    },
+  );
+
+  it.each(SIDES)('counts an order from elsewhere beside it: %s', async (side) => {
+    const { arrive, counted, hear, show } = firstEntry(side, { listed: PositionMode.Hedged, reported: true });
+    for (const what of ['position', 'answer', 'fill'] as const) await arrive(what);
+    hear('elsewhere');
+    expect(counted()).toBe(2 * SIZE);
+    show(2 * SIZE);
+    expect(counted()).toBe(2 * SIZE);
   });
 });
 
@@ -512,6 +870,36 @@ describe('chase and TWAP start gated as one capped opening (Sam, 2026-12-13)', (
     runTwap(exchange, 'twap-running', 1);
     expect(admitted(() => gateCliAlgoStart(exchange, algo('chase', 0.01)))).toBeLessThan(0.01);
   });
+
+  // TEAL-1099: the orders were read again and one is missing, while the positions still are not
+  it.each(['chase', 'TWAP'] as const)(
+    'names an order held through a lost connection in a %s it cuts or refuses',
+    (kind) => {
+      const NAMED = 'This counts a BTCUSDT order that disappeared while the connection was down';
+      const start = (missing?: number) => {
+        resetCliEnforcedRiskLedgers();
+        report.mockReset();
+        const exchange = protectedLong();
+        const { orders, loaded } = exchange.store!;
+        if (missing)
+          exchange.store!.orders = [
+            ...orders!,
+            limitEntry(PositionSide.Long, 60_000, missing, { id: 'e1', stopLoss: 59_000 }),
+          ];
+        Object.assign(loaded!, { orders: true, positions: true, positionsComplete: true });
+        noteCliStore(ACCOUNT, exchange);
+        Object.assign(loaded!, { positionsStale: true });
+        exchange.store!.orders = orders;
+        noteCliStore(ACCOUNT, exchange);
+        return gateCliAlgoStart(exchange, algo(kind, 10));
+      };
+      const free = start();
+      expect(report.mock.calls.flat().join()).not.toContain('disappeared');
+      expect(start(0.01)).toBeLessThan(free);
+      expect(report.mock.calls.flat().join()).toContain(NAMED);
+      expect(() => start(1)).toThrow(NAMED);
+    },
+  );
 
   it('holds a started TWAP as a reservation until its manager shows it', () => {
     const exchange = protectedLong();
@@ -680,5 +1068,182 @@ describe("an add that needs a resting entry's attached stop moved", () => {
     const near = { ...orders[0], price: 59_500 };
     const exchange = exchangeWith({ positions, orders: [near] });
     expect(prepareCliOrder(exchange, marketBuy(0.05)).amount).toBe(0.05);
+  });
+});
+
+// TEAL-1136, web's rule (TEAL-1132): the account's total is other currencies' money
+describe('a percentage max loss waits for the balance of the coin the market is margined in', () => {
+  const NOT_LOADED = 'Not sent. The account’s data is not loaded yet.';
+  const row = (total: number) => ({ total, free: total, used: 0, upnl: 0 });
+  // 1 contract = 1 USD, margined in BTC
+  const INVERSE: Market = {
+    ...MARKET,
+    quote: 'USD',
+    isInverse: true,
+    precision: { amount: 1, price: 0.5 },
+    limits: { amount: { min: 1, max: 10_000_000 }, leverage: { min: 1, max: 100 } },
+  };
+  const inverseLong = (contracts: number): Position => ({
+    ...openPosition(PositionSide.Long, contracts, 60_000),
+    contracts: contracts / 60_000,
+    notional: contracts,
+  });
+  const COIN_QUOTED: Market = { ...MARKET, base: 'ETH', quote: 'BTC' };
+  const dollarsOnly = { ...row(10_000), currencies: { USDT: row(10_000) } };
+
+  const withBalance = (market: Market, balance: unknown, over: Parameters<typeof exchangeWith>[0] = {}) => {
+    const exchange = exchangeWith({ ...over, market });
+    (exchange.store as { balance: unknown }).balance = balance;
+    return exchange;
+  };
+  const refusalOf = (run: () => unknown): unknown => {
+    try {
+      run();
+    } catch (error) {
+      return error;
+    }
+    return undefined;
+  };
+  const useMaxLoss = (maxLoss: EnforcedRiskModeSettings['maxLoss']) => {
+    settings = { ...settings, settings: { ...ENABLED, maxLoss } } as typeof settings;
+  };
+
+  it.each([
+    ['margined in its base coin', INVERSE],
+    ['quoted in a coin', COIN_QUOTED],
+  ])('refuses an opening on a market %s as not sent, and reserves nothing', (_name, market) => {
+    const exchange = withBalance(market, dollarsOnly);
+    const error = refusalOf(() => prepareCliOrder(exchange, marketBuy(1)));
+    expect(error).toBeInstanceOf(EnforcedRiskRefusalError);
+    expect(error).toMatchObject({ message: NOT_LOADED, outcome: 'notSent' });
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it('refuses a script opening the same way', () => {
+    const exchange = withBalance(INVERSE, dollarsOnly);
+    const order = marketBuy(1) as PlaceOrderOpts;
+    expect(refusalOf(() => admitCliOpeningOrders(exchange, [order]))).toMatchObject({
+      message: NOT_LOADED,
+      outcome: 'notSent',
+    });
+  });
+
+  it.each(['chase', 'TWAP'] as const)('refuses an opening %s, and starts one that only closes', (kind) => {
+    const start = (side: OrderSide) =>
+      gateCliAlgoStart(
+        withBalance(INVERSE, dollarsOnly, {
+          positions: [inverseLong(100)],
+          orders: [stopOrder(PositionSide.Long, 59_000, 0, { id: 'stop' })],
+        }),
+        { symbol: MARKET.symbol, side, nativeSize: 50, reduceOnly: false, kind },
+      );
+    expect(refusalOf(() => start(OrderSide.Buy))).toMatchObject({ message: NOT_LOADED, outcome: 'notSent' });
+    expect(start(OrderSide.Sell)).toBe(50);
+  });
+
+  it('sends an order that only closes, and refuses a flip whole', () => {
+    const sell = (amount: number) =>
+      prepareCliOrder(withBalance(INVERSE, dollarsOnly, { positions: [inverseLong(100)] }), {
+        ...marketBuy(amount),
+        side: OrderSide.Sell,
+      });
+    expect(sell(50)).toMatchObject({ amount: 50 });
+    expect(refusalOf(() => sell(200))).toMatchObject({ message: NOT_LOADED, outcome: 'notSent' });
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it('sizes from the coin’s own row once it arrives, whatever the account total reads', () => {
+    const size = (total: number) =>
+      prepareCliOrder(
+        withBalance(INVERSE, { ...row(total), currencies: { USDT: row(10_000), BTC: row(0.5) } }),
+        marketBuy(1_000_000),
+      ).amount;
+    const sized = size(10_000);
+    expect(sized).toBeGreaterThan(0);
+    expect(sized).toBeLessThan(1_000_000);
+    resetCliEnforcedRiskLedgers();
+    expect(size(NaN)).toBe(sized);
+  });
+
+  it.each([
+    ['no currency is listed at all', INVERSE, row(10_000)],
+    ['the list is empty', INVERSE, { ...row(10_000), currencies: {} }],
+    ['the missing currency is USDT', MARKET, { ...row(10_000), currencies: { USDC: row(10_000) } }],
+    ['the missing currency is USDC', { ...MARKET, quote: 'USDC' }, dollarsOnly],
+  ])('keeps the account total where %s', (_name, market, balance) => {
+    expect(prepareCliOrder(withBalance(market, balance), marketBuy(1_000_000)).amount).toBeGreaterThan(0);
+  });
+
+  it('reads Binance COIN-M’s missing coin as a real 0, not as unread', () => {
+    const exchange = withBalance(INVERSE, { ...dollarsOnly, info: { coinMargined: true } });
+    const error = refusalOf(() => prepareCliOrder(exchange, marketBuy(1)));
+    expect(error).toBeInstanceOf(EnforcedRiskRefusalError);
+    expect((error as Error).message).not.toBe(NOT_LOADED);
+  });
+
+  it('refuses a balance that is no number as not loaded too', () => {
+    expect(refusalOf(() => prepareCliOrder(withBalance(MARKET, row(NaN)), marketBuy(1)))).toMatchObject({
+      message: NOT_LOADED,
+    });
+  });
+
+  it('never waits under a fixed max loss', () => {
+    useMaxLoss({ kind: 'amount', value: 100 });
+    expect(prepareCliOrder(withBalance(INVERSE, dollarsOnly), marketBuy(1_000_000)).amount).toBeGreaterThan(0);
+  });
+});
+
+describe('an entry the engine refuses with a stop is refused by the gate (TEAL-1038)', () => {
+  const on = (name: string, over: Parameters<typeof exchangeWith>[0] = {}) =>
+    ({
+      ...exchangeWith(over),
+      name,
+      readPositions: vi.fn(),
+      capabilities: { freshPositions: true },
+    }) as unknown as ExchangeLike;
+  const limit = marketBuy(0.01, { type: OrderType.Limit, price: 59_500 });
+  const NO_MARKET_STOP =
+    "Not sent. This venue can't place a stop loss with a market order, and enforced risk mode needs one to open this position.";
+
+  it.each(['cryptocom', 'derive', 'txflow', 'kraken', 'coinbase'])(
+    '%s: a market entry from flat, with nothing reserved',
+    (name) => {
+      expect(() => prepareCliOrder(on(name), marketBuy(0.01))).toThrow(NO_MARKET_STOP);
+      expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+    },
+  );
+
+  it('ApeX: only past its largest order', () => {
+    const market = { ...MARKET, limits: { ...MARKET.limits, amount: { min: 0.001, max: 0.02 } } };
+    expect(prepareCliOrder(on('apexomni', { market }), marketBuy(0.02)).stopLoss).toBe(59_000);
+    resetCliEnforcedRiskLedgers();
+    expect(() => prepareCliOrder(on('apexomni', { market }), marketBuy(0.03))).toThrow(
+      /market order larger than 0\.02,/,
+    );
+  });
+
+  it('Kraken: a market add beside a stopped position carries no stop, so it goes', () => {
+    const exchange = on('kraken', {
+      positions: [openPosition(PositionSide.Long, 0.01, 60_000)],
+      orders: [stopOrder(PositionSide.Long, 59_000)],
+    });
+    expect(prepareCliOrder(exchange, marketBuy(0.01)).stopLoss).toBeUndefined();
+  });
+
+  it.each(['cryptocom', 'derive', 'txflow'])("%s: a resting limit gives the venue's reason", (name) => {
+    expect(() => prepareCliOrder(on(name), limit)).toThrow(
+      "Not sent. This venue can't attach a stop loss to a resting order of this type.",
+    );
+  });
+
+  it('Kraken: a resting limit says the CLI is what cannot attach it, and offers no market order', () => {
+    let message = '';
+    try {
+      prepareCliOrder(on('kraken'), limit);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toBe("Not sent. The CLI can't attach a stop loss to a resting order yet.");
   });
 });

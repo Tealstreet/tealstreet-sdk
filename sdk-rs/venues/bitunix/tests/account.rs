@@ -1497,3 +1497,29 @@ fn position_notification_without_data_fences_an_older_empty_census() {
     );
     assert!(!e.store().positions_complete());
 }
+
+/// TEAL-1296: a position message the SDK cannot decode is an update it lost.
+#[test]
+fn an_undecodable_position_event_has_the_list_read_again() {
+    let (mut e, socket) = startup();
+    assert!(e.store().positions_complete());
+    event(&mut e, socket, r#"{"ch":"position","symbol":{},"data":{}}"#);
+    assert!(!e.store().positions_complete());
+    let timer = e
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::SetTimer {
+                timer,
+                at_ms: 1100.0,
+            } => Some(timer),
+            _ => None,
+        })
+        .expect("read again");
+    e.handle(1100.0, Event::TimerFired { timer });
+    let read = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.contains("get_pending_positions"))
+        .unwrap();
+    reply(&mut e, read.id, r#"{"code":0,"data":[]}"#);
+    assert!(e.store().positions().is_empty() && e.store().positions_complete());
+}

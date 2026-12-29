@@ -80,7 +80,11 @@ export interface EnforcedRiskReservation {
 /** One account's ledger (crate `Reservations`), passed back to the crate unchanged. */
 export interface EnforcedRiskReservations {
   readonly sends: readonly EnforcedRiskReservation[];
-  readonly journals: readonly unknown[];
+  readonly journals: readonly {
+    readonly account?: string;
+    readonly symbol?: string;
+    readonly baseline?: number | null;
+  }[];
 }
 
 export const EMPTY_RESERVATIONS: EnforcedRiskReservations = { sends: [], journals: [] };
@@ -89,8 +93,10 @@ export const EMPTY_RESERVATIONS: EnforcedRiskReservations = { sends: [], journal
 export interface CliTradeSpec {
   readonly exchangeName: string;
   readonly market: Market;
-  /** `market.limits.amount.min`, in the venue's published units; 0 when unpublished. */
-  readonly minimumAmount: number;
+  /** The smallest order the venue takes, in order units (`cliSmallestOrder`); only a gate decision reads it. */
+  readonly minimumAmount?: number;
+  /** `market.limits.amount.max`; 0 when unpublished. */
+  readonly maximumAmount: number;
   readonly reduceOnlyMarket: boolean;
   readonly balanceInQuote: boolean;
   /** The margin-currency slice plus its unrealized PnL; NaN while no balance is loaded. */
@@ -99,6 +105,10 @@ export interface CliTradeSpec {
   readonly positionsLoaded: boolean;
   /** The list is known to hold every open position: only then is a missing one proof of none. */
   readonly positionsComplete: boolean;
+  /** A stream gap may have outdated the list: its sizes prove nothing, zero or not (TEAL-1180). */
+  readonly positionsStale: boolean;
+  /** The account reports hedge mode: read where a flat trade lists no row and the ledger holds nothing. */
+  readonly accountHedged: boolean;
   /** The symbol's rows in store order, attached legs not folded. */
   readonly orders: readonly Order[];
   readonly nativeRemaining: Readonly<Record<string, number>>;
@@ -153,6 +163,8 @@ export interface CliGateBase {
   readonly chases: readonly CliRunningChase[];
   readonly twaps: readonly CliRunningTwap[];
   readonly ledger: EnforcedRiskReservations | null;
+  /** Sends in `ledger` kept counted through a lost connection: an answer they cause names them. */
+  readonly held?: readonly string[];
   readonly sentBrackets: SentBrackets;
   readonly at: number;
 }
@@ -287,6 +299,26 @@ export type ReservationOp =
         readonly orders: readonly Order[];
         readonly positions: ReservationLegPositions;
       };
+    }
+  /** The positions list went out of date: no move from before it to after it proves a fill. */
+  | { readonly op: 'positionsGap'; readonly account: string }
+  /** Reserves the opening rows of `before` that `trade` no longer lists; `held` are the sends earlier calls added. */
+  | {
+      readonly op: 'holdUnlisted';
+      readonly account: string;
+      readonly trade: CliTradeSpec;
+      readonly before: CliTradeSpec;
+      readonly held: readonly string[];
+      readonly at: number;
+    }
+  /** The list is current again, asked for after `asOf`: each leg it shows is settled by itself. */
+  | {
+      readonly op: 'currentList';
+      readonly account: string;
+      readonly symbol: string;
+      readonly asOf: number;
+      readonly positions: ReservationLegPositions;
+      readonly held: readonly string[];
     };
 
 /** The ledger refused the step and is unchanged (crate `ReservationError`). */
@@ -314,8 +346,18 @@ export const legPositions = (
   positions: readonly Position[],
   symbol: string,
   market: Market,
-): { hedged: boolean; legs: Record<ReservationLeg, number | null> } =>
-  callEnforcedRisk('legPositions', { positions, symbol, market });
+): { legs: Record<ReservationLeg, number | null> } => callEnforcedRisk('legPositions', { positions, symbol, market });
+
+/**
+ * Whether the symbol trades in hedge mode: the crate's one rule for the leg an order is held on (its gate reads the
+ * same) and the leg its fill is booked on. They must agree, or the order counts again beside itself (TEAL-1266).
+ */
+export const isHedgedTrade = (input: {
+  readonly positions: readonly Position[];
+  readonly symbol: string;
+  readonly ledger: EnforcedRiskReservations | null;
+  readonly accountHedged: boolean;
+}): boolean => callEnforcedRisk('isHedgedTrade', input);
 
 /** A row that may still fill as an opening on `side`: attached legs belong to their entry. */
 export const isWorkingOpeningRow = (order: Order, side: OrderSide, orders: readonly Order[]): boolean =>

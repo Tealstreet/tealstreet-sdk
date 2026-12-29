@@ -138,6 +138,8 @@ import {
 } from './enforced-risk-settings';
 import { cliAutoStopHost, flushOneShotAutoStop, startAutoStop, stopAutoStop } from './auto-stop';
 import { runAutoStopCommand, runRiskCommand } from './auto-stop/commands';
+import { spikeOrdersEnded, startSpikeTriggers } from './spike-triggers';
+import { runSpikeCommand, spikeCommandWrites } from './spike-triggers/commands';
 import { cmdClientsList, cmdClientsRevoke } from './listener/clients';
 import { cmdHookList, cmdHookCreate, cmdHookRevoke, cmdHookRotate, cmdHookShow } from './listener/hook-repl';
 import { getAdapterContext, runWithAdapterContext } from './listener/adapter-context';
@@ -165,7 +167,10 @@ adapter.printError = (message: string) => {
   if (step) step.printed += 1;
   printAdapterError(message);
 };
-const exchangeManager = new ExchangeManager(adapter);
+// Every way in (startup, `account`, a web tab, a fired trigger) connects here, so no connection goes without listeners.
+const exchangeManager = new ExchangeManager(adapter, (exchange, accountName) =>
+  setupExchangeListeners(exchange, exchangeListenerContext, accountName),
+);
 // Set exchange manager reference on adapter for connection status queries
 adapter.setExchangeManager(exchangeManager);
 adapter.setPromptReadline(
@@ -1295,6 +1300,20 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
       throw Object.assign(new Error('risk failed'), { alreadyReported: true });
     return;
   }
+  if (command === 'spike' || command.startsWith('spike ')) {
+    const args = command.slice('spike'.length);
+    const ctx = getAdapterContext();
+    if (spikeCommandWrites(args) && (ctx?.source === 'cmd-exec' || ctx?.source === 'webhook')) {
+      throw stepFailure('Spike rules place orders on their own, so they can only be changed at the CLI prompt.');
+    }
+    const ok = await runSpikeCommand(adapter, args, {
+      currentAccount: ctx?.accountOverride ?? session.currentAccountName,
+      exchangeOf: (name) =>
+        name === session.currentAccountName ? session.currentExchange : exchangeManager.getExchange(name),
+    });
+    if (!ok) throw Object.assign(new Error('spike failed'), { alreadyReported: true });
+    return;
+  }
 
   // Persistent bottom status footer. CLI-only (no FS on web).
   if (command === 'footer' || command.startsWith('footer ')) {
@@ -1805,8 +1824,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
         } else {
           try {
             adapter.printInfo(`Enabling account "${name}"...`);
-            const exchange = await exchangeManager.enable(accountConfig);
-            setupExchangeListeners(exchange, exchangeListenerContext, name);
+            await exchangeManager.enable(accountConfig);
             adapter.printSuccess(`Account "${name}" enabled`);
           } catch (error) {
             adapter.printError(
@@ -2112,7 +2130,7 @@ async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): P
     return;
   }
 
-  // `retry N <body>` — await + retry up to N times. The first attempt
+  // `retry N <body>` — await + repeat up to N times while proven not sent. The first attempt
   // is "try 0", so retry: 3 means up to 4 total attempts.
   if (step.retry !== undefined) {
     try {
@@ -2259,7 +2277,7 @@ async function runScriptStep(command: string, step: import('@tealstreet/cli-core
       surfaceFailure(`script '${record.name}' is not marked idempotent; cannot retry`);
       return;
     }
-    let lastErr: string | undefined;
+    let lastErr = '';
     for (let attempt = 0; attempt <= step.retry; attempt++) {
       ownerSession.assertCurrent();
       const result = await runOnce(attempt);
@@ -2269,11 +2287,12 @@ async function runScriptStep(command: string, step: import('@tealstreet/cli-core
         return;
       }
       lastErr = result.error ?? 'unknown error';
+      // Idempotent or not, a run is repeated only when all of its writes are proven not sent.
+      if (result.outcome !== 'notSent') break;
+      if (attempt === step.retry) lastErr = `(after ${step.retry} retries) ${lastErr}`;
     }
-    if (lastErr) {
-      recordInvocation(false, `(after ${step.retry} retries) ${lastErr}`);
-      surfaceFailure(`(after ${step.retry} retries) ${lastErr}`);
-    }
+    recordInvocation(false, lastErr);
+    surfaceFailure(lastErr);
     return;
   }
 
@@ -2419,7 +2438,6 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
           .then((exchange) => {
             if (!isStorageSessionCurrent(startupEpoch)) return;
             connectionStates.set(activeAccount.name, 'connected');
-            setupExchangeListeners(exchange, exchangeListenerContext, activeAccount.name);
             // If this is the primary account, update session
             if (activeAccount.name === session.currentAccountName) {
               session.currentExchange = exchange;
@@ -2440,7 +2458,9 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
             const errorMsg = error instanceof Error ? error.message : String(error);
             const kind = classifyConnectError(errorMsg);
             connectionStates.set(activeAccount.name, kind === 'auth' ? 'auth-failed' : 'failed');
-            if (activeAccount.name === session.currentAccountName) {
+            if (exchangeManager.isToldByCommand(error)) {
+              // the command that joined this connect says why
+            } else if (activeAccount.name === session.currentAccountName) {
               // Primary account failed - show detailed error
               if (kind === 'auth') {
                 adapter.printError('Authentication failed. Your token may have expired.');
@@ -2554,16 +2574,21 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   // before the first command can run, so none takes the one-shot path
   startEnforcedRiskRefresh();
   // Auto SL maintainer (TEAL-751): REPL only, and it writes only while this CLI holds the account's lease
+  const connectedAccounts = () =>
+    exchangeManager.getAll().map((running) => ({
+      name: running.accountName,
+      exchange: running.exchange,
+      accountConfig: running.accountConfig,
+    }));
   startAutoStop({
-    accounts: () =>
-      exchangeManager.getAll().map((running) => ({
-        name: running.accountName,
-        exchange: running.exchange,
-        accountConfig: running.accountConfig,
-      })),
+    accounts: connectedAccounts,
     warn: (text) => console.warn(text),
+    info: (text) => console.info(text),
     // simulation covers every write: Auto SL places, moves and cancels nothing while it is on
     simulating: () => preprocessStore.getSimulation(),
+    // the spike rules (TEAL-1316) run for as long as Auto SL's gateway socket does, and end before it
+    onGateway: (gateway, deviceId) =>
+      startSpikeTriggers({ accounts: connectedAccounts, out: adapter, limits: preprocessStore }, gateway, deviceId),
   });
 
   rl.prompt();
@@ -2591,6 +2616,8 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     stopAutoStop();
     stopAliasSync();
     stopEnforcedRiskRefresh();
+    // the rules' own limits are cancelled over these connections
+    await spikeOrdersEnded();
 
     // Stop all exchanges (primary and enabled)
     await exchangeManager.stopAll();

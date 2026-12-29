@@ -265,6 +265,9 @@ pub struct OrderRow<'a> {
     pub tpsl_id: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub algo_id: Str<'a>,
+    /// On a TP/SL row, the entry whose attached leg became it when the entry filled.
+    #[serde(borrow, default, deserialize_with = "nullable_text")]
+    pub source_order_id: Str<'a>,
     #[serde(borrow, default)]
     pub order_category: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
@@ -369,7 +372,15 @@ pub struct ModeRow<'a> {
     #[serde(borrow, default)]
     pub position_mode: Str<'a>,
     #[serde(borrow, default)]
+    multi_position: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, default)]
     pub margin_mode: Str<'a>,
+}
+impl ModeRow<'_> {
+    pub fn multi_position(&self) -> bool {
+        self.multi_position
+            .is_some_and(|flag| flag.get().trim_matches('"') == "true")
+    }
 }
 
 #[derive(Deserialize)]
@@ -381,6 +392,9 @@ pub struct AccountRow {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Attachment<'a> {
+    /// BloFin's own id for this level, which an edit of it must name.
+    #[serde(borrow, default, deserialize_with = "nullable_text")]
+    pub attach_tpsl_id: Str<'a>,
     #[serde(default, deserialize_with = "nullable_number")]
     pub tp_trigger_price: Number,
     #[serde(default, deserialize_with = "nullable_number")]
@@ -393,6 +407,36 @@ pub struct Attachment<'a> {
     pub tp_trigger_price_type: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub sl_trigger_price_type: Str<'a>,
+}
+
+/// The id of the one attached level holding a stop (`sl`) or a take-profit. None when no level,
+/// or more than one, holds it.
+pub fn attached_level<'a>(levels: &'a [Attachment<'_>], sl: bool) -> Option<&'a str> {
+    let mut held = levels.iter().filter(|level| {
+        let trigger = if sl {
+            level.sl_trigger_price
+        } else {
+            level.tp_trigger_price
+        };
+        trigger.0 > 0.0 && !level.attach_tpsl_id.is_empty()
+    });
+    let level = held.next()?;
+    held.next().is_none().then_some(&*level.attach_tpsl_id)
+}
+
+/// The attached level holding a stop (`sl`) or a take-profit, since BloFin may list TP and SL as
+/// separate levels; the first level when none holds it.
+pub fn attached_leg<'l, 'a>(levels: &'l [Attachment<'a>], sl: bool) -> Option<&'l Attachment<'a>> {
+    levels
+        .iter()
+        .find(|level| {
+            if sl {
+                level.sl_trigger_price.0 > 0.0
+            } else {
+                level.tp_trigger_price.0 > 0.0
+            }
+        })
+        .or(levels.first())
 }
 
 pub fn nullable_text<'de, D: Deserializer<'de>>(d: D) -> Result<Str<'de>, D::Error> {

@@ -279,6 +279,16 @@ impl Row {
         matches!(self.status.as_str(), "CANCELED" | "EXPIRED")
     }
 }
+/// How the order in this one-order reply ended (TEAL-1262); `None` while it is live or
+/// not the one asked for.
+pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
+    let row = Row::read(body).filter(|row| row.order_id == id)?;
+    match row.status.as_str() {
+        "FILLED" => Some(OrderEnd::Filled(None)),
+        "REJECTED" => Some(OrderEnd::Cancelled),
+        _ => row.cancelled().then_some(OrderEnd::Cancelled),
+    }
+}
 fn read_step(entry: &Linked, link: Link) -> Planned {
     let query = Query::new().str("symbol", &entry.symbol);
     let query = match link {
@@ -324,6 +334,13 @@ impl Cascade {
             .iter()
             .find(|own| own.id == id)
             .and_then(|own| own.write)
+    }
+    /// The caller's order a linked entry's link names.
+    pub(super) fn entry_id(&self, link: Link) -> Option<&str> {
+        match link {
+            Link::Entry(index) => Some(&self.entries[index].id),
+            _ => None,
+        }
     }
     /// The client ID a leg read's link names; every order it reopens carries it.
     pub(super) fn leg_link(&self, link: Link) -> Option<String> {

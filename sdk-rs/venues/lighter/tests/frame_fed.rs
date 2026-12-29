@@ -93,7 +93,14 @@ fn source_frame_of(leverage: Option<f64>, more: Vec<Order>) -> Vec<u8> {
             s.margin_type = Some(MarginType::Cross);
         });
     }
-    let mut orders = vec![Order {
+    let mut orders = vec![resting()];
+    orders.extend(more);
+    source.set_orders(orders);
+    snapshot_frame(&source)
+}
+
+fn resting() -> Order {
+    Order {
         id: "42".into(),
         parent_id: None,
         status: OrderStatus::Open,
@@ -113,9 +120,10 @@ fn source_frame_of(leverage: Option<f64>, more: Vec<Order>) -> Vec<u8> {
         take_profit: None,
         stop_loss: None,
         extra: None,
-    }];
-    orders.extend(more);
-    source.set_orders(orders);
+    }
+}
+
+fn snapshot_frame(source: &safe_cex_engine::Store) -> Vec<u8> {
     let mut state = vec![1u8, 1];
     state.extend_from_slice(&ACCOUNT_INDEX.to_le_bytes());
     state.push(3);
@@ -164,6 +172,13 @@ fn seed_nonce(e: &mut Engine<Lighter>, timers: &mut Timers) -> Vec<Action> {
 fn ack(e: &mut Engine<Lighter>, timers: &mut Timers, r: &HttpRequest) -> Vec<Action> {
     reply(e, r, 200, r#"{"code":200,"tx_hash":"transaction-hash"}"#);
     let actions = run(e, timers, NOW);
+    if r.body.as_deref().unwrap().contains("tx_type=15") {
+        // An acknowledged cancel is proven by its own read of the ended orders.
+        let id = tx_info(r)["Index"].as_u64().unwrap();
+        let mut out = answer_cancels(e, NOW, actions, &[id]);
+        out.extend(run(e, timers, NOW));
+        return out;
+    }
     if !creates(r) {
         return actions;
     }
@@ -176,6 +191,62 @@ fn ack(e: &mut Engine<Lighter>, timers: &mut Timers, r: &HttpRequest) -> Vec<Act
     let mut out = answer_proofs(e, NOW, actions, "open");
     out.extend(run(e, timers, NOW));
     out
+}
+
+/// The page's reads can fail while its data source still streams the account (FGM).
+#[test]
+fn a_stop_the_source_lists_as_taken_is_placed_even_when_the_page_reads_fail() {
+    for taken in [true, false] {
+        let (mut e, mut timers) = fed();
+        let stop = serde_json::from_value(serde_json::json!(
+            {"symbol":"ETH","type":"stop_market","side":"sell","amount":0.2,"price":80}
+        ))
+        .unwrap();
+        place(&mut e, 7, vec![stop]);
+        let sent = http(&seed_nonce(&mut e, &mut timers));
+        let send = sent.iter().find(|r| creates(r)).expect("stop write");
+        reply(&mut e, send, 200, r#"{"code":200,"tx_hash":"0xstop"}"#);
+        let reads = http(&run(&mut e, &mut timers, NOW));
+        let read = reads
+            .iter()
+            .find(|r| r.url.contains("/api/v1/accountOrders?"))
+            .expect("proof read");
+        let id = proof_ids(read).remove(0);
+
+        let mut source = safe_cex_engine::Store::default();
+        source.set_orders(vec![
+            resting(),
+            Order {
+                id: "77".into(),
+                kind: OrderType::StopLoss,
+                side: OrderSide::Sell,
+                price: 80.0,
+                amount: 0.2,
+                remaining: 0.2,
+                reduce_only: true,
+                client_order_id: Some(id.clone()),
+                extra: Some(OrderExtra {
+                    taken,
+                    ..OrderExtra::default()
+                }),
+                ..resting()
+            },
+        ]);
+        e.apply_frame(NOW, &snapshot_frame(&source), true).unwrap();
+        reply(&mut e, read, 429, "<html>Too many requests</html>");
+        let done = terminal(&run(&mut e, &mut timers, NOW), 7);
+        if !taken {
+            assert!(
+                done.is_none(),
+                "still in progress, or an older source: {done:?}"
+            );
+            continue;
+        }
+        let Some(Notice::CommandDone { result, .. }) = done else {
+            panic!("a listed stop is placed: {done:?}");
+        };
+        assert_eq!(result, format!("[\"{id}\"]"));
+    }
 }
 
 #[test]
@@ -289,7 +360,10 @@ fn a_cancel_of_an_ingested_order_is_its_one_write() {
         matches!(terminal(&done, 3), Some(Notice::CommandDone { .. })),
         "{done:?}"
     );
-    assert!(http(&done).is_empty(), "no reconcile read: {done:?}");
+    assert!(
+        http(&done).is_empty(),
+        "no read besides its proof: {done:?}"
+    );
 }
 
 #[test]
@@ -705,12 +779,23 @@ fn tx_failed(info: serde_json::Value) -> String {
     serde_json::json!({"code":200,"status":0,"event_info":info}).to_string()
 }
 
+/// The event of a group that ran, as recorded live (2026-12-29), with `ae` under `oe`. A failed
+/// group's own event was never recorded: this is its likely shape, not a proven one.
+fn group_event(ae: serde_json::Value) -> serde_json::Value {
+    let nothing = serde_json::json!({"i": 0, "a": 0});
+    serde_json::json!({"ms": 1, "m": 1, "gt": 3, "i": [],
+        "oe": {"ms": 1, "m": 1, "t": null, "mo": nothing, "to": nothing, "ae": ae}, "ae": ""})
+    .to_string()
+    .into()
+}
+
 /// Lighter accepts the transaction, lists no row, then reports the refusal on the transaction
 /// itself with the code and text of an immediate one (measured live, TEAL-1278).
 #[test]
 fn a_group_refused_late_gives_lighters_own_reason_and_is_never_resent() {
     let info = serde_json::json!({"code":21739,"message":NO_MARGIN});
     for info in [
+        group_event(info.to_string().into()),
         info.clone(),
         info.to_string().into(),
         serde_json::json!({"ae":info}).to_string().into(),
@@ -752,35 +837,74 @@ fn a_group_refused_late_gives_lighters_own_reason_and_is_never_resent() {
     }
 }
 
+/// The code can be a stop's, and the entry of a group is never reduce-only, so the trader is not
+/// told that their entry was.
+#[test]
+fn a_group_refused_for_a_reduce_only_leg_keeps_lighters_words() {
+    let (mut e, mut timers) = fed();
+    let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+    let ae = serde_json::json!({"code": 21738, "message": "invalid reduce only direction"});
+    let tx = tx_failed(serde_json::json!({"ae": ae.to_string()}).to_string().into());
+    let (out, _) = settle(&mut e, &mut timers, &sent, &[], &tx);
+    let error = failed(&out);
+    assert_eq!(
+        (error.message.as_str(), error.outcome, error.cause_code),
+        (
+            "Lighter did not place the order: invalid reduce only direction",
+            Some(Outcome::Rejected),
+            None
+        )
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("21738"));
+}
+
 /// The entry rests and only its stop is missing: the failed transaction says why.
 #[test]
 fn a_missing_stop_beside_a_resting_entry_is_explained_by_the_transaction() {
+    let info = serde_json::json!({"code":21739,"message":NO_MARGIN}).to_string();
+    for info in [info.clone().into(), group_event(info.into())] {
+        let (mut e, mut timers) = fed();
+        let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+        let ids = legs(&sent);
+        let rows = [(ids[0].clone(), "open"), (ids[2].clone(), "pending")];
+        let (out, _) = settle(&mut e, &mut timers, &sent, &rows, &tx_failed(info));
+        let error = failed(&out);
+        assert!(
+            error.message.starts_with(&format!(
+                "Lighter placed the entry and take profit but not the stop loss: {NO_MARGIN}"
+            )),
+            "{error:?}"
+        );
+        assert_eq!(error.venue_code.as_deref(), Some("21739"));
+        assert_eq!(error.outcome, None, "known, partly placed: {error:?}");
+        assert_eq!(
+            journal(&error),
+            roles(&[
+                ("entry", "placed"),
+                ("stopLoss", "notSent"),
+                ("takeProfit", "placed")
+            ])
+        );
+        assert!(e.store().order(&ids[0]).is_some());
+        assert!(http(&out).is_empty(), "sent once: {out:?}");
+    }
+}
+
+/// Lighter gave a code and no words: the trader reads the code, and no words are put in its mouth.
+#[test]
+fn a_group_refused_with_only_a_code_shows_the_code_and_invents_no_words() {
     let (mut e, mut timers) = fed();
     let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
-    let ids = legs(&sent);
-    let rows = [(ids[0].clone(), "open"), (ids[2].clone(), "pending")];
-    let info = serde_json::json!({"code":21739,"message":NO_MARGIN});
-    let tx = tx_failed(info.to_string().into());
-    let (out, _) = settle(&mut e, &mut timers, &sent, &rows, &tx);
+    let tx = tx_failed(group_event(r#"{"code":21739}"#.into()));
+    let (out, _) = settle(&mut e, &mut timers, &sent, &[], &tx);
     let error = failed(&out);
-    assert!(
-        error.message.starts_with(&format!(
-            "Lighter placed the entry and take profit but not the stop loss: {NO_MARGIN}"
-        )),
-        "{error:?}"
-    );
-    assert_eq!(error.venue_code.as_deref(), Some("21739"));
-    assert_eq!(error.outcome, None, "known, partly placed: {error:?}");
     assert_eq!(
-        journal(&error),
-        roles(&[
-            ("entry", "placed"),
-            ("stopLoss", "notSent"),
-            ("takeProfit", "placed")
-        ])
+        error.message,
+        "Lighter did not place the order: Lighter code 21739"
     );
-    assert!(e.store().order(&ids[0]).is_some());
-    assert!(http(&out).is_empty(), "sent once: {out:?}");
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("21739"));
+    assert_eq!(error.venue_message.as_deref(), None);
 }
 
 /// Only a failed transaction that gives its reason refuses: any other answer, with no rows or
@@ -792,8 +916,11 @@ fn a_transaction_without_a_refusal_reason_leaves_missing_legs_unknown() {
         r#"{"code":200,"status":3}"#.to_owned(),
         r#"{"code":21500,"message":"transaction not found"}"#.to_owned(),
     ];
-    for info in ["", "{}", r#"{"a":1,"ae":""}"#, r#"{"code":200}"#] {
+    for info in ["", "{}", r#"{"a":1,"ae":""}"#, r#"{"code":200}"#, "false"] {
         answers.push(tx_failed(info.into()));
+    }
+    for info in [true.into(), false.into(), 1.into(), group_event("".into())] {
+        answers.push(tx_failed(info));
     }
     for tx in &answers {
         for entry_rests in [false, true] {
@@ -842,6 +969,37 @@ fn a_group_refused_whole_gives_the_entrys_reason() {
         assert_eq!(now, NOW);
         assert!(ids.iter().all(|id| e.store().order(id).is_none()));
         assert!(http(&out).is_empty(), "sent once: {out:?}");
+    }
+}
+
+/// The transaction ran but reports an error, which does not say whether the entry exists. The
+/// group is never refused for it: a trader told "refused" would place the entry again.
+#[test]
+fn a_group_whose_transaction_ran_with_an_error_is_unconfirmed_never_refused() {
+    let nothing = serde_json::json!({"i": 0, "a": 0});
+    // Recorded live (2026-12-29): a group's event lists its orders in `i` and nests `to` and `t`.
+    let recorded =
+        serde_json::json!({"gt": 3, "i": [], "oe": {"to": nothing, "t": null, "ae": ""}});
+    // A single order's shape, whose two zeros do refuse a single order.
+    let single = serde_json::json!({"to": nothing, "t": {"s": 0}});
+    for (mut info, code) in [(recorded, 21738), (single.clone(), 21738), (single, 21739)] {
+        info["ae"] = serde_json::json!({"code": code, "message": "a rule of the venue"})
+            .to_string()
+            .into();
+        let tx = serde_json::json!({"code": 200, "status": 2, "event_info": info.to_string()});
+        for entry_rests in [false, true] {
+            let (mut e, mut timers) = fed();
+            let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+            let ids = legs(&sent);
+            let rows = [(ids[0].clone(), "open")];
+            let rows = if entry_rests { &rows[..] } else { &[] };
+            let (out, now) = settle(&mut e, &mut timers, &sent, rows, &tx.to_string());
+            let error = failed(&out);
+            assert_eq!(error.outcome, Some(Outcome::Unknown), "{tx}: {error:?}");
+            assert_eq!(now, NOW + 10_000.0, "{tx}");
+            assert!(error.message.contains(&ids[0]), "{tx}: {error:?}");
+            assert!(http(&out).is_empty(), "sent once: {out:?}");
+        }
     }
 }
 
@@ -959,8 +1117,14 @@ fn cancel_all_waits_for_the_group_and_runs_once_it_is_proven() {
                 matches!(terminal(&out, 5), Some(Notice::CommandDone { .. })),
                 "{out:?}"
             );
+            // Several cancels start from a fresh nonce (TEAL-1303).
             assert_eq!(cancels.len(), 1, "{out:?}");
-            assert!(cancels[0].body.as_deref().unwrap().contains("tx_type=15"));
+            assert!(cancels[0].url.contains("/api/v1/nextNonce?"), "{out:?}");
+            let now = now + 200.0;
+            reply_at(&mut e, now, &cancels[0], 200, r#"{"code":200,"nonce":11}"#);
+            let sent = http(&run(&mut e, &mut timers, now));
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert!(sent[0].body.as_deref().unwrap().contains("tx_type=15"));
         } else {
             assert!(cancels.is_empty(), "{out:?}");
             assert!(
@@ -1316,7 +1480,7 @@ fn a_frame_fed_proven_modify_leaves_the_row_to_its_source() {
         &mut e,
         &tx,
         200,
-        r#"{"code":200,"hash":"0xmodify","status":2,"transaction_time":1796213362254877}"#,
+        r#"{"code":200,"hash":"0xmodify","status":2,"event_info":"{\"ae\":\"\"}","transaction_time":1796213362254877}"#,
     );
     let out = run(&mut e, &mut timers, NOW);
     assert!(terminal(&out, 79).is_some(), "{out:?}");

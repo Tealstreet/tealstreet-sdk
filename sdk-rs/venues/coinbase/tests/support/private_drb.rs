@@ -2042,3 +2042,89 @@ fn hosted_budget_shared_http_authentication_uses_write_reserve() {
             .expect("HTTP authentication preparation");
     assert!(r.e.http_request_write_owned(preparation));
 }
+
+/// `readPositions` on perpetuals (TEAL-1180).
+impl Rig {
+    fn read_positions(&mut self, command: u32) {
+        let action = safe_cex_engine::VenueAction::ReadPositions;
+        self.e.handle(
+            self.now,
+            Event::Command(safe_cex_engine::Command::Venue { command, action }),
+        );
+    }
+    /// The next positions request; every other read before it is answered as at startup.
+    fn positions_request(&mut self) -> HttpRequest {
+        for _ in 0..50 {
+            let request = self.request();
+            if request.url.ends_with("/get_positions") {
+                return request;
+            }
+            let result = if request.url.ends_with("/get_account_summary") {
+                account_row()
+            } else {
+                json!([order_row()])
+            };
+            self.rpc(request, result);
+        }
+        panic!("no positions request")
+    }
+    fn settled(&mut self, id: u32) -> Option<Result<String, VenueError>> {
+        self.collect();
+        self.actions.iter().find_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::CommandDone { command, result })
+                if *command == id =>
+            {
+                Some(Ok(result.clone()))
+            }
+            Action::Notice(safe_cex_engine::Notice::CommandFailed { command, error })
+                if *command == id =>
+            {
+                Some(Err(error.clone()))
+            }
+            _ => None,
+        })
+    }
+}
+
+#[test]
+fn a_perpetuals_read_asked_after_the_command_answers_it() {
+    let mut r = Rig::ready();
+    r.read_positions(80);
+    let first = r.positions_request();
+    r.read_positions(81);
+    r.rpc(first, json!([position_row()]));
+    let answer = r.settled(80).expect("answered").unwrap();
+    assert!(
+        answer.contains(r#""side":"short","contracts":0.1"#),
+        "{answer}"
+    );
+    assert!(r.settled(81).is_none(), "asked before the command");
+    let second = r.positions_request();
+    r.rpc(second, json!([]));
+    assert_eq!(
+        r.settled(81).expect("answered").unwrap(),
+        r#"{"skipped":[],"open":[]}"#
+    );
+}
+
+#[test]
+fn a_failed_perpetuals_read_is_not_sent_and_says_why() {
+    let mut r = Rig::ready();
+    r.read_positions(82);
+    let request = r.positions_request();
+    let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    r.reply(
+        request,
+        json!({"jsonrpc":"2.0","id":body["id"],"error":{"code":11051,"message":"system_maintenance"}}),
+    );
+    let error = r.settled(82).expect("answered").unwrap_err();
+    assert!(error.message.contains("11051"), "{}", error.message);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    let mut r = Rig::ready();
+    r.read_positions(83);
+    let request = r.positions_request();
+    let mut row = position_row();
+    row.as_object_mut().unwrap().remove("size_currency");
+    r.rpc(request, json!([row]));
+    assert!(r.settled(83).expect("answered").is_err());
+}

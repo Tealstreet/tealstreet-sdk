@@ -3,6 +3,7 @@ import { OrderSide } from '@tealstreet/safe-cex/src/types';
 import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
+import { matchTaskId } from '../matchTaskId';
 import { GREEN, RED, YELLOW, RESET, DIM, BOLD } from './colors';
 
 const SEPARATOR = '─'.repeat(60);
@@ -127,9 +128,8 @@ export class ChasersCommand extends TradingBaseCommand {
     }
 
     // Find by partial ID match
-    const instance = chaserOrderManagerInstance.instances.find(
-      (i) => i.id === target || i.id.startsWith(target),
-    );
+    const { match: instance, ambiguous } = matchTaskId(chaserOrderManagerInstance.instances, target);
+    if (ambiguous) return this.error(ambiguous);
 
     if (!instance) {
       this.print(ctx, [`Chaser not found: ${target}`]);

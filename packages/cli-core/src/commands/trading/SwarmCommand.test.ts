@@ -138,12 +138,10 @@ describe('MEXC native swarm quantities', () => {
     expect(placedOrders(ex).map((order) => order.amount)).toEqual([65, 65]);
     for (const order of placedOrders(ex)) expect(order).not.toHaveProperty('timeInForce');
   });
-  it('refuses an off-step total before distribution can round it away', async () => {
+  it('floors an off-step total before splitting it', async () => {
     const ex = exchange();
-    await expect(
-      new SwarmCommand().execute(ctx(['swarm', 'sell', '$1304', 'into', '2', 'reduce'], ex, 'DOGEUSDT')),
-    ).rejects.toThrow(/lot step/);
-    expect(ex.placeOrder).not.toHaveBeenCalled();
+    await new SwarmCommand().execute(ctx(['swarm', 'sell', '$1308', 'into', '2', 'reduce'], ex, 'DOGEUSDT'));
+    expect(placedOrders(ex).map((order) => order.amount)).toEqual([65, 65]);
   });
 });
 
@@ -584,7 +582,7 @@ describe('SwarmCommand under enforced risk mode (TEAL-471)', () => {
       );
       return encodeWire({ ok: { state: { ...state, sends } } });
     }
-    if (op === 'legPositions') return encodeWire({ ok: { hedged: false, legs: { net: 0, long: 0, short: 0 } } });
+    if (op === 'legPositions') return encodeWire({ ok: { legs: { net: 0, long: 0, short: 0 } } });
     return encodeWire({ error: `unknown op ${op}` });
   };
 

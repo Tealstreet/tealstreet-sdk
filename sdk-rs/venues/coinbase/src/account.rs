@@ -5,12 +5,13 @@ use safe_cex_engine::backoff::Backoff;
 use safe_cex_engine::coverage::{RowRepeat, RowReports, SnapshotBuilder};
 use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::execution::{Arithmetic, Cursor};
+use safe_cex_engine::fresh_positions::rate_limited;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
 use safe_cex_engine::socket::{Config, Supervisor, Tick};
 use safe_cex_engine::url::encode;
-use safe_cex_engine::{Cx, Fill, Method, Response, SocketChannel, SocketId, TimerId};
+use safe_cex_engine::{Cx, Fill, Method, Response, SocketChannel, SocketId, TimerId, VenueError};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -58,10 +59,16 @@ pub struct Orders {
     proofs: HashMap<String, Editable>,
     fill_values: HashMap<String, f64>,
     skipped: HashMap<String, Option<String>>,
+    /// Skipped rows that may be orders this SDK placed (`may_be_ours`).
+    skipped_own: HashSet<String>,
     /// A row without an id: no current order may be removed by its absence.
     unidentified: bool,
     invalid: bool,
     revision: u64,
+    /// When its first page was asked for; None for the stream's own snapshot.
+    asked_at: Option<f64>,
+    /// It took the place of an older read a host could not wait for, so it is read to its end.
+    in_place: bool,
     kind: ProductKind,
     status: usize,
     page: usize,
@@ -128,6 +135,8 @@ pub(crate) struct Account {
     startup_failures: u8,
     inflight: [bool; 4],
     last_orders: f64,
+    /// A list asked for while another was being read, which gives way at its next page.
+    orders_wanted: bool,
     backoff_until: f64,
     revision: u64,
     snapshot_revision: u64,
@@ -280,6 +289,27 @@ fn skipped_row(store: &safe_cex_engine::Store, text: &str) -> Option<(String, Op
             .unwrap_or_default()
     });
     Some((row.order_id.into_owned(), symbol))
+}
+/// Whether a skipped row may be an order this SDK placed: it carries an id the SDK mints, or it is a kind the SDK
+/// places on a loaded market, as under a caller's own id. A bracket made on Coinbase is neither.
+#[cfg(not(target_arch = "wasm32"))]
+fn may_be_ours(text: &str, symbol: Option<&str>) -> bool {
+    let Ok(row) = serde_json::from_str::<SkippedKind<'_>>(text) else {
+        return true;
+    };
+    row.client_order_id.starts_with("tealstreet-")
+        || symbol != Some("")
+            && row
+                .order_configuration
+                .is_none_or(|c| configuration_unit(&c).is_ok())
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(serde::Deserialize)]
+struct SkippedKind<'a> {
+    #[serde(default, borrow)]
+    client_order_id: std::borrow::Cow<'a, str>,
+    #[serde(default, borrow)]
+    order_configuration: Option<wire::Configuration<'a>>,
 }
 fn multiplier(m: &Market) -> Result<f64, String> {
     if m.is_expiring == Some(true) {
@@ -958,9 +988,13 @@ impl Coinbase {
             } else if let Some(req) = detail {
                 self.private_failed(cx, req, &e)
             } else {
+                let error = VenueError::new(e.as_str());
                 cx.notice(Level::Warn, code::REQUEST_FAILED, e);
                 if let Some(slot) = slot {
                     self.account.inflight[slot] = false;
+                }
+                if slot == Some(2) {
+                    self.positions_unreadable(cx, &error);
                 }
             }
         }
@@ -1143,19 +1177,32 @@ impl Coinbase {
             if kind == ProductKind::Spot {
                 cx.store.set_no_positions();
             } else {
-                self.account.inflight[2] = true;
-                self.account_read(
-                    cx,
-                    Request::Positions {
-                        rows: SnapshotBuilder::default(),
-                        invalid: false,
-                        read_revision: self.account.revision,
-                    },
-                )
+                self.advanced_read_positions(cx);
             }
         }
-        if orders && !self.account.inflight[3] {
+        if orders {
+            self.orders_read(cx, kind, false);
+        }
+    }
+    /// A host asks for the list as it is now, as after a stop was accepted. One a second at most:
+    /// `private_after_write` reads it again 2 s after a write anyway.
+    pub(crate) fn private_refresh_orders(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.private_drb.enabled || cx.now < self.account.backoff_until {
+            return;
+        }
+        let Some(kind) = self.account.kind else {
+            return;
+        };
+        if self.account.inflight[3] {
+            self.account.orders_wanted = true;
+        } else if cx.now - self.account.last_orders >= 1_000.0 {
+            self.orders_read(cx, kind, false);
+        }
+    }
+    fn orders_read(&mut self, cx: &mut Cx<'_, Pending>, kind: ProductKind, in_place: bool) {
+        if !self.account.inflight[3] {
             self.account.inflight[3] = true;
+            self.account.orders_wanted = false;
             self.account.last_orders = cx.now;
             self.account_read(
                 cx,
@@ -1164,9 +1211,12 @@ impl Coinbase {
                     proofs: HashMap::new(),
                     fill_values: HashMap::new(),
                     skipped: HashMap::new(),
+                    skipped_own: HashSet::new(),
                     unidentified: false,
                     invalid: false,
                     revision: self.account.revision,
+                    asked_at: Some(cx.now),
+                    in_place,
                     kind,
                     status: 0,
                     page: 1,
@@ -1175,6 +1225,27 @@ impl Coinbase {
                 })),
             )
         }
+    }
+    pub(crate) fn advanced_read_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.inflight[2] {
+            return;
+        }
+        let paused = self.account.backoff_until - cx.now;
+        if paused > 0.0 {
+            let error = rate_limited("Coinbase paused account reads", paused);
+            self.positions_unreadable(cx, &error);
+            return;
+        }
+        self.account.inflight[2] = true;
+        self.reads.issue();
+        self.account_read(
+            cx,
+            Request::Positions {
+                rows: SnapshotBuilder::default(),
+                invalid: false,
+                read_revision: self.account.revision,
+            },
+        )
     }
     pub(crate) fn private_placement_started(&mut self, client_id: &str) -> Result<(), String> {
         if self.account.pending_clients.len() >= 1000 {
@@ -1305,7 +1376,10 @@ impl Coinbase {
                             let level = if stored { Level::Warn } else { Level::Error };
                             let key = format!("position:{}", symbol.as_deref().unwrap_or(""));
                             self.account.skip_logged.report(cx, key, level, message);
-                            rows.reject(symbol);
+                            let missing = symbol
+                                .clone()
+                                .filter(|symbol| cx.store.market(symbol).is_none());
+                            rows.reject_in(symbol, missing.as_deref().unwrap_or_default());
                             return Ok(());
                         }
                     };
@@ -1337,6 +1411,10 @@ impl Coinbase {
                             let level =
                                 skip_level(order_kept(cx.store, &self.account.terminal, &id));
                             logged.report(cx, format!("order:{id}"), level, message);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if may_be_ours(text, symbol.as_deref()) {
+                                s.skipped_own.insert(id.clone());
+                            }
                             s.skipped.insert(id, symbol);
                             return Ok(());
                         }
@@ -1880,9 +1958,13 @@ impl Coinbase {
                         coins.rejected() == 0,
                         coins.rows().iter().map(|c| c.currency.as_str()),
                     );
+                    let whole = coins.rejected() == 0;
                     let current = cx.store.currency_balances().unwrap_or_default().to_vec();
                     cx.store
                         .set_currency_balances(coins.commit(current, |c| c.currency.clone()));
+                    if whole {
+                        cx.store.currency_balances_read();
+                    }
                     if let Some(cash) = cash {
                         cx.store.set_balance(cash);
                     }
@@ -1904,6 +1986,12 @@ impl Coinbase {
                         serde_json::from_str(response.body).map_err(|e| e.to_string())?;
                     if !meta.positions.is_empty() {
                         return Err("Coinbase unstreamed positions".into());
+                    }
+                    // An account change while the read was out may postdate its rows: drop them.
+                    if read_revision != self.account.revision {
+                        cx.store.invalidate_positions();
+                        self.positions_overtaken(cx);
+                        return Ok(());
                     }
                     // A flat placeholder may only stand where the snapshot's silence is proof.
                     let mut flat = vec![];
@@ -1935,9 +2023,9 @@ impl Coinbase {
                         builder.rejected() == 0,
                         builder.rows().iter().map(|p| p.symbol.as_str()),
                     );
-                    // An account change while the read was out may postdate its rows.
-                    let complete =
-                        builder.rejected() == 0 && read_revision == self.account.revision;
+                    // Symbols on no listed market; "" is any other row that did not map.
+                    let missing = builder.unproven().to_vec();
+                    let unmapped = missing.iter().any(String::is_empty);
                     let mut rows =
                         builder.commit(cx.store.positions().iter().cloned(), |p| p.symbol.clone());
                     rows.extend(flat);
@@ -1947,8 +2035,13 @@ impl Coinbase {
                             s.margin_type = Some(MarginType::Cross)
                         });
                     }
+                    let kept_old = rows.iter().any(|p| missing.contains(&p.symbol));
                     cx.store.set_positions(rows);
-                    cx.store.reconcile_positions(complete);
+                    // Reconciling ends "out of date", so never while an old row stands in for one
+                    // this read could not map: a close would be sized from it (TEAL-1180).
+                    if !unmapped && !kept_old {
+                        cx.store.reconcile_positions_except(true, &missing);
+                    }
                     self.account.position_read_revision = Some(read_revision);
                     self.account.position_generation =
                         self.account.position_generation.wrapping_add(1);
@@ -1958,6 +2051,10 @@ impl Coinbase {
                         b.upnl = committed_upnl(cx.store);
                         cx.store.set_balance(b);
                     }
+                    if unmapped {
+                        return Err("Coinbase positions: a row could not be mapped".into());
+                    }
+                    self.positions_landed(cx, Ok(missing));
                 }
                 Request::Orders(mut s) => {
                     if s.invalid {
@@ -1975,7 +2072,14 @@ impl Coinbase {
                     if !meta.orders.is_empty() {
                         return Err("Coinbase unstreamed orders".into());
                     }
-                    if page.has_next {
+                    // whole, this older list would take seconds and still prove nothing to the host that asks
+                    if self.account.orders_wanted
+                        && !s.in_place
+                        && let Some(kind) = self.account.kind
+                    {
+                        self.account.inflight[3] = false;
+                        self.orders_read(cx, kind, true);
+                    } else if page.has_next {
                         if s.page >= 50
                             || page.cursor.is_empty()
                             || !s.cursors.insert(page.cursor.to_string())
@@ -2001,6 +2105,11 @@ impl Coinbase {
                     } else {
                         self.account.inflight[3] = false;
                         self.commit_orders(cx, *s);
+                        if std::mem::take(&mut self.account.orders_wanted)
+                            && let Some(kind) = self.account.kind
+                        {
+                            self.orders_read(cx, kind, false);
+                        }
                     }
                 }
             }
@@ -2013,9 +2122,13 @@ impl Coinbase {
                 cx.notice(Level::Warn, code::REQUEST_FAILED, e);
                 self.fail_details(cx, &id, socket);
             } else {
+                let error = VenueError::new(e.as_str());
                 cx.notice(Level::Warn, code::REQUEST_FAILED, e);
                 if let Some(slot) = slot {
                     self.account.inflight[slot] = false;
+                }
+                if slot == Some(2) {
+                    self.positions_landed(cx, Err(error));
                 }
             }
         }
@@ -2045,6 +2158,8 @@ impl Coinbase {
             s.skipped.is_empty() && !s.unidentified,
             s.rows.keys().map(String::as_str),
         );
+        // the engine lists an order as its placement is accepted, so a row it kept proves nothing here
+        let mut listed_by_venue = true;
         for o in cx.store.orders() {
             if self
                 .account
@@ -2052,6 +2167,7 @@ impl Coinbase {
                 .get(&o.id)
                 .is_some_and(|v| *v > s.revision)
             {
+                listed_by_venue = false;
                 s.rows.insert(o.id.clone(), o.clone());
                 s.proofs.remove(&o.id);
                 if let Some(p) = self.account.proofs.get(&o.id) {
@@ -2067,6 +2183,8 @@ impl Coinbase {
                 s.rows.insert(o.id.clone(), o.clone());
             }
         }
+        // a skipped row is listed: one the store holds stays, one that may be ours and is not held would look gone
+        listed_by_venue &= !unmapped && s.skipped_own.iter().all(|id| s.rows.contains_key(id));
         s.rows
             .retain(|id, o| !self.account.terminal.contains(id) || o.status != OrderStatus::Open);
         self.account.foreign = s
@@ -2090,6 +2208,12 @@ impl Coinbase {
         let mut rows = s.rows.into_values().collect::<Vec<_>>();
         rows.sort_by(|a, b| a.id.cmp(&b.id));
         cx.store.set_orders(rows);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(asked) = s.asked_at.filter(|_| listed_by_venue) {
+            cx.store.set_account_orders_listed_at(asked);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (s.asked_at, listed_by_venue);
         self.account.committed_orders_revision =
             self.account.committed_orders_revision.max(s.revision);
     }
@@ -2120,6 +2244,13 @@ impl Coinbase {
                 // A failed read cannot keep proving absence.
                 cx.store.invalidate_positions();
                 self.account.inflight[2] = false;
+                let paused = self.account.backoff_until - cx.now;
+                let error = if paused > 0.0 {
+                    rate_limited(error, paused)
+                } else {
+                    VenueError::new(error)
+                };
+                self.positions_landed(cx, Err(error));
             }
             Request::Orders(_) => self.account.inflight[3] = false,
             Request::OrderDetails { id, socket } => self.fail_details(cx, &id, socket),
@@ -2373,9 +2504,12 @@ impl Coinbase {
                 proofs: s.proofs,
                 fill_values: s.fill_values,
                 skipped: s.skipped,
+                skipped_own: HashSet::new(),
                 unidentified: false,
                 invalid: false,
                 revision,
+                asked_at: None,
+                in_place: false,
                 kind: self.account.kind.unwrap_or(ProductKind::Spot),
                 status: 0,
                 page: 1,

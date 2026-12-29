@@ -1695,21 +1695,40 @@ mod owned_bounded {
 // (https://phemex-docs.github.io/#query-orders-by-ids), so a refused row may be another
 // send's and is never proof the lost one was not placed (TEAL-43).
 #[test]
-fn client_id_lookup_says_placed_only_for_an_order_the_venue_took() {
-    for (native, expected) in [
-        ("Rejected", r#"{"found":false,"definitive":false}"#),
-        ("Expired", r#"{"found":false,"definitive":false}"#),
-        ("Canceled", r#"{"found":false,"definitive":false}"#),
-        ("Deactivated", r#"{"found":false,"definitive":false}"#),
-    ] {
+fn client_id_lookup_reports_an_unfilled_ended_row_without_calling_it_placed() {
+    #[derive(Deserialize)]
+    struct Lookup {
+        found: bool,
+        definitive: bool,
+        order: Option<Ended>,
+        ended: Ended,
+    }
+    #[derive(Deserialize)]
+    struct Ended {
+        id: String,
+        status: String,
+        extra: Extra,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Extra {
+        filled_in_placement_units: f64,
+    }
+    for native in ["Rejected", "Expired", "Canceled", "Deactivated"] {
         let mut e = engine(true);
         let a = query(&mut e, lookup("caller"));
         let row = ORDER
             .replace("Filled", native)
+            .replace(r#""ordType":"Market""#, r#""ordType":"Limit""#)
             .replace(r#""cumQtyRq":"0.001""#, r#""cumQtyRq":"0""#)
             .replace("\"symbol\"", "\"clOrdId\":\"caller\",\"symbol\"");
         respond(&mut e, &a, &format!("[{row}]"), false);
-        assert_eq!(result(&mut e).unwrap(), expected, "{native}");
+        let result: Lookup = serde_json::from_str(&result(&mut e).unwrap()).unwrap();
+        assert!(!result.found && !result.definitive, "{native}");
+        assert!(result.order.is_none(), "{native}");
+        assert_eq!(result.ended.id, "743fc923-cb01-4261-88d1-b35dba2cdac0");
+        assert_eq!(result.ended.status, "canceled", "{native}");
+        assert_eq!(result.ended.extra.filled_in_placement_units, 0.0);
     }
 }
 
