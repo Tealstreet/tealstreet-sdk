@@ -310,6 +310,14 @@ fn an_entry_already_gone_keeps_its_stop_unless_it_ended_unfilled() {
                     .collect();
                 assert_eq!(statuses(error), expected, "{case}");
                 assert!(error.message.contains("it was kept"), "{}", error.message);
+                let part = "Order 22 was not cancelled: part of its entry had already filled, so it was kept.";
+                let told = *body == ended("CANCELLED", "0.4");
+                assert_eq!(
+                    error.message.contains(part),
+                    told,
+                    "{case} {}",
+                    error.message
+                );
                 if expected.contains(&"applied") {
                     let told = error.outcome;
                     assert!(

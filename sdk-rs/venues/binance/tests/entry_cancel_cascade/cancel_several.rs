@@ -270,6 +270,9 @@ fn a_portfolio_margin_stop_answers_beside_its_cancelled_entry() {
 
 const GONE: &str = r#"{"code":-2011,"msg":"Unknown order sent."}"#;
 
+const PART_FILLED: &str =
+    "Order 201 was not cancelled: part of its entry had already filled, so it was kept.";
+
 /// A linked entry (77) with its stop-loss (201), beside a plain order (81).
 fn linked_with_stop() -> Harness {
     let plain = entry_row("plain-81", "0").replace(r#""orderId":77"#, r#""orderId":81"#);
@@ -367,6 +370,9 @@ fn an_entry_already_gone_keeps_its_stop_unless_it_ended_unfilled() {
             };
             let expected: Vec<_> = ids.iter().map(|id| own(id)).collect();
             assert_eq!(statuses(failure(&h)), expected, "{case}");
+            let message = &failure(&h).message;
+            let told = read == entry_read("CANCELED", "0.004");
+            assert_eq!(message.contains(PART_FILLED), told, "{case} {message}");
         }
     }
 }
@@ -394,7 +400,9 @@ fn only_the_gone_entrys_own_stop_is_kept() {
 /// A fill Binance streams after its row said none was filled still keeps the stop.
 #[test]
 fn a_fill_streamed_after_the_read_keeps_the_stop() {
-    let mut h = linked_with_stop();
+    let linked = entry_row(&format!("{LINK}S"), "0");
+    let stop = algo_row(201, 's', "STOP_MARKET", true, "BOTH");
+    let mut h = ready_with_rows(false, &format!("[{linked}]"), &format!("[{stop}]"));
     cancel_all(&mut h, &["77", "201"]);
     let cancel = h.take("/fapi/v1/order");
     h.reply(cancel.id, 400, "", GONE);
@@ -407,6 +415,8 @@ fn a_fill_streamed_after_the_read_keeps_the_stop() {
     h.reply(leg.id, 200, "", &row);
     assert!(no_leg_cancel(&h), "{:?}", h.paths());
     assert_eq!(statuses(failure(&h)), ["applied", "notSent"]);
+    let message = &failure(&h).message;
+    assert!(message.contains(PART_FILLED), "{message}");
 }
 
 #[test]

@@ -460,6 +460,13 @@ fn an_entry_already_gone_keeps_its_stop_unless_it_ended_unfilled() {
             assert_eq!(rows[0], own, "{read:?}");
             assert!(error.message.contains(words), "{}", error.message);
             assert!(error.message.contains("it was kept"), "{}", error.message);
+            for leg in ["11", "12"] {
+                let part = format!(
+                    "Order {leg} was not cancelled: part of its entry had already filled, so it was kept."
+                );
+                let told = matches!(read, Some(("canceled", fill)) if fill.parse::<f64>().is_ok_and(|fill| fill > 0.0));
+                assert_eq!(error.message.contains(&part), told, "{}", error.message);
+            }
         } else {
             assert!(matches!(run.end, Some(Ok(_))), "{read:?} {:?}", run.end);
         }

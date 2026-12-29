@@ -2083,12 +2083,10 @@ pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
     }
 }
 /// The order's own row shows it cancelled with a fill of exactly zero.
-pub(super) fn cancelled_unfilled(body: &str, id: &str) -> bool {
-    order_end(body, id) == Some(OrderEnd::Cancelled)
-        && serde_json::from_str::<Reply<'_>>(body)
-            .ok()
-            .and_then(|reply| row(reply.data)?.filled())
-            == Some(0.0)
+pub(super) fn cancelled_fill(body: &str, id: &str) -> Option<f64> {
+    order_end(body, id).filter(|end| *end == OrderEnd::Cancelled)?;
+    let reply = serde_json::from_str::<Reply<'_>>(body).ok()?;
+    row(reply.data)?.filled()
 }
 fn read_step(link: Link, params: Params) -> Step {
     Step {

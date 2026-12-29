@@ -1,7 +1,9 @@
 //! Each command is one Preflight and one streamed serial Plan: ordered,
 //! non-retried writes, each call bounded on its own.
 use crate::{Okx, Pending, sign, wire};
-use safe_cex_engine::cancel_split::{CancelGroup, HELD_LEG, rows_by_order};
+use safe_cex_engine::cancel_split::{
+    CancelGroup, HELD_LEG, PART_FILLED_LEG, kept_leg, rows_by_order,
+};
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Released, Row, SatisfiedIntent, Verdict,
     WriteFact,
@@ -613,7 +615,8 @@ impl Cascade {
 const NOTE_BUDGET: usize = 3_500;
 /// Without a cascade or an unlinked lot the detail is the plain cancel report.
 fn bounded_notes(cascade: &[Cascade], unlinked: &[String], notes: Vec<String>) -> String {
-    let detailed = notes.join_with(". ");
+    // A whole sentence brings its own full stop.
+    let detailed = notes.join_with(". ").replace(".. ", ". ");
     let cascade: Vec<&str> = cascade
         .iter()
         .filter(|c| c.bracket())
@@ -771,9 +774,9 @@ impl CancelReport {
         };
     }
 
-    /// A live entry keeps its stop: takes the legs of the refused `entries` out of the cancels
-    /// still to be sent, and reports each as not sent.
-    fn hold_legs(&mut self, entries: &[&str], steps: &mut VecDeque<Step>) {
+    /// A live or filled entry keeps its stop: takes the legs of `entries` out of the cancels
+    /// still to be sent, and reports each as not sent with `why`.
+    fn hold_legs(&mut self, entries: &[&str], why: &str, steps: &mut VecDeque<Step>) {
         let held: Vec<String> = (self.linked.iter())
             .filter(|(entry, _)| entries.contains(&entry.as_str()))
             .map(|(_, algo)| algo.clone())
@@ -791,8 +794,12 @@ impl CancelReport {
                 return true;
             }
             for row in out {
-                self.left.push(format!("{}: {HELD_LEG}", row.id()));
-                let error = VenueError::new(HELD_LEG).outcome(Outcome::NotSent);
+                if why == PART_FILLED_LEG {
+                    self.unconfirmed.push(kept_leg(row.id(), why));
+                } else {
+                    self.left.push(format!("{}: {why}", row.id()));
+                }
+                let error = VenueError::new(why).outcome(Outcome::NotSent);
                 let result = ElementResult::NotSent {
                     error: Some(Box::new(error)),
                 };
@@ -836,7 +843,9 @@ fn read_gone_entries(
                 read.cascade = Some(CascadeStep::Gone(index));
                 job.steps.insert(at, read);
             }
-            _ => job.cancel_report.hold_legs(&[entry], &mut job.steps),
+            _ => job
+                .cancel_report
+                .hold_legs(&[entry], HELD_LEG, &mut job.steps),
         }
     }
 }
@@ -3421,9 +3430,16 @@ impl Okx {
                     .then(|| crate::gone_order::order_end(response.body, &entry))
                     .flatten();
                 let row = rows.ok().and_then(|rows| rows.into_iter().next());
-                let unfilled = (row.as_ref()).is_some_and(|row| row.acc_fill_sz.parse() == Ok(0.0));
-                if end != Some(OrderEnd::Cancelled) || !unfilled {
-                    job.cancel_report.hold_legs(&[&entry], &mut job.steps);
+                let filled = (row.as_ref()).and_then(|row| row.acc_fill_sz.parse::<f64>().ok());
+                let kept = match (end, filled) {
+                    (Some(OrderEnd::Cancelled), Some(0.0)) => None,
+                    (Some(OrderEnd::Cancelled), Some(filled)) if filled > 0.0 => {
+                        Some(PART_FILLED_LEG)
+                    }
+                    _ => Some(HELD_LEG),
+                };
+                if let Some(why) = kept {
+                    (job.cancel_report).hold_legs(&[&entry], why, &mut job.steps);
                 }
                 if let Some(end) = end {
                     let market = row.and_then(|row| cx.store.market_by_id(row.inst_id));
@@ -4346,7 +4362,8 @@ impl Okx {
                 .filter(|(ack, _)| !matches!(ack.s_code, "" | "0" | "51400"))
                 .map(|(_, target)| target.id())
                 .collect();
-            job.cancel_report.hold_legs(&refused, &mut job.steps);
+            job.cancel_report
+                .hold_legs(&refused, HELD_LEG, &mut job.steps);
             read_gone_entries(job, &acks, &requested, || {
                 let admitted = cx.plan_independent_writes(&request.context, 120, 120_000);
                 admitted.is_ok()
