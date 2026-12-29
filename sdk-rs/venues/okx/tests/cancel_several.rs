@@ -804,7 +804,7 @@ fn an_unclear_cancel_is_never_sent_again() {
 }
 
 /// Cancels entry 1, already cancelled unfilled, and `count` stops that aren't its own. `lost` gives
-/// the cancel of its own, unnamed stop no answer. Returns the stops, those sent and the end.
+/// the cancel of its own stop, then left unnamed, no answer. Returns the stops, those sent, the end.
 fn cancel_many(
     count: usize,
     lost: bool,
@@ -819,6 +819,8 @@ fn cancel_many(
     let mut e = trading_engine();
     e.store_mut().set_orders(rows);
     let mut ids = vec!["1".to_owned()];
+    // Named too, that stop waits for the entry's read, which then goes before every other stop.
+    ids.extend((!lost).then(|| "11_sl".to_owned()));
     ids.extend(many.iter().map(|id| format!("{id}_sl")));
     let cancel = Command::CancelOrders {
         command: OWNER,
@@ -831,6 +833,11 @@ fn cancel_many(
         let now = 9. + f64::from(step);
         for action in std::mem::take(&mut out) {
             match &action {
+                // It was placed without a take-profit.
+                Action::Http(r) if r.url.contains(&format!("{LINK}t")) => {
+                    let none = r#"{"code":"51603","msg":"Order does not exist","data":[]}"#;
+                    reply(&mut e, &action, none, now);
+                }
                 Action::Http(r) if r.method == Method::Get => {
                     let row = if r.url.contains("order-algo?") {
                         format!(
@@ -882,11 +889,14 @@ fn a_gone_entry_does_not_cut_a_large_cancel_short() {
         let (many, sent, ends) = cancel_many(1_300, lost);
         assert!(many.iter().all(|id| sent.contains(id)), "{lost}");
         assert_eq!(ends.len(), 1, "one terminal");
-        let error = ends[0].as_ref().expect_err("the entry is unknown");
+        if !lost {
+            assert!(ends[0].is_ok(), "{:?}", ends[0]);
+            continue;
+        }
+        let error = ends[0].as_ref().expect_err("the stop is unconfirmed");
         let rows = statuses(error);
-        assert_eq!(rows[0], "unknown");
-        assert!(rows[1..].iter().all(|row| row == "applied"), "{lost}");
+        assert!(rows[1..].iter().all(|row| row == "applied"));
         let warned = error.message.contains("the stop-loss of cancelled entry 1");
-        assert_eq!(warned, lost, "{}", error.message);
+        assert!(warned, "{}", error.message);
     }
 }
