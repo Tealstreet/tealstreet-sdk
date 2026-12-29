@@ -2317,7 +2317,7 @@ async fn only_protects(grid: &Grid, copy: serde_json::Value, why: &str) {
 }
 
 const EDITED: &str = "doesn’t match the plan it was started with";
-const OLDER: &str = "older than your last change";
+const OLDER: &str = "older than the grid’s last change";
 
 #[tokio::test(start_paused = true)]
 async fn a_copy_whose_plan_does_not_add_up_only_protects() {
@@ -2499,11 +2499,282 @@ async fn a_newer_copy_stops_a_grid_taken_up_from_an_older_one() {
                 assert_ne!(grid.state()["reason"], "restoreRefused");
                 grid.op("grid:state", new).unwrap();
                 wait(20_000).await;
-                status(&grid, "paused", "restoreRefused");
                 assert_eq!(grid.level_prices(), [] as [f64; 0]);
-                let refused = grid.op("grid:resume", json!({"id": "g"})).unwrap_err();
-                assert!(refused.contains(OLDER), "{refused}");
+                let resume = grid.op("grid:resume", json!({"id": "g"}));
+                if !resumed && !stopped {
+                    // It never ran here, so the newer copy took its place.
+                    resume.unwrap();
+                    assert_eq!(grid.state()["size"], 2.5);
+                    continue;
+                }
+                status(&grid, "paused", "restoreRefused");
+                let why = if stopped {
+                    "stopped on another device"
+                } else {
+                    OLDER
+                };
+                let refused = resume.unwrap_err();
+                assert!(refused.contains(why), "{refused}");
             }
+        }
+    })
+    .await;
+}
+
+/// A level that only the newer copy knows filled in part while no server ran, so it has no
+/// working stop. It gets one whichever device comes first (lead, 2026-12-29).
+#[tokio::test(start_paused = true)]
+async fn a_part_fill_only_the_newer_copy_knows_gets_its_stop_in_either_order() {
+    run(async {
+        for older_first in [true, false] {
+            for between in [0, 50, 20_000] {
+                let (grid, old) = changed().await;
+                grid.op("grid:resume", json!({"id": "g"})).unwrap();
+                wait(5_000).await;
+                let new = saved(&grid);
+                let grid = grid.moved();
+                grid.sim.execute(grid.sim.level_at(900.0), 0.2);
+                grid.sim.reconnect();
+                grid.sim.writes.borrow_mut().clear();
+                let [one, two] = if older_first { [old, new] } else { [new, old] };
+                grid.op("grid:state", one).unwrap();
+                wait(between).await;
+                if older_first && between == 20_000 {
+                    let named = "buy 0.5 at 900 (0.2 filled, which may have no stop)";
+                    assert!(grid.sim.told(named));
+                }
+                grid.op("grid:state", two).unwrap();
+                wait(20_000).await;
+                status(&grid, "paused", "serverRestart");
+                assert_eq!(
+                    grid.sim.live_stops(),
+                    [(0.2, false)],
+                    "{older_first} {between}"
+                );
+                assert_eq!(grid.level_prices(), [] as [f64; 0]);
+                assert_eq!(grid.state()["inventory"], 0.2);
+                let writes = grid.sim.writes.borrow().clone();
+                assert_eq!(first(&writes, "Stop"), 0, "{writes:?}");
+                grid.op("grid:resume", json!({"id": "g"})).unwrap();
+                wait(5_000).await;
+                status(&grid, "running", "");
+            }
+        }
+    })
+    .await;
+}
+
+/// Both copies know the level, so the stop the older one sent is not sent twice, whether or
+/// not it was answered.
+#[tokio::test(start_paused = true)]
+async fn a_newer_copy_takes_over_the_stop_the_older_one_sent() {
+    run(async {
+        for between in [0, 1, 50, 200, 500, 1_000, 20_000] {
+            let grid = resting().await;
+            let old = saved(&grid);
+            grid.op("grid:update", json!({"id": "g", "reanchor": true}))
+                .unwrap();
+            let new = saved(&grid);
+            let grid = grid.moved();
+            grid.sim.execute(grid.sim.level_at(900.0), 0.4);
+            grid.sim.reconnect();
+            grid.op("grid:state", old).unwrap();
+            wait(between).await;
+            grid.op("grid:state", new).unwrap();
+            wait(20_000).await;
+            status(&grid, "paused", "serverRestart");
+            assert_eq!(grid.state()["reanchor"], true);
+            assert_eq!(grid.sim.sent(Kind::Stop), 1, "{between}");
+            assert_eq!(grid.sim.live_stops(), [(0.4, false)], "{between}");
+        }
+    })
+    .await;
+}
+
+/// The newer copy has a stop for the part fill already. The older one doesn't know it and sends
+/// another, which goes. Both number that stop the same, so its answer, or a refusal, must not reach the newer.
+#[tokio::test(start_paused = true)]
+async fn a_stop_the_newer_copy_already_has_is_not_doubled() {
+    run(async {
+        for (between, refused) in (0..60).flat_map(|at| [(at, false), (at, true)]) {
+            let grid = resting().await;
+            let old = saved(&grid);
+            grid.sim.execute(grid.sim.level_at(900.0), 0.4);
+            wait(3_000).await;
+            grid.op("grid:update", json!({"id": "g", "reanchor": true}))
+                .unwrap();
+            let working = |grid: &Grid| {
+                let mut stops = grid.sim.open(Kind::Stop);
+                stops.retain(|(_, row)| !row.waiting);
+                stops.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+            };
+            let kept = working(&grid);
+            assert_eq!(kept.len(), 1);
+            let new = saved(&grid);
+            let grid = grid.moved();
+            grid.sim.reconnect();
+            if refused {
+                grid.sim.fail(Kind::Stop, [rejected()]);
+            }
+            grid.op("grid:state", old).unwrap();
+            wait(between).await;
+            grid.op("grid:state", new).unwrap();
+            wait(20_000).await;
+            status(&grid, "paused", "serverRestart");
+            if grid.sim.sent(Kind::Market) > 0 {
+                // The older grid heard of the refusal in time, so it closed the fill itself.
+                assert!(refused, "{between}");
+                assert_eq!(grid.state()["inventory"], 0.0, "{between}");
+                assert_eq!(working(&grid), [] as [u64; 0], "{between}");
+                continue;
+            }
+            assert_eq!(working(&grid), kept, "{between}");
+        }
+    })
+    .await;
+}
+
+/// A server that went away, with a copy from before a level filled in part and was closed again,
+/// and one from after the trader then changed the range. A new level has filled in part since.
+async fn long_outdated() -> (Grid, serde_json::Value, serde_json::Value) {
+    let grid = resting().await;
+    let old = saved(&grid);
+    grid.sim.execute(grid.sim.level_at(900.0), 0.4);
+    wait(3_000).await;
+    grid.op("grid:pause", json!({"id": "g"})).unwrap();
+    wait(5_000).await;
+    grid.op("grid:resume", json!({"id": "g"})).unwrap();
+    wait(5_000).await;
+    for (id, row) in grid.sim.open(Kind::Close) {
+        grid.sim.execute(id, row.amount);
+    }
+    wait(5_000).await;
+    grid.op("grid:pause", json!({"id": "g"})).unwrap();
+    wait(5_000).await;
+    let mut update = grid.start_json(GridParams {
+        size: 2.5,
+        ..params()
+    });
+    update["range"] = update.clone();
+    grid.op("grid:update", update).unwrap();
+    grid.op("grid:resume", json!({"id": "g"})).unwrap();
+    wait(5_000).await;
+    assert_eq!(grid.sim.live_stops(), []);
+    let new = saved(&grid);
+
+    let grid = grid.moved();
+    grid.sim.execute(grid.sim.level_at(900.0), 0.2);
+    grid.sim.reconnect();
+    (grid, old, new)
+}
+
+/// The older copy stops the fill that was closed long ago. That stop goes, but only once the
+/// newer copy's own is live, even if that takes long.
+#[tokio::test(start_paused = true)]
+async fn a_stop_for_a_level_that_is_gone_goes_after_the_new_one_is_live() {
+    run(async {
+        for late in [false, true] {
+            let (grid, old, new) = long_outdated().await;
+            grid.op("grid:state", old).unwrap();
+            wait(20_000).await;
+            assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
+            if late {
+                grid.sim.fail(Kind::Stop, [Fault::Hang]);
+            }
+            grid.sim.writes.borrow_mut().clear();
+            grid.op("grid:state", new).unwrap();
+            wait(31_000).await;
+            assert_eq!(grid.sim.wrote_cancel_of(Kind::Stop), !late);
+            wait(120_000).await;
+            assert_eq!(grid.sim.live_stops(), [(0.2, false)]);
+            let writes = grid.sim.writes.borrow().clone();
+            assert!(
+                first(&writes, "Stop") < first(&writes, "cancel Stop"),
+                "{writes:?}"
+            );
+        }
+    })
+    .await;
+}
+
+/// The position is larger than the newer copy accounts for, so the stop the older one sent may
+/// be all that protects the rest. It stays, and the trader hears of it.
+#[tokio::test(start_paused = true)]
+async fn a_stop_from_the_older_copy_stays_while_the_position_is_larger() {
+    run(async {
+        let (grid, old, new) = long_outdated().await;
+        grid.sim.position.set(grid.sim.position.get() + 0.4);
+        grid.sim.reconnect();
+        grid.op("grid:state", old).unwrap();
+        wait(20_000).await;
+        grid.op("grid:state", new).unwrap();
+        wait(60_000).await;
+        assert_eq!(grid.sim.live_stops().len(), 2);
+        assert!(
+            grid.sim
+                .told("a stop for 0.4 that an older copy of the grid placed stays")
+        );
+    })
+    .await;
+}
+
+/// What the older grid asked for is answered after the newer copy took its place, and means
+/// nothing to that one: it numbers its orders by itself.
+#[tokio::test(start_paused = true)]
+async fn answers_to_the_older_grid_do_not_reach_the_newer() {
+    run(async {
+        for between in 0..60 {
+            let (grid, old, new) = long_outdated().await;
+            grid.op("grid:state", old).unwrap();
+            wait(between).await;
+            grid.op("grid:state", new).unwrap();
+            wait(20_000).await;
+            status(&grid, "paused", "serverRestart");
+            assert_eq!(grid.sim.live_stops(), [(0.2, false)], "{between}");
+            assert_eq!(grid.level_prices(), [] as [f64; 0], "{between}");
+        }
+    })
+    .await;
+}
+
+/// The older copy has run since, here or on another server, so the newer one doesn't know what
+/// it opened. Neither knows everything: nothing takes over, and what the older one holds stays
+/// protected.
+#[tokio::test(start_paused = true)]
+async fn a_newer_copy_does_not_replace_one_that_went_its_own_way() {
+    run(async {
+        for (here, amount) in [(true, 0.4), (false, 0.4), (false, 1.0)] {
+            let (grid, old) = changed().await;
+            let new = saved(&grid);
+            let mut grid = grid.moved();
+            grid.op("grid:state", old).unwrap();
+            wait(20_000).await;
+            grid.op("grid:resume", json!({"id": "g"})).unwrap();
+            wait(5_000).await;
+            if here {
+                grid.sim.execute(grid.sim.level_at(900.0), amount);
+                wait(1_000).await;
+                grid.op("grid:pause", json!({"id": "g"})).unwrap();
+                wait(5_000).await;
+            } else {
+                let ran = saved(&grid);
+                grid = grid.moved();
+                grid.sim.execute(grid.sim.level_at(900.0), amount);
+                // Full, with none of the others left: only its own stop shows that it is held.
+                if amount == 1.0 {
+                    for (id, _) in grid.sim.open(Kind::Level) {
+                        grid.sim.remove(id);
+                    }
+                }
+                grid.sim.reconnect();
+                grid.op("grid:state", ran).unwrap();
+            }
+            grid.op("grid:state", new).unwrap();
+            wait(20_000).await;
+            let refused = grid.op("grid:resume", json!({"id": "g"})).unwrap_err();
+            assert!(refused.contains(OLDER), "{refused}");
+            assert_eq!(grid.sim.live_stops(), [(amount, false)]);
+            assert_eq!(grid.state()["size"], 5.0);
         }
     })
     .await;
@@ -2557,6 +2828,8 @@ async fn a_copy_from_before_a_fee_change_or_after_a_move_is_taken_up() {
                 assert_eq!(grid.level_prices().len(), 5);
             }
             let kept = saved(&grid);
+            // A copy from before the move is the older one.
+            assert_eq!(kept[0]["saved"]["revision"], u32::from(moves));
             assert_eq!(kept[0]["saved"]["plan"]["shift"] != 0, moves);
             grid.host.taker_fee.set(0.0002);
             let cx = safe_cex_algos::AlgoCx::new(grid.sim.clone(), safe_cex_algos::Scope::new());

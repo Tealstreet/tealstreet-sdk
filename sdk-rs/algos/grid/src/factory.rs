@@ -76,6 +76,9 @@ struct Inner {
     minted: Cell<u64>,
     /// The server is letting the account go: nothing new may start.
     closing: Cell<bool>,
+    /// Newer copies of grids that run here, until those know what became of their levels.
+    newer: RefCell<Vec<Restore>>,
+    epochs: Cell<u64>,
 }
 
 #[derive(Deserialize)]
@@ -228,6 +231,8 @@ impl GridFactory {
             seed: RandomState::new(),
             minted: Cell::new(0),
             closing: Cell::new(false),
+            newer: RefCell::default(),
+            epochs: Cell::new(0),
         }))
     }
 
@@ -377,6 +382,7 @@ impl AlgoFactory for GridFactory {
             "grid:pause" => inner.control(&parse::<Target>(op, data)?.id, GridBook::pause),
             "grid:resume" => {
                 let id = parse::<Target>(op, data)?.id;
+                inner.not_being_replaced(&id)?;
                 let symbol = inner.find(&id)?;
                 if let Some(reason) = inner.host.refuses_start(&symbol) {
                     return Err(reason);
@@ -396,6 +402,14 @@ impl AlgoFactory for GridFactory {
             _ => Err(format!("Unknown grid op {op}")),
         }
     }
+}
+
+fn is_newer(row: &Restore, grid: &GridBook) -> bool {
+    revision(&row.saved).is_some_and(|it| it > grid.revision().into())
+}
+
+fn is_newer_row(row: &Restore, other: &Restore) -> bool {
+    revision(&row.saved) > revision(&other.saved)
 }
 
 impl Inner {
@@ -436,24 +450,33 @@ impl Inner {
         Ok(())
     }
 
-    /// Takes up grids another server let go. One that runs here already is left alone: the
-    /// client's copy is older. A refused one is named and does not hold up the others.
+    /// Takes up grids another server let go. One that runs here already is left alone, unless
+    /// it came from an older copy: then the newer one takes its place. A refused one is named and
+    /// does not hold up the others.
     fn restore(self: &Rc<Self>, rows: Vec<Restore>) -> Result<(), String> {
         let mut refused = Vec::new();
         for row in rows {
-            let stopped = row.status == "stopped";
             let mut newer = false;
             for grid in self.grids.borrow_mut().iter_mut() {
                 // Another device had an older copy, and was here first.
-                if grid.id == row.id
-                    && (stopped
-                        || revision(&row.saved).is_some_and(|it| it > grid.revision().into()))
-                {
-                    grid.refuse_older(self.unknown_orders(&grid.symbol, Some(grid)));
-                    newer = true;
+                if grid.id != row.id {
+                    continue;
+                }
+                if row.status == "stopped" {
+                    grid.refuse_stopped();
+                } else {
+                    newer |= grid.is_from_copy() && is_newer(&row, grid);
                 }
             }
-            if stopped || newer || self.find(&row.id).is_ok() {
+            if newer {
+                let mut waiting = self.newer.borrow_mut();
+                waiting.retain(|other| other.id != row.id || is_newer_row(other, &row));
+                if waiting.iter().all(|other| other.id != row.id) {
+                    waiting.push(row);
+                }
+                continue;
+            }
+            if row.status == "stopped" || self.find(&row.id).is_ok() {
                 continue;
             }
             let symbol = row.symbol.clone();
@@ -474,6 +497,64 @@ impl Inner {
         ))
     }
 
+    /// Puts each newer copy in the place of the grid taken up from an older one, so that what
+    /// only the newer one knows is protected (lead, 2026-12-29).
+    fn take_newer(self: &Rc<Self>) {
+        if self.newer.borrow().is_empty() || self.closing.get() {
+            return;
+        }
+        let mut changed = Vec::new();
+        for row in self.newer.take() {
+            let mut grids = self.grids.borrow_mut();
+            let Some(old) = grids.iter_mut().find(|grid| grid.id == row.id) else {
+                continue;
+            };
+            if !is_newer(&row, old) {
+                continue;
+            }
+            // Its own levels may still turn out to rest, and the list may still be empty.
+            if old.is_replaceable() && !(old.has_read_levels() && self.orders_known().is_ok()) {
+                self.newer.borrow_mut().push(row);
+                continue;
+            }
+            changed.push(row.id.clone());
+            let now = self.cx.now_ms();
+            let new = if old.is_replaceable() {
+                self.book(row).ok()
+            } else {
+                None
+            };
+            match new.and_then(|mut new| new.take_over(old, now).then_some(new)) {
+                Some(mut new) => {
+                    self.refuse_if_older(&mut new);
+                    *old = new;
+                }
+                None => old.refuse_older(self.unknown_orders(&old.symbol, Some(old))),
+            }
+        }
+        for id in changed {
+            let effects = self.with(&id, |grid, view| grid.step(view));
+            self.run(&id, effects.unwrap_or_default());
+        }
+    }
+
+    fn not_being_replaced(&self, id: &str) -> Result<(), String> {
+        if self.newer.borrow().iter().any(|row| row.id == id) {
+            return Err("A newer copy of this grid is being read. Try again in a moment.".into());
+        }
+        Ok(())
+    }
+
+    fn book(&self, row: Restore) -> Result<GridBook, String> {
+        let terms = self.host.terms(&row.symbol)?;
+        let now = self.cx.now_ms();
+        let mut grid =
+            GridBook::restore(row.id, row.symbol, row.saved, terms, CLIENT_ID_MARKER, now)?;
+        self.epochs.set(self.epochs.get() + 1);
+        grid.epoch = self.epochs.get();
+        Ok(grid)
+    }
+
     fn restore_one(&self, row: Restore) -> Result<(), String> {
         {
             let store = self.cx.port.store();
@@ -492,10 +573,7 @@ impl Inner {
         {
             return Err("another grid is already on this market".into());
         }
-        let terms = self.host.terms(&row.symbol)?;
-        let now = self.cx.now_ms();
-        let mut grid =
-            GridBook::restore(row.id, row.symbol, row.saved, terms, CLIENT_ID_MARKER, now)?;
+        let mut grid = self.book(row)?;
         self.refuse_if_older(&mut grid);
         self.grids.borrow_mut().push(grid);
         Ok(())
@@ -526,7 +604,7 @@ impl Inner {
                 };
                 let filled = match order.filled {
                     0.0 => String::new(),
-                    filled => format!(" ({filled} filled)"),
+                    filled => format!(" ({filled} filled, which may have no stop)"),
                 };
                 format!("{side} {} at {}{filled}", order.amount, order.price)
             })
@@ -617,6 +695,7 @@ impl Inner {
 
     fn update(self: &Rc<Self>, update: Update) -> Result<(), String> {
         let symbol = self.find(&update.id)?;
+        self.not_being_replaced(&update.id)?;
         let (mut settings, side) = {
             let grids = self.grids.borrow();
             let grid = grids.iter().find(|grid| grid.id == update.id);
@@ -745,17 +824,36 @@ impl Inner {
             });
             self.run(&id, effects.unwrap_or_default());
         }
+        self.take_newer();
         self.publish();
         self.woken.notify_one();
     }
 
-    /// Gives one grid an answer.
-    fn settle(self: &Rc<Self>, id: &str, event: impl FnOnce(&mut GridBook, f64)) {
+    fn epoch(&self, id: &str) -> Option<u64> {
+        let grids = self.grids.borrow();
+        grids
+            .iter()
+            .find(|grid| grid.id == id)
+            .map(|grid| grid.epoch)
+    }
+
+    /// Gives one grid an answer. One with an `epoch` is only for the grid that asked, not for a
+    /// newer copy that has taken its place.
+    fn settle(
+        self: &Rc<Self>,
+        id: &str,
+        epoch: Option<u64>,
+        event: impl FnOnce(&mut GridBook, f64),
+    ) {
+        if epoch.is_some() && self.epoch(id) != epoch {
+            return;
+        }
         let effects = self.with(id, |grid, view| {
             event(grid, view.now);
             grid.step(view)
         });
         self.run(id, effects.unwrap_or_default());
+        self.take_newer();
         self.publish();
         self.woken.notify_one();
     }
@@ -876,16 +974,21 @@ impl Inner {
     }
 
     fn run(self: &Rc<Self>, id: &str, effects: Vec<Effect>) {
+        let epoch = self.epoch(id);
         for effect in effects {
             match effect {
-                Effect::Place { key, order } => {
+                Effect::Place { order } => {
+                    let client_id = order.client_order_id.clone().unwrap_or_default();
                     let command = Command::PlaceOrders {
                         command: self.cx.port.next_command_id(),
                         orders: vec![*order],
                     };
                     self.cx.port.manages(&command);
-                    self.send(id, command, move |grid, result, now| {
-                        grid.placed(key, answer::placed(result), now)
+                    // By client ID, as a newer copy may have taken the order over since.
+                    self.send(id, None, command, move |grid, result, now| {
+                        if let Some(key) = grid.key_of(&client_id) {
+                            grid.placed(key, answer::placed(result), now);
+                        }
                     });
                 }
                 Effect::Cancel {
@@ -904,7 +1007,7 @@ impl Inner {
                             client_order_id: client_id,
                         },
                     };
-                    self.send(id, command, move |grid, result, now| {
+                    self.send(id, epoch, command, move |grid, result, now| {
                         grid.looked_up(key, answer::looked_up(result), now)
                     });
                 }
@@ -913,7 +1016,7 @@ impl Inner {
                         command: self.cx.port.next_command_id(),
                         action: VenueAction::ReadPositions,
                     };
-                    self.send(id, command, |grid, result, now| {
+                    self.send(id, epoch, command, |grid, result, now| {
                         grid.positions_read(result.is_ok(), now)
                     });
                 }
@@ -928,6 +1031,7 @@ impl Inner {
     fn send(
         self: &Rc<Self>,
         id: &str,
+        epoch: Option<u64>,
         command: Command,
         settle: impl FnOnce(&mut GridBook, Result<String, VenueError>, f64) + 'static,
     ) {
@@ -939,7 +1043,7 @@ impl Inner {
                 .unwrap_or_else(|_| {
                     Err(VenueError::new("the exchange did not answer").outcome(Outcome::Unknown))
                 });
-            inner.settle(&id, |grid, now| settle(grid, result, now));
+            inner.settle(&id, epoch, |grid, now| settle(grid, result, now));
         });
     }
 
@@ -966,12 +1070,12 @@ impl Inner {
             let _ = reduces;
             self.cx.port.command(command)
         };
-        let (inner, id) = (self.clone(), id.to_owned());
+        let (inner, epoch, id) = (self.clone(), self.epoch(id), id.to_owned());
         self.cx.spawn(async move {
             let outcome = executor::timeout(CANCEL_ANSWER_MS, answer)
                 .await
                 .map_or(CancelOutcome::Unconfirmed, answer::cancelled);
-            inner.settle(&id, |grid, now| grid.cancelled(key, outcome, now));
+            inner.settle(&id, epoch, |grid, now| grid.cancelled(key, outcome, now));
         });
     }
 }

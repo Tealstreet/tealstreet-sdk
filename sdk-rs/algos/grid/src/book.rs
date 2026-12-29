@@ -49,11 +49,13 @@ enum Role {
     Close(usize),
     /// A market close: of one level's unprotected fill, or of everything.
     Market(Option<usize>),
+    /// A stop placed by a grid this one replaced, for a level it no longer has.
+    Leftover,
 }
 
 impl Role {
     fn is_stop(self) -> bool {
-        matches!(self, Self::Attached(_) | Self::Stop(_))
+        matches!(self, Self::Attached(_) | Self::Stop(_) | Self::Leftover)
     }
 }
 
@@ -95,6 +97,9 @@ struct Order {
     check_at: Option<f64>,
     #[serde(skip)]
     reading: bool,
+    #[serde(skip)]
+    /// A read found it open.
+    rested: bool,
     #[serde(skip)]
     /// It left the open orders while a read was out, so that read may be too old.
     read_again: bool,
@@ -158,7 +163,6 @@ enum Mode {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Effect {
     Place {
-        key: Key,
         order: Box<PlaceOrderOpts>,
     },
     Cancel {
@@ -239,10 +243,18 @@ pub(crate) struct GridBook {
     close_given_up: bool,
     /// Until then a restored grid's cancels wait for the stops of its part fills.
     stops_first_until: Option<f64>,
-    /// How often the trader has changed the grid, to tell an older copy from a newer one.
+    /// How often the trader or a re-anchor has changed the grid, to tell an older copy from a
+    /// newer one.
     revision: u32,
     /// Taken up from a client's copy.
     from_copy: bool,
+    /// The copy matches its own plan.
+    adds_up: bool,
+    /// It has run since it was taken up, so it may have orders no other copy knows.
+    ran: bool,
+    told_leftover: bool,
+    /// Tells its answers from those of a grid it replaced.
+    pub(crate) epoch: u64,
     /// Whether [`Self::allowed`] has had an answer for it.
     checked: bool,
     /// Why that copy can't be trusted. Such a grid only protects what it holds.
@@ -346,6 +358,7 @@ impl Saved {
                 let index = match order.role {
                     Role::Open(at) | Role::Attached(at) | Role::Stop(at) | Role::Close(at) => at,
                     Role::Market(at) => at.unwrap_or(0),
+                    Role::Leftover => 0,
                 };
                 index < count && amounts(order) && named(order)
             })
@@ -425,6 +438,10 @@ impl GridBook {
             close_given_up: false,
             stops_first_until: None,
             revision: 0,
+            adds_up: true,
+            ran: false,
+            told_leftover: false,
+            epoch: 0,
             from_copy: false,
             checked: false,
             copy_refused: None,
@@ -499,6 +516,7 @@ impl GridBook {
         grid.plan_terms = saved.plan_terms;
         grid.revision = saved.revision;
         grid.from_copy = true;
+        grid.adds_up = adds_up;
         let [size, average, realised, fees] = saved.ledger;
         grid.ledger = grid.ledger.restored(size, average, realised, fees);
         grid.plan = saved.plan;
@@ -544,13 +562,130 @@ impl GridBook {
         if self.from_copy && self.copy_refused.is_none() {
             let orders = match unknown {
                 Some(orders) => format!(
-                    "These newer orders of it are still open: {orders}. Cancel them yourself, but cancelling one that has filled in part also removes its stop"
+                    "These newer orders of it are still open: {orders}. Open the grid on the device you last changed it on, or cancel them and close what has filled yourself"
                 ),
                 None => "It may have newer orders open that this copy doesn’t know, so check your open orders".into(),
             };
             self.refuse_copy(format!(
-                "This device’s copy of the grid is older than your last change, {REFUSED}. {orders}"
+                "This device’s copy of the grid is older than the grid’s last change, {REFUSED}. {orders}"
             ));
+        }
+    }
+
+    pub(crate) fn refuse_stopped(&mut self) {
+        if self.from_copy && self.copy_refused.is_none() {
+            self.refuse_copy(format!(
+                "This grid was stopped on another device, {REFUSED}. Check your open orders"
+            ));
+        }
+    }
+
+    /// Whether a newer copy may take this grid's place. Not once it has run: it could have
+    /// orders and fills of its own that no other copy knows.
+    pub(crate) fn is_replaceable(&self) -> bool {
+        self.from_copy && !self.ran && self.mode == Mode::Paused
+    }
+
+    /// Whether it knows what became of its levels.
+    pub(crate) fn has_read_levels(&self) -> bool {
+        let level = |role: Role| matches!(role, Role::Open(_) | Role::Attached(_));
+        !self.any(|order| level(order.role) && order.being_read())
+    }
+
+    /// Takes the place of `old`, which came from an older copy of the same grid, and takes
+    /// over what that one sent. Refuses when `old` left levels resting that this copy doesn't
+    /// know: then the two went different ways, and neither knows everything.
+    pub(crate) fn take_over(&mut self, old: &Self, now: f64) -> bool {
+        let sent = || old.orders.values().chain(&old.ended);
+        let known = |order: &Order| order.client_id.as_deref().is_some_and(|id| self.knows(id));
+        // A level this copy has forgotten ended long ago, so it neither rests nor has a stop.
+        let apart = |order: &Order| {
+            let holds = matches!(order.role, Role::Open(index)
+                if old.levels[index].open.is_some_and(|key| old.orders[&key].client_id == order.client_id)
+                    && old.attached_covers(index));
+            matches!(order.role, Role::Open(_) | Role::Close(_))
+                && (order.rested || holds)
+                && !known(order)
+        };
+        if !self.adds_up || self.symbol != old.symbol || sent().any(apart) {
+            return false;
+        }
+        // An order's index says which level it is for only while both mean the same level.
+        let same_level = |index: usize| {
+            let open = self.levels.get(index).and_then(|level| level.open);
+            open.and_then(|key| self.orders[&key].client_id.as_deref())
+                .is_some_and(|id| old.knows(id))
+        };
+        let taken: Vec<Order> = sent()
+            .filter(|order| order.client_id.is_some() && !known(order))
+            .filter_map(|order| {
+                let role = match order.role {
+                    // It ended and closed nothing, so there is nothing to book.
+                    _ if order.state == State::Ended && order.filled == 0.0 => return None,
+                    // Beside a stop of its own, one that is still open would be one too many.
+                    Role::Stop(index)
+                        if same_level(index)
+                            && (order.state == State::Ended
+                                || self.levels[index].stops.is_empty()) =>
+                    {
+                        order.role
+                    }
+                    Role::Stop(_) | Role::Leftover if order.state != State::Ended => Role::Leftover,
+                    Role::Market(Some(index)) if same_level(index) => order.role,
+                    _ => return None,
+                };
+                Some(Order {
+                    role,
+                    // Read again, so this grid books the fill itself.
+                    filled: 0.0,
+                    from_events: 0.0,
+                    state: State::Unknown,
+                    cancel: Cancel::No,
+                    reading: false,
+                    read_again: false,
+                    ..order.clone()
+                })
+            })
+            .collect();
+        for order in taken {
+            let role = order.role;
+            let key = self.add(order);
+            self.check(key, now, true);
+            match role {
+                Role::Stop(index) => self.levels[index].stops.push(key),
+                Role::Market(Some(index)) => self.levels[index].markets.push(key),
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// The stops of a replaced grid go once every fill has one of its own. They stay while the
+    /// position is larger than what this grid holds: they may be all that protects the rest.
+    fn drop_leftovers(&mut self, view: &View<'_>) {
+        let left: Vec<Key> = self
+            .orders
+            .iter()
+            .filter(|(_, order)| order.role == Role::Leftover)
+            .map(|(key, _)| *key)
+            .collect();
+        let wait = self.uncertain || self.stops_first_until.is_some() || self.unprotected() != 0.0;
+        for key in left {
+            let order = &self.orders[&key];
+            if order.state == State::Ended {
+                let order = self.orders.remove(&key).expect("just listed");
+                self.ended.push_back(order);
+            } else if wait {
+                continue;
+            } else if !self.exceeded(view) {
+                self.cancel(key);
+            } else if order.state == State::Live && !self.told_leftover {
+                let amount = order.amount;
+                self.told_leftover = true;
+                self.tell(format!(
+                    "Your position is larger than what the grid holds, so a stop for {amount} that an older copy of the grid placed stays. Cancel it yourself if you don’t need it"
+                ));
+            }
         }
     }
 
@@ -569,6 +704,13 @@ impl GridBook {
 
     pub(crate) fn revision(&self) -> u32 {
         self.revision
+    }
+
+    pub(crate) fn key_of(&self, client_id: &str) -> Option<Key> {
+        let mut orders = self.orders.iter();
+        orders
+            .find(|(_, order)| order.client_id.as_deref() == Some(client_id))
+            .map(|(key, _)| *key)
     }
 
     /// Whether the grid sent this order, as far as it remembers.
@@ -675,6 +817,7 @@ impl GridBook {
             self.allowed(&(view.context)()?)?;
         }
         self.mode = Mode::Running;
+        self.ran = true;
         self.reason = None;
         self.detail.clear();
         for level in &mut self.levels {
@@ -874,7 +1017,7 @@ impl GridBook {
                     }
                     Role::Stop(index) => self.levels[index].stop_retries = 0,
                     Role::Close(index) => self.levels[index].refusals = 0,
-                    Role::Attached(_) => {}
+                    Role::Attached(_) | Role::Leftover => {}
                 }
             }
             Placed::Failed { placement, reason } => {
@@ -893,7 +1036,7 @@ impl GridBook {
                     }
                     Role::Stop(index) => self.stop_failed(index, placement, reason, now),
                     Role::Market(index) => self.market_failed(index, placement, &reason, now),
-                    Role::Attached(_) => {}
+                    Role::Attached(_) | Role::Leftover => {}
                 }
             }
         }
@@ -934,6 +1077,7 @@ impl GridBook {
             check_at: None,
             reading: false,
             read_again: false,
+            rested: false,
             whole_position: false,
             replaces: false,
         });
@@ -1111,7 +1255,7 @@ impl GridBook {
                 }
             }
             _ if closing => {}
-            Role::Attached(_) | Role::Stop(_) => self.halt(
+            Role::Attached(_) | Role::Stop(_) | Role::Leftover => self.halt(
                 StopReason::StopUnconfirmed,
                 "We couldn’t confirm that an old stop was cancelled".into(),
             ),
@@ -1224,6 +1368,7 @@ impl GridBook {
             // The read is older than the cancel it should show.
             (Status::Open, Cancel::Answered) => self.still_unsettled(key, now),
             (Status::Open, cancel) => {
+                order.rested = true;
                 order.state = State::Live;
                 order.check_at = None;
                 order.checks = 0;
@@ -1395,6 +1540,11 @@ impl GridBook {
             Role::Market(index) => {
                 self.ledger.close(price, amount, self.fees.taker);
                 self.share_close(index, amount);
+            }
+            // Not this plan's stop price, so it says nothing about this grid's loss limit.
+            Role::Leftover => {
+                self.ledger.close(price, amount, self.fees.taker);
+                self.share_close(None, amount);
             }
         }
         if whole {
@@ -1687,6 +1837,7 @@ impl GridBook {
                 self.fit_stops(index, view);
                 self.clear(index, view.live);
             }
+            self.drop_leftovers(view);
             if self.closing() {
                 self.close_all(view);
             } else if self.mode == Mode::Running && !self.uncertain {
@@ -2326,6 +2477,7 @@ impl GridBook {
             if self.orders.is_empty() {
                 (self.plan, self.plan_terms) = self.moving.take().expect("just checked");
                 self.moved_at = Some(view.now);
+                self.revision += 1;
                 for level in &mut self.levels {
                     *level = Level::default();
                 }
@@ -2505,7 +2657,7 @@ impl GridBook {
         let whole = stop && self.too_small(amount);
         let kind = match role {
             Role::Open(_) | Role::Close(_) => OrderType::Limit,
-            Role::Attached(_) | Role::Stop(_) => OrderType::StopLoss,
+            Role::Attached(_) | Role::Stop(_) | Role::Leftover => OrderType::StopLoss,
             Role::Market(_) => OrderType::Market,
         };
         let order = PlaceOrderOpts {
@@ -2546,11 +2698,11 @@ impl GridBook {
             check_at: None,
             reading: false,
             read_again: false,
+            rested: false,
             whole_position: whole,
             replaces: false,
         });
         self.effects.push(Effect::Place {
-            key,
             order: Box::new(order),
         });
         key

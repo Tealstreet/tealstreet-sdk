@@ -145,12 +145,25 @@ the duration are off for good (`refuse_copy`, reason `restoreRefused`).
 - `Saved::adds_up` plans the grid again from its parameters, with the fees and market rules it was
   planned with (`start_terms`, `plan_terms`: fees change with volume), and compares every level,
   the size and the stop.
-- An older copy than the trader's last change shows in two ways: the exchange has an opening order
+- An older copy than the grid's last change shows in two ways: the exchange has an opening order
   of the grid that the copy doesn't know, or another device brings a higher `revision` or says the
-  grid was stopped. Without either, nothing on the server can tell. The orders such a copy doesn't
-  know are left alone, as cancelling a part-filled one would take its stop away; the trader is
-  told the side, price and size of each. No grid starts on that coin while an earlier one's opening
+  grid was stopped. A re-anchor raises the revision too. Without either, nothing on the server can
+  tell. The orders such a copy doesn't know are left alone, and the trader is told the side, price,
+  size and fill of each. **What filled of them may have no stop**, as a level's own does nothing
+  until the level has filled completely. No grid starts on that coin while an earlier one's opening
   orders are open, and neither a start nor a resume of a copy is taken before the orders are read.
+
+**A newer copy takes the place of an older one** (`Inner::take_newer`, `GridBook::take_over`; lead,
+2026-12-29), so that a part fill only the newer one knows gets its stop whichever device comes
+first. It waits until the older grid has read its levels, and reads and takes over the stops that
+one sent, so none is sent twice. A stop for a level the newer copy no longer has (`Role::Leftover`)
+goes once every fill has one of its own, unless the position is larger than the grid's: then it may
+protect the rest, so it stays and the trader is told. An older grid that has run since it was taken up, or whose
+own levels rest without the newer copy knowing them, is refused and stays instead: the two went
+different ways, and neither knows everything.
+
+A stop or a shutdown in the first 30 seconds of a restore also waits for the stops of part fills
+before it cancels a level, so a shutdown can end with levels still resting.
 
 A restored grid never resumes by itself: only `grid:resume` does it. The server does not remember
 a grid's latest version, so an older copy can go unrecognised, and the trader's look at what they
