@@ -431,6 +431,79 @@ describe('a close', () => {
     });
   });
 
+  describe('in hedge mode, with a long and a short open', () => {
+    const short = { ...long, id: 'BTCUSDT:short', side: 'short' };
+    const row = (id: string, side: string, over: object = {}) => ({ ...stop, id, side, ...over });
+    const longStop = row('long-stop', 'sell');
+    const shortStop = row('short-stop', 'buy');
+    /** Stop orders that open: a sell adds to the short, a buy to the long. */
+    const plain = { reduceOnly: false };
+    const shortEntry = row('short-entry', 'sell', plain);
+    const longEntry = row('long-entry', 'buy', plain);
+    const hedged = { options: { isHedged: true } };
+    const complete = { positions: true, positionsComplete: true, orders: true };
+
+    const run = async (side: 'long' | 'short', orders: object[], store: object = hedged) => {
+      const h = setup({}, { orders, positions: [long, short], loaded: complete, ...store });
+      const told = vi.fn();
+      void h.send(close({ positionSide: side, side: side === 'long' ? 'sell' : 'buy' })).then(told);
+      await pass(1_000);
+      h.exchange.store.positions = [side === 'long' ? short : long];
+      await pass(60_000);
+      return { told, cancelled: h.deps.cancel.mock.calls.flatMap(([rows]: any) => rows.map((o: any) => o.id)) };
+    };
+
+    it.each([
+      ['long', 'long-stop'],
+      ['short', 'short-stop'],
+    ] as const)('closing the %s drops only its own stop, and says the entry was kept', async (side, own) => {
+      const { told, cancelled } = await run(side, [longStop, shortStop, shortEntry, longEntry]);
+      expect(cancelled).toEqual([own]);
+      expect(told).toHaveBeenCalledExactlyOnceWith({ cause: 'sideUnknown', mayOpen: true });
+    });
+
+    it('believes the position the exchange names on each order, and has nothing to say', async () => {
+      const named = [
+        row('long-stop', 'sell', { ...plain, positionSide: 'long' }),
+        row('short-entry', 'sell', { ...plain, positionSide: 'short' }),
+      ];
+      const { told, cancelled } = await run('long', named);
+      expect(cancelled).toEqual(['long-stop']);
+      expect(told).toHaveBeenCalledExactlyOnceWith(undefined);
+    });
+
+    it('knows the mode from the market’s own positions where the account does not say', async () => {
+      const rows = [long, short].map((position) => ({ ...position, positionMode: 'hedged' }));
+      const { cancelled } = await run('long', [longStop, shortEntry], { positions: rows });
+      expect(cancelled).toEqual(['long-stop']);
+    });
+
+    it('waits for the position to show closed before it says so of an order it kept', async () => {
+      const h = setup({}, { orders: [shortEntry], positions: [long, short], loaded: complete, ...hedged });
+      const told = vi.fn();
+      void h.send(close()).then(told);
+      await pass(60_000);
+      expect(told).toHaveBeenCalledExactlyOnceWith({ cause: 'open', mayOpen: true });
+      expect(h.deps.cancel).not.toHaveBeenCalled();
+    });
+
+    it('is silent about an order that ended meanwhile', async () => {
+      const h = setup({}, { orders: [shortEntry], positions: [long, short], loaded: complete, ...hedged });
+      const told = vi.fn();
+      void h.send(close()).then(told);
+      await pass(1_000);
+      Object.assign(h.exchange.store, { positions: [short], orders: [{ ...shortEntry, status: 'closed' }] });
+      await pass(60_000);
+      expect(told).toHaveBeenCalledExactlyOnceWith(undefined);
+    });
+
+    it('still drops every stop of the closed position in one-way mode', async () => {
+      const { told, cancelled } = await run('long', [longStop, shortEntry], {});
+      expect(cancelled).toEqual(['long-stop', 'short-entry']);
+      expect(told).toHaveBeenCalledExactlyOnceWith(undefined);
+    });
+  });
+
   it('hands over what it would leave behind with the answer, before the wait', async () => {
     const { send, waits } = setup({}, { orders: [stop] });
     void send(close());

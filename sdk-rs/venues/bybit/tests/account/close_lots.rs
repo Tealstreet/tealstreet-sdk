@@ -225,6 +225,28 @@ fn a_newer_stream_frame_showing_the_position_open_outranks_a_flat_read() {
     }
 }
 
+/// The account's own position read lands in between. It must not forget that the stream showed the
+/// side open again after the close's read went out.
+#[test]
+fn an_account_read_does_not_hide_a_frame_newer_than_the_closes_read() {
+    let mut h = largest_ten(ready());
+    h.advance(2_000.0);
+    let mut h = partly_closed(h);
+    h.advance(1_100.0);
+    let read = h.take(READ).id;
+    h.message("/v5/private", &position_frame("3"));
+    h.advance(2_000.0);
+    let open = POSITIONS.replace(r#""size":"0.010""#, r#""size":"3""#);
+    for (coin, page) in [("USDT", open.as_str()), ("USDC", EMPTY_LIST)] {
+        let path = format!("/v5/position/list?category=linear&settleCoin={coin}");
+        h.respond(&path, 200, page);
+    }
+    assert!(h.result(7).is_none());
+    h.reply(read, 200, &listed(&[row(0, "", "0")]));
+    h.advance(0.0);
+    assert!(matches!(h.result(7), Some(Err(_))), "{:?}", h.done);
+}
+
 #[test]
 fn the_read_counts_only_the_side_the_order_closes() {
     let long = |size| row(1, "Buy", size);
@@ -270,6 +292,45 @@ fn a_flat_answer_after_an_accepted_lot_ends_the_close_at_once() {
             assert_eq!(h.done.len(), 1);
         }
     }
+}
+
+/// A hedged market holds both sides at once, and other words are not Bybit's recorded text: only a
+/// read proves either of them.
+#[test]
+fn a_text_that_does_not_prove_the_side_flat_is_read() {
+    for (h, text) in [
+        (coherent_hedge(), SAME_SIDE),
+        (ready(), "position is zero"),
+        (ready(), "the hedge position is zero"),
+    ] {
+        let rows = [Ok("a"), Err((110017, text))];
+        let order = close(OrderType::Market, OrderSide::Sell, 20.0);
+        let mut h = answered(largest_ten(h), order, &rows);
+        assert!(h.result(7).is_none(), "{text}");
+        h.advance(1_100.0);
+        assert!(h.has_request(READ), "{text}");
+    }
+    let rows = [Ok("a"), Err((110017, ZERO))];
+    let order = close(OrderType::Market, OrderSide::Sell, 20.0);
+    let h = answered(largest_ten(coherent_hedge()), order, &rows);
+    assert_eq!(done(&h, 7), ["a"]);
+}
+
+/// A batch whose every lot found nothing left adds no order to the report of a later unclear one.
+#[test]
+fn a_batch_that_placed_nothing_adds_no_order_to_the_report() {
+    let mut rows = vec![Err((110017, COVERED)); 10];
+    rows[0] = Ok("a");
+    let order = close(OrderType::Market, OrderSide::Sell, 250.0);
+    let mut h = answered(largest_ten(ready()), order, &rows);
+    let batch = h.take("/v5/order/create-batch");
+    h.reply(batch.id, 200, &answer(&[Err((110017, COVERED)); 10]));
+    let batch = h.take("/v5/order/create-batch");
+    h.event(Event::HttpFailed {
+        request: batch.id,
+        error: "connection lost",
+    });
+    assert_eq!(error(&h, 7).partial.unwrap().order_ids, ["a"]);
 }
 
 /// The third text can come while the position is open, so the rest of the order still goes out.

@@ -42,10 +42,11 @@ use safe_cex_enforced_risk::venues::{
     cannot_amend_stops, is_coinbase_drb_perp,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
@@ -1663,6 +1664,9 @@ fn coinbase_reached(input: &Wire, expected: &Wire) -> BTreeSet<String> {
     reached
 }
 
+/// A case that takes longer is named in the log with its time, never its values: the log is public.
+const SLOW_CASE: Duration = Duration::from_secs(15);
+
 /// Runs the web oracle with `env` and every printed case through `run`. Its stderr goes to a file beside the
 /// report, never to the log: CI runs this in a public mirror's job and the oracle is private NX code.
 fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
@@ -1694,7 +1698,11 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
         unknown: Vec::new(),
         reached: BTreeSet::new(),
     };
-    for line in lines.lines() {
+    let mut lines = lines.lines();
+    loop {
+        let asked = Instant::now();
+        let Some(line) = lines.next() else { break };
+        let web = asked.elapsed();
         let line = line.expect("oracle line");
         let case = Wire::from_json(serde_json::from_str(&line).expect("oracle JSON")).unwrap();
         let family = case.get("family").str().unwrap().to_string();
@@ -1735,6 +1743,7 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
         if family == "web.plannedStops" && expected.opt("$error").is_none() {
             checked.reached.extend(planned_reached(input, expected));
         }
+        let started = Instant::now();
         let found = if expected.opt("$error").is_some() {
             Some(format!(
                 "the web oracle threw: {}",
@@ -1760,6 +1769,16 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
                 Err(panic) => Some(format!("panicked: {}", panic_text(&panic))),
             }
         };
+        let rust = started.elapsed();
+        if web + rust > SLOW_CASE {
+            // past libtest's capture: the time cap kills a test before its captured output is shown
+            let said = format!(
+                "slow case {family}#{id}: web {:.1} s, Rust {:.1} s\n",
+                web.as_secs_f64(),
+                rust.as_secs_f64()
+            );
+            let _ = std::io::stderr().write_all(said.as_bytes());
+        }
         if let Some(found) = found {
             let detail = format!("{family}#{id}: {found}\n  input: {}", input.to_json());
             checked

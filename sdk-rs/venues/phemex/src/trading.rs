@@ -321,7 +321,13 @@ fn refusal_text(code: i64, message: &str) -> String {
             "Phemex says this market is full right now and only takes orders that reduce a position ({code})"
         );
     }
-    format!("Phemex {code} {message}")
+    // `exchange-open-order-limit` and `exchange-conditional-order-limit` in the app's texts.
+    let limit = match code {
+        11031 => "conditional order",
+        11032 => "open order",
+        _ => return format!("Phemex {code} {message}"),
+    };
+    format!("Your account is at Phemex’s {limit} limit. Cancel some orders, then try again.")
 }
 /// How a failed write ended, which decides when its open orders are read.
 pub(crate) enum Outcome {
