@@ -345,6 +345,16 @@ fn id_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
+/// OKX, or the edge in front of it, gave no answer that can be read.
+pub(crate) fn unusable(status: u16) -> safe_cex_engine::VenueError {
+    safe_cex_engine::VenueError::new(if status >= 500 {
+        format!("OKX is unavailable right now (HTTP {status})")
+    } else {
+        format!("OKX’s reply couldn’t be read (HTTP {status})")
+    })
+    .kind(safe_cex_engine::ErrorKind::VenueUnavailable)
+}
+
 impl Request {
     pub(crate) fn root(&self) -> &Context {
         self.completion.root()
@@ -1462,10 +1472,10 @@ impl Okx {
             .filter(|answer| !matches!(&*answer.code, "" | "0"))
             .map(|answer| format!("OKX {}: {}", answer.code, answer.msg));
         if status >= 500 || (answered && answer.is_none()) {
-            let message =
-                native.unwrap_or_else(|| format!("OKX is unavailable right now (HTTP {status})"));
-            let error = safe_cex_engine::VenueError::new(message)
-                .kind(safe_cex_engine::ErrorKind::VenueUnavailable);
+            let mut error = unusable(status);
+            if let Some(native) = native {
+                error.message = native;
+            }
             self.history_unanswered(cx, r, error);
             return;
         }

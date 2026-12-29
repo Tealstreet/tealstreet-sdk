@@ -68,8 +68,8 @@ that could not reach its 20 s leg timeout inside the command wait is not sent;
 the window ends `requestBudget`. Each stop keeps the accepted rows.
 Any history page that got no usable answer (a lost connection, HTTP 5xx, or a 2xx that is not OKX's JSON)
 is asked for once more after a second, once per read and only if that answer still fits the wait. After
-that the read fails as `VenueUnavailable`. Its message never quotes a web page. A refusal is not repeated,
-and neither is a lookup by client order ID. A limited read still takes one page per endpoint, without a
+that the read fails as `VenueUnavailable` (a lost connection as `Network`). Its message never quotes a
+web page. A refusal, a page that used its own 20 s and a lookup by client order ID are not repeated. A limited read still takes one page per endpoint, without a
 cursor. OKX no longer reports `pageFull`.
 
 ## Execution parity

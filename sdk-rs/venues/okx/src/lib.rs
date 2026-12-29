@@ -2196,6 +2196,8 @@ impl Venue for Okx {
                 matches!(pending, Pending::Markets { .. }),
                 safe_cex_engine::startup::public_response_error(status, None, None),
             );
+        } else if let Pending::History(read) = pending {
+            self.history_unanswered(cx, *read, history::unusable(status));
         } else {
             self.on_request_failed(cx, pending, error);
         }

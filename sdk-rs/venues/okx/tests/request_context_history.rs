@@ -446,7 +446,13 @@ fn an_unanswered_page_is_read_once_more_and_completes_the_history() {
             let first = request(actions(&mut engine, NOW));
             unanswered(&mut engine, &first, NOW + 10., lost);
             let output = actions(&mut engine, NOW + 10.);
-            assert!(failed(&output).is_empty() && done(&output).is_none());
+            assert!(done(&output).is_none(), "{lost:?} {}", first.url);
+            assert!(
+                failed(&output).is_empty(),
+                "{lost:?} {}: {}",
+                first.url,
+                failed(&output)[0].message
+            );
             let timer = paced(&output, NOW + 1_010.);
             engine.handle(NOW + 1_010., Event::TimerFired { timer });
             let again = request(actions(&mut engine, NOW + 1_010.));

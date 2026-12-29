@@ -1412,6 +1412,8 @@ impl Venue for BitgetFutures {
         if discovery_context(&pending).is_some() {
             let error = safe_cex_engine::startup::public_response_error(status, None, None);
             self.discovery_failed(cx, &pending, error);
+        } else if matches!(pending, Pending::Candles { .. } | Pending::History(_)) {
+            self.on_request_failed(cx, pending, &wire::unreadable(status));
         } else {
             self.on_request_failed(cx, pending, error);
         }
