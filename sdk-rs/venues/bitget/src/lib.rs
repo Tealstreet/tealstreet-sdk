@@ -1412,6 +1412,8 @@ impl Venue for BitgetFutures {
         if discovery_context(&pending).is_some() {
             let error = safe_cex_engine::startup::public_response_error(status, None, None);
             self.discovery_failed(cx, &pending, error);
+        } else if matches!(pending, Pending::Candles { .. } | Pending::History(_)) {
+            self.on_request_failed(cx, pending, &wire::unreadable(status));
         } else {
             self.on_request_failed(cx, pending, error);
         }
@@ -1700,7 +1702,7 @@ impl BitgetFutures {
             return;
         }
         let valid = serde_json::from_str::<Envelope<IgnoredAny>>(response.body)
-            .map_err(|e| e.to_string())
+            .map_err(|_| wire::unreadable(response.status))
             .and_then(Envelope::checked);
         if valid.is_err() || response.status != 200 {
             if discovery_context(&pending).is_some() {

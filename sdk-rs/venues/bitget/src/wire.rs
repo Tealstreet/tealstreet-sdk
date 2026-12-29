@@ -264,6 +264,11 @@ fn sequence<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Er
         .transpose()
 }
 
+/// A reply that is not Bitget's JSON, such as a gateway's error page.
+pub(crate) fn unreadable(status: u16) -> String {
+    format!("Bitget’s reply couldn’t be read (HTTP {status})")
+}
+
 #[derive(Deserialize)]
 pub struct Envelope<T> {
     pub code: Number,

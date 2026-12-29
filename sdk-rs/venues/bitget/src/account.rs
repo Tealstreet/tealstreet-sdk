@@ -1096,7 +1096,7 @@ impl BitgetFutures {
             return;
         }
         let valid = envelope
-            .map_err(|e| e.to_string())
+            .map_err(|_| crate::wire::unreadable(response.status))
             .and_then(|header| header.checked().map(|_| ()));
         if let Err(error) = valid {
             self.account_refused(cx, request, read_error(&response, error));

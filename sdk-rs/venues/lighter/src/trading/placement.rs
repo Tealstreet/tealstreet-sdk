@@ -5,6 +5,7 @@
 use super::*;
 use safe_cex_engine::ErrorCause;
 use safe_cex_engine::request_context::{PendingPlacement, Scope};
+use safe_cex_engine::write_plan::{Element, ElementResult, LegRole, WritePlan};
 
 /// Ten seconds bounds the proof; past it the outcome is reported Unknown.
 pub(super) const PROOF_BOUND_MS: u32 = 10_000;
@@ -33,6 +34,10 @@ pub(super) struct Proof {
     waiting: Option<u64>,
     verdicts: HashMap<String, Verdict>,
     pub outcome: Option<Result<(), VenueError>>,
+    /// One grouped transaction, entry first: its legs succeed or fail by role.
+    group: bool,
+    /// The group's entry rested, then ended with no fill: no position came of it.
+    entry_gone: bool,
     /// A ModifyOrder: only its `tx` can prove it, and its receipt names the order.
     modify: bool,
     target: Option<ModifyTarget>,
@@ -70,6 +75,12 @@ impl Shape {
             trigger,
         }
     }
+}
+/// One order of a grouped placement, named by its client order index.
+pub(super) struct GroupLeg {
+    pub id: String,
+    pub shape: Shape,
+    pub role: LegRole,
 }
 #[derive(Clone)]
 enum Verdict {
@@ -142,6 +153,8 @@ impl Proof {
             waiting: None,
             verdicts: HashMap::new(),
             outcome: None,
+            group: false,
+            entry_gone: false,
             modify: false,
             target: None,
             executed_at: None,
@@ -168,11 +181,17 @@ impl Proof {
             waiting: None,
             verdicts: HashMap::new(),
             outcome: None,
+            group: false,
+            entry_gone: false,
             modify: true,
             target,
             executed_at: None,
             errored: HashMap::new(),
         }
+    }
+    pub(super) fn of_group(mut self, group: bool) -> Self {
+        self.group = group;
+        self
     }
     /// A plain limit modify reads its census once proven, not at the ACK: one answered
     /// before the tx read-back cannot be ordered against it and would block the move.
@@ -277,6 +296,8 @@ const NOTHING_TO_REDUCE: u64 = 21738;
 const ORDER_ENDED: u64 = 21700;
 /// Keeps its words below, which then end with the engine's post-only reason.
 const POST_ONLY_STATUS: &str = "canceled-post-only";
+/// A group's child that ended because its entry did.
+const CHILD_STATUS: &str = "canceled-child";
 /// Native order statuses that refuse an order before it ever rests or fills.
 /// Plain `canceled`, expiry and OCO/child/liquidation cancels follow acceptance.
 fn refusal_text(status: &str) -> Option<&'static str> {
@@ -375,14 +396,21 @@ fn accept_listed_stops(cx: &mut Cx<'_, Pending>, proof: &mut Proof) {
         proof.verdicts.insert(id, Verdict::Live);
     }
 }
-const CHILD_STATUS: &str = "canceled-child";
 /// Whether a [`leg_decision`] refusal only followed the entry's own end.
 pub(crate) fn ended_with_its_entry(refusal: &VenueError) -> bool {
     refusal.venue_message.as_deref() == Some(CHILD_STATUS)
 }
-/// The venue's decision on one order of a group, its entry included, from the order's row: the
-/// status rules of an ordinary placement of that `shape`. `canceled-child` ends a leg whose entry
-/// was refused.
+/// The one rule for an order of a group, its entry included, whoever reads the row: an ordinary
+/// placement of that `shape`, except that a leg ended as `canceled-child` is not there.
+fn leg_verdict(row: &OrderRow, shape: Shape) -> Option<Verdict> {
+    match verdict(row, shape)? {
+        Verdict::Live if row.status == CHILD_STATUS => {
+            Some(Verdict::Refused(Refusal::status(CHILD_STATUS)))
+        }
+        decided => Some(decided),
+    }
+}
+/// `leg_verdict` from a raw stream or snapshot row.
 pub(crate) fn leg_decision(
     raw: &serde_json::value::RawValue,
     shape: Shape,
@@ -394,13 +422,10 @@ pub(crate) fn leg_decision(
     }
     let nested = serde_json::from_str::<Nested<'_>>(raw.get()).ok()?;
     let row = serde_json::from_str::<OrderRow>(nested.order.unwrap_or(raw).get()).ok()?;
-    match verdict(&row, shape)? {
-        Verdict::Live if row.status == CHILD_STATUS => {
-            Some(Err(refused(&Refusal::status(CHILD_STATUS))))
-        }
-        Verdict::Live => Some(Ok(())),
-        Verdict::Refused(refusal) => Some(Err(refused(&refusal))),
-    }
+    Some(match leg_verdict(&row, shape)? {
+        Verdict::Live => Ok(()),
+        Verdict::Refused(refusal) => Err(refused(&refusal)),
+    })
 }
 /// A refused placement in the user's words.
 fn refused(refusal: &Refusal) -> VenueError {
@@ -780,9 +805,18 @@ impl Lighter {
                         continue;
                     };
                     let shape = proof.shapes[index];
+                    let decided = if proof.group {
+                        leg_verdict(row, shape)
+                    } else {
+                        verdict(row, shape)
+                    };
                     if !proof.verdicts.contains_key(&id)
-                        && let Some(verdict) = verdict(row, shape)
+                        && let Some(verdict) = decided
                     {
+                        if proof.group && index == 0 {
+                            proof.entry_gone = row.status.starts_with("cancel")
+                                && row.filled_base_amount.as_ref().is_some_and(Amount::zero);
+                        }
                         if matches!(verdict, Verdict::Live) {
                             cx.order_accepted(&id);
                         }
@@ -841,14 +875,15 @@ impl Lighter {
                     .is_some_and(|shape| shape.trigger);
                 let status = reply.as_ref().and_then(|r| r.status.as_ref()?.integer());
                 match (status, effect) {
-                    // It took its nonce, so the next write keeps the one after it.
+                    // It took its nonce, so the next write keeps the one after it. A group's error
+                    // does not say which of its orders exist, so there only their rows decide.
                     (
                         Some(status),
                         Some(Effect::Failed {
                             refusal,
                             made_nothing,
                         }),
-                    ) if executed(status) => {
+                    ) if executed(status) && !proof.group => {
                         if changed_nothing(refusal.code, made_nothing, proof.modify, stop) {
                             proof.verdicts.insert(id, Verdict::Refused(refusal));
                         } else if !proof.modify && made_nothing {
@@ -858,7 +893,15 @@ impl Lighter {
                     }
                     (Some(0), _) => {
                         let reason = tx_reason(reply.as_ref().unwrap());
-                        proof.verdicts.insert(id, Verdict::Refused(reason));
+                        // A group is one transaction: its failure refuses every leg.
+                        let failed = if proof.group {
+                            proof.unresolved()
+                        } else {
+                            vec![id]
+                        };
+                        for id in failed {
+                            proof.verdicts.insert(id, Verdict::Refused(reason.clone()));
+                        }
                         // A failed tx may not consume its nonce; the next write
                         // reads the venue's own (AGT-77).
                         self.trading.next_nonce.invalidate();
@@ -994,12 +1037,111 @@ impl Lighter {
         });
     }
 
+    /// A known partial result: which legs of the group are placed, and which the venue
+    /// refused and why. Its journal covers the whole command, so a ladder's later,
+    /// unsent orders are counted too; one holding other orders reports words alone.
+    fn group_partly_refused(&self, live: &[String], refused: &[(String, Refusal)]) -> VenueError {
+        let job = self.trading.active.as_ref().unwrap();
+        let names = |ids: &mut dyn Iterator<Item = &String>| {
+            let names: Vec<&str> = ids
+                .filter_map(|id| job.group_legs.iter().find(|leg| leg.id == *id))
+                .map(|leg| match leg.role {
+                    LegRole::Entry => "entry",
+                    LegRole::StopLoss => "stop loss",
+                    LegRole::TakeProfit => "take profit",
+                    LegRole::Other => "order",
+                })
+                .collect();
+            names.join(" and ")
+        };
+        let refusal = &refused[0].1;
+        let native = refusal.native.as_str();
+        let error = VenueError::new(format!(
+            "Lighter placed the {} but not the {}: {}",
+            names(&mut live.iter()),
+            names(&mut refused.iter().map(|(id, _)| id)),
+            if native == CHILD_STATUS {
+                "cancelled by Lighter"
+            } else {
+                reason_text(native).unwrap_or(native)
+            }
+        ))
+        .kind(ErrorKind::Rejected)
+        .venue_message(native.to_owned())
+        .partial_ids(live);
+        let whole = job
+            .steps
+            .iter()
+            .all(|step| matches!(step, Step::Group { .. }))
+            && job
+                .ids
+                .iter()
+                .all(|id| job.group_legs.iter().any(|leg| leg.id == *id));
+        if !whole {
+            return error;
+        }
+        let mut journal = WritePlan::new(
+            job.group_legs
+                .iter()
+                .enumerate()
+                .map(|(index, leg)| Element {
+                    index,
+                    client_order_id: Some(leg.id.clone()),
+                    role: Some(leg.role),
+                })
+                .collect(),
+        );
+        for (index, leg) in job.group_legs.iter().enumerate() {
+            let result = if live.contains(&leg.id) || job.ids.contains(&leg.id) {
+                ElementResult::Placed {
+                    order_ids: vec![leg.id.clone()],
+                }
+            } else if let Some((_, refusal)) = refused.iter().find(|(id, _)| *id == leg.id) {
+                let mut error = self::refused(refusal);
+                if refusal.native == CHILD_STATUS {
+                    error.message = "cancelled by Lighter".into();
+                }
+                ElementResult::NotSent {
+                    error: Some(Box::new(error)),
+                }
+            } else {
+                continue;
+            };
+            let _ = journal.record(index, result);
+        }
+        journal.attach(error)
+    }
+
     /// Every placement proven: resolve or refuse the receipt and release the
-    /// Plan. A mix of live and refused orders stays pending, hence Unknown.
+    /// Plan. A mix of live and refused orders stays pending, hence Unknown, except a
+    /// group's, whose legs are known by role.
     fn proof_conclude(&mut self, cx: &mut Cx<'_, Pending>, token: u64) -> bool {
         let Some(proof) = self.proof_mut(token) else {
             return true;
         };
+        if proof.group {
+            match proof.verdicts.get(&proof.ids[0]).cloned() {
+                // No stop outlives an entry Lighter refused; their rows may lag or never come.
+                Some(entry @ Verdict::Refused(_)) => {
+                    for id in &proof.ids[1..] {
+                        if !matches!(proof.verdicts.get(id), Some(Verdict::Refused(_))) {
+                            proof.verdicts.insert(id.clone(), entry.clone());
+                        }
+                    }
+                }
+                // Placed, then cancelled whole. After any fill, a cancelled child leaves
+                // the position without it and stays refused.
+                Some(Verdict::Live) if proof.entry_gone => {
+                    for verdict in proof.verdicts.values_mut() {
+                        if matches!(verdict, Verdict::Refused(refusal) if refusal.native == CHILD_STATUS)
+                        {
+                            *verdict = Verdict::Live;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if !proof.unresolved().is_empty() {
             return false;
         }
@@ -1012,6 +1154,8 @@ impl Lighter {
             })
             .collect();
         let ids = proof.ids.clone();
+        let live = proof.live();
+        let group = proof.group;
         let receipt = proof.receipt.take();
         let modify = proof.modify;
         let deferred_census = proof.defers_census();
@@ -1059,6 +1203,11 @@ impl Lighter {
                 Some(Ok(())) => Err(error),
                 _ => Err(uncertain("Invalid Lighter placement evidence")),
             }
+        } else if group {
+            match receipt.map(|r| cx.resolve_placement_identity(r, live.clone())) {
+                Some(Ok(())) => Err(self.group_partly_refused(&live, &refused)),
+                _ => Err(uncertain("Invalid Lighter placement evidence")),
+            }
         } else {
             let listed: Vec<String> = refused
                 .iter()
@@ -1076,7 +1225,12 @@ impl Lighter {
             let job = self.trading.active.as_mut().unwrap();
             job.ids.extend(ids);
             job.effective = true;
-        } else if refused.len() == ids.len() && !modify {
+        } else if (group || refused.len() == ids.len()) && !modify {
+            if !live.is_empty() {
+                let job = self.trading.active.as_mut().unwrap();
+                job.ids.extend(live);
+                job.effective = true;
+            }
             for (id, _) in &refused {
                 self.account.unnamed_placements.remove(id);
                 self.record_cancel(id, cx.now);
