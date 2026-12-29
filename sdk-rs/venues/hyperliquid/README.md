@@ -43,9 +43,10 @@ cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
 
 **A sent leverage or margin change holds only the orders that could open its coin**
 (`trading/setting_slot.rs`, TEAL-1338). Once sent it leaves the queue's one active place and waits
-beside it. Other coins, closes, reduce-only orders, cancels, stops and targets go out at once; before,
-all of them waited up to 20 s for its answer. An order that may open or grow a position in the same
-coin, or an amend of one, waits for every change asked for before it. A confirmed change lets it go,
+beside it. Other coins, closes, reduce-only orders, cancels, and stops and targets that are reduce-only
+or cover the whole position go out at once; before, all of them waited up to 20 s for its answer. Any
+other order in the same coin, a sized stop without reduce-only included (TEAL-1379), or an amend of one,
+may open or grow a position and waits for every change asked for before it. A confirmed change lets it go,
 and so does a proven refusal, since the old setting is then still in force. A change that ends Unknown
 (20 s, or a 5xx) ends it `NotSent`: nobody knows which setting it would have opened with. An order sent
 after that goes out. One change is out at a time, none is ever resent, and a late answer finds no job.

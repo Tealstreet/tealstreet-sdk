@@ -278,7 +278,8 @@ the order straight on the book. `Venue::trigger_entries` says what a venue does 
 | Every other venue                         | refused `NotSent`                                                                               |
 
 An order marked `close` only ever reduces a position: outside Spot the engine also marks it
-`reduceOnly` before the venue sees it (TEAL-1370).
+`reduceOnly` before the venue sees it (TEAL-1370). A venue whose builder fee rules spare reducing
+orders (Hyperliquid) therefore counts a close as one too.
 
 `close` with a trigger is refused everywhere the order would become a `conditional`. A flag the
 venue's trigger order cannot carry is refused, never dropped. A typed `conditional` with

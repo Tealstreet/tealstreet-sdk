@@ -10,6 +10,7 @@ use crate::{
 use alloy_primitives::U256;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::SnapshotCoverage;
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::fresh_positions::FreshPositions;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
@@ -2315,7 +2316,17 @@ impl Account {
             } else {
                 format!("Paradex {name} rejected: {}", row.cancel_reason)
             };
-            let error = if row.cancel_reason == "POST_ONLY_WOULD_CROSS" {
+            // Larger than the position, or none is open. After a partial fill some of it did close.
+            let above_position =
+                row.cancel_reason == "REDUCE_ONLY_WILL_INCREASE" && order.filled == 0.;
+            let error = if above_position {
+                VenueError::reduce_only_cancelled(
+                    "Paradex",
+                    order.side,
+                    &order.symbol,
+                    row.cancel_reason.as_str(),
+                )
+            } else if row.cancel_reason == "POST_ONLY_WOULD_CROSS" {
                 VenueError::post_only_refused(message, row.cancel_reason.as_str())
             } else {
                 VenueError::new(message).venue_message(row.cancel_reason.as_str())
@@ -2339,6 +2350,8 @@ impl Account {
                 never_placed(cx, Level::Warn);
             } else if row.cancel_reason == "INVALID_TPSL_TRIGGER_PRICE" {
                 never_placed(cx, Level::Error);
+            } else if above_position {
+                cx.exchange_cancelled(&order, CancelReason::LargerThanPosition, &error);
             } else {
                 cx.exchange_cancelled_row(Some(&order), &error);
             }
