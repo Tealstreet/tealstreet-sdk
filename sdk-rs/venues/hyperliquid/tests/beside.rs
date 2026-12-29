@@ -319,29 +319,35 @@ fn whatever_passes_as_a_close_is_sent_as_reduce_only() {
     }
 }
 
-/// Hyperliquid is never told about `close`, so an order with nothing else could open.
+/// Changed in #4944: this order used to wait, because Hyperliquid was not told about `close`; the
+/// engine now marks it reduce-only.
 #[test]
-fn an_order_with_only_close_waits_in_every_coin() {
-    for coin in ["BTC", "ETH"] {
-        for kind in ["limit", "market"] {
-            let mut order = close(coin, 1.);
-            order["type"] = json!(kind);
-            order["reduceOnly"] = json!(false);
-            order["close"] = json!(true);
-            let mut run = Run::new();
-            run.place(1, entry("BTC"));
-            run.place(2, order);
-            run.later(10_000.);
-            assert_eq!(run.sent(), ["order BTC 95"], "{coin} {kind}");
-            run.answer(0, &resting(31));
-            run.later(1000.);
-            assert_eq!(run.sent().len(), 2, "{coin} {kind}");
-            assert_eq!(run.action(1)["orders"][0]["r"], false);
+fn an_order_with_only_close_passes_as_a_reduce_only_close_does() {
+    for (coin, amount, passes) in [("BTC", 2., true), ("BTC", 3., false), ("ETH", 1., true)] {
+        for only_close in [false, true] {
+            for kind in ["limit", "market"] {
+                let mut order = close(coin, amount);
+                order["type"] = json!(kind);
+                if only_close {
+                    order["reduceOnly"] = json!(false);
+                    order["close"] = json!(true);
+                }
+                let mut run = Run::new();
+                run.place(1, entry("BTC"));
+                run.place(2, order.clone());
+                run.later(10_000.);
+                assert_eq!(run.sent().len(), if passes { 2 } else { 1 }, "{order}");
+                run.answer(0, &resting(31));
+                run.later(1000.);
+                assert_eq!(run.sent().len(), 2, "{order}");
+                assert_eq!(run.action(1)["orders"][0]["r"], true, "{order}");
+            }
         }
     }
 }
 
 /// The first close filled, but nobody has heard yet: the store still shows the whole long.
+/// Changed in #4944: the order with only `close` used to wait; it now goes out reduce-only.
 #[test]
 fn a_second_close_cannot_open_the_other_side_after_an_unheard_fill() {
     let mut only_close = close("BTC", 2.);
@@ -349,7 +355,7 @@ fn a_second_close_cannot_open_the_other_side_after_an_unheard_fill() {
     only_close["close"] = json!(true);
     for (second, passes) in [
         (close("BTC", 2.), true),
-        (only_close, false),
+        (only_close, true),
         // The same close again could be a second copy, though a market order leaves as a limit.
         (market_close(2.), false),
     ] {
