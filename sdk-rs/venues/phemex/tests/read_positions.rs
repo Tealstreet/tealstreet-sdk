@@ -247,6 +247,8 @@ fn a_malformed_reply_or_an_unmappable_row_fails_the_command() {
         h.done
     );
     assert_eq!(h.failure(49).outcome, Some(Outcome::NotSent));
+    h.answer(USDC, 200, &envelope("USDC", ""));
+    assert_eq!(h.e.store().positions_complete_except().join(","), "");
 }
 
 #[test]
@@ -278,6 +280,12 @@ fn an_owned_row_on_an_unknown_market_fails_and_a_flat_one_does_not() {
         "{:?}",
         h.done
     );
+    h.answer(USDC, 200, &envelope("USDC", ""));
+    assert_eq!(
+        h.e.store().positions_complete_except().join(","),
+        "DOGEUSDT"
+    );
+    assert!(!h.e.store().positions_complete());
     let mut h = started();
     h.read(71);
     h.answer(USDT, 200, &envelope("USDT", &row("0")));

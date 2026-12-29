@@ -88,8 +88,15 @@ impl Tape {
     #[cfg(feature = "delegated-order-frames")]
     fn finish_placed(&self) {
         let link = self.client_order_ids.lock().unwrap().last().cloned();
-        self.finish(json!({"list":[
+        self.finish(json!({"orderId":"native-one","list":[
             {"orderId":"native-one","orderLinkId":link,"symbol":"BTCUSDT"}
+        ]}));
+    }
+    /// The held edit or cancel of the resting order went through.
+    #[cfg(feature = "delegated-order-frames")]
+    fn finish_resting(&self) {
+        self.finish(json!({"orderId":"resting-order","list":[
+            {"orderId":"resting-order","orderLinkId":"resting-client","symbol":"BTCUSDT"}
         ]}));
     }
     fn finish(&self, result: Value) {
@@ -412,11 +419,46 @@ fn delegated_account_with_algos(
     }
 }
 
+/// `delegated_account_with_algos` built Cosigned and upgraded in place, so it can return to the
+/// browser's signer; every frame its browser is sent lands in `browser`.
+#[cfg(feature = "delegated-order-frames")]
+fn upgraded_account_with_algos(
+    registry: &Registry,
+    user: &str,
+    tape: Tape,
+    browser: Arc<Mutex<Vec<String>>>,
+) -> Arc<Account> {
+    let link = SignerLink::new(
+        7,
+        Arc::new(move |frame| {
+            browser.lock().unwrap().push(frame);
+            true
+        }),
+    );
+    let (account, inbox) =
+        delegated_account_linked(registry, user, "bybit", tape, Some(link.clone()));
+    testing::run_algos(account, link, inbox)
+}
+
 fn delegated_account_with_algo_inbox(
     registry: &Registry,
     user: &str,
     venue: &str,
     tape: Tape,
+) -> (
+    Arc<Account>,
+    mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
+) {
+    delegated_account_linked(registry, user, venue, tape, None)
+}
+
+/// With a `link`, the account was built Cosigned on it and upgraded in place.
+fn delegated_account_linked(
+    registry: &Registry,
+    user: &str,
+    venue: &str,
+    tape: Tape,
+    link: Option<Arc<SignerLink>>,
 ) -> (
     Arc<Account>,
     mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
@@ -434,11 +476,20 @@ fn delegated_account_with_algo_inbox(
         ),
     )
     .unwrap_or_else(|_| panic!("synthetic Bybit setup"));
+    let upgraded = link.as_ref().map(|link| {
+        let mut cosigned = init("bybit");
+        cosigned.key = setup.key.clone();
+        testing::upgraded_signing(&cosigned, link.clone(), prepared.resident.clone())
+    });
+    let (options, provider) = match &upgraded {
+        Some((options, _, provider)) => (options, provider.clone()),
+        None => (&prepared.options, prepared.resident.provider()),
+    };
     let (handle, _) = safe_cex_native::spawn_venue_account(
         "bybit",
-        &prepared.options,
+        options,
         tape,
-        Some(prepared.resident.provider()),
+        Some(provider),
         ServerConfig::default(),
     )
     .unwrap();
@@ -458,8 +509,11 @@ fn delegated_account_with_algo_inbox(
     let inner = Arc::get_mut(&mut account).unwrap();
     inner.handle.dispose();
     inner.handle = handle;
-    inner.link = None;
-    inner.signing.set_test_resident(prepared.resident);
+    inner.link = link;
+    match upgraded {
+        Some((_, signing, _)) => inner.signing = signing,
+        None => inner.signing.set_test_resident(prepared.resident),
+    }
     if venue == "bybit" {
         testing::bind_identity(&mut account, &setup);
     }
@@ -582,6 +636,22 @@ async fn joined_without_runtime_opt_in(
         .expect("synthetic private startup completes");
     }
     (session, sent)
+}
+
+/// Stops the account as a server shutdown does, once its algo host has begun to end.
+#[cfg(feature = "delegated-order-frames")]
+async fn shut_down(registry: &Arc<Registry>, account: &Arc<Account>) {
+    registry.user_drains.box_draining(true);
+    account.delegated().unwrap().revoke();
+    let (begun, stopping) = tokio::sync::oneshot::channel();
+    let dispose = crate::algos::AlgoInput::Dispose {
+        reason: "the server is restarting".into(),
+        stopped: None,
+        server_stopped: Some(begun),
+        signer_failed: false,
+    };
+    assert!(account.algos.as_ref().unwrap().send(dispose).is_ok());
+    stopping.await.unwrap();
 }
 
 fn placement() -> Value {
@@ -1143,4 +1213,208 @@ async fn the_resident_auto_stop_ends_with_its_algo_host() {
             })
             .await;
     }
+}
+
+#[tokio::test]
+async fn risk_policy_delivery_requires_the_current_delegated_registration() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let (account, mut inbox) =
+                delegated_account_with_algo_inbox(&registry, "A", "bybit", Tape::default());
+            let (mut session, _) =
+                joined_without_runtime_opt_in(registry.clone(), "A", account.clone()).await;
+            let frame = |name: &str, instance_id: Option<&str>, revision: u64| {
+                json!({"t":"risk.policy","d":{
+                    "accountName":name,"instanceId":instance_id,
+                    "revision":revision,"mode":{"enabled":true,"autoStopLoss":true}
+                }})
+                .to_string()
+            };
+            session
+                .handle(&frame("another-account", None, 99))
+                .await
+                .unwrap();
+            session
+                .handle(&frame("synthetic-main", Some("retired-instance"), 99))
+                .await
+                .unwrap();
+            assert_eq!(account.running.risk_revision(), 0);
+            assert_eq!(account.running.automation_risk_policy(), None);
+
+            session
+                .handle(&frame("synthetic-main", None, 4))
+                .await
+                .unwrap();
+            assert_eq!(account.running.risk_revision(), 4, "published at ingress");
+            assert_eq!(account.running.automation_risk_policy(), Some((4, true)));
+            let delivery = std::iter::from_fn(|| inbox.try_recv().ok())
+                .find_map(|input| match input {
+                    crate::algos::AlgoInput::RiskPolicy(delivery) => Some(delivery),
+                    _ => None,
+                })
+                .expect("the registration delivers to its existing algo host");
+            assert_eq!(delivery.mode, json!({"enabled":true,"autoStopLoss":true}));
+
+            assert!(delivery.mode_only, "it carried no records");
+            assert!(!delivery.unsendable, "an absent marker is false");
+            let whole = json!({"t":"risk.policy","d":{
+                "accountName":"synthetic-main","revision":4,
+                "mode":{"enabled":true,"autoStopLoss":true},
+                "plannedStops":{},"frozen":{},"owned":{},
+                "excluded":{"synthetic-main":{"BTCUSDT":{"long":true}}},
+                "addedLater":1
+            }});
+            session.handle(&whole.to_string()).await.unwrap();
+            let delivery = std::iter::from_fn(|| inbox.try_recv().ok())
+                .find_map(|input| match input {
+                    crate::algos::AlgoInput::RiskPolicy(delivery) => Some(delivery),
+                    _ => None,
+                })
+                .expect("an exclusion saved at the same revision is delivered");
+            assert!(!delivery.mode_only);
+            assert_eq!(delivery.excluded, whole["d"]["excluded"]);
+
+            let mut marked = whole.clone();
+            marked["d"]["unsendable"] = json!(true);
+            session.handle(&marked.to_string()).await.unwrap();
+            let delivery = std::iter::from_fn(|| inbox.try_recv().ok())
+                .find_map(|input| match input {
+                    crate::algos::AlgoInput::RiskPolicy(delivery) => Some(delivery),
+                    _ => None,
+                })
+                .expect("a marked report at the same revision is delivered");
+            assert!(delivery.unsendable && delivery.mode_only);
+
+            session
+                .handle(&frame("synthetic-main", None, 3))
+                .await
+                .unwrap();
+            assert_eq!(account.running.risk_revision(), 4);
+            assert!(
+                !std::iter::from_fn(|| inbox.try_recv().ok())
+                    .any(|input| matches!(input, crate::algos::AlgoInput::RiskPolicy(_)))
+            );
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// The resident reads only the reporting account's rows, under the name it runs as.
+#[test]
+fn a_report_is_filed_under_the_residents_name() {
+    let report = |owned: Value| -> envelope::RiskPolicy {
+        serde_json::from_value(json!({
+            "accountName": "phone label", "revision": 7, "mode": {"enabled": true},
+            "plannedStops": {"phone label": {"BTCUSDT": {"long": 59000}}, "other": {}},
+            "frozen": {"other": {"BTCUSDT": {}}},
+            "excluded": {"phone label": {"BTCUSDT": {"long": true}}, "other": {"X": {}}},
+            "owned": owned,
+        }))
+        .unwrap()
+    };
+    let delivery = report(json!({
+        "ids": {"phone label": {"auto-1": 5}, "other": {"theirs": 6}},
+        "holds": {"phone label": {"k": 1}}, "adoptFrom": 9,
+    }))
+    .delivery("main");
+    assert!(!delivery.mode_only);
+    assert_eq!(
+        delivery.planned_stops["main"]["BTCUSDT"].long,
+        Some(59_000.0)
+    );
+    assert_eq!(delivery.planned_stops.len(), 1);
+    assert_eq!(delivery.frozen, json!({}));
+    assert_eq!(
+        delivery.excluded,
+        json!({"main": {"BTCUSDT": {"long": true}}})
+    );
+    assert_eq!(
+        delivery.owned,
+        json!({"ids": {"main": {"auto-1": 5}}, "holds": {"main": {"k": 1}}, "adoptFrom": 9})
+    );
+    assert!(report(Value::Null).delivery("main").mode_only);
+}
+
+/// TEAL-656, the switch itself: a client's report on the socket starts the resident, which places
+/// the missing stop beside a page that stands down. Nothing is placed for an account whose client
+/// reported nothing, sent no records, excluded the side or still maintains it, nor on a report from a
+/// registration admitted as COSIGNED.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_clients_report_starts_the_server_run_auto_stop() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Whole,
+        Never,
+        ModeOnly,
+        Excluded,
+        PageMaintains,
+        Cosigned,
+    }
+    use Case::{Cosigned, Excluded, ModeOnly, Never, PageMaintains, Whole};
+    async fn placed(case: Case) -> usize {
+        let registry = crate::accounts::tests::registry();
+        let tape = Tape::default();
+        let writes = tape.writes.clone();
+        let (account, inbox) = delegated_account_with_algo_inbox(&registry, "A", "bybit", tape);
+        let gate = testing::resident_auto_stop_gate_on(&registry, &account);
+        let link = SignerLink::new(0, Arc::new(|_| false));
+        let account = testing::run_algos_with(account, link, inbox, None, gate);
+        let (mut session, _sent) =
+            joined_without_runtime_opt_in(registry.clone(), "A", account.clone()).await;
+        let mode = envelope::AccountSigningMode::Delegated;
+        account.note_auto_stop_stand_down(
+            session.socket,
+            "synthetic-main",
+            Some(case != PageMaintains),
+            mode,
+        );
+        if case == Cosigned {
+            session
+                .joined
+                .get_mut("synthetic-main")
+                .unwrap()
+                .admitted_mode = envelope::AccountSigningMode::Cosigned;
+        }
+        let mut report = json!({
+            "accountName": "synthetic-main", "revision": 1,
+            "mode": {
+                "enabled": true, "autoStopLoss": true, "bufferBps": 5,
+                "maxLoss": {"kind": "amount", "value": 1},
+            },
+        });
+        if case != ModeOnly {
+            for record in ["plannedStops", "frozen", "excluded", "owned"] {
+                report[record] = json!({});
+            }
+        }
+        if case == Excluded {
+            report["excluded"] =
+                json!({"synthetic-main": {"BTCUSDT": {"long": true, "short": true}}});
+        }
+        if case != Never {
+            let frame = json!({"t": "risk.policy", "d": report});
+            session.handle(&frame.to_string()).await.unwrap();
+        }
+        // past the 3 s a first stop waits on an orders read this tape never proves (TEAL-1002)
+        let _ = tokio::time::timeout(Duration::from_secs(15), async {
+            while writes.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let placed = writes.lock().unwrap().len();
+        registry.dispose(&account, Disposal::PageDisposed);
+        placed
+    }
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let cases = [Whole, Never, ModeOnly, Excluded, PageMaintains, Cosigned];
+            let runs = cases.map(|case| async move { (case, placed(case).await) });
+            for (case, placed) in futures_util::future::join_all(runs).await {
+                assert_eq!(placed, usize::from(case == Whole), "{case:?}");
+            }
+        })
+        .await;
 }

@@ -771,7 +771,6 @@ impl Venue for WeexFutures {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn on_release_withdrawn(&mut self, _: safe_cex_engine::RequestId, pending: &mut Pending) {
         if let Task::Trade(trade) = &mut pending.task {
             trade.withdraw_release();

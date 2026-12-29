@@ -65,7 +65,7 @@ Option batches take the ordinary contract:
 - a partially refused batch fails `KnownPartial` with `partialOrderIds` (D4,
   the same NX gate as ordinary);
 - amend acknowledgements must name their target;
-- an absent-order cancel answer fences and reconciles instead of marking the
+- an absent-order cancel answer reconciles instead of marking the
   order Canceled (D2);
 - writes resend only on a classified `10002`/`10004` refusal.
 
