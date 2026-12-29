@@ -637,7 +637,8 @@ export interface WasmEngineLike {
   heldOrders?(): string | undefined;
   /** Symbols the engine replacing this one must hold, comma-joined; absent on older builds. */
   unansweredOrders?(): string | undefined;
-  holdOrders?(symbols: string, now: number): string;
+  /** Hold one symbol; the times are on the host clock. */
+  holdOrders?(symbol: string, landsBy: number, endsAt: number, now: number): string;
   /** Venue state kept across an engine restart for one account scope. */
   exportRestartState?(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope: 0 applied, a negated refusal applies nothing. */
@@ -737,8 +738,11 @@ export class EngineHost {
   heldOrders(): string | undefined;
   /** Symbols the engine replacing a `frameFed` one must hold: orders in flight or without an answer (`''`: the account). */
   unansweredOrders(): string | undefined;
-  /** Hold those symbols until the data source sends orders read after this call; false on an older build. */
-  holdOrders(symbols: string): boolean;
+  /** Whether a group of requests is being handed off: until that returns, most calls throw. */
+  readonly handingOffHttp: boolean;
+  /** Hold one of those symbols until the data source sends orders read after its order can no longer
+   * land (`landsInMs`), or until `endsInMs`; false on an older build. */
+  holdOrders(symbol: string, landsInMs: number, endsInMs: number): boolean;
   /** Venue state to keep for `scope` (the account) across an engine restart. */
   exportRestartState(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */

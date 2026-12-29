@@ -958,12 +958,17 @@ export class EngineHost {
     return this.invoke(this.engine.unansweredOrders) ?? undefined;
   }
 
-  /** Hold what an earlier engine's `unansweredOrders` named until the data source sends orders read after
-   * this call. `false`, holding nothing, on an older build or a disposed engine. */
-  holdOrders(symbols) {
+  /** Whether a group of requests is being handed off: until that returns, most calls throw. */
+  get handingOffHttp() { return Boolean(this.managedHttp?.groupHandoff); }
+
+  /** Hold one symbol an earlier engine's `unansweredOrders` named, whose order may still land for
+   * `landsInMs`, until the data source sends orders read after both that and this call, or until
+   * `endsInMs`. `false`, holding nothing, on an older build or a disposed engine. */
+  holdOrders(symbol, landsInMs, endsInMs) {
     this.assertHttpHandoffIdle();
     if (this.disposed || typeof this.engine.holdOrders !== 'function') return false;
-    this.run(this.invoke(this.engine.holdOrders, symbols, this.transport.now()));
+    const now = this.transport.now();
+    this.run(this.invoke(this.engine.holdOrders, symbol, now + landsInMs, now + endsInMs, now));
     return true;
   }
 

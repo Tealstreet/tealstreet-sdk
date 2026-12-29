@@ -225,14 +225,28 @@ A question, its answer or the orders after it can be lost (TEAL-1371). So while
 held then: 5 s after the first ask, doubling to 60 s, on the same single timer.
 An orders frame that lifts the last fence, disposal or an engine failure ends it.
 
-A page engine that replaces another one (a page load, a rebuild, a dead engine, changed
-settings) takes its fences over (TEAL-1371). Before an order leaves, and after every answer
-or lift, the wrapper stores `Engine::unanswered_orders`, the coins with an order in flight
-or Unknown, in localStorage: one entry per engine, coin names only, under a hash of the
-account. A new engine passes every entry of its account to `Engine::hold_orders`, which
-fences them marked at that moment, so only a read sent a grace after the load lifts them;
-the source's older list never does. An entry that cannot be read fences the account. A
-source without read covers keeps the stamp rule, so the wrapper asks it for later snapshots.
+A page engine that replaces another one takes its fences over (TEAL-1371): the coins of
+`Engine::unanswered_orders`, those with an order in flight or Unknown. Each comes with the
+time its order left and the time until which it could still land: the send plus the write's own
+wait, or the moment its answer was given up on.
+
+- **In one page** (a rebuild, a dead engine, changed settings) the closing
+  engine hands them to the account's other engines, or leaves them for its next one. This
+  needs no storage.
+- **For a page load** each engine keeps one localStorage entry, written before an order leaves
+  and after every answer or lift. It is named by the host's account id, else by exchange and
+  public wallet address; without either nothing is stored. The engine holds a Web Lock of the
+  entry's name while it lives. A new engine copies every entry of its account and removes one
+  only once it gets that lock.
+
+The new engine passes each coin to `Engine::hold_orders`, marked at that moment or at the time
+its order could still land, whichever is later, so only a read sent a grace after that lifts it;
+the source's older list never does. This holds for the stamp rule of a source without
+read covers too, which the wrapper asks for later snapshots.
+
+A coin may be one no read ever covers, such as a delisted one. So a carried hold ends 10
+minutes after its order left, counted through every reload. An older entry, or one that cannot
+be read, holds nothing and is removed. An engine's own fences have no such end.
 
 ### 5.2 Source
 

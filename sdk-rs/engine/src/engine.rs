@@ -6297,6 +6297,10 @@ pub struct Engine<V: Venue> {
     /// host time); a source frame lifts it only once written well after.
     #[cfg(feature = "order-locks")]
     fence_marks: Vec<(u64, f64)>,
+    /// Frame-fed: holds taken over from an earlier engine, by symbol: the epoch
+    /// each was sealed at, and when it ends even if no read ever covers it.
+    #[cfg(feature = "order-locks")]
+    carried_holds: Vec<(String, u64, f64)>,
     /// Frame-fed: the uncertain symbols `orders.held` last named.
     #[cfg(feature = "order-locks")]
     orders_held: Vec<String>,
@@ -6477,6 +6481,8 @@ impl<V: Venue> Engine<V> {
             ingest: Default::default(),
             #[cfg(feature = "order-locks")]
             fence_marks: Vec::new(),
+            #[cfg(feature = "order-locks")]
+            carried_holds: Vec::new(),
             #[cfg(feature = "order-locks")]
             orders_held: Vec::new(),
             source_clock_offset: None,
@@ -6707,6 +6713,8 @@ impl<V: Venue> Engine<V> {
             ));
         }
         self.expire_read_roots(now);
+        #[cfg(feature = "order-locks")]
+        self.end_carried_holds(now);
         self.store.set_clock(now);
         let parsed = match crate::ingest::parse(frame) {
             Ok(parsed) => parsed,
@@ -6811,12 +6819,13 @@ impl<V: Venue> Engine<V> {
                     None => self.announce_orders_held(now),
                 }
             } else if let Some(cover) = cover {
+                // In order: a carried hold may be marked later than the fences after it.
                 let lifted = self
                     .fence_marks
                     .iter()
-                    .filter(|(_, at)| *at <= cover)
-                    .map(|(token, _)| *token)
-                    .max();
+                    .take_while(|(_, at)| *at <= cover)
+                    .last()
+                    .map(|(token, _)| *token);
                 if let Some(token) = lifted {
                     self.io.core.order_locks.reconciled(None, token);
                     self.fence_marks.retain(|(mark, _)| *mark > token);
@@ -7120,16 +7129,45 @@ impl<V: Venue> Engine<V> {
         None
     }
 
-    /// Hold `symbols` (`None`: the account) for orders an earlier engine left without
-    /// an answer. Marked `now`, so only a read sent after this call lifts it.
-    pub fn hold_orders(&mut self, now: f64, symbols: Option<&[String]>) {
+    /// Hold `symbol` (`""`: the account) for an order an earlier engine left without an
+    /// answer. It may still land until `lands_by`, so only a read sent after both that
+    /// and this call lifts it. At `ends_at` it ends unread: no read may ever cover it.
+    pub fn hold_orders(&mut self, now: f64, symbol: &str, lands_by: f64, ends_at: f64) {
         #[cfg(feature = "order-locks")]
         if self.io.core.frame_fed {
-            self.io.core.order_locks.fence(symbols);
+            let locks = &mut self.io.core.order_locks;
+            let standing = (locks.uncertain_epochs())
+                .find(|(name, _)| *name == symbol)
+                .map(|(_, epoch)| epoch);
+            let carried = (self.carried_holds.iter())
+                .position(|(name, ..)| name == symbol)
+                .map(|at| self.carried_holds.swap_remove(at));
+            locks.fence(Some(&[symbol.to_owned()]));
+            let token = locks.token();
+            // This engine's own unanswered write waits for its read, however long.
+            if standing.is_none() || standing == carried.as_ref().map(|(_, epoch, _)| *epoch) {
+                let ends_at = carried.map_or(ends_at, |(.., end)| end.max(ends_at));
+                self.carried_holds.push((symbol.to_owned(), token, ends_at));
+            }
+            self.fence_marks.push((token, now.max(lands_by)));
             self.reconcile_uncertain(now);
         }
         #[cfg(not(feature = "order-locks"))]
-        let _ = (now, symbols);
+        let _ = (now, symbol, lands_by, ends_at);
+    }
+
+    /// End each carried hold whose time is up. One a newer fence sealed again stands.
+    #[cfg(feature = "order-locks")]
+    fn end_carried_holds(&mut self, now: f64) {
+        let locks = &mut self.io.core.order_locks;
+        self.carried_holds.retain(|(symbol, epoch, ends_at)| {
+            if *ends_at <= now {
+                locks.reconciled(Some(symbol), *epoch);
+            }
+            locks
+                .uncertain_epochs()
+                .any(|(name, sealed)| name == symbol && sealed == *epoch)
+        });
     }
 
     /// The venue's restart state sealed for the host's account `scope`
@@ -7291,6 +7329,8 @@ impl<V: Venue> Engine<V> {
             self.preempt_visible_cancels(now);
         }
         self.expire_read_roots(now);
+        #[cfg(feature = "order-locks")]
+        self.end_carried_holds(now);
         // An external command receipt gets the SDK default caller wait.
         if let Event::Command(command) = &event
             && let Some(id) = command.completion_id()
@@ -7365,6 +7405,8 @@ impl<V: Venue> Engine<V> {
             self.preempt_visible_cancels(now);
         }
         self.expire_read_roots(now);
+        #[cfg(feature = "order-locks")]
+        self.end_carried_holds(now);
         if let Some(id) = command.completion_id() {
             self.io.receive_command_wait(id, Some(deadline), now);
             self.io.note_placement(id, &command);
@@ -8220,9 +8262,9 @@ impl<V: Venue> Engine<V> {
                 || symbols.as_ref().map_or_else(
                     || !self.venue.refreshes_account_orders(),
                     |symbols| {
-                        symbols
+                        !symbols
                             .iter()
-                            .any(|symbol| !self.venue.refreshes_orders_symbol(symbol))
+                            .any(|symbol| self.venue.refreshes_orders_symbol(symbol))
                     },
                 ) =>
             {
@@ -8263,7 +8305,13 @@ impl<V: Venue> Engine<V> {
                 if !cx.io.core.frame_fed && self.venue.refreshes_orders() {
                     let epoch = cx.io.core.order_locks.advance();
                     let symbols = match _action {
-                        VenueAction::RefreshOrdersWithToken { symbols, token } => {
+                        VenueAction::RefreshOrdersWithToken { mut symbols, token } => {
+                            // A symbol this source cannot read never stops the others.
+                            if let Some(symbols) = &mut symbols {
+                                symbols.retain(|symbol| {
+                                    symbol.is_empty() || self.venue.refreshes_orders_symbol(symbol)
+                                });
+                            }
                             if !cx
                                 .store
                                 .set_orders_read_token(epoch, token, symbols.as_deref())

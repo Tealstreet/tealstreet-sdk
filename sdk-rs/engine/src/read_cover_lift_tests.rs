@@ -536,12 +536,20 @@ fn source_cover_cutover_preserves_symbol_isolation_and_unsynced_grace() {
     assert!(engine.io.core.source_orders_covers.is_none());
 }
 
+/// When the holds below end unread.
+const ENDS: f64 = MARKED + 600_000.;
+
+/// Take over an earlier engine's order on `symbol`, which may land until `lands_by`.
+fn take_over(engine: &mut Engine<Page>, symbol: &str, lands_by: f64) {
+    engine.hold_orders(MARKED, symbol, lands_by, ENDS);
+}
+
 /// A hold taken over from an earlier engine: only a read sent after it lifts it, however
 /// late the source's old list arrives, and the source is asked once it can be.
 #[test]
 fn a_hold_taken_over_waits_for_a_read_sent_after_it() {
     let mut engine = page();
-    engine.hold_orders(MARKED, Some(&["BTCUSDT".into()]));
+    take_over(&mut engine, "BTCUSDT", MARKED);
     assert!(held(&mut engine).is_empty(), "no source to ask yet");
     assert_eq!(engine.held_orders(), None);
     assert_eq!(engine.unanswered_orders().as_deref(), Some("BTCUSDT"));
@@ -562,7 +570,7 @@ fn a_hold_taken_over_waits_for_a_read_sent_after_it() {
 #[test]
 fn a_hold_taken_over_is_asked_for_when_the_first_list_names_no_read() {
     let mut engine = page();
-    engine.hold_orders(MARKED, None);
+    take_over(&mut engine, "", MARKED);
     engine
         .apply_frame(MARKED, &source(MARKED, Some(true), &[]), true)
         .unwrap();
@@ -580,7 +588,7 @@ fn a_hold_taken_over_is_asked_for_when_the_first_list_names_no_read() {
 #[test]
 fn a_hold_taken_over_from_a_source_without_the_bit_lifts_on_a_later_stamp() {
     let mut engine = page();
-    engine.hold_orders(MARKED, Some(&["BTCUSDT".into()]));
+    take_over(&mut engine, "BTCUSDT", MARKED);
     let first = source(FRESH - 1., Some(false), &[]);
     engine.apply_frame(FRESH - 1., &first, true).unwrap();
     assert!(fenced(&engine, "BTCUSDT"));
@@ -595,7 +603,103 @@ fn a_hold_taken_over_from_a_source_without_the_bit_lifts_on_a_later_stamp() {
 #[test]
 fn an_engine_that_is_not_frame_fed_takes_no_hold() {
     let mut engine = crate::test_support::seeded_engine(Page { observed: vec![] });
-    engine.hold_orders(MARKED, None);
+    take_over(&mut engine, "", MARKED);
     assert!(!fenced(&engine, "BTCUSDT"));
     assert_eq!(engine.unanswered_orders(), None);
+}
+
+/// A carried hold also waits out its write's own wait.
+#[test]
+fn a_hold_taken_over_waits_for_a_read_sent_after_the_writes_own_wait() {
+    let lands_by = MARKED + 9_500.;
+    let grace = crate::frame_fed::FENCE_GRACE_MS;
+    for bit in [true, false] {
+        let mut engine = page();
+        take_over(&mut engine, "BTCUSDT", lands_by);
+        let mut read = |at: f64, snapshot| {
+            let reads: &[Read] = if bit { &[Read::Account(at)] } else { &[] };
+            let frame = source(at, Some(bit), reads);
+            engine.apply_frame(at, &frame, snapshot).unwrap();
+            fenced(&engine, "BTCUSDT")
+        };
+        assert!(read(FRESH + 2_000., true), "a read before the wait ended");
+        assert!(read(lands_by + grace - 1., false));
+        assert!(!read(lands_by + grace, false));
+    }
+}
+
+/// A later fence of this engine's own, marked earlier than a carried one still may be.
+#[test]
+fn a_source_without_the_bit_lifts_no_carried_hold_with_a_later_fence() {
+    let mut engine = page();
+    take_over(&mut engine, "BTCUSDT", MARKED + 9_500.);
+    fence(&mut engine, Some(&["ETHUSDT"]));
+    let early = source(FRESH, Some(false), &[]);
+    engine.apply_frame(FRESH, &early, true).unwrap();
+    assert!(fenced(&engine, "BTCUSDT"));
+    let late = source(FRESH + 9_500., Some(false), &[]);
+    engine.apply_frame(FRESH + 9_500., &late, true).unwrap();
+    assert!(!fenced(&engine, "BTCUSDT"));
+    assert!(!fenced(&engine, "ETHUSDT"));
+}
+
+/// A coin no read can cover: the hold still ends, and only that hold.
+#[test]
+fn a_hold_taken_over_ends_at_its_time_without_a_read() {
+    let mut engine = page();
+    take_over(&mut engine, "GONEUSDT", MARKED);
+    fence(&mut engine, Some(&["ETHUSDT"]));
+    let frame = source(0., Some(true), &[]);
+    engine.apply_frame(ENDS - 1., &frame, true).unwrap();
+    assert!(fenced(&engine, "GONEUSDT"));
+    engine.apply_frame(ENDS, &frame, false).unwrap();
+    assert!(!fenced(&engine, "GONEUSDT"));
+    assert!(fenced(&engine, "ETHUSDT"), "this engine's own waits on");
+    assert_eq!(engine.unanswered_orders().as_deref(), Some("ETHUSDT"));
+}
+
+#[test]
+fn a_commands_arrival_ends_an_account_hold_whose_time_is_up() {
+    let mut engine = page();
+    take_over(&mut engine, "", MARKED);
+    let cancel = || Command::CancelOrders {
+        command: 7,
+        ids: vec!["one".into()],
+    };
+    engine.handle_command(ENDS - 1., cancel(), None).unwrap();
+    assert!(fenced(&engine, "BTCUSDT"));
+    engine.handle_command(ENDS, cancel(), None).unwrap();
+    assert!(!fenced(&engine, "BTCUSDT"));
+}
+
+/// The time belongs to the carried order: this engine's own Unknown write on the same
+/// symbol, before or after the take-over, keeps waiting for a read.
+#[test]
+fn a_symbol_this_engine_holds_itself_does_not_end_with_the_carried_hold() {
+    for own_first in [true, false] {
+        let mut engine = page();
+        if own_first {
+            fence(&mut engine, Some(&["BTCUSDT"]));
+        }
+        take_over(&mut engine, "BTCUSDT", MARKED);
+        if !own_first {
+            fence(&mut engine, Some(&["BTCUSDT"]));
+        }
+        engine
+            .apply_frame(ENDS, &source(0., Some(true), &[]), true)
+            .unwrap();
+        assert!(fenced(&engine, "BTCUSDT"), "own first: {own_first}");
+    }
+}
+
+#[test]
+fn a_symbol_taken_over_twice_ends_with_the_later_order() {
+    let mut engine = page();
+    engine.hold_orders(MARKED, "BTCUSDT", MARKED, ENDS);
+    engine.hold_orders(MARKED, "BTCUSDT", MARKED, ENDS - 60_000.);
+    let frame = source(0., Some(true), &[]);
+    engine.apply_frame(ENDS - 1., &frame, true).unwrap();
+    assert!(fenced(&engine, "BTCUSDT"));
+    engine.apply_frame(ENDS, &frame, false).unwrap();
+    assert!(!fenced(&engine, "BTCUSDT"));
 }

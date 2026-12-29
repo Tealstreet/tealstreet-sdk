@@ -205,8 +205,8 @@ trait AnyEngine {
     fn unanswered_orders(&self) -> Option<String> {
         None
     }
-    /// `Engine::hold_orders`: `None` is the account.
-    fn hold_orders(&mut self, _now: f64, _symbols: Option<&[String]>) {}
+    /// `Engine::hold_orders`: `""` is the account.
+    fn hold_orders(&mut self, _now: f64, _symbol: &str, _lands_by: f64, _ends_at: f64) {}
     /// `Engine::export_restart_state`: venue state kept across a restart.
     fn export_restart_state(&mut self, _scope: &str) -> Option<Vec<u8>> {
         None
@@ -441,8 +441,8 @@ impl<V: Venue> AnyEngine for Engine<V> {
     fn unanswered_orders(&self) -> Option<String> {
         Engine::unanswered_orders(self)
     }
-    fn hold_orders(&mut self, now: f64, symbols: Option<&[String]>) {
-        Engine::hold_orders(self, now, symbols);
+    fn hold_orders(&mut self, now: f64, symbol: &str, lands_by: f64, ends_at: f64) {
+        Engine::hold_orders(self, now, symbol, lands_by, ends_at);
     }
     fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
         Engine::export_restart_state(self, scope)
@@ -1606,14 +1606,12 @@ impl WasmEngine {
         self.inner.unanswered_orders()
     }
 
-    /// Hold the symbols an earlier engine's `unansweredOrders` named, until the data
-    /// source sends orders from a read made after this call.
+    /// Hold one symbol an earlier engine's `unansweredOrders` named (`""`: the account) until
+    /// the data source sends orders from a read made after this call and after `landsBy`, or
+    /// until `endsAt`. All three on the host clock.
     #[wasm_bindgen(js_name = holdOrders)]
-    pub fn hold_orders(&mut self, named: &str, now: f64) -> String {
-        let symbols: Vec<String> = named.split(',').map(str::to_owned).collect();
-        let account = symbols.iter().any(String::is_empty);
-        self.inner
-            .hold_orders(now, (!account).then_some(symbols.as_slice()));
+    pub fn hold_orders(&mut self, symbol: &str, lands_by: f64, ends_at: f64, now: f64) -> String {
+        self.inner.hold_orders(now, symbol, lands_by, ends_at);
         self.flush()
     }
 
