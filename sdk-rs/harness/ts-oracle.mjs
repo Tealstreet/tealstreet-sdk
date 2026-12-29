@@ -366,6 +366,7 @@ const KNOWN_TS_FIXES = {
     // TS recognizes successful login only; rejection/pongs can leave auth pending.
     // Rust closes/backoffs rejected login and enforces an independent deadline.
     // Native failure tests prove this; no replay liveness output is rewritten.
+    // Paired TS/Rust fix: only `books` writes the book, and it keeps levels past the last trade.
     if (ts.account) fixBlofinAccount(ts.account);
   },
   mexc: (ts) => {

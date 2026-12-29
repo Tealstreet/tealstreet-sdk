@@ -545,6 +545,7 @@ export class BlofinPublicWebsocket extends BaseWebSocket<BlofinExchange> {
       lastBookSeqId = undefined;
       orderBook.bids = [];
       orderBook.asks = [];
+      callback(orderBook);
     };
 
     const parser = (data: Data) => {
@@ -618,41 +619,12 @@ export class BlofinPublicWebsocket extends BaseWebSocket<BlofinExchange> {
         lastBookSeqId = seqId;
       }
 
-      // Use O(1) hashmap lookup instead of O(n) find
-      const ticker = this.store.tickersBySymbol[market.symbol];
-      const lastPrice = ticker?.last;
-
-      if (lastPrice) {
-        orderBook.asks = orderBook.asks.filter((a) => a.price >= lastPrice);
-        orderBook.bids = orderBook.bids.filter((b) => b.price <= lastPrice);
-      }
-
       calcOrderBookTotal(orderBook);
       callback(orderBook);
     };
 
-    const secondaryParser = (data: Data) => {
-      // always snapshot — top-N levels (books5 channel)
-      const snapshot = parseBookSnapshot(data);
-      if (!snapshot) return;
-
-      // Replace prices covered by the snapshot, preserving only deeper levels.
-      // Replacing by array index can duplicate prices when the top of book moves.
-      for (const side of ['bids', 'asks'] as const) {
-        const levels = snapshot[side]
-          .map(([price, amount]) => ({ price: parseFloat(price), amount: parseFloat(amount), total: 0 }))
-          .filter((level) => level.amount !== 0);
-        const boundary = levels[levels.length - 1]?.price;
-        const deeper =
-          levels.length < 5 || boundary === undefined
-            ? []
-            : orderBook[side].filter((level) => (side === 'bids' ? level.price < boundary : level.price > boundary));
-        orderBook[side] = [...levels, ...deeper];
-      }
-
-      calcOrderBookTotal(orderBook);
-      callback(orderBook);
-    };
+    // Subscribed beside the book, but only `books` writes it, as in the Rust engine (TEAL-1384).
+    const secondaryParser = () => {};
 
     const waitForConnectedAndSubscribe = () => {
       if (this.isConnected) {
