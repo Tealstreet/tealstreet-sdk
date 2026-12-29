@@ -99,3 +99,51 @@ fn a_limit_stop_okx_cannot_hold_is_refused_unsent() {
         assert_eq!(error.outcome, Some(Outcome::NotSent));
     }
 }
+
+/// TEAL-1194: a limit order with a trigger went straight to the book as a plain limit.
+#[test]
+fn an_entry_with_a_trigger_waits_for_it() {
+    for (kind, order_px) in [("limit", "39000"), ("market", "-1")] {
+        for hedged in [false, true] {
+            let mut e = trading_engine();
+            e.store_mut().set_hedged(hedged);
+            let order = json!({"symbol":"BTCUSDT","type":kind,"side":"buy","amount":0.1,"price":39000,"triggerPrice":41000});
+            let bodies = sent(&place(&mut e, &order));
+            let [b] = bodies.as_slice() else {
+                panic!("one trigger order for {kind}")
+            };
+            assert_eq!(b["ordType"], "trigger");
+            assert_eq!(b["triggerPx"], "41000");
+            assert_eq!(b["orderPx"], order_px);
+            assert_eq!(b.get("posSide"), hedged.then(|| json!("long")).as_ref());
+        }
+    }
+}
+
+/// OKX trigger orders take neither flag, so the order would open or rest differently than asked.
+#[test]
+fn an_entry_with_a_trigger_okx_cannot_hold_is_refused_unsent() {
+    for (kind, field, value, says) in [
+        ("limit", "reduceOnly", json!(true), "reduce-only"),
+        ("conditional", "reduceOnly", json!(true), "reduce-only"),
+        (
+            "limit",
+            "timeInForce",
+            json!("PostOnly"),
+            "good till cancelled",
+        ),
+        ("limit", "stopLoss", json!(38000), "stop entry"),
+    ] {
+        let mut order = json!({"symbol":"BTCUSDT","type":kind,"side":"buy","amount":0.1,"price":39000,"triggerPrice":41000});
+        order[field] = value;
+        let mut e = trading_engine();
+        let out = place(&mut e, &order);
+        assert!(sent(&out).is_empty(), "{field}");
+        assert!(
+            out.iter().any(|a| matches!(a,
+                Action::Notice(Notice::CommandFailed { command: 1, error })
+                if error.message.contains(says) && error.outcome == Some(Outcome::NotSent))),
+            "{field}: {out:?}"
+        );
+    }
+}

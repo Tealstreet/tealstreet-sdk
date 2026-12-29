@@ -5502,6 +5502,13 @@ pub trait Venue {
         false
     }
 
+    /// How placement takes a limit or market order carrying a `triggerPrice` (TEAL-1194). An
+    /// adapter that ignores the trigger would put it straight on the book, so the default refuses.
+    #[inline]
+    fn trigger_entries(&self) -> crate::model::TriggerEntries {
+        crate::model::TriggerEntries::Unsupported
+    }
+
     /// Whether every write a command makes is a managed request owned by that command's entry
     /// (or an execution it joins), so a host send authority reaches it (TEAL-872). A venue with
     /// any unmanaged command write (`Cx::request` plus a legacy signing selection) keeps false,
@@ -8492,11 +8499,13 @@ impl<V: Venue> Engine<V> {
                     );
                     return;
                 }
-                if let Command::PlaceOrders { command, orders } = &command
-                    && let Some(reason) = orders.iter().find_map(|order| {
-                        order.stop_limit_refusal(
+                let mut command = command;
+                if let Command::PlaceOrders { command, orders } = &mut command
+                    && let Some(reason) = orders.iter_mut().find_map(|order| {
+                        order.settle_trigger(
                             self.venue.display_name(),
                             self.venue.places_stop_limits(),
+                            self.venue.trigger_entries(),
                         )
                     })
                 {
@@ -11674,12 +11683,16 @@ mod streaming_tests {
                         );
                         assert!(engine.io.core.order_locks.uncertain(symbol));
                         engine.drain_actions().for_each(drop);
-                        let close: crate::model::PlaceOrderOpts =
+                        let mut close: crate::model::PlaceOrderOpts =
                             serde_json::from_value(serde_json::json!({
                                 "symbol": symbol, "type": wire, "side": "sell", "amount": 1,
                                 "price": 90, "triggerPrice": 90, "reduceOnly": true
                             }))
                             .unwrap();
+                        // This venue takes no triggered entries: one is refused before the fence.
+                        if matches!(kind, OrderType::Market | OrderType::Limit) {
+                            close.trigger_price = None;
+                        }
                         assert_eq!(close.kind, kind);
                         let published = engine
                             .capabilities()
@@ -11692,14 +11705,25 @@ mod streaming_tests {
                                 orders: vec![close],
                             }),
                         );
-                        let fenced = engine.drain_actions().any(|a| {
-                            matches!(a, Action::Notice(Notice::CommandFailed { command: 2, error })
-                                if error.outcome == Some(crate::Outcome::NotSent)
-                                    && error.legacy_text().contains("An earlier order hasn’t been confirmed"))
-                        });
-                        assert_eq!(
-                            !fenced, published,
-                            "{kind:?} on {symbol}, enforces {enforces}, scoped {scoped}"
+                        let refusals: Vec<_> = engine
+                            .drain_actions()
+                            .filter_map(|a| match a {
+                                Action::Notice(Notice::CommandFailed { command: 2, error }) => {
+                                    Some((error.outcome, error.legacy_text().to_string()))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        let case =
+                            format!("{kind:?} on {symbol}, enforces {enforces}, scoped {scoped}");
+                        // Any other refusal would pass for an admitted order without testing the fence.
+                        assert_eq!(refusals.is_empty(), published, "{case}: {refusals:?}");
+                        assert!(
+                            refusals.iter().all(|(outcome, text)| {
+                                *outcome == Some(crate::Outcome::NotSent)
+                                    && text.contains("An earlier order hasn’t been confirmed")
+                            }),
+                            "{case}: {refusals:?}"
                         );
                     }
                 }

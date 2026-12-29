@@ -872,3 +872,33 @@ fn a_stop_entry_with_attached_legs_refuses_entire_batch() {
         }
     }
 }
+
+// TEAL-1194: the wire never reads `triggerPrice` on an entry, so it rested as a plain order.
+#[test]
+fn an_entry_with_a_trigger_refuses_entire_batch() {
+    for kind in ["limit", "market"] {
+        let triggered = json!({"symbol": "BTC-PERP", "type": kind, "side": "buy", "amount": 3, "price": 90, "triggerPrice": 110});
+        let mut engine = configured();
+        engine.handle(
+            2000.,
+            Event::Command(Command::PlaceOrders {
+                command: 77,
+                orders: vec![order(3.), serde_json::from_value(triggered).unwrap()],
+            }),
+        );
+        let actions = prepared_now(&mut engine);
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Http(_))),
+            "{kind}"
+        );
+        assert!(
+            actions.iter().any(|action| matches!(action,
+                Action::Notice(Notice::CommandFailed { command: 77, error })
+                if error.outcome == Some(Outcome::NotSent)
+                    && error.message.contains("trigger price aren't supported"))),
+            "{kind}: {actions:?}"
+        );
+    }
+}

@@ -63,6 +63,8 @@ every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
 
 A stop-loss or take-profit whose `price` differs from its `triggerPrice` is a stop-limit; the engine
 refuses it `NotSent` unless the venue declares `Venue::places_stop_limits` (TEAL-1178, `sdk-rs/README.md`).
+A `limit` or `market` order with a `triggerPrice` becomes `conditional` where `Venue::trigger_entries`
+says so and is refused `NotSent` elsewhere, by the same rule (TEAL-1194).
 
 A `reduceOnly` or `close` buy on a Spot market (`Market.is_spot`) is refused `NotSent` by the engine,
 for every venue and order kind (`PlaceOrderOpts::position_only_buy`, TEAL-1255): Spot holds no short,

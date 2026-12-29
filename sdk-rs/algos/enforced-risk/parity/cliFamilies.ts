@@ -362,9 +362,7 @@ const genOrder = (rng: Rng, symbol: string, side: OrderSide, center: number, lot
     type,
     amount: rng.int(1, kept && rng.chance(0.5) ? 2_000 : 80) * lot,
     ...(type === OrderType.Limit || rng.chance(0.2) ? { price: rest } : {}),
-    ...(type === OrderType.Conditional || (type === OrderType.Limit && rng.chance(0.15))
-      ? { triggerPrice: trigger }
-      : {}),
+    ...(type === OrderType.Conditional || rng.chance(0.15) ? { triggerPrice: trigger } : {}),
     ...(rng.chance(0.4) ? { stopLoss: rng.pick([stop, stop, stop, 0, center * (1 - (sign * 2) / 100)]) } : {}),
     ...(!kept && rng.chance(0.05) ? { reduceOnly: true } : {}),
     ...(!kept && rng.chance(0.03) ? { close: true } : {}),

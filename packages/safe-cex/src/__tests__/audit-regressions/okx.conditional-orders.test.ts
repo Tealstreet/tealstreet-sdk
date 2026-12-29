@@ -101,7 +101,6 @@ describe('audit regression: OKX opening conditional orders', () => {
         side: OrderSide.Buy,
         amount: 0.1254,
         triggerPrice: 60_123.16,
-        reduceOnly: true,
       }),
     ).resolves.toEqual(['algo-1']);
 
@@ -166,18 +165,21 @@ describe('audit regression: OKX opening conditional orders', () => {
     ]);
   });
 
-  it('keeps opening conditional posSide even when a reduceOnly flag is present in hedge mode', async () => {
+  it('names the opening posSide in hedge mode, and refuses a reduce-only trigger it would drop', async () => {
     const { exchange, post } = createExchange();
     exchange._accountPositionMode = PositionMode.Hedged;
-
-    await exchange.placeOrder({
+    vi.spyOn(exchange, 'emitAndLogError').mockImplementation(() => undefined as any);
+    const order = {
       symbol: 'BTCUSDT',
       type: OrderType.Conditional,
       side: OrderSide.Buy,
       amount: 0.25,
       triggerPrice: 60_000,
-      reduceOnly: true,
-    });
+    };
+
+    await expect(exchange.placeOrder({ ...order, reduceOnly: true })).rejects.toThrow(/reduce-only/);
+    expect(post).not.toHaveBeenCalled();
+    await exchange.placeOrder(order);
 
     expect(post).toHaveBeenCalledWith(
       ENDPOINTS.PLACE_ALGO_ORDER,

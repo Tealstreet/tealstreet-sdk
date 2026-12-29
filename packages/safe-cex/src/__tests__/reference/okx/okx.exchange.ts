@@ -2242,6 +2242,12 @@ export class OKXExchange extends BaseExchange {
     });
 
     if (opts.type === OrderType.Conditional) {
+      if (opts.reduceOnly || opts.close) {
+        const message =
+          "OKX can't hold a reduce-only order with a trigger price. Use a stop-loss or take-profit instead.";
+        this.emitAndLogError(message);
+        throw new Error(message);
+      }
       const triggerPrice = opts.triggerPrice ? adjust(opts.triggerPrice, pPrice) : 0;
       if (!Number.isFinite(triggerPrice) || triggerPrice <= 0) {
         const message = 'Trigger price is required for OKX opening conditional orders';
