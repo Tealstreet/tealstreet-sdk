@@ -8,6 +8,7 @@ import {
   venueUsesBaseAmountRails,
 } from '@tealstreet/script-api-core/src/order/orderPricing';
 import { sameNativeAmount } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
+import { isSpotBuy } from '@tealstreet/script-api-core/src/order/spotBuy';
 
 const nativeAmountProblem = (
   context: OemsContext,
@@ -106,11 +107,11 @@ const DEFAULT_MAX_CONTEXT_AGE_MS = 30_000;
  *
  * The deeper problem is that every check that makes a size safe lives in this
  * module: `minAmount` / `maxAmount`, the `Math.min(…, full)` clamp that stops
- * a close exceeding its position, and `fatFingerNotional`. Fat-finger in
- * particular is enforced NOWHERE else on this path — `prepareOrder` excludes
+ * a close exceeding its position, and `fatFingerNotional`. For a placement
+ * fat-finger is enforced NOWHERE else on this path — `prepareOrder` excludes
  * it by design, and the Agent never calls the web `createLimitOrder` that has
  * it. A patched-afterwards amount would reach a venue with the user's own
- * limit unchecked.
+ * limit unchecked. (An amend the web host checks again as it sends it.)
  *
  * So an override replaces the number BEFORE resolution continues, and every
  * check re-runs against it exactly as it would against a derived one. The
@@ -693,15 +694,10 @@ const resolvePlace = (
     out.reasons.push(`${trim(step.amount)} ${step.symbol} rounds to zero at this market's lot step`);
     return out;
   }
-  if (limitsComparable(market)) {
-    if (market.minAmount > 0 && amount < market.minAmount) {
-      out.reasons.push(`${trim(amount)} ${step.symbol} is below the ${trim(market.minAmount)} minimum`);
-      return out;
-    }
-    if (market.maxAmount > 0 && amount > market.maxAmount) {
-      out.reasons.push(`${trim(amount)} ${step.symbol} is above the ${trim(market.maxAmount)} maximum`);
-      return out;
-    }
+  const limitProblem = amountLimitProblem(market, amount);
+  if (limitProblem) {
+    out.reasons.push(limitProblem);
+    return out;
   }
 
   const price = step.price === undefined ? undefined : roundToStep(step.price, market.priceStep);
@@ -709,23 +705,10 @@ const resolvePlace = (
   // The host exempts reduce-only and stop/TP orders from fat-finger, so this
   // must too — refusing a close because the position is large would be the
   // protection working backwards.
-  if (context.fatFingerNotional > 0 && !step.reduceOnly) {
-    const reference = price ?? market.lastPrice;
-    // A linear notional needs a price. Without one this used to read as 0 and
-    // pass, so a market order on a symbol with no ticker skipped the limit.
-    if (!market.isInverse && !(reference > 0)) {
-      out.reasons.push(
-        `there is no price for ${step.symbol} to check your fat-finger limit against; give a limit price`,
-      );
-      return out;
-    }
-    const notional = quoteNotional(amount, reference, market);
-    if (notional > context.fatFingerNotional) {
-      out.reasons.push(
-        `that is about ${trim(notional)} notional, over your ${trim(context.fatFingerNotional)} fat-finger limit`,
-      );
-      return out;
-    }
+  const fatFinger = step.reduceOnly ? undefined : fatFingerProblem(context, market, amount, price);
+  if (fatFinger) {
+    out.reasons.push(fatFinger);
+    return out;
   }
 
   const options: Record<string, unknown> = { amount };
@@ -750,6 +733,37 @@ const resolvePlace = (
     },
   });
   return out;
+};
+
+const amountLimitProblem = (market: OemsMarketRef, amount: number): string | undefined => {
+  if (!limitsComparable(market)) return undefined;
+  if (market.minAmount > 0 && amount < market.minAmount) {
+    return `${trim(amount)} ${market.symbol} is below the ${trim(market.minAmount)} minimum`;
+  }
+  if (market.maxAmount > 0 && amount > market.maxAmount) {
+    return `${trim(amount)} ${market.symbol} is above the ${trim(market.maxAmount)} maximum`;
+  }
+  return undefined;
+};
+
+const fatFingerProblem = (
+  context: OemsContext,
+  market: OemsMarketRef,
+  amount: number,
+  price: number | undefined,
+): string | undefined => {
+  if (!(context.fatFingerNotional > 0)) return undefined;
+  const reference = price ?? market.lastPrice;
+  // A linear notional needs a price. Without one this used to read as 0 and
+  // pass, so a market order on a symbol with no ticker skipped the limit.
+  if (!market.isInverse && !(reference > 0)) {
+    return `there is no price for ${market.symbol} to check your fat-finger limit against; give a limit price`;
+  }
+  const notional = quoteNotional(amount, reference, market);
+  if (notional > context.fatFingerNotional) {
+    return `that is about ${trim(notional)} notional, over your ${trim(context.fatFingerNotional)} fat-finger limit`;
+  }
+  return undefined;
 };
 
 const resolveStop = (
@@ -795,8 +809,11 @@ const resolveStop = (
     return out;
   }
 
+  // An ordinary buy, so it needs no position, is not reduce-only, and is limited like any other buy.
+  const spotBuy = isSpotBuy(market, step.side);
+
   /**
-   * `createStopLossOrder` hardcodes `reduceOnly` and derives the order TYPE by
+   * `createStopLossOrder` derives the order TYPE by
    * comparing the trigger to the mark. Two consequences worth refusing here
    * rather than discovering after the fact: a stop with no position to protect
    * is a call that cannot do anything, and a trigger on the wrong side of the
@@ -808,7 +825,7 @@ const resolveStop = (
       upper(position.symbol) === upper(step.symbol) &&
       (position.side === 'long') === (step.side === 'sell'),
   );
-  if (!protects) {
+  if (!protects && !spotBuy) {
     out.reasons.push(
       `no ${step.side === 'sell' ? 'long' : 'short'} position on ${step.symbol} at ${step.account} to protect`,
     );
@@ -829,7 +846,7 @@ const resolveStop = (
    * flip the order into a take-profit — the remaining risk is an immediate
    * fill, and refusing it is the better error.
    */
-  const reference = market.lastPrice > 0 ? market.lastPrice : protects.markPrice;
+  const reference = market.lastPrice > 0 ? market.lastPrice : (protects?.markPrice ?? 0);
   if (reference > 0) {
     const wrongSide = step.side === 'sell' ? step.price >= reference : step.price < reference;
     if (wrongSide) {
@@ -841,7 +858,10 @@ const resolveStop = (
     }
   }
 
-  const amountProblem = nativeAmountProblem(context, market, step.amount, { type: 'stop_market', reduceOnly: true });
+  const amountProblem = nativeAmountProblem(context, market, step.amount, {
+    type: 'stop_market',
+    reduceOnly: !spotBuy,
+  });
   if (amountProblem) {
     out.reasons.push(amountProblem);
     return out;
@@ -853,29 +873,73 @@ const resolveStop = (
   }
 
   const price = roundToStep(step.price, market.priceStep);
+  const openingProblem = spotBuy
+    ? (amountLimitProblem(market, amount) ?? fatFingerProblem(context, market, amount, price))
+    : undefined;
+  if (openingProblem) {
+    out.reasons.push(openingProblem);
+    return out;
+  }
   out.commands.push({
     method: 'placeOrder',
     // The type is stated rather than left to be derived from the trigger
     // against a mark that may have moved since this snapshot — that derivation
     // is how a stop silently becomes a take-profit.
-    // `reduceOnly` is hardcoded, exactly as `createStopLossOrder` does: a
-    // protective stop that is allowed to OPEN a position is not a protective
-    // stop, and nothing in the intent says otherwise.
+    // A protective stop must never open a position, so it is always reduce-only;
+    // a Spot buy protects nothing and says so instead of claiming the flag.
     args: [
-      { symbol: step.symbol, side: step.side, type: 'stop_market', amount, price, reduceOnly: true },
+      { symbol: step.symbol, side: step.side, type: 'stop_market', amount, price, reduceOnly: !spotBuy },
       step.account,
     ],
-    preview: `Stop ${step.side} ${trim(amount)} ${step.symbol} on ${step.account} triggered at ${trim(price)}`,
+    preview: `Stop ${step.side} ${trim(amount)} ${step.symbol} on ${step.account} triggered at ${trim(price)}${spotBuy ? ' (an ordinary spot buy)' : ''}`,
     // A stop's editable price IS its trigger — the field it is carried in.
     editable: { symbol: step.symbol, account: step.account, side: step.side, amount, price },
   });
   return out;
 };
 
+/** What earlier steps of the same plan leave an order at: a size and a price change are two steps. */
+interface PlannedOrder {
+  readonly total: number;
+  readonly price: number;
+}
+type PlannedOrders = Map<OemsOrderRef, PlannedOrder>;
+
+/**
+ * The host's `assertAmendWithinFatFinger`, made before the card is shown: at the send alone, the steps before a
+ * refused amend have already gone (TEAL-1167). Same rule and exemptions; keep the two in step.
+ */
+const amendFatFingerProblem = (
+  context: OemsContext,
+  market: OemsMarketRef,
+  order: OemsOrderRef,
+  current: PlannedOrder,
+  next: PlannedOrder,
+): string | undefined => {
+  if (!(context.fatFingerNotional > 0)) return undefined;
+  if (order.reduceOnly || order.closesPosition === true || order.type === 'take_profit_market') return undefined;
+  const isStop = order.type === 'stop_market' || order.type === 'trailing_stop_market';
+  // Moving a stop's trigger is never refused, only raising its size.
+  const raisesSize = next.total > current.total;
+  const raisesPrice = next.price > current.price && !isStop;
+  if (!raisesSize && !raisesPrice) return undefined;
+  const notional = quoteNotional(next.total, next.price, market);
+  if (!Number.isFinite(notional) || (!market.isInverse && !(next.price > 0))) {
+    return `the size or price of the ${order.symbol} order is unknown, so your fat-finger limit cannot be checked`;
+  }
+  if (notional <= context.fatFingerNotional) return undefined;
+  if (notional <= quoteNotional(current.total, current.price, market)) return undefined;
+  return (
+    `that would make the ${order.symbol} order about ${trim(notional)} notional, ` +
+    `over your ${trim(context.fatFingerNotional)} fat-finger limit`
+  );
+};
+
 const resolveAmend = (
   context: OemsContext,
   lookups: Lookups,
   step: Extract<OemsIntent, { kind: 'amend_order' }>,
+  planned: PlannedOrders,
 ): StepOutput => {
   const out = empty();
   const problem = lookups.accountProblem(step.account);
@@ -922,6 +986,15 @@ const resolveAmend = (
   }
 
   let update: { price: number } | { amount: number };
+  const nativeRemaining = order.nativeRemaining ?? Number.NaN;
+  const nativeFilled = order.remaining > 0 ? (order.filled * nativeRemaining) / order.remaining : 0;
+  const current = planned.get(order) ?? {
+    // `roundToStep` answers 0 for an unknown size, which would read as an empty order.
+    total: Number.isFinite(nativeRemaining + nativeFilled)
+      ? roundToStep(nativeRemaining + nativeFilled, market.amountStep)
+      : Number.NaN,
+    price: order.price,
+  };
   if (hasPrice) {
     update = { price: value };
   } else {
@@ -930,7 +1003,6 @@ const resolveAmend = (
       return out;
     }
     // The plan's amount is what should rest (nativeRemaining's unit); the engine's is the total.
-    const nativeFilled = order.remaining > 0 ? (order.filled * order.nativeRemaining) / order.remaining : 0;
     const totalProblem = nativeAmountProblem(context, market, value + nativeFilled, order);
     if (totalProblem) {
       out.reasons.push(totalProblem);
@@ -938,6 +1010,13 @@ const resolveAmend = (
     }
     update = { amount: roundToStep(value + nativeFilled, market.amountStep) };
   }
+  const next = 'price' in update ? { ...current, price: update.price } : { ...current, total: update.amount };
+  const fatFingerProblem = amendFatFingerProblem(context, market, order, current, next);
+  if (fatFingerProblem) {
+    out.reasons.push(fatFingerProblem);
+    return out;
+  }
+  planned.set(order, next);
 
   out.commands.push({
     method: 'updateOrder',
@@ -1019,6 +1098,7 @@ const resolveStep = (
   lookups: Lookups,
   step: OemsIntent,
   index: number,
+  planned: PlannedOrders,
   overrides?: readonly OemsOverride[],
 ): StepOutput => {
   switch (step.kind) {
@@ -1033,7 +1113,7 @@ const resolveStep = (
     case 'place_stop_loss':
       return resolveStop(context, lookups, step, index, overrides);
     case 'amend_order':
-      return resolveAmend(context, lookups, step);
+      return resolveAmend(context, lookups, step, planned);
     case 'set_leverage':
       return resolveLeverage(context, lookups, step);
   }
@@ -1053,9 +1133,10 @@ export const resolveOemsPlan = (plan: OemsPlan, context: OemsContext, options: R
   const lookups = buildLookups(context);
   const commands: OemsCommand[] = [];
   const rejections: OemsRejection[] = [];
+  const planned: PlannedOrders = new Map();
 
   plan.steps.forEach((step, index) => {
-    const { commands: produced, reasons } = resolveStep(context, lookups, step, index, options.overrides);
+    const { commands: produced, reasons } = resolveStep(context, lookups, step, index, planned, options.overrides);
     // Stamped centrally so no individual command builder has to know its own
     // index — they are written per intent kind and several are shared.
     for (const command of produced) commands.push({ ...command, step: index });

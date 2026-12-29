@@ -26,7 +26,7 @@ const SUMMARY: &str = "/lite/v1/aggregated_account_summary";
 const POSITIONS: &str = "/lite/v1/positions";
 const ORDERS: &str = "/lite/v1/open_orders";
 const FIRST_SUMMARY_RETRY_MS: f64 = 5_000.;
-/// The retry of a list that failed, or was asked for before the gap, while the loaded one is stale.
+/// The retry of a list that failed, or was asked for before the stream gap it must cover.
 const RELIST_MS: f64 = 5_000.0;
 const LEVERAGE: &str = "/lite/v1/get_all_initial_leverage";
 const BUILDERS: &str = "/full/v1/get_authorized_builders";
@@ -1769,10 +1769,16 @@ impl Grvt {
             }),
         );
     }
-    /// Nothing else lists positions after a stream gap.
-    fn relist_stale_positions(&mut self, cx: &mut Cx<'_, Pending>) {
-        if cx.store.loaded().positions_stale && self.account.positions_timer.is_none() {
-            self.account.positions_timer = Some(cx.set_timer(RELIST_MS));
+    /// A position on a market listed only now has no row yet.
+    pub(crate) fn relist_outlisted_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if cx.store.positions_outlisted() {
+            self.relist_positions_in(cx, 500.);
+        }
+    }
+    /// Nothing polls positions, so whatever takes the list's proof away asks for it again.
+    fn relist_positions_in(&mut self, cx: &mut Cx<'_, Pending>, delay_ms: f64) {
+        if self.account.positions_timer.is_none() {
+            self.account.positions_timer = Some(cx.set_timer(delay_ms));
         }
     }
 
@@ -1885,7 +1891,12 @@ impl Grvt {
                         };
                         let level = skip_level(stored);
                         log_skip(cx, &mut self.account.skip_logged, key, level, message);
-                        positions.reject(symbol);
+                        match listed {
+                            Some((instrument, false)) => {
+                                positions.reject_in(Some(instrument.clone()), &instrument)
+                            }
+                            _ => positions.reject(symbol),
+                        }
                     }
                 }
             }
@@ -2305,7 +2316,7 @@ impl Grvt {
                             }
                         }
                     }
-                    let complete = positions.rejected() == 0;
+                    let missing = positions.unproven().to_vec();
                     let accepted =
                         positions.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     seen.extend(accepted.iter().map(|p| p.id.clone()));
@@ -2320,13 +2331,16 @@ impl Grvt {
                         }
                     }
                     cx.store.set_positions(accepted);
-                    cx.store.reconcile_positions(complete);
-                    self.relist_stale_positions(cx);
+                    cx.store.reconcile_positions_except(true, &missing);
+                    self.relist_outlisted_positions(cx);
+                    if cx.store.loaded().positions_stale {
+                        self.relist_positions_in(cx, RELIST_MS);
+                    }
                     self.sync_balance_upnl(cx);
                 } else {
                     cx.store.set_positions(cx.store.positions().to_vec());
-                    if self.account.positions_timer.is_none() {
-                        self.account.positions_timer = Some(cx.set_timer(500.));
+                    if !self.account.positions_pending {
+                        self.relist_positions_in(cx, 500.);
                     }
                 }
             }
@@ -2644,7 +2658,9 @@ impl Grvt {
                     self.refresh_positions(cx);
                 }
                 cx.store.set_positions(cx.store.positions().to_vec());
-                self.relist_stale_positions(cx);
+                if !self.account.positions_pending {
+                    self.relist_positions_in(cx, RELIST_MS);
+                }
             }
             Request::Orders { .. } => {
                 self.account.orders_pending = false;
@@ -2733,6 +2749,7 @@ impl Grvt {
         {
             cx.store.invalidate_positions();
             self.account.positions_revision += 1;
+            self.relist_positions_in(cx, 500.);
         }
         let Ok(message) = serde_json::from_str::<PrivateMessage<'_>>(text) else {
             self.account.miss(crate::trading::cascade::BLIND);
@@ -2915,9 +2932,7 @@ impl Grvt {
                         "Malformed GRVT position event; reconciling",
                     ),
                 }
-                if self.account.positions_timer.is_none() {
-                    self.account.positions_timer = Some(cx.set_timer(500.));
-                }
+                self.relist_positions_in(cx, 500.);
             }
             "v1.fill" => {
                 if let Ok(fill) = serde_json::from_str::<FillWire<'_>>(feed.get())
@@ -3022,6 +3037,8 @@ impl Grvt {
             self.refresh_orders(cx);
         } else if self.account.positions_timer == Some(timer) {
             self.account.positions_timer = None;
+            // A read still out may predate the update this one was asked for (TEAL-1296).
+            self.account.positions_again |= self.account.positions_pending;
             self.refresh_positions(cx);
         } else {
             return false;

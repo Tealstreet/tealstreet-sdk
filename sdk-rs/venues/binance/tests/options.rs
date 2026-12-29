@@ -1011,3 +1011,48 @@ fn an_order_on_an_uncarried_contract_leaves_the_carried_ones_covered() {
     assert!(covered(&mut h));
     assert!(h.engine.store().orders().is_empty(), "never claimed");
 }
+
+/// TEAL-1306: options cancel one order at a time; a refused one stops no other and each answers
+/// for itself, while a rate limit leaves the rest unsent.
+#[test]
+fn several_option_cancels_each_have_their_own_result() {
+    const FIRST: &str = "4611875134427365000";
+    const SECOND: &str = "4611875134427365001";
+    let row = ORDERS.trim_start_matches('[').trim_end_matches(']');
+    let rows = format!("[{row},{}]", row.replace(FIRST, SECOND));
+    let refused = (400, r#"{"code":-2010,"msg":"cancel rejected"}"#);
+    let limited = (429, r#"{"code":-1003,"msg":"Too many requests"}"#);
+    for (answer, sent, expected) in [
+        (refused, vec![FIRST, SECOND], ["notSent", "applied"]),
+        (limited, vec![FIRST], ["unknown", "notSent"]),
+    ] {
+        let mut h = started(true);
+        h.respond("/eapi/v1/openOrders", 200, &rows);
+        h.requests.clear();
+        h.event(Event::Command(Command::CancelOrders {
+            command: 80,
+            ids: vec![FIRST.into(), SECOND.into()],
+        }));
+        let mut went = Vec::new();
+        while let Some(at) = (h.requests.iter()).position(|r| r.url.contains("/eapi/v1/order?")) {
+            let request = h.requests.remove(at);
+            if request.url.contains(FIRST) {
+                h.reply(request.id, answer.0, "", answer.1);
+                went.push(FIRST);
+            } else {
+                let done = row
+                    .replace(FIRST, SECOND)
+                    .replace("PARTIALLY_FILLED", "CANCELED");
+                h.reply(request.id, 200, "", &done);
+                went.push(SECOND);
+            }
+        }
+        assert_eq!(went, sent);
+        let error = &h.failures.last().expect("a failure").1;
+        let rows = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
+        for (index, own) in expected.iter().enumerate() {
+            assert_eq!(rows[index]["index"], index);
+            assert_eq!(rows[index]["status"], *own, "{rows}");
+        }
+    }
+}

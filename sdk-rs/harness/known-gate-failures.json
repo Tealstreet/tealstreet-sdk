@@ -3703,7 +3703,7 @@
     },
     {
       "venue": "bitgetinverse",
-      "tapeSha256": "20bed551d2e369ef2b3e21c9b40f1e4add8c2a0a7c2bf5b36d2c3e04493fa28a",
+      "tapeSha256": "7a97dc30487def6c0f367ddf3560235a72b7b9b787f63c70f4915ded853aa24d",
       "tape": "sdk-rs/harness/tapes/bitgetinverse-private.jsonl",
       "diagnostics": [
         {
@@ -35808,7 +35808,7 @@
     },
     {
       "venue": "lighter",
-      "tapeSha256": "665dd97881a0109227397fff5a92e6a879ad62fc3196f91f6ee71b30bb277ee4",
+      "tapeSha256": "6c7bd4e32583926daabf4e796ecb9ce907768ae3d0446b2a9b9acc612658dfac",
       "tape": "sdk-rs/harness/tapes/lighter-testnet-private.jsonl",
       "diagnostics": [
         {
@@ -36667,7 +36667,7 @@
     },
     {
       "venue": "lighter",
-      "tapeSha256": "8859c723994614c56507de71258a424e3b0b0cf24ad6ac8529466550bff1807a",
+      "tapeSha256": "1f77bb07a863abb422075ddfb142e4eb6b53a0faa55c33dbf147bbf974c5741c",
       "tape": "sdk-rs/harness/tapes/lighter-private.jsonl",
       "diagnostics": [
         {
@@ -36700,7 +36700,7 @@
     },
     {
       "venue": "lighter-robinhood",
-      "tapeSha256": "6d58c24f0e76ea23bc3298b5ccb221c613710024896484703731133c76aa853e",
+      "tapeSha256": "49cf85fddb75fd2be3b90e91b5cd331cb4e6fd9ec48587482c341694979bc258",
       "tape": "sdk-rs/harness/tapes/lighter-robinhood-private.jsonl",
       "diagnostics": [
         {
@@ -36733,7 +36733,7 @@
     },
     {
       "venue": "lighter-robinhood",
-      "tapeSha256": "97fc3b5b9a0b4a5c216fc8058cd24846041e441e23c8030382363a69ceb0557d",
+      "tapeSha256": "b91896d0ed623ffab96974c1e5814a4c9b4320d2d0c4d1d173b12f9fd88f7c1a",
       "tape": "sdk-rs/harness/tapes/lighter-testnet-private.jsonl",
       "diagnostics": [
         {
@@ -47794,7 +47794,7 @@
     },
     {
       "venue": "paradex",
-      "tapeSha256": "4e5ed76534e50143e3279b6e2aa17eb457019188f0b4fd7f5f308bc8e4024125",
+      "tapeSha256": "1fe909038ebd1f53b516425279e200946c0f0b640a594e69d3268fa0c5bc5153",
       "tape": "sdk-rs/harness/tapes/paradex-private.jsonl",
       "diagnostics": [
         {
@@ -47857,7 +47857,7 @@
     },
     {
       "venue": "woo",
-      "tapeSha256": "8c7925df9c084d4f5f3859a774917491b8729f828ab8cb169a2efb927d06d6b2",
+      "tapeSha256": "1aeab98c6555f8d9889f03edb5c8d461255ed1f64f8129bc65d3a5ee692a46a5",
       "tape": "sdk-rs/harness/tapes/woo-private.jsonl",
       "diagnostics": [
         {
@@ -48351,14 +48351,20 @@
             "checkpoint 5 account.orders[4].takeProfitTrigger",
             "checkpoint 6 account.orders[2].stopLossTrigger",
             "checkpoint 6 account.orders[2].trigger",
+            "checkpoint 6 account.orders[3].stopLossTrigger",
+            "checkpoint 6 account.orders[3].trigger",
             "checkpoint 6 account.orders[5].stopLossTrigger",
             "checkpoint 6 account.orders[5].trigger",
             "checkpoint 7 account.orders[2].stopLossTrigger",
             "checkpoint 7 account.orders[2].trigger",
+            "checkpoint 7 account.orders[3].stopLossTrigger",
+            "checkpoint 7 account.orders[3].trigger",
             "checkpoint 7 account.orders[6].stopLossTrigger",
             "checkpoint 7 account.orders[6].trigger",
             "checkpoint 8 account.orders[2].stopLossTrigger",
             "checkpoint 8 account.orders[2].trigger",
+            "checkpoint 8 account.orders[3].stopLossTrigger",
+            "checkpoint 8 account.orders[3].trigger",
             "checkpoint 8 account.orders[6].stopLossTrigger",
             "checkpoint 8 account.orders[6].trigger",
             "checkpoint 9 account.orders[2].stopLossTrigger",

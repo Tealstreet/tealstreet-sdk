@@ -1,13 +1,24 @@
 import type { CrossTradeConfig, CrossTradeCopier } from '@tealstreet/safe-cex/src/crossTrade/types';
 
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 
 import {
   collectAccountsToBoot,
   dropChaseConfigs,
   getCrossTradeDaemonStats,
   isCrossTradeDaemonRunning,
+  runCrossTradeDaemon,
 } from './cross-trade-daemon';
+import { freshEnforcedRiskSnapshot } from './auto-stop/commands';
+
+vi.mock('./auto-stop/commands', () => ({ freshEnforcedRiskSnapshot: vi.fn() }));
+vi.mock('./config', async (original) => ({ ...(await original<object>()), listAccounts: () => [] }));
+vi.mock('./cross-trade-heartbeat', async (original) => ({
+  ...(await original<object>()),
+  writeHeartbeat: vi.fn(),
+  clearHeartbeat: vi.fn(),
+}));
+vi.mock('./audit-log', async (original) => ({ ...(await original<object>()), recordCrossTradeEvent: vi.fn() }));
 
 const makeCopier = (overrides: Partial<CrossTradeCopier> = {}): CrossTradeCopier => ({
   enabled: true,
@@ -108,5 +119,43 @@ describe('daemon status helpers (no daemon running)', () => {
 
   it('getCrossTradeDaemonStats reports empty', () => {
     expect(getCrossTradeDaemonStats()).toEqual({ running: false, configCount: 0 });
+  });
+});
+
+describe('the enforced risk line at start (TEAL-1249)', () => {
+  const NOTICE = 'Enforced risk mode is on, but copied trades are not limited by your max loss.';
+  afterEach(() => vi.restoreAllMocks());
+
+  /** Runs the engine until it is live, stops it, and returns what it printed. */
+  const startAndStop = async (): Promise<string[]> => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const run = runCrossTradeDaemon({ configs: [makeCfg()] });
+    await vi.waitFor(() => expect(isCrossTradeDaemonRunning()).toBe(true));
+    // the signal handlers are attached in the same turn the engine goes live
+    process.emit('SIGINT');
+    await run;
+    return log.mock.calls.map(([line]) => String(line));
+  };
+
+  it('prints once with the mode on', async () => {
+    vi.mocked(freshEnforcedRiskSnapshot).mockResolvedValue({ settings: { enabled: true } } as never);
+    const lines = await startAndStop();
+    expect(lines.filter((line) => line.includes(NOTICE))).toHaveLength(1);
+  });
+
+  it.each([
+    ['off', async () => ({ settings: { enabled: false } }) as never],
+    ['never read', async () => null],
+    [
+      'unreadable, and the engine still starts',
+      async () => {
+        throw new Error('engine unavailable');
+      },
+    ],
+  ])('prints nothing with the mode %s', async (_name, read) => {
+    vi.mocked(freshEnforcedRiskSnapshot).mockImplementation(read);
+    const lines = await startAndStop();
+    expect(lines.some((line) => line.includes(NOTICE))).toBe(false);
+    expect(lines.some((line) => line.includes('Cross-trade engine running'))).toBe(true);
   });
 });

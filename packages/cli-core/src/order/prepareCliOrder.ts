@@ -9,6 +9,7 @@ import { nativePositionSize, type NativeSizeInputs } from '@tealstreet/script-ap
 import { clampReduceOnlyOrder, prepareOrder } from '@tealstreet/script-api-core/src/order/prepareOrder';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
 import { gateCliOrder, releaseUnsentCliOrders } from './enforcedRisk/gate';
+import { requireCliMarket } from './requireCliMarket';
 
 /**
  * The CLI's door onto the shared order policy.
@@ -40,11 +41,7 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
   // Orders this one replaces, so they reserve no position size. `be` keeps them open until this one is listed.
   replacing: readonly Order[] = [],
 ): PlaceOrderOpts => {
-  const market = exchange.store?.markets?.find((m) => m.symbol === opts.symbol);
-  if (!market) throw new ScriptValidationError(`Market not found for ${opts.symbol}`);
-
-  // `ExchangeLike.name` is a plain string; every venue check downstream treats
-  // an unrecognised one as "not this venue" and fails closed.
+  const market = requireCliMarket(exchange, opts.symbol);
   const exchangeName = exchange.name as ExchangeName;
 
   // Tradfi preflight. `classifyMarket` reads from `Market.info` with no new
@@ -57,6 +54,32 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
   const tradfiMsg = tradfiPreflightMessage(opts.symbol, exchangeName, classifyMarket(exchangeName, market));
   if (tradfiMsg) throw new ScriptValidationError(tradfiMsg);
 
+  return prepareUnasked(exchange, opts, notice, replacing);
+};
+
+/**
+ * A spike rule's reduce-only order: the same policy without the TradFi preflight. Nobody is there to answer it, and a
+ * position must not stay open over a warning; the venue decides.
+ */
+export const prepareRuleClose = <
+  T extends { symbol: string; type: PlaceOrderOpts['type']; amount: number; reduceOnly: true },
+>(
+  exchange: ExchangeLike,
+  opts: T,
+  notice: (cut: string) => void,
+): PlaceOrderOpts => prepareUnasked(exchange, opts, notice, []);
+
+const prepareUnasked = <T extends { symbol: string; type: PlaceOrderOpts['type']; amount: number }>(
+  exchange: ExchangeLike,
+  opts: T,
+  notice: (cut: string) => void,
+  replacing: readonly Order[],
+): PlaceOrderOpts => {
+  const market = requireCliMarket(exchange, opts.symbol);
+
+  // `ExchangeLike.name` is a plain string; every venue check downstream treats
+  // an unrecognised one as "not this venue" and fails closed.
+  const exchangeName = exchange.name as ExchangeName;
   const rounded = prepareOrder(opts, { market, exchangeName });
 
   const clamped = clampReduceOnlyOrder(rounded, {
@@ -109,8 +132,7 @@ export const prepareCliOrders = <T extends { symbol: string; type: PlaceOrderOpt
  * caller to round a size with the placement rule by accident.
  */
 export const prepareCliAmendPrice = (exchange: ExchangeLike, symbol: string, price: number): number => {
-  const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
-  if (!market) throw new ScriptValidationError(`Market not found for ${symbol}`);
+  const market = requireCliMarket(exchange, symbol);
   const rounded = roundOrderPrice(price, market);
   // Rounding itself can produce zero, so a caller's pre-rounding `price > 0`
   // check does not cover this. `bump`/`move` validate the shifted price before
@@ -150,8 +172,7 @@ export const prepareCliAmendPrice = (exchange: ExchangeLike, symbol: string, pri
  * and stays: there IS a market there, and one-to-one is the rule.
  */
 export const nativeCloseSize = (exchange: ExchangeLike, position: NativeSizeInputs & { symbol: string }): number => {
-  const market = exchange.store?.markets?.find((m) => m.symbol === position.symbol);
-  if (!market) throw new ScriptValidationError(`Market not found for ${position.symbol}`);
+  const market = requireCliMarket(exchange, position.symbol);
   const amount = nativePositionSize(position, market);
   if (amount === null)
     throw new ScriptValidationError(

@@ -458,9 +458,15 @@ impl Harness {
             .count()
     }
 
-    /// A private open re-reads positions; startup answers it with what it answered before.
-    pub fn answer_open_position_read(&mut self) {
-        for fragment in ["ositionRisk", "symbolConfig"] {
+    /// A private open re-reads positions and orders; startup answers each with what it
+    /// answered before.
+    pub fn answer_open_reads(&mut self) {
+        for fragment in [
+            "ositionRisk",
+            "symbolConfig",
+            "/openOrders",
+            "/openAlgoOrders",
+        ] {
             let answer = self
                 .answered
                 .iter()
@@ -473,6 +479,25 @@ impl Harness {
                 self.respond(&path, 200, &body);
             }
         }
+    }
+
+    /// Makes the order list due as a trader's next order event does, with one that is no
+    /// order of the store's.
+    pub fn order_read_due(&mut self) {
+        let row = r#""i":99,"c":"poke","s":"POKE","S":"BUY","o":"POKE","x":"NEW","X":"NEW","p":"1","q":"1","l":"0","z":"0","L":"0""#;
+        if self.socket("ws-api/v3").is_some() {
+            let event =
+                format!(r#"{{"subscriptionId":0,"event":{{"e":"executionReport",{row}}}}}"#);
+            self.message("ws-api/v3", &event);
+        } else {
+            let mut paths = ["/private/ws", "/pm/ws", "/ws/"].into_iter();
+            let path = paths.find(|path| self.socket(path).is_some()).unwrap();
+            self.message(
+                path,
+                &format!(r#"{{"e":"ORDER_TRADE_UPDATE","o":{{{row}}}}}"#),
+            );
+        }
+        self.advance(10_000.0);
     }
 
     pub fn message(&mut self, path: &str, text: &str) {
@@ -533,6 +558,27 @@ impl Harness {
         self.now = until;
     }
 
+    /// Answers the status read of an order a cancel found gone (TEAL-1262). `path` and
+    /// `named` pick the read; `ids` is the row's `(orderId, clientOrderId)`.
+    #[allow(dead_code)]
+    pub fn answer_gone(
+        &mut self,
+        path: &str,
+        named: &str,
+        symbol: &str,
+        ids: (&str, &str),
+        status: &str,
+    ) {
+        let read = self.take(path);
+        assert_eq!(read.method, safe_cex_engine::Method::Get, "{}", read.url);
+        assert!(read.url.contains(named), "{}", read.url);
+        let filled = if status == "FILLED" { "7" } else { "0" };
+        let (native, client) = ids;
+        let row = format!(
+            r#"{{"symbol":"{symbol}","orderId":{native},"clientOrderId":"{client}","origQty":"7","executedQty":"{filled}","status":"{status}","side":"BUY","positionSide":"BOTH","time":1}}"#
+        );
+        self.reply(read.id, 200, "", &row);
+    }
     pub fn result(&self, command: u32) -> Option<&Result<String, String>> {
         self.done
             .iter()

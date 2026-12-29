@@ -126,6 +126,10 @@ fn a_dropped_row_the_venue_no_longer_has_ends_its_copy() {
         r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled. asset=0"}]}}}"#,
     );
     let actions = fire_timers(&mut e);
+    assert!(!done(&actions, 7), "held for the final status: {actions:?}");
+    let read = cancel_after_fill::status_read(&actions).expect("its final status");
+    support::answer_final(&mut e, &read, "canceled", 1., 1.);
+    let actions = fire_timers(&mut e);
     assert!(done(&actions, 7), "{actions:?}");
     assert!(e.store().lost_order("9").is_none());
     assert!(e.store().order("9").is_none());
@@ -266,6 +270,24 @@ fn a_page_engine_without_its_sources_orders_says_they_are_still_loading() {
     assert_eq!(error.outcome, Some(Outcome::NotSent));
     assert!(error.message.contains("still loading"), "{}", error.message);
     cancel(&mut e, 10, "9");
+    // An unloaded list cannot say whether the order carries a stop, so it is read first (TEAL-1267).
+    for (name, body) in [
+        ("userRole", r#"{"role":"user"}"#),
+        ("frontendOpenOrders", "[]"),
+    ] {
+        let actions = fire_timers(&mut e);
+        assert_eq!(writes(&actions), 0, "{actions:?}");
+        let read = actions.iter().find_map(|a| match a {
+            Action::Http(r) if kind(r) == name => Some(r.clone()),
+            _ => None,
+        });
+        reply(
+            &mut e,
+            &read.unwrap_or_else(|| panic!("{name}: {actions:?}")),
+            200,
+            body,
+        );
+    }
     write(&mut e);
 }
 

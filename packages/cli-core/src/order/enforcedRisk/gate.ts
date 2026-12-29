@@ -21,12 +21,13 @@ import { OrderSide, OrderStopTriggerType, OrderType } from '@tealstreet/safe-cex
 import { getExchangeMetadata, resolveEnforcedRiskStopTrigger } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
-import { cliTradeSpec, runningCliChases, runningCliTwaps } from './book';
+import { cliSmallestOrder, cliTradeSpec, runningCliChases, runningCliTwaps } from './book';
 import { cliEnforcedRiskHost } from './host';
 import {
   answerCliSend,
   hasFreshPositionsRead,
   heldCliLedger,
+  heldCliSends,
   noteCliFill,
   noteCliPositions,
   noteCliSendReserved,
@@ -92,8 +93,8 @@ const decide = <T>(run: () => T, opening: boolean, algo?: 'chase' | 'TWAP'): T |
   try {
     return run();
   } catch (error) {
-    if (!isPolicyFailure(error)) throw error;
     if (!opening) return undefined;
+    if (!isPolicyFailure(error)) throw error;
     return refuse(unavailable(error.message, algo));
   }
 };
@@ -131,6 +132,25 @@ const gateFor = (exchange: ExchangeLike, opening: boolean, algo?: 'chase' | 'TWA
   return { host, account: host.accountOf(exchange) || undefined, read };
 };
 
+/**
+ * The order's market. Missing, nothing can be checked: with the mode on an opening refuses (fail closed) rather than
+ * pass as ungoverned. Undefined: not governed here (a close, no host, or the mode off).
+ */
+const gatedMarket = (
+  exchange: ExchangeLike,
+  symbol: string,
+  opening: boolean,
+  algo?: 'chase' | 'TWAP',
+): Market | undefined => {
+  const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
+  if (market || !opening) return market;
+  const gate = gateFor(exchange, true, algo);
+  if (!gate) return undefined;
+  refuseUpdating(gate, algo);
+  if (!gate.read.settings.enabled) return undefined;
+  return refuse(unavailable(`the market for ${symbol} has not loaded; try again in a moment`, algo));
+};
+
 let sendSeq = 0;
 
 /** Feed the evidence the store already holds to the account's ledger before a gate reads it. */
@@ -156,9 +176,16 @@ const baseOf = (exchange: ExchangeLike, market: Market, gate: Gate): CliGateBase
     chases: runningCliChases(exchange, market.symbol),
     twaps: runningCliTwaps(exchange, market.symbol),
     ledger: account ? heldCliLedger(account) : null,
+    held: account ? heldCliSends(account) : [],
     sentBrackets: account ? sentBracketsOf(account, market.symbol) : {},
     at: Date.now(),
   };
+};
+
+/** As `baseOf`, for deciding a size: asks the engine for its smallest order, which no fill listener may do. */
+const decisionBaseOf = (exchange: ExchangeLike, market: Market, gate: Gate): CliGateBase => {
+  const base = baseOf(exchange, market, gate);
+  return { ...base, trade: { ...base.trade, minimumAmount: cliSmallestOrder(exchange, market.symbol) } };
 };
 
 const admitInputOf = (
@@ -171,7 +198,7 @@ const admitInputOf = (
 ): CliAdmitInput => {
   feedEvidence(exchange, market, gate.account);
   return {
-    ...baseOf(exchange, market, gate),
+    ...decisionBaseOf(exchange, market, gate),
     sendId,
     order: {
       symbol: order.symbol,
@@ -282,6 +309,27 @@ interface Deferred {
 
 const sideOf = (side: OrderSide): 'long' | 'short' => (side === OrderSide.Buy ? 'long' : 'short');
 
+/**
+ * The source of Auto SL's own stop on an entry, as web's `withAutoBracketTrigger` (TEAL-755): mark where the venue offers
+ * it. The trader's own stop and planned stop keep theirs (TEAL-1163). KuCoin stays on last (the crate's
+ * `MARK_UNMAINTAINABLE`) and takes one source for both legs, so the stop follows the trader's take profit there.
+ */
+const autoStopTriggers = (
+  exchange: ExchangeLike,
+  order: PlaceOrderOpts,
+): Pick<PlaceOrderOpts, 'slTriggerType' | 'tpTriggerType'> => {
+  if (exchange.name === 'kucoin') {
+    if (order.takeProfit === undefined) return { slTriggerType: OrderStopTriggerType.LastPrice };
+    const source = order.tpTriggerType ?? OrderStopTriggerType.LastPrice;
+    return { slTriggerType: source, tpTriggerType: source };
+  }
+  const { bitgetAccountMode } = exchange;
+  const slTriggerType = resolveEnforcedRiskStopTrigger(
+    getExchangeMetadata(exchange.name as ExchangeName, { bitgetAccountMode, symbol: order.symbol }),
+  );
+  return slTriggerType ? { slTriggerType } : {};
+};
+
 /** Apply the crate's answer for `order`: the same for a synchronous admission and an Auto SL one at send time. */
 const applyAdmission = (
   gate: Gate,
@@ -297,8 +345,8 @@ const applyAdmission = (
     return refuse(outcome.message);
   }
   const stopLoss = outcome.stopLoss ?? order.stopLoss;
-  // Native Bitget refuses an Index trigger on every product and account mode. Refuse an Index stop here, before
-  // Mark replaces it; an Index take-profit is passed through for the native refusal.
+  // Native Bitget refuses an Index trigger on every product and account mode. Refuse an Index stop here, before it is
+  // reserved or Auto SL's source replaces it; an Index take-profit is passed through for the native refusal.
   if (
     BITGET_VENUES.includes(exchange.name) &&
     stopLoss !== undefined &&
@@ -315,33 +363,19 @@ const applyAdmission = (
   storeSentBrackets(account, order.symbol, outcome.sentBrackets);
   if (outcome.reserved) noteCliSendReserved(account, exchange, sendId, order.symbol);
 
-  // Only an opening carries the enforced-risk stop; a reducing part keeps the caller's sources. KuCoin
-  // encodes one source for both attached legs, so a bracket with a TP keeps the caller's pair as sent.
-  const opening = !outcome.reduceOnly;
-  const kucoinBracket = exchange.name === 'kucoin' && order.takeProfit !== undefined;
-  const slTriggerType =
-    stopLoss === undefined
-      ? undefined
-      : opening && !kucoinBracket
-        ? (resolveEnforcedRiskStopTrigger(
-            getExchangeMetadata(exchange.name as ExchangeName, { bitgetAccountMode: exchange.bitgetAccountMode }),
-            order.slTriggerType,
-          ) ?? order.slTriggerType)
-        : order.slTriggerType;
-
-  // KuCoin sends the TP's source when one is set, so a stop without a TP drops a stray TP source.
-  const strayKucoinTpSource =
-    opening && exchange.name === 'kucoin' && stopLoss !== undefined && order.takeProfit === undefined;
-  const { tpTriggerType: _strayTpSource, ...unbracketed } = order;
   const leg = outcome.autoStopLeg;
+  // KuCoin sends the TP's source when one is set, so an opening's stop without a TP drops a stray TP source.
+  const strayKucoinTpSource =
+    !outcome.reduceOnly && exchange.name === 'kucoin' && stopLoss !== undefined && order.takeProfit === undefined;
+  const { tpTriggerType: _strayTpSource, ...unbracketed } = order;
   const sent: PlaceOrderOpts = {
     ...(strayKucoinTpSource ? unbracketed : order),
     amount: outcome.amount,
     ...(outcome.reduceOnly ? { reduceOnly: true } : {}),
-    ...(stopLoss !== undefined ? { stopLoss, slTriggerType } : {}),
+    ...(stopLoss !== undefined ? { stopLoss } : {}),
     // Auto SL's stop covers its own entry: a caller's position scope would make it the position's Full stop on fill
     // (Bybit), replacing the trader's, which the crate priced beside it
-    ...(leg ? { attachedStopScope: 'order' as const } : {}),
+    ...(leg ? { ...autoStopTriggers(exchange, order), attachedStopScope: 'order' as const } : {}),
   };
   // past every refusal: the order goes, so say what it was sized down to
   if (outcome.sizing) gate.host.report(outcome.sizing.reason);
@@ -450,6 +484,21 @@ const traderFullStopOf = (exchange: ExchangeLike, order: PlaceOrderOpts): Trader
     : undefined;
 };
 
+const admittedAtSend = new WeakMap<PlaceOrderOpts, PlaceOrderOpts>();
+
+/** What went to the venue for an order `prepareCliOrder` returned: Auto SL may size it and attach a stop at the send. */
+export const cliOrderAsSent = (prepared: PlaceOrderOpts): PlaceOrderOpts => admittedAtSend.get(prepared) ?? prepared;
+
+const sendChecks = new WeakMap<PlaceOrderOpts, (sent: PlaceOrderOpts) => void>();
+
+/**
+ * Asks `check` of an order `prepareCliOrder` returned as it goes out: Auto SL's admission may take seconds, in which the
+ * price moves. A throw refuses the order and gives its reservation back.
+ */
+export const checkCliOrderAtSend = (prepared: PlaceOrderOpts, check: (sent: PlaceOrderOpts) => void): void => {
+  sendChecks.set(prepared, check);
+};
+
 /** A deferred send admitted now: the order to send and the reservation to settle (none when ungoverned). */
 const resolvePending = async (
   exchange: ExchangeLike,
@@ -458,6 +507,13 @@ const resolvePending = async (
 ): Promise<{ order: PlaceOrderOpts; pending: PendingSend | undefined }> => {
   if (!pending?.deferred) return { order, pending };
   const held = await admitAtSend(exchange, pending.deferred);
+  try {
+    sendChecks.get(order)?.(held?.sent ?? order);
+  } catch (error) {
+    if (held) settle(pendingOf(exchange, held), { error: { outcome: 'notSent' } }, false);
+    throw error;
+  }
+  if (held) admittedAtSend.set(order, held.sent);
   return held ? { order: held.sent, pending: pendingOf(exchange, held) } : { order, pending: undefined };
 };
 
@@ -511,7 +567,7 @@ export const admitCliOpeningOrders = (
   };
   try {
     for (const order of orders) {
-      const market = exchange.store?.markets?.find((m) => m.symbol === order.symbol);
+      const market = gatedMarket(exchange, order.symbol, !(order.reduceOnly || order.close));
       admitted.push(market ? admitGated(exchange, market, order) : undefined);
     }
   } catch (error) {
@@ -668,7 +724,7 @@ const settleBatchFailure = (pending: PendingSend, error: unknown, outcome: Batch
 };
 
 /** web `mayHaveTakenEffect`: anything but a definitive refusal that placed nothing may be on the venue. */
-const mayHaveTakenEffect = (error: unknown): boolean => {
+export const mayHaveTakenEffect = (error: unknown): boolean => {
   const partial = (error as { partialOrderIds?: unknown; partialOrderCount?: unknown } | null) ?? {};
   if (
     (Array.isArray(partial.partialOrderIds) && partial.partialOrderIds.length > 0) ||
@@ -713,16 +769,25 @@ const settle = (
 ) => {
   const { account } = pending;
   if (!account) return;
-  noteOwnEntry(pending, result, ownIds, placed);
-  for (const sendId of pending.sendIds) {
-    if (result.error !== undefined) {
-      // a refusal that placed part of the order still holds what it placed
-      if (!mayHaveTakenEffect(result.error)) releaseCliSend(account, sendId);
-      else unansweredCliSend(account, sendId, placed);
-    } else if (ownIds && ownIds.length > 0) answerCliSend(account, sendId, ownIds);
-    // a batch answer that cannot be mapped to its orders: each waits for a venue read
-    else unansweredCliSend(account, sendId);
-  }
+  // the order is out: a record that fails is told, and never becomes the order's own failure
+  const record = (step: () => void) => {
+    try {
+      step();
+    } catch (error) {
+      cliEnforcedRiskHost()?.report(`Enforced risk mode could not record an order's answer: ${messageOf(error)}`);
+    }
+  };
+  record(() => noteOwnEntry(pending, result, ownIds, placed));
+  for (const sendId of pending.sendIds)
+    record(() => {
+      if (result.error !== undefined) {
+        // a refusal that placed part of the order still holds what it placed
+        if (!mayHaveTakenEffect(result.error)) releaseCliSend(account, sendId);
+        else unansweredCliSend(account, sendId, placed);
+      } else if (ownIds && ownIds.length > 0) answerCliSend(account, sendId, ownIds);
+      // a batch answer that cannot be mapped to its orders: each waits for a venue read
+      else unansweredCliSend(account, sendId);
+    });
 };
 
 const installed = new WeakSet<object>();
@@ -925,7 +990,7 @@ export const noteCliEnforcedRiskFill = (exchange: ExchangeLike, fill: OrderFillE
  * the command returns, holds the reservation the crate took until the manager shows it.
  */
 export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInput): number => {
-  const market = exchange.store?.markets?.find((m) => m.symbol === input.symbol);
+  const market = gatedMarket(exchange, input.symbol, !input.reduceOnly, input.kind);
   if (!market) return input.nativeSize;
   const gate = gateFor(exchange, !input.reduceOnly, input.kind);
   if (!gate) return input.nativeSize;
@@ -939,7 +1004,7 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
   const outcome = decide(
     (): CliAlgoStartOutcome => {
       feedEvidence(exchange, market, gate.account);
-      const gated = { ...baseOf(exchange, market, gate), input, sendId };
+      const gated = { ...decisionBaseOf(exchange, market, gate), input, sendId };
       return viaAutoStop ? autoStop!.algoStart!(exchange, gate.account!, gated) : cliAlgoStart(gated);
     },
     !input.reduceOnly,

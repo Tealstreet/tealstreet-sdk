@@ -84,8 +84,6 @@ const SOCKET: Config = Config {
 /// A book that skipped an update is unsubscribed, then subscribed again for a
 /// fresh snapshot this long after.
 const RESUBSCRIBE_DELAY_MS: f64 = 100.0;
-/// A public feed carrying tickers or books with no data this long has lost its subscriptions.
-const PUBLIC_SILENCE_MS: f64 = 60_000.0;
 /// Bybit closes a public socket that subscribes too fast: ten topics per
 /// message, one message per pace interval.
 const TOPICS_PER_SUBSCRIBE: usize = 10;
@@ -467,7 +465,8 @@ pub struct BybitLinear {
     wallet_values: Option<HashMap<String, f64>>,
     orders_loaded: HashSet<Category>,
     positions_loaded: HashSet<Category>,
-    positions_clean: HashSet<Category>,
+    /// Each category whose last list was whole, with the symbols it could not show.
+    positions_clean: HashMap<Category, Vec<String>>,
     variant: Variant,
     paths: Paths,
     config_error: Option<String>,
@@ -746,7 +745,7 @@ impl BybitLinear {
             wallet_values: None,
             orders_loaded: HashSet::new(),
             positions_loaded: HashSet::new(),
-            positions_clean: HashSet::new(),
+            positions_clean: HashMap::new(),
             variant: options.variant,
             paths,
             config_error,
@@ -1473,7 +1472,7 @@ impl BybitLinear {
                     close_floors: &[],
                     // Tickers and books stream all session; a socket with only those gone quiet is dead.
                     data_silence: matches!(channel, Channel::Public).then_some(DataSilence {
-                        after_ms: PUBLIC_SILENCE_MS,
+                        after_ms: DataSilence::AFTER_MS,
                         streams: &["tickers.", "orderbook."],
                     }),
                 });
@@ -3519,6 +3518,15 @@ impl Venue for BybitLinear {
             ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
         }
     }
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        self.shared_cancel(order)
+    }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true
@@ -3645,6 +3653,34 @@ impl Venue for BybitLinear {
 
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_ordinary(cx);
+    }
+
+    /// By order id Bybit answers any status, up to the last 500 closed orders
+    /// (docs/v5/order/open-order).
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        // An unnamed symbol maps to linear, which an inverse-only account does not hold.
+        let category = self.category_for(&read.symbol);
+        if read.symbol.is_empty() || !self.category_enabled(category) {
+            cx.gone_order_read(read.token, None);
+            return;
+        }
+        self.select_category(category);
+        let query = sign::Query::new()
+            .str("category", self.paths.category)
+            .str("symbol", &read.symbol)
+            .str("orderId", trading::native_id(&read.id));
+        self.send_read(
+            cx,
+            Rest::get("/v5/order/realtime", query).signed(),
+            Then::Account(account::Request::GoneOrder {
+                token: read.token,
+                id: read.id,
+            }),
+        );
     }
 
     fn refreshes_orders(&self) -> bool {
@@ -4255,6 +4291,7 @@ impl Venue for BybitLinear {
 
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
         if self.on_unlisted_timer(cx, timer)
+            || self.on_close_timer(cx, timer)
             || self.on_option_timer(cx, timer)
             || self.on_ticker_interest_timer(cx, timer)
         {

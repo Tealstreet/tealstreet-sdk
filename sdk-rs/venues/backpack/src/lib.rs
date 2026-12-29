@@ -282,7 +282,11 @@ impl Backpack {
             self.on_request_failed(
                 cx,
                 pending,
-                &format!("Backpack HTTP {}: {}", response.status, response.body),
+                &format!(
+                    "Backpack HTTP {}: {}",
+                    response.status,
+                    trading::refusal_text(response.body)
+                ),
             );
             return;
         }
@@ -1102,7 +1106,11 @@ impl Venue for Backpack {
                         symbol,
                         generation,
                     },
-                    &format!("Backpack HTTP {}: {}", response.status, response.body),
+                    &format!(
+                        "Backpack HTTP {}: {}",
+                        response.status,
+                        trading::refusal_text(response.body)
+                    ),
                 );
                 return;
             }
@@ -1156,7 +1164,11 @@ impl Venue for Backpack {
             self.on_request_failed(
                 cx,
                 pending,
-                &format!("Backpack HTTP {}: {}", response.status, response.body),
+                &format!(
+                    "Backpack HTTP {}: {}",
+                    response.status,
+                    trading::refusal_text(response.body)
+                ),
             );
             return;
         }

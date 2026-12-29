@@ -20,6 +20,8 @@ workspace = true
 options = ["safe-cex-algos/product-semantics", "safe-cex-chaser/options"]
 # See safe-cex-algos's `ticker-interest`.
 ticker-interest = ["safe-cex-algos/ticker-interest"]
+# See safe-cex-algos's `late-decisions`.
+late-decisions = ["safe-cex-algos/late-decisions", "safe-cex-chaser/late-decisions"]
 
 [dev-dependencies]
 # Native tests run on the tokio executor.

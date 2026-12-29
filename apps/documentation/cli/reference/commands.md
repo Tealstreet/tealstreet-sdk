@@ -92,6 +92,16 @@ where they are parsed. Conflicting side selectors such as
 conflicting modifiers and numeric operands with trailing text are refused. `po` requires `at PRICE` or `best`; it cannot be
 applied to a market order.
 
+On OKX an attached stop or target on the wrong side of the price is refused and
+nothing is sent, as long as the CLI has a price from the last five seconds to
+check it against. Without one, the entry can go in and OKX then refuses its stop
+or target. When an entry goes in but its stop or target is refused, on any exchange
+that places them separately, the error says what is open without a stop and
+names the order ID. Do not send the order again. If the position is open, add the
+stop with `stop PRICE`. If the entry is still waiting to fill, `stop` has no
+position to protect: cancel it with `cancel ORDER_ID` and place it again with a
+valid stop.
+
 Use `stop PRICE` for an attached stop loss and `tp PRICE` for an attached
 take-profit on `buy`/`sell` (market, limit, or `best`). Relative prices use the
 current ticker, just like `at`. `sl=PRICE` and `tp=PRICE` are not supported:
@@ -136,9 +146,12 @@ command says so: on a long, `stop 1%` prints `Placing a take profit order, not a
 | `stop at 18500`                  | Same, with the optional `at`                 |
 | `stop $entry -1%`                | 1% below entry                               |
 | `stop buy at +100`               | Explicit side (when hedge-mode is ambiguous) |
-| `stop $500 at 1%`                | Partial-size stop                            |
+| `stop $500 at 18500`             | Partial-size stop                            |
 | `stop at 3000 ETHUSDT`           | Symbol override                              |
 | `stop at 18400 trigger 18500`    | **Limit** stop — trigger ≠ limit price       |
+
+On a spot market a `stop sell` needs a size (`stop sell $500 at 18500`), because
+there is no position for it to cover. Without one it is refused.
 
 Bare negative offsets such as `stop -1%` are
 [refused for now](./sizing-and-prices.md#negative-offsets).
@@ -146,6 +159,11 @@ Bare negative offsets such as `stop -1%` are
 A limit stop with no size covers the position's size when you place it and does
 not grow with the position. OKX, Phemex and Bitget hold limit stops; on other
 exchanges the command is refused and nothing is placed.
+
+On a spot market `stop buy` closes nothing, so it is an ordinary buy that waits
+for its trigger, not a reduce-only one: it needs a size (`stop buy $500 at 1%`)
+and follows the same [fatfinger](./safety.md#fatfinger) and
+[budget](./safety.md#budget) limits as `buy`. Without a size it is refused. `stop sell` works as it does elsewhere.
 
 Source: `StopCommand.ts`.
 
@@ -281,11 +299,10 @@ Source: `TrailCommand.ts`.
 | `close 50%` / `close $100` | Partial close of focused             |
 | `close longs 50%`          | Partial close of every long globally |
 
-In the CLI on your own computer, a full close (`close 100%` included) reports
-success only once the exchange shows the position is gone. If part of it is still
-open, or that isn't confirmed yet, the command fails and says so. When your
-resting close orders reduce the size of a close, the command prints the reduced
-size.
+A full close (`close 100%` included) reports success only once the exchange
+shows the position is gone. If part of it is still open, or that isn't confirmed
+yet, the command fails and says so. When your resting close orders reduce the
+size of a close, the command prints the reduced size.
 
 **When nothing is open, `close` says so and exits 0**: "No open position on X", or
 "No open positions" for the global variants. With several symbols, it closes the ones
@@ -293,16 +310,17 @@ that are open and names the rest.
 
 **If a position might be missing from the list, `close` checks before it calls anything
 closed.** That is when the one you name isn't listed, when only one side is listed in hedge
-mode, and always for the global variants. It closes what is listed first (a partial close checks
-first), asks the exchange again where it can, and closes what that shows too. If the list
+mode, always for the global variants, and whenever the list is out of date after a dropped
+connection. It closes what is listed first (a partial close checks
+first, and isn't sent if your position can't be read while the list is out of date), asks the exchange again where it can, and closes what that shows too. If the list
 can't be confirmed, `close` says a position may still be open and exits 1, even when it closed
-others. On Derive the list never counts as complete, so every full close there, and any close with
-nothing listed, ends this way.
+others.
+
+On exchanges with no reduce-only close, such as Coinbase US futures, every `close` and `nuke`
+checks the position first while the list is out of date. If it can't be read, or is now on the
+other side, `close` isn't sent and says why.
 
 Plain `close` closes both legs in hedge mode.
-
-In the web terminal, `close` reports success when the exchange accepts the order.
-Check your positions to see that it filled.
 
 Global variants (`longs`, `shorts`, `all`, `allpos`) honor the
 [whitelist](./safety.md#whitelist). Source: `CloseCommand.ts`.
@@ -845,6 +863,10 @@ Stops monitors, listener, exchanges, then `process.exit(0)`.
 | `account enable --all`           | Start streaming for every account  |
 | `account disable acc1` / `--all` | Stop streaming                     |
 
+Switching to an account that is still connecting, for example right after the
+CLI starts, waits for that connection instead of opening a second one.
+If the connection fails, `account` fails too and a chain stops there.
+
 Disabling a Phemex account stops its scheduled TWAPs and blocks new orders
 while the CLI finishes chaser cleanup. Check any orders named in a warning.
 
@@ -967,12 +989,68 @@ the interactive CLI can maintain stops while the app is closed.
 | Command         | Does                                                                                                                                                           |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `autosl`        | Same as `autosl status`                                                                                                                                        |
-| `autosl status` | The setting, then per enabled account whether this CLI maintains it, another device does, or it is waiting for the lease, and the last stop it placed or moved |
+| `autosl status` | The setting, then per enabled account whether this CLI maintains it, another device does, or it is waiting for the lease, the last stop it placed or moved, and each position Auto SL [is waiting on](./safety.md#auto-sl), for what and since when |
 | `autosl off`    | Turn it off for every device. Stops already placed stay where they are                                                                                         |
 
 Type `autosl off` at the CLI prompt or run `tealstreet autosl off` in your
 shell. If your settings changed on another device since the CLI last read
 them, check `risk status` and try again.
+
+### `spike` {#spike}
+
+[Spike rules](./safety.md#spike-rules) place orders on their own when a price
+moves by a set amount within a set time. They are the same rules as in the web
+app and sync across your devices.
+
+| Command                | Does                                                                                                      |
+| ---------------------- | --------------------------------------------------------------------------------------------------------- |
+| `spike` / `spike list` | Your rules and their state, the last firings and which app fired them, and which accounts this CLI runs   |
+| `spike add …`          | Save a new rule. It starts turned off                                                                     |
+| `spike edit <rule> …`  | Change a rule: type only the parts that change. The rule is turned off                                    |
+| `spike arm <rule>`     | Turn a rule on                                                                                            |
+| `spike disarm <rule>`  | Turn a rule off. What it already started is stopped, and its open limits are cancelled                    |
+| `spike remove <rule>`  | Delete a rule                                                                                             |
+| `spike help`           | Show how to write a rule                                                                                  |
+
+`<rule>` is the rule's name, or the start of its id as `spike list` shows it.
+
+```
+spike add <symbol> move <300|1.5%> in <30s|5m> [up|down] [once|every <5m>]
+          [name <word>] [account <name>] do <action> [then <action>]
+```
+
+| Part             | Meaning                                                                                                   |
+| ---------------- | --------------------------------------------------------------------------------------------------------- |
+| `move 300`       | The price moves by 300 in the quote currency. `move 1.5%` is a percentage                                 |
+| `in 30s`         | Within this time, from `10s` to `15m`                                                                     |
+| `up` / `down`    | Only a rise or only a fall. Without it, both count (`either`)                                             |
+| `once`           | Fires once, then waits until you turn it on again (the default)                                           |
+| `every 5m`       | Fires again after at least this long, `1m` or more. `repeat` means `every 5m`                             |
+| `account <name>` | The account to trade on. Without it, the current one                                                      |
+| `do <action>`    | Up to five actions, separated by `then`. Each waits for the one before it                                 |
+
+| Action                                       | Does                                                                              |
+| -------------------------------------------- | --------------------------------------------------------------------------------- |
+| `close 50% [long\|short]`                    | Close part of the position                                                        |
+| `reduce buy\|sell <size>`                    | A reduce-only order of this size                                                  |
+| `open buy\|sell <size>`                      | Open or add to a position. [Auto SL](#autosl) must be on, so it carries a stop    |
+
+Sizes are in coins. Each action is sent as a market order; add `limit` for a
+limit at the trigger price (`limit 30s` cancels what is left after 30 seconds),
+or `chase` to chase the price, which cannot open a position. An exchange that
+cannot confirm order fills allows one action per rule. A rule saved earlier with
+more does not run there, and `spike list` says so: keep one action, or make a
+separate rule for each.
+
+```bash
+spike add BTC move 1% in 30s down name dip do close 50%
+spike add ETH move 40 in 1m up every 10m do open buy 0.1 then close 100% short
+spike arm dip
+```
+
+In your shell, `tealstreet spike add`, `edit` and `arm` connect to the account
+first; add `-a <account>` for one that is not your default. Rules cannot be
+changed from a webhook or from the web app's command bar.
 
 ---
 
@@ -1059,7 +1137,7 @@ seeded `tsconfig.json` + `types.d.ts`. Full layout in
 
 | Form                                         | Result                                                                                                                                                                                                                                                 |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `script:<name>` &nbsp; (e.g. `script:hello`) | Run the loaded script. The `script:` prefix is required — bare `<name>` is never resolved to a script. Args after the name are parsed and handed to the script as `args`. Composes with `retry N`, `@<x> = `, `set ec`, chain operators, and webhooks. |
+| `script:<name>` &nbsp; (e.g. `script:hello`) | Run the loaded script. The `script:` prefix is required — bare `<name>` is never resolved to a script. Args after the name are parsed and handed to the script as `args`. Composes with [`retry N`](./workflow.md#retry) (idempotent scripts only, and only when nothing was sent), `@<x> = `, `set ec`, chain operators, and webhooks. |
 | `script reload` &nbsp; (or `scripts reload`) | Re-scan `~/.tealstreet/scripts/` and rebuild the in-memory registry. Edits to script files don't auto-reload — run this after saving.                                                                                                                  |
 
 **Grammar:** `script:<name>` with no space after the colon. `script: foo` is a parse error. `script:` with no name is a parse error. Invoking a name the loader didn't find errors loudly — it does NOT fall through to the regular command dispatcher.
@@ -1104,11 +1182,15 @@ REPL. With a subcommand, it runs one-shot.
 | `logs`                                                                                | `log`                 | `-c` / `--clear`, `-n <N>` lines                                                     |
 | `commands`                                                                            | —                     | Every shell and trading command; `--json` for the full machine-readable catalog      |
 | `autosl [status\|off]`                                                            | —                     | Show [Auto SL](#autosl), or turn it off for every device                       |
+| `spike [command…]`                                                                    | —                     | Show and change your [spike rules](#spike). Accepts `-a` / `--json`                  |
 | `risk [status]`                                                                       | —                     | Show the [enforced risk](#risk) settings the CLI applies                             |
 
 > **`tealstreet autosl status` only reads the setting.** Auto SL is
 > maintained by the interactive CLI (and your other devices), never by a
 > shell command, so it reports no lease standing.
+
+> **`tealstreet spike` never runs a rule.** Rules run while the interactive
+> CLI or the web app is open.
 
 > **`tealstreet tasks` is different from REPL `tasks`.** Top-level reads
 > persisted task records from `~/.tealstreet/tasks.json`. REPL `tasks` lists

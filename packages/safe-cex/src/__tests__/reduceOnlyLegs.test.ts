@@ -3,7 +3,7 @@ import type { PlaceOrderOpts } from '../types';
 import { describe, expect, it, vi } from 'vitest';
 
 import { FrameStore } from '../store/frameStore';
-import { OrderSide, OrderType } from '../types';
+import { OrderSide, OrderTimeInForce, OrderType } from '../types';
 import { ApexOmniExchange } from './reference/apexomni/apexomni.exchange';
 import { AsterDEXExchange } from './reference/asterdex/asterdex.exchange';
 import { BackpackExchange } from './reference/backpack/backpack.exchange';
@@ -42,6 +42,7 @@ import {
   reduceOnlyWithAttachedLegs,
   refusesReduceOnlyLegs,
   replacing,
+  spotLimitLegsRefusal,
 } from './reference/stopEntryLegs';
 import { TxFlowExchange } from './reference/txflow/txflow.exchange';
 import { WeexExchange } from './reference/weex/weex.exchange';
@@ -153,6 +154,29 @@ describe('every reference venue refuses a reduce-only order with legs before any
         const bracket = { ...plain, side: OrderSide.Sell, ...shape } as PlaceOrderOpts;
         await expect(exchange.placeOrder(bracket)).rejects.toThrow(REDUCE_ONLY_LEGS_REFUSAL);
         await expect(exchange.placeOrders([plain, bracket])).rejects.toThrow(REDUCE_ONLY_LEGS_REFUSAL);
+        expect(request).not.toHaveBeenCalled();
+      }
+    });
+  }
+});
+
+// TEAL-1285: on Spot the legs are orders of their own, so they could fill although the entry never did.
+describe('a Spot limit order refuses a stop-loss or take-profit before anything is sent', () => {
+  const options = { key: 'test-key', secret: 'test-secret', tuning: { consoleLogging: false } };
+  for (const [venue, make] of [
+    ['Binance', () => new BinanceSpotExchange('binancespot' as any, options as any, new FrameStore() as any)],
+    ['Kraken', () => new KrakenSpotExchange('krakenspot' as any, options as any, new FrameStore() as any)],
+  ] as const) {
+    it.each([undefined, ...Object.values(OrderTimeInForce)])(`${venue} (%s)`, async (timeInForce) => {
+      const plain = { symbol: 'BTCUSDT', type: OrderType.Limit, side: OrderSide.Sell, amount: 1, price: 110 };
+      for (const legs of [{ stopLoss: 120 }, { takeProfit: 80 }, { stopLoss: 120, takeProfit: 80 }]) {
+        const exchange = make() as any;
+        exchange.emitAndLogError = vi.fn();
+        const request = vi.fn();
+        exchange.unlimitedXHR = new Proxy({}, { get: () => request });
+        const entry = { ...plain, timeInForce, ...legs } as PlaceOrderOpts;
+        await expect(exchange.placeOrder(entry)).rejects.toThrow(spotLimitLegsRefusal(venue));
+        await expect(exchange.placeOrders([plain, entry])).rejects.toThrow(spotLimitLegsRefusal(venue));
         expect(request).not.toHaveBeenCalled();
       }
     });

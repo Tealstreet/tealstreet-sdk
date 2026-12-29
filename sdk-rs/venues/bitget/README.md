@@ -104,8 +104,8 @@ so an entry amend preserves its TP/SL before the next REST refresh.
 
 Trading uses sequenced jobs for orders, brackets, conditional stops and account
 settings. Native amendments send a fresh `newClientOid`; cancellation retains
-the original native `loss_plan` or `pos_loss` identity. Ambiguous writes halt the remaining writes of that action and are
-never retried. This is the recorded stop-after-UNKNOWN parity exception
+the original native `loss_plan` or `pos_loss` identity. Ambiguous writes are never retried and halt the
+remaining writes of that action, except the legs behind a placed stop (TEAL-1297). This is the recorded stop-after-UNKNOWN parity exception
 (Sean/daxx, 2026-11-08): legacy TS can continue after an unproven acknowledgement.
 Venue-authored terminal write failures retain acknowledged IDs and say
 `We couldn’t confirm this change. Check your open orders before trying again.`.
@@ -179,6 +179,13 @@ and would reach the regular batch, so they stay unsent and kept, named or swept.
 placement already reached by a listed or kept row under its native, parent or
 client id is not sent again, and a "does not exist" for an order the same command
 already confirmed cancelled is done.
+
+**Already gone.** Wherever "does not exist" ends an order above, a plain cancel succeeds only once the
+order's own row says cancelled (TEAL-1262, `src/gone_order.rs`): `order/detail` or UTA `order-info` for a
+regular order, `orders-plan-history` for a Classic plan, `history-strategy-orders` (its newest 100) for a
+UTA strategy. A preset leg its caller named counts as cancelled only when the entry's row says cancelled with a
+zero fill. A plan that left the pending list after an empty cancel answer is read the same way: it may
+have fired. Bitget's per-order "does not exist" for a listed row stays a refusal. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
 An id with no row, acknowledgement or kept copy is still refused NotSent and
 never guessed onto a symbol: "Open orders are still loading" while the store's
 orders are unloaded, otherwise "isn’t among your open orders".
@@ -299,6 +306,37 @@ amend is refused `notSent` with `PROTECTIVE_AMEND_REFUSED`; it never borrows a
 live price or guesses market execution.
 See [Classic modify TPSL](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan).
 
+### Stops sent together with other orders (TEAL-1297)
+
+A batch goes out in three steps (`place_calls`): the orders that fill at once and the entries, then the
+stops and take profits, then the closing orders that rest. A sized stop is capped at the position plus
+the batch's entries on that side, less the closing orders of the first step (`plan_size`). It never goes
+above that sum, and a stop sent on its own keeps the position as its cap.
+
+Measured on a unified account in hedge mode, 2026-12-27:
+
+- A stop above the open size is refused whole, `25225`, while its entry still rests. Once the entry has
+  filled, a stop for the sum is accepted right after it.
+- A resting reduce-only limit counts against the size of a stop sent after it. A stop sent first keeps
+  its full size and the limits still rest, also when they add up to the whole position.
+- With no position, both a sized and a whole-position stop are refused, `31008`.
+
+A stop raised for an entry is sent once more at the position's own size after any definite refusal,
+as a new order with its own `clientOid`. An unknown answer is never followed by a second stop. An
+entry in a refused Classic batch is taken out of the stop's size.
+
+So an entry that fills at once is covered. An entry that rests is only reported: the user is told how
+much has no stop, or that none was placed when the second send does not land either. Those notices use
+`order.partially_filled`, the warning code that both page and hosted accounts show. Classic uses the
+same rules; its refusal of a too-large stop has not been measured.
+
+From the first stop on, every leg stands alone. A stop, take profit or resting close that is refused or
+gets no clear answer holds back nothing behind it, and is itself never sent again. The result reports
+each failure in the order it was sent, as "not placed" or "sent but not confirmed", and names any leg
+that was not sent. Going on after an unknown answer uses the engine's bounded lease
+(`plan_independent_placements`), taken before the stop goes out, for up to 39 legs behind it. Entries
+still stop at an unknown answer.
+
 ## Planned maintenance reconnect
 
 Bitget announces deployments on a live socket with "Service upgrade in progress.
@@ -377,8 +415,8 @@ whole command now refuses in `preflight` before any I/O with the engine's shared
 
 A sized stop whose `price` differs from its `triggerPrice` runs at a limit: Classic sends
 `executePrice` on `place-tpsl-order`, UTA sends `slOrderType`/`tpOrderType` `limit` with
-`slLimitPrice`/`tpLimitPrice`. Without a seen position the plan would become a whole-position
-stop, so a stop-limit is refused unsent there.
+`slLimitPrice`/`tpLimitPrice`. Without a seen position it is still sent, at the typed size
+(TEAL-1165). With size 0 it is refused unsent, because a whole-position stop only runs at market.
 
 ## Refused native modifies (TEAL-31)
 
@@ -409,3 +447,16 @@ Stop triggers are not checked. An accepted native modify is itself cancel-then-c
 on Bitget's side ("Modifying size and price will cancel the old order; then create a new
 order asynchronously"), so an asynchronous create failure can still end the order; the
 band check narrows that before the write.
+
+## A sized stop before its position is seen (TEAL-1165)
+
+A stop or take profit with a size is sent with that size even when the SDK sees no position
+yet, or one under a lot. Only a typed 0 means the whole position. The
+engine's `order_minimum` refuses a lone stop, or an edit, whose size rounds to 0; a command
+that mixes one with an entry passes that check, so `place_calls` refuses all of it. The
+entry never goes out without its stop.
+
+The typed size is kept because an entry sent just before the stop can fill first, and a
+whole-position stop would then close all of it. While the side is flat Bitget refuses both kinds with `31008`.
+Checked live on a unified account on 2026-12-24: right after an entry of 16, a whole-position
+stop covered all 16 and one of size 4 stayed at 4. No Classic account was available to check.

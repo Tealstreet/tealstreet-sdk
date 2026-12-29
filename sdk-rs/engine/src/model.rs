@@ -583,12 +583,21 @@ pub struct OrderExtra {
     /// it as bit 16 of the trigger word, which older decoders mask away.
     #[serde(skip)]
     pub native_algo: bool,
+    /// The hedge leg the venue's own row names, published as `Order.positionSide`. None for a
+    /// one-way or unknown row: enforced risk trusts a set leg in any position mode (TEAL-487).
+    #[serde(skip)]
+    pub position_side: Option<PositionSide>,
+    /// The venue's own row says it has taken this order: resting, or waiting for its trigger or
+    /// entry. False says nothing: the venue is still processing it, or its adapter does not tell.
+    #[serde(skip)]
+    pub taken: bool,
 }
 
 /// ORDERS' per-row trigger word: bits 0-7 the take-profit trigger and 8-15 the
 /// stop-loss trigger (0 none, else the type + 1), bit 16 `OrderExtra::native_algo`,
-/// bits 17-18 the stop scope (0 unknown, 1 position, 2 standalone) and bit 19
-/// `OrderExtra::stop_loss_absent`.
+/// bits 17-18 the stop scope (0 unknown, 1 position, 2 standalone), bit 19
+/// `OrderExtra::stop_loss_absent`, bits 20-21 the hedge leg (0 none, 1 long, 2 short) and
+/// bit 22 `OrderExtra::taken`.
 /// Decoders mask each field, so a bit an older build does not know is ignored.
 pub mod order_trigger_word {
     pub const TP_SHIFT: u32 = 0;
@@ -598,6 +607,9 @@ pub mod order_trigger_word {
     pub const STOP_SCOPE_SHIFT: u32 = 17;
     pub const STOP_SCOPE_MASK: u32 = 3;
     pub const STOP_LOSS_ABSENT: u32 = 1 << 19;
+    pub const POSITION_SIDE_SHIFT: u32 = 20;
+    pub const POSITION_SIDE_MASK: u32 = 3;
+    pub const TAKEN: u32 = 1 << 22;
 
     pub fn stop_scope(word: u32) -> Option<super::StopScope> {
         match (word >> STOP_SCOPE_SHIFT) & STOP_SCOPE_MASK {
@@ -611,18 +623,43 @@ pub mod order_trigger_word {
         scope.map_or(0, |scope| scope as u32) << STOP_SCOPE_SHIFT
     }
 
+    pub fn position_side(word: u32) -> Option<super::PositionSide> {
+        match (word >> POSITION_SIDE_SHIFT) & POSITION_SIDE_MASK {
+            1 => Some(super::PositionSide::Long),
+            2 => Some(super::PositionSide::Short),
+            _ => None,
+        }
+    }
+
+    pub fn position_side_word(side: Option<super::PositionSide>) -> u32 {
+        side.map_or(0, |side| side as u32 + 1) << POSITION_SIDE_SHIFT
+    }
+
     /// The word for one order's extra fields.
     pub fn encode(extra: &super::OrderExtra) -> u32 {
         let trigger = |t: Option<super::StopTriggerType>| t.map_or(0, |t| t as u32 + 1);
         (trigger(extra.tp_trigger_type) << TP_SHIFT)
             | (trigger(extra.sl_trigger_type) << SL_SHIFT)
             | scope_word(extra.stop_scope)
+            | position_side_word(extra.position_side)
             | if extra.native_algo { NATIVE_ALGO } else { 0 }
             | if extra.stop_loss_absent {
                 STOP_LOSS_ABSENT
             } else {
                 0
             }
+            | if extra.taken { TAKEN } else { 0 }
+    }
+}
+
+impl Order {
+    /// The order this one is part of. A standalone stop may name its filled entry too, but is an
+    /// order of its own, with its own edit and cancel (TEAL-1252).
+    pub fn attached_to(&self) -> Option<&str> {
+        let scope = self.extra.as_ref().and_then(|extra| extra.stop_scope);
+        self.parent_id
+            .as_deref()
+            .filter(|_| scope != Some(StopScope::Standalone))
     }
 }
 
@@ -790,7 +827,10 @@ pub fn sort_candles_by_time(rows: &mut [Candle]) {
 
 /// Which quantity an entry's attached stop-loss/take-profit covers once the entry fills
 /// (TEAL-644). `Position` asks for one whole-position stop that each fill replaces; `Order`
-/// covers only that order. Only Bybit linear/inverse reads it; every other venue ignores it.
+/// covers only that order. Bybit linear/inverse reads it. On a standalone Hyperliquid stop,
+/// `Order` keeps the size as sent (contract: Strategy Bots, section 12): without it a
+/// reduce-only stop at least as large as the position is sent for the whole position. Every
+/// other venue ignores it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AttachedStopScope {
@@ -857,7 +897,8 @@ pub struct PlaceOrderOpts {
         skip_serializing_if = "Option::is_none"
     )]
     pub attached_stop_scope: Option<AttachedStopScope>,
-    /// The resting stop this one replaces. Only Coinbase reads it (TEAL-1122).
+    /// The resting stop this one replaces. Read by Coinbase (TEAL-1122) and on a linked pair, where
+    /// it names the resting stop or take profit that becomes one side of the pair (TEAL-1285).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces_order_id: Option<String>,
 }
@@ -1006,6 +1047,20 @@ impl PlaceOrderOpts {
         (self.reduce_only == Some(true) || self.close == Some(true)) && self.has_attached_legs()
     }
 
+    /// TEAL-1255: why a buy marked `reduceOnly` or `close` is refused on Spot, which holds no
+    /// short: it would spend cash under a label that promises it can't. A sell is never refused.
+    pub fn position_only_buy(&self) -> Option<&'static str> {
+        if self.side != OrderSide::Buy {
+            None
+        } else if self.reduce_only == Some(true) {
+            Some("Reduce only can't be used on a Spot buy: there is no position to reduce.")
+        } else if self.close == Some(true) {
+            Some("Close can't be used on a Spot buy: there is no position to close.")
+        } else {
+            None
+        }
+    }
+
     /// TEAL-1181: a limit order that may rest carrying a non-zero stop-loss or take-profit.
     /// IOC and FOK never rest. A price that would cross counts too: its remainder can rest.
     pub fn resting_entry_with_attached_legs(&self) -> bool {
@@ -1015,6 +1070,57 @@ impl PlaceOrderOpts {
                 Some(TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill)
             )
             && self.has_attached_legs()
+    }
+
+    /// TEAL-1285: a stop-loss and a take-profit on one conditional order with no price or
+    /// trigger of its own: one linked pair, where the venue cancels one when the other triggers.
+    pub fn linked_exit_pair(&self) -> bool {
+        self.kind == OrderType::Conditional
+            && self.price.is_none()
+            && self.trigger_price.is_none()
+            && self.stop_loss.is_some_and(|price| price != 0.0)
+            && self.take_profit.is_some_and(|price| price != 0.0)
+    }
+
+    /// Why a linked pair can't go out, if it can't. Never answered by placing two orders.
+    /// `links_resting`: the venue can turn the order named by `replaces_order_id` into the pair.
+    pub fn linked_exit_refusal(
+        &self,
+        links_sells: bool,
+        links_resting: bool,
+        venue: Option<&str>,
+    ) -> Option<String> {
+        if !self.linked_exit_pair() {
+            return None;
+        }
+        if self.replaces_order_id.is_some() && !links_resting {
+            let venue = venue.unwrap_or("This exchange");
+            return Some(format!(
+                "{venue} can't link a take profit or stop loss to an order that is already open."
+            ));
+        }
+        if self.side != OrderSide::Sell || !links_sells {
+            let venue = venue.unwrap_or("This exchange");
+            let side = if self.side == OrderSide::Sell {
+                "sell"
+            } else {
+                "buy"
+            };
+            return Some(format!(
+                "{venue} can't place a linked take profit and stop loss for a {side}. Place just one of them."
+            ));
+        }
+        let ordered = matches!((self.stop_loss, self.take_profit), (Some(sl), Some(tp)) if sl > 0.0 && tp > sl);
+        (!ordered).then(|| "On a sell, the take profit must be above the stop loss.".to_owned())
+    }
+
+    /// A limit order whose non-zero stop-loss or take-profit can be left without its fill, where
+    /// the venue ties none to the entry. An IOC or FOK that ends unfilled leaves its legs too, unless
+    /// the venue itself refuses a reduce-only order with nothing to reduce (TEAL-1285).
+    pub fn limit_with_untied_legs(&self, venue_enforces_reduce_only: bool) -> bool {
+        self.kind == OrderType::Limit
+            && self.has_attached_legs()
+            && (!venue_enforces_reduce_only || self.resting_entry_with_attached_legs())
     }
 
     /// A non-zero attached stop-loss or take-profit, which split-bracket venues place as
@@ -1031,8 +1137,13 @@ impl PlaceOrderOpts {
 pub const REDUCE_ONLY_LEGS_REFUSAL: &str = "A stop-loss or take-profit can't be attached to a reduce-only order. Place it as its own order.";
 
 /// The refusal where [`crate::Capabilities::refuses_resting_entry_legs`] holds (TEAL-1181).
-pub fn resting_entry_legs_refusal(venue: Option<&str>) -> String {
+pub fn resting_entry_legs_refusal(venue: Option<&str>, venue_enforces_reduce_only: bool) -> String {
     let venue = venue.unwrap_or("This exchange");
+    if !venue_enforces_reduce_only {
+        return format!(
+            "{venue} can't attach a stop-loss or take-profit to this limit order. Place it after the order fills."
+        );
+    }
     format!(
         "{venue} can't attach a stop-loss or take-profit to a limit order that may rest. Place it after the order fills, or use a market order."
     )
@@ -1172,6 +1283,93 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_pair_goes_only_where_the_venue_links_that_side() {
+        let order = |side: &str, extra: &str| -> PlaceOrderOpts {
+            serde_json::from_str(&format!(
+                r#"{{"symbol":"BTCUSDT","type":"conditional","side":"{side}","amount":1{extra}}}"#
+            ))
+            .unwrap()
+        };
+        let both = r#","stopLoss":1,"takeProfit":2"#;
+        for (extra, pair) in [
+            ("", true),
+            (r#","reduceOnly":true"#, true),
+            (r#","price":3"#, false),
+            (r#","triggerPrice":3"#, false),
+        ] {
+            let order = order("sell", &format!("{both}{extra}"));
+            assert_eq!(order.linked_exit_pair(), pair, "{extra}");
+            assert_eq!(
+                order.linked_exit_refusal(true, false, None),
+                None,
+                "{extra}"
+            );
+        }
+        for one in [r#","stopLoss":1"#, r#","stopLoss":1,"takeProfit":0"#] {
+            assert!(!order("sell", one).linked_exit_pair(), "{one}");
+        }
+        assert_eq!(
+            order("sell", both).linked_exit_refusal(false, false, Some("WEEX")),
+            Some("WEEX can't place a linked take profit and stop loss for a sell. Place just one of them.".into())
+        );
+        assert_eq!(
+            order("buy", both).linked_exit_refusal(true, true, Some("OKX")),
+            Some("OKX can't place a linked take profit and stop loss for a buy. Place just one of them.".into())
+        );
+        let joining = order("sell", &format!(r#"{both},"replacesOrderId":"7""#));
+        assert_eq!(joining.linked_exit_refusal(true, true, None), None);
+        assert_eq!(
+            joining.linked_exit_refusal(true, false, Some("Binance")),
+            Some(
+                "Binance can't link a take profit or stop loss to an order that is already open."
+                    .into()
+            )
+        );
+        for crossed in [
+            r#","stopLoss":2,"takeProfit":1"#,
+            r#","stopLoss":2,"takeProfit":2"#,
+            r#","stopLoss":-1,"takeProfit":2"#,
+        ] {
+            assert_eq!(
+                order("sell", crossed).linked_exit_refusal(true, true, None),
+                Some("On a sell, the take profit must be above the stop loss.".into()),
+                "{crossed}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_buy_marked_reduce_only_or_close_is_a_position_only_buy() {
+        for (side, fields, expected) in [
+            ("buy", r#","reduceOnly":true"#, Some("Reduce only")),
+            ("buy", r#","close":true"#, Some("Close")),
+            (
+                "buy",
+                r#","reduceOnly":true,"close":true"#,
+                Some("Reduce only"),
+            ),
+            ("buy", r#","reduceOnly":false,"close":false"#, None),
+            ("buy", "", None),
+            ("sell", r#","reduceOnly":true,"close":true"#, None),
+        ] {
+            for kind in ["limit", "market", "conditional", "stop_market"] {
+                let order: PlaceOrderOpts = serde_json::from_str(&format!(
+                    r#"{{"symbol":"A","type":"{kind}","side":"{side}","amount":1{fields}}}"#
+                ))
+                .unwrap();
+                let reason = order.position_only_buy();
+                assert_eq!(reason.is_some(), expected.is_some(), "{kind}{side}{fields}");
+                assert!(
+                    reason
+                        .unwrap_or_default()
+                        .starts_with(expected.unwrap_or_default()),
+                    "{kind}{side}{fields}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn only_a_limit_that_may_rest_with_a_non_zero_leg_is_a_resting_entry() {
         for (kind, extra, expected) in [
             ("limit", r#","stopLoss":1"#, true),
@@ -1205,8 +1403,24 @@ mod tests {
                 expected,
                 "{kind}{extra}"
             );
+            assert_eq!(
+                order.limit_with_untied_legs(true),
+                expected,
+                "{kind}{extra}"
+            );
+            // Without reduce-only enforcement an unfilled IOC or FOK leaves its legs too (TEAL-1285).
+            assert_eq!(
+                order.limit_with_untied_legs(false),
+                kind == "limit" && order.has_attached_legs(),
+                "{kind}{extra}"
+            );
         }
-        assert!(resting_entry_legs_refusal(None).starts_with("This exchange can't attach"));
+        for enforces_reduce_only in [true, false] {
+            assert!(
+                resting_entry_legs_refusal(None, enforces_reduce_only)
+                    .starts_with("This exchange can't attach")
+            );
+        }
     }
 
     #[test]

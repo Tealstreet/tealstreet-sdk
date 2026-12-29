@@ -42,10 +42,11 @@ filename — `assetName()` in `scripts/install-binary.cjs` is the single place
 that derives it.
 
 **Every release is smoke-tested on real Windows.** `.github/workflows/cli-windows-smoke.yml`
-runs on a GitHub-hosted `windows-latest` runner after the release workflow
-finishes: it installs from npm, checks `--version`, `--help` and
-`account list`, and separately downloads the `.exe` and runs it. It is a
-separate workflow so a hosted-runner outage cannot fail a release that has
+in the public `Tealstreet/tealstreet-sdk` repo checks npm's latest version once
+a day on a GitHub-hosted `windows-latest` runner, and skips a version that
+already passed. It installs from npm, checks `--version`, `--help` and
+`account list`, and separately downloads the `.exe`, runs it and updates it. It
+is a separate workflow so a hosted-runner outage cannot fail a release that has
 already published. It does NOT cover the REPL's rendering — that needs an
 interactive terminal and stays a human check.
 

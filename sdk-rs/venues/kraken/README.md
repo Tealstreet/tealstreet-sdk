@@ -101,6 +101,13 @@ It does not split or cap that size. A native `invalidSize` reply remains a
 definite venue refusal, as in TS `:514-529`.
 KNOWN-ISSUE: TS sends above-max; venue refuses.
 
+## Futures cancel of an order already gone (TEAL-1262)
+
+`cancelStatus.status` `filled` proves the fill, so the cancel is refused `ORDER_GONE` with no read.
+`notFound` proves nothing: the engine asks `POST /derivatives/api/v3/orders/status` (primary key,
+since Kraken asks for full access) and the row decides. Kraken drops an order from that answer 5 s
+after it ended, so a cancel of an older one stays Unknown and asks to check fills. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
+
 ## Futures account history
 
 Kraken's [account-log schema](https://docs.kraken.com/api-reference/account-history/get-account-log)
@@ -174,6 +181,13 @@ across local and hosted instances. Enabling hosted signing requires a caller-own
 stable nonce identity (`localSigner.primary.stableId`) and an account migration;
 deriving that identity from key hashes or slot names is forbidden. If Kraken Spot
 demand appears, this identity and migration work is the path to hosted signing.
+
+## Kraken Spot attached stop-loss and take-profit
+
+Kraken Spot takes none (`refusesRestingEntryLegs`, TEAL-1285): on a limit order they would be
+orders of their own, sent without waiting for the fill, so one could fill although the entry never
+did. The engine refuses the whole command, scaled orders included, before anything is sent. A
+market order with one is refused too.
 
 ## Kraken Spot native amend
 

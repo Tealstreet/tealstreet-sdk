@@ -1403,7 +1403,7 @@ fn other_sizes_keep_the_amount_check_before_writes() {
         ),
         (
             r#"{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":-1,"price":48000}"#,
-            MINIMUM,
+            "Order size -1 for BTCUSDC is not a valid size.",
         ),
         (
             r#"{"symbol":"BTCUSDC","type":"stop_market","side":"sell","amount":0.0001,"price":48000}"#,
@@ -2585,4 +2585,50 @@ fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_se
         .unwrap();
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
     assert_eq!(e.store().orders().len(), resting, "no placeholder row");
+}
+
+/// A position's own stop names its group as parent (TEAL-936), and its edit is still checked: a
+/// trigger the mark is already past, or another symbol's price, is refused unsent (TEAL-1252).
+#[test]
+fn a_standalone_stop_edit_past_the_mark_is_refused_unsent() {
+    let amend = |id: &str, price: f64| {
+        let (mut e, _) = ready_with(ORDER, ALGO, POSITIONS);
+        requests(&mut e);
+        assert_eq!(stop_scope(&e, id), STANDALONE);
+        let mark = e.store().ticker("BTCUSDC").unwrap().mark;
+        assert_eq!(mark, 51_000.0);
+        e.handle(
+            2000.0,
+            Event::Command(Command::AmendOrder {
+                command: 1,
+                id: id.into(),
+                price: Some(price),
+                amount: None,
+            }),
+        );
+        actions(&mut e)
+    };
+    // 101 is the long's stop loss, 102 its take profit.
+    for (id, price) in [
+        ("101", 51_000.0),
+        ("101", 52_000.0),
+        ("101", 5_000.0),
+        ("102", 50_000.0),
+    ] {
+        let out = amend(id, price);
+        assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{price}");
+        let refused = out.iter().any(|a| {
+            matches!(a, Action::Notice(Notice::CommandFailed { command: 1, error })
+                if error.cause_code == Some(safe_cex_engine::ErrorCause::ProtectiveAmendRefused))
+        });
+        assert!(refused, "{id} at {price}");
+    }
+    for (id, price) in [("101", 50_999.0), ("101", 30_000.0), ("102", 51_001.0)] {
+        let out = amend(id, price);
+        assert!(
+            out.iter().any(|a| matches!(a, Action::Http(r)
+                if r.method == safe_cex_engine::Method::Put)),
+            "{id} at {price}"
+        );
+    }
 }
