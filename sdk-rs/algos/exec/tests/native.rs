@@ -651,11 +651,17 @@ fn wait_market(port: &Port) {
     );
 }
 
-#[tokio::test]
+/// TEAL-1296: a list the close moved is read again shortly, so the nuke gives it a moment.
+#[tokio::test(start_paused = true)]
 async fn nuke_empty_positions_need_completeness() {
     LocalSet::new()
         .run_until(async {
-            for complete in [false, true] {
+            for (complete, stale, later) in [
+                (false, false, false),
+                (true, false, true),
+                (false, false, true),
+                (true, true, true),
+            ] {
                 let port = Rc::new(Port::default());
                 wait_market(&port);
                 port.store
@@ -664,6 +670,12 @@ async fn nuke_empty_positions_need_completeness() {
                     .as_mut()
                     .unwrap()
                     .positions_complete = complete;
+                port.store
+                    .borrow_mut()
+                    .loaded
+                    .as_mut()
+                    .unwrap()
+                    .positions_stale = stale;
                 let cx = AlgoCx::new(port.clone(), Scope::new());
                 ExecFactory::default()
                     .handle(
@@ -673,10 +685,81 @@ async fn nuke_empty_positions_need_completeness() {
                     )
                     .unwrap();
                 settle_exec().await;
+                let reported = |port: &Port| {
+                    let events = port.events.borrow();
+                    let result = events.iter().find(|(op, _)| op == "exec-result");
+                    result.map(|(_, result)| result["success"] == true)
+                };
+                assert_eq!(reported(&port), (complete && !stale).then_some(true));
+                port.store
+                    .borrow_mut()
+                    .loaded
+                    .as_mut()
+                    .unwrap()
+                    .positions_complete = later;
+                port.store
+                    .borrow_mut()
+                    .loaded
+                    .as_mut()
+                    .unwrap()
+                    .positions_stale = false;
+                tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
                 assert!(port.commands.borrow().is_empty());
-                let events = port.events.borrow();
-                let result = &events.iter().find(|(op, _)| op == "exec-result").unwrap().1;
-                assert_eq!(result["success"], complete, "{result}");
+                assert_eq!(reported(&port), Some(later));
+                cx.scope.dispose();
+            }
+        })
+        .await;
+}
+/// TEAL-1296: the read that completes the list may bring a position the nuke never closed, or
+/// what is left of one it did. Neither is closed again, and neither passes as flat.
+#[tokio::test(start_paused = true)]
+async fn a_nuke_names_what_the_completing_read_still_shows_open() {
+    LocalSet::new()
+        .run_until(async {
+            for (seen, brought, left) in [
+                (None, "ETHUSDT", "ETHUSDT long 0.02"),
+                (Some("BTCUSDT"), "ETHUSDT", "ETHUSDT long 0.02"),
+                (Some("BTCUSDT"), "BTCUSDT", "BTCUSDT long 0.01"),
+            ] {
+                let port = Rc::new(Port::default());
+                wait_market(&port);
+                let complete = |complete| {
+                    let mut store = port.store.borrow_mut();
+                    store.loaded.as_mut().unwrap().positions_complete = complete;
+                };
+                complete(false);
+                port.store.borrow_mut().positions = seen.map(native_position).into_iter().collect();
+                let cx = AlgoCx::new(port.clone(), Scope::new());
+                ExecFactory::default()
+                    .handle(
+                        "exec",
+                        r#"{"symbol":"BTCUSDT","command":"nuke pos","reqId":"r"}"#,
+                        &cx,
+                    )
+                    .unwrap();
+                settle_exec().await;
+                if seen.is_some() {
+                    let reply = port.replies.borrow_mut().remove(0);
+                    reply.send(Ok(r#"["close"]"#.into())).unwrap();
+                    settle_exec().await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                let mut row = native_position(brought);
+                if seen == Some(brought) {
+                    row.contracts = 0.01;
+                }
+                port.store.borrow_mut().positions = vec![row];
+                complete(true);
+                tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+                let result = nuke_result(&port);
+                assert_eq!(result["success"], false, "{result}");
+                let text = result.to_string();
+                assert!(
+                    text.contains("couldn’t confirm") && text.contains(left),
+                    "{text}"
+                );
+                assert_eq!(port.commands.borrow().len(), usize::from(seen.is_some()));
                 cx.scope.dispose();
             }
         })
@@ -765,6 +848,7 @@ async fn nuke_cancels_account_symbols_then_retries_only_the_failed_close_and_nam
             assert!(matches!(&port.commands.borrow()[attempt],Command::PlaceOrders{orders,..} if orders[0].symbol=="BTCUSDT"&&orders[0].reduce_only==Some(true)));
             port.replies.borrow_mut().remove(0).send(Err(VenueError::new("lost close").outcome(Outcome::Unknown))).unwrap();settle_exec().await;
         }
+        port.store.borrow_mut().positions.retain(|p|p.symbol=="BTCUSDT");
         tokio::time::sleep(std::time::Duration::from_millis(101)).await;settle_exec().await;
         let events=port.events.borrow();let result=&events.iter().find(|(op,e)|op=="exec-result"&&e["reqId"]=="nuke").unwrap().1;
         assert_eq!(result["success"],false);assert_eq!(result["errorDetails"]["outcome"],"unknown");assert_eq!(result["errorDetails"]["failedOperationCount"],1);assert_eq!(result["errorDetails"]["partialOrderIds"],json!(["real-eth-close"]));
@@ -910,9 +994,11 @@ async fn nuke_close_retries_a_transient_failure_and_reports_success() {
         port.replies.borrow_mut().remove(0).send(Err(VenueError::new("busy"))).unwrap();settle_exec().await;
         tokio::time::sleep(std::time::Duration::from_millis(101)).await;settle_exec().await;
         assert!(matches!(&port.commands.borrow()[1],Command::PlaceOrders{orders,..} if orders[0].reduce_only==Some(true)));
-        // The store still lags the accepted close: no further send and no failure.
+        // The store lags the accepted close for a moment: no further send and no failure.
         port.replies.borrow_mut().remove(0).send(Ok(r#"["close"]"#.into())).unwrap();settle_exec().await;
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;settle_exec().await;
+        port.store.borrow_mut().positions.clear();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;settle_exec().await;
         assert_eq!(port.commands.borrow().len(),2);
         let events=port.events.borrow();let result=&events.iter().find(|(op,e)|op=="exec-result"&&e["reqId"]=="r").unwrap().1;
         assert_eq!(result["success"],true,"{result}");cx.scope.dispose();
@@ -999,6 +1085,7 @@ async fn nuke_cancels_known_ids_before_closing_when_a_symbol_cancel_is_refused_u
         assert!(matches!(&port.commands.borrow()[1],Command::CancelOrders{ids,..} if ids==&["BTCUSDT-order".to_owned()]),"the known order is cancelled before the close: {:?}",port.commands.borrow().get(1));
         port.replies.borrow_mut().remove(0).send(Ok("null".into())).unwrap();settle_exec().await;
         assert!(matches!(&port.commands.borrow()[2],Command::PlaceOrders{orders,..} if orders[0].reduce_only==Some(true)));
+        port.store.borrow_mut().positions.clear();
         port.replies.borrow_mut().remove(0).send(Ok(r#"["close"]"#.into())).unwrap();settle_exec().await;
         while port.events.borrow().iter().all(|(op,e)|!(op=="exec-result"&&e["reqId"]=="r")) {
             let reply={let mut replies=port.replies.borrow_mut();if replies.is_empty(){break}replies.remove(0)};

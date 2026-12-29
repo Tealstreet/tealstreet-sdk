@@ -10,9 +10,26 @@ const paramText = (param: SpikeMessageParam, text: SpikeText | undefined): strin
   return spikeMessageText(param, text);
 };
 
+/** Not a translation key: its parts are translated one by one. */
+const JOINED = 'spike-messages-joined';
+
+/** Several messages as one, for a place that holds one: each keeps its own translation. */
+export const joinSpikeMessages = (messages: readonly SpikeMessage[]): SpikeMessage =>
+  messages.length === 1
+    ? messages[0]
+    : {
+        key: JOINED,
+        params: Object.fromEntries(messages.map((message, index) => [`part${index}`, message])),
+        text: messages.map((message) => message.text).join(' '),
+      };
+
 /** The engine's message in the trader's language, its nested parts first; without a translator, the engine's English. */
 export const spikeMessageText = (message: SpikeMessage, text?: SpikeText): string => {
   if (!text) return message.text;
+  if (message.key === JOINED)
+    return Object.values(message.params)
+      .map((part) => paramText(part, text))
+      .join(' ');
   const values = Object.fromEntries(
     Object.entries(message.params).map(([name, param]) => [name, paramText(param, text)]),
   );
@@ -55,4 +72,5 @@ export const SPIKE_EVENT_WEIGHT: Readonly<Record<SpikeEventKind, SpikeEventWeigh
   partlySent: { severity: 'warning', persistent: true },
   kept: { severity: 'warning', persistent: true },
   unprotected: { severity: 'warning', persistent: true },
+  stopsLeft: { severity: 'warning', persistent: true },
 };

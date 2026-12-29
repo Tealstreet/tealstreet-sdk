@@ -2278,3 +2278,25 @@ fn every_order_decision_names_its_order_and_a_refusal_says_why() {
         );
     }
 }
+
+/// TEAL-1296: a position message the SDK cannot decode is an update it lost.
+#[test]
+fn an_undecodable_position_push_has_the_list_read_again() {
+    const EMPTY: &str = r#"{"success":true,"code":0,"data":[]}"#;
+    let (mut e, socket, reads, poll) = private_started();
+    for read in &reads {
+        response(&mut e, read, EMPTY);
+    }
+    assert!(e.store().positions_complete());
+    ws(
+        &mut e,
+        socket,
+        r#"{"channel":"push.personal.position","success":1,"data":{}}"#,
+    );
+    assert!(!e.store().positions_complete());
+    e.handle(2100.0, Event::TimerFired { timer: poll });
+    for read in requests(&mut e) {
+        response(&mut e, &read, EMPTY);
+    }
+    assert!(e.store().positions_complete());
+}

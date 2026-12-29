@@ -382,6 +382,8 @@ pub struct Acknowledged {
     /// and holds the read-back to this exact link (TEAL-19), or a split lot's
     /// unlinked marker, so its cancel warns (TEAL-185).
     link: Option<String>,
+    /// What a bracket's entry and its own legs share (`leg_stem`).
+    family: Option<String>,
     pub version: u64,
 }
 /// OKX's refusal of an edit whose target already ended: 51503 for an order, 51291
@@ -740,11 +742,9 @@ impl CancelReport {
     /// A live entry keeps its stop: takes the legs of the refused `entries` out of the cancels
     /// still to be sent, and reports each as not sent.
     fn hold_legs(&mut self, entries: &[&str], steps: &mut VecDeque<Step>) {
-        let linked = std::mem::take(&mut self.linked);
-        let held: Vec<String> = linked
-            .into_iter()
+        let held: Vec<String> = (self.linked.iter())
             .filter(|(entry, _)| entries.contains(&entry.as_str()))
-            .map(|(_, algo)| algo)
+            .map(|(_, algo)| algo.clone())
             .collect();
         if held.is_empty() {
             return;
@@ -2295,6 +2295,11 @@ impl Okx {
             .map(leg_stem)
     }
 
+    /// The same for an order OKX accepted whose row has not arrived.
+    pub(crate) fn acknowledged_stem(&self, id: &str) -> Option<String> {
+        self.trading.acknowledged.get(id)?.family.clone()
+    }
+
     fn plan_cancel(&self, cx: &Cx<'_, Pending>, ids: Vec<String>) -> Result<Job, String> {
         self.plan_cancel_listed(cx, ids, &HashMap::new())
     }
@@ -2542,11 +2547,15 @@ impl Okx {
         result.cascade = cascade;
         result.cancelling_regular = cancelling_regular;
         result.lost = lost;
-        let stem = |id: &String| self.bracket_stem(row(id)?);
+        let stem = |id: &String| match row(id) {
+            Some(order) => self.bracket_stem(order),
+            None => self.acknowledged_stem(id),
+        };
         for entry in &result.cancelling_regular {
             let Some(own) = stem(entry) else { continue };
             let legs = ids.iter().filter(|id| {
-                row(id).is_some_and(|o| is_algo(o.kind)) && stem(id).as_ref() == Some(&own)
+                stem(id).as_ref() == Some(&own)
+                    && cancelling.iter().any(|algo| algo == native_id(id))
             });
             let legs = legs.map(|leg| (entry.clone(), native_id(leg).to_owned()));
             result.cancel_report.linked.extend(legs);
@@ -3918,6 +3927,8 @@ impl Okx {
                 inst_id: String,
                 #[serde(default)]
                 cl_ord_id: Option<String>,
+                #[serde(default)]
+                algo_cl_ord_id: Option<String>,
             }
             let identities = if step.path == "/api/v5/trade/batch-orders" {
                 serde_json::from_str::<Vec<Identity>>(&step.body)
@@ -3954,6 +3965,10 @@ impl Okx {
                         .cl_ord_id
                         .clone()
                         .filter(|id| entry_link(Some(id)).is_some() || unlinked_lot(id));
+                    let family = (identity.cl_ord_id.as_deref())
+                        .or(identity.algo_cl_ord_id.as_deref())
+                        .filter(|id| id.is_ascii() && reserved_link_id(id))
+                        .map(leg_stem);
                     TradingState::remember_link(&mut self.trading.links, id, link.as_deref());
                     self.trading.acknowledged.insert(
                         id.into(),
@@ -3962,6 +3977,7 @@ impl Okx {
                             inst_id: identity.inst_id,
                             algo: !ack.algo_id.is_empty(),
                             link,
+                            family,
                             version: self.account.revision,
                         },
                     );

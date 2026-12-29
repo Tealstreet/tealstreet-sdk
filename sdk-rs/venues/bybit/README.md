@@ -394,8 +394,10 @@ same-symbol/same-side reduce-only peer IDs for every create-batch, each with the
 request rows that could resize it. In hedge mode only a row closing that leg
 counts (Sell on `positionIdx` 1, Buy on 2); an opening row never shrinks a position.
 Aligned response/status rows may subtract those known peers; requested echoes
-match their targets, and a single remaining unnamed identity is unambiguous.
-Multiple unnamed new identities, foreign/duplicate IDs, conflicting echoes,
+match their targets. Rows left without a client ID are the remaining orders in
+the order sent, but only when their numbers are equal: a peer the snapshot missed
+adds a row, so the whole reply stays Unknown (TEAL-1350; Bybit's docs show request
+order in their example and state no rule). Foreign/duplicate IDs, conflicting echoes,
 misaligned arrays, a rejected peer, or a peer without an accepted caller row on
 its own symbol and side (nothing else could have resized it) remain Unknown
 without resending. The peer
