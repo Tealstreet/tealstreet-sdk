@@ -108,7 +108,8 @@ fn stream(e: &mut Engine<Lighter>, s: SocketId, now: f64, rows: &[(&str, Option<
     let rows: Vec<Value> = rows
         .iter()
         .map(|(id, client, status)| {
-            let mut row = json!({"order_index":id,"market_id":1,"status":status,"initial_base_amount":"0.2","price":"90"});
+            let filled = if *status == "filled" { "0.2" } else { "0" };
+            let mut row = json!({"order_index":id,"market_id":1,"status":status,"initial_base_amount":"0.2","filled_base_amount":filled,"price":"90"});
             if let Some(client) = client {
                 row["client_order_index"] = json!(client);
             }
