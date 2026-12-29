@@ -147,6 +147,11 @@ pub struct Account {
     orders_revision: u64,
     positions_revision: u64,
     positions_reads: u32,
+    /// A position update was lost and no list since has replaced it.
+    positions_lost: bool,
+    lost_positions_timer: Option<TimerId>,
+    /// Reads sent for lost updates since the last push that could be read.
+    lost_positions_reads: u32,
     pub(crate) fresh_positions: FreshPositions,
     /// The typed cause of the read failure being delivered, for its waiters.
     pub(crate) read_error: Option<VenueError>,
@@ -1016,6 +1021,17 @@ impl Kraken {
             });
         }
     }
+    fn account_lost_position_update(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.positions_lost = true;
+        self.account_read_lost_positions(cx);
+    }
+    fn account_read_lost_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.positions_lost && self.account.lost_positions_timer.is_none() {
+            // Up to the regular read's own pace: accounts on one address share its rate limit.
+            let delay = Backoff::new(1_000.0, 3, 5_000.0).delay(self.account.lost_positions_reads);
+            self.account.lost_positions_timer = Some(cx.set_timer(delay));
+        }
+    }
     fn account_schedule_heal(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.heal.is_none() {
             let nominal = Backoff::new(1_000.0, 5, 30_000.0).delay(self.account.read_failures);
@@ -1148,6 +1164,15 @@ impl Kraken {
             self.account_refresh(cx);
             return true;
         }
+        if self.account.lost_positions_timer == Some(timer) {
+            self.account.lost_positions_timer = None;
+            let busy = self.account.inflight.contains(&(Scope::Positions as u8));
+            if self.account.positions_lost && !busy {
+                self.account.lost_positions_reads += 1;
+                self.account_refresh(cx);
+            }
+            return true;
+        }
         false
     }
     pub(crate) fn account_ws_message(
@@ -1163,6 +1188,18 @@ impl Kraken {
             return true;
         }
         let Ok(msg) = serde_json::from_str::<Ws<'_>>(text) else {
+            #[derive(Deserialize)]
+            struct Feed<'a> {
+                feed: &'a str,
+            }
+            // The update is lost, so the list proves nothing until it is read again.
+            if serde_json::from_str::<Feed<'_>>(text).is_ok_and(|event| {
+                matches!(event.feed, "open_positions" | "open_positions_snapshot")
+            }) {
+                cx.store.invalidate_positions();
+                self.account.positions_revision += 1;
+                self.account_lost_position_update(cx);
+            }
             return true;
         };
         if msg.event == "challenge" {
@@ -1364,6 +1401,12 @@ impl Kraken {
                             .payloads
                             .insert("open_positions".into(), cx.now);
                         let builder = request.positions;
+                        if builder.rejected() == 0 {
+                            self.account.positions_lost = false;
+                            self.account.lost_positions_reads = 0;
+                        } else {
+                            self.account_lost_position_update(cx);
+                        }
                         let mapped = recovered(&builder, |p| (&p.id, &p.symbol));
                         self.account
                             .rearm_skips("position:", builder.rejected() == 0, mapped);
@@ -1390,8 +1433,10 @@ impl Kraken {
                             code::SNAPSHOT_DISCARDED,
                             "Kraken position snapshot held",
                         );
-                        self.account_schedule_heal(cx);
+                        self.account_lost_position_update(cx);
                     }
+                } else {
+                    self.account_lost_position_update(cx);
                 }
             }
             _ => {}
@@ -1862,6 +1907,7 @@ impl Kraken {
             Scope::Positions => {
                 let read = request.read;
                 if request.revision == self.account.positions_revision {
+                    self.account.positions_lost = false;
                     let builder = request.positions;
                     let rejected = builder.rejected() != 0;
                     let mapped = recovered(&builder, |p| (&p.id, &p.symbol));
@@ -1889,6 +1935,8 @@ impl Kraken {
                             .fresh_positions
                             .committed(cx, 0, read, &request.unlisted);
                     }
+                } else {
+                    self.account_read_lost_positions(cx);
                 }
                 self.read_fresh_positions_again(cx, read);
             }

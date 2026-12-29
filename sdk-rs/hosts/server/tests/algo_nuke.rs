@@ -156,6 +156,10 @@ impl Venue for NukeVenue {
         };
         self.commands.lock().unwrap().push(name);
         if !self.stall {
+            if matches!(command, Command::PlaceOrders { .. }) {
+                cx.store.set_positions(Vec::new());
+                cx.store.reconcile_positions(true);
+            }
             cx.done(id, result.into());
         }
     }
