@@ -225,6 +225,15 @@ A question, its answer or the orders after it can be lost (TEAL-1371). So while
 held then: 5 s after the first ask, doubling to 60 s, on the same single timer.
 An orders frame that lifts the last fence, disposal or an engine failure ends it.
 
+A page engine that replaces another one (a page load, a rebuild, a dead engine, changed
+settings) takes its fences over (TEAL-1371). Before an order leaves, and after every answer
+or lift, the wrapper stores `Engine::unanswered_orders`, the coins with an order in flight
+or Unknown, in localStorage: one entry per engine, coin names only, under a hash of the
+account. A new engine passes every entry of its account to `Engine::hold_orders`, which
+fences them marked at that moment, so only a read sent a grace after the load lifts them;
+the source's older list never does. An entry that cannot be read fences the account. A
+source without read covers keeps the stamp rule, so the wrapper asks it for later snapshots.
+
 ### 5.2 Source
 
 Per account: at most **one refresh read in flight** plus **one pending

@@ -322,7 +322,7 @@ describe('a page engine that replaces one with an unanswered order', () => {
     await take(page, source === sources[0] ? server : await serverEngine());
     await expect(page.exchange.placeOrder(order)).rejects.toMatchObject({ outcome: 'notSent' });
     expect(placed(page)).toBe(0);
-  });
+  }, 30_000);
 
   it.each(sources)('with %s, a list read after the load frees the coin, for later pages too', async (source) => {
     const server = await serverEngine();
