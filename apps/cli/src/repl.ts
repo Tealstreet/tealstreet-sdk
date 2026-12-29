@@ -109,6 +109,7 @@ import { TwapInstance } from '../../../packages/safe-cex/src/webworker/twap/Twap
 import { createStandalonePlatformAdapter } from './platform-adapter';
 import { logger, originalConsoleLog, setConsoleTap, setPromptController } from './logger';
 import type { ExchangeLike, TwapTaskParams } from '../../../packages/cli-core/src/types';
+import { resolveSymbolIfListed, symbolRefusal } from '../../../packages/cli-core/src/utils/resolveMarketSymbol';
 import { formatBaseSize } from '../../../packages/cli-core/src/utils/formatBaseSize';
 import { parseOrderNumber } from '../../../packages/cli-core/src/order/orderNumber';
 import { login, logout, showAuthStatus, isLoggedIn, tokenNeedsRefresh, getTokenExpiryDays } from './auth';
@@ -204,6 +205,23 @@ let session: CLISession = {
   currentAccountName: undefined,
   currentSymbol: 'BTCUSDT',
 };
+
+/** A symbol typed before the account's markets were listed, and the one to go back to if none fits. */
+let symbolToPick: { typed: string; previous: string } | null = null;
+
+/** Picks the market for a symbol typed too early, so the next order does not go to a name the exchange never had. */
+function pickTypedSymbol(): void {
+  const exchange = session.currentExchange;
+  if (!symbolToPick || !exchange?.store?.markets?.length) return;
+  const { typed, previous } = symbolToPick;
+  symbolToPick = null;
+  const symbol = resolveSymbolIfListed(exchange, typed);
+  if (symbol === typed) return;
+  session.currentSymbol = symbol ?? previous;
+  adapter.setDefaultSymbol(session.currentSymbol);
+  if (symbol) adapter.printInfo(`Symbol set to ${symbol}`);
+  else adapter.printError(`${symbolRefusal(exchange, typed)} The symbol is still ${previous}.`);
+}
 
 // Enforced risk mode (TEAL-471): cli-core's gate reads the synced setting through this host.
 setCliEnforcedRiskHost({
@@ -1765,6 +1783,9 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (result.sessionChanged && result.newSession && !isOverrideRun) {
     // Update session state
     if (result.newSession.currentSymbol !== undefined) {
+      symbolToPick = effectiveExchange?.store?.markets?.length
+        ? null
+        : { typed: result.newSession.currentSymbol, previous: symbolToPick?.previous ?? session.currentSymbol };
       session.currentSymbol = result.newSession.currentSymbol;
     }
     if (result.newSession.currentExchange !== undefined) {
@@ -1773,6 +1794,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (result.newSession.currentAccountName !== undefined) {
       session.currentAccountName = result.newSession.currentAccountName;
     }
+    pickTypedSymbol();
     // Update prompt config
     if (result.newSession.promptConfig !== undefined) {
       promptConfig = result.newSession.promptConfig;
@@ -1993,6 +2015,8 @@ async function processCommandInSession(
   // if the local REPL is currently switched to hl-main. Overrides do
   // NOT mutate `session.*`; the REPL stays on whatever it was.
   const ctx = getAdapterContext();
+  // some exchanges list their markets only after connecting
+  if (ctx?.accountOverride === undefined && ctx?.symbolOverride === undefined) pickTypedSymbol();
   const effectiveAccount = ctx?.accountOverride ?? session.currentAccountName;
   const effectiveSymbol = ctx?.symbolOverride ?? session.currentSymbol;
   const effectiveExchange =
@@ -2442,6 +2466,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
             if (activeAccount.name === session.currentAccountName) {
               session.currentExchange = exchange;
               adapter.printSuccess(`Connected to ${activeAccount.exchange}`);
+              pickTypedSymbol();
               adapter.printInfo(`Symbol: ${session.currentSymbol} | Account: ${session.currentAccountName}`);
             } else {
               adapter.printSuccess(`Account "${activeAccount.name}" enabled`);
@@ -2961,6 +2986,7 @@ onStorageOwnerChange(() => {
   session.currentExchange = null;
   session.currentAccountName = '';
   session.currentSymbol = '';
+  symbolToPick = null;
   connectionStates.clear();
   stopMonitorFn?.();
   connectionMonitor?.stop();

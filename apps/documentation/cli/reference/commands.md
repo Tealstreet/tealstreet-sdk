@@ -681,8 +681,9 @@ A bare ticker is resolved for you — `sym btc` focuses `BTCUSDT`; see
 [Symbols](#symbols) for every form it reads. A written quote picks that
 market when the account lists it, so `sym btcusdc` focuses the USDC one. A
 symbol that names no market is rejected here rather than accepted and failing
-on your next order. Until the account's markets have loaded there is nothing to
-check against, so the text is focused as typed, in capitals.
+on your next order. If you type it while the account is still connecting, the
+CLI looks it up once the account's markets have loaded. If none fits, it says so
+and goes back to the symbol you had.
 
 Source: `SymbolCommand.ts`.
 
