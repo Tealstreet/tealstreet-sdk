@@ -156,6 +156,8 @@ pub struct Polymarket {
     midpoint_failed: HashSet<usize>,
     quote_times: HashMap<String, f64>,
     trade_times: HashMap<String, f64>,
+    /// Symbols whose `last` is a trade event of this connection, not the seeded midpoint.
+    traded_last: HashSet<String>,
     tick_times: HashMap<String, f64>,
 }
 pub(crate) fn success(response: Response<'_>) -> Result<(), String> {
@@ -207,6 +209,7 @@ impl Polymarket {
             midpoint_failed: Default::default(),
             quote_times: Default::default(),
             trade_times: Default::default(),
+            traded_last: Default::default(),
             tick_times: Default::default(),
         }
     }
@@ -324,6 +327,12 @@ impl Polymarket {
         } else {
             self.live_tickers.overlay(cx.store, &mut rows);
         }
+        // A midpoint that replaced a print is no trade; a print laid back over it still is.
+        self.traded_last.retain(|symbol| {
+            let kept = rows.iter().find(|row| row.symbol == *symbol);
+            kept.map(|row| row.last.to_bits())
+                == cx.store.ticker(symbol).map(|row| row.last.to_bits())
+        });
         cx.store.set_tickers(rows);
     }
     fn advance_midpoints(&mut self, cx: &mut Cx<'_, Pending>, offset: usize) {
@@ -630,7 +639,9 @@ impl Polymarket {
                     *previous = timestamp;
                     if (0.0..=1.0).contains(&p.0) {
                         cx.store.update_ticker(&symbol, |t| t.last = p.0);
+                        cx.store.observe_ticker_fields(&symbol, 1 << 2);
                         self.live_tickers.record(cx.store, &symbol, 1 << 2);
+                        self.traded_last.insert(symbol);
                     }
                 }
             }
@@ -813,6 +824,10 @@ impl Venue for Polymarket {
         }
     }
 
+    /// `last` is the midpoint until a trade event prints.
+    fn last_is_trade(&self, _: &safe_cex_engine::Store, symbol: &str) -> bool {
+        self.traded_last.contains(symbol)
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             account: safe_cex_engine::AccountLookup::Query,
@@ -888,6 +903,7 @@ impl Venue for Polymarket {
         c.awaiting_pong = false;
         c.supervisor.retry(cx);
         if i == 0 {
+            self.traded_last.clear();
             for state in self.books.values_mut() {
                 state.synced = false;
                 state.timestamp = 0.0;
@@ -1435,7 +1451,10 @@ impl Venue for Polymarket {
                     Err("Options are not enabled on this account".into()),
                 );
             }
-            Command::SetTickerSymbols { .. } | Command::SetTickerInterest { .. } => {}
+            Command::SetTickerSymbols { .. }
+            | Command::SetTickerReceipts { .. }
+            | Command::SetTickerInterest { .. }
+            | Command::SetBuilderFee { .. } => {}
             Command::Venue { command, .. } => {
                 safe_cex_engine::unsupported_venue_action(cx, command)
             }
@@ -1542,6 +1561,7 @@ impl Venue for Polymarket {
             }
             command @ (Command::PlaceOrders { .. }
             | Command::CancelOrders { .. }
+            | Command::CancelOrdersWithoutStop { .. }
             | Command::AmendOrder { .. }
             | Command::CancelSymbolOrders { .. }) => self.trading_command(cx, command),
             command @ (Command::Query { .. }

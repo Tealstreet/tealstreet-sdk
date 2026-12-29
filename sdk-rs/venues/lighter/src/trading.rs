@@ -1,11 +1,14 @@
 //! Serialized nonce allocation and submissions. Transport failures never replay writes.
+mod cancel;
 mod placement;
 pub(crate) mod protection;
 mod reference;
 use crate::{Lighter, Pending, sign};
 pub use placement::ProofRead;
-pub(crate) use placement::leg_decision;
+pub(crate) use placement::{ended_with_its_entry, leg_decision, taken};
+pub(crate) use reference::PRICE_READ_PACING;
 pub use reference::ReferenceRead;
+use safe_cex_engine::builder_fee::BuilderFee;
 use safe_cex_engine::classify::{CodeTable, Key, Native, NativeCode, Row, Verdict, WriteFact};
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::plan::{CallAuth, SerialCall, SerialPolicy, Slot};
@@ -58,6 +61,8 @@ pub struct Trading {
     uncertain_settings: HashMap<String, u64>,
     proof_timer: Option<TimerId>,
     proof_token: u64,
+    /// When the last price read could start: the next waits `PACING` after it.
+    price_read_at: Option<f64>,
 }
 struct PositionWait {
     command: CommandId,
@@ -94,7 +99,7 @@ struct Job {
     effective: bool,
     reference_checked: bool,
     /// Every grouped-order leg this job prepared, entry included; held against cancel/amend.
-    group_legs: Vec<(String, placement::Shape)>,
+    group_legs: Vec<placement::GroupLeg>,
     /// Legs of acknowledged groups that the stream or a snapshot must prove.
     group_accepted: Vec<String>,
     group_seen: HashSet<String>,
@@ -111,6 +116,8 @@ struct Job {
     /// The queue head's current transaction cannot rest: the venue definitively
     /// refused it, or it failed NotSent before release. Cleared when it submits again.
     head_refused: bool,
+    /// A plain cancel's orders, each with its own outcome.
+    sweep: Option<cancel::Sweep>,
 }
 struct UnknownJournal {
     placed: Vec<String>,
@@ -319,6 +326,7 @@ impl Lighter {
                 job.amend_filled = true;
             }
         }
+        self.sweep_observed(cx, id, client_index, filled, status);
         if let Some(client_index) = client_index {
             self.note_client_order(client_index, id);
             if proves_leg {
@@ -336,7 +344,7 @@ impl Lighter {
             .iter_mut()
             .chain(self.trading.queue.iter_mut())
         {
-            if job.group_legs.iter().any(|(own, _)| own == client_index) {
+            if job.group_legs.iter().any(|leg| leg.id == client_index) {
                 job.group_seen.insert(client_index.to_string());
             }
         }
@@ -371,12 +379,6 @@ impl Lighter {
     /// After every step: park in a settle-only wait until the stream proves
     /// each acknowledged leg, or fail Unknown with every id.
     fn trade_settle_group(&mut self, cx: &mut Cx<'_, Pending>) {
-        // Frame-fed: no private stream, and ingested orders carry native ids,
-        // not the client order indexes that prove legs. Unknown now, never resent.
-        if cx.frame_fed() {
-            self.trade_group_unconfirmed(cx);
-            return;
-        }
         let job = self.trading.active.as_mut().unwrap();
         let (Some(plan), Some(slot), Some(context)) =
             (job.plan.clone(), job.slot.take(), job.live.take())
@@ -426,12 +428,7 @@ impl Lighter {
         }
         self.trading.next_nonce.invalidate();
         self.refresh_orders(cx);
-        let message = if cx.frame_fed() {
-            "Lighter accepted the grouped order but this session cannot confirm its legs; check open orders before retrying"
-        } else {
-            "Lighter accepted the grouped order but the account stream did not confirm every leg; check open orders before retrying"
-        };
-        self.trade_finish(cx, uncertain(message));
+        self.trade_finish(cx, uncertain("Lighter accepted the grouped order but the account stream did not confirm every leg; check open orders before retrying"));
     }
 
     pub(crate) fn trade_execution_observed(&mut self, id: &str, timestamp: f64) {
@@ -451,32 +448,29 @@ impl Lighter {
         }
     }
 
-    /// The order index a cancel id names, and whether a lost copy may stand in for its
-    /// row: a current row, then a UI cancel's pin, then a client mapping, which resolves
-    /// only to its current native row, never to a lost copy kept under either id.
+    /// The order index a cancel id names: a current row, then a UI cancel's pin, then a
+    /// client mapping, which only its native order's own row or kept copy may address.
     fn cancel_index(
         &self,
         store: &safe_cex_engine::Store,
         command: CommandId,
         id: String,
-    ) -> (String, bool) {
+    ) -> String {
         if store.order(&id).is_some()
             || store
                 .visible_cancel_order(command)
                 .is_some_and(|pinned| pinned.id == id)
         {
-            return (id, true);
+            return id;
         }
-        match self.account.client_orders.get(&id) {
-            Some(native) => (native.clone(), false),
-            None => (id, true),
-        }
+        self.account.client_orders.get(&id).cloned().unwrap_or(id)
     }
 
     pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, cmd: Command) {
         let mut amend = None;
         let mut modify_target = None;
         let mut protection = None;
+        let mut sweep = None;
         let (command, steps) = match cmd {
             Command::PlaceOrders { command, orders } => {
                 // This venue cannot honor a caller ID, including on a later batch item.
@@ -496,84 +490,28 @@ impl Lighter {
                 };
                 (command, steps)
             }
-            Command::CancelOrders { command, ids } => {
-                let mut steps = VecDeque::new();
-                for id in ids {
-                    // The ID a placement returned is its client index.
-                    let known_client = self.account.client_orders.contains_key(&id);
-                    let (id, lost_stands_in) = self.cancel_index(cx.store, command, id);
-                    if self.group_pending(&id) {
-                        refuse(
-                            cx,
-                            not_sent(format!("Lighter order {id} {GROUP_PENDING_MESSAGE}")),
-                        );
-                        return;
-                    }
-                    if id.parse::<u64>().is_err() {
-                        refuse(
-                            cx,
-                            not_sent("Cannot cancel Lighter order: expected a numeric order index"),
-                        );
-                        return;
-                    }
-                    let row = cx
-                        .store
-                        .order(&id)
-                        .or_else(|| lost_stands_in.then(|| cx.store.lost_order(&id)).flatten())
-                        .cloned();
-                    let Some(order) =
-                        row.or_else(|| self.account.unnamed_placements.get(&id).cloned())
-                    else {
-                        if !known_client {
-                            refuse(cx, not_sent(format!("Lighter order {id} not found")));
-                            return;
-                        }
-                        // The venue holds it before its row arrives; "not found" would be false.
-                        refuse(
-                            cx,
-                            not_sent(format!(
-                                "Lighter order {id} has no row yet; open orders are being read, try again"
-                            )),
-                        );
-                        self.refresh_orders(cx);
-                        return;
-                    };
-                    if let Err(error) = market_id(cx, &order.symbol) {
-                        refuse(cx, not_sent(error));
-                        return;
-                    }
-                    steps.push_back(Step::Cancel(Box::new(order)));
+            Command::CancelOrders { command, ids } => match self.plan_cancels(cx, command, ids) {
+                Ok((steps, rows)) => {
+                    sweep = rows;
+                    (command, steps)
                 }
-                (command, steps)
-            }
-            Command::CancelSymbolOrders { command, symbol } => {
-                let orders: Vec<Order> = cx
-                    .store
-                    .orders()
-                    .iter()
-                    .filter(|o| {
-                        o.symbol == symbol
-                            && matches!(o.status, OrderStatus::Open | OrderStatus::Creating)
-                    })
-                    .cloned()
-                    .collect();
-                if let Some(order) = orders.iter().find(|o| self.group_pending(&o.id)) {
-                    refuse(
-                        cx,
-                        not_sent(format!(
-                            "Lighter order {} {GROUP_PENDING_MESSAGE}",
-                            order.id
-                        )),
-                    );
+                Err(error) => {
+                    refuse(cx, error);
                     return;
                 }
-                (
-                    command,
-                    orders
-                        .into_iter()
-                        .map(|order| Step::Cancel(Box::new(order)))
-                        .collect(),
-                )
+            },
+            Command::CancelSymbolOrders { command, symbol } => {
+                let ids = self.symbol_orders(cx.store, &symbol);
+                match self.plan_cancels(cx, command, ids) {
+                    Ok((steps, rows)) => {
+                        sweep = rows;
+                        (command, steps)
+                    }
+                    Err(error) => {
+                        refuse(cx, error);
+                        return;
+                    }
+                }
             }
             Command::AmendOrder {
                 command,
@@ -929,11 +867,11 @@ impl Lighter {
         let group_legs = steps
             .iter()
             .filter_map(|step| match step {
-                Step::Group { orders, .. } => Some(
-                    orders
-                        .iter()
-                        .map(|p| (p.order.id.clone(), placement::Shape::of(&p.native))),
-                ),
+                Step::Group { orders, .. } => Some(orders.iter().map(|p| placement::GroupLeg {
+                    id: p.order.id.clone(),
+                    shape: placement::Shape::of(&p.native),
+                    role: safe_cex_engine::write_plan::LegRole::of_kind(p.order.kind),
+                })),
                 _ => None,
             })
             .flatten()
@@ -988,6 +926,7 @@ impl Lighter {
             submission_request: None,
             unknown_reported: false,
             head_refused: false,
+            sweep,
         });
         if !queued {
             self.trade_kick(cx);
@@ -1006,15 +945,21 @@ impl Lighter {
             .iter()
             .chain(self.trading.queue.iter())
             .flat_map(|job| &job.group_legs)
-            .find_map(|(leg, shape)| (leg == id).then_some(*shape))
+            .find_map(|leg| (leg.id == id).then_some(leg.shape))
     }
 
-    /// None for a builder-fee exempt account: no integrator attributes, and the
-    /// fee gate's tier check and approval read are skipped with them.
+    /// None for an exempt account or a zero or unknown rate: no integrator attributes,
+    /// and the fee gate's tier check and approval read are skipped with them.
     fn builder(&self) -> Option<sign::Builder> {
         if self.options.skip_builder_fee {
             return None;
         }
+        // Lighter's fee unit is 1e-6 of notional: a hundredth of a basis point.
+        let taker_fee = match self.options.builder_fee {
+            BuilderFee::Standard => 250,
+            BuilderFee::Unknown | BuilderFee::Rate(0) => return None,
+            BuilderFee::Rate(rate) => rate,
+        };
         self.options
             .integrator_account_index
             .or(if self.options.robinhood {
@@ -1027,7 +972,7 @@ impl Lighter {
             .map(|account_index| sign::Builder {
                 account_index,
                 maker_fee: 0,
-                taker_fee: 250,
+                taker_fee,
             })
     }
 
@@ -1070,7 +1015,13 @@ impl Lighter {
         if job.waiting_plan {
             return;
         }
-        if job.steps.is_empty() {
+        // A sweep whose last call failed first reads a nonce, which keeps its Plan alive.
+        let broken = job.sweep.as_ref().is_some_and(|sweep| sweep.broken);
+        if job.steps.is_empty() && job.sweep.is_some() && !broken {
+            self.sweep_settle(cx);
+            return;
+        }
+        if job.steps.is_empty() && !broken {
             if !job.group_proven() {
                 self.trade_settle_group(cx);
                 return;
@@ -1310,6 +1261,10 @@ impl Lighter {
             );
             return;
         }
+        let job = self.trading.active.as_ref().unwrap();
+        if job.sweep.as_ref().is_some_and(|sweep| sweep.unlent) {
+            self.trading.next_nonce.invalidate();
+        }
         if !self.trading.next_nonce.seeded() {
             let account = self.account.account_index.unwrap();
             let key = self.account.api_key_index.unwrap();
@@ -1351,6 +1306,14 @@ impl Lighter {
                 return;
             };
             reserved.push((tx, nonce));
+            if let Some(sweep) = self
+                .trading
+                .active
+                .as_mut()
+                .and_then(|job| job.sweep.as_mut())
+            {
+                sweep.sent_nonce = Some(nonce);
+            }
         }
         let recipe = (|| {
             let account = sign::Account::new(
@@ -1599,6 +1562,9 @@ impl Lighter {
                     error = error.venue_message(reply.message);
                 }
             }
+            if matches!(kind, Request::Nonce) && self.sweep_rate_limited(cx, &error) {
+                return;
+            }
             self.trade_finish(cx, error);
             return;
         }
@@ -1648,21 +1614,24 @@ impl Lighter {
                         if response.status < 300
                             && reply.code.as_ref().and_then(Number::integer) == Some(200) =>
                     {
-                        let seeded = reply
-                            .nonce
-                            .as_ref()
-                            .and_then(Number::integer)
-                            .is_some_and(|n| self.trading.next_nonce.seed(ticket, n));
+                        let nonce = reply.nonce.as_ref().and_then(Number::integer);
+                        let seeded = nonce.is_some_and(|n| self.trading.next_nonce.seed(ticket, n));
+                        if !seeded && self.sweep_retry_nonce(cx) {
+                            return;
+                        }
                         if !seeded {
                             self.trade_finish(
                                 cx,
                                 not_sent("Lighter returned an invalid transaction nonce"),
                             );
                         } else {
+                            self.sweep_nonce_read(cx, &context);
+                            self.sweep_waits_for_lost(nonce.unwrap_or_default());
                             self.trade_read_finished(cx, &context);
                             self.trade_kick(cx);
                         }
                     }
+                    _ if self.sweep_retry_nonce(cx) => {}
                     _ => {
                         self.trade_finish(cx, not_sent("Failed to fetch Lighter transaction nonce"))
                     }
@@ -1755,7 +1724,9 @@ impl Lighter {
                         };
                         error.presents = true;
                         self.decoded_unknown_telemetry(cx, response.status, &error);
-                        self.trade_finish(cx, error);
+                        if !self.sweep_failed(cx, &error, true) {
+                            self.trade_finish(cx, error);
+                        }
                         return;
                     }
                 };
@@ -1929,7 +1900,13 @@ impl Lighter {
                     if error.outcome == Some(Outcome::Unknown) {
                         self.decoded_unknown_telemetry(cx, response.status, &error);
                     }
-                    self.trade_finish(cx, error);
+                    if !self.sweep_failed(cx, &error, true) {
+                        self.trade_finish(cx, error);
+                    }
+                    return;
+                }
+                if self.trading.active.as_ref().unwrap().sweep.is_some() {
+                    self.sweep_acked(cx, &context);
                     return;
                 }
                 let ids: Vec<String> = match self.trading.active.as_ref().unwrap().steps.front() {
@@ -1946,15 +1923,19 @@ impl Lighter {
                 };
                 // The ACK proves the sequencer queued it, not that it rests or
                 // filled. Ordinary placements wait for venue proof; a put-back
-                // keeps its own RestoreProof, and groups their stream proof.
+                // keeps its own RestoreProof, and groups their stream proof, except
+                // on a frame-fed engine: it has no stream, so it reads their rows too.
                 let job = self.trading.active.as_ref().unwrap();
-                let prove = matches!(job.steps.front(), Some(Step::Place(_)))
-                    && !job.protection.as_ref().is_some_and(|edit| edit.restoring);
+                let read_group =
+                    cx.frame_fed() && matches!(job.steps.front(), Some(Step::Group { .. }));
+                let prove = read_group
+                    || matches!(job.steps.front(), Some(Step::Place(_)))
+                        && !job.protection.as_ref().is_some_and(|edit| edit.restoring);
                 // A plain limit modify the venue refuses (margin) fails its tx (AGT-77).
                 let prove_modify =
                     matches!(job.steps.front(), Some(Step::Modify(_))) && job.protection.is_none();
                 let shapes: Vec<placement::Shape> = match job.steps.front() {
-                    Some(Step::Place(orders)) => orders
+                    Some(Step::Place(orders) | Step::Group { orders, .. }) => orders
                         .iter()
                         .map(|p| placement::Shape::of(&p.native))
                         .collect(),
@@ -1992,7 +1973,9 @@ impl Lighter {
                 let step = job.steps.pop_front().unwrap();
                 // The next transaction gets its own fresh-nonce retry.
                 job.retried_nonce = false;
-                if let Step::Group { orders, .. } = &step {
+                if let Step::Group { orders, .. } = &step
+                    && !read_group
+                {
                     let job = self.trading.active.as_mut().unwrap();
                     job.group_accepted
                         .extend(orders.iter().map(|p| p.order.id.clone()));
@@ -2036,17 +2019,9 @@ impl Lighter {
                         {
                             job.amend_filled = true;
                         }
-                        if self.trading.active.as_ref().unwrap().protection.is_some() {
-                            self.trading
-                                .active
-                                .as_mut()
-                                .unwrap()
-                                .steps
-                                .push_front(Step::CancelProof);
-                        } else {
-                            self.record_cancel(&order.id, cx.now);
-                            cx.store.remove_orders(&[&order.id]);
-                        }
+                        // Only a protective edit cancels here; plain cancels are a sweep's.
+                        let job = self.trading.active.as_mut().unwrap();
+                        job.steps.push_front(Step::CancelProof);
                     }
                     Step::Setting {
                         leverage: asked_leverage,
@@ -2090,6 +2065,7 @@ impl Lighter {
                     if !prove_modify {
                         self.trade_await_proof(cx, |deadline, token| {
                             placement::Proof::new(receipt, ids, hashes, shapes, deadline, token)
+                                .of_group(read_group)
                         });
                         return;
                     }
@@ -2167,7 +2143,7 @@ impl Lighter {
 
     pub(crate) fn trade_failed(&mut self, cx: &mut Cx<'_, Pending>, request: Request, error: &str) {
         if let Request::Reference(read) = request {
-            self.trade_reference_rejected(cx, &read, not_sent(error));
+            self.trade_reference_rejected(cx, *read, not_sent(error));
             return;
         }
         if self.trading.active.is_none() {
@@ -2191,14 +2167,19 @@ impl Lighter {
                     "Lighter cancellation proof unavailable: {error}; check Open Orders"
                 )),
             ),
+            Request::Nonce if self.sweep_retry_nonce(cx) => {}
             Request::Nonce => self.trade_finish(cx, not_sent(error).kind(ErrorKind::Network)),
             Request::Submit(s) => {
                 self.submission_uncertain(cx, &s.effect);
                 let error = uncertain(format!(
                     "Lighter didn’t confirm this change: {error}. Check your open orders before trying again."
                 ));
-                let error = self.note_replacement_lost(&s.effect, error);
-                self.trade_finish(cx, error.kind(ErrorKind::Network));
+                let error = self
+                    .note_replacement_lost(&s.effect, error)
+                    .kind(ErrorKind::Network);
+                if !self.sweep_failed(cx, &error, false) {
+                    self.trade_finish(cx, error);
+                }
             }
         }
     }
@@ -2330,6 +2311,9 @@ impl Lighter {
 
     fn trade_finish(&mut self, cx: &mut Cx<'_, Pending>, error: impl Into<VenueError>) {
         let mut error = error.into();
+        if self.sweep_ended(cx, &error) {
+            return;
+        }
         if error.outcome == Some(Outcome::NotSent)
             && let Some(job) = self.trading.active.as_mut()
         {
@@ -2947,7 +2931,10 @@ impl Lighter {
             } else {
                 return None;
             }
-        } else if operation == Operation::Read {
+        } else if operation == Operation::Read
+            // Independent writes are lent only to a Plan that is already admitted.
+            && !job.sweep.as_ref().is_some_and(|sweep| sweep.unlent)
+        {
             cx.preflight_read_context(
                 &job.preflight,
                 Policy {
@@ -3177,6 +3164,11 @@ impl Lighter {
         }) else {
             return;
         };
+        if job.sweep.is_some() && job.condition.take().is_some() {
+            job.waiting_plan = false;
+            self.sweep_finish(cx, None);
+            return;
+        }
         if let Some(outcome) = job.proof.as_mut().and_then(|proof| proof.outcome.take()) {
             job.condition = None;
             job.waiting_plan = false;
@@ -3292,7 +3284,7 @@ impl Lighter {
         error: VenueError,
     ) {
         if let Request::Reference(read) = request {
-            self.trade_reference_rejected(cx, &read, error.outcome(Outcome::NotSent));
+            self.trade_reference_rejected(cx, *read, error.outcome(Outcome::NotSent));
             return;
         }
         if self.trading.active.is_none() {
@@ -3308,10 +3300,17 @@ impl Lighter {
         } else {
             error
         };
-        if let Request::Submit(submission) = request
-            && error.outcome != Some(Outcome::NotSent)
-        {
-            self.submission_uncertain(cx, &submission.effect);
+        match request {
+            Request::Submit(submission) => {
+                if error.outcome != Some(Outcome::NotSent) {
+                    self.submission_uncertain(cx, &submission.effect);
+                }
+                if self.sweep_failed(cx, &error, false) {
+                    return;
+                }
+            }
+            Request::Nonce if self.sweep_retry_nonce(cx) => return,
+            _ => {}
         }
         self.trade_finish(cx, error);
     }
@@ -3334,6 +3333,9 @@ impl Lighter {
                 .is_some_and(|own| own.owner() == plan.owner()),
         });
         if !matches {
+            return;
+        }
+        if self.sweep_ended(cx, &error) {
             return;
         }
         if let Some(proof) = self

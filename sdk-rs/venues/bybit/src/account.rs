@@ -38,7 +38,7 @@ const HYRO_REFRESH_SPACING_MS: f64 = 1_000.0;
 const SAFETY_RECONCILE_MS: f64 = 60_000.0;
 /// /v5/position/list lags the private stream: a read issued this soon after a
 /// symbol's frame may omit it, so the frame wins (TS merges for the same 1 s).
-const POSITION_FRAME_GUARD_MS: f64 = 1_000.0;
+pub(crate) const POSITION_FRAME_GUARD_MS: f64 = 1_000.0;
 /// How long the per-tick position read outlives the last open position, so a
 /// lagging read that wrongly showed flat is repaired before the safety reconcile.
 const POSITION_READ_TAIL_MS: f64 = 30_000.0;
@@ -196,6 +196,15 @@ pub enum Request {
         parent: String,
         symbol: String,
         stop_loss: bool,
+    },
+    /// The side a split close was for, once its lots are answered (TEAL-1350).
+    ClosePosition {
+        command: safe_cex_engine::CommandId,
+    },
+    /// How an order a cancel found gone ended (`Venue::read_gone_order`).
+    GoneOrder {
+        token: u64,
+        id: String,
     },
 }
 
@@ -508,6 +517,11 @@ impl Request {
 }
 
 impl AccountState {
+    /// When this symbol's last position frame arrived, while it still outranks a read.
+    pub(crate) fn position_frame_at(&self, symbol: &str) -> Option<f64> {
+        self.position_frames_at.get(symbol).copied()
+    }
+
     fn mark_orders_stale(&mut self) {
         self.orders_stale = true;
         self.orders_stale_unproven = None;
@@ -925,7 +939,11 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         Some("PartialStopLoss" | "PartialTakeProfit") if hyro => Some("Partial"),
         _ => None,
     });
-    let position_bound = matches!(tpsl_mode, Some("Full" | "Partial"));
+    // A trigger entry carrying its own stop has a `tpslMode` too: there it is the leg's mode, and
+    // the row still opens a position (live 2026-12-27, TEAL-1286).
+    let trigger_entry =
+        !hyro && stop_order_type == Some("Stop") && !o.reduce_only && !o.close_on_trigger;
+    let position_bound = !trigger_entry && matches!(tpsl_mode, Some("Full" | "Partial"));
     let create_type = present(&o.create_type);
     let from_create_type = position_bound
         .then(|| match create_type? {
@@ -2059,7 +2077,7 @@ impl BybitLinear {
         );
         // An overtaken snapshot may still publish rows, but never proves absence.
         cx.store
-            .reconcile_positions(snapshot.unlisted.is_empty() && !moved);
+            .reconcile_positions_except(!moved, &snapshot.unlisted);
         cx.store.set_hedged(false);
         self.account.wallet = snapshot.wallet;
         self.account.coins = Some(snapshot.coins);
@@ -3052,12 +3070,12 @@ impl BybitLinear {
                 {
                     // EC_PostOnlyWillTakeLiquidity: native post-only cancellation.
                     // https://bybit-exchange.github.io/docs/v5/enum#rejectreason
-                    if reason == POST_ONLY_REJECT_REASON {
-                        let error = VenueError::post_only_refused(reason, reason);
-                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                    let error = if reason == POST_ONLY_REJECT_REASON {
+                        VenueError::post_only_refused(reason, reason)
                     } else {
-                        cx.notice(Level::Error, code::ORDER_REJECTED, reason.to_owned());
-                    }
+                        VenueError::new(reason)
+                    };
+                    cx.exchange_cancelled_row(mapped.orders.first(), &error);
                 }
                 let final_status = if status == "Filled" {
                     OrderStatus::Closed
@@ -3638,6 +3656,12 @@ impl BybitLinear {
             }
         }
         match request {
+            Request::GoneOrder { token, id } => {
+                let end = outcome
+                    .ok()
+                    .and_then(|body| crate::trading::order_end(body, &id));
+                cx.gone_order_read(token, end);
+            }
             Request::AttachedLeg {
                 command,
                 parent,
@@ -3649,6 +3673,9 @@ impl BybitLinear {
                     attached_leg_state(body, &parent, &symbol, stop_loss)
                 });
                 self.attached_leg_read(cx, command, &parent, stop_loss, state);
+            }
+            Request::ClosePosition { command } => {
+                self.close_position_read(cx, command, outcome.ok());
             }
             Request::FillRepair {
                 order_id,
@@ -3951,6 +3978,11 @@ impl BybitLinear {
                             self.account.coins = Some(coins);
                             self.account.spot_coins = spot;
                             self.commit_balance(cx);
+                            if self.account.spot_coins.is_some()
+                                && self.category == self.primary_category
+                            {
+                                cx.store.currency_balances_read();
+                            }
                         }
                     }
                     Err(message) => {
@@ -4366,8 +4398,9 @@ impl BybitLinear {
             cx.store.set_position_greeks(greek_rows);
         }
         self.positions_loaded.insert(self.category);
-        if !join.rejected.any() && !frame_held && join.unlisted.is_empty() {
-            self.positions_clean.insert(self.category);
+        if !join.rejected.any() && !frame_held {
+            self.positions_clean
+                .insert(self.category, join.unlisted.clone());
         } else {
             self.positions_clean.remove(&self.category);
         }
@@ -4382,12 +4415,19 @@ impl BybitLinear {
                 .into_iter()
                 .map(Category::as_str)
                 .collect();
+            let categories = self.categories();
+            let missing: Vec<String> = categories
+                .iter()
+                .filter_map(|c| self.positions_clean.get(c))
+                .flatten()
+                .cloned()
+                .collect();
             cx.store.reconcile_positions_part(
                 !self.option_degraded
-                    && self
-                        .categories()
+                    && categories
                         .iter()
-                        .all(|c| self.positions_clean.contains(c)),
+                        .all(|c| self.positions_clean.contains_key(c)),
+                &missing,
                 self.category.as_str(),
                 &account,
             );
@@ -4606,6 +4646,25 @@ mod tests {
         );
         assert_eq!((moved.free, moved.used), (read.free, read.used));
         assert_eq!((read.free, moved.upnl), (905.0, 30.0));
+    }
+
+    /// TEAL-1293, read live 2026-12-27 with the figures replaced: Bybit sends no `free` and leaves
+    /// `availableToWithdraw` empty, so what a Spot sell can spend is the wallet less what is locked.
+    #[test]
+    fn a_bought_spot_coin_is_free_less_what_is_locked() {
+        for (locked, free) in [("0", 0.999), ("0.5", 0.499), ("0.999", 0.0)] {
+            let json = serde_json::json!({"accountType":"UNIFIED", "totalInitialMargin":"0", "totalAvailableBalance":"500",
+                "coin":[{"coin":"LTC", "equity":"0.999", "walletBalance":"0.999", "usdValue":"99.9", "locked":locked,
+                    "bonus":"0", "availableToWithdraw":"", "availableToBorrow":"", "totalOrderIM":"0",
+                    "totalPositionIM":"0", "borrowAmount":"0.000000000000000000", "spotBorrow":"0",
+                    "marginCollateral":true, "collateralSwitch":true}]})
+            .to_string();
+            let account: WalletAccount<'_> = serde_json::from_str(&json).unwrap();
+            let wallet = Wallet::from_wire(&account);
+            let coins = SpotCoin::all(&account);
+            let read = coins[0].free(&wallet, MarginType::Cross).unwrap();
+            assert!((read - free).abs() < 1e-12, "locked {locked}: {read}");
+        }
     }
 
     #[test]
@@ -4856,6 +4915,49 @@ mod row_class_tests {
                     Some(scope)
                 );
             }
+        }
+    }
+
+    /// TEAL-1286: a trigger entry with its own stop carries the stop's `tpslMode`. It stays an opening order, never a
+    /// position's stop, and its stop is read as its leg.
+    #[test]
+    fn a_trigger_entry_with_its_own_stop_opens_and_its_stop_is_its_leg() {
+        let rows = include_str!("wire_rows/live-entry-stops.jsonl");
+        let live = rows.lines().next().unwrap();
+        let mapped = |json: &str, hyro| {
+            let row: OrderRow<'_> = serde_json::from_str(json).unwrap();
+            map_order(&row, &Store::default(), 1., hyro).unwrap()
+        };
+        for (symbol, mode) in [
+            ("BTCUSDT", "Partial"),
+            ("BTCUSDT", "Full"),
+            ("BTCUSD", "Partial"),
+        ] {
+            let json = live.replace("BTCUSDT", symbol).replace("Partial", mode);
+            let row = mapped(&json, false);
+            assert!(!row.position_bound, "{symbol} {mode}");
+            let [entry, stop] = &row.orders[..] else {
+                panic!("the entry and its stop: {:?}", row.orders);
+            };
+            assert_eq!(
+                (entry.kind, entry.side, entry.price, entry.amount),
+                (OrderType::Conditional, OrderSide::Buy, 110., 1.)
+            );
+            assert!(!entry.reduce_only);
+            assert_eq!(entry.close, Some(false));
+            let scope = |order: &Order| order.extra.as_ref().and_then(|extra| extra.stop_scope);
+            assert_eq!(scope(entry), None);
+            assert_eq!(
+                (stop.kind, stop.side, stop.price),
+                (OrderType::StopLoss, OrderSide::Sell, 104.)
+            );
+            assert_eq!(stop.parent_id.as_deref(), Some("trigger-entry"));
+            assert_eq!(scope(stop), Some(StopScope::Position));
+        }
+        // A closing `Stop` row keeps its reading, and HyroTrader's rows were not measured.
+        let closing = live.replace("\"reduceOnly\":false", "\"reduceOnly\":true");
+        for (json, hyro) in [(closing.as_str(), false), (live, true)] {
+            assert_eq!(mapped(json, hyro).orders[0].kind, OrderType::StopLoss);
         }
     }
 

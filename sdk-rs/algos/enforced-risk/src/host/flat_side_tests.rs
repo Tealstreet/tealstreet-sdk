@@ -155,6 +155,7 @@ impl Scene {
             positions_undated: self.positions_undated,
             private_live: self.private_live,
             orders_loaded: self.orders_loaded,
+            orders_list_read: self.orders_loaded,
             orders_stale: self.orders_stale,
             positions_stale: self.positions_stale,
             account_orders_read_at: None,
@@ -492,8 +493,8 @@ fn the_next_trade_is_priced_from_the_balance_at_its_first_entry() {
     }
 }
 
-// Rust only (TEAL-1099): the web still drops it once an out-of-date order list has waited 15 s. An out-of-date or
-// unread list proves no entry gone or filled, however long it lasts; the first current ones do.
+// TEAL-1099: an out-of-date or unread list proves no entry gone or filled, however long it lasts; the first current
+// ones do.
 #[test]
 fn only_current_lists_drop_a_resting_record() {
     for positions_complete in [true, false] {
@@ -523,6 +524,27 @@ fn only_current_lists_drop_a_resting_record() {
             scene.begin_round();
             assert_eq!(scene.frozen(true), None, "{list}");
         }
+    }
+}
+
+// TEAL-1099, NX #12522: a position only an out-of-date list shows may be the last trade's. It freezes a side with no
+// record, so a balance tick cannot move its stop, and replaces none a side already has.
+#[test]
+fn a_position_on_an_out_of_date_list_replaces_no_record() {
+    let mut resting = Scene::new();
+    resting.round();
+    let mut bare = Scene::new();
+    bare.orders.clear();
+    for (mut scene, case) in [(resting, "a resting entry's"), (bare, "none")] {
+        let before = scene.frozen(true);
+        scene.positions = vec![long(0.01)];
+        scene.positions_stale = true;
+        scene.balance = 20_000.0;
+        scene.round();
+        assert_eq!(scene.frozen(true), before.or(Some(200.0)), "{case}");
+        scene.balance = 30_000.0;
+        scene.round();
+        assert_eq!(scene.frozen(true), before.or(Some(200.0)), "{case}");
     }
 }
 

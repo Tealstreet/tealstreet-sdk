@@ -254,10 +254,16 @@ fn a_frame_fed_start_reads_only_public_contracts_and_opens_no_socket() {
 }
 
 #[test]
-fn a_place_refuses_until_the_mode_is_known_then_sends_only_itself() {
+fn a_place_reads_an_unknown_mode_and_sends_only_itself_once_it_is_known() {
     let mut h = Harness::frame_fed();
     h.load();
     h.place(7);
+    assert_eq!(h.requests.len(), 1, "{:?}", h.paths());
+    let read = h.take("/positionSide/dual");
+    h.event(Event::HttpFailed {
+        request: read.id,
+        error: "connection reset",
+    });
     assert!(
         h.failed
             .iter()

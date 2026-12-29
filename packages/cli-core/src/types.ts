@@ -111,7 +111,7 @@ export interface ExchangeLike {
   placeOrder?: (opts: PlaceOrderOpts) => Promise<string[]>;
   placeOrders?: (opts: PlaceOrderOpts[]) => Promise<string[]>;
   updateOrder?: (opts: UpdateOrderOpts) => Promise<string[]>;
-  cancelOrders?: (orders: Order[]) => Promise<void>;
+  cancelOrders?: (orders: Order[], telemetry?: null, options?: { withoutStop?: boolean }) => Promise<void>;
   cancelSymbolOrders?: (symbol: string) => Promise<void>;
   // Nuke methods
   nuke?: (retries?: number) => Promise<void | NukeResult>;
@@ -196,6 +196,8 @@ export interface CLIPlatformAdapter {
   createExchange(account: ExchangeAccountConfig): Promise<ExchangeLike>;
   startExchange(exchange: ExchangeLike): Promise<void>;
   stopExchange(exchange: ExchangeLike): Promise<void>;
+  /** Connect a saved account, or join its connect if one is running: one account never gets two connections. */
+  connectAccount?(account: ExchangeAccountConfig): Promise<ExchangeLike>;
   /** Get exchange instance by account name (returns undefined if not connected) */
   getExchange?(accountName: string): ExchangeLike | undefined;
   /** Check if an account is connected */
