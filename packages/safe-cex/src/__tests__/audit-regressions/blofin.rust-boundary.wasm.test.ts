@@ -51,6 +51,7 @@ it.each([false, true])(
         if (path.endsWith('/tickers')) return ok([{ instId: 'BTC-USDT', last: '60000' }]);
         if (path.endsWith('/margin-mode')) return ok({ marginMode: 'cross' });
         if (path.endsWith('/position-mode')) return ok({ positionMode: 'net_mode' });
+        if (path.endsWith('/account/config')) return ok({ accountLevel: '0' });
         if (path.endsWith('/batch-leverage-info'))
           return ok(
             hedged

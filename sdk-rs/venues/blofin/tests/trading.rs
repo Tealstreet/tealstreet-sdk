@@ -2246,6 +2246,7 @@ fn normal_batches_partition_instrument_and_margin_without_reordering_ids() {
         tick: TimerId(0),
         now: 0.0,
         start: 0.0,
+        scripts_usdc: false,
     };
     h.collect_at(0.);
     let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();

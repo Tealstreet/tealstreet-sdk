@@ -23,7 +23,9 @@ use safe_cex_engine::{Fill, OrderSnapshotToken};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+mod balance;
 mod venue_state;
+use balance::Margin;
 
 /// BloFin counts REST limits per one-minute window, so a 418/429 without
 /// `Retry-After` waits out a whole window before the settings read retries.
@@ -183,7 +185,7 @@ pub(crate) struct Account {
     /// Several positions may share a side, and one stream message may hold only one of them.
     multi_position: bool,
     pub positions_revision: u64,
-    pub balance_revision: u64,
+    balances: balance::Balances,
     pub settings_revision: u64,
     orders_busy: bool,
     startup_started: bool,
@@ -365,10 +367,9 @@ pub enum Request {
     },
     Positions {
         positions: SnapshotBuilder<String, Position>,
-        used: f64,
-        upnl: f64,
+        margin: Margin,
         positions_revision: u64,
-        balance_revision: u64,
+        balance_revisions: [u64; 2],
         failed: bool,
         read: u32,
         /// Owned rows on a market the catalogue does not list.
@@ -376,14 +377,18 @@ pub enum Request {
     },
     Balance {
         positions: SnapshotBuilder<String, Position>,
-        used: f64,
-        upnl: f64,
+        margin: Margin,
         wallet: f64,
         positions_revision: u64,
-        balance_revision: u64,
+        balance_revisions: [u64; 2],
         failed: bool,
         read: u32,
         unlisted: Vec<String>,
+    },
+    /// Whether the account is unified: such an account has no separate USDC account.
+    Level,
+    UsdcBalance {
+        revision: u64,
     },
     Orders {
         family: u8,
@@ -403,6 +408,9 @@ pub enum Request {
     },
 }
 impl Request {
+    fn reads_usdc_account(&self) -> bool {
+        matches!(self, Self::Level | Self::UsdcBalance { .. })
+    }
     fn reconciles(&self) -> bool {
         matches!(
             self,
@@ -902,6 +910,7 @@ impl Blofin {
         self.positions_stream_gap(cx);
         if self.account.margin.is_some() && self.account.mode_loaded {
             self.refresh_account(cx);
+            self.refresh_usdc_account(cx, true);
             self.refresh_orders(cx, 1);
         }
     }
@@ -943,16 +952,34 @@ impl Blofin {
             "/api/v1/account/positions",
             Request::Positions {
                 positions: SnapshotBuilder::default(),
-                used: 0.0,
-                upnl: 0.0,
+                margin: Margin::default(),
                 positions_revision: self.account.positions_revision,
-                balance_revision: self.account.balance_revision,
+                balance_revisions: self.account.balances.revisions(),
                 failed: false,
                 read: self.account.positions_read,
                 unlisted: Vec::new(),
             },
             true,
         );
+    }
+    /// The USDC account, behind a check that this account has one of its own. Its stream keeps it
+    /// current, so once read it is polled less often than USDT: reads share one limit per address.
+    fn refresh_usdc_account(&mut self, cx: &mut Cx<'_, Pending>, now: bool) {
+        if cx.frame_fed()
+            || self.account.balances.reading
+            || self.account.startup_rejected
+            || !self.signed()
+            || !(now || cx.now >= self.account.balances.due_at)
+        {
+            return;
+        }
+        self.account.balances.reading = true;
+        self.account.balances.due_at = f64::NEG_INFINITY;
+        self.private_read(cx, "/api/v1/account/config", Request::Level, false);
+    }
+    fn usdc_account_settled(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.balances.reading = false;
+        self.account.balances.due_at = cx.now + balance::USDC_POLL_MS;
     }
     /// `readPositions`: wait on the next read. One already out may predate the
     /// close, so it is followed by a new read and never answers.
@@ -1505,8 +1532,7 @@ impl Blofin {
         match request {
             Request::Positions {
                 positions,
-                used,
-                upnl,
+                margin,
                 failed,
                 unlisted,
                 ..
@@ -1535,8 +1561,7 @@ impl Blofin {
                             return;
                         }
                         // As the stream does, account totals still cover the native row.
-                        *used += p.maintenance_margin.0;
-                        *upnl += p.unrealized_pnl.0;
+                        margin.add(&p.inst_id, p.maintenance_margin.0, p.unrealized_pnl.0);
                         cx.notice(
                             Level::Warn,
                             code::ROW_SKIPPED,
@@ -1552,8 +1577,7 @@ impl Blofin {
                         unlisted.push(p.inst_id.to_string());
                     }
                     if let Some(position) = self.map_position(cx, &p) {
-                        *used += p.maintenance_margin.0;
-                        *upnl += position.unrealized_pnl;
+                        margin.add(&p.inst_id, p.maintenance_margin.0, position.unrealized_pnl);
                         positions.push(position);
                     } else if p.positions.0 != 0.0
                         && (p.inst_type.is_empty() || p.inst_type.eq_ignore_ascii_case("SWAP"))
@@ -1796,6 +1820,8 @@ impl Blofin {
         request: Request,
         response: Response<'_>,
     ) {
+        // These two neither start nor end the backoff the other private reads share.
+        let usdc_account = request.reads_usdc_account();
         if let Err(e) = check(&response) {
             let gate = match request {
                 Request::Margin { .. } => Some(StartupRead::Margin),
@@ -1814,7 +1840,13 @@ impl Blofin {
                 }
                 return;
             }
-            if response.body.contains("152401") || response.body.contains("152406") {
+            if usdc_account {
+                if let Request::UsdcBalance { .. } = request
+                    && balance::usdc_out_of_reach(response.body)
+                {
+                    self.account.balances.usdc_out_of_reach();
+                }
+            } else if response.body.contains("152401") || response.body.contains("152406") {
                 self.account.auth_failures += 1;
             }
             self.account.read_error = read_refusal(&response, &e);
@@ -1822,7 +1854,9 @@ impl Blofin {
             self.account.read_error = None;
             return;
         }
-        self.account.auth_failures = 0;
+        if !usdc_account {
+            self.account.auth_failures = 0;
+        }
         match request {
             Request::GoneOrder {
                 token,
@@ -1926,10 +1960,9 @@ impl Blofin {
             }
             Request::Positions {
                 positions,
-                used,
-                upnl,
+                margin,
                 positions_revision,
-                balance_revision,
+                balance_revisions,
                 failed: false,
                 read,
                 unlisted,
@@ -1938,11 +1971,10 @@ impl Blofin {
                 "/api/v1/asset/balances?accountType=futures",
                 Request::Balance {
                     positions,
-                    used,
-                    upnl,
+                    margin,
                     wallet: 0.0,
                     positions_revision,
-                    balance_revision,
+                    balance_revisions,
                     failed: false,
                     read,
                     unlisted,
@@ -1951,11 +1983,10 @@ impl Blofin {
             ),
             Request::Balance {
                 positions,
-                used,
-                upnl,
+                margin,
                 wallet,
                 positions_revision,
-                balance_revision,
+                balance_revisions,
                 failed: false,
                 read,
                 unlisted,
@@ -1981,16 +2012,42 @@ impl Blofin {
                     self.arm_positions_reread(cx);
                 }
                 self.read_fresh_positions_again(cx, read);
-                if balance_revision == self.account.balance_revision {
-                    let used = round_usd(used);
-                    let upnl = round_usd(upnl);
-                    cx.store.set_balance(Balance {
-                        used,
-                        upnl,
-                        free: clean(clean(round_usd(wallet) + upnl) - used),
-                        total: round_usd(wallet),
-                    });
+                self.account
+                    .balances
+                    .futures_read(wallet, margin, balance_revisions);
+                self.account.balances.publish(cx);
+            }
+            Request::Level => match balance::unified(response.body) {
+                Some(unified) => {
+                    self.account.balances.set_unified(unified);
+                    self.account.balances.publish(cx);
+                    if unified {
+                        self.usdc_account_settled(cx);
+                    } else {
+                        self.private_read(
+                            cx,
+                            "/api/v1/asset/balances?accountType=usdc_contract",
+                            Request::UsdcBalance {
+                                revision: self.account.balances.revisions()[balance::USDC],
+                            },
+                            // Whole, not streamed: a refusal has no list, and its code matters.
+                            false,
+                        );
+                    }
                 }
+                None => self.account_failed(cx, Request::Level, "Unknown BloFin account level"),
+            },
+            Request::UsdcBalance { revision } => {
+                let Ok(Data { data: rows }) =
+                    serde_json::from_str::<Data<Vec<AssetRow>>>(response.body)
+                else {
+                    let error = "Malformed BloFin USDC account";
+                    return self.account_failed(cx, Request::UsdcBalance { revision }, error);
+                };
+                let wallet = rows.iter().map(|row| row.balance.0).sum();
+                self.account.balances.usdc_read(wallet, revision);
+                self.account.balances.publish(cx);
+                self.usdc_account_settled(cx);
             }
             Request::Orders {
                 family,
@@ -2324,6 +2381,7 @@ impl Blofin {
         {
             self.account.startup_started = true;
             self.refresh_account(cx);
+            self.refresh_usdc_account(cx, true);
             self.refresh_orders(cx, 1);
         }
     }
@@ -2353,6 +2411,19 @@ impl Blofin {
                     .unwrap_or_else(|| VenueError::new(error));
                 self.account.fresh_positions.failed(cx, 0, read, &fresh);
                 self.read_fresh_positions_again(cx, read);
+            }
+            // Asked again at the next poll; until then the last known balance stands.
+            Request::Level => self.account.balances.reading = false,
+            Request::UsdcBalance { .. } => {
+                self.account.balances.reading = false;
+                if self.account.balances.usdc_missed() {
+                    cx.notice(
+                        Level::Warn,
+                        code::REQUEST_FAILED,
+                        "BloFin's USDC account could not be read; the balance covers USDT only",
+                    );
+                }
+                self.account.balances.publish(cx);
             }
             Request::GoneOrder { token, .. } => return cx.gone_order_read(token, None),
             Request::Margin { .. } => self.setting_unsettled(cx, StartupRead::Margin),
@@ -2686,16 +2757,18 @@ impl Blofin {
                     let mut positions = Vec::new();
                     let mut unlisted = HashSet::new();
                     let mut malformed = HashSet::new();
-                    let mut used = 0.0;
-                    let mut upnl = 0.0;
+                    let mut margin = Margin::default();
                     for raw in rows {
                         match serde_json::from_str::<PositionRow<'_>>(raw.get()) {
                             Ok(row) => {
                                 // Account totals cover every native position, including
                                 // instruments outside the tradable market catalog. Sum
                                 // raw PnL before any per-market display rounding.
-                                used += row.maintenance_margin.0;
-                                upnl += row.unrealized_pnl.0;
+                                margin.add(
+                                    &row.inst_id,
+                                    row.maintenance_margin.0,
+                                    row.unrealized_pnl.0,
+                                );
                                 if let Some(position) = self.map_position(cx, &row) {
                                     positions.push(position);
                                 } else if row.positions.0 != 0.0
@@ -2758,36 +2831,34 @@ impl Blofin {
                         self.commit_positions(cx, positions);
                     }
                     // No wallet balance here: a first read still out must load it (TEAL-1133).
-                    let balance_loaded = cx.store.loaded().balance;
-                    if balance_loaded {
-                        self.account.balance_revision += 1;
-                    }
+                    let balance_read = self.account.balances.positions_heard();
                     if proven && !same {
                         // Closed or left out, or on a market not listed: only a read tells.
                         self.refresh_account(cx);
                     }
-                    if !balance_loaded {
+                    if !balance_read {
                         return;
                     }
                     if malformed.is_empty() {
-                        let mut balance = cx.store.balance().clone();
-                        balance.used = round_usd(used);
-                        balance.upnl = round_usd(upnl);
-                        cx.store.set_balance(balance);
+                        self.account.balances.positions_pushed(margin);
+                        self.account.balances.publish(cx);
                     }
                 } else {
                     self.lost_position_update(cx);
                 }
             }
             // Equity alone, without the margin in use: the first balance is the read's (TEAL-1133).
-            "account" if cx.store.loaded().balance => {
+            channel @ ("account" | "usdc-account") => {
                 if let Ok(Data { data: row }) = serde_json::from_str::<Data<AccountRow>>(text) {
-                    self.account.balance_revision += 1;
-                    let mut balance = cx.store.balance().clone();
-                    let total = round_usd(row.total_equity.0);
-                    balance.free = clean(total - balance.used);
-                    balance.total = clean(total - balance.upnl);
-                    cx.store.set_balance(balance);
+                    let part = if channel == "account" {
+                        balance::USDT
+                    } else {
+                        balance::USDC
+                    };
+                    self.account
+                        .balances
+                        .equity_pushed(part, row.total_equity.0);
+                    self.account.balances.publish(cx);
                 }
             }
             _ => {}
@@ -3086,6 +3157,7 @@ impl Blofin {
             self.account.tick = None;
             if self.account.margin.is_some() && self.account.mode_loaded {
                 self.refresh_account(cx);
+                self.refresh_usdc_account(cx, false);
                 self.refresh_orders(cx, 1);
             }
             let not_before_ms = if self.account.auth_failures > 0 {
@@ -3189,6 +3261,7 @@ impl Request {
         use safe_cex_engine::startup::Sections as S;
         match self {
             Self::Balance { .. } => S::BALANCE.union(S::POSITIONS),
+            Self::Level | Self::UsdcBalance { .. } => S::BALANCE,
             Self::Positions { .. } => S::BALANCE.union(S::POSITIONS),
             Self::Orders { .. } => S::ORDERS,
             Self::Margin { .. } | Self::Mode { .. } => S::ACCOUNT,

@@ -7706,7 +7706,7 @@
     {
       "venue": "blofin",
       "tape": "sdk-rs/harness/tapes/blofin-private.jsonl",
-      "tapeSha256": "c88c25276644827647a5a67d6305a2839ef11b156cfe9a8f983c1630bae26b37",
+      "tapeSha256": "97e0069eeb747e52a60a663e99d025a4c806df7b2c80f6f2ed130fefbc0895f3",
       "diagnostics": [
         {
           "failures": [

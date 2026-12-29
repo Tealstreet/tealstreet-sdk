@@ -48,6 +48,26 @@ BloFin refuses some orders by cancelling them within seconds of `live`. An unfil
 did not ask for is `order.rejected`, under the ID the placement returned (`tpslId` for TP/SL, not the
 per-leg store ID). See `sdk-rs/README.md` "Orders decided after the placement answer" (TEAL-1184).
 
+**USDT and USDC are two separate accounts (TEAL-1380, `src/account/balance.rs`).** `asset/balances` is read for
+`futures` and for `usdc_contract`, and both `account` and `usdc-account` are followed. The code before read only the
+first, so an account holding USDC showed 0. Rules that are easy to break:
+
+- **A frame or read replaces only its own account's part.** Margin in use and PnL are split by the position's margin
+  coin (`Margin`, from `instId`). The account total is the sum, USDC at $1. Each part is also a `currency_balances`
+  row, as on Phemex, because an order can only spend its own account.
+- **A unified account has one account, counted once.** `account/config` `accountLevel` 1, 2 or 3 is unified: the USDC
+  account is not read, its stream is ignored and no currency rows are listed. The level is read before every USDC
+  read. An unreadable or unknown level is never guessed: the last balance stays, or none is loaded.
+- **An unread USDC account is not zero.** The first balance waits for it. Once read, it keeps its last value through
+  failed reads and is asked again at the next poll. Never read, it stops holding back USDT after three misses, or at
+  once on 152404 or 150010 (the key or account cannot use it): its row is then NaN, "no reading", so hosts hold back
+  USDC markets alone, and the total is USDT's.
+- It is polled every 30 s, not 10 s: BloFin limits requests by IP address, which hosted accounts share, and the stream
+  keeps it current.
+
+From BloFin's docs; the USDC read has not been checked on a live account. A unified account's futures rows are still
+added at face value, so a coin such as BTC held there is not priced. Pinned by `tests/usdc_account.rs`.
+
 **The first balance is a REST read's (TEAL-1133).** A `positions` push carries the margin in use and PnL, an
-`account` push the equity; neither alone is a balance. Until `loaded.balance`, both leave it alone and do not
-bump `balance_revision`, so the read still out is not discarded.
+`account` or `usdc-account` push the equity; neither alone is a balance. Until an account's own read lands, its
+pushes leave it alone and do not make that read stale.
