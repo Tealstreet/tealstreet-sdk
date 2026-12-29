@@ -269,8 +269,10 @@ does not say what its order filled. See "A cancel that finds its order already g
 
 An entry answered `51400` whose own stop-loss or take-profit the same cancel names is read before
 any of those (TEAL-1361): it may have filled, and then they protect a position. They are cancelled
-only when its row reads cancelled with a fill of exactly zero. Anything else, no answer included,
-keeps them, each reported as not sent, and the entry gets the result its row proves.
+only when its row reads cancelled with a fill of exactly zero. Anything else keeps them, each reported
+as not sent, and the entry gets the result its row proves. A read that fails in any way (an error
+status, an unreadable answer, a timeout, a dropped connection) keeps only that entry's own legs; the
+other cancels still go out.
 
 `51400` stays quiet behind any genuine sibling failure, its row Unknown. On the protective cancel/replace path, which still
 stops on a nonzero envelope, an already-absent row supplies the native code/reason

@@ -338,7 +338,6 @@ fn what_failed_beside_the_named_orders_is_still_told() {
     }
 }
 
-/// A leg follows its cancelled entry, never one whose cancel failed: that one keeps its stop.
 /// A cancel of `asked` where the store lists only `rows`; `1-…` rows are linked by family.
 fn unlisted(rows: Vec<Order>, asked: &[(&str, &str)]) -> Rig {
     let mut store = Store::default();
@@ -438,6 +437,7 @@ fn a_possible_entry_found_gone_keeps_the_stop() {
     assert_eq!(ends(&end), "yn");
 }
 
+/// A leg follows its cancelled entry, never one whose cancel failed: that one keeps its stop.
 #[test]
 fn a_leg_not_yet_begun_follows_only_a_cancelled_entry() {
     let bracket = || {

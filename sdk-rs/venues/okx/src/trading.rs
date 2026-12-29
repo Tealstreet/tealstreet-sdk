@@ -810,7 +810,13 @@ impl CancelReport {
 }
 /// 51400 covers a filled entry, whose stop now protects a position. So an entry with a named leg
 /// still to cancel is read first, and only a cancel with nothing filled lets that leg go.
-fn read_gone_entries(job: &mut Job, acks: &[Ack<'_>], requested: &[Requested]) {
+/// `independent`: the cancels behind a read still go out when it gets no answer.
+fn read_gone_entries(
+    job: &mut Job,
+    acks: &[Ack<'_>],
+    requested: &[Requested],
+    mut independent: impl FnMut() -> bool,
+) {
     let regular = |step: &Step| step.path == "/api/v5/trade/cancel-batch-orders";
     let at = (job.steps.iter().position(|step| !regular(step))).unwrap_or(job.steps.len());
     for (ack, target) in acks.iter().zip(requested) {
@@ -821,7 +827,7 @@ fn read_gone_entries(job: &mut Job, acks: &[Ack<'_>], requested: &[Requested]) {
         }
         let index = job.cancelling_regular.iter().position(|own| own == entry);
         match (index, step("/api/v5/trade/order", &(), 0, false)) {
-            (Some(index), Ok(mut read)) => {
+            (Some(index), Ok(mut read)) if independent() => {
                 read.query = Some(format!(
                     "instId={}&ordId={}",
                     safe_cex_engine::url::encode_component(&target.inst_id),
@@ -4341,7 +4347,10 @@ impl Okx {
                 .map(|(_, target)| target.id())
                 .collect();
             job.cancel_report.hold_legs(&refused, &mut job.steps);
-            read_gone_entries(job, &acks, &requested);
+            read_gone_entries(job, &acks, &requested, || {
+                let admitted = cx.plan_independent_writes(&request.context, 120, 120_000);
+                admitted.is_ok()
+            });
             // 51400 covers a fill too: each such order's own status decides (TEAL-1262).
             for (ack, target) in acks.iter().zip(&requested) {
                 if ack.s_code == "51400" {
@@ -4543,6 +4552,18 @@ impl Okx {
         mut error: VenueError,
         mut uncertain: bool,
     ) {
+        // A lost read proves nothing of its entry, whose legs stay: the other cancels go on.
+        if cx.independent_write_plan_active(&request.context)
+            && let Some(at @ CascadeStep::Gone(_)) =
+                (self.trading.jobs.get(&request.command)).and_then(|job| job.steps.front()?.cascade)
+        {
+            let unread = Response {
+                status: 200,
+                headers: "",
+                body: "",
+            };
+            return self.cascade_response(cx, request, unread, at);
+        }
         if cx.independent_write_plan_active(&request.context)
             && let Some(job) = self.trading.jobs.get_mut(&request.command)
             && let Some(CascadeStep::Cancel(index, kind)) =

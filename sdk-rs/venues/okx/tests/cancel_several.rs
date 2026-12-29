@@ -466,10 +466,139 @@ fn an_entry_already_gone_keeps_its_stop_unless_it_ended_unfilled() {
     }
 }
 
-/// No answer to that read proves nothing either: the stop stays, and its cancel is never sent.
+/// How the read of a gone entry can fail without saying anything of it.
+#[derive(Clone, Copy, Debug)]
+enum Lost {
+    Status(u16),
+    Unreadable,
+    Dropped,
+    TimedOut,
+}
+
+/// Cancels `ids` with entry 1 gone and its read lost: the algo IDs sent and the command's end.
+fn cancel_with_lost_read(ids: &[&str], lost: Lost) -> (Vec<String>, VenueError) {
+    let mut e = trading_engine();
+    e.store_mut().set_orders(vec![
+        row("1", OrderType::Limit, &format!("{LINK}B")),
+        row("2", OrderType::Limit, &format!("{OTHER_LINK}B")),
+        row("11_sl", OrderType::StopLoss, &format!("{LINK}s")),
+        row("12_tp", OrderType::TakeProfit, &format!("{LINK}t")),
+        row("21_sl", OrderType::StopLoss, &format!("{OTHER_LINK}s")),
+        row("22_tp", OrderType::TakeProfit, &format!("{OTHER_LINK}t")),
+        row("31_sl", OrderType::StopLoss, "standalone"),
+    ]);
+    let cancel = Command::CancelOrders {
+        command: OWNER,
+        ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+    };
+    e.handle(8., Event::Command(cancel));
+    let mut out = prepared(&mut e, 8.);
+    let (mut sent, mut ends) = (Vec::new(), Vec::new());
+    let mut timers = Vec::new();
+    for step in 0..60 {
+        let now = 9. + 1_000. * f64::from(step);
+        for action in std::mem::take(&mut out) {
+            match &action {
+                Action::Http(r) if r.url.contains("ordId=1") => {
+                    let (status, body) = match lost {
+                        Lost::Status(status) => (status, ""),
+                        Lost::Unreadable => (200, "<html>"),
+                        Lost::Dropped => {
+                            let error = "socket closed";
+                            e.handle(
+                                now,
+                                Event::HttpFailed {
+                                    request: r.id,
+                                    error,
+                                },
+                            );
+                            continue;
+                        }
+                        // Nothing comes: the call's own bound ends it.
+                        Lost::TimedOut => continue,
+                    };
+                    let response = safe_cex_engine::Response {
+                        status,
+                        headers: "",
+                        body,
+                    };
+                    e.handle(
+                        now,
+                        Event::HttpResponse {
+                            request: r.id,
+                            response,
+                        },
+                    );
+                }
+                Action::Http(r) if r.method == Method::Get => {
+                    let row = format!(
+                        r#"{{"instId":"BTC-USDT-SWAP","ordId":"2","clOrdId":"{OTHER_LINK}B","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}}"#
+                    );
+                    reply(&mut e, &action, &envelope(&row), now);
+                }
+                Action::Http(r) => {
+                    let mut rows: Vec<serde_json::Value> =
+                        serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+                    for row in &mut rows {
+                        let algo = row["algoId"].as_str().map(str::to_owned);
+                        let gone = row["ordId"] == "1";
+                        let (code, text) = if gone { GONE } else { ACCEPTED };
+                        sent.extend(algo);
+                        row["sCode"] = code.into();
+                        row["sMsg"] = text.into();
+                    }
+                    let body = serde_json::json!({"code":"2","msg":"","data":rows});
+                    reply(&mut e, &action, &body.to_string(), now);
+                }
+                Action::SetTimer { timer, at_ms } => timers.push((*timer, *at_ms)),
+                Action::Notice(Notice::CommandFailed { command, error }) => {
+                    assert_eq!(*command, OWNER);
+                    ends.push(error.clone());
+                }
+                Action::Notice(Notice::CommandDone { .. }) => panic!("not a success"),
+                _ => {}
+            }
+        }
+        let (due, later): (Vec<_>, Vec<_>) = timers.into_iter().partition(|(_, at)| *at <= now);
+        timers = later;
+        for (timer, _) in due {
+            e.handle(now, Event::TimerFired { timer });
+        }
+        out = prepared(&mut e, now);
+    }
+    assert_eq!(ends.len(), 1, "{lost:?} one terminal");
+    (sent, ends.remove(0))
+}
+
+/// No answer to that read proves nothing either: that entry's legs stay, and only those. Every
+/// cancel behind the read still goes out.
 #[test]
-fn an_entry_already_gone_keeps_its_stop_when_its_read_gets_no_answer() {
-    for status in [None, Some(503)] {
+fn an_entry_already_gone_keeps_only_its_own_legs_when_its_read_fails() {
+    for lost in [
+        Lost::Status(503),
+        Lost::Unreadable,
+        Lost::Dropped,
+        Lost::TimedOut,
+    ] {
+        let (sent, error) = cancel_with_lost_read(&["1", "11_sl"], lost);
+        assert!(sent.is_empty(), "{lost:?} {sent:?}");
+        assert_eq!(statuses(&error), ["unknown", "notSent"], "{lost:?}");
+
+        let ids = ["1", "2", "11_sl", "12_tp", "21_sl", "22_tp", "31_sl"];
+        let (sent, error) = cancel_with_lost_read(&ids, lost);
+        assert_eq!(sent, ["21", "22", "31"], "{lost:?}");
+        let expected = [
+            "unknown", "applied", "notSent", "notSent", "applied", "applied", "applied",
+        ];
+        assert_eq!(statuses(&error), expected, "{lost:?}");
+        assert!(error.message.contains("it was kept"), "{}", error.message);
+    }
+}
+
+/// How the entry ended is said once, whether the cancel went out whole or in parts.
+#[test]
+fn a_filled_entry_is_told_once() {
+    for ids in [&["1", "11_sl"][..], &["1", "11_sl", "404"]] {
         let mut e = trading_engine();
         e.store_mut().set_orders(vec![
             row("1", OrderType::Limit, &format!("{LINK}B")),
@@ -477,51 +606,21 @@ fn an_entry_already_gone_keeps_its_stop_when_its_read_gets_no_answer() {
         ]);
         let cancel = Command::CancelOrders {
             command: OWNER,
-            ids: vec!["1".into(), "11_sl".into()],
+            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
         };
-        e.handle(8., Event::Command(cancel));
-        let mut out = prepared(&mut e, 8.);
-        let mut ends = Vec::new();
-        for step in 0..20 {
-            let now = 9. + 1_000. * f64::from(step);
-            for action in std::mem::take(&mut out) {
-                match &action {
-                    Action::Http(r) if r.method == Method::Get => e.handle(
-                        now,
-                        match status {
-                            Some(status) => Event::HttpResponse {
-                                request: r.id,
-                                response: safe_cex_engine::Response {
-                                    status,
-                                    headers: "",
-                                    body: "",
-                                },
-                            },
-                            None => Event::HttpFailed {
-                                request: r.id,
-                                error: "socket closed",
-                            },
-                        },
-                    ),
-                    Action::Http(r) => {
-                        assert!(r.url.ends_with("cancel-batch-orders"), "{}", r.url);
-                        let gone = format!(
-                            r#"{{"code":"1","msg":"","data":[{{"ordId":"1","sCode":"{}","sMsg":"{}"}}]}}"#,
-                            GONE.0, GONE.1
-                        );
-                        reply(&mut e, &action, &gone, now);
-                    }
-                    Action::Notice(Notice::CommandFailed { command, error }) => {
-                        assert_eq!(*command, OWNER);
-                        ends.push(statuses(error));
-                    }
-                    Action::Notice(Notice::CommandDone { .. }) => panic!("not a success"),
-                    _ => {}
-                }
-            }
-            out = prepared(&mut e, now);
-        }
-        assert_eq!(ends, [["unknown", "notSent"]], "{status:?}");
+        let run = drive_with(
+            &mut e,
+            cancel,
+            |_| GONE,
+            |_| None,
+            |_| Some(("filled", "1")),
+        );
+        let message = &failure(&run).message;
+        assert_eq!(
+            message.matches("had already filled").count(),
+            1,
+            "{message}"
+        );
     }
 }
 
