@@ -50,17 +50,20 @@ pub enum NativeScalar {
     Number(serde_json::Number),
 }
 impl NativeScalar {
+    fn disabled(&self) -> bool {
+        match self {
+            Self::Boolean(b) => !b,
+            Self::Text(s) => s.is_empty() || s.eq_ignore_ascii_case("false"),
+            Self::Number(_) => false,
+        }
+    }
     fn add(&self, params: Params, key: &str) -> Option<Params> {
         Some(match self {
             Self::Text(s) => params.str(key, s),
-            Self::Boolean(b) => params.boolean(key, *b),
-            Self::Number(n) => match n.as_u64() {
-                Some(n) => params.integer(key, n),
-                None if key != "positionId" => {
-                    params.num(key, n.as_f64().filter(|v| v.is_finite())?)
-                }
-                None => return None,
-            },
+            // BingX types these flags as strings and refuses a JSON boolean (EK1).
+            Self::Boolean(b) => params.str(key, if *b { "true" } else { "false" }),
+            Self::Number(n) if key == "positionId" => params.integer(key, n.as_u64()?),
+            Self::Number(_) => return None,
         })
     }
 }
@@ -138,13 +141,19 @@ impl Original {
         self.native_flags(p)
     }
     /// The native flags a replacement must keep; `None` when one cannot be carried.
+    /// A disabled guarantee or price protection is BingX's default and is left out, as
+    /// placement does; an enabled one goes out as a string. EK1's replay sent the JSON
+    /// boolean BingX's docs forbid and drew 109400 after the cancel had landed.
     pub(super) fn native_flags(&self, mut p: Params) -> Option<Params> {
         for (key, value) in [
             ("stopGuaranteed", &self.stop_guaranteed),
             ("priceProtect", &self.price_protect),
             ("positionId", &self.position_id),
         ] {
-            if let Some(value) = value {
+            if let Some(value) = value
+                .as_ref()
+                .filter(|v| key == "positionId" || !v.disabled())
+            {
                 p = value.add(p, key)?;
             }
         }
@@ -340,6 +349,21 @@ impl Trading {
                 "BingX linked protection was observed during amendment; pending write not sent. Check the order and protection.",
             ));
         }
+        // The put-back sends the stop without its links, so doubt that arrives while it is
+        // queued stops it; an omission a read already settled is no doubt (EK1).
+        if !request.confirms_protection()
+            && job.is_some_and(|job| {
+                job.restoring.is_some()
+                    && (job.attachment_evidence
+                        || job.attachment_unconfirmed && !job.attachment_reproved
+                        || job
+                            .source_in_doubt(&self.native_protection, &self.unconfirmed_protection))
+            })
+        {
+            return Err(not_sent(
+                "BingX linked protection was observed while the old order was being put back; put-back not sent",
+            ));
+        }
         if request.banded {
             job.and_then(|job| job.band.as_ref())
                 .ok_or_else(|| not_sent("Limit price band proof is no longer available"))?
@@ -359,14 +383,52 @@ impl Trading {
 }
 
 impl Job {
+    /// Whether the amended order has a TP/SL link, or may have one no read has ruled out.
+    pub(super) fn source_in_doubt(
+        &self,
+        linked: &HashSet<String>,
+        unconfirmed: &HashSet<String>,
+    ) -> bool {
+        self.amend_source.as_ref().is_some_and(|id| {
+            linked.contains(id) || (unconfirmed.contains(id) && !self.attachment_reproved)
+        })
+    }
     /// The placed-replacement warning, naming why protection stayed unconfirmed (F94).
     pub(super) fn replaced_unconfirmed(&self, fallback: Option<&str>) -> String {
-        match self.attachment_cause.as_deref().or(fallback) {
+        let cause = self.attachment_cause.as_deref().or(fallback);
+        if self.restoring.is_some() {
+            return NOT_REPLACED_UNCONFIRMED.into();
+        }
+        if self.restored {
+            let because = cause.map_or_else(String::new, |cause| format!(" because {cause}"));
+            return format!(
+                "{}. Attached protection could not be confirmed{because}. Check open orders and TP/SL.",
+                self.put_back_words(true)
+            );
+        }
+        match cause {
             Some(cause) => {
                 REPLACED_UNCONFIRMED.replace("; check", &format!(" because {cause}; check"))
             }
             None => REPLACED_UNCONFIRMED.into(),
         }
+    }
+    /// What a put-back did. "Unchanged" only for BingX's own copy whose TP/SL is not in doubt.
+    pub(super) fn put_back_words(&self, doubt: bool) -> String {
+        let (symbol, what) = match &self.replaces_cancelled {
+            Some((symbol, _, OrderType::TakeProfit)) => (symbol.as_str(), "take profit"),
+            Some((symbol, ..)) => (symbol.as_str(), "stop"),
+            None => ("order", "stop"),
+        };
+        let state = if self.restore_change.is_none() && !doubt {
+            "is unchanged"
+        } else {
+            "did not move"
+        };
+        let change = self.restore_change.as_deref().unwrap_or_default();
+        format!(
+            "Your {symbol} {what} {state}: its replacement was refused, so the old {what} was put back as a new order{change}"
+        )
     }
     pub(super) fn unknown_words(&self) -> Option<String> {
         self.guard.as_ref().map(|guard| {
@@ -376,7 +438,8 @@ impl Job {
             )
         })
     }
-    /// After a confirmed cancel nothing is put back automatically: the user re-places.
+    /// After a confirmed cancel a refused replacement is put back once (EK1); a refused
+    /// put-back, or none, leaves the user to re-place.
     /// Only a definite refusal is Unprotected; a lost or unclear placement may be resting.
     pub(super) fn protection_error(&self, mut error: VenueError) -> VenueError {
         let Some(guard) = &self.guard else {

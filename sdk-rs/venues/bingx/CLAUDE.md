@@ -55,6 +55,13 @@ Orders are limited to 10 a second per UID, so scaled orders are spaced by `order
 Spot reads its balance and open orders once, after a command's last write (`Run::unread`), never
 after each leg (TEAL-1219). BingX also caps open orders at 200 a contract.
 
+A moved stop or take profit whose replacement BingX definitely refuses puts the original
+back once at its old trigger (protection Restored, TEALSTREET-NEXT-EK1); #3828's "no
+put-back" still holds for unclear outcomes and TP/SL links seen during the move; a row the
+stream only dropped is read once first. Replays send an enabled
+`stopGuaranteed`/`priceProtect` as a string and leave a disabled one out: BingX types them as
+strings, and the replayed JSON boolean drew 109400. TypeScript has no flag replay or put-back.
+
 The Spot public socket always subscribes `BTC-USDT@ticker`, followed or not, because the
 data-silence limit watches only that stream (TEAL-1312; same reason as Binance Spot's ticker
 connections). An unfollowed BTC price is recorded as received but never written to the store.
