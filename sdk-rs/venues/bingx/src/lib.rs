@@ -260,7 +260,12 @@ impl Bingx {
     }
 
     fn observe_orders(&mut self, cx: &mut Cx<'_, Pending>) {
+        let terminal: Vec<String> = self.account.drain_terminal_evidence().collect();
         for (id, attached) in self.account.drain_protection_evidence() {
+            // A closing row leaves out TP/SL as a matter of course; an open one should not.
+            if attached || !terminal.contains(&id) {
+                self.trading.note_attachment_seen(&id);
+            }
             self.trading.observe_protection_evidence(id, attached);
         }
         // Only a complete row REST can answer earns a read: sparse or zero-quantity
@@ -274,7 +279,7 @@ impl Bingx {
                 .observe_order(&order, &kind, &side, attached, &native_status);
             self.trading.observe_original(&order.id, original);
         }
-        for id in self.account.drain_terminal_evidence() {
+        for id in terminal {
             self.trading.observe_terminal_order(&id);
         }
         self.trading.retain_open_orders(cx.store);
