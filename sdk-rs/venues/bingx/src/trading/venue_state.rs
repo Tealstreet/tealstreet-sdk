@@ -238,6 +238,9 @@ impl Trading {
             if let Some(source) = run.job.amend_source.as_ref() {
                 run.job.attachment_unconfirmed |= self.unconfirmed_protection.contains(source)
                     || self.native_protection.contains(source);
+                // The data source's own doubt or proof, not a row that merely left.
+                run.job.attachment_seen |=
+                    unknown.contains(source) || self.native_protection.contains(source);
             }
         }
         if bytes[0] >= 3 {

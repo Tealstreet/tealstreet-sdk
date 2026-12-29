@@ -4967,13 +4967,7 @@ impl crate::engine::CoreCx<'_> {
                         .and_then(|source| source.cause)
                         .or(error.cause_code);
                 }
-                if error
-                    .cause_code
-                    .is_some_and(crate::ErrorCause::expected_refusal)
-                    && error.outcome != Some(crate::Outcome::Rejected)
-                {
-                    error.cause_code = None;
-                }
+                error.clear_unsafe_expected_refusal();
                 if credential_evidence {
                     count_auth_failure(self.io.core, Some(&error));
                 }
@@ -10972,6 +10966,40 @@ mod streaming_tests {
                 error.cause_code.is_some(),
                 outcome == Some(crate::Outcome::Rejected)
             );
+        }
+    }
+
+    #[test]
+    fn a_gone_order_keeps_its_cause_unsent_only_without_effects() {
+        let gone = || VenueError::new("gone").cause_code(crate::ErrorCause::OrderGone);
+        for (error, kept) in [
+            (gone().outcome(crate::Outcome::NotSent), true),
+            (gone().outcome(crate::Outcome::Rejected), true),
+            (gone().outcome(crate::Outcome::Unknown), false),
+            (gone(), false),
+            (
+                gone()
+                    .outcome(crate::Outcome::NotSent)
+                    .partial_ids(&["1".to_owned()]),
+                false,
+            ),
+        ] {
+            let outcome = error.outcome;
+            let mut engine = frame_engine();
+            let mut cx = Cx {
+                now: 1.,
+                store: &mut engine.store,
+                io: &mut engine.io,
+            };
+            cx.fail(9, error);
+            let error = engine
+                .drain_actions()
+                .find_map(|action| match action {
+                    Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(error.cause_code.is_some(), kept, "{outcome:?}");
         }
     }
 
