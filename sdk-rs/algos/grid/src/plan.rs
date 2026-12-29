@@ -42,7 +42,7 @@ pub struct GridParams {
 }
 
 /// What the venue accepts on this market. Linear perps only.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MarketRules {
     pub price_tick: f64,
     /// The most significant digits a price may carry (5 on Hyperliquid). The published
@@ -94,7 +94,7 @@ impl MarketRules {
 
 /// Estimated rates as fractions of notional, every fee the user pays included (a builder
 /// fee too). A rebate counts as zero.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Fees {
     pub maker: f64,
     pub taker: f64,
@@ -151,7 +151,7 @@ pub struct GridPlan {
 }
 
 /// The part of [`PlanContext`] a grid keeps using after it is planned.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Terms {
     pub market: MarketRules,
     pub fees: Fees,

@@ -670,6 +670,8 @@ impl AccountPort for Sim {
 pub struct Host {
     pub refusal: RefCell<Option<String>>,
     pub min_notional: Cell<f64>,
+    pub equity: Cell<f64>,
+    pub taker_fee: Cell<f64>,
 }
 
 impl GridHost for Host {
@@ -685,9 +687,11 @@ impl GridHost for Host {
             },
             fees: Fees {
                 maker: 0.0002,
-                taker: 0.0005,
+                taker: self.taker_fee.get(),
             },
-            margin: Margin::Cross { equity: 100_000.0 },
+            margin: Margin::Cross {
+                equity: self.equity.get(),
+            },
             maintenance_rate: 0.01,
             open_orders_left: None,
         })
@@ -734,6 +738,8 @@ impl Grid {
         let host = Rc::new(Host {
             refusal: RefCell::default(),
             min_notional: Cell::new(10.0),
+            equity: Cell::new(100_000.0),
+            taker_fee: Cell::new(0.0005),
         });
         let factory = GridFactory::new(cx.clone(), host.clone());
         Self {

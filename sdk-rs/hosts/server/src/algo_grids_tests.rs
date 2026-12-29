@@ -39,6 +39,8 @@ struct Script {
     sent: Mutex<Vec<String>>,
     /// Leverage reads fail.
     no_leverage: AtomicBool,
+    /// The account trades at its highest leverage.
+    most_leverage: AtomicBool,
     /// Cancels are never answered.
     deaf: AtomicBool,
 }
@@ -216,13 +218,15 @@ impl Venue for GridVenue {
                     cx.fail(id, VenueError::new("busy"));
                     return;
                 }
+                let most = self.script.most_leverage.load(Ordering::Relaxed);
                 cx.store.update_setting(&symbol, |setting| {
-                    setting.leverage = 2.;
+                    setting.leverage = if most { 50. } else { 2. };
                     setting.margin_type = Some(MarginType::Isolated);
                 });
                 "null".into()
             }
-            // As Hyperliquid answers it: the order, with the stop attached to it.
+            // As Hyperliquid answers it: the order, with the stop attached to it, whose client
+            // ID starts as the order's does.
             Command::Query {
                 query:
                     Query::OrderByClientId {
@@ -241,7 +245,7 @@ impl Venue for GridVenue {
                             "status": if open.is_some() { "open" } else { "canceled" },
                             "filled": 0,
                         },
-                        "attached": [{"id": format!("s{}", order.id), "clientOrderId": "0x5",
+                        "attached": [{"id": format!("s{}", order.id), "clientOrderId": format!("0x74736764{:024x}", 5),
                             "price": self.stop, "amount": order.amount}],
                     }),
                     None => json!({"found": false, "definitive": false}),
@@ -535,6 +539,87 @@ async fn an_opening_chase_on_the_market_refuses_a_start() {
                 .iter()
                 .all(|job| job.kind != "grid")
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_twap_on_the_market_refuses_a_start() {
+    run(async {
+        let account = Account::new().await;
+        let plan = account.plan().await["plan"].clone();
+        account.op(
+            "twap:start",
+            json!({"accountName": "acct", "activeMarket": {"symbol": SYMBOL}, "size": 1,
+                   "duration": 60, "ordersCount": 2, "side": "buy", "chaserDelay": 500,
+                   "reduceOnly": false, "randomnessPercentage": 0, "useLimitOrders": true,
+                   "useChaserOrders": false}),
+        );
+        until("the TWAP", || {
+            let jobs = account.running.jobs().0;
+            jobs.iter().any(|job| job.kind == "twap").then_some(())
+        })
+        .await;
+        account.op("grid:start", start(plan));
+        let refused = account.heard("error").await.to_string();
+        assert!(refused.contains("Stop the TWAP on BTC first"), "{refused}");
+        let jobs = account.running.jobs().0;
+        assert!(jobs.iter().all(|job| job.kind != "grid"));
+    })
+    .await;
+}
+
+/// JavaScript has one number type, and writes a whole one without a point.
+fn as_a_browser_sends(value: Value) -> Value {
+    match value {
+        Value::Number(number) => match number.as_f64() {
+            Some(whole) if whole.fract() == 0. => json!(whole as i64),
+            _ => Value::Number(number),
+        },
+        Value::Array(items) => items.into_iter().map(as_a_browser_sends).collect(),
+        Value::Object(fields) => {
+            let fields = fields.into_iter();
+            Value::Object(
+                fields
+                    .map(|(key, value)| (key, as_a_browser_sends(value)))
+                    .collect(),
+            )
+        }
+        value => value,
+    }
+}
+
+/// This server never planned the grid, so it has to read the leverage by itself.
+#[tokio::test]
+async fn a_restored_grid_is_held_to_the_account_at_once() {
+    run(async {
+        let row = as_a_browser_sends(Account::new().await.started().await);
+        for most in [false, true] {
+            let account = Account::new().await;
+            account.script.most_leverage.store(most, Ordering::Relaxed);
+            account.op("grid:state", json!([row]));
+            until("the leverage", || {
+                (account.script.count("leverage") == 1).then_some(())
+            })
+            .await;
+            let reason = if most {
+                "restoreRefused"
+            } else {
+                "serverRestart"
+            };
+            until(reason, || {
+                let row = account.grids.lock().unwrap().as_ref()?[0].clone();
+                (row["reason"] == reason).then_some(())
+            })
+            .await;
+            assert_eq!(account.text().contains("no longer allows"), most);
+            assert_eq!(account.script.count("place"), 0);
+            if most {
+                account.op("grid:resume", json!({"id": "g"}));
+                let refused = account.heard("error").await.to_string();
+                assert!(refused.contains("no longer allows"), "{refused}");
+            }
+        }
     })
     .await;
 }

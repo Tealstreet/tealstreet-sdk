@@ -32,6 +32,8 @@ pub enum StopReason {
     OwnerMoved,
     NoClient48h,
     ProxyTokenExpired,
+    /// The saved copy a restore got can't be trusted, or the account no longer allows the grid.
+    RestoreRefused,
 }
 
 impl StopReason {
@@ -51,6 +53,7 @@ impl StopReason {
             Self::OwnerMoved => "ownerMoved",
             Self::NoClient48h => "noClient48h",
             Self::ProxyTokenExpired => "proxyTokenExpired",
+            Self::RestoreRefused => "restoreRefused",
         }
     }
 }

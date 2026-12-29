@@ -63,6 +63,20 @@ pub fn reanchor(
         return Reanchor::Stay(StayReason::PriceInRange);
     }
 
+    match moved(params, context, start, shift as u32) {
+        Ok(plan) => Reanchor::Move(plan),
+        Err(StartRefusal::BelowMinimum { .. }) => Reanchor::PauseBelowMinimum,
+        Err(refusal) => Reanchor::Stay(StayReason::Refused(refusal)),
+    }
+}
+
+/// The range `shift` spacings from the start, within the size and notional of `start`.
+pub(crate) fn moved(
+    params: &GridParams,
+    context: &PlanContext,
+    start: &GridPlan,
+    shift: u32,
+) -> Result<GridPlan, StartRefusal> {
     let market = context.market;
     let start_lots =
         steps(start.level_size, market.amount_step, Round::Nearest) * start.levels.len() as f64;
@@ -72,11 +86,7 @@ pub fn reanchor(
         let lots = steps(level, market.amount_step, Round::Down) * f64::from(params.levels);
         lots.min(start_lots)
     };
-    match build(params, context, shift as u32, capped_lots) {
-        Ok(plan) => Reanchor::Move(plan),
-        Err(StartRefusal::BelowMinimum { .. }) => Reanchor::PauseBelowMinimum,
-        Err(refusal) => Reanchor::Stay(StayReason::Refused(refusal)),
-    }
+    build(params, context, shift, capped_lots)
 }
 
 /// Whole spacings `price` sits beyond the start range, in the grid's favour.

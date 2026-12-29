@@ -3194,6 +3194,9 @@ pub(crate) async fn run_with_identity(
                         } else if op == "grid:plan" {
                             Some(grids.plan(&data))
                         } else { registry.dispatch(&op, &data, &cx) };
+                        if matches!(op.as_str(), "grid:state" | "grid:resume") {
+                            grids.check_restored();
+                        }
                         refresh_running();
                         result
                     };

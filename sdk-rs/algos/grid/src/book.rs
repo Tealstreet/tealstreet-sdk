@@ -18,10 +18,10 @@ use crate::answer::{AttachedRow, Found, Placed, Status, StopLeg};
 use crate::ledger::Ledger;
 use crate::outcome::*;
 use crate::plan::{
-    Fees, GridParams, GridPlan, GridSide, MAX_GRID_LEVELS, MIN_GRID_LEVELS, MarketRules,
-    PlanContext, Quote, Terms, stop_fill_price,
+    Fees, GridParams, GridPlan, GridSide, MAX_GRID_LEVELS, MIN_GRID_LEVELS, Margin, MarketRules,
+    PlanContext, Quote, StartRefusal, Terms, plan, stop_fill_price,
 };
-use crate::reanchor::{Reanchor, ReanchorInput, reanchor};
+use crate::reanchor::{Reanchor, ReanchorInput, moved, reanchor};
 use crate::rounding::{Round, steps, to_step};
 
 pub(crate) type Key = u64;
@@ -204,7 +204,11 @@ pub(crate) struct GridBook {
     /// The admitted plan, whose size and notional cap every later one.
     start: GridPlan,
     plan: GridPlan,
-    moving: Option<GridPlan>,
+    /// The fees and market rules `start` and `plan` were worked out with. A copy is checked
+    /// with them, because the account's fees may have changed since.
+    start_terms: Terms,
+    plan_terms: Terms,
+    moving: Option<(GridPlan, Terms)>,
     moved_at: Option<f64>,
     move_refused: Option<String>,
     levels: Vec<Level>,
@@ -235,6 +239,14 @@ pub(crate) struct GridBook {
     close_given_up: bool,
     /// Until then a restored grid's cancels wait for the stops of its part fills.
     stops_first_until: Option<f64>,
+    /// How often the trader has changed the grid, to tell an older copy from a newer one.
+    revision: u32,
+    /// Taken up from a client's copy.
+    from_copy: bool,
+    /// Whether [`Self::allowed`] has had an answer for it.
+    checked: bool,
+    /// Why that copy can't be trusted. Such a grid only protects what it holds.
+    copy_refused: Option<String>,
     effects: Vec<Effect>,
 }
 
@@ -247,6 +259,11 @@ struct Saved {
     settings: Settings,
     start: GridPlan,
     plan: GridPlan,
+    start_terms: Terms,
+    plan_terms: Terms,
+    revision: u32,
+    /// Sticky, so another server doesn't take up what this one refused.
+    copy_refused: Option<String>,
     moved_at: Option<f64>,
     levels: Vec<Level>,
     orders: Vec<(Key, Order)>,
@@ -258,7 +275,42 @@ struct Saved {
     started_at: f64,
 }
 
+/// What the trader reads when a copy is refused, after the reason.
+const REFUSED: &str = "so it can’t resume. Its stops stay and its open levels are cancelled. Stop it and start a new grid";
+
+/// What a client's copy says about which of two is the newer. `None` when it can't be read.
+pub(crate) fn revision(saved: &Value) -> Option<u64> {
+    saved["revision"].as_u64()
+}
+
 impl Saved {
+    /// Works both plans out again from the parameters. Margin and minimum sizes are left to
+    /// [`GridBook::allowed`]: they decide whether a grid may run, not which orders it has.
+    fn adds_up(&self, live: Terms) -> bool {
+        let context = |terms: Terms| PlanContext {
+            market: terms.market,
+            fees: terms.fees,
+            margin: Margin::Cross { equity: f64::MAX },
+            maintenance_rate: 0.0,
+            open_orders_left: None,
+        };
+        let same_market = |terms: Terms| {
+            terms.market.amount_step == live.market.amount_step
+                && terms.market.contract_size == live.market.contract_size
+        };
+        let start = plan(&self.params, &context(self.start_terms));
+        let now = match self.plan.shift {
+            0 => start.clone(),
+            shift => moved(&self.params, &context(self.plan_terms), &self.start, shift),
+        };
+        same_market(self.start_terms)
+            && same_market(self.plan_terms)
+            && start.is_ok_and(|start| {
+                start.same_orders(&self.start) && start.notional == self.start.notional
+            })
+            && now.is_ok_and(|now| now.same_orders(&self.plan))
+    }
+
     fn is_sound(&self, marker: &str) -> bool {
         let count = self.levels.len();
         let orders: BTreeMap<Key, &Order> = self
@@ -281,6 +333,12 @@ impl Saved {
             && self.start.levels.len() == count
             && self.plan.side == self.params.side
             && self.plan.stop_price > 0.0
+            // One on the wrong side of the levels would close a fill at once.
+            && self.plan.levels.iter().all(|level| match self.plan.side {
+                GridSide::Long => self.plan.stop_price < level.open,
+                GridSide::Short => self.plan.stop_price > level.open,
+            })
+            && self.settings.duration_ms.is_none_or(|ms| ms > 0.0)
             && self.params.max_loss > 0.0
             && self.ledger[..2].iter().all(|value| *value >= 0.0)
             && orders.len() == self.orders.len()
@@ -347,6 +405,8 @@ impl GridBook {
             ledger: Ledger::new(params.side, terms.market.contract_size),
             start: plan.clone(),
             plan,
+            start_terms: terms,
+            plan_terms: terms,
             mode: Mode::Running,
             reason: None,
             detail: String::new(),
@@ -364,6 +424,10 @@ impl GridBook {
             close_after_closes: false,
             close_given_up: false,
             stops_first_until: None,
+            revision: 0,
+            from_copy: false,
+            checked: false,
+            copy_refused: None,
             effects: Vec::new(),
         }
     }
@@ -382,6 +446,10 @@ impl GridBook {
             settings: self.settings,
             start: self.start.clone(),
             plan: self.plan.clone(),
+            start_terms: self.start_terms,
+            plan_terms: self.plan_terms,
+            revision: self.revision,
+            copy_refused: self.copy_refused.clone(),
             moved_at: self.moved_at,
             levels: self.levels.clone(),
             orders: self
@@ -417,6 +485,7 @@ impl GridBook {
         if !saved.is_sound(marker) {
             return Err(unreadable());
         }
+        let adds_up = saved.adds_up(terms);
         let mut grid = Self::new(
             id,
             symbol,
@@ -426,6 +495,10 @@ impl GridBook {
             saved.start,
             saved.started_at,
         );
+        grid.start_terms = saved.start_terms;
+        grid.plan_terms = saved.plan_terms;
+        grid.revision = saved.revision;
+        grid.from_copy = true;
         let [size, average, realised, fees] = saved.ledger;
         grid.ledger = grid.ledger.restored(size, average, realised, fees);
         grid.plan = saved.plan;
@@ -455,7 +528,74 @@ impl GridBook {
         }
         grid.stops_first_until = Some(now + RESTORE_STOPS_MS);
         grid.reconcile(now);
+        if let Some(refused) = saved.copy_refused {
+            grid.refuse_copy(refused);
+        } else if !adds_up {
+            grid.refuse_copy(format!(
+                "This device’s copy of the grid doesn’t match the plan it was started with, {REFUSED}"
+            ));
+        }
         Ok(grid)
+    }
+
+    /// The copy is older than the trader's last change.
+    pub(crate) fn refuse_older(&mut self) {
+        if self.from_copy && self.copy_refused.is_none() {
+            self.refuse_copy(format!(
+                "This device’s copy of the grid is older than your last change, {REFUSED}. It may have newer orders open that this copy doesn’t know, so check your open orders"
+            ));
+        }
+    }
+
+    fn refuse_copy(&mut self, message: String) {
+        self.copy_refused = Some(message.clone());
+        self.halt(StopReason::RestoreRefused, message);
+    }
+
+    pub(crate) fn is_from_copy(&self) -> bool {
+        self.from_copy
+    }
+
+    pub(crate) fn is_checked(&self) -> bool {
+        !self.from_copy || self.checked
+    }
+
+    pub(crate) fn revision(&self) -> u32 {
+        self.revision
+    }
+
+    /// Whether the grid sent this order, as far as it remembers.
+    pub(crate) fn knows(&self, client_id: &str) -> bool {
+        let orders = self.orders.values().chain(&self.ended);
+        let mut ids = orders.filter_map(|order| order.client_id.as_deref());
+        ids.any(|id| id == client_id)
+    }
+
+    /// Holds a grid taken up from a copy to the checks of a start, on the account as it is
+    /// now: leverage, margin, smallest order and liquidation.
+    pub(crate) fn allowed(&mut self, context: &PlanContext) -> Result<(), String> {
+        if !self.from_copy || self.copy_refused.is_some() {
+            return Ok(());
+        }
+        self.checked = true;
+        // The grid's own orders still count against the account's limit here.
+        let context = &PlanContext {
+            open_orders_left: None,
+            ..*context
+        };
+        let fits = plan(&self.params, context).and_then(|_| match self.plan.shift {
+            0 => Ok(()),
+            shift => moved(&self.params, context, &self.start, shift).map(|_| ()),
+        });
+        fits.map_err(|refusal: StartRefusal| {
+            let message = format!(
+                "Your account no longer allows this grid ({refusal:?}), so it can’t resume. Its stops stay and its open levels are cancelled"
+            );
+            if self.mode == Mode::Paused && self.detail != message {
+                self.halt(StopReason::RestoreRefused, message.clone());
+            }
+            message
+        })
     }
 
     /// The server is letting the account go: cancels the levels as a pause does. The
@@ -521,6 +661,12 @@ impl GridBook {
         if self.mode != Mode::Paused {
             return Err("The grid isn’t paused".into());
         }
+        if let Some(refused) = &self.copy_refused {
+            return Err(refused.clone());
+        }
+        if self.from_copy {
+            self.allowed(&(view.context)()?)?;
+        }
         self.mode = Mode::Running;
         self.reason = None;
         self.detail.clear();
@@ -577,6 +723,9 @@ impl GridBook {
         if !matches!(self.mode, Mode::Running | Mode::Paused) {
             return Err("The grid is stopping".into());
         }
+        if let Some(refused) = &self.copy_refused {
+            return Err(refused.clone());
+        }
         if self.unanswered() {
             return Err(
                 "The grid is waiting for the exchange to answer an order. Try again in a moment."
@@ -596,9 +745,12 @@ impl GridBook {
             self.levels = vec![Level::default(); plan.levels.len()];
             self.start = plan.clone();
             self.plan = plan;
+            self.start_terms = context.terms();
+            self.plan_terms = context.terms();
             self.moved_at = None;
         }
         self.settings = settings;
+        self.revision += 1;
         Ok(self.step(view))
     }
 
@@ -1296,6 +1448,8 @@ impl GridBook {
             self.detail = message.clone();
         } else if self.mode == Mode::Paused
             && (reason == StopReason::StopUnconfirmed
+                || (reason == StopReason::RestoreRefused
+                    && self.reason != Some(StopReason::StopUnconfirmed))
                 || (reason == StopReason::PositionMismatch
                     && self.reason == Some(StopReason::ServerRestart)))
         {
@@ -1497,9 +1651,25 @@ impl GridBook {
                 }
             }
             if self.stops_first_until.is_some() && !self.stops_first(view.now) {
-                self.stops_first_until = None;
+                let late = self
+                    .stops_first_until
+                    .take()
+                    .is_some_and(|at| view.now >= at);
                 for index in 0..self.levels.len() {
+                    // What was not found is warned about from here on.
+                    self.protect(index, view);
+                    // The filled part has no working stop to lose, and must not grow.
+                    if late && self.levels[index].filled > 0.0 && !self.full(index) {
+                        self.levels[index].condemned = true;
+                        self.cancel_open(index);
+                    }
                     self.cancel_level(index, view);
+                }
+                let bare = self.unprotected();
+                if late && bare > 0.0 {
+                    self.tell(format!(
+                        "{bare} of the grid’s position has no stop yet. The grid is still waiting for one"
+                    ));
                 }
             }
             // Opening orders go first: only they can add to the position.
@@ -1593,6 +1763,10 @@ impl GridBook {
     }
 
     fn check_limits(&mut self, view: &View<'_>) {
+        // A refused copy may carry another loss limit or duration than the trader's own.
+        if self.copy_refused.is_some() {
+            return;
+        }
         // While fills may be missing the venue's own stops are the protection.
         if let Some(quote) = view.quote
             && quote.mark > 0.0
@@ -1879,6 +2053,8 @@ impl GridBook {
                 let key = self.send(Role::Stop(index), self.plan.stop_price, size, view);
                 self.levels[index].stops.push(key);
             }
+            // After a restore every stop is unknown until it is read, so look first.
+            AfterCancel::PauseAndWarn if self.stops_first_until.is_some() => {}
             AfterCancel::PauseAndWarn => {
                 if self.reason != Some(StopReason::StopUnconfirmed) {
                     self.halt(
@@ -1960,6 +2136,12 @@ impl GridBook {
             self.paced_until = view.now + PACE_MS;
         }
         self.cancel(open);
+    }
+
+    fn cancel_open(&mut self, index: usize) {
+        if let Some(open) = self.levels[index].open {
+            self.cancel(open);
+        }
     }
 
     fn cancel(&mut self, key: Key) {
@@ -2135,7 +2317,7 @@ impl GridBook {
         }
         if self.moving.is_some() {
             if self.orders.is_empty() {
-                self.plan = self.moving.take().expect("just checked");
+                (self.plan, self.plan_terms) = self.moving.take().expect("just checked");
                 self.moved_at = Some(view.now);
                 for level in &mut self.levels {
                     *level = Level::default();
@@ -2166,7 +2348,7 @@ impl GridBook {
         match reanchor(&self.params, &context, &self.start, &self.plan, input) {
             Reanchor::Move(plan) => {
                 self.move_refused = None;
-                self.moving = Some(plan);
+                self.moving = Some((plan, context.terms()));
                 // Nothing else may happen to a quiet grid, so the first cancel goes now.
                 for index in 0..self.levels.len() {
                     self.cancel_level(index, view);
@@ -2427,7 +2609,9 @@ impl GridBook {
                     "state": state,
                     "filled": level.filled,
                     "closed": level.closed,
-                    "unprotected": bare || (level.condemned && state != "waiting"),
+                    // What a separate stop covers is protected, whatever became of its own.
+                    "unprotected": bare
+                        || (level.condemned && !matches!(state, "waiting" | "holding")),
                 })
             })
             .collect();

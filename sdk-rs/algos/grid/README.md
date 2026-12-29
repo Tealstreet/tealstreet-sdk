@@ -131,10 +131,32 @@ restored grid is always paused and trusts none of it: every order is read again,
 rests is cancelled, and a position it cannot account for shows `positionMismatch`. A part fill
 had no working stop while no server ran, so the grid first reads every level and gets a live
 stop for each part fill, and only then cancels any level (`stops_first`; lead, 2026-12-29). It
-does not wait for a stop that was refused or cannot be confirmed, nor in a loss close, and never
-longer than 30 seconds. The saved
-copy comes from the client, so a changed one is refused (`Saved::is_sound`), and only client IDs
-with the grid's marker are accepted. `stop_for_nuke` ends the grids and names what may rest.
+does not wait for a stop that was refused or cannot be confirmed, nor in a loss close. After 30
+seconds it cancels the levels anyway, says how much of the position has no stop, and keeps trying
+to get that stop live; a stop the venue refuses closes its part instead. The warning that a part
+fill may have no stop also waits until its stop has been looked up.
+
+**A saved copy is the client's word**, so it is checked in three ways. A copy that cannot be read,
+or has a client ID without the grid's marker, is not taken up at all (`Saved::is_sound`). One that
+can be read but not trusted is taken up only to protect what it holds: the stops stay, part fills
+get theirs, the open levels are cancelled in the order above, and resume, update, `maxLoss` and
+the duration are off for good (`refuse_copy`, reason `restoreRefused`).
+
+- `Saved::adds_up` plans the grid again from its parameters, with the fees and market rules it was
+  planned with (`start_terms`, `plan_terms`: fees change with volume), and compares every level,
+  the size and the stop.
+- An older copy than the trader's last change shows in two ways: the exchange has an opening order
+  of the grid that the copy doesn't know, or another device brings a higher `revision` or says the
+  grid was stopped. Without either, nothing on the server can tell. The orders such a copy doesn't
+  know are left alone, as cancelling a part-filled one would take its stop away; the trader is
+  told to check them.
+
+A sound copy is also held to the account as it is now (`GridBook::allowed`: leverage, margin,
+smallest order, liquidation), once the host knows the leverage (`check_restored`) and again at
+each resume. A grid the account no longer allows shows `restoreRefused` too, but can resume once
+the account allows it.
+
+`stop_for_nuke` ends the grids and names what may rest.
 `pause_all` is a shutdown that can be resumed, for a drain. `freeze` only marks the grids paused
 and sends nothing, for a server that may no longer trade for the account.
 

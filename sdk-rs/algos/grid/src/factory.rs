@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::answer;
-use crate::book::{Effect, GridBook, Key, OnDuration, Settings, View};
+use crate::book::{Effect, GridBook, Key, OnDuration, Settings, View, revision};
 use crate::outcome::{CancelOutcome, StopReason};
 use crate::plan::{GridParams, GridPlan, GridSide, PlanContext, Quote, Spacing, Terms, plan};
 
@@ -251,6 +251,18 @@ impl GridFactory {
         self.0.settled().await
     }
 
+    /// Refuses the grids a client brought back that the account no longer allows, once for each.
+    /// The host calls it when it knows their markets' leverage; a resume checks again.
+    pub fn check_restored(&self) {
+        self.0.advance_with(|grid, view| {
+            if !grid.is_checked()
+                && let Ok(context) = (view.context)()
+            {
+                let _ = grid.allowed(&context);
+            }
+        });
+    }
+
     /// Pauses every running grid and cancels its levels. Unlike a shutdown, they may resume.
     pub fn pause_all(&self, reason: StopReason) {
         for id in self.0.ids() {
@@ -369,6 +381,11 @@ impl AlgoFactory for GridFactory {
                 if let Some(reason) = inner.host.refuses_start(&symbol) {
                     return Err(reason);
                 }
+                for grid in inner.grids.borrow_mut().iter_mut() {
+                    if grid.id == id && grid.is_from_copy() {
+                        inner.refuse_if_older(grid);
+                    }
+                }
                 inner.control(&id, GridBook::resume)
             }
             "grid:stop" => {
@@ -423,7 +440,19 @@ impl Inner {
     fn restore(self: &Rc<Self>, rows: Vec<Restore>) -> Result<(), String> {
         let mut refused = Vec::new();
         for row in rows {
-            if row.status == "stopped" || self.find(&row.id).is_ok() {
+            let stopped = row.status == "stopped";
+            let mut newer = false;
+            for grid in self.grids.borrow_mut().iter_mut() {
+                // Another device had an older copy, and was here first.
+                if grid.id == row.id
+                    && (stopped
+                        || revision(&row.saved).is_some_and(|it| it > grid.revision().into()))
+                {
+                    grid.refuse_older();
+                    newer = true;
+                }
+            }
+            if stopped || newer || self.find(&row.id).is_ok() {
                 continue;
             }
             let symbol = row.symbol.clone();
@@ -464,9 +493,27 @@ impl Inner {
         }
         let terms = self.host.terms(&row.symbol)?;
         let now = self.cx.now_ms();
-        let grid = GridBook::restore(row.id, row.symbol, row.saved, terms, CLIENT_ID_MARKER, now)?;
+        let mut grid =
+            GridBook::restore(row.id, row.symbol, row.saved, terms, CLIENT_ID_MARKER, now)?;
+        self.refuse_if_older(&mut grid);
         self.grids.borrow_mut().push(grid);
         Ok(())
+    }
+
+    /// An opening order of a grid's that the copy knows nothing of was sent after it was saved.
+    fn refuse_if_older(&self, grid: &mut GridBook) {
+        let store = self.cx.port.store();
+        let unknown = store.orders.iter().any(|order| {
+            order.symbol == grid.symbol
+                && !order.reduce_only
+                && order
+                    .client_order_id
+                    .as_ref()
+                    .is_some_and(|id| id.starts_with(CLIENT_ID_MARKER) && !grid.knows(id))
+        });
+        if unknown {
+            grid.refuse_older();
+        }
     }
 
     fn start(self: &Rc<Self>, start: Start) -> Result<(), String> {
@@ -577,8 +624,10 @@ impl Inner {
     ) -> Result<(), String> {
         let effects = self
             .with(id, act)
-            .unwrap_or_else(|| Err("The grid isn’t running".to_owned()))?;
-        self.run(id, effects);
+            .unwrap_or_else(|| Err("The grid isn’t running".to_owned()));
+        // A refusal can change what the grid shows.
+        self.publish();
+        self.run(id, effects?);
         self.publish();
         self.woken.notify_one();
         Ok(())
@@ -652,9 +701,13 @@ impl Inner {
 
     /// Gives every grid `event`, then lets each decide.
     fn advance(self: &Rc<Self>, event: impl Fn(&mut GridBook, f64)) {
+        self.advance_with(|grid, view| event(grid, view.now));
+    }
+
+    fn advance_with(self: &Rc<Self>, event: impl Fn(&mut GridBook, &View<'_>)) {
         for id in self.ids() {
             let effects = self.with(&id, |grid, view| {
-                event(grid, view.now);
+                event(grid, view);
                 grid.step(view)
             });
             self.run(&id, effects.unwrap_or_default());

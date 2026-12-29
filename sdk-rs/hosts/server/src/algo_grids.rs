@@ -126,15 +126,27 @@ impl Grids {
 
     /// A restored grid was planned on another server, so this one never read its leverage.
     async fn keep_leverage(&self) {
+        self.read_missing().await;
+        self.host.copy_leverage(self.symbols()).await;
+        self.factory.check_restored();
+    }
+
+    /// Holds the grids a client brought back to the account as it is now. That needs their
+    /// leverage, so it doesn't wait for the next round of `keep_leverage`.
+    pub(super) fn check_restored(self: &Rc<Self>) {
+        let grids = self.clone();
+        self.cx.spawn(async move { grids.keep_leverage().await });
+    }
+
+    async fn read_missing(&self) {
         let symbols = self.symbols();
         for symbol in &symbols {
             if !self.host.read.borrow().contains_key(symbol) && self.host.port.running.io_allowed()
             {
-                // Tried again next time. Only re-anchoring waits for it.
+                // Tried again next time. Re-anchoring and a restored grid's resume wait for it.
                 let _ = self.host.read_leverage(symbol).await;
             }
         }
-        self.host.copy_leverage(symbols).await;
     }
 
     /// Sends clients the grids' rows if they changed.
@@ -212,7 +224,7 @@ impl GridHost for Host {
             false => None,
         };
         let setting =
-            setting.ok_or("The market’s leverage isn’t known yet. Review the plan again.")?;
+            setting.ok_or("The market’s leverage isn’t known yet. Review the plan again, or try again in a moment.")?;
         let store = self.port.store();
         let margin = match setting.margin_type {
             Some(MarginType::Isolated) => Margin::Isolated {
