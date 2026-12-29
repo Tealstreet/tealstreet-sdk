@@ -95,6 +95,10 @@ pub struct Capabilities {
     /// its own, is placed as one linked pair: the venue cancels one side when the other triggers
     /// (TEAL-1285). Elsewhere the engine refuses it unsent, never as two orders.
     pub linked_sell_exits: bool,
+    /// That pair may name a resting stop-loss or take-profit in `replaces_order_id`: the resting
+    /// order becomes one side of the pair (TEAL-1285). A venue that must cancel it first puts it back
+    /// if the pair is refused, and sends nothing more once an answer is unknown.
+    pub links_resting_exits: bool,
     /// The `EnsureReferrer` venue action (Hyperliquid). Not in frames: only the
     /// engine that reads and signs for the account sends it, never a mirror.
     pub referrer: bool,
@@ -361,6 +365,7 @@ impl Capabilities {
         refuses_resting_entry_legs: false,
         attached_stop_starts_when_whole: false,
         linked_sell_exits: false,
+        links_resting_exits: false,
         referrer: false,
     };
 
@@ -452,7 +457,8 @@ impl Capabilities {
         let extra = u32::from(self.reduce_only_market)
             | u32::from(self.refuses_resting_entry_legs) << 1
             | u32::from(self.attached_stop_starts_when_whole) << 2
-            | u32::from(self.linked_sell_exits) << 3;
+            | u32::from(self.linked_sell_exits) << 3
+            | u32::from(self.links_resting_exits) << 4;
         w.u32s([flags, enums, options, extra]);
         w.end();
     }
@@ -738,21 +744,23 @@ mod tests {
     }
 
     #[test]
-    fn linked_sell_exits_defaults_false_and_takes_extension_bit_three() {
-        assert!(!Capabilities::default().linked_sell_exits);
-        let record = Capabilities {
-            linked_sell_exits: true,
-            ..Capabilities::BASE
-        };
-        let mut writer = FrameWriter::new(vec![], 0.0);
-        record.write(&mut writer);
-        let frame = writer.finish();
-        let (_, bytes) = sections(&frame).next().unwrap();
-        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 8);
-        assert_eq!(
-            serde_json::to_value(record).unwrap()["linkedSellExits"],
-            true
-        );
+    fn linked_exit_flags_default_false_and_take_extension_bits_three_and_four() {
+        for (sells, resting, word) in [(false, false, 0), (true, false, 8), (true, true, 24)] {
+            let record = Capabilities {
+                linked_sell_exits: sells,
+                links_resting_exits: resting,
+                ..Capabilities::default()
+            };
+            let mut writer = FrameWriter::new(vec![], 0.0);
+            record.write(&mut writer);
+            let frame = writer.finish();
+            let (_, bytes) = sections(&frame).next().unwrap();
+            assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), word);
+            let json = serde_json::to_value(record).unwrap();
+            assert_eq!(json["linkedSellExits"], sells);
+            assert_eq!(json["linksRestingExits"], resting);
+        }
+        assert_eq!(Capabilities::default(), Capabilities::BASE);
     }
 
     #[test]

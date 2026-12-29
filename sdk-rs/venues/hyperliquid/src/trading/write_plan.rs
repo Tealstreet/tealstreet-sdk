@@ -1,12 +1,15 @@
 //! Passive outcomes: native planning and dispatch remain entirely in the driver.
 use super::*;
 use safe_cex_engine::write_plan::{Element, ElementOutcomes, ElementResult, LegRole, WritePlan};
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Journal {
     writes: Vec<WritePlan>,
     next: usize,
     pending: Option<usize>,
+    /// The orders each cancel names, one per row of that write.
+    cancels: Vec<(usize, Vec<String>)>,
 }
 
 type Row = (Option<String>, Option<LegRole>);
@@ -73,6 +76,7 @@ impl Journal {
                 .collect(),
             next: 0,
             pending: None,
+            cancels: Vec::new(),
         }
     }
 
@@ -91,6 +95,10 @@ impl Journal {
         let Some(index) = self.pending else {
             return;
         };
+        if let Effect::Cancel(orders) = effect {
+            let ids = orders.iter().map(|order| order.id.clone()).collect();
+            self.cancels.push((index, ids));
+        }
         let clients: Vec<_> = match effect {
             Effect::Place(records) => records
                 .iter()
@@ -242,11 +250,37 @@ impl Journal {
         cx.event(event.level, event.code, event.message, event.fields);
     }
 
+    /// How each order's own cancel ended, by order ID, for the orders one was sent for.
+    pub(super) fn cancelled(&self) -> HashMap<&str, ElementResult> {
+        let writes = self.cancels.iter().flat_map(|(write, ids)| {
+            let rows = self.writes[*write].outcomes();
+            ids.iter().zip(rows)
+        });
+        let told = writes.map(|(id, mut row)| {
+            if let ElementResult::Unknown { error } = &mut row.result
+                && !error.presents
+            {
+                error.message = ENGINE_UNKNOWN_TEXT.into();
+            }
+            (id.as_str(), row.result)
+        });
+        told.collect()
+    }
+
+    /// The write out now is a separate stop's: it cancels no order the command names.
+    pub(super) fn sending_stop(&self, named: impl Fn(&str) -> bool) -> bool {
+        self.pending.is_some_and(|index| {
+            let mut own = self.cancels.iter().filter(|(write, _)| *write == index);
+            !own.any(|(_, ids)| ids.iter().any(|id| named(id)))
+        })
+    }
+
     pub(super) fn evidence(
         &self,
+        cover: Option<&cover::Cover>,
         evidence: &mut safe_cex_engine::request_context::UnprovenEvidence,
     ) {
-        let outcomes = self.outcomes();
+        let outcomes = cover.map_or_else(|| self.outcomes(), |cover| cover.outcomes(self));
         let mut plan = WritePlan::new(outcomes.iter().map(|row| row.element.clone()).collect());
         for row in outcomes {
             let _ = plan.record(row.element.index, row.result);

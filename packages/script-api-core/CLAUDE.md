@@ -963,6 +963,11 @@ entries } }` names every entry the trader can cancel (working rows and
   wholly or in part in either order, is bounded within the max loss;
   otherwise it caps by bisection, each size it admits walked (the worst need
   not grow with size, so the cap may stop short of the most that fits).
+  A limit resting on the loss side with a stop of its own is judged the same
+  way, filling at its price on the walk or never: refused, an add beside a
+  whole stop and a sized stop left farther out read 0.4991 of 0.5 once it
+  rested. Under auto stop loss it must fit without its stop too (TEAL-1181);
+  a trigger leg is never listed.
   Soundness: the listed worlds include every world the gate's premises name
   (and every world of the properties' oracle, `walkVenue`), so a
   world-by-world bound holds in whichever world is real; nothing is inferred

@@ -1860,12 +1860,12 @@ fn assert_agrees(label: &str, checked: &Checked) {
 
 /// One family (or one shard of it) through `host/`. Ignored, not skipped: a run without the NX checkout
 /// reports it as not run rather than passing. nx-integration.yml runs them with `--include-ignored`.
-fn check_family(family: &str, shard: Option<(usize, usize)>) {
-    let label = match shard {
+fn check_family(family: &str, part: Option<(usize, usize)>) {
+    let label = match part {
         Some((k, n)) => format!("{family}-{k}of{n}"),
         None => family.to_string(),
     };
-    let shard = shard.map(|(k, n)| format!("{k}/{n}"));
+    let shard = part.map(|(k, n)| format!("{k}/{n}"));
     let mut env = vec![("ENFORCED_RISK_PARITY_ONLY", family)];
     if let Some(shard) = &shard {
         env.push(("ENFORCED_RISK_PARITY_SHARD", shard));
@@ -1958,6 +1958,16 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
         );
         assert!(!checked.reached.contains("amend"), "Coinbase takes none");
     }
+    if family == "web.repeatedAdds"
+        && ["ENFORCED_RISK_PARITY_SCALE", "ENFORCED_RISK_WEB_RUNS"]
+            .iter()
+            .all(|name| std::env::var_os(name).is_none())
+    {
+        // case i runs in shard i mod n, so the shards' counts add up to the 40 cases of the whole family
+        let (k, n) = part.unwrap_or((0, 1));
+        let count = (0..40).filter(|case| case % n == k).count();
+        assert_eq!(checked.cases[family], count, "{label}: the case count");
+    }
     if family == "web.plannedStops" {
         if std::env::var_os("ENFORCED_RISK_PARITY_SCALE").is_none() {
             assert_eq!(checked.cases[family], 400, "the oracle's case count");
@@ -1981,8 +1991,9 @@ macro_rules! web_family {
             check_family($family, web_family!(@shard $($k, $n)?));
         }
     )*
-        /// Every family a test above checks, shards repeated.
-        const TESTED: &[&str] = &[$($family),*];
+        /// Every family a test above checks, with the shard it runs.
+        const TESTED: &[(&str, Option<(usize, usize)>)] =
+            &[$(($family, web_family!(@shard $($k, $n)?))),*];
     };
     (@shard) => { None };
     (@shard $k:literal, $n:literal) => { Some(($k, $n)) };
@@ -2028,15 +2039,36 @@ web_family! {
     web_gathered_stops_1 => "web.gatheredStops", shard 1 of 4;
     web_gathered_stops_2 => "web.gatheredStops", shard 2 of 4;
     web_gathered_stops_3 => "web.gatheredStops", shard 3 of 4;
-    web_repeated_adds => "web.repeatedAdds";
+    web_repeated_adds_0 => "web.repeatedAdds", shard 0 of 2;
+    web_repeated_adds_1 => "web.repeatedAdds", shard 1 of 2;
     web_planned_stops => "web.plannedStops";
 }
 
 #[test]
 fn every_family_has_a_test() {
-    let mut tested = TESTED.to_vec();
+    let mut tested: Vec<&str> = TESTED.iter().map(|(family, _)| *family).collect();
     tested.dedup();
     assert_eq!(tested, FAMILIES, "web_family! must list FAMILIES, in order");
+}
+
+/// The shards of a family together run each of its cases once: every remainder of the same count, none twice.
+#[test]
+fn every_shard_of_a_family_has_a_test() {
+    for family in FAMILIES {
+        let shards: Vec<_> = TESTED
+            .iter()
+            .filter(|(tested, _)| *tested == family)
+            .map(|(_, shard)| *shard)
+            .collect();
+        let whole: Vec<_> = match shards.len() {
+            1 => vec![None],
+            n => (0..n).map(|k| Some((k, n))).collect(),
+        };
+        assert_eq!(
+            shards, whole,
+            "{family}: the tests must run every shard once"
+        );
+    }
 }
 
 /// The oracle and this suite run the same families: one case each, both directions.

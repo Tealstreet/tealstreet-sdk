@@ -313,7 +313,8 @@ pub struct PlaceOrderOpts {
     )]
     pub attached_stop_scope: Option<AttachedStopScope>,
     /// The resting stop this one replaces, by order id. Coinbase leaves it out of its reduce-only
-    /// size check (TEAL-1122); other venues ignore it.
+    /// size check (TEAL-1122). On a linked pair it names the resting stop or take profit that
+    /// becomes one side, where `linksRestingExits` (TEAL-1285). Other venues ignore it.
     #[serde(
         default,
         deserialize_with = "deserialize_present",

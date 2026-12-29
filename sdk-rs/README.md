@@ -775,8 +775,8 @@ same command ID. The caller still hears one terminal, with every order's result 
   host that takes it back between two parts leaves the rest `notSent`.
 
 Only a venue that refuses with `notSent` before anything went out may turn it on: a part refused
-that way is tried again order by order. Binance, BingX, Bitget, BloFin, Bybit, Derive and OKX
-have it.
+that way is tried again order by order. Binance, BingX, Bitget, BloFin, Bybit, Derive, Hyperliquid
+and OKX have it.
 
 ## Stop sizes that round to zero (TEAL-1165)
 

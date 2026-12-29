@@ -2,6 +2,8 @@
 //! filled part a stop of its own first, and is sent only once a list shows it.
 mod support;
 use safe_cex_engine::error::{CANCEL_HELD, ErrorCause};
+use safe_cex_engine::request_context::{Error, HttpAction, Prepared};
+use safe_cex_engine::write_plan::ElementResult;
 use safe_cex_engine::{
     Action, Command, Engine, Event, HttpRequest, Notice, Outcome, SocketId, VenueError,
 };
@@ -98,6 +100,8 @@ struct Run {
     e: Engine<Hyperliquid>,
     s: SocketId,
     timers: Vec<Action>,
+    /// Refuses the next write before it is sent.
+    refuse: Option<Error>,
 }
 impl Run {
     /// Order 9 with an attached stop 10 at 80, and whatever else rests.
@@ -109,11 +113,56 @@ impl Run {
             e,
             s,
             timers: Vec::new(),
+            refuse: None,
         };
         let rows: Vec<_> = rows.iter().map(|row| update(row, "open", 1.)).collect();
         let actions = stream(&mut run.e, s, &rows);
         run.keep(actions);
         run
+    }
+    fn settle(&mut self) -> Vec<Action> {
+        let Some(reason) = self.refuse else {
+            return prepared_now(&mut self.e);
+        };
+        let now = safe_cex_engine::test_support::dispatch_now(&self.e);
+        self.e.prepare_dispatch(now);
+        let mut queue: std::collections::VecDeque<_> = self.e.drain_actions().collect();
+        let mut seen = Vec::new();
+        while let Some(next) = queue.pop_front() {
+            match next {
+                Action::ManagedHttp(http) => match *http {
+                    HttpAction::Prepare {
+                        preparation,
+                        request,
+                        ..
+                    } if self.refuse.is_some() && request.url.ends_with("/exchange") => {
+                        self.refuse = None;
+                        let error = VenueError::new("The request was not sent");
+                        (self.e).http_preparation_failed(now, preparation, reason, error);
+                    }
+                    HttpAction::Prepare {
+                        preparation,
+                        request,
+                        ..
+                    } if self.e.http_preparation_pending(preparation) => {
+                        let id = request.id.0;
+                        let expires_at = None;
+                        let ready = Prepared { id, expires_at };
+                        self.e.http_prepared(now, preparation, ready);
+                    }
+                    HttpAction::Bind {
+                        permit, request, ..
+                    } => {
+                        self.e.claim_http(now, permit).unwrap();
+                        seen.push(Action::Http(request));
+                    }
+                    _ => {}
+                },
+                other => seen.push(other),
+            }
+            queue.extend(self.e.drain_actions());
+        }
+        seen
     }
     fn keep(&mut self, actions: Vec<Action>) -> Vec<Action> {
         let timers = actions
@@ -124,7 +173,7 @@ impl Run {
     }
     fn send(&mut self, command: Command) -> Vec<Action> {
         self.e.handle(2000., Event::Command(command));
-        let actions = prepared_now(&mut self.e);
+        let actions = self.settle();
         self.keep(actions)
     }
     fn cancel(&mut self, ids: &[&str]) -> Vec<Action> {
@@ -139,7 +188,7 @@ impl Run {
     }
     fn answer(&mut self, request: &HttpRequest, body: &str) -> Vec<Action> {
         reply(&mut self.e, request, 200, body);
-        let actions = prepared_now(&mut self.e);
+        let actions = self.settle();
         let mut actions = self.keep(actions);
         // Writes are paced, so the next one can wait its turn.
         let next = |a: &Action| matches!(a, Action::Http(_));
@@ -188,7 +237,7 @@ impl Run {
             self.timers.remove(index);
             let now = safe_cex_engine::test_support::dispatch_now(&self.e);
             self.e.handle(at.max(now), Event::TimerFired { timer });
-            let actions = prepared_now(&mut self.e);
+            let actions = self.settle();
             seen.extend(self.keep(actions));
         }
     }
@@ -247,6 +296,12 @@ fn legs() -> Vec<Value> {
 }
 fn started() -> Run {
     Run::new(&[entry(9, "3", &legs()), stop(10, "80", "3", TRADERS)])
+}
+/// The entry of `started`, and order 20 in a market without a stop.
+fn beside() -> Run {
+    let other = json!({"coin":"ETH","oid":20,"side":"B","limitPx":"150","origSz":"1","sz":"1",
+        "reduceOnly":false,"orderType":"Limit","tif":"Gtc","children":[]});
+    Run::new(&[entry(9, "3", &legs()), stop(10, "80", "3", TRADERS), other])
 }
 fn ended(status: &str, open: &str) -> String {
     json!({"status":"order","order":{"order":entry(9, open, &[]),"status":status}}).to_string()
@@ -364,6 +419,35 @@ fn a_refused_stop_holds_that_cancel_and_the_other_orders_go() {
     );
     assert!(run.e.store().order("9").is_some());
     assert!(run.e.store().order("20").is_none());
+}
+
+/// Each order's own result, in the order the request named them (TEAL-1306).
+fn results(error: &VenueError) -> Vec<String> {
+    let rows = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
+    (rows.as_array().unwrap().iter())
+        .map(|row| row["status"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn one_entry_still_open_and_one_cancelled_each_have_their_own_result() {
+    let mut run = Run::new(&[
+        entry(9, "3", &legs()),
+        stop(10, "80", "3", TRADERS),
+        json!({"coin":"ETH","oid":20,"side":"B","limitPx":"150","origSz":"1","sz":"1",
+            "reduceOnly":false,"orderType":"Limit","tif":"Gtc","children":[]}),
+    ]);
+    let actions = run.cancel(&["9", "20"]);
+    let first = writes(&actions);
+    assert_eq!(cancelled_ids(&first[0]), [20]);
+    let actions = run.answer(&first[0], CANCELLED);
+    let actions = run.judge(&actions, &part(&legs()), "2");
+    let (place, _) = run.separate(&actions, "1");
+    let actions = run.answer(&place, &refused("Invalid TP/SL price. asset=0"));
+    let error = failure(&actions).expect("the held cancel is reported");
+    assert!(run.e.store().order("9").is_some());
+    assert!(run.e.store().order("20").is_none());
+    assert_eq!(results(&error), ["notSent", "applied"], "9 stays, 20 went");
 }
 
 #[test]
@@ -850,11 +934,11 @@ fn a_gone_order_beside_a_protected_entry_is_told_and_the_entry_is_still_cancelle
     let actions = run.answer(&last, &ended("canceled", "2"));
     assert!(!done(&actions));
     let error = failure(&actions).expect("the gone order is told");
-    for text in [
-        "Cancelled: BTC-PERP buy at 99.",
-        "Your ETH-PERP order was already closed",
-        "Check your fills",
-    ] {
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    // "Cancelled: BTC-PERP buy at 99." is no longer in the text: the message names only what
+    // went wrong, and the entry's own result says it went (TEAL-1306, c9a416a864).
+    assert_eq!(results(&error), ["applied", "unknown"]);
+    for text in ["Your ETH-PERP order was already closed", "Check your fills"] {
         assert!(error.message.contains(text), "{}", error.message);
     }
     assert!(!error.message.contains(CANCEL_HELD), "{}", error.message);
@@ -910,8 +994,11 @@ fn a_filled_part_that_is_the_whole_position_still_gets_a_sized_stop() {
     run.separate(&actions, "2");
 }
 
+// Was `a_failed_cancel_of_the_others_is_the_reason_an_unread_entry_stays`. Its "because cancelling
+// the other orders failed" text is gone: only a failure of the account itself stops the rest now,
+// and each order then has a sentence and a result of its own (TEAL-1306, c9a416a864).
 #[test]
-fn a_failed_cancel_of_the_others_is_the_reason_an_unread_entry_stays() {
+fn a_request_limit_on_the_others_leaves_an_unread_entry_unsent() {
     let mut run = Run::new(&[
         entry(9, "3", &legs()),
         stop(10, "80", "3", TRADERS),
@@ -925,13 +1012,157 @@ fn a_failed_cancel_of_the_others_is_the_reason_an_unread_entry_stays() {
         {"error":"Too many cumulative requests sent"}]}}});
     let actions = run.answer(&first[0], &error.to_string());
     let error = failure(&actions).unwrap();
-    let text = "Your BTC-PERP buy at 99 was not cancelled, because cancelling the other orders failed. Try it again.";
-    assert!(error.message.ends_with(text), "{}", error.message);
-    let unconfirmed = "We couldn’t confirm this change. Check your open orders";
-    assert!(error.message.starts_with(unconfirmed), "{}", error.message);
+    // The account's own limit stops the rest, and each order says what became of it.
+    assert_eq!(results(&error), ["notSent", "unknown"]);
+    for text in [
+        "The cancel of your BTC-PERP order was not sent, so it may still be open",
+        "We couldn’t confirm the cancel of your ETH-PERP order",
+    ] {
+        assert!(error.message.contains(text), "{}", error.message);
+    }
     // Trying again protects the filled part, so this is no "cancel anyway".
     assert!(!error.message.contains(CANCEL_HELD), "{}", error.message);
     assert!(writes(&actions).is_empty());
+}
+
+/// The other order's cancel goes first, so by place its result would be the entry's.
+#[test]
+fn a_cancel_never_sent_keeps_each_orders_own_result() {
+    let mut run = beside();
+    run.refuse = Some(Error::TimedOut);
+    let actions = run.cancel(&["9", "20"]);
+    let error = failure(&actions).expect("told");
+    assert!(run.refuse.is_none() && writes(&actions).is_empty());
+    assert!(writes(&run.later(15_000.)).is_empty());
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(results(&error), ["notSent", "notSent"]);
+    let rows = &error.elements.as_ref().unwrap().0;
+    for (row, symbol) in rows.iter().zip(["BTC-PERP", "ETH-PERP"]) {
+        let ElementResult::NotSent { error: Some(own) } = &row.result else {
+            panic!("{symbol} has a reason of its own");
+        };
+        let text = format!("The cancel of your {symbol} order was not sent");
+        assert!(own.message.starts_with(&text), "{}", own.message);
+    }
+}
+
+/// Its separate stop rests, so an entry whose own cancel failed is not tried again: another try
+/// could place a second stop.
+#[test]
+fn an_entry_whose_cancel_was_never_sent_gets_no_second_stop() {
+    let mut run = beside();
+    let actions = run.cancel(&["9", "20"]);
+    let actions = run.answer(&writes(&actions)[0], CANCELLED);
+    let actions = run.judge(&actions, &part(&legs()), "2");
+    let (place, cloid) = run.separate(&actions, "1");
+    run.answer(&place, RESTING);
+    run.refuse = Some(Error::State);
+    let actions = run.show(&stop(50, "80", "1", &cloid));
+    assert!(run.refuse.is_none(), "the entry's cancel was refused");
+    // A second try would read the open orders first, so the command could not end here.
+    let error = failure(&actions).expect("told at once");
+    assert!(writes(&actions).is_empty() && writes(&run.later(15_000.)).is_empty());
+    assert_eq!(results(&error), ["notSent", "applied"]);
+    let covered = "A separate stop at 80 covers the 1 that had filled";
+    assert!(error.message.contains(covered), "{}", error.message);
+    assert!(error.message.contains("may still be open"));
+}
+
+/// The same with a filled part too small for a stop: told once, with one result per order.
+#[test]
+fn a_small_part_whose_cancel_was_never_sent_is_told_once() {
+    let mut run = beside();
+    let actions = run.cancel(&["9", "20"]);
+    let actions = run.answer(&writes(&actions)[0], CANCELLED);
+    run.refuse = Some(Error::State);
+    let rows = [entry(9, "2.9", &legs()), legs()[0].clone()];
+    let actions = run.judge(&actions, &rows, "2");
+    assert!(run.refuse.is_none(), "the entry's cancel was refused");
+    let error = failure(&actions).expect("told at once");
+    assert!(writes(&actions).is_empty() && writes(&run.later(15_000.)).is_empty());
+    assert_eq!(results(&error), ["notSent", "applied"]);
+    let bare = "The 0.1 that had filled is too small for a stop on Hyperliquid, so it has no stop";
+    assert_eq!(error.message.matches(bare).count(), 1, "{}", error.message);
+    assert!(error.message.contains("may still be open"));
+}
+
+/// An unclear answer about one order leaves the entry its turn, with its stop first (TEAL-1306).
+#[test]
+fn an_unclear_cancel_of_another_order_never_keeps_the_entry_from_its_own() {
+    let mut run = Run::new(&[
+        entry(9, "3", &legs()),
+        stop(10, "80", "3", TRADERS),
+        json!({"coin":"ETH","oid":20,"side":"B","limitPx":"150","origSz":"1","sz":"1",
+            "reduceOnly":false,"orderType":"Limit","tif":"Gtc","children":[]}),
+    ]);
+    let actions = run.cancel(&["9", "20"]);
+    let first = writes(&actions);
+    assert_eq!(cancelled_ids(&first[0]), [20]);
+    let unclear = json!({"status":"ok","response":{"type":"cancel","data":{"statuses":[
+        {"error":"unclassified cancel result"}]}}});
+    // The unclear answer also makes the account's own list read, before the entry's.
+    let mut actions = run.answer(&first[0], &unclear.to_string());
+    actions.reverse();
+    let actions = run.judge(&actions, &part(&legs()), "2");
+    let (place, cloid) = run.separate(&actions, "1");
+    run.answer(&place, RESTING);
+    let shown = run.show(&stop(50, "80", "1", &cloid));
+    let sent = writes(&shown);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        cancelled_ids(&sent[0]),
+        [9],
+        "the unclear cancel is never sent again"
+    );
+    let actions = run.answer(&sent[0], CANCELLED);
+    let last = read(&actions, "orderStatus").unwrap();
+    let actions = run.answer(&last, &ended("canceled", "2"));
+    let error = failure(&actions).expect("the unclear cancel is told");
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(results(&error), ["applied", "unknown"]);
+}
+
+/// The stop that may rest is told beside the orders, and the held entry keeps its reason.
+#[test]
+fn a_lost_stop_beside_a_cancelled_order_names_each_result() {
+    let mut run = Run::new(&[
+        entry(9, "3", &legs()),
+        stop(10, "80", "3", TRADERS),
+        json!({"coin":"ETH","oid":20,"side":"B","limitPx":"150","origSz":"1","sz":"1",
+            "reduceOnly":false,"orderType":"Limit","tif":"Gtc","children":[]}),
+    ]);
+    let actions = run.cancel(&["20", "9"]);
+    let first = writes(&actions);
+    let actions = run.answer(&first[0], CANCELLED);
+    let actions = run.judge(&actions, &part(&legs()), "2");
+    let (place, _) = run.separate(&actions, "1");
+    let now = safe_cex_engine::test_support::dispatch_now(&run.e);
+    let request = place.id;
+    let error = "network";
+    run.e.handle(now, Event::HttpFailed { request, error });
+    let actions = prepared_now(&mut run.e);
+    let actions = run.keep(actions);
+    let error = failure(&actions).unwrap();
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(results(&error), ["applied", "notSent"]);
+    assert!(error.message.contains(CANCEL_HELD), "{}", error.message);
+    let open = "A separate stop at 80 may still be open";
+    assert!(error.message.contains(open), "{}", error.message);
+    assert!(writes(&run.later(15_000.)).is_empty(), "never sent again");
+}
+
+#[test]
+fn cancel_anyway_of_several_orders_skips_a_missing_one() {
+    let mut run = started();
+    let actions = run.send(Command::CancelOrdersWithoutStop {
+        command: 90,
+        ids: vec!["404".into(), "9".into()],
+    });
+    let sent = writes(&actions);
+    assert_eq!(cancelled_ids(&sent[0]), [9]);
+    assert!(read(&actions, "frontendOpenOrders").is_none());
+    let error = failure(&run.answer(&sent[0], CANCELLED)).expect("the missing one is told");
+    assert_eq!(results(&error), ["notSent", "applied"]);
 }
 
 /// Someone else cancelled the entry first: its end is told, never as this cancel's doing.

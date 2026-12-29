@@ -431,3 +431,109 @@ fn an_order_found_gone_beside_a_refused_one_is_not_told_as_open() {
     };
     assert!(leg.message.contains("may still be open"));
 }
+
+/// `error` as the row at `index` of a refused part.
+fn with_row(ends: &str, index: usize, error: VenueError) -> VenueError {
+    let mut whole = rows(ends);
+    let error = Box::new(error);
+    whole.elements.as_mut().unwrap().0[index].result = match error.outcome {
+        Some(Outcome::Unknown) => ElementResult::Unknown { error },
+        _ => ElementResult::NotSent { error: Some(error) },
+    };
+    whole
+}
+
+/// A venue's own proof about one order keeps its words, and the orders after it get their turn.
+#[test]
+fn an_order_its_venue_explains_keeps_those_words_and_stops_no_other() {
+    let mut held = refusal();
+    held.message = format!(
+        "Your order was not cancelled: {}",
+        crate::error::CANCEL_HELD
+    );
+    held.presents = true;
+    let filled = crate::error::already_filled("BTCUSDT", Some((1., 1.)));
+    let unread = crate::error::closed_unconfirmed("BTCUSDT", "in the venue's own words", false);
+    for (own, end) in [(held, 'n'), (filled, 'n'), (unread, '?')] {
+        // Each is a clear answer, so a venue that stops at an unclear one goes on too.
+        let mut rig = Rig::halting(limits(&["1", "2", "3"]), 10, false, true);
+        let text = own.message.clone();
+        assert!(rig.end(Err(with_row("yy-", 0, own))).is_none(), "{text}");
+        assert_eq!(rig.part, ["3"]);
+        let result = rig.end(Ok("[]".into())).unwrap();
+        assert_eq!(ends(&result), format!("{end}yy"));
+        let message = result.unwrap_err().message;
+        let text = text.trim_end_matches('.');
+        assert_eq!(message.matches(text).count(), 1, "{message}");
+        assert!(!message.contains("may still be open"), "{message}");
+    }
+}
+
+/// An order whose venue gives a reason is not tried again: its next try could place a second stop.
+#[test]
+fn an_unsent_order_with_its_own_reason_gets_no_second_try() {
+    let mut rig = Rig::new(limits(&["1", "2", "3"]), 10, false);
+    let unsent = VenueError::new("It could not be sent").outcome(Outcome::NotSent);
+    assert!(rig.end(Err(with_row("-y-", 0, unsent))).is_none());
+    assert_eq!(rig.part, ["3"]);
+    assert_eq!(ends(&rig.end(Ok("[]".into())).unwrap()), "nyy");
+}
+
+/// The trader's "cancel anyway" holds for every part.
+#[test]
+fn cancel_anyway_stays_so_in_every_part() {
+    let mut store = Store::default();
+    store.set_orders(limits(&["1", "2"]));
+    let command = Command::CancelOrdersWithoutStop {
+        command: COMMAND,
+        ids: vec!["1".into(), "2".into()],
+    };
+    let mut splits = Splits::default();
+    let own = |order: &Order| Some(order.id.clone());
+    let first = splits.begin(&command, &store, false, false, |_| CancelGroup::ALONE, own);
+    let anyway = |part: Option<Command>, id: &str| matches!(part, Some(Command::CancelOrdersWithoutStop { ids, .. }) if ids == [id]);
+    assert!(anyway(first, "1"));
+    let end = splits.terminal(COMMAND, Ok("[]".into()));
+    assert!(matches!(end, Terminal::Held));
+    assert!(anyway(splits.next(&store), "2"));
+}
+
+/// Two open orders with one client ID: that is why nothing was sent, not a missing order.
+#[test]
+fn a_client_id_two_orders_share_is_not_told_as_missing() {
+    let mut orders = limits(&["1", "2", "3"]);
+    orders[1].client_order_id = Some("mine".into());
+    orders[2].client_order_id = Some("mine".into());
+    let mut store = Store::default();
+    store.set_orders(orders);
+    let command = Command::CancelOrders {
+        command: COMMAND,
+        ids: vec!["mine".into(), "1".into()],
+    };
+    let mut splits = Splits::default();
+    let family = |order: &Order| Some(order.id.clone());
+    let first = splits.begin(
+        &command,
+        &store,
+        false,
+        false,
+        |_| CancelGroup::ALONE,
+        family,
+    );
+    let part = named(&first.unwrap());
+    assert_eq!(part, ["1"]);
+    let mut rig = Rig {
+        splits,
+        store,
+        part,
+    };
+    assert!(rig.end(Ok("[]".into())).is_none());
+    assert_eq!(rig.part, ["mine"]);
+    let unsent = VenueError::new("not found").outcome(Outcome::NotSent);
+    let result = rig.end(Err(unsent)).unwrap();
+    assert_eq!(ends(&result), "ny");
+    let message = result.unwrap_err().message;
+    let shared = "More than one open order has the client ID mine, so nothing was sent for it";
+    assert!(message.contains(shared), "{message}");
+    assert!(!message.contains("open orders list"), "{message}");
+}

@@ -472,6 +472,7 @@ export {
   attachedStopStartsWhenWhole,
   enforcesReduceOnly,
   linkedSellExits,
+  linksRestingExits,
   reduceOnlyMarket,
   refusesRestingEntryLegs,
 } from './exchanges/base';
