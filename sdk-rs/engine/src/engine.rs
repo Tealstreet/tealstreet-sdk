@@ -8293,6 +8293,22 @@ impl<V: Venue> Engine<V> {
                 } else {
                     command
                 };
+                // TEAL-1285: a pair the venue can't link must never become two separate orders.
+                if let Command::PlaceOrders { command, orders } = &command
+                    && orders.iter().any(PlaceOrderOpts::linked_exit_pair)
+                    && let Some(refusal) = orders.iter().find_map(|order| {
+                        order.linked_exit_refusal(
+                            self.venue.capabilities().linked_sell_exits,
+                            self.venue.display_name(),
+                        )
+                    })
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(refusal).outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
                 #[cfg(feature = "cancel-split")]
                 let command = if V::splits_cancels() {
                     let venue = &self.venue;
@@ -8335,10 +8351,11 @@ impl<V: Venue> Engine<V> {
                 }
                 // AGT-120: legs on an order that can only reduce would outlive the position,
                 // so the whole command is refused before any lock, fence or venue sees it.
+                // A linked pair has no entry to outlive: its two sides are the order.
                 if let Command::PlaceOrders { command, orders } = &command
-                    && orders
-                        .iter()
-                        .any(crate::model::PlaceOrderOpts::reduce_only_with_attached_legs)
+                    && orders.iter().any(|order| {
+                        order.reduce_only_with_attached_legs() && !order.linked_exit_pair()
+                    })
                 {
                     cx.refuse_before_entry(
                         *command,

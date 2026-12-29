@@ -2694,11 +2694,11 @@ const EXACT_OPENING_CLEARS = new Set<EnforcedRiskRefusal>([
 ]);
 
 /**
- * An opening that fills at once, which the strict walk refuses or caps, fits where the venue's worlds can be listed
- * (`exactVenueWorlds`) and every one with it held from the start is bounded within the max loss (TEAL-491): it and every
- * send in flight filling wholly or only in part, in either order. Otherwise the cap is the most lots that fit in either
- * reading. Each size it admits is walked: the venue's worst loss need not grow with the size, so no size is inferred
- * from another.
+ * An opening the strict walk refuses or caps fits where the venue's worlds can be listed (`exactVenueWorlds`) and every
+ * one with it is bounded within the max loss (TEAL-491), it and every send in flight filling wholly or only in part. One
+ * that fills at once is held from the start; a limit with a stop rests, on the loss side, as the next book reads it.
+ * Otherwise the cap is the most lots that fit in either reading. Each size it admits is walked: the venue's worst loss
+ * need not grow with the size, so no size is inferred from another.
  */
 const exactOpening = (
   book: EnforcedRiskBook,
@@ -2710,7 +2710,9 @@ const exactOpening = (
   if (decision.kind !== 'cap' && !(decision.kind === 'refuse' && EXACT_OPENING_CLEARS.has(decision.reason))) {
     return decision;
   }
-  if (policy.kind !== 'enforced' || !executesAtOnce(candidate) || !book.positionsLoaded) return decision;
+  const rests = !executesAtOnce(candidate);
+  if (policy.kind !== 'enforced' || (rests && !validPrice(candidate.attachedStop)) || !book.positionsLoaded)
+    return decision;
   if (!validPrice(book.referencePrice) || !conversionReady(ctx) || !costsReady(ctx, policy)) return decision;
   const exposure = exposureOf(book, candidate);
   if (exposure.unknown || !(exposure.openingSize > 0)) return decision;
@@ -2718,18 +2720,19 @@ const exactOpening = (
   if (position === null) return decision;
   const openingLegs = scaleLegs(candidate.legs, exposure.openingSize / sumSizes(candidate.legs));
   const budget: ExactBudget = { steps: MAX_EXACT_STEPS };
+  const { attachedStop } = candidate;
+  // under auto stop loss a bare resting order and one with its stop attached count the same (TEAL-1181)
+  const brackets = rests && !candidate.ownStop ? [attachedStop, undefined] : [attachedStop];
   const worstWith = (legs: readonly EnforcedRiskLeg[]) => {
-    const exact = exactVenueWorlds(
-      book,
-      exposure.openingSide,
-      policy,
-      position,
-      undefined,
-      { legs, attachedStop: candidate.attachedStop },
-      budget,
-    );
-    if (exact === undefined) return undefined;
-    return { loss: Math.max(...exact.worlds.map((world) => world.loss)), maxLoss: exact.maxLoss };
+    let worst: { readonly loss: number; readonly maxLoss: number } | undefined;
+    for (const bracket of brackets) {
+      const opening = { legs, attachedStop: bracket };
+      const exact = exactVenueWorlds(book, exposure.openingSide, policy, position, undefined, opening, budget);
+      if (exact === undefined) return undefined;
+      const loss = Math.max(worst?.loss ?? -Infinity, ...exact.worlds.map((world) => world.loss));
+      worst = { loss, maxLoss: Math.min(worst?.maxLoss ?? Infinity, exact.maxLoss) };
+    }
+    return worst;
   };
   const whole = worstWith(openingLegs);
   if (whole && whole.loss <= whole.maxLoss + LOSS_EPSILON) {
@@ -5997,7 +6000,7 @@ const exactVenueWorlds = (
   policy: Extract<EnforcedRiskAccountPolicy, { kind: 'enforced' }>,
   position: SidePosition,
   override?: { readonly orderId: string; readonly price: number; readonly nativeSize?: EnforcedRiskStopSize },
-  /** An opening that fills at once, held from the start with its own attached stop as its bracket, if any. */
+  /** An opening with its own attached stop as its bracket, if any: held from the start, or resting on the loss side. */
   opening?: { readonly legs: readonly EnforcedRiskLeg[]; readonly attachedStop?: number },
   budget: ExactBudget = { steps: MAX_EXACT_STEPS },
   /** Additional entry worlds used only for a same-size closer proof. */
@@ -6150,10 +6153,17 @@ const exactVenueWorlds = (
     if (bracket !== undefined && !(validPrice(bracket) && after(bracket, reference))) return undefined;
     for (const leg of opening.legs) {
       if (leg.nativeSize === 0) continue;
-      if (!validSize(leg.nativeSize) || !leg.marketFilled || leg.trigger !== undefined) return undefined;
+      if (!validSize(leg.nativeSize) || leg.trigger !== undefined) return undefined;
+      if (!leg.marketFilled) {
+        if (!validPrice(leg.price) || !after(leg.price, reference)) return undefined;
+        if (bracket !== undefined && !after(bracket, leg.price)) return undefined;
+      }
       entries.push({
         id: `opening:${entries.length}`,
-        fillPrice: (validPrice(leg.price) ? leg.price : reference) * (isLong ? 1 + buffer : 1 - buffer),
+        ...(leg.marketFilled ? {} : { index: optional++, price: leg.price }),
+        fillPrice: leg.marketFilled
+          ? (validPrice(leg.price) ? leg.price : reference) * (isLong ? 1 + buffer : 1 - buffer)
+          : leg.price,
         size: leg.nativeSize,
         partial: mayPart(leg.nativeSize),
         ...(bracket === undefined ? {} : { bracket }),

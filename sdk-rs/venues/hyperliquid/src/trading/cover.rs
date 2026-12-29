@@ -5,7 +5,7 @@ use super::*;
 use crate::wire::OrderRow;
 use safe_cex_engine::error::{CANCEL_HELD, ErrorCause, already_filled, closed_unconfirmed};
 use safe_cex_engine::stop_move::{SHOWN_WAIT_MS, names};
-use safe_cex_engine::write_plan::ElementResult;
+use safe_cex_engine::write_plan::{Element, ElementOutcome, ElementResult};
 
 const LOOK_MS: f64 = 250.0;
 /// Looks between two order reads.
@@ -16,9 +16,8 @@ const FINAL_RETRY_MS: f64 = 200.0;
 const AUTO_STOP_TAG: &str = "0x74736173";
 const TOO_SMALL: &str = "Order must have minimum value of $10.";
 
-/// Ends the text of an entry never reached: trying again protects its filled part.
-pub(super) const NOT_REACHED: &str =
-    "was not cancelled, because cancelling the other orders failed. Try it again.";
+/// Starts the text of an entry's own unconfirmed cancel, which also says what its filled part has.
+pub(super) const CANCEL_UNCONFIRMED: &str = "Cancelling your ";
 
 /// What a cancel reads before and after it is sent.
 #[derive(Clone, Debug, PartialEq)]
@@ -69,8 +68,13 @@ struct Filled {
     /// Sized stops at least as near that already stand on this side.
     standing: f64,
     size: f64,
-    /// The separate stop's client ID, once it is sent.
+    /// The separate stop's client ID, once it is sent. `None` after that when the part was too
+    /// small for one.
     placed: Option<String>,
+    /// What had filled when it ended, as its own stream row told it.
+    ended: Option<f64>,
+    /// Hyperliquid called it already gone when its cancel arrived (TEAL-1262).
+    gone: bool,
 }
 impl Filled {
     fn side(&self) -> OrderSide {
@@ -79,6 +83,23 @@ impl Filled {
     fn named(&self) -> String {
         entry_text(&self.entry)
     }
+    fn how_it_ended(&self) -> &'static str {
+        if self.gone {
+            "was already closed"
+        } else {
+            "was cancelled"
+        }
+    }
+    /// Another stop already covers the rest of what filled.
+    fn is_partly_covered(&self) -> bool {
+        self.size < self.filled * (1. - 1e-9)
+    }
+}
+
+/// An order left open, and why, in the words the user reads.
+struct Kept {
+    id: String,
+    text: String,
 }
 
 pub(super) struct Cover {
@@ -87,22 +108,25 @@ pub(super) struct Cover {
     entries: Vec<Order>,
     /// Every order this command names: a stop it cancels itself is not replaced.
     named: HashSet<String>,
+    /// The same orders as the command lists them: their IDs and client IDs.
+    targets: Vec<(String, Option<String>)>,
     dexes: VecDeque<String>,
     judged: Vec<Filled>,
     /// Entries that need no stop of their own.
     plain: Vec<Order>,
     filled: VecDeque<Filled>,
     now: Option<Filled>,
-    /// The entry's end as its stream told it: what filled.
-    ended: Option<f64>,
-    /// Hyperliquid called the entry already gone when its cancel arrived (TEAL-1262).
-    gone: bool,
     /// Orders that had ended by themselves: filled, or not proven cancelled.
     ended_first: Vec<VenueError>,
     /// The final error names every order already.
     told_all: bool,
-    /// Orders left open, in the words the user reads.
-    kept: Vec<String>,
+    kept: Vec<Kept>,
+    /// What a lost answer leaves open besides the named orders.
+    unproven: Option<String>,
+    /// Entries whose own turn began, and why the command ended before their cancel. Another try
+    /// could place a second stop, so the engine gets a reason and makes none.
+    begun: HashSet<String>,
+    ended_by: String,
     /// Orders this command did cancel, named beside a held one.
     cancelled: Vec<String>,
     wait: Option<Wait>,
@@ -143,6 +167,33 @@ fn stored_position(store: &safe_cex_engine::Store, entry: &Order) -> f64 {
 }
 
 impl Cover {
+    fn new(
+        entries: Vec<Order>,
+        named: HashSet<String>,
+        targets: Vec<(String, Option<String>)>,
+        dexes: VecDeque<String>,
+    ) -> Self {
+        Self {
+            stage: Stage::Judging,
+            entries,
+            named,
+            targets,
+            dexes,
+            judged: Vec::new(),
+            plain: Vec::new(),
+            filled: VecDeque::new(),
+            now: None,
+            ended_first: Vec::new(),
+            told_all: false,
+            kept: Vec::new(),
+            unproven: None,
+            begun: HashSet::new(),
+            ended_by: String::new(),
+            cancelled: Vec::new(),
+            wait: None,
+            reading: None,
+        }
+    }
     pub(super) fn waiting(&self) -> bool {
         self.wait.is_some()
     }
@@ -167,11 +218,73 @@ impl Cover {
             .map(|order| order.symbol.as_str())
     }
     fn keep(&mut self, filled: &Filled, reason: &str) {
-        self.kept.push(format!(
-            "Your {} was not cancelled. {} of it has filled, and {reason}: {CANCEL_HELD}",
-            filled.named(),
-            filled.filled
-        ));
+        self.hold(&filled.entry, held(filled, reason));
+    }
+    fn hold(&mut self, order: &Order, text: String) {
+        self.kept.push(Kept {
+            id: order.id.clone(),
+            text,
+        });
+    }
+    /// One result for each order the command names, in its order, then what is unproven besides.
+    /// The journal has one row per write, and a stop's comes before its entry's.
+    pub(super) fn outcomes(&self, journal: &write_plan::Journal) -> Vec<ElementOutcome> {
+        let sent = journal.cancelled();
+        let own = self.targets.iter().map(|(id, client)| {
+            let result = (sent.get(id.as_str()).cloned()).unwrap_or_else(|| self.unsent(id));
+            (client.clone(), result)
+        });
+        let waiting = (self.now.as_ref()).filter(|_| journal.sending_stop(|id| self.names(id)));
+        let besides = (self.unproven.clone()).or_else(|| Some(self.lost_stop(waiting?)));
+        let besides = besides.map(|text| {
+            let mut error = VenueError::new(text).outcome(Outcome::Unknown);
+            error.presents = true;
+            let error = Box::new(error);
+            (None, ElementResult::Unknown { error })
+        });
+        own.chain(besides)
+            .enumerate()
+            .map(|(index, (client_order_id, result))| ElementOutcome {
+                element: Element {
+                    index,
+                    client_order_id,
+                    role: None,
+                },
+                result,
+            })
+            .collect()
+    }
+    /// Why no cancel went out for this order. One never reached has no reason of its own, so
+    /// the engine still gives it its turn.
+    fn unsent(&self, id: &str) -> ElementResult {
+        let kept = self.kept.iter().find(|kept| kept.id == id);
+        let waiting = (self.now.as_ref())
+            .filter(|now| self.stage == Stage::Placing && now.entry.id == id)
+            .map(|filled| held(filled, &unconfirmed_reason(filled)));
+        let text = kept.map(|kept| kept.text.clone()).or(waiting);
+        let error = text.map(|text| {
+            let mut error = VenueError::new(text)
+                .kind(ErrorKind::Rejected)
+                .outcome(Outcome::Rejected);
+            error.presents = true;
+            Box::new(error)
+        });
+        let error = error.or_else(|| {
+            let ended = VenueError::new(self.ended_by.clone()).outcome(Outcome::NotSent);
+            (self.begun.contains(id)).then(|| Box::new(ended))
+        });
+        ElementResult::NotSent { error }
+    }
+    /// What an unanswered write about the separate stop leaves open.
+    fn lost_stop(&self, filled: &Filled) -> String {
+        match self.stage {
+            Stage::Topping => late_fill_bare(filled, filled.size, "was not confirmed"),
+            Stage::Dropping => both_stops(filled),
+            _ => format!(
+                "A separate stop at {} may still be open. Check your open orders.",
+                filled.stop
+            ),
+        }
     }
     pub(super) fn note_cancelled(&mut self, order: &Order) {
         // The separate stop it takes back is not an order the user named.
@@ -188,7 +301,11 @@ impl Cover {
         self.stage == Stage::Next && self.entries.is_empty() && self.filled.is_empty()
     }
     pub(super) fn note_gone(&mut self) {
-        self.gone |= self.stage == Stage::Clearing;
+        if self.stage == Stage::Clearing
+            && let Some(now) = &mut self.now
+        {
+            now.gone = true;
+        }
     }
     pub(super) fn ended_first(&mut self, error: VenueError) {
         self.ended_first.push(error);
@@ -204,18 +321,16 @@ impl Cover {
             many => format!("{} other orders were cancelled. ", many.len()),
         };
         let ended = self.ended_first.iter().map(|error| error.message.as_str());
-        let stayed: Vec<_> = ended.chain(self.kept.iter().map(String::as_str)).collect();
+        let stayed: Vec<_> = ended
+            .chain(self.kept.iter().map(|kept| kept.text.as_str()))
+            .collect();
         format!("{went}{}", stayed.join(" "))
     }
-    /// The entries never reached, after an end no write may follow.
-    fn keep_rest(&mut self) {
-        for order in self.entries.drain(..) {
-            self.kept
-                .push(format!("Your {} {NOT_REACHED}", entry_text(&order)));
-        }
-        for filled in std::mem::take(&mut self.filled) {
-            self.keep(&filled, "a separate stop for that part was not tried");
-        }
+    /// No write may follow this command's end: the entries never reached are the engine's to
+    /// try again.
+    fn leave_rest(&mut self) {
+        self.entries.clear();
+        self.filled.clear();
     }
     fn kept_error(&self) -> VenueError {
         let unproven = |error: &VenueError| error.outcome == Some(Outcome::Unknown);
@@ -235,6 +350,19 @@ impl Cover {
     }
 }
 
+fn held(filled: &Filled, reason: &str) -> String {
+    format!(
+        "Your {} was not cancelled. {} of it has filled, and {reason}: {CANCEL_HELD}",
+        filled.named(),
+        filled.filled
+    )
+}
+fn unconfirmed_reason(filled: &Filled) -> String {
+    format!(
+        "a separate stop at {} for that part wasn’t confirmed, so it may still be open. Check your open orders",
+        filled.stop
+    )
+}
 fn unread(order: &Order) -> String {
     format!(
         "Your {} was not cancelled, because Hyperliquid did not say how much of it has filled: {CANCEL_HELD}",
@@ -251,6 +379,9 @@ impl Hyperliquid {
         orders: Vec<Order>,
     ) -> (VecDeque<Step>, Option<Box<Cover>>) {
         let named: HashSet<String> = orders.iter().map(|order| order.id.clone()).collect();
+        let targets = (orders.iter())
+            .map(|order| (order.id.clone(), order.client_order_id.clone()))
+            .collect();
         let known = cx.store.loaded().orders && !cx.store.loaded().orders_stale;
         let (entries, plain): (Vec<_>, Vec<_>) = orders.into_iter().partition(|order| {
             order.kind == OrderType::Limit
@@ -278,26 +409,8 @@ impl Hyperliquid {
                 dexes.push_back(dex);
             }
         }
-        let cover = (!entries.is_empty()).then(|| {
-            Box::new(Cover {
-                stage: Stage::Judging,
-                entries,
-                named,
-                dexes,
-                judged: Vec::new(),
-                plain: Vec::new(),
-                filled: VecDeque::new(),
-                now: None,
-                ended: None,
-                gone: false,
-                ended_first: Vec::new(),
-                told_all: false,
-                kept: Vec::new(),
-                cancelled: Vec::new(),
-                wait: None,
-                reading: None,
-            })
-        });
+        let cover =
+            (!entries.is_empty()).then(|| Box::new(Cover::new(entries, named, targets, dexes)));
         (steps, cover)
     }
 
@@ -347,8 +460,13 @@ impl Hyperliquid {
             }
             // The stop for the late fills was accepted.
             Stage::Topping | Stage::Next | Stage::Dropping | Stage::Clearing | Stage::Closing => {
-                cover.now = None;
-                cover.gone = false;
+                if let Some(filled) = cover.now.take()
+                    && cover.stage == Stage::Topping
+                    && filled.placed.is_none()
+                {
+                    let text = cancelled_text(&filled, &covered(&filled));
+                    cx.notice(Level::Info, code::ORDER_PARTIALLY_FILLED, text);
+                }
                 cover.stage = Stage::Next;
                 let Some(mut filled) = cover.filled.pop_front() else {
                     let gone = job.gone.as_mut();
@@ -364,7 +482,7 @@ impl Hyperliquid {
                     return true;
                 };
                 if too_small(cx.store, &filled, filled.size) {
-                    job.steps.push_back(cancel_without_stop(cx, &filled));
+                    job.steps.push_back(cover.clear_bare(cx.store, filled));
                     return false;
                 }
                 match mint_cloid(cx) {
@@ -376,6 +494,7 @@ impl Hyperliquid {
                             filled.size,
                             cloid,
                         )));
+                        cover.begun.insert(filled.entry.id.clone());
                         cover.now = Some(filled);
                         cover.stage = Stage::Placing;
                         false
@@ -505,47 +624,41 @@ impl Hyperliquid {
         if cover.stage == Stage::Judging {
             cover.dexes.clear();
             for filled in std::mem::take(&mut cover.judged) {
-                cover.kept.push(unread(&filled.entry));
+                cover.hold(&filled.entry, unread(&filled.entry));
             }
             for order in std::mem::take(&mut cover.entries) {
-                cover.kept.push(unread(&order));
+                cover.hold(&order, unread(&order));
             }
             self.read_judgement(cx);
             return;
         }
         let whole = cover.reading_whole();
-        let gone = cover.gone;
         if let Some(filled) = cover.now.take() {
             let text = if whole {
                 both_stops(&filled)
             } else {
                 format!(
-                    "Your {} {}. A separate stop at {} covers the {} that had filled, but Hyperliquid did not confirm whether more filled. Check your position and its stop.",
+                    "Your {} {}. {}, but Hyperliquid did not confirm whether more filled. Check your position and its stop.",
                     filled.named(),
-                    if gone {
-                        "was already closed when the cancel arrived"
-                    } else {
-                        "was cancelled"
-                    },
-                    filled.stop,
-                    filled.filled
+                    filled.how_it_ended(),
+                    so_far(&filled)
                 )
             };
             cover.stage = Stage::Next;
             warn(cx, text);
-            if !whole {
+            if !whole && filled.gone {
                 let symbol = &filled.entry.symbol;
                 self.entry_ended_first(closed_unconfirmed(symbol, cancel_check::SAID, false));
             }
         }
         self.release_trade_builder(cx);
     }
-    /// The entry had ended before its cancel arrived, so the command never reports it cancelled.
+    /// For an entry that was `gone` when its cancel arrived: never reported cancelled.
     fn entry_ended_first(&mut self, error: VenueError) {
         let Some(job) = self.trading.active.as_mut() else {
             return;
         };
-        let Some(cover) = job.cover.as_mut().filter(|cover| cover.gone) else {
+        let Some(cover) = job.cover.as_mut() else {
             return;
         };
         let told = Box::new(error.clone());
@@ -664,6 +777,8 @@ impl Hyperliquid {
                 standing,
                 size: 0.,
                 placed: None,
+                ended: None,
+                gone: false,
             });
         }
         if let Some(cover) = self.cover() {
@@ -819,10 +934,10 @@ impl Hyperliquid {
             .iter_mut()
             .chain(self.trading.queue.iter_mut())
         {
-            if let Some(cover) = job.cover.as_mut()
-                && cover.now.as_ref().is_some_and(|now| now.entry.id == id)
+            if let Some(now) = job.cover.as_mut().and_then(|cover| cover.now.as_mut())
+                && now.entry.id == id
             {
-                cover.ended = Some(filled);
+                now.ended = Some(filled);
             }
         }
     }
@@ -836,7 +951,8 @@ impl Hyperliquid {
             .any(|cover| cover.now.as_ref().is_some_and(|now| now.entry.id == id))
     }
     fn settle_streamed_end(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
-        let Some(filled) = self.cover().and_then(|cover| cover.ended.take()) else {
+        let now = self.cover().and_then(|cover| cover.now.as_mut());
+        let Some(filled) = now.and_then(|now| now.ended.take()) else {
             return false;
         };
         self.cover_closed(cx, filled);
@@ -863,15 +979,22 @@ impl Hyperliquid {
     }
     fn cover_closed(&mut self, cx: &mut Cx<'_, Pending>, total: f64) {
         let entry = self.cover().and_then(|cover| cover.now.as_ref());
-        let Some(entry) = entry.map(|filled| filled.entry.clone()) else {
+        let Some((entry, gone)) = entry.map(|filled| (filled.entry.clone(), filled.gone)) else {
             return;
         };
         // Filled whole: its own stop works now, so the separate one goes once that shows.
         if total >= entry.amount * (1. - 1e-9) {
             let dex = self.dex_of(cx, &entry.symbol).to_owned();
             let sizes = Some((total, entry.amount));
-            self.entry_ended_first(already_filled(&entry.symbol, sizes));
-            self.read_cover(cx, CoverRead::Orders(dex));
+            if gone {
+                self.entry_ended_first(already_filled(&entry.symbol, sizes));
+            }
+            if self.cover().is_some_and(|cover| cover.is_bare()) {
+                self.end_cover_read(cx);
+                self.release_trade_builder(cx);
+            } else {
+                self.read_cover(cx, CoverRead::Orders(dex));
+            }
             return;
         }
         self.end_cover_read(cx);
@@ -882,10 +1005,27 @@ impl Hyperliquid {
             .store
             .market(&filled.entry.symbol)
             .map_or(0., |market| market.precision.amount);
-        let missed = partial_fill::lot_floor((total - filled.filled).max(0.), step);
+        let mut missed = partial_fill::lot_floor((total - filled.filled).max(0.), step);
         cover.stage = Stage::Next;
+        let bare = filled.placed.is_none();
+        // With nothing more filled, what made the part too small still stands.
+        let same = missed <= 0.;
+        if bare {
+            // Nothing covers the first part either, so one stop is for both.
+            missed = partial_fill::lot_floor(filled.size + missed, step);
+            filled.filled = partial_fill::lot_floor(total, step);
+            filled.size = missed;
+        }
         let mut covers = "the filled part".to_owned();
-        if missed > 0. && too_small(cx.store, filled, missed) {
+        if bare && (same || too_small(cx.store, filled, missed)) {
+            let what = if filled.is_partly_covered() {
+                format!("{missed} of it")
+            } else {
+                "That".into()
+            };
+            let none = format!("{what} is too small for a stop on Hyperliquid, so it has no stop.");
+            warn(cx, cancelled_text(filled, &none));
+        } else if missed > 0. && too_small(cx.store, filled, missed) {
             covers = format!("{} of it", filled.size);
             warn(
                 cx,
@@ -903,18 +1043,22 @@ impl Hyperliquid {
                     filled.size = missed;
                     cover.stage = Stage::Topping;
                 }
-                Err(_) => warn(cx, late_fill_bare(filled, missed)),
+                Err(_) => warn(cx, late_fill_bare(filled, missed, NOT_SENT)),
             }
         }
+        // Told already, or once its stop is answered.
+        if bare {
+            self.release_trade_builder(cx);
+            return;
+        }
         let mut text = format!(
-            "Your {} was cancelled after {total} filled. A separate stop at {} covers {covers}.",
+            "Your {} {} after {total} filled. A separate stop at {} covers {covers}.",
             filled.named(),
+            filled.how_it_ended(),
             filled.stop
         );
         if filled.take_profit {
-            text.push_str(
-                " Its take profit was cancelled with the order, so add one if you still want it.",
-            );
+            text.push_str(TAKE_PROFIT_GONE);
         }
         cx.notice(Level::Info, code::ORDER_PARTIALLY_FILLED, text);
         self.release_trade_builder(cx);
@@ -958,6 +1102,7 @@ impl Hyperliquid {
             return Some(error);
         }
         let words = error.message.clone();
+        cover.ended_by.clone_from(&words);
         let definite = error.kind != Some(ErrorKind::RateLimited)
             && match error.outcome {
                 Some(Outcome::NotSent) => error.kind != Some(ErrorKind::Timeout),
@@ -971,16 +1116,16 @@ impl Hyperliquid {
             // The orders that needed no stop failed: the rest are still judged and told.
             Stage::Judging | Stage::Next | Stage::Clearing | Stage::Closing => {
                 if let Some(filled) = cover.now.take() {
+                    let covered = format!("{}.", so_far(&filled));
                     error.message = format!(
-                        "Cancelling your {} wasn’t confirmed, so it may still be open. A separate stop at {} covers the {} that had filled. {words}",
+                        "{CANCEL_UNCONFIRMED}{} wasn’t confirmed, so it may still be open. {covered} {words}",
                         filled.named(),
-                        filled.stop,
-                        filled.filled
                     );
+                    cover.unproven = Some(covered);
                     error.outcome = Some(Outcome::Unknown);
                     error.presents = true;
                 }
-                cover.keep_rest();
+                cover.leave_rest();
                 if cover.has_told() {
                     // Kept text replaces the engine's own, so it says the unconfirmed part itself.
                     if !error.presents {
@@ -1003,8 +1148,7 @@ impl Hyperliquid {
             Stage::Placing if definite => {
                 let filled = cover.now.take()?;
                 if custody::table_message(&words) == TOO_SMALL {
-                    cover.stage = Stage::Next;
-                    job.steps.push_back(cancel_without_stop(cx, &filled));
+                    job.steps.push_back(cover.clear_bare(cx.store, filled));
                 } else {
                     let reason = if error.outcome == Some(Outcome::NotSent) {
                         format!("a separate stop for that part could not be sent ({words})")
@@ -1017,6 +1161,18 @@ impl Hyperliquid {
                 self.pump_trades(cx);
                 None
             }
+            // Its time ran out before it was sent, so no stop rests.
+            Stage::Placing if error.outcome == Some(Outcome::NotSent) => {
+                if let Some(filled) = cover.now.take() {
+                    let reason =
+                        format!("a separate stop for that part could not be sent ({words})");
+                    cover.keep(&filled, &reason);
+                }
+                cover.leave_rest();
+                let mut told = cover.kept_error();
+                told.kind = error.kind;
+                Some(told)
+            }
             Stage::Placing => {
                 let mut told = unconfirmed(cover);
                 told.kind = error.kind;
@@ -1024,17 +1180,23 @@ impl Hyperliquid {
             }
             Stage::Topping => {
                 if let Some(filled) = cover.now.take() {
-                    let late = late_fill_bare(&filled, filled.size);
+                    let why = match error.outcome {
+                        Some(Outcome::NotSent) => NOT_SENT,
+                        _ if definite => "was refused by Hyperliquid",
+                        _ => "was not confirmed",
+                    };
+                    let late = late_fill_bare(&filled, filled.size, why);
                     if definite {
                         warn(cx, late);
                         cover.stage = Stage::Next;
                         self.pump_trades(cx);
                         return None;
                     }
+                    cover.unproven = Some(late.clone());
                     error.message = late;
                     error.presents = true;
                 }
-                cover.keep_rest();
+                cover.leave_rest();
                 if cover.has_told() {
                     error.message = format!("{} {}", error.message, cover.told());
                 }
@@ -1048,8 +1210,9 @@ impl Hyperliquid {
                         self.pump_trades(cx);
                         return None;
                     }
+                    cover.unproven = Some(both_stops(&filled));
                 }
-                cover.keep_rest();
+                cover.leave_rest();
                 if cover.has_told() {
                     error.message = format!("{} {}", error.message, cover.told());
                     error.presents = true;
@@ -1061,6 +1224,20 @@ impl Hyperliquid {
 }
 
 impl Cover {
+    /// Cancels an entry whose filled part is too small for a stop. Its end is still read: with
+    /// what fills meanwhile, that part can be large enough for one.
+    fn clear_bare(&mut self, store: &safe_cex_engine::Store, mut filled: Filled) -> Step {
+        filled.placed = None;
+        self.begun.insert(filled.entry.id.clone());
+        let entry = store.order(&filled.entry.id).unwrap_or(&filled.entry);
+        let entry = entry.clone();
+        self.now = Some(filled);
+        self.stage = Stage::Clearing;
+        Step::Cancel(vec![entry])
+    }
+    fn is_bare(&self) -> bool {
+        self.now.as_ref().is_some_and(|now| now.placed.is_none())
+    }
     fn reading_whole(&self) -> bool {
         self.stage == Stage::Closing && matches!(self.reading, Some(CoverRead::Orders(_)))
     }
@@ -1085,13 +1262,10 @@ fn listed<'a>(store: &'a safe_cex_engine::Store, filled: &Filled) -> Option<&'a 
 /// Nobody can say whether the separate stop rests, so it counts as missing and is not sent again.
 fn unconfirmed(cover: &mut Cover) -> VenueError {
     if let Some(filled) = cover.now.take() {
-        let reason = format!(
-            "a separate stop at {} for that part wasn’t confirmed, so it may still be open. Check your open orders",
-            filled.stop
-        );
-        cover.keep(&filled, &reason);
+        cover.unproven = Some(cover.lost_stop(&filled));
+        cover.keep(&filled, &unconfirmed_reason(&filled));
     }
-    cover.keep_rest();
+    cover.leave_rest();
     let mut error = cover.kept_error();
     error.outcome = Some(Outcome::Unknown);
     error
@@ -1103,9 +1277,55 @@ fn both_stops(filled: &Filled) -> String {
         filled.stop
     )
 }
-fn late_fill_bare(filled: &Filled, size: f64) -> String {
+const TAKE_PROFIT_GONE: &str =
+    " Its take profit was cancelled with the order, so add one if you still want it.";
+fn cancelled_text(filled: &Filled, stop: &str) -> String {
     format!(
-        "Your {} filled {size} more while it was being cancelled, and a stop for that part was not confirmed. Check your position and its stop.",
+        "Your {} {} after {} filled. {stop}{}",
+        filled.named(),
+        filled.how_it_ended(),
+        filled.filled,
+        if filled.take_profit {
+            TAKE_PROFIT_GONE
+        } else {
+            ""
+        }
+    )
+}
+/// What the one stop for a part that was too small at first covers.
+fn covered(filled: &Filled) -> String {
+    if filled.is_partly_covered() {
+        format!(
+            "A separate stop at {} covers {} of it.",
+            filled.stop, filled.size
+        )
+    } else {
+        format!("A separate stop at {} covers the filled part.", filled.stop)
+    }
+}
+/// What stands behind the part that had filled when the entry's cancel was sent.
+fn so_far(filled: &Filled) -> String {
+    if filled.placed.is_some() {
+        return format!(
+            "A separate stop at {} covers the {} that had filled",
+            filled.stop, filled.filled
+        );
+    }
+    let part = if filled.is_partly_covered() {
+        format!("{} of what had filled", filled.size)
+    } else {
+        format!("The {} that had filled", filled.size)
+    };
+    format!("{part} is too small for a stop on Hyperliquid, so it has no stop")
+}
+const NOT_SENT: &str = "could not be sent";
+fn late_fill_bare(filled: &Filled, size: f64, why: &str) -> String {
+    if filled.placed.is_none() {
+        let none = format!("A stop for {size} of it {why}. Check your position and its stop.");
+        return cancelled_text(filled, &none);
+    }
+    format!(
+        "Your {} filled {size} more while it was being cancelled, and a stop for that part {why}. Check your position and its stop.",
         filled.named()
     )
 }
@@ -1114,24 +1334,6 @@ fn too_small(store: &safe_cex_engine::Store, filled: &Filled, size: f64) -> bool
     store.market(&filled.entry.symbol).is_some_and(|market| {
         small_stop::worth_too_little(size, filled.stop, market.precision.amount).is_some()
     })
-}
-/// Says that the filled part has no stop, and cancels its entry.
-fn cancel_without_stop(cx: &mut Cx<'_, Pending>, filled: &Filled) -> Step {
-    // Another stop can already cover the rest of what filled.
-    let part = if filled.size < filled.filled * (1. - 1e-9) {
-        format!("{} of what filled", filled.size)
-    } else {
-        format!("The {} that filled", filled.size)
-    };
-    warn(
-        cx,
-        format!(
-            "Cancelling your {}. {part} is too small for a stop on Hyperliquid, so it has no stop.",
-            filled.named()
-        ),
-    );
-    let entry = cx.store.order(&filled.entry.id).unwrap_or(&filled.entry);
-    Step::Cancel(vec![entry.clone()])
 }
 fn warn(cx: &mut Cx<'_, Pending>, text: String) {
     cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
@@ -1163,5 +1365,29 @@ fn separate_stop(filled: &Filled, amount: f64, cloid: String) -> PlaceOrderOpts 
         // It never grows with the position.
         attached_stop_scope: Some(AttachedStopScope::Order),
         replaces_order_id: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No cancel of it was even begun, and its separate stop may rest: without a reason of its
+    /// own the engine would try the entry again and could place a second stop.
+    #[test]
+    fn an_entry_with_a_separate_stop_never_asks_for_another_try() {
+        let targets = ["9", "20"].map(|id| (id.to_owned(), None));
+        let (named, dexes) = (HashSet::new(), VecDeque::new());
+        let mut cover = Cover::new(Vec::new(), named, targets.into(), dexes);
+        cover.begun.insert("9".into());
+        cover.ended_by = "why".into();
+        let rows = cover.outcomes(&write_plan::Journal::default());
+        let reasons: Vec<_> = (rows.iter())
+            .map(|row| match &row.result {
+                ElementResult::NotSent { error } => error.as_ref().map(|own| &*own.message),
+                _ => panic!("nothing was sent"),
+            })
+            .collect();
+        assert_eq!(reasons, [Some("why"), None]);
     }
 }

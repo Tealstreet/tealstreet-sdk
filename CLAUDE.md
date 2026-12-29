@@ -83,6 +83,11 @@ contains `CANCEL_HELD` (`isCancelHeld` in safe-cex); the other orders still go. 
 "cancel anyway" sends `withoutStop`; scripts, algos and hosted code report the kept order instead.
 Unknown or older records read `false`.
 
+The capability `linkedSellExits` (TEAL-1285, extension word bit 3) says one `conditional` sell with a
+stop-loss and a take-profit, and no price or trigger of its own, is placed as one linked pair (OCO). The
+engine refuses that shape `NotSent` for a buy and on every other venue, and never sends it as two orders,
+because on Spot both could fill. `reduceOnly` is accepted on it. Unknown or older records read `false`.
+
 The capability `enforcesReduceOnly` (`Capabilities::enforces_reduce_only`, flag bit 31, TEAL-486) says
 the venue itself refuses or clips a reduce-only order that would open or grow a position. It is
 `true` only where the SDK sends reduce-only as a real flag on every shape AND the venue's own docs say

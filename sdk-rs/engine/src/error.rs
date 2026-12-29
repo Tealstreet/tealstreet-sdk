@@ -21,7 +21,8 @@ pub const REDUCE_ONLY_REFUSED: &str = "the reduce-only order would not reduce a 
 pub const POST_ONLY_REFUSED: &str = "the post-only order would have taken liquidity";
 
 /// Ends the refusal of a cancel that would leave the filled part of an order without its stop
-/// (TEAL-1267). Consumers test `message.ends_with` it to offer the cancel without a stop.
+/// (TEAL-1267). Consumers test that the message contains it, as other orders' results may follow,
+/// to offer the cancel without a stop.
 pub const CANCEL_HELD: &str = "cancelling now would leave the filled part without a stop";
 
 /// What an order with no confirmed outcome tells the user, bracket-cancel notes included. NX
@@ -1487,6 +1488,9 @@ pub fn already_filled(symbol: &str, amount: Option<(f64, f64)>) -> VenueError {
     error
 }
 
+/// Every `closed_unconfirmed` says this, whatever the venue's own words are.
+pub(crate) const FILL_UNCONFIRMED: &str = "whether it filled is not confirmed yet";
+
 /// The error for a gone order nothing proves cancelled or filled. `said` is the venue's name
 /// and words.
 pub fn closed_unconfirmed(symbol: &str, said: &str, triggered: bool) -> VenueError {
@@ -1497,7 +1501,7 @@ pub fn closed_unconfirmed(symbol: &str, said: &str, triggered: bool) -> VenueErr
     };
     let order = their_order(symbol);
     let mut error = VenueError::new(format!(
-        "{order} {closed} when the cancel arrived ({said}), and whether it filled is not confirmed yet. Check your fills before placing it again."
+        "{order} {closed} when the cancel arrived ({said}), and {FILL_UNCONFIRMED}. Check your fills before placing it again."
     ))
     .kind(ErrorKind::Rejected)
     .outcome(Outcome::Unknown);

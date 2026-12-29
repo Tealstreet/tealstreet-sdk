@@ -90,6 +90,12 @@ export interface EngineCapabilities {
    */
   attachedStopStartsWhenWhole: boolean;
   /**
+   * One `conditional` sell with a `stopLoss` and a `takeProfit`, and no `price` or `triggerPrice`, is
+   * placed as one linked pair: the venue cancels one side when the other triggers (TEAL-1285).
+   * Elsewhere the engine refuses it unsent, never as two orders.
+   */
+  linkedSellExits: boolean;
+  /**
    * The `ensureReferrer` op (Hyperliquid perps): sets Tealstreet's referral code on an account
    * with none. Only the engine that reads and signs for the account asks, again while it answers `pending`.
    */
