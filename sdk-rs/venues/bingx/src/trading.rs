@@ -2395,7 +2395,7 @@ impl Trading {
             .any(|entry| {
                 self.links.may_have_legs(entry)
                     || cx.store.orders().iter().any(|order| {
-                        order.status == OrderStatus::Open
+                        !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
                             && order.parent_id.as_deref() == Some(entry)
                     })
             });

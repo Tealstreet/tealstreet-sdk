@@ -6256,6 +6256,50 @@ fn a_replacement_checks_the_new_order_when_tp_sl_were_seen_on_the_old_one() {
     }
 }
 
+/// A TP/SL order whose cancel is unanswered may outlive it, so the move cannot call it gone.
+#[test]
+fn a_replacement_does_not_call_tp_sl_gone_while_their_cancel_is_unanswered() {
+    let mut h = Harness::ready();
+    h.requests.clear();
+    h.event(Event::Command(Command::AmendOrder {
+        command: 89,
+        id: ORDER_ID.into(),
+        price: Some(58500.0),
+        amount: None,
+    }));
+    finish_protection_price_reads(&mut h);
+    let replacement = h.take("/trade/cancelReplace");
+    h.message(r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":7101,"li":"8389765519993909000","s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"NEW","q":"0.2","z":"0","sp":"58000","ps":"BOTH"}}"#);
+    // The host's mark for a cancel, which the engine sends only once the move has settled.
+    assert!(
+        h.engine
+            .store_mut()
+            .set_order_status("7101", OrderStatus::Canceling)
+    );
+    h.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"7102"}}"#);
+    let moved = h.take("orderId=7102");
+    h.reply(moved.id, 200, &moved_row(7102, &legs(NO_LEG, NO_LEG)));
+    let warning = moved_warning(&h);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 90,
+        ids: vec!["7101".into()],
+    }));
+    let cancel = h.take("orderId=7101");
+    assert_eq!(cancel.method, Method::Delete);
+    h.reply(
+        cancel.id,
+        200,
+        r#"{"code":101400,"msg":"not allowed","data":{}}"#,
+    );
+    assert!(h.failures.iter().any(|(id, _)| *id == 90));
+    let stop = h.engine.store().order("7101").expect("the stop is live");
+    assert!(!matches!(
+        stop.status,
+        OrderStatus::Closed | OrderStatus::Canceled
+    ));
+    assert_eq!(warning.as_deref(), Some(SEEN));
+}
+
 /// The page only sees the old row vanish; its re-read shows TP/SL, so the new order is read too.
 #[test]
 fn a_reread_that_shows_tp_sl_on_the_old_order_checks_the_new_one() {
