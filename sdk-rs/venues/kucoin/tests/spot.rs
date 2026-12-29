@@ -678,6 +678,37 @@ fn hf_native_place_and_amend_keep_caller_identity_on_original() {
     );
 }
 #[test]
+fn a_reduce_only_or_close_buy_is_refused_and_the_sell_goes_out_plain() {
+    for close in [false, true] {
+        let mut order = place(None);
+        order.reduce_only = Some(!close);
+        order.close = Some(close);
+        let mut h = H::new(true);
+        h.command(Command::PlaceOrders {
+            command: 5,
+            orders: vec![order.clone()],
+        });
+        assert!(
+            !h.requests
+                .iter()
+                .any(|r| r.method == Method::Post && r.url.ends_with("/hf/orders"))
+        );
+        assert!(h.done(5).unwrap_err().contains("on a Spot buy"));
+
+        order.side = safe_cex_engine::model::OrderSide::Sell;
+        h.command(Command::PlaceOrders {
+            command: 6,
+            orders: vec![order],
+        });
+        let body = h.http("/hf/orders").body.unwrap();
+        assert!(body.contains(r#""side":"sell""#), "{body}");
+        assert!(
+            !body.contains("reduce") && !body.contains("close"),
+            "{body}"
+        );
+    }
+}
+#[test]
 fn whole_batch_preflight_rejects_duplicate_ids_and_unsupported_shapes() {
     assert!(
         KucoinSpot::new(safe_cex_venue_kucoin::Options::default())
@@ -3091,5 +3122,29 @@ fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_se
         !h.requests
             .iter()
             .any(|r| r.url.contains("/hf/orders") && r.method == Method::Post)
+    );
+}
+
+/// TEAL-566: a sale over a size cap counts only coins read since the stream's gap.
+#[test]
+fn currency_balances_are_current_again_once_read_after_a_reconnect() {
+    let mut h = H::new(true);
+    safe_cex_engine::test_support::balances_are_read_again_after_a_reconnect(
+        &mut h.e,
+        h.now,
+        h.private,
+        |r| r.url.contains("/accounts?type=trade"),
+        |sent| sent.is_empty().then(|| r#"{"type":"welcome"}"#.into()),
+        |r| {
+            let url = &r.url;
+            let body = if url.contains("/accounts?type=trade") {
+                r#"{"code":"200000","data":[{"currency":"BTC","available":"2","holds":"1","balance":"3"}]}"#
+            } else if url.contains("/bullet-private") {
+                r#"{"code":"200000","data":{"token":"private-token","instanceServers":[{"endpoint":"wss://spot.example.test/private","pingInterval":18000,"pingTimeout":10000}]}}"#
+            } else {
+                return None;
+            };
+            Some(body.into())
+        },
     );
 }

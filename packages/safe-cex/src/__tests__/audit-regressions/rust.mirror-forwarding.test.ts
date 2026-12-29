@@ -130,6 +130,9 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   getOptionInterest: 'mirror',
   setTickerInterest: 'mirror',
   getTickerInterest: 'mirror',
+  setBuilderFeeBps: 'mirror',
+  setTickerReceipts: 'mirror',
+  getTickerReceipts: 'mirror',
   getAllSockets: 'mirror',
   getPublicSockets: 'mirror',
   getPrivateSockets: 'mirror',
@@ -161,6 +164,8 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   stopAcceptingNewOrders: 'worker', // the worker's engine sends the writes, so its admission closes
   ingestSourceFrame: 'mirror',
   setWorkerOwner: 'mirror',
+  setAccountDataSource: 'mirror',
+  finishWrite: 'mirror',
   rememberSeenEndsFor: 'mirror',
 };
 

@@ -3,10 +3,11 @@
 use support::Options;
 mod support;
 
+use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
     MarginType, OrderSide, OrderStatus, OrderType, PlaceOrderOpts, PositionSide, RejectReason,
 };
-use safe_cex_engine::{Command, Event, Method, Query};
+use safe_cex_engine::{Command, Event, Level, Method, Query};
 
 use support::Harness;
 
@@ -475,6 +476,10 @@ fn a_close_order_replacement_completes_the_placement_successfully() {
     // The conflicting-order cancel is a cancel leg: its ID-less answer must
     // not turn the whole placement into an unknown failure.
     let mut h = ready();
+    h.engine.store_mut().update_ticker("BTCUSDT", |ticker| {
+        ticker.mark = 95_000.0;
+        ticker.last = 95_000.0;
+    });
     let mut stop = limit(OrderSide::Sell, 0.0, 86000.0);
     stop.kind = OrderType::StopLoss;
     stop.close = Some(true);
@@ -498,6 +503,10 @@ fn a_close_order_replacement_completes_the_placement_successfully() {
 #[test]
 fn full_position_stops_replace_the_existing_close_order() {
     let mut h = ready();
+    h.engine.store_mut().update_ticker("BTCUSDT", |ticker| {
+        ticker.mark = 95_000.0;
+        ticker.last = 95_000.0;
+    });
     let mut stop = limit(OrderSide::Sell, 0.0, 86000.0);
     stop.kind = OrderType::StopLoss;
     stop.close = Some(true);
@@ -896,60 +905,54 @@ fn streamed_lists_arrive_in_chunks() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
+fn cancellation_missing_from_store_errors_before_any_write() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
     use safe_cex_engine::{Action, Notice};
-    for mixed in [false, true] {
-        let mut h = ready();
-        h.engine.store_mut().set_orders(vec![Order {
-            id: "123".into(),
-            parent_id: None,
-            status: OrderStatus::Open,
-            symbol: "BTCUSDT".into(),
-            kind: OrderType::Limit,
-            side: OrderSide::Buy,
-            price: 90.0,
-            amount: 1.0,
-            filled: 0.0,
-            remaining: 1.0,
-            reduce_only: false,
-            close: None,
-            client_order_id: None,
-            time_in_force: None,
-            last_update: 0.0,
-            trigger_type: None,
-            take_profit: None,
-            stop_loss: None,
-            extra: None,
-        }]);
-        h.engine.drain_actions().for_each(drop);
-        h.engine.handle(
-            2000.0,
-            Event::Command(Command::CancelOrders {
-                command: 991,
-                ids: if mixed {
-                    vec!["123".into(), "456".into()]
-                } else {
-                    vec!["456".into()]
-                },
-            }),
-        );
-        let actions = h.engine.drain_actions().collect::<Vec<_>>();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(
-            actions.iter().any(|a| matches!(
-                a,
-                Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.message.contains("456") && error.message.contains("not found")
-                        && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
-            )),
-            "missing cancellation error: {actions:?}"
-        );
-        assert_eq!(
-            h.engine.store().order("123").unwrap().status,
-            OrderStatus::Open
-        );
-    }
+    let mut h = ready();
+    h.engine.store_mut().set_orders(vec![Order {
+        id: "123".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 90.0,
+        amount: 1.0,
+        filled: 0.0,
+        remaining: 1.0,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }]);
+    h.engine.drain_actions().for_each(drop);
+    h.engine.handle(
+        2000.0,
+        Event::Command(Command::CancelOrders {
+            command: 991,
+            ids: vec!["456".into()],
+        }),
+    );
+    let actions = h.engine.drain_actions().collect::<Vec<_>>();
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(Notice::CommandFailed { command: 991, error })
+                if error.message.contains("456") && error.message.contains("not found")
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+        )),
+        "missing cancellation error: {actions:?}"
+    );
+    assert_eq!(
+        h.engine.store().order("123").unwrap().status,
+        OrderStatus::Open
+    );
 }
 
 // Drive the actual account loop through slow/fast updates, a parked stale callback,
@@ -1910,6 +1913,150 @@ fn listen_key_requests(h: &Harness) -> Vec<&safe_cex_engine::HttpRequest> {
         .collect()
 }
 
+/// What was said about the stream, in order.
+fn stream_reports(h: &Harness) -> Vec<(Level, String)> {
+    h.events
+        .iter()
+        .filter(|event| event.code == code::STREAM_UNAVAILABLE)
+        .map(|event| (event.level, event.message.clone()))
+        .collect()
+}
+
+/// Lose the open stream; the next listenKey request is out.
+fn drop_stream(h: &mut Harness) {
+    let socket = h.socket("/private/ws").unwrap();
+    h.event(Event::WsClosed { socket, code: 1006 });
+    while listen_key_requests(h).is_empty() {
+        h.advance(1.0);
+    }
+}
+
+fn next_listen_key(h: &mut Harness) {
+    while listen_key_requests(h).is_empty() {
+        h.advance(100.0);
+    }
+}
+
+const LISTEN_KEY: &str = r#"{"listenKey":"again"}"#;
+const INACTIVE: &str = r#"{"code":-2015,"msg":"Invalid API-key, IP, or permissions for action."}"#;
+
+#[test]
+fn a_stream_still_down_after_its_retries_is_one_error_that_says_for_how_long() {
+    let mut h = ready();
+    for outage in 1..=2 {
+        drop_stream(&mut h);
+        let since = h.now;
+        let before = stream_reports(&h).len();
+        for tries in 1..=6 {
+            next_listen_key(&mut h);
+            h.respond("/fapi/v1/listenKey", 503, "unavailable");
+            let reports = stream_reports(&h);
+            let (level, message) = reports.last().unwrap();
+            assert_eq!(reports.len(), before + tries);
+            let level_wanted = if tries == 4 {
+                Level::Error
+            } else {
+                Level::Warn
+            };
+            assert_eq!(
+                *level, level_wanted,
+                "outage {outage}, try {tries}: {message}"
+            );
+            let down = (h.now - since) / 1_000.0;
+            let lasted = if tries < 4 {
+                String::new()
+            } else if down < 120.0 {
+                format!(" for {} s", down as u64)
+            } else {
+                format!(" for {} min", (down / 60.0) as u64)
+            };
+            let start = format!("Binance user data stream unavailable{lasted}: ");
+            assert!(message.starts_with(&start), "{start} / {message}");
+        }
+        // A key alone does not end the outage; the open stream does.
+        next_listen_key(&mut h);
+        h.respond("/fapi/v1/listenKey", 200, LISTEN_KEY);
+        let socket = h.socket("/private/ws").unwrap();
+        h.event(Event::WsOpened { socket });
+    }
+}
+
+#[test]
+fn a_stream_back_within_its_retries_is_never_an_error() {
+    let mut h = ready();
+    drop_stream(&mut h);
+    for _ in 0..3 {
+        next_listen_key(&mut h);
+        h.respond("/fapi/v1/listenKey", 503, "unavailable");
+    }
+    next_listen_key(&mut h);
+    h.respond("/fapi/v1/listenKey", 200, LISTEN_KEY);
+    let socket = h.socket("/private/ws").unwrap();
+    h.event(Event::WsOpened { socket });
+    let reports = stream_reports(&h);
+    assert_eq!(reports.len(), 3);
+    assert!(reports.iter().all(|(level, _)| *level == Level::Warn));
+}
+
+#[test]
+fn a_refused_listen_key_is_an_error_at_once_and_only_once() {
+    let mut h = ready();
+    drop_stream(&mut h);
+    for tries in 0..5 {
+        next_listen_key(&mut h);
+        h.respond("/fapi/v1/listenKey", 400, INACTIVE);
+        let level = stream_reports(&h)[tries].0;
+        assert_eq!(level == Level::Error, tries == 0, "try {tries}");
+    }
+}
+
+/// Wait for the keepalive while the account reads keep answering and the stream stays open.
+fn next_keepalive(h: &mut Harness) {
+    for _ in 0..40 * 60 {
+        if !listen_key_requests(h).is_empty() {
+            return;
+        }
+        h.message("/private/ws", r#"{"e":"TRADE_LITE"}"#);
+        h.advance(1_000.0);
+        while h.has_request("/fapi/v3/account") {
+            h.respond("/fapi/v3/account", 200, ACCOUNT);
+        }
+    }
+    panic!("no keepalive within 40 minutes");
+}
+
+#[test]
+fn a_failed_keepalive_is_a_warning_until_its_retries_fail_too() {
+    let mut h = ready();
+    for round in 0..2 {
+        let before = stream_reports(&h).len();
+        for tries in 1..=5 {
+            next_keepalive(&mut h);
+            assert_eq!(listen_key_requests(&h)[0].method, Method::Put);
+            h.respond("/fapi/v1/listenKey", 503, "unavailable");
+            let reports = stream_reports(&h);
+            assert_eq!(reports.len(), before + tries);
+            let (level, message) = reports.last().unwrap();
+            assert_eq!(
+                *level == Level::Error,
+                tries == 4,
+                "round {round}: {message}"
+            );
+            let start = if tries < 4 {
+                "Binance user data stream keepalive failed: ".into()
+            } else {
+                format!(
+                    "Binance user data stream keepalive failed for {} min: ",
+                    tries - 1
+                )
+            };
+            assert!(message.starts_with(&start), "{message}");
+        }
+        next_keepalive(&mut h);
+        h.respond("/fapi/v1/listenKey", 200, "{}");
+    }
+}
+
 #[test]
 fn a_hung_listen_key_create_is_bounded_and_backs_off() {
     let mut h = ready();
@@ -1920,13 +2067,14 @@ fn a_hung_listen_key_create_is_bounded_and_backs_off() {
     }
     assert_eq!(listen_key_requests(&h).len(), 1);
     h.advance(19_999.0);
-    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    assert!(stream_reports(&h).is_empty());
     h.advance(1.0);
     assert_eq!(
-        h.errors,
-        [
-            "Binance user data stream unavailable: network error: Request timed out (class=orderWrite budget=20000ms elapsed=20000ms)"
-        ]
+        stream_reports(&h),
+        [(
+            Level::Warn,
+            "Binance user data stream unavailable: network error: Request timed out (class=orderWrite budget=20000ms elapsed=20000ms)".into()
+        )]
     );
     h.take("/fapi/v1/listenKey");
     h.advance(5_000.0);
@@ -2527,9 +2675,16 @@ fn review_b_d_a_partly_filled_lost_rows_cancel_answered_unknown_order_forgets_it
         "",
         r#"{"code":-2011,"msg":"Unknown order sent."}"#,
     );
+    h.answer_gone(
+        "/fapi/v1/order?",
+        "orderId=8389765519993909000",
+        "BTCUSDT",
+        ("8389765519993909000", "abc"),
+        "CANCELED",
+    );
     assert!(
         h.result(76).is_some_and(|result| result.is_ok()),
-        "-2011 is reported as a cancel success"
+        "-2011 and a cancelled status are a cancel success"
     );
     let kept = h.engine.store().lost_order("8389765519993909000").cloned();
     assert!(

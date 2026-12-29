@@ -41,7 +41,7 @@ const fixture = (side: PositionSide, global: boolean) => {
           symbol: market.symbol,
           accountName: 'mexc',
           exchange,
-          adapter: { printSuccess: vi.fn(), printError },
+          adapter: { printSuccess: vi.fn(), printWarning: vi.fn(), printError },
         } as never)
         .catch((error: unknown) => ({ success: false, error: error instanceof Error ? error.message : String(error) }));
       return { result, visibleError: [result.error, ...printError.mock.calls.flat()].filter(Boolean).join('\n') };
@@ -51,14 +51,9 @@ const fixture = (side: PositionSide, global: boolean) => {
 
 describe.each([PositionSide.Long, PositionSide.Short])('MEXC explicit close before capping (%s)', (side) => {
   describe.each([false, true])('global: %s', (global) => {
-    it('refuses the requested 130.5 before the 130-contract position cap can hide it', async () => {
-      const { run, placeOrder } = fixture(side, global);
-      const { visibleError } = await run('$1305');
-      expect(visibleError).toMatch(/130\.5.*lot step 1/);
-      expect(placeOrder).not.toHaveBeenCalled();
-    });
-
     it.each([
+      ['$1295', 129],
+      ['$1305', 130],
       ['$1290', 129],
       ['$1300', 130],
       ['$2000', 130],

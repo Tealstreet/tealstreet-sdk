@@ -19,6 +19,11 @@ including when no position identity has ever been admitted. Held censuses cannot
 restore proof. Known unlisted symbols reject only their own scope, so they do
 not retain unrelated positions that a clean census proves closed.
 
+A list missing only positions on markets the SDK doesn't list stays incomplete, and names those
+symbols (`Store::positions_complete_except`, `positionsCompleteExcept`, TEAL-1258), so a missing
+row still proves any other listed symbol flat. The rules are in `README.md`; the audit below says
+where each family rejects a row, and the name goes with it when its market lookup found nothing.
+
 Zero contracts **and** zero notional close a row. A zero-contract row carrying
 notional, including an unknown/non-finite notional, remains visible and prevents
 completeness. Explicit closure code must clear both values. Completeness says
@@ -146,3 +151,14 @@ grant census proof. Bybit Inactive-only notifications fence older censuses, and
 foreign zero-size rows require explicit zero value before they can be omitted.
 Each of these paths has a regression and clean census controls; the concrete
 venue failures and malformed-frame proof leaks were observed before their fixes.
+
+Proof that was taken away has to come back without a reconnect, since hosts end a
+closed trade on a complete list (TEAL-1258). Nothing polls positions on OKX and GRVT,
+so they ask again themselves. An OKX push whose every row can be stored keeps the
+proof the list had, even during a read. Any other push, or a positions push that
+overtakes the read of an unproven list, has it read again 0.5 s later. BloFin polls
+every 10 s, keeps the proof through a push that repeats every position the list holds
+or names as missing, and reads again at once after one that doesn't (TEAL-1252). GRVT
+reads again 0.5 s after any position message and 5 s after a read that failed. A list
+that is incomplete only because of a row in a market the engine does not list is not
+read again until the next push.

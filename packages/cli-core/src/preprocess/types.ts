@@ -186,7 +186,7 @@ export interface PreprocessedStep {
   block: boolean;
   /**
    * If set to a non-negative integer, the runner must AWAIT this step
-   * and retry up to N times on error. `retry: 0` means "await but
+   * and repeat it up to N times, only while its failure is proven `notSent`. `retry: 0` means "await but
    * don't retry" — useful for synchronising error reporting with
    * subsequent chain steps without actually re-firing. `undefined`
    * means fire-and-don't-await.

@@ -5,6 +5,8 @@ use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePl
 pub(super) struct Journals {
     plan: WritePlan,
     next: usize,
+    /// The row of each order a cancel names, so a dropped or added step moves no other's.
+    cancels: HashMap<String, usize>,
     markets: HashMap<String, String>,
 }
 
@@ -12,6 +14,7 @@ pub(super) struct Journals {
 fn count(call: &Call) -> usize {
     match call {
         Call::Read { .. }
+        | Call::ReadMode
         | Call::Reprove { .. }
         | Call::Cancel {
             link: Some(cascade::Link::Leg(..)),
@@ -20,6 +23,21 @@ fn count(call: &Call) -> usize {
         Call::Replace { .. } => 2,
         Call::Cancel { ids, .. } => ids.len().max(1),
         _ => 1,
+    }
+}
+
+/// The one order the command names for this cancel.
+fn cancels_one(call: &Call) -> Option<&str> {
+    match call {
+        Call::Cancel {
+            link: Some(cascade::Link::Leg(..)),
+            ..
+        } => None,
+        Call::Cancel { ids, .. } => match ids.as_slice() {
+            [id] => Some(id),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -118,7 +136,7 @@ fn results(
         }
         (Call::Mode { .. }, Ok(_)) => vec![applied(AppliedEffect::Settings, None, None)],
         // Reads have no rows (`count`), so `settle` never asks for them.
-        (Call::Read { .. } | Call::Reprove { .. }, Ok(_)) => Vec::new(),
+        (Call::Read { .. } | Call::ReadMode | Call::Reprove { .. }, Ok(_)) => Vec::new(),
         (Call::Place, Ok(ids)) => vec![ElementResult::Placed {
             order_ids: ids.clone(),
         }],
@@ -132,12 +150,17 @@ fn results(
 impl Journals {
     pub(super) fn new(steps: &VecDeque<Step>) -> Self {
         let mut rows = Vec::new();
+        let mut cancels = HashMap::new();
         for step in steps {
+            if let Some(id) = cancels_one(&step.call) {
+                cancels.insert(id.to_owned(), rows.len());
+            }
             rows.extend(elements(step, rows.len()));
         }
         Self {
             plan: WritePlan::new(rows),
             next: 0,
+            cancels,
             markets: steps
                 .iter()
                 .filter(|step| matches!(step.call, Call::Place))
@@ -152,10 +175,22 @@ impl Journals {
     }
 
     pub(super) fn begin(&mut self, step: &Step) -> usize {
-        let start = self.next;
-        self.next += count(&step.call);
+        let start = self.row(&step.call, self.next);
+        self.next = start + count(&step.call);
         self.record_failure(start, &step.call, unknown(UNKNOWN_WORDS));
         start
+    }
+
+    fn row(&self, call: &Call, next: usize) -> usize {
+        let own = cancels_one(call).and_then(|id| self.cancels.get(id));
+        own.copied().unwrap_or(next)
+    }
+
+    /// `id`'s cancel is never sent.
+    pub(super) fn withhold(&mut self, id: &str, error: &VenueError) {
+        if let Some(row) = self.cancels.get(id) {
+            let _ = self.plan.record(*row, failed(error));
+        }
     }
 
     pub(super) fn settle(
@@ -230,10 +265,11 @@ impl Journals {
         }
         let mut next = self.next;
         for step in steps {
-            for index in next..next + count(&step.call) {
+            let start = self.row(&step.call, next);
+            next = start + count(&step.call);
+            for index in start..next {
                 let _ = plan.record(index, failed(error));
             }
-            next += count(&step.call);
         }
         plan
     }

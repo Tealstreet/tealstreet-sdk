@@ -4,7 +4,7 @@
 //! Preflight root and one streamed serial Plan; writes are Primary managed
 //! Mutations, the Verify GET is a managed Read, and the journal projects outcomes.
 mod support;
-use safe_cex_engine::model::PlaceOrderOpts;
+use safe_cex_engine::model::{OrderStatus, PlaceOrderOpts};
 use safe_cex_engine::request_context::{Claim, HttpAction, Prepared, RoutingIntent};
 use safe_cex_engine::{
     Action, Command, ErrorKind, Event, HttpRequest, Notice, Outcome, RequestId, TimerId, VenueError,
@@ -606,7 +606,7 @@ fn a_failed_verify_after_an_accepted_cancel_is_never_not_sent() {
 }
 
 #[test]
-fn a_plain_cancel_gone_is_satisfied_fences_and_reconciles() {
+fn a_plain_cancel_gone_reads_the_orders_once_and_blocks_no_new_order() {
     let mut h = seeded();
     seed_order(&mut h, "12", "");
     seed_order(&mut h, "13", "");
@@ -614,27 +614,102 @@ fn a_plain_cancel_gone_is_satisfied_fences_and_reconciles() {
     managed(&h, &intents, "cancel-batch-orders");
     reply(&mut h, "cancel-batch-orders", 200, GONE_CANCEL);
     succeeded(&h, 7);
-    assert!(h.e.store().order("12").is_none());
-    // The absent-order fence queues one fresh order snapshot and holds
-    // cancel-all until it lands.
+    // It may have filled: it stays counted until the read answers.
+    assert_eq!(
+        h.e.store().order("12").expect("still listed").status,
+        OrderStatus::Canceling
+    );
     assert_eq!(count(&h, "orders-pending?"), 1, "{:?}", h.pending);
+    command(&mut h, place(9, 1.0));
+    assert!(
+        goes_ahead(&h, 9),
+        "the new order goes ahead: {:?}",
+        h.pending
+    );
+    assert_eq!(count(&h, "orders-pending?"), 1, "no second read");
+    // The placement touched the market after that read left, so a follow-up read decides.
+    answer_order_reads(&mut h);
+    assert!(h.e.store().order("12").is_some());
+    let at = h.now + 5_000.0;
+    fire_until(&mut h, at);
+    answer_order_reads(&mut h);
+    assert!(h.e.store().order("12").is_none(), "the read drops it");
+    assert!(h.e.store().order("13").is_some());
+}
+
+#[test]
+fn a_cancel_that_finds_several_orders_gone_reads_once() {
+    let mut h = seeded();
+    seed_order(&mut h, "12", "");
+    seed_order(&mut h, "14", "");
     command(
         &mut h,
         Command::CancelSymbolOrders {
-            command: 9,
+            command: 7,
             symbol: "BTCUSDT".into(),
         },
     );
-    assert_eq!(
-        failure(&h, 9).message,
-        "An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders."
+    reply(
+        &mut h,
+        "cancel-batch-orders",
+        200,
+        r#"{"code":"0","data":[{"orderId":"12","code":"1000","msg":"The order has been canceled"},{"orderId":"14","code":"1000","msg":"The order has been canceled"}]}"#,
     );
-    assert_eq!(
-        count(&h, "cancel-batch-orders"),
-        0,
-        "no cancel write while fenced"
+    succeeded(&h, 7);
+    assert_eq!(count(&h, "orders-pending?"), 1, "{:?}", h.pending);
+    assert!(h.e.store().order("12").is_some() && h.e.store().order("14").is_some());
+    answer_order_reads(&mut h);
+    assert!(h.e.store().order("12").is_none() && h.e.store().order("14").is_none());
+    assert_eq!(count(&h, "orders-pending?"), 0);
+}
+
+#[test]
+fn a_gone_stop_goes_at_once_and_a_new_order_is_accepted() {
+    for row in [
+        r#"{"tpslId":"1009","code":"102068","msg":"order does not exist"}"#,
+        r#"{"tpslId":"1009","code":"500","msg":"Cancel failed as the order has been filled, triggered, canceled or does not exist."}"#,
+    ] {
+        let mut h = seeded();
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"1009","side":"sell","size":"4","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}]}"#);
+        command(
+            &mut h,
+            Command::CancelOrders {
+                command: 7,
+                ids: vec!["1009__stop_loss".into()],
+            },
+        );
+        reply(
+            &mut h,
+            "cancel-tpsl",
+            200,
+            &format!(r#"{{"code":"0","data":[{row}]}}"#),
+        );
+        assert!(h.e.store().order("1009__stop_loss").is_none(), "{row}");
+        assert_eq!(count(&h, "orders-pending?"), 1, "{row}");
+        command(&mut h, place(9, 1.0));
+        assert!(goes_ahead(&h, 9), "{row}");
+        // The cancel itself waits for how the stop ended (TEAL-1262); the new order does not.
+        assert!(terminals(&h, 7).is_empty(), "{row}");
+        reply(
+            &mut h,
+            "orders-tpsl-history",
+            200,
+            r#"{"code":"0","data":[{"tpslId":"1009","state":"canceled"}]}"#,
+        );
+        succeeded(&h, 7);
+    }
+}
+
+/// The placement was not refused: its first request is out.
+fn goes_ahead(h: &Harness, id: u32) -> bool {
+    let refused = h.actions.iter().any(
+        |a| matches!(a, Action::Notice(Notice::CommandFailed { command, .. }) if *command == id),
     );
-    // Answer the snapshot's pages until it completes; 13 is still open.
+    !refused && count(h, "/trade/batch-orders") + count(h, "leverage") > 0
+}
+
+/// Answer the fresh order snapshot's pages; only 13 is still open.
+fn answer_order_reads(h: &mut Harness) {
     while let Some(request) = h
         .pending
         .iter()
@@ -647,17 +722,8 @@ fn a_plain_cancel_gone_is_satisfied_fences_and_reconciles() {
         } else {
             r#"{"code":"0","data":[]}"#
         };
-        answer(&mut h, &request, 200, body);
+        answer(h, &request, 200, body);
     }
-    // A clean snapshot cleared the fence: cancel-all for the symbol proceeds.
-    let intents = command(
-        &mut h,
-        Command::CancelSymbolOrders {
-            command: 8,
-            symbol: "BTCUSDT".into(),
-        },
-    );
-    managed(&h, &intents, "cancel-batch-orders");
 }
 
 #[test]

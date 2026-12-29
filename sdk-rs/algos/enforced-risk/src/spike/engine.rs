@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use safe_cex_num::sizing::convert_from_native_size_to_base;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -17,9 +18,10 @@ use super::rules::{
 use super::window::{Moves, PriceWindow};
 use crate::currency::native_position_size;
 use crate::host::messages::RuntimeMessage;
-use crate::types::{OrderSide, PositionMode, PositionSide};
+use crate::types::{Market, OrderSide, PositionMode, PositionSide};
 
-/// How long a new holder waits after a takeover before it may fire (the maintainer's settle).
+/// How long a new holder waits after a takeover before it may fire (the maintainer's settle). A
+/// crossing in that time is kept and fires at its end if the move still stands.
 pub const TAKEOVER_SETTLE_MS: f64 = 2_000.0;
 /// How long a firing waits for its claim to land before it gives up and sends nothing.
 pub const CLAIM_TIMEOUT_MS: f64 = 5_000.0;
@@ -47,7 +49,7 @@ pub enum Standing {
 
 /// A claimed firing, as `GET /api/spike-triggers/firings` returns a `spike_trigger_firings` row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StoredFiring {
     pub id: String,
     pub armed_at: f64,
@@ -106,7 +108,7 @@ pub enum RecordResult {
 
 /// How a requested order ended, as the host's write path reports it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ActionResult {
     /// Accepted by the venue: a market order placed, a limit resting. `sent` is the size the host's
     /// gate let through, in the order's native unit.
@@ -132,6 +134,18 @@ pub enum ActionResult {
         filled: f64,
         #[serde(default)]
         reason: Option<String>,
+        /// What filled while the limit was being cancelled and is left with no stop, in native
+        /// units: its attached stop went with the order and a separate one was refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unprotected: Option<f64>,
+    },
+    /// A partly filled limit the host did not cancel: the venue would drop its attached stop (live
+    /// only once it fills whole on Hyperliquid) and a separate one was not confirmed.
+    #[serde(rename_all = "camelCase")]
+    Kept {
+        filled: f64,
+        #[serde(default)]
+        reason: Option<String>,
     },
     /// Definitely not sent: a gate, venue or lock refusal.
     #[serde(rename_all = "camelCase")]
@@ -142,6 +156,29 @@ pub enum ActionResult {
         #[serde(default)]
         reason: Option<String>,
     },
+}
+
+/// A firing still under way, as the host stores it: should the page close now, the next one says
+/// what was left undone.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Unfinished {
+    pub firing_id: String,
+    /// False while its claim is out: it fired only if the server has the firing.
+    pub claimed: bool,
+    /// Which steps went and which did not, or after a stop the orders not confirmed; `None` when
+    /// nothing is left to tell.
+    pub message: Option<RuntimeMessage>,
+    /// Limits open or being cancelled, and those answered `kept`.
+    pub resting: Vec<RestingLimit>,
+}
+
+/// A limit that outlives the page.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestingLimit {
+    pub order_ids: Vec<String>,
+    pub order: RuntimeMessage,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -198,6 +235,10 @@ pub enum SpikeEventKind {
     Filled,
     Partial,
     Expired,
+    /// A limit left open past its time: no stop for its filled part could be confirmed.
+    Kept,
+    /// A filled part has no stop.
+    Unprotected,
     Chasing,
     ChaseEnded,
     Refused,
@@ -291,11 +332,29 @@ enum Pending {
         rest_ms: f64,
     },
     /// A resting limit whose cancel was asked for.
-    Cancelling { sent: f64, rest_ms: f64 },
+    Cancelling {
+        order_ids: Vec<String>,
+        sent: f64,
+        rest_ms: f64,
+    },
     /// A running chase.
     Chasing,
     /// A chase asked to stop (its rule was disarmed or removed), until it reports how much filled.
     StoppingChase,
+}
+
+/// Orders go out in the venue's native size; the trader wrote the rule, and reads its lines, in coins.
+#[derive(Clone, Debug)]
+struct Coins {
+    market: Market,
+    /// The price the order was sized at, which values an inverse contract.
+    measured: f64,
+}
+
+impl Coins {
+    fn of(&self, native: f64) -> f64 {
+        convert_from_native_size_to_base(native, &self.market, self.measured)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -305,11 +364,18 @@ struct Order {
     firing_id: String,
     action_index: usize,
     action: SpikeAction,
+    coins: Coins,
     pending: Pending,
     /// When the host must have answered a send or a cancel; past it the order is unknown.
     answer_by: Option<f64>,
     /// The chase job the host named when the chase started.
     job: Option<String>,
+}
+
+impl Order {
+    fn summary(&self) -> RuntimeMessage {
+        messages::order_summary(&self.action, self.coins.of(self.action.size()))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -364,6 +430,8 @@ struct Interrupted {
     /// Whether an opening was withheld, per leg: a later reduce-only of that leg is sized to what
     /// the firing's openings really filled.
     withheld: [bool; 2],
+    /// Steps not sent at all because of it, which only the notice will say.
+    unsent: BTreeSet<usize>,
     /// Steps sent for less than the rule asked.
     trimmed: BTreeSet<usize>,
     unconfirmed: BTreeSet<usize>,
@@ -527,6 +595,7 @@ fn cancel_order(order: &mut Order, now: f64, steps: &mut Vec<Step>) {
                 },
             });
             order.pending = Pending::Cancelling {
+                order_ids: order_ids.clone(),
                 sent: *sent,
                 rest_ms: *rest_ms,
             };
@@ -567,6 +636,15 @@ impl ActiveFiring {
     }
 }
 
+/// A crossing waiting for a settings read, until `until`.
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    crossing: Crossing,
+    until: f64,
+    /// Kept from a takeover's settle before: judged again on the prices when the read lands.
+    from_settle: bool,
+}
+
 #[derive(Clone, Debug)]
 struct RuleState {
     rule: SpikeRule,
@@ -579,7 +657,9 @@ struct RuleState {
     /// A claim said the stored rule changed: this copy fires nothing until a new one is read.
     stale: bool,
     /// A crossing refused only because settings were stale, waiting for them until `until`.
-    held: Option<(Crossing, f64)>,
+    held: Option<Held>,
+    /// A crossing seen while the takeover settles, judged again when that ends.
+    settling: Option<Crossing>,
     /// The held crossing comes from a `settingsMoved` claim: its next claim is the last.
     held_after_move: bool,
     /// A crossing refused for no election or the lease's fallback already reached the feed since
@@ -663,6 +743,8 @@ pub struct SpikeEngine {
     firing_seq: u64,
     /// Refusals the last configure reported, so a re-read does not repeat them.
     reported: BTreeSet<(Option<String>, String)>,
+    /// Limits answered `kept`, by firing: open on the venue, maybe long after their firing ended.
+    kept: Vec<(String, RestingLimit)>,
 }
 
 impl SpikeEngine {
@@ -687,6 +769,7 @@ impl SpikeEngine {
             next_id: 1,
             firing_seq: 0,
             reported: BTreeSet::new(),
+            kept: Vec::new(),
         }
     }
 
@@ -736,8 +819,13 @@ impl SpikeEngine {
                     NotFiredReason::ClaimedElsewhere,
                     &mut steps,
                 );
-            } else if let Some((crossing, _)) = self.rules[index].held.take() {
-                self.on_crossing(index, crossing, now, &mut steps);
+            } else if let Some(held) = self.rules[index].held.take() {
+                if held.from_settle {
+                    // `advance` judges it again
+                    self.rules[index].settling = Some(held.crossing);
+                } else {
+                    self.on_crossing(index, held.crossing, now, &mut steps);
+                }
             }
             self.advance(index, view, now, &mut steps);
         }
@@ -886,6 +974,7 @@ impl SpikeEngine {
                         spent,
                         stale: false,
                         held: None,
+                        settling: None,
                         held_after_move: false,
                         standing_reported: false,
                         firing: state.firing.take(),
@@ -898,6 +987,7 @@ impl SpikeEngine {
                     spent,
                     stale: false,
                     held: None,
+                    settling: None,
                     held_after_move: false,
                     standing_reported: false,
                     firing: None,
@@ -1135,6 +1225,7 @@ impl SpikeEngine {
                     symbol: rule.symbol.clone(),
                     steps: rule.actions.iter().map(messages::step).collect(),
                     withheld: [false; 2],
+                    unsent: BTreeSet::new(),
                     trimmed: BTreeSet::new(),
                     unconfirmed: BTreeSet::new(),
                     reported: false,
@@ -1153,7 +1244,12 @@ impl SpikeEngine {
             Standing::Off => return Err(NotFiredReason::NoElection),
         }
         if now < self.settle_until {
-            return Err(NotFiredReason::Settling);
+            // only a rule free to fire keeps its crossing: a firing still out refuses it, as at any time
+            return Err(if state.firing.is_some() {
+                NotFiredReason::Busy
+            } else {
+                NotFiredReason::Settling
+            });
         }
         if !self.settings_current {
             return Err(NotFiredReason::StaleSettings);
@@ -1169,6 +1265,42 @@ impl SpikeEngine {
         Ok(())
     }
 
+    /// The takeover has settled: a crossing kept from it is claimed if the move still stands on
+    /// prices that still arrive, and reported to the trader if not.
+    fn release_settled(&mut self, index: usize, now: f64, steps: &mut Vec<Step>) {
+        if self.rules[index].settling.is_none() || now < self.settle_until {
+            return;
+        }
+        if !self.rules[index].rule.armed {
+            drop_held(&mut self.rules[index], NotFiredReason::RuleChanged, steps);
+            return;
+        }
+        if self.rules[index].spent {
+            drop_held(
+                &mut self.rules[index],
+                NotFiredReason::ClaimedElsewhere,
+                steps,
+            );
+            return;
+        }
+        let rule = &self.rules[index].rule;
+        let standing = self.windows.get_mut(&window_key(rule)).and_then(|window| {
+            window.evict(now);
+            let moves = window.moves().filter(|_| !window.stalled(now))?;
+            crossing_of(rule, &moves)
+        });
+        match standing {
+            Some(crossing) => self.on_crossing(index, crossing, now, steps),
+            None => {
+                let state = &mut self.rules[index];
+                state.held_after_move = false;
+                if let Some(crossing) = state.settling.take() {
+                    steps.push(not_fired(state, crossing, NotFiredReason::Settling, true));
+                }
+            }
+        }
+    }
+
     fn on_crossing(&mut self, index: usize, crossing: Crossing, now: f64, steps: &mut Vec<Step>) {
         if self.rules[index].spent {
             return;
@@ -1178,15 +1310,29 @@ impl SpikeEngine {
             Ok(()) if self.rules[index].stale => Err(NotFiredReason::AwaitingRule),
             other => other,
         };
+        if eligible == Err(NotFiredReason::Settling) {
+            let state = &mut self.rules[index];
+            // a newer crossing replaces a kept one, which is recorded
+            drop_held(state, NotFiredReason::Settling, steps);
+            state.settling = Some(crossing);
+            return;
+        }
+        // this crossing is the later word on one kept from the settle
+        let from_settle = self.rules[index].settling.take().is_some();
         if let Err(reason) = eligible {
             let state = &mut self.rules[index];
             if reason == NotFiredReason::StaleSettings {
                 // the read is under way: fire if it lands in time, else report the miss then;
                 // a newer crossing replaces a held one, which is recorded
                 drop_held(state, NotFiredReason::StaleSettings, steps);
-                state.held = Some((crossing, now + SETTINGS_WAIT_MS));
+                state.held = Some(Held {
+                    crossing,
+                    until: now + SETTINGS_WAIT_MS,
+                    from_settle,
+                });
                 return;
             }
+            state.held_after_move = false;
             let mut event = SpikeEvent::new(
                 SpikeEventKind::NotFired,
                 messages::not_fired(&state.rule.symbol, reason),
@@ -1196,9 +1342,7 @@ impl SpikeEngine {
                 NotFiredReason::NoElection | NotFiredReason::Fallback => {
                     !std::mem::replace(&mut state.standing_reported, true)
                 }
-                NotFiredReason::Standby | NotFiredReason::Pending | NotFiredReason::Settling => {
-                    false
-                }
+                NotFiredReason::Standby | NotFiredReason::Pending => false,
                 _ => true,
             };
             event.rule_id = Some(state.rule.id.clone());
@@ -1347,7 +1491,11 @@ impl SpikeEngine {
                     steps.push(Step::Event(event));
                 } else {
                     // the crossing waits for the re-read, then is claimed once more
-                    state.held = Some((firing.firing.crossing, now + SETTINGS_WAIT_MS));
+                    state.held = Some(Held {
+                        crossing: firing.firing.crossing,
+                        until: now + SETTINGS_WAIT_MS,
+                        from_settle: false,
+                    });
                     state.held_after_move = true;
                 }
                 self.settings_current = false;
@@ -1389,6 +1537,7 @@ impl SpikeEngine {
 
     /// Plan and send the rule's next order, if nothing is awaiting a placement.
     fn advance(&mut self, index: usize, view: &AccountView, now: f64, steps: &mut Vec<Step>) {
+        self.release_settled(index, now, steps);
         let settings_current = self.settings_current;
         let holder = self.standing == Standing::Holder;
         loop {
@@ -1431,6 +1580,7 @@ impl SpikeEngine {
                     if active.queued.pop().is_none() {
                         active.next_action += 1;
                     }
+                    interrupted.unsent.insert(active.next_action - 1);
                     continue;
                 }
             }
@@ -1587,10 +1737,18 @@ impl SpikeEngine {
                 // this firing really opened, never the position the trader already had
                 *size = active.opened[leg];
                 if *size <= 0.0 {
+                    interrupted.unsent.insert(active.next_action - 1);
                     continue;
                 }
                 interrupted.trimmed.insert(active.next_action - 1);
             }
+            let coins = Coins {
+                market: view
+                    .market(&rule.symbol)
+                    .expect("rechecked against it")
+                    .clone(),
+                measured: active.firing.crossing.price,
+            };
             let id = self.next_id;
             self.next_id += 1;
             if action.execution() == PlannedExecution::Market {
@@ -1609,6 +1767,7 @@ impl SpikeEngine {
                 firing_id: active.firing.id.clone(),
                 action_index: active.next_action - 1,
                 action: action.clone(),
+                coins,
                 pending: Pending::Placement,
                 answer_by: Some(now + ORDER_ANSWER_MS),
                 job: None,
@@ -1671,7 +1830,8 @@ impl SpikeEngine {
             .expect("order");
         let stopped = firing.stopped;
         let order = &mut firing.orders[order_index];
-        let summary = messages::order_summary(&order.action);
+        let summary = order.summary();
+        let coins = order.coins.clone();
         let requested = order.action.size();
         let mut events: Vec<(SpikeEventKind, RuntimeMessage)> = Vec::new();
         let mut placed_action = false;
@@ -1680,6 +1840,12 @@ impl SpikeEngine {
         let mut ended_fill: Option<f64> = None;
         let mut unknown = false;
         let mut done = false;
+        let unprotected = match &result {
+            ActionResult::Ended { unprotected, .. } => unprotected.filter(|size| *size > 0.0),
+            _ => None,
+        };
+        // a limit left open, which this firing no longer follows
+        let mut kept = None;
         match (&order.pending, result) {
             (Pending::Placement, ActionResult::Placed { filled: None, .. })
                 if order.action.execution() == PlannedExecution::Market =>
@@ -1707,14 +1873,14 @@ impl SpikeEngine {
                 if sent + 1e-12 < requested {
                     events.push((
                         SpikeEventKind::SizedDown,
-                        messages::sized(&summary, requested, sent),
+                        messages::sized(&summary, coins.of(requested), coins.of(sent)),
                     ));
                 }
                 match order.action.execution() {
                     PlannedExecution::Market if filled + 1e-12 < sent => {
                         events.push((
                             SpikeEventKind::Partial,
-                            messages::market_partial(&summary, filled, sent),
+                            messages::market_partial(&summary, coins.of(filled), coins.of(sent)),
                         ));
                         done = true;
                     }
@@ -1749,7 +1915,7 @@ impl SpikeEngine {
                 {
                     events.push((
                         SpikeEventKind::SizedDown,
-                        messages::sized(&summary, requested, sent),
+                        messages::sized(&summary, coins.of(requested), coins.of(sent)),
                     ));
                 }
                 events.push((SpikeEventKind::Chasing, messages::chasing(&summary)));
@@ -1770,7 +1936,7 @@ impl SpikeEngine {
                 } else if filled > 0.0 {
                     (
                         SpikeEventKind::Partial,
-                        messages::partial(&summary, filled, rest_ms / 1_000.0),
+                        messages::partial(&summary, coins.of(filled), rest_ms / 1_000.0),
                     )
                 } else {
                     (
@@ -1789,7 +1955,7 @@ impl SpikeEngine {
                 if filled + 1e-12 < requested {
                     events.push((
                         SpikeEventKind::Partial,
-                        messages::market_partial(&summary, filled, requested),
+                        messages::market_partial(&summary, coins.of(filled), coins.of(requested)),
                     ));
                 } else {
                     events.push((SpikeEventKind::Filled, messages::filled(&summary)));
@@ -1817,8 +1983,20 @@ impl SpikeEngine {
                 // a resting limit or a running chase stays, so the stop below cancels it
                 done = !matches!(order.pending, Pending::Resting { .. } | Pending::Chasing);
             }
+            (Pending::Cancelling { order_ids, .. }, ActionResult::Kept { filled, reason }) => {
+                ended_fill = Some(filled);
+                kept = Some(RestingLimit {
+                    order_ids: order_ids.clone(),
+                    order: summary.clone(),
+                });
+                events.push((
+                    SpikeEventKind::Kept,
+                    messages::kept(&summary, coins.of(filled), reason.as_deref()),
+                ));
+                done = true;
+            }
             (
-                Pending::Resting { sent, rest_ms, .. } | Pending::Cancelling { sent, rest_ms },
+                Pending::Resting { sent, rest_ms, .. } | Pending::Cancelling { sent, rest_ms, .. },
                 ActionResult::Ended { filled, .. },
             ) => {
                 let (sent, rest_ms) = (*sent, *rest_ms);
@@ -1828,7 +2006,7 @@ impl SpikeEngine {
                 } else if filled > 0.0 {
                     (
                         SpikeEventKind::Partial,
-                        messages::partial(&summary, filled, rest_ms / 1_000.0),
+                        messages::partial(&summary, coins.of(filled), rest_ms / 1_000.0),
                     )
                 } else {
                     (
@@ -1844,10 +2022,13 @@ impl SpikeEngine {
                 unknown = true;
                 done = true;
             }
-            (Pending::Chasing | Pending::StoppingChase, ActionResult::Ended { filled, reason }) => {
+            (
+                Pending::Chasing | Pending::StoppingChase,
+                ActionResult::Ended { filled, reason, .. },
+            ) => {
                 events.push((
                     SpikeEventKind::ChaseEnded,
-                    messages::chase_ended(&summary, filled, reason.as_deref()),
+                    messages::chase_ended(&summary, coins.of(filled), reason.as_deref()),
                 ));
                 done = true;
             }
@@ -1858,9 +2039,18 @@ impl SpikeEngine {
                 done = !matches!(order.pending, Pending::Resting { .. } | Pending::Chasing);
             }
         }
+        if let Some(size) = unprotected {
+            events.push((
+                SpikeEventKind::Unprotected,
+                messages::unprotected(&summary, coins.of(size)),
+            ));
+        }
         if stopped && !done {
             // stopped while this order was being placed: it goes the way the others went
             cancel_order(order, now, &mut steps);
+        }
+        if let Some(limit) = kept {
+            self.kept.push((firing_id.clone(), limit));
         }
         let action_index = order.action_index;
         let order_action = order.action.clone();
@@ -1945,7 +2135,9 @@ impl SpikeEngine {
         let settings_current = self.settings_current;
         for index in 0..self.rules.len() {
             let state = &mut self.rules[index];
-            if let Some((crossing, until)) = state.held
+            if let Some(Held {
+                crossing, until, ..
+            }) = state.held
                 && now >= until
             {
                 state.held = None;
@@ -2007,6 +2199,7 @@ impl SpikeEngine {
                         },
                     });
                     order.pending = Pending::Cancelling {
+                        order_ids: order_ids.clone(),
                         sent: *sent,
                         rest_ms: *rest_ms,
                     };
@@ -2087,7 +2280,7 @@ impl SpikeEngine {
             {
                 firing.in_flight = None;
             }
-            let summary = messages::order_summary(&order.action);
+            let summary = order.summary();
             let message = match order.pending {
                 Pending::Cancelling { .. } | Pending::StoppingChase => {
                     messages::cancel_unknown(&summary)
@@ -2111,10 +2304,10 @@ impl SpikeEngine {
     }
 
     pub fn next_wake(&self) -> Option<f64> {
-        let held = self
-            .rules
-            .iter()
-            .filter_map(|state| state.held.map(|(_, until)| until));
+        let held = self.rules.iter().filter_map(|state| {
+            let settled = state.settling.map(|_| self.settle_until);
+            state.held.map(|held| held.until).or(settled)
+        });
         let stalls = self.watches.iter().filter_map(|(key, watch)| {
             if self.standing != Standing::Holder || watch.reported {
                 return None;
@@ -2168,6 +2361,50 @@ impl SpikeEngine {
         symbols.into_iter().collect()
     }
 
+    /// What a page closing now would leave undone, per firing (§5.2). A running chase is not in it:
+    /// the chaser's own host reports one it lost. A limit answered `kept` stays in it, since only
+    /// the venue knows when that ends.
+    pub fn unfinished(&self) -> Vec<Unfinished> {
+        let mut rows: Vec<Unfinished> = self
+            .rules
+            .iter()
+            .filter_map(|state| {
+                let firing = state.firing.as_ref()?;
+                let resting = firing
+                    .orders
+                    .iter()
+                    .filter_map(|order| match &order.pending {
+                        Pending::Resting { order_ids, .. }
+                        | Pending::Cancelling { order_ids, .. } => Some(RestingLimit {
+                            order_ids: order_ids.clone(),
+                            order: order.summary(),
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                Some(Unfinished {
+                    firing_id: firing.firing.id.clone(),
+                    claimed: matches!(firing.stage, FiringStage::Running),
+                    message: closed_message(&state.rule, firing),
+                    resting,
+                })
+            })
+            .collect();
+        for (firing_id, limit) in &self.kept {
+            if let Some(row) = rows.iter_mut().find(|row| row.firing_id == *firing_id) {
+                row.resting.push(limit.clone());
+            } else {
+                rows.push(Unfinished {
+                    firing_id: firing_id.clone(),
+                    claimed: true,
+                    message: None,
+                    resting: vec![limit.clone()],
+                });
+            }
+        }
+        rows
+    }
+
     /// Whether any firing is still running (claims, placements, resting limits or chases).
     pub fn busy(&self) -> bool {
         self.rules.iter().any(|state| state.firing.is_some())
@@ -2190,23 +2427,88 @@ fn same_run(a: &SpikeRule, b: &SpikeRule) -> bool {
 /// A held crossing that will not be claimed: never silently lost. It reaches the feed when
 /// no host can act on the account, or prices were lost (§7).
 fn drop_held(state: &mut RuleState, reason: NotFiredReason, steps: &mut Vec<Step>) {
-    state.held_after_move = false;
-    let Some((crossing, _)) = state.held.take() else {
+    let settling = state.settling.take();
+    let Some(crossing) = state.held.take().map(|held| held.crossing).or(settling) else {
         return;
     };
-    let mut event = SpikeEvent::new(
-        SpikeEventKind::NotFired,
-        messages::not_fired(&state.rule.symbol, reason),
-    );
-    event.feed = matches!(
+    // it belonged to the crossing dropped here; one still on its way to a claim keeps it
+    state.held_after_move = false;
+    let feed = matches!(
         reason,
         NotFiredReason::Fallback | NotFiredReason::NoElection
     ) && !std::mem::replace(&mut state.standing_reported, true)
         || reason == NotFiredReason::PricesLost;
+    steps.push(not_fired(state, crossing, reason, feed));
+}
+
+/// A crossing the rule did not act on, and whether the trader reads it.
+fn not_fired(state: &RuleState, crossing: Crossing, reason: NotFiredReason, feed: bool) -> Step {
+    let mut event = SpikeEvent::new(
+        SpikeEventKind::NotFired,
+        messages::not_fired(&state.rule.symbol, reason),
+    );
+    event.feed = feed;
     event.rule_id = Some(state.rule.id.clone());
     event.crossing = Some(crossing);
     event.not_fired = Some(reason);
-    steps.push(Step::Event(event));
+    Step::Event(event)
+}
+
+/// What the trader has not been told, were the firing's page to close now: each step as sent, not
+/// confirmed or not sent, split where parts of one went different ways.
+fn closed_message(rule: &SpikeRule, firing: &ActiveFiring) -> Option<RuntimeMessage> {
+    let placing = |order: &&Order| order.pending == Pending::Placement;
+    if firing.stopped {
+        // the stop counted what was sent and what was not, but an order still out is in neither
+        let orders: Vec<_> = firing
+            .orders
+            .iter()
+            .filter(placing)
+            .map(|order| order.summary())
+            .collect();
+        return (!orders.is_empty()).then(|| messages::page_closed_unconfirmed(orders));
+    }
+    let interrupted = firing.interrupted.as_ref();
+    if interrupted.is_some_and(|interrupted| interrupted.reported) {
+        return None;
+    }
+    let (mut sent, mut unconfirmed, mut unsent) = (Vec::new(), Vec::new(), Vec::new());
+    for (index, spec) in rule.actions.iter().enumerate() {
+        let is_sent = firing.placed.contains(&index);
+        let is_placing = firing
+            .orders
+            .iter()
+            .filter(placing)
+            .any(|order| order.action_index == index);
+        // a hedged close's other leg still waits its turn
+        let is_queued = !firing.queued.is_empty() && index + 1 == firing.next_action;
+        let is_unsent = is_queued
+            || index >= firing.next_action
+            || interrupted.is_some_and(|interrupted| {
+                interrupted.unsent.contains(&index) || interrupted.trimmed.contains(&index)
+            });
+        let mut step = messages::step(spec);
+        if [is_sent, is_placing, is_unsent]
+            .iter()
+            .filter(|part| **part)
+            .count()
+            > 1
+        {
+            step = messages::part_of(step);
+        }
+        for (applies, steps) in [
+            (is_sent, &mut sent),
+            (is_placing, &mut unconfirmed),
+            (is_unsent, &mut unsent),
+        ] {
+            if applies {
+                steps.push(step.clone());
+            }
+        }
+        // in none: refused or skipped, which was reported as it happened
+    }
+    (!unconfirmed.is_empty() || !unsent.is_empty())
+        .then(|| messages::page_closed(&rule.symbol, sent, unconfirmed, unsent))
 }
 
 /// The notice of an interrupted firing, once every step it still sends has been answered.

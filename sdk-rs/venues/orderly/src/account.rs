@@ -1326,12 +1326,15 @@ impl Orderly {
                             }
                         }
                     };
+                    let missing = (symbol.clone())
+                        .filter(|symbol| cx.store.market(symbol).is_none())
+                        .unwrap_or_default();
                     skipped.push((symbol.clone(), pnl));
                     let message = match &symbol {
                         Some(symbol) => format!("Orderly skipped unmappable position {symbol}"),
                         None => "Orderly skipped unmappable position without a symbol".into(),
                     };
-                    coverage.skip(cx, symbol, Level::Warn, message);
+                    coverage.skip_in(cx, symbol, &missing, Level::Warn, message);
                 }
                 Request::Orders {
                     algo,
@@ -1568,7 +1571,7 @@ impl Orderly {
                     .collect();
                 cx.store.set_positions(rows);
                 cx.store
-                    .reconcile_positions(coverage.rejected() == 0 && skipped.is_empty());
+                    .reconcile_positions_except(true, coverage.unproven());
                 #[cfg(not(target_arch = "wasm32"))]
                 if cx.store.positions_complete()
                     && let Some(at) = rest

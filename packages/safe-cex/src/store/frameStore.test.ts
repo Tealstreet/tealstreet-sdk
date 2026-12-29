@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Frame } from '@tealstreet/safe-cex-wasm/wire';
 import { nativeFixture, nativeStoreFrame } from '../__tests__/cutover/nativeFixture';
+import positionProof from '../../../../sdk-rs/engine/tests/fixtures/position-proof-frames.json';
 import fixtures from '../../../../sdk-rs/engine/tests/fixtures/store-frames.json';
 import { PositionSide } from '../generated/PositionSide';
 import { FrameApplyError, FrameStore } from './frameStore';
@@ -41,6 +42,51 @@ it.each([
   expect(store.loaded).toEqual({ ...loaded, [list]: false });
   store.apply(nativeFixture({ loaded }));
   expect(store.loaded).toEqual(loaded);
+});
+
+it('names the only symbols a position list misses, and none once it proves nothing', () => {
+  const loaded = { markets: true, tickers: true, balance: true, orders: true, positions: true };
+  const store = new FrameStore();
+  store.ingest(frame(fixtures.ready), { snapshot: true });
+  store.apply(nativeFixture({ loaded, positions: [], positionsCompleteExcept: ['NEW-PERP'] }));
+  expect(store.loaded).toEqual(loaded);
+  expect(store.positionsCompleteExcept).toEqual(['NEW-PERP']);
+  store.apply(nativeFixture({ loaded }));
+  expect(store.positionsCompleteExcept).toBeUndefined();
+  store.apply(nativeFixture({ loaded: { ...loaded, positionsComplete: true }, positionsCompleteExcept: ['NEW-PERP'] }));
+  expect(store.positionsCompleteExcept).toBeUndefined();
+  store.apply(nativeFixture({ loaded: { ...loaded, positions: false }, positionsCompleteExcept: ['NEW-PERP'] }));
+  expect(store.positionsCompleteExcept).toBeUndefined();
+});
+
+it('drops the missing symbols when a table arrives without the STATUS that proves it', () => {
+  const loaded = { markets: true, tickers: true, balance: true, orders: true, positions: true };
+  const store = new FrameStore();
+  store.ingest(frame(fixtures.ready), { snapshot: true });
+  store.apply(nativeFixture({ loaded, positions: [], positionsCompleteExcept: ['NEW-PERP'] }));
+  expect(store.positionsCompleteExcept).toEqual(['NEW-PERP']);
+  store.apply(nativeFixture({ positions: [] }));
+  expect(store.loaded.positions).toBe(true);
+  expect(store.positionsCompleteExcept).toBeUndefined();
+});
+
+it('drops the missing symbols when the market identity is lost', () => {
+  const loaded = { markets: true, tickers: true, balance: true, orders: true, positions: true };
+  const store = new FrameStore();
+  store.ingest(frame(fixtures.ready), { snapshot: true });
+  store.apply(nativeFixture({ loaded, positions: [], positionsCompleteExcept: ['NEW-PERP'] }));
+  expect(store.positionsCompleteExcept).toEqual(['NEW-PERP']);
+  store.invalidateMarketIdentity();
+  expect(store.positionsCompleteExcept).toBeUndefined();
+});
+
+it('proves the same positions as the Rust reader from the same frames', () => {
+  const store = new FrameStore();
+  for (const { step, snapshot, frame: bytes, positionsComplete, positionsCompleteExcept } of positionProof) {
+    store.ingest(frame(bytes), { snapshot });
+    expect(store.loaded.positionsComplete ?? false, step).toBe(positionsComplete);
+    expect(store.positionsCompleteExcept ?? [], step).toEqual(positionsCompleteExcept);
+  }
 });
 
 describe('native position notional', () => {

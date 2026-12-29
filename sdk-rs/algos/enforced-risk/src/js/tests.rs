@@ -56,7 +56,7 @@ fn host_ops_answer_in_the_ts_shapes() {
     );
     assert_eq!(
         legs,
-        json!({ "hedged": false, "legs": { "long": 1.0, "short": 0.0, "net": 1.0 } })
+        json!({ "legs": { "long": 1.0, "short": 0.0, "net": 1.0 } })
     );
 
     let tagged = ok(
@@ -539,6 +539,313 @@ fn an_order_is_admitted_through_the_op_and_under_auto_stop_loss_through_the_main
     assert!(auto["autoStopPrice"].as_f64().unwrap() > 50_000.0);
     assert_eq!(auto["reserved"], true);
     assert_eq!(auto["ledger"]["sends"][0]["sendId"], "send-1");
+}
+
+/// Flat at a 60,000 market, an order of 5 with a typed stop, admitted with Auto SL on or off.
+fn admit_typed(auto: bool, side: &str, limit: Option<f64>, stop: f64) -> Value {
+    let mut order = json!({
+        "symbol": "BTCUSDT", "side": side, "type": "market", "amount": 5, "stopLoss": stop,
+    });
+    if let Some(price) = limit {
+        order["type"] = json!("limit");
+        order["price"] = json!(price);
+    }
+    let mut input = admit_input(order, vec![]);
+    input["trade"]["positions"] = json!([]);
+    if auto {
+        return serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap())
+            .unwrap();
+    }
+    input["settings"]["settings"]["autoStopLoss"] = json!(false);
+    ok("cliAdmitOrder", input)
+}
+
+const WRONG_SIDE_STOP: &str = "Not sent. Your stop loss is on the wrong side of the entry price, so it doesn't protect this trade.";
+
+/// Auto SL reads a typed stop as the order's own; with it off the stop is a plan the trade does not have yet.
+fn wrong_side_text(auto: bool) -> &'static str {
+    if auto {
+        WRONG_SIDE_STOP
+    } else {
+        "Not sent. The trade has no stop loss."
+    }
+}
+
+#[test]
+fn a_typed_stop_beside_a_position_auto_stop_loss_has_not_stopped_yet_keeps_its_own_words() {
+    let admit = |stops: Vec<Value>, stop: f64| -> Value {
+        let mut input = admit_input(
+            json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.01, "stopLoss": stop }),
+            stops,
+        );
+        input["trade"]["positions"] = json!([position(0.01)]);
+        serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap()
+    };
+    let waiting = admit(vec![], 59_000.0);
+    assert_eq!(waiting["kind"], "refused", "{waiting}");
+    assert_eq!(
+        waiting["message"],
+        "Not sent. Auto stop loss hasn’t placed this trade’s stop yet. Try again once it’s placed."
+    );
+    let wrong = admit(vec![own_stop("own", 59_800.0, 0.0)], 61_000.0);
+    assert_eq!(wrong["kind"], "refused", "{wrong}");
+    assert_eq!(wrong["message"], WRONG_SIDE_STOP);
+}
+
+#[test]
+fn a_typed_stop_on_the_wrong_side_of_the_market_is_refused_alike_with_auto_stop_loss_on_and_off() {
+    for auto in [true, false] {
+        for (side, stops) in [
+            ("buy", [60_000.0, 61_000.0, 65_000.0]),
+            ("sell", [60_000.0, 59_000.0, 55_000.0]),
+        ] {
+            for stop in stops {
+                let refused = admit_typed(auto, side, None, stop);
+                assert_eq!(
+                    refused["kind"], "refused",
+                    "{auto} {side} {stop}: {refused}"
+                );
+                assert_eq!(
+                    refused["message"],
+                    wrong_side_text(auto),
+                    "{auto} {side} {stop}"
+                );
+                assert_ne!(refused["reserved"], true, "{refused}");
+            }
+        }
+        // the crossing limits fill at the market, so the market decides there too
+        for (side, limit, stop) in [("buy", 62_000.0, 61_000.0), ("sell", 58_000.0, 59_000.0)] {
+            let refused = admit_typed(auto, side, Some(limit), stop);
+            assert_eq!(refused["kind"], "refused", "{auto} {side}: {refused}");
+            assert_eq!(refused["message"], wrong_side_text(auto), "{auto} {side}");
+        }
+        for (side, stop) in [("buy", 59_000.0), ("sell", 61_000.0)] {
+            let sized = admit_typed(auto, side, None, stop);
+            assert_eq!(sized["kind"], "admitted", "{auto} {side}: {sized}");
+            assert_eq!(sized["stopLoss"].as_f64(), Some(stop), "{sized}");
+        }
+        assert_eq!(
+            admit_typed(auto, "buy", None, 59_000.0)["amount"].as_f64(),
+            Some(0.446)
+        );
+    }
+}
+
+#[test]
+fn a_stop_entrys_planned_stop_is_judged_where_it_fills() {
+    let decide = |auto: bool, side: &str, trigger: f64, limit: Option<f64>, stop: f64| {
+        let mut input = json!({
+            "book": {
+                "ctx": { "market": market(), "balanceInQuote": true },
+                "policy": { "kind": "enforced", "maxLoss": { "kind": "amount", "value": 100 }, "bufferBps": 5 },
+                "adjustedBalance": 10_000, "positions": [], "positionsLoaded": true, "orders": [], "hooks": {},
+                "referencePrice": 60_000.0, "lotStep": 0.001, "farthestBrackets": {}, "reduceOnlyMarket": true,
+                "attachedStopOnResting": true,
+            },
+            "mode": "cap",
+            "candidate": { "side": side, "legs": [{
+                "price": limit.unwrap_or(trigger), "nativeSize": 0.01,
+                "marketFilled": limit.is_none(), "trigger": trigger,
+            }] },
+        });
+        if auto {
+            input["candidate"]["attachedStop"] = json!(stop);
+        } else {
+            let held = if side == "buy" { "long" } else { "short" };
+            input["book"]["plannedStops"] = json!({ held: stop });
+        }
+        ok("enforceOpeningRisk", input)
+    };
+    for (trigger, limit, stop, sent) in [
+        (65_000.0, None, 61_000.0, true),
+        (65_000.0, None, 65_000.0, false),
+        (65_000.0, Some(65_500.0), 65_200.0, false),
+        (65_000.0, Some(64_000.0), 63_000.0, true),
+        (59_500.0, None, 60_000.0, false),
+    ] {
+        for side in ["buy", "sell"] {
+            let at = |price: f64| {
+                if side == "buy" {
+                    price
+                } else {
+                    120_000.0 - price
+                }
+            };
+            let on = decide(true, side, at(trigger), limit.map(at), at(stop));
+            assert_eq!(on["send"], sent, "{side} {trigger} {stop}: {on}");
+            let off = decide(false, side, at(trigger), limit.map(at), at(stop));
+            if sent {
+                assert_eq!(off, on, "{side} {trigger} {stop}");
+            } else {
+                assert_eq!(off["send"], false, "{side} {trigger} {stop}: {off}");
+                assert_eq!(on["decision"]["reason"], "ownStopWrongSide", "{on}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_order_that_fills_past_its_own_stop_is_refused_beside_an_open_position_too() {
+    let admit = |auto: bool, open: bool, price: f64, stop: Option<f64>| {
+        let mut order = json!({
+            "symbol": "BTCUSDT", "side": "buy", "type": "limit", "amount": 0.01, "price": price,
+        });
+        if let Some(stop) = stop {
+            order["stopLoss"] = json!(stop);
+        }
+        let stops = if open {
+            vec![own_stop("own", 59_800.0, 0.0)]
+        } else {
+            vec![]
+        };
+        let mut input = admit_input(order, stops);
+        input["trade"]["positions"] = if open {
+            json!([position(0.01)])
+        } else {
+            json!([])
+        };
+        if auto {
+            return serde_json::from_str::<Value>(
+                &maintainer().admit_order(&input.to_string()).unwrap(),
+            )
+            .unwrap();
+        }
+        input["settings"]["settings"]["autoStopLoss"] = json!(false);
+        ok("cliAdmitOrder", input)
+    };
+    for open in [true, false] {
+        for auto in [true, false] {
+            for stop in [58_000.0, 59_000.0, 61_000.0] {
+                let refused = admit(auto, open, 58_000.0, Some(stop));
+                assert_eq!(
+                    refused["kind"], "refused",
+                    "{open} {auto} {stop}: {refused}"
+                );
+                if auto {
+                    assert_eq!(refused["message"], WRONG_SIDE_STOP, "{open} {stop}");
+                }
+            }
+        }
+        let sent = admit(true, open, 58_000.0, Some(57_000.0));
+        assert_eq!(sent["kind"], "admitted", "{open}: {sent}");
+        assert_eq!(sent["stopLoss"].as_f64(), Some(57_000.0), "{sent}");
+    }
+    let plain = admit(true, true, 59_900.0, None);
+    assert_eq!(plain["kind"], "admitted", "{plain}");
+}
+
+/// TEAL-1038: under auto stop loss too, an entry whose stop the venue's engine refuses is refused here, unreserved.
+#[test]
+fn an_entry_whose_stop_the_venue_refuses_is_refused_unreserved() {
+    let admit = |venue: &str, order: Value, maximum: f64| -> Value {
+        let mut input = admit_input(order, vec![]);
+        input["exchangeName"] = json!(venue);
+        input["trade"]["exchangeName"] = json!(venue);
+        input["trade"]["positions"] = json!([]);
+        input["trade"]["maximumAmount"] = json!(maximum);
+        let answer: Value =
+            serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap();
+        if answer["kind"] == "refused" {
+            assert_eq!(answer["ledger"]["sends"], json!([]), "{venue} {answer}");
+        }
+        answer
+    };
+    let market = json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.2 });
+    let limit = json!({
+        "symbol": "BTCUSDT", "side": "buy", "type": "limit", "amount": 0.2, "price": 59_900.0, "stopLoss": 59_000.0,
+    });
+    let mut bare_limit = limit.clone();
+    bare_limit.as_object_mut().unwrap().remove("stopLoss");
+    for venue in [
+        "cryptocom",
+        "derive",
+        "txflow",
+        "polymarket",
+        "coinbase",
+        "kraken",
+    ] {
+        let refused = admit(venue, market.clone(), 0.0);
+        assert_eq!(
+            refused["message"].as_str(),
+            Some(crate::cli_gate::messages::market_stop_unsupported().as_str()),
+            "{venue} {refused}"
+        );
+        // Kraken takes the stop on a limit entry; the others refuse it even as the trader's own
+        let resting = admit(venue, limit.clone(), 0.0);
+        let expected = if venue == "kraken" {
+            "admitted"
+        } else {
+            "refused"
+        };
+        assert_eq!(resting["kind"], expected, "{venue} {resting}");
+        if venue == "kraken" {
+            continue;
+        }
+        // the venue's reason, not Auto SL's: a market order or turning Auto SL off would be refused too
+        for refused in [resting, admit(venue, bare_limit.clone(), 0.0)] {
+            assert_eq!(
+                refused["message"],
+                "Not sent. This venue can't attach a stop loss to a resting order of this type.",
+                "{venue} {refused}"
+            );
+        }
+    }
+    assert_eq!(admit("okx", market.clone(), 0.1)["kind"], "admitted");
+    assert_eq!(admit("apexomni", market.clone(), 0.2)["kind"], "admitted");
+    let large = admit("apexomni", market, 0.1);
+    assert!(
+        large["message"]
+            .as_str()
+            .unwrap()
+            .contains("market order larger than 0.1,"),
+        "{large}"
+    );
+}
+
+/// A percentage max loss, and no balance read for the coin the market is margined in (TEAL-1136).
+fn unread_balance_input(order: Value) -> Value {
+    let mut input = admit_input(order, vec![own_stop("own", 59_800.0, 0.0)]);
+    input["settings"]["settings"]["maxLoss"] =
+        json!({ "kind": "percentOfAdjustedBalance", "value": 5 });
+    input["trade"]["adjustedBalance"] = json!({ "$f": "NaN" });
+    input
+}
+
+const NOT_LOADED: &str = "Not sent. The account’s data is not loaded yet.";
+
+#[test]
+fn an_opening_priced_from_an_unread_balance_is_refused_as_not_loaded() {
+    let order = |side: &str, amount: f64| json!({ "symbol": "BTCUSDT", "side": side, "type": "market", "amount": amount });
+    let plain = ok("cliAdmitOrder", unread_balance_input(order("buy", 0.2)));
+    assert_eq!(plain["message"], NOT_LOADED, "{plain}");
+    assert_eq!(plain["ledger"]["sends"], json!([]), "nothing is reserved");
+    // an order that only closes needs no max loss
+    let closes = ok("cliAdmitOrder", unread_balance_input(order("sell", 0.5)));
+    assert_eq!(closes["kind"], "admitted", "{closes}");
+    assert_eq!(closes["reduceOnly"], true, "{closes}");
+    let mut fixed = unread_balance_input(order("buy", 0.2));
+    fixed["settings"]["settings"]["maxLoss"] = json!({ "kind": "amount", "value": 500 });
+    let fixed = ok("cliAdmitOrder", fixed);
+    assert_eq!(fixed["kind"], "admitted", "{fixed}");
+}
+
+#[test]
+fn auto_stop_loss_waits_for_an_unread_balance_unless_the_trades_max_loss_is_frozen() {
+    let percent = json!({ "kind": "percentOfAdjustedBalance", "value": 5 });
+    let mode = json!({ "enabled": true, "autoStopLoss": true, "maxLoss": percent });
+    let order = json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.2 });
+    let admit = |settings: Value| -> Value {
+        let mut m = Maintainer::new(&settings.to_string()).unwrap();
+        let input = unread_balance_input(order.clone()).to_string();
+        serde_json::from_str(&m.admit_order(&input).unwrap()).unwrap()
+    };
+    let unread = admit(json!({ "mode": mode }));
+    assert_eq!(unread["message"], NOT_LOADED, "{unread}");
+    let frozen = admit(json!({
+        "mode": mode,
+        "frozen": { "main": { "BTCUSDT": { "long": { "value": 500, "from": percent } } } },
+    }));
+    assert_eq!(frozen["kind"], "admitted", "{frozen}");
 }
 
 #[test]
@@ -1145,12 +1452,117 @@ fn an_algo_start_under_auto_stop_loss_uses_the_sides_frozen_max_loss() {
     );
 }
 
+/// TEAL-1162: a max loss saved in another currency than the side is priced in now is not used, by an order or an algo.
+#[test]
+fn an_opening_never_reads_a_saved_max_loss_in_another_currency() {
+    let sized = |currency: Option<&str>| {
+        let mut record = json!({ "value": 400, "from": { "kind": "amount", "value": 500 } });
+        if let Some(currency) = currency {
+            record["currency"] = json!(currency);
+        }
+        let settings = json!({
+            "mode": { "enabled": true, "autoStopLoss": true, "maxLoss": { "kind": "amount", "value": 500 } },
+            "frozen": { "main": { "BTCUSDT": { "long": record } } },
+        });
+        let mut m = Maintainer::new(&settings.to_string()).unwrap();
+        let mut input = admit_input(Value::Null, vec![own_stop("keep", 59_800.0, 0.0)]);
+        input["input"] = json!({ "symbol": "BTCUSDT", "side": "buy", "nativeSize": 1.0, "reduceOnly": false, "kind": "TWAP" });
+        let algo = step(m.algo_start(&input.to_string()).unwrap());
+        input["order"] =
+            json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 1.0 });
+        let order = step(m.admit_order(&input.to_string()).unwrap());
+        (algo["nativeSize"].clone(), order)
+    };
+    let (none, dollars, coins) = (sized(None), sized(Some("USD")), sized(Some("BTC")));
+    assert_eq!(none, dollars, "dollars are one currency");
+    assert!(coins.0.as_f64().unwrap() > dollars.0.as_f64().unwrap());
+    assert_ne!(coins.1, dollars.1);
+}
+
+/// TEAL-1099: a resting entry's max loss goes only once both lists are current and show neither it nor a position.
+#[test]
+fn an_out_of_date_list_keeps_a_resting_entrys_max_loss() {
+    let frozen = json!({ "main": { "BTCUSDT": { "long": {
+        "value": 400, "from": { "kind": "amount", "value": 500 }, "resting": true,
+    } } } });
+    let settings = json!({
+        "mode": { "enabled": true, "autoStopLoss": true, "maxLoss": { "kind": "amount", "value": 500 } },
+        "frozen": frozen,
+    });
+    let mut m = Maintainer::new(&settings.to_string()).unwrap();
+    let held = |m: &Maintainer| {
+        let record: Value = serde_json::from_str(&m.frozen()).unwrap();
+        record["main"]["BTCUSDT"]["long"]["value"].as_f64()
+    };
+    let mut round = |orders_stale: bool, positions_stale: bool, at: f64| {
+        let mut shown = view("okx", vec![], vec![]);
+        shown["ordersStale"] = json!(orders_stale);
+        shown["positionsStale"] = json!(positions_stale);
+        begin(&mut m, shown, T0 + at);
+        held(&m)
+    };
+    assert_eq!(round(false, true, 0.0), Some(400.0), "positions");
+    assert_eq!(round(true, false, 60_000.0), Some(400.0), "orders");
+    assert_eq!(
+        round(true, false, 120_000.0),
+        Some(400.0),
+        "no wait ends it"
+    );
+    assert_eq!(round(false, false, 180_000.0), None, "both current");
+}
+
 fn two_stop_tighten(stops: Vec<Value>) -> Value {
     json!({
         "account": "main", "symbol": "BTCUSDT", "side": "long", "now": T0, "settingsCurrent": true,
         "legs": [{ "price": 60_001.0, "nativeSize": 0.5, "marketFilled": true }],
         "view": view("okx", stops, vec![position(1.0)]),
     })
+}
+
+/// TEAL-1099: an out-of-date positions list proves no trade closed, whether or not its row was seen here first.
+#[test]
+fn an_out_of_date_positions_list_closes_no_trade() {
+    let settings = json!({
+        "mode": { "enabled": true, "autoStopLoss": true, "maxLoss": { "kind": "amount", "value": 500 } },
+        "frozen": { "main": { "BTCUSDT": { "long": { "value": 400, "from": { "kind": "amount", "value": 500 } } } } },
+    });
+    let held = |m: &Maintainer| {
+        let record: Value = serde_json::from_str(&m.frozen()).unwrap();
+        record["main"]["BTCUSDT"]["long"]["value"].as_f64()
+    };
+    let look = |m: &mut Maintainer, rows: Vec<Value>, positions_stale: bool, at: f64| {
+        let mut shown = view("okx", vec![], rows);
+        shown["positionsStale"] = json!(positions_stale);
+        shown["positionsRequestedAt"] = json!(T0 + at - 1.0);
+        let input = json!({
+            "account": "main", "view": shown, "listedMarkets": ["BTCUSDT"], "canAsk": true, "now": T0 + at,
+        });
+        step(m.note_store(&input.to_string()).unwrap())
+    };
+    for seen in [false, true] {
+        let mut m = Maintainer::new(&settings.to_string()).unwrap();
+        if seen {
+            look(&mut m, vec![position(1.0)], false, 0.0);
+        }
+        let mut at = 10_000.0;
+        for _ in 0..4 {
+            let said = look(&mut m, vec![], true, at);
+            assert_eq!(held(&m), Some(400.0), "out of date, seen {seen}, {at}");
+            assert_eq!(said["round"], json!(false), "seen {seen}, {at}");
+            at += 10_000.0;
+        }
+        // the row back on the next current list is the same trade
+        let mut back = Maintainer::new(&settings.to_string()).unwrap();
+        look(&mut back, vec![position(1.0)], false, 0.0);
+        look(&mut back, vec![], true, 10_000.0);
+        look(&mut back, vec![position(1.0)], false, 20_000.0);
+        assert_eq!(held(&back), Some(400.0));
+
+        // current, complete and flat: closed
+        look(&mut m, vec![], false, at);
+        look(&mut m, vec![], false, at + 5_000.0);
+        assert_eq!(held(&m), None, "current, seen {seen}");
+    }
 }
 
 /// S6: between two amends, the second stop moved nearer by the trader, or disowned by a fresh read, is left as is.
@@ -1272,10 +1684,901 @@ fn a_filled_entry_the_position_holds_counts_once_in_the_live_book() {
     );
     let mut scene = view("okx", vec![], vec![position(1.0)]);
     scene["ledger"] = ledger;
-    let first = begin(&mut maintainer(), scene, T0 + 2.0);
+    let first = begin(&mut maintainer(), scene.clone(), T0 + 2.0);
     assert_eq!(
         first["send"]["price"].as_f64(),
         Some(auto_price()),
         "{first}"
     );
+    // an out-of-date list does not prove it holds the lot: both count, and the stop comes nearer (TEAL-1180)
+    scene["trades"]["BTCUSDT"]["positionsStale"] = json!(true);
+    let stale = begin(&mut maintainer(), scene, T0 + 2.0);
+    assert!(
+        stale["send"]["price"].as_f64().unwrap() > auto_price(),
+        "{stale}"
+    );
+}
+
+/// TEAL-1266 (web `isHedgedTrade`, TEAL-1252): a listed hedge row, else the leg the ledger holds on the symbol, else a
+/// listed one-way row, else the mode the account reports.
+#[test]
+fn the_leg_of_a_trade_is_read_in_one_order() {
+    let row = |mode: &str, symbol: &str| {
+        let mut row = position(1.0);
+        row["positionMode"] = json!(mode);
+        row["symbol"] = json!(symbol);
+        row
+    };
+    let ledger = |leg: &str, symbol: &str| {
+        let send = json!({
+            "sendId": "s1", "clientIds": [], "account": "main", "symbol": symbol, "side": "buy", "leg": leg,
+            "price": 60_000.0, "nativeSize": 0.1, "marketFilled": true,
+        });
+        ok(
+            "reservationOp",
+            json!({ "state": null, "op": { "op": "reserveSend", "send": send } }),
+        )["state"]
+            .clone()
+    };
+    let hedged = |rows: Vec<Value>, ledger: Value, reported: bool| {
+        ok(
+            "isHedgedTrade",
+            json!({
+                "positions": rows, "symbol": "BTCUSDT", "ledger": ledger, "accountHedged": reported,
+            }),
+        )
+    };
+    let none = Value::Null;
+    assert_eq!(hedged(vec![], none.clone(), true), true);
+    assert_eq!(hedged(vec![], none.clone(), false), false);
+    assert_eq!(
+        hedged(vec![row("oneway", "BTCUSDT")], none.clone(), true),
+        false
+    );
+    assert_eq!(
+        hedged(vec![row("hedged", "BTCUSDT")], none.clone(), false),
+        true
+    );
+    // what is held outranks a one-way row and the report, never a hedge row
+    let (net, long) = (ledger("net", "BTCUSDT"), ledger("long", "BTCUSDT"));
+    assert_eq!(
+        hedged(vec![row("oneway", "BTCUSDT")], long.clone(), false),
+        true
+    );
+    assert_eq!(hedged(vec![], long, false), true);
+    assert_eq!(hedged(vec![], net.clone(), true), false);
+    assert_eq!(hedged(vec![row("hedged", "BTCUSDT")], net, false), true);
+    // another symbol's row or send says nothing
+    assert_eq!(hedged(vec![row("hedged", "ETHUSDT")], none, false), false);
+    assert_eq!(hedged(vec![], ledger("net", "ETHUSDT"), true), true);
+}
+
+/// The order's leg is that same rule's.
+#[test]
+fn a_flat_hedge_accounts_order_is_held_on_its_hedge_leg() {
+    let leg = |side: &str, reported: bool| {
+        let mut input = admit_input(
+            json!({ "symbol": "BTCUSDT", "side": side, "type": "market", "amount": 0.1 }),
+            vec![],
+        );
+        input["trade"]["positions"] = json!([]);
+        input["trade"]["accountHedged"] = json!(reported);
+        let admitted: Value =
+            serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap();
+        assert_eq!(admitted["kind"], "admitted", "{admitted}");
+        admitted["ledger"]["sends"][0]["leg"].clone()
+    };
+    assert_eq!(leg("buy", true), "long");
+    assert_eq!(leg("sell", true), "short");
+    assert_eq!(leg("buy", false), "net");
+}
+
+/// The maintainer's live book reads a resting entry with the leg the gate would give it.
+#[test]
+fn a_flat_hedge_accounts_entry_counts_once_in_the_live_book() {
+    let mut send = json!({
+        "sendId": "cli-send:1", "clientIds": [], "account": "main", "symbol": "BTCUSDT", "side": "buy",
+        "leg": "long", "price": 60_000.0, "nativeSize": 1.0, "marketFilled": true, "bracketStop": null,
+    });
+    let price = |send: &Value| {
+        let step = |state: Value, op: Value| {
+            ok("reservationOp", json!({ "state": state, "op": op }))["state"].clone()
+        };
+        let leg = send["leg"].clone();
+        let state = step(Value::Null, json!({ "op": "reserveSend", "send": send }));
+        let state = step(
+            state,
+            json!({ "op": "openFillJournal", "baseline": {
+                "account": "main", "symbol": "BTCUSDT", "leg": leg, "position": 0.0, "at": T0,
+            } }),
+        );
+        let state = step(
+            state,
+            json!({ "op": "acknowledgeSend", "id": "cli-send:1", "ack": { "venueOrderIds": ["v1"], "readAfter": T0 } }),
+        );
+        let ledger = step(
+            state,
+            json!({ "op": "recordFill", "positionBefore": 1.0, "event": {
+                "account": "main", "symbol": "BTCUSDT", "leg": "long", "side": "buy", "nativeSize": 1.0,
+                "price": 60_000.0, "orderId": "v1", "heardAt": T0 + 1.0,
+            } }),
+        );
+        let mut held = position(1.0);
+        held["positionMode"] = json!("hedged");
+        let mut scene = view("okx", vec![], vec![held]);
+        scene["ledger"] = ledger;
+        begin(&mut maintainer(), scene, T0 + 2.0)["send"]["price"].as_f64()
+    };
+    assert_eq!(price(&send), Some(auto_price()));
+    // on two legs neither explains the other, so the stop comes nearer: the bug this pins
+    send["leg"] = json!("net");
+    assert!(price(&send).unwrap() > auto_price());
+}
+
+/// The ledger the next order's gate leaves on a trade listing `held` contracts, whether it admits the order or refuses
+/// it for what is still counted.
+fn ledger_after_gate(ledger: &Value, send_id: &str, held: f64, stale: bool) -> Value {
+    let order = json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.05 });
+    let (rows, stops) = if held > 0.0 {
+        (vec![position(held)], vec![own_stop("own", 59_800.0, 0.0)])
+    } else {
+        (vec![], vec![])
+    };
+    let mut input = admit_input(order, stops);
+    input["trade"]["positions"] = json!(rows);
+    input["trade"]["positionsComplete"] = json!(true);
+    input["trade"]["positionsStale"] = json!(stale);
+    input["ledger"] = ledger.clone();
+    input["sendId"] = json!(send_id);
+    let answer: Value =
+        serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap();
+    answer["ledger"].clone()
+}
+
+/// `send-1` answered and its whole fill heard, with no position known at the fill.
+fn first_send_filled(ledger: Value) -> Value {
+    assert!(counts_first_send(&ledger), "never admitted: {ledger}");
+    let size = ledger["sends"][0]["nativeSize"].clone();
+    let step = |state: Value, op: Value| {
+        ok("reservationOp", json!({ "state": state, "op": op }))["state"].clone()
+    };
+    let state = step(
+        ledger,
+        json!({ "op": "acknowledgeSend", "id": "send-1", "ack": { "venueOrderIds": ["v1"], "readAfter": T0 } }),
+    );
+    step(
+        state,
+        json!({ "op": "recordFill", "positionBefore": null, "event": {
+            "account": "main", "symbol": "BTCUSDT", "leg": "net", "side": "buy", "nativeSize": size,
+            "price": 60_000.0, "orderId": "v1", "heardAt": T0 + 1.0,
+        } }),
+    )
+}
+
+fn counts_first_send(ledger: &Value) -> bool {
+    let sends = ledger["sends"].as_array().unwrap();
+    sends.iter().any(|send| send["sendId"] == "send-1")
+}
+
+/// TEAL-1180: the engine keeps `positionsComplete` through a stream gap, so only `positionsStale` says the rows are old.
+#[test]
+fn an_out_of_date_list_is_never_the_position_before_a_send() {
+    for held in [0.02, 0.0] {
+        let sent = first_send_filled(ledger_after_gate(&Value::Null, "send-1", held, true));
+        // listed again, as it was before our fill: the size grew in the gap, not from our order
+        let next = ledger_after_gate(&sent, "send-2", held + 0.05, false);
+        assert!(counts_first_send(&next), "held {held}: {next}");
+    }
+}
+
+#[test]
+fn an_out_of_date_list_never_releases_a_send_and_a_current_one_does() {
+    for held in [0.02, 0.0] {
+        let sent = first_send_filled(ledger_after_gate(&Value::Null, "send-1", held, false));
+        let next = ledger_after_gate(&sent, "send-2", held + 0.05, true);
+        assert!(counts_first_send(&next), "held {held}: {next}");
+        let next = ledger_after_gate(&sent, "send-2", held + 0.05, false);
+        assert!(!counts_first_send(&next), "held {held}: {next}");
+    }
+}
+
+fn ledger_step(state: &Value, op: Value) -> Value {
+    ok("reservationOp", json!({ "state": state, "op": op }))["state"].clone()
+}
+
+fn journaled(ledger: &Value, leg: &str, side: &str, size: f64, before: f64, at: f64) -> Value {
+    ledger_step(
+        ledger,
+        json!({ "op": "recordFill", "positionBefore": before, "event": {
+            "account": "main", "symbol": "BTCUSDT", "leg": leg, "side": side, "nativeSize": size,
+            "price": 60_000.0, "orderId": "other", "heardAt": at,
+        } }),
+    )
+}
+
+fn current_list(ledger: &Value, as_of: f64, positions: Value, held: Vec<&str>) -> Value {
+    ledger_step(
+        ledger,
+        json!({
+            "op": "currentList", "account": "main", "symbol": "BTCUSDT", "asOf": as_of,
+            "positions": positions, "held": held,
+        }),
+    )
+}
+
+/// The opening rows of `before` that `now` no longer lists, reserved.
+fn hold_unlisted(ledger: &Value, before: Vec<Value>, now: Vec<Value>, hedged: bool) -> Value {
+    let held: Vec<Value> = ledger["sends"]
+        .as_array()
+        .map(|sends| sends.iter().map(|send| send["sendId"].clone()).collect())
+        .unwrap_or_default();
+    let spec = |orders: Vec<Value>| {
+        let mut spec = trade(true);
+        spec["exchangeName"] = json!("binance");
+        spec["nativeRemaining"] = orders
+            .iter()
+            .map(|o| {
+                (
+                    o["id"].as_str().unwrap().to_string(),
+                    o["remaining"].clone(),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        spec["orders"] = json!(orders);
+        spec["positions"] = json!([]);
+        spec["accountHedged"] = json!(hedged);
+        spec
+    };
+    ledger_step(
+        ledger,
+        json!({
+            "op": "holdUnlisted", "account": "main", "trade": spec(now), "before": spec(before),
+            "held": held, "at": T0,
+        }),
+    )
+}
+
+fn sizes(ledger: &Value) -> Vec<(String, f64)> {
+    let sends = ledger["sends"].as_array().unwrap().iter();
+    sends
+        .map(|r| {
+            (
+                r["leg"].as_str().unwrap().into(),
+                r["nativeSize"].as_f64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// TEAL-1099: the size grew by our fill in the gap, but another order may have grown it.
+#[test]
+fn a_move_across_a_gap_settles_no_fill_heard_in_it() {
+    let sent = first_send_filled(ledger_after_gate(&Value::Null, "send-1", 0.02, false));
+    let gap = ledger_step(&sent, json!({ "op": "positionsGap", "account": "main" }));
+    let legs = json!({ "long": 0.07, "short": 0.0, "net": 0.07 });
+    // heard at T0 + 1, after the last current list
+    let later = current_list(&gap, T0, legs.clone(), vec![]);
+    assert!(counts_first_send(&later), "{later}");
+    // heard before it: a list asked for afterwards holds it
+    let earlier = current_list(&gap, T0 + 1.0, legs, vec![]);
+    assert!(!counts_first_send(&earlier), "{earlier}");
+    // a leg the list says nothing about settles nothing
+    let unread = json!({ "long": null, "short": null, "net": null });
+    assert!(counts_first_send(&current_list(
+        &gap,
+        T0 + 1.0,
+        unread,
+        vec![]
+    )));
+}
+
+#[test]
+fn a_gap_forgets_only_its_own_accounts_baselines() {
+    let ledger = journaled(
+        &json!({ "sends": [], "journals": [] }),
+        "net",
+        "buy",
+        1.0,
+        0.0,
+        T0,
+    );
+    assert_eq!(ledger["journals"][0]["baseline"], 0.0);
+    let other = ledger_step(&ledger, json!({ "op": "positionsGap", "account": "other" }));
+    assert_eq!(other["journals"][0]["baseline"], 0.0);
+    let own = ledger_step(&ledger, json!({ "op": "positionsGap", "account": "main" }));
+    assert_eq!(own["journals"][0]["baseline"], Value::Null);
+}
+
+#[test]
+fn a_row_that_leaves_in_a_gap_counts_its_unfilled_part_until_its_own_leg_is_listed() {
+    let empty = json!({ "sends": [], "journals": [] });
+    let mut long = order("e1", "limit", "buy", 59_000.0, 0.1, false);
+    long["filled"] = json!(0.04);
+    long["remaining"] = json!(0.06);
+    let short = order("e2", "limit", "sell", 61_000.0, 0.2, false);
+    let stop = own_stop("own", 58_000.0, 0.1);
+    let before = vec![long, short, stop];
+
+    let held = hold_unlisted(&empty, before.clone(), vec![], true);
+    assert_eq!(sizes(&held), [("long".into(), 0.06), ("short".into(), 0.2)]);
+    let ids: Vec<&str> = held["sends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["sendId"].as_str().unwrap())
+        .collect();
+    // a second look at the same rows counts nothing twice
+    assert_eq!(
+        sizes(&hold_unlisted(&held, before.clone(), vec![], true)).len(),
+        2
+    );
+    let only_long = json!({ "long": 0.1, "short": null, "net": null });
+    let next = current_list(&held, T0, only_long, ids.clone());
+    assert_eq!(sizes(&next), [("short".into(), 0.2)]);
+    let both = json!({ "long": 0.1, "short": 0.0, "net": null });
+    assert!(sizes(&current_list(&held, T0, both, ids)).is_empty());
+
+    let one_way = hold_unlisted(&empty, before, vec![], false);
+    assert_eq!(sizes(&one_way), [("net".into(), 0.06), ("net".into(), 0.2)]);
+}
+
+#[test]
+fn a_row_that_is_back_or_amended_speaks_for_itself() {
+    let empty = json!({ "sends": [], "journals": [] });
+    let mut row = order("e1", "limit", "buy", 59_000.0, 0.1, false);
+    row["clientOrderId"] = json!("mine");
+    let held = hold_unlisted(&empty, vec![row.clone()], vec![], false);
+    assert_eq!(sizes(&held).len(), 1);
+    let mut amended = row.clone();
+    amended["id"] = json!("e2");
+    for back in [row.clone(), amended.clone()] {
+        assert!(sizes(&hold_unlisted(&held, vec![], vec![back], false)).is_empty());
+    }
+    // amended in the same look: never left
+    assert!(sizes(&hold_unlisted(&empty, vec![row], vec![amended], false)).is_empty());
+}
+
+/// TEAL-1099: an order held through a lost connection is named only where it is the reason.
+#[test]
+fn an_answer_a_held_order_caused_names_it() {
+    let empty = json!({ "sends": [], "journals": [] });
+    let held_of = |stop: Option<f64>| {
+        let mut row = order("e1", "limit", "buy", 60_000.0, 0.05, false);
+        if let Some(stop) = stop {
+            row["stopLoss"] = json!(stop);
+        }
+        hold_unlisted(&empty, vec![row], vec![], false)
+    };
+    let (stopped, bare) = (held_of(Some(58_000.0)), held_of(None));
+    let held = json!([bare["sends"][0]["sendId"]]);
+    let answer = |ledger: &Value, amount: f64, held: &Value| {
+        let order =
+            json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": amount });
+        let mut input = admit_input(order, vec![]);
+        input["trade"]["positions"] = json!([]);
+        input["ledger"] = ledger.clone();
+        input["held"] = held.clone();
+        let answer: Value =
+            serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap();
+        answer
+    };
+    let named = |answer: &Value| {
+        answer
+            .to_string()
+            .contains("disappeared while the connection")
+    };
+    // no stop is known for it, so nothing can be sized: refused, naming it
+    let refused = answer(&bare, 0.001, &held);
+    assert_eq!(refused["kind"], "refused", "{refused}");
+    assert!(named(&refused), "{refused}");
+    // the same refusal where the host names no held send
+    assert!(!named(&answer(&bare, 0.001, &json!([]))));
+    // a cut it caused
+    let cut = answer(&stopped, 10.0, &held);
+    assert_eq!(cut["kind"], "admitted", "{cut}");
+    assert!(cut["amount"].as_f64().unwrap() < 10.0, "{cut}");
+    assert!(named(&cut), "{cut}");
+    // it goes whole: nothing to explain
+    let whole = answer(&stopped, 0.001, &held);
+    assert_eq!(whole["amount"].as_f64(), Some(0.001), "{whole}");
+    assert!(!named(&whole), "{whole}");
+}
+
+/// What Auto SL says it is waiting for, asked beside its rounds.
+fn waits(m: &Maintainer, view: Value) -> Value {
+    let input = json!({ "account": "main", "view": view, "now": T0 + 100.0 });
+    step(m.waits(&input.to_string()).unwrap())
+}
+
+fn percent_maintainer(frozen: Value) -> Maintainer {
+    let mode = json!({
+        "enabled": true, "autoStopLoss": true,
+        "maxLoss": { "kind": "percentOfAdjustedBalance", "value": 5 },
+    });
+    Maintainer::new(&json!({ "mode": mode, "frozen": frozen }).to_string()).unwrap()
+}
+
+fn unread_view(orders: Vec<Value>, positions: Vec<Value>) -> Value {
+    let mut unread = view("okx", orders, positions);
+    unread["trades"]["BTCUSDT"]["adjustedBalance"] = json!({ "$f": "NaN" });
+    unread
+}
+
+fn long_waits(reason: &str, stop: &str) -> Value {
+    json!([{ "symbol": "BTCUSDT", "side": "long", "reason": reason, "stop": stop }])
+}
+
+#[test]
+fn a_position_waiting_for_an_unread_balance_is_named_until_it_is_read() {
+    let mut m = percent_maintainer(json!({}));
+    let unread = unread_view(vec![], vec![position(1.0)]);
+    assert_eq!(
+        begin(&mut m, unread.clone(), T0),
+        json!({ "finished": true })
+    );
+    assert_eq!(waits(&m, unread), long_waits("balanceUnread", "none"));
+    // a stop that rests already protects it, and Auto SL still cannot move it
+    let stopped = unread_view(vec![own_stop("own", 59_800.0, 0.0)], vec![position(1.0)]);
+    assert_eq!(waits(&m, stopped), long_waits("balanceUnread", "resting"));
+    // the balance is read before the next round: only the stop is missing
+    let read = view("okx", vec![], vec![position(1.0)]);
+    assert_eq!(waits(&m, read.clone()), long_waits("placing", "none"));
+    let placed = begin(&mut m, read, T0 + 200.0);
+    assert_eq!(placed["send"]["kind"], "placeStop", "{placed}");
+    let stopped = view(
+        "okx",
+        vec![own_stop("own", 59_800.0, 0.0)],
+        vec![position(1.0)],
+    );
+    assert_eq!(waits(&m, stopped), json!([]));
+}
+
+#[test]
+fn nothing_waits_where_no_balance_or_no_stop_is_needed() {
+    let unread = |positions| unread_view(vec![], positions);
+    assert_eq!(
+        waits(&percent_maintainer(json!({})), unread(vec![])),
+        json!([])
+    );
+    let frozen = json!({ "main": { "BTCUSDT": { "long": {
+        "value": 500, "from": { "kind": "percentOfAdjustedBalance", "value": 5 },
+    } } } });
+    assert_eq!(
+        waits(&percent_maintainer(frozen), unread(vec![position(1.0)])),
+        json!([])
+    );
+    assert_eq!(waits(&maintainer(), unread(vec![position(1.0)])), json!([]));
+    // the trader's own side, and a mode without Auto SL
+    let mode = json!({
+        "enabled": true, "autoStopLoss": true,
+        "maxLoss": { "kind": "percentOfAdjustedBalance", "value": 5 },
+    });
+    let excluded = json!({ "main": { "BTCUSDT": { "long": true } } });
+    let settings = json!({ "mode": mode, "excluded": excluded });
+    let theirs = Maintainer::new(&settings.to_string()).unwrap();
+    assert_eq!(waits(&theirs, unread(vec![position(1.0)])), json!([]));
+    let off = Maintainer::new(&json!({ "mode": { "enabled": true } }).to_string()).unwrap();
+    assert_eq!(waits(&off, unread(vec![position(1.0)])), json!([]));
+}
+
+#[test]
+fn a_missing_price_an_out_of_date_list_and_an_unseen_stop_are_waits_too() {
+    let mut m = maintainer();
+    let mut unpriced = view("okx", vec![], vec![position(1.0)]);
+    let trade = unpriced["trades"]["BTCUSDT"].as_object_mut().unwrap();
+    for price in ["referencePrice", "bid", "ask"] {
+        trade.remove(price);
+    }
+    unpriced["positions"][0]["entryPrice"] = json!(0);
+    begin(&mut m, unpriced.clone(), T0);
+    assert_eq!(waits(&m, unpriced), long_waits("dataUnread", "none"));
+
+    let mut stale = view("okx", vec![], vec![position(1.0)]);
+    stale["positionsStale"] = json!(true);
+    assert_eq!(
+        waits(&maintainer(), stale),
+        long_waits("listOutOfDate", "none")
+    );
+
+    let mut m = maintainer();
+    let bare = view("okx", vec![], vec![position(1.0)]);
+    begin(&mut m, bare.clone(), T0);
+    let done = json!({ "kind": "done", "ids": ["s1"] });
+    let after = resolve(&mut m, done, bare.clone(), T0 + 50.0);
+    assert_eq!(after, json!({ "finished": true }));
+    assert_eq!(waits(&m, bare), long_waits("stopNotShown", "notSeen"));
+}
+
+#[test]
+fn asking_what_waits_changes_no_round() {
+    let mut asked = maintainer();
+    let mut control = maintainer();
+    let bare = view("okx", vec![], vec![position(1.0)]);
+    waits(&asked, bare.clone());
+    assert_eq!(
+        begin(&mut asked, bare.clone(), T0),
+        begin(&mut control, bare.clone(), T0)
+    );
+    // mid-run too
+    waits(&asked, bare.clone());
+    let done = || json!({ "kind": "done", "ids": ["s1"] });
+    assert_eq!(
+        resolve(&mut asked, done(), bare.clone(), T0 + 50.0),
+        resolve(&mut control, done(), bare, T0 + 50.0)
+    );
+    assert_eq!(events(&mut asked), events(&mut control));
+}
+
+#[test]
+fn an_out_of_date_order_list_proves_no_stop_there_and_none_missing() {
+    let stale = |mut view: Value| {
+        view["ordersStale"] = json!(true);
+        view
+    };
+    let own = || vec![own_stop("own", 59_800.0, 0.0)];
+    let long = || vec![position(1.0)];
+    let percent = || percent_maintainer(json!({}));
+    assert_eq!(
+        waits(&percent(), stale(unread_view(own(), long()))),
+        long_waits("balanceUnread", "unproven")
+    );
+    assert_eq!(
+        waits(&percent(), stale(unread_view(vec![], long()))),
+        long_waits("balanceUnread", "notSeen")
+    );
+    // nothing else waits: the list alone leaves the stop unproven
+    assert_eq!(
+        waits(&maintainer(), stale(view("okx", own(), long()))),
+        long_waits("listOutOfDate", "unproven")
+    );
+    assert_eq!(
+        waits(&maintainer(), stale(view("okx", vec![], long()))),
+        long_waits("listOutOfDate", "notSeen")
+    );
+}
+
+#[test]
+fn a_side_not_judged_since_the_turn_on_waits_until_a_stop_rests_there() {
+    let mode = json!({
+        "enabled": true, "autoStopLoss": true, "maxLoss": { "kind": "amount", "value": 500 },
+    });
+    let excluded = json!({ "main": { "BTCUSDT": { "long": "pending" } } });
+    let mut m =
+        Maintainer::new(&json!({ "mode": mode, "excluded": excluded }).to_string()).unwrap();
+    let bare = view("okx", vec![], vec![position(1.0)]);
+    assert_eq!(begin(&mut m, bare.clone(), T0), json!({ "finished": true }));
+    assert_eq!(waits(&m, bare), long_waits("turnOnPending", "none"));
+    let stopped = view(
+        "okx",
+        vec![own_stop("own", 59_800.0, 0.0)],
+        vec![position(1.0)],
+    );
+    assert_eq!(waits(&m, stopped), json!([]));
+}
+
+#[test]
+fn both_hedge_sides_wait_at_once_each_by_its_own_stop() {
+    let mut long = position(1.0);
+    long["positionMode"] = json!("hedged");
+    let mut short = long.clone();
+    short["side"] = json!("short");
+    short["liquidationPrice"] = json!(90_000.0);
+    let unread = unread_view(vec![own_stop("own", 59_800.0, 0.0)], vec![long, short]);
+    assert_eq!(
+        waits(&percent_maintainer(json!({})), unread),
+        json!([
+            { "symbol": "BTCUSDT", "side": "long", "reason": "balanceUnread", "stop": "resting" },
+            { "symbol": "BTCUSDT", "side": "short", "reason": "balanceUnread", "stop": "none" },
+        ])
+    );
+}
+
+fn stale(mut view: Value, list: &str) -> Value {
+    view[list] = json!(true);
+    view
+}
+
+#[test]
+fn an_out_of_date_list_is_what_a_side_with_an_open_window_waits_for() {
+    let bare = || view("okx", vec![], vec![position(1.0)]);
+    let mut unpriced = bare();
+    let trade = unpriced["trades"]["BTCUSDT"].as_object_mut().unwrap();
+    for price in ["referencePrice", "bid", "ask"] {
+        trade.remove(price);
+    }
+    unpriced["positions"][0]["entryPrice"] = json!(0);
+    // the windows a pass leaves for want of a balance and of a price
+    let mut balance = percent_maintainer(json!({}));
+    begin(&mut balance, unread_view(vec![], vec![position(1.0)]), T0);
+    assert_eq!(waits(&balance, bare()), long_waits("placing", "none"));
+    let mut price = maintainer();
+    begin(&mut price, unpriced.clone(), T0);
+    assert_eq!(waits(&price, unpriced), long_waits("dataUnread", "none"));
+    for m in [&balance, &price] {
+        assert_eq!(
+            waits(m, stale(bare(), "ordersStale")),
+            long_waits("listOutOfDate", "notSeen")
+        );
+        assert_eq!(
+            waits(m, stale(bare(), "positionsStale")),
+            long_waits("listOutOfDate", "none")
+        );
+    }
+}
+
+#[test]
+fn a_sent_stop_is_said_to_be_sent_while_its_outcome_is_open() {
+    let bare = || view("okx", vec![], vec![position(1.0)]);
+    let at = |m: &Maintainer, view: Value, now: f64| {
+        let input = json!({ "account": "main", "view": view, "now": now });
+        step(m.waits(&input.to_string()).unwrap())
+    };
+    let sent = long_waits("stopNotShown", "notSeen");
+    let answers = [
+        json!({ "kind": "done", "ids": ["s1"] }),
+        json!({ "kind": "failed", "message": "timeout", "mayHaveTakenEffect": true }),
+    ];
+    for answer in answers {
+        let mut m = maintainer();
+        assert_eq!(
+            begin(&mut m, bare(), T0)["send"]["kind"],
+            "placeStop",
+            "the stop goes out"
+        );
+        // with the venue, then answered: whichever list is out of date
+        for answered in [false, true] {
+            if answered {
+                resolve(&mut m, answer.clone(), bare(), T0 + 50.0);
+            }
+            for scene in [
+                bare(),
+                stale(bare(), "positionsStale"),
+                stale(bare(), "ordersStale"),
+                stale(unread_view(vec![], vec![position(1.0)]), "positionsStale"),
+            ] {
+                assert_eq!(at(&m, scene, T0 + 100.0), sent);
+            }
+        }
+        // past the bound the trader is asked for a stop again: this one may never have landed
+        for (list, stop) in [("positionsStale", "none"), ("ordersStale", "notSeen")] {
+            assert_eq!(at(&m, stale(bare(), list), T0 + 29_000.0), sent);
+            assert_eq!(
+                at(&m, stale(bare(), list), T0 + 40_000.0),
+                long_waits("listOutOfDate", stop)
+            );
+        }
+        let shown = view(
+            "okx",
+            vec![own_stop("s1", 59_500.0, 0.0)],
+            vec![position(1.0)],
+        );
+        assert_eq!(at(&m, shown, T0 + 100.0), json!([]));
+    }
+}
+
+#[test]
+fn a_kept_wait_keeps_its_stop_only_where_a_current_list_shows_it() {
+    let kept = |m: &Maintainer, view: Value, reason: &str, stop: &str| {
+        let kept = long_waits(reason, stop);
+        let input = json!({ "account": "main", "view": view, "now": T0 + 100.0, "kept": kept });
+        step(m.waits(&input.to_string()).unwrap())
+    };
+    let m = maintainer();
+    let unlisted = |orders| view("okx", orders, vec![]);
+    let own = || vec![own_stop("own", 59_800.0, 0.0)];
+    for (scene, before, after) in [
+        (unlisted(own()), "resting", "resting"),
+        (unlisted(own()), "unproven", "resting"),
+        (stale(unlisted(own()), "ordersStale"), "resting", "unproven"),
+        (
+            stale(unlisted(vec![]), "ordersStale"),
+            "resting",
+            "unproven",
+        ),
+        (unlisted(vec![]), "resting", "unproven"),
+        (unlisted(vec![]), "none", "none"),
+        (stale(unlisted(vec![]), "ordersStale"), "none", "notSeen"),
+    ] {
+        assert_eq!(
+            kept(&m, scene, "balanceUnread", before),
+            long_waits("balanceUnread", after)
+        );
+    }
+    // a sent stop's outcome is no longer open here
+    assert_eq!(
+        kept(&m, unlisted(vec![]), "stopNotShown", "notSeen"),
+        long_waits("listOutOfDate", "notSeen")
+    );
+    let mut m = maintainer();
+    begin(&mut m, view("okx", vec![], vec![position(1.0)]), T0);
+    assert_eq!(
+        kept(&m, unlisted(vec![]), "placing", "none"),
+        long_waits("stopNotShown", "notSeen")
+    );
+    // a shown position is judged as it is, and a side given to the trader waits no more
+    let shown = view("okx", own(), vec![position(1.0)]);
+    assert_eq!(
+        kept(&maintainer(), shown, "balanceUnread", "none"),
+        json!([])
+    );
+    let settings = json!({
+        "mode": { "enabled": true, "autoStopLoss": true, "maxLoss": { "kind": "amount", "value": 500 } },
+        "excluded": { "main": { "BTCUSDT": { "long": true } } },
+    });
+    let theirs = Maintainer::new(&settings.to_string()).unwrap();
+    assert_eq!(
+        kept(&theirs, unlisted(vec![]), "placing", "none"),
+        json!([])
+    );
+}
+
+#[test]
+fn a_wait_ends_on_a_resting_stop_only_once_the_positions_are_current() {
+    let mut m = maintainer();
+    begin(&mut m, view("okx", vec![], vec![position(1.0)]), T0);
+    let shown = view(
+        "okx",
+        vec![own_stop("own", 59_800.0, 0.0)],
+        vec![position(1.0)],
+    );
+    assert_eq!(
+        waits(&m, stale(shown.clone(), "positionsStale")),
+        long_waits("listOutOfDate", "resting")
+    );
+    assert_eq!(waits(&m, shown), json!([]));
+}
+
+/// A whole firing through the spike engine's one entry, as a page drives it (TEAL-750).
+#[test]
+fn a_spike_rule_fires_over_json_and_names_what_a_closing_page_leaves() {
+    let setup = json!({"host": "web-1", "account": "Main", "accountKey": "key"}).to_string();
+    let mut host = super::spike::SpikeHost::new(&setup).unwrap();
+    let view = json!({
+        "venue": "binance",
+        "markets": [serde_json::to_value(crate::spike::plan::fixtures::market("BTCUSDT", 0.001, 0.1, None)).unwrap()],
+        "autoStopLabels": ["Main"],
+    });
+    let mut call = |now: f64, call: Value| -> Value {
+        let input = json!({"now": now, "view": view, "call": call}).to_string();
+        serde_json::from_str(&host.call(&input).unwrap()).unwrap()
+    };
+    let rule = json!({
+        "id": "r1", "account": "Main", "accountKey": "key", "symbol": "BTCUSDT",
+        "armed": true, "armedAt": T0, "updatedAt": T0,
+        "trigger": {"windowMs": 60_000, "threshold": {"kind": "absolute", "value": 300}, "direction": "either"},
+        "repeat": {"mode": "once"},
+        "actions": [{"kind": "open", "side": "buy", "size": 0.5, "execution": {"style": "limit"}}],
+    });
+    call(
+        0.0,
+        json!({"op": "setSettingsCurrent", "current": true, "revision": 7}),
+    );
+    call(
+        0.0,
+        json!({"op": "setStanding", "standing": "holder", "takeover": false}),
+    );
+    let idle = call(
+        0.0,
+        json!({"op": "configure", "rules": [rule], "firings": {}}),
+    );
+    assert_eq!(idle["watchedSymbols"], json!(["BTCUSDT"]));
+    assert_eq!(
+        (&idle["steps"], &idle["unfinished"]),
+        (&json!([]), &json!([]))
+    );
+    call(
+        0.0,
+        json!({"op": "observe", "symbol": "BTCUSDT", "last": 42_400.0}),
+    );
+    let fired = call(
+        1_000.0,
+        json!({"op": "observe", "symbol": "BTCUSDT", "last": 42_000.0}),
+    );
+    assert_eq!(fired["steps"][0]["step"], "record");
+    assert_eq!(fired["steps"][0]["criticalRevision"], 7);
+    assert_eq!(fired["unfinished"][0]["claimed"], false);
+    let firing = fired["steps"][0]["id"].clone();
+    let sent = call(
+        1_000.0,
+        json!({"op": "recordResult", "firing": firing, "result": "landed"}),
+    );
+    let send = sent["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["step"] == "send")
+        .unwrap()
+        .clone();
+    assert_eq!(send["action"]["execution"]["style"], "limit");
+    assert_eq!(
+        sent["unfinished"][0]["message"]["key"],
+        "trade.spike-trigger-page-closed"
+    );
+    let resting = call(
+        1_000.0,
+        json!({"op": "resolve", "id": send["id"], "result":
+        {"kind": "placed", "orderIds": ["o1"], "sent": 0.5}}),
+    );
+    assert_eq!(resting["nextWake"], 61_000.0);
+    assert_eq!(resting["unfinished"][0]["message"], Value::Null);
+    assert_eq!(
+        resting["unfinished"][0]["resting"][0]["orderIds"],
+        json!(["o1"])
+    );
+    let due = call(61_000.0, json!({"op": "tick"}));
+    assert_eq!(due["steps"][0]["target"]["orderIds"], json!(["o1"]));
+    let kept = call(
+        61_000.0,
+        json!({"op": "resolve", "id": send["id"], "result":
+        {"kind": "kept", "filled": 0.2}}),
+    );
+    assert_eq!(kept["steps"][0]["kind"], "kept");
+    assert_eq!(
+        kept["unfinished"][0]["resting"][0]["orderIds"],
+        json!(["o1"])
+    );
+}
+
+#[test]
+fn the_spike_host_refuses_what_it_does_not_know() {
+    let setup = json!({"host": "h", "account": "Main"});
+    let mut host = super::spike::SpikeHost::new(&setup.to_string()).unwrap();
+    let mut misspelt = setup;
+    misspelt["accountkey"] = json!("key");
+    assert!(super::spike::SpikeHost::new(&misspelt.to_string()).is_err());
+
+    let input = |call: Value| json!({"now": 0, "view": {"venue": "x"}, "call": call});
+    let kept = json!({"op": "resolve", "id": 1, "result": {"kind": "kept", "filled": 0.1}});
+    let firings =
+        json!({"op": "configure", "rules": [], "firings": {"r": [{"id": "f", "armedAt": 1}]}});
+    let observe = json!({"op": "observe", "symbol": "A", "last": null});
+    for (call, path) in [
+        (json!({"op": "tick"}), ""),
+        (json!({"op": "tick"}), "/view"),
+        (json!({"op": "tick"}), "/call"),
+        (json!({"op": "onAccount"}), "/call"),
+        (observe.clone(), "/call"),
+        (kept, "/call/result"),
+        (firings, "/call/firings/r/0"),
+    ] {
+        let mut input = input(call);
+        host.call(&input.to_string()).unwrap();
+        input.pointer_mut(path).unwrap()["lockedLegs"] = json!([]);
+        let error = host.call(&input.to_string()).unwrap_err();
+        assert!(
+            error.contains("unknown field `lockedLegs`"),
+            "{path}: {error}"
+        );
+    }
+    let mut leg = input(json!({"op": "tick"}));
+    leg["view"]["locked"] = json!([{"symbol": "A", "side": "long"}]);
+    host.call(&leg.to_string()).unwrap();
+    leg["view"]["locked"][0]["leg"] = json!("long");
+    assert!(host.call(&leg.to_string()).is_err());
+
+    let mut missing = observe;
+    missing.as_object_mut().unwrap().remove("last");
+    let error = host.call(&input(missing).to_string()).unwrap_err();
+    assert!(error.contains("missing field `last`"), "{error}");
+    assert!(
+        host.call(&input(json!({"op": "nope"})).to_string())
+            .is_err()
+    );
+}
+
+#[test]
+fn a_replacement_tells_the_host_which_stop_it_replaces() {
+    let sent = |replaces: Option<&str>| {
+        let action = crate::host::maintainer::Action::PlaceStop {
+            symbol: "BTC-CDE".into(),
+            side: crate::types::OrderSide::Sell,
+            price: 59_000.0,
+            amount: 1.0,
+            replaces: replaces.map(str::to_owned),
+        };
+        super::maintainer::action_wire(&action, "coinbase").to_json()
+    };
+    assert_eq!(sent(Some("old"))["replacesOrderId"], "old");
+    assert!(sent(None).get("replacesOrderId").is_none());
 }

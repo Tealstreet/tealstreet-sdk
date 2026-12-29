@@ -245,8 +245,8 @@ fn parse_delegated_order_frames(value: Option<&str>) -> Result<bool, String> {
 }
 
 /// TEAL-835: whether a DELEGATED resident may maintain Auto SL itself. Startup-only, like
-/// `TEALSTREET_DELEGATED_ORDER_FRAMES`; on by default (Sam, 2026-12-18), `0` turns it off. It is
-/// inert until TEAL-656 delivers a risk policy.
+/// `TEALSTREET_DELEGATED_ORDER_FRAMES`; on by default (Sam, 2026-12-18), `0` turns it off. It
+/// writes only once a client reports its whole risk policy (TEAL-656).
 pub(crate) fn resident_auto_stop_from_env() -> Result<bool, String> {
     parse_resident_auto_stop(
         std::env::var("TEALSTREET_RESIDENT_AUTO_STOP")

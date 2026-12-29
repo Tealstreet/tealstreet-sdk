@@ -108,7 +108,8 @@ fn stream(e: &mut Engine<Lighter>, s: SocketId, now: f64, rows: &[(&str, Option<
     let rows: Vec<Value> = rows
         .iter()
         .map(|(id, client, status)| {
-            let mut row = json!({"order_index":id,"market_id":1,"status":status,"initial_base_amount":"0.2","price":"90"});
+            let filled = if *status == "filled" { "0.2" } else { "0" };
+            let mut row = json!({"order_index":id,"market_id":1,"status":status,"initial_base_amount":"0.2","filled_base_amount":filled,"price":"90"});
             if let Some(client) = client {
                 row["client_order_index"] = json!(client);
             }
@@ -919,6 +920,16 @@ fn each_grouped_leg_is_decided_under_the_id_its_placement_returned() {
         let actions = drain(&mut e, &mut t);
         let named: Vec<_> = expected.into_iter().zip(legs.iter().cloned()).collect();
         assert_eq!(order_decisions(&actions), named, "{statuses:?}");
+        // The user hears of an entry once, never of legs that only ended with it.
+        let told = actions.iter().filter(|action| {
+            matches!(action, Action::Notice(Notice::Event(event))
+                if event.code == "order.rejected" && event.level == safe_cex_engine::Level::Error)
+        });
+        let refused = expected
+            .iter()
+            .zip(statuses)
+            .filter(|(code, status)| **code == "order.rejected" && *status != "canceled-child");
+        assert_eq!(told.count(), refused.count(), "{statuses:?}");
         assert!(matches!(
             terminals(&actions, 7)[..],
             [Notice::CommandDone { .. }]

@@ -31,6 +31,7 @@ pub enum Pending {
     Trade(trading::Request),
     ProtectiveReference(Box<trading::ReferenceRead>),
     PriceBand(Box<trading::BandRead>),
+    PositionMode(Box<trading::ModeRead>),
 }
 impl Pending {
     fn into_trade(self) -> Option<trading::Request> {
@@ -57,7 +58,7 @@ impl Venue for TestVenue {
     }
     // As `Bingx`: the bracket links outlive an engine restart (TEAL-501).
     fn export_restart_state(&mut self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
-        Some(self.trading.export_restart_links(store))
+        self.trading.export_restart_links(store)
     }
     fn restore_restart_state(
         &mut self,
@@ -69,6 +70,19 @@ impl Venue for TestVenue {
     fn restart_link_count(&self) -> Option<u32> {
         Some(self.trading.restart_link_count())
     }
+    fn restart_links_dropped(&self) -> Option<u32> {
+        Some(self.trading.restart_links_dropped())
+    }
+    // As `Bingx`: a cancel of several orders is split.
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(&self, _: &Order) -> safe_cex_engine::cancel_split::CancelGroup {
+        trading::shared_cancel()
+    }
+    fn cancel_family(&self, order: &Order) -> Option<String> {
+        self.trading.bracket_stem(order)
+    }
     // As `Bingx`: its native trigger kind decides and it checks the trigger itself.
     fn judges_protective_amend(
         &self,
@@ -76,6 +90,17 @@ impl Venue for TestVenue {
         _order: &Order,
     ) -> bool {
         true
+    }
+    // The venue's own status read is covered in `managed_trading_plan.rs`.
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        cx.gone_order_read(
+            read.token,
+            Some(safe_cex_engine::gone_order::OrderEnd::Cancelled),
+        );
     }
     fn http_release_veto(
         &self,
@@ -89,6 +114,7 @@ impl Venue for TestVenue {
         }
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.trading.set_mode_known(true);
         self.trading.set_min_order_value("BTC-USDT", 2.0);
         cx.store.set_markets(vec![market()]);
         cx.store.set_tickers(vec![Ticker {
@@ -125,6 +151,12 @@ impl Venue for TestVenue {
         if let Some(state) = text.strip_prefix("venue-state:") {
             let state: Vec<u8> = serde_json::from_str(state).unwrap();
             assert!(self.trading.apply_venue_state(&state, cx.store));
+            return;
+        }
+        // As `Bingx::on_frame_ingested`, with a complete order read sent then.
+        if let Some(sent) = text.strip_prefix("orders-read:") {
+            let sent = sent.parse().unwrap();
+            self.trading.observe_restart_links(cx.store, Some(sent));
             return;
         }
         let quotes: Vec<Option<f64>> = serde_json::from_str(text).unwrap();
@@ -169,6 +201,11 @@ impl Venue for TestVenue {
                     .band_response(cx, Some(&self.credentials), *read, response);
                 return;
             }
+            Pending::PositionMode(read) => {
+                self.trading
+                    .mode_response(cx, Some(&self.credentials), *read, response);
+                return;
+            }
         };
         let _ = (request.places_order(), request.changes_settings());
         self.acknowledgements.push((
@@ -209,11 +246,19 @@ impl Venue for TestVenue {
             _ => Err(safe_cex_engine::request_context::Error::Invalid),
         }
     }
-    fn on_http_owner_retired(
+    fn on_http_owner_retired_preflight(
         &mut self,
         owner: &safe_cex_engine::request_context::HttpOwnerRetirement,
+    ) -> Option<safe_cex_engine::request_context::Preflight> {
+        self.trading.retired(owner)
+    }
+    fn on_http_preflight_ready(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        preflight: &safe_cex_engine::request_context::Preflight,
     ) {
-        self.trading.retired(owner);
+        self.trading
+            .mode_waiter_ready(cx, Some(&self.credentials), preflight);
     }
     fn independent_write_plans() -> bool {
         true
@@ -240,6 +285,7 @@ impl Venue for TestVenue {
             }
             Pending::ProtectiveReference(read) => read.reject(cx, &error.message),
             Pending::PriceBand(read) => read.reject(cx, &error.message),
+            Pending::PositionMode(read) => self.trading.mode_failed(cx, &read, &error.message),
         }
     }
     fn on_request_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
@@ -250,6 +296,7 @@ impl Venue for TestVenue {
             }
             Pending::ProtectiveReference(read) => read.reject(cx, error),
             Pending::PriceBand(read) => read.reject(cx, error),
+            Pending::PositionMode(read) => self.trading.mode_failed(cx, &read, error),
         }
     }
     fn on_sign_error(
@@ -265,6 +312,7 @@ impl Venue for TestVenue {
             }
             Pending::ProtectiveReference(read) => read.reject(cx, &error.message),
             Pending::PriceBand(read) => read.reject(cx, &error.message),
+            Pending::PositionMode(read) => self.trading.mode_failed(cx, &read, &error.message),
         }
     }
     fn on_timer(&mut self, _: &mut Cx<'_, Pending>, _: TimerId) {}
@@ -286,6 +334,10 @@ impl Venue for TestVenue {
             }
             return;
         }
+        // As `Bingx`: the account keeps what a command proved about the mode.
+        if let Some(known) = self.trading.take_mode_change() {
+            self.trading.set_mode_known(known);
+        }
         let entries = &mut self.admitted_entries;
         self.trading
             .command(cx, Some(&self.credentials), command, |_| *entries += 1);
@@ -301,6 +353,8 @@ impl Venue for TestVenue {
 mod after_failure;
 #[path = "trading/allocation.rs"]
 mod allocation;
+#[path = "trading/cancel_several.rs"]
+mod cancel_several;
 #[path = "trading/entry_cancel_cascade.rs"]
 mod entry_cancel_cascade;
 #[path = "trading/price_band.rs"]
@@ -2607,18 +2661,19 @@ fn attached_trigger_market_brackets_move_by_cancel_and_replacement() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
-    for ids in [vec!["404".to_string()], vec![order().id, "404".into()]] {
-        let mut h = Harness::new(None);
-        h.engine.store_mut().set_orders(vec![order()]);
-        h.command(Command::CancelOrders { command: 1, ids });
-        assert!(h.requests.is_empty());
-        assert!(h.done[0].as_ref().unwrap_err().contains("404"));
-        assert_eq!(
-            h.engine.store().order(&order().id).unwrap().status,
-            OrderStatus::Open
-        );
-    }
+fn cancellation_missing_from_store_errors_before_any_write() {
+    let mut h = Harness::new(None);
+    h.engine.store_mut().set_orders(vec![order()]);
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["404".into()],
+    });
+    assert!(h.requests.is_empty());
+    assert!(h.done[0].as_ref().unwrap_err().contains("404"));
+    assert_eq!(
+        h.engine.store().order(&order().id).unwrap().status,
+        OrderStatus::Open
+    );
 }
 
 #[test]
@@ -4472,4 +4527,75 @@ fn a_stop_changed_locally_before_the_cancel_reply_is_never_replaced() {
         h.failures[0].outcome,
         Some(safe_cex_engine::Outcome::Unknown)
     );
+}
+
+#[test]
+fn a_gone_order_ends_only_as_its_own_row_says() {
+    use safe_cex_engine::gone_order::OrderEnd;
+    let row = |id: &str, status: &str| {
+        format!(r#"{{"code":0,"data":{{"order":{{"orderId":"{id}","status":"{status}"}}}}}}"#)
+    };
+    for (status, end) in [
+        ("FILLED", Some(OrderEnd::Filled(None))),
+        ("CANCELLED", Some(OrderEnd::Cancelled)),
+        ("EXPIRED", Some(OrderEnd::Cancelled)),
+        ("PARTIALLY_FILLED", None),
+        ("NEW", None),
+    ] {
+        assert_eq!(trading::order_end(&row("7", status), "7"), end, "{status}");
+        assert_eq!(trading::order_end(&row("8", status), "7"), None);
+    }
+    assert_eq!(
+        trading::order_end(r#"{"code":80016,"msg":"order does not exist"}"#, "7"),
+        None
+    );
+}
+
+/// TEAL-1165: beside a sendable order, a size that rounds to 0 became `closePosition: true`.
+#[test]
+fn a_tiny_stop_in_a_batch_is_refused_whole_and_never_covers_the_position() {
+    for (kind, name) in [
+        (OrderType::StopLoss, "stop loss"),
+        (OrderType::TakeProfit, "take profit"),
+    ] {
+        let batch = |amount| {
+            let mut h = Harness::new(None);
+            h.engine.store_mut().set_positions(vec![position()]);
+            let stop = PlaceOrderOpts {
+                kind,
+                side: OrderSide::Sell,
+                amount,
+                price: Some(90.0),
+                reduce_only: Some(true),
+                ..opts()
+            };
+            h.place(vec![stop, opts()]);
+            h
+        };
+        let h = batch(0.0001);
+        assert!(h.requests.is_empty(), "{kind:?}: {}", h.body());
+        assert_eq!(
+            h.failures[0].message,
+            format!(
+                "Order size 0.0001 BTC is below the market's smallest order step of 0.001 BTC. \
+                 That is the {} {name}, so none of the 2 orders were sent.",
+                opts().symbol
+            )
+        );
+        assert_eq!(
+            h.failures[0].outcome,
+            Some(safe_cex_engine::Outcome::NotSent)
+        );
+        assert!(
+            batch(0.0).body().contains("\"closePosition\":\"true\""),
+            "{kind:?}: an explicit 0 is still the whole position"
+        );
+        // One step, and the half step that rounds up to one, stay sized.
+        for amount in [0.001, 0.0005] {
+            let h = batch(amount);
+            let body = h.body();
+            assert!(!body.contains("closePosition\":\"true"), "{kind:?}: {body}");
+            assert!(body.contains("\"quantity\":0.001"), "{kind:?}: {body}");
+        }
+    }
 }

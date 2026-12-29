@@ -33,33 +33,33 @@ fn side_message(side: OrderSide) -> RuntimeMessage {
     }
 }
 
-/// "market sell 0.5 BTCUSDT reduce-only": the order an action sends, every word a message.
-pub fn order_summary(action: &SpikeAction) -> RuntimeMessage {
-    let (order_side, size, symbol, execution) = match action {
+/// "market sell 0.5 BTCUSDT reduce-only": the order an action sends, every word a message. `coins` is its size
+/// in base units, as is every size in this file: `action.size()` counts contracts on some venues.
+pub fn order_summary(action: &SpikeAction, coins: f64) -> RuntimeMessage {
+    let (order_side, symbol, execution) = match action {
         SpikeAction::Close {
             side,
-            size,
             symbol,
             execution,
             ..
         }
         | SpikeAction::ReduceOnly {
             side,
-            size,
             symbol,
             execution,
+            ..
         }
         | SpikeAction::Open {
             side,
-            size,
             symbol,
             execution,
-        } => (*side, *size, symbol, *execution),
+            ..
+        } => (*side, symbol, *execution),
     };
     let params = [
         ("style", style(execution).into()),
         ("side", side_message(order_side).into()),
-        ("size", Param::Number(size)),
+        ("size", Param::Number(coins)),
         ("symbol", text(symbol.as_str())),
     ];
     match action {
@@ -190,6 +190,29 @@ pub fn expired(order: &RuntimeMessage, rest_s: f64) -> RuntimeMessage {
         [
             ("order", order.clone().into()),
             ("rest", Param::Number(rest_s)),
+        ],
+    )
+}
+
+pub fn kept(order: &RuntimeMessage, filled: f64, reason: Option<&str>) -> RuntimeMessage {
+    runtime(
+        "trade.spike-trigger-kept",
+        "Spike rule: {{order}} filled {{filled}} and stays open, because a stop for the filled part could not be confirmed{{reason}}. Its own stop starts only once it fills completely. Set a stop now.",
+        [
+            ("order", order.clone().into()),
+            ("filled", Param::Number(filled)),
+            ("reason", Param::reason(text(reason.unwrap_or_default()))),
+        ],
+    )
+}
+
+pub fn unprotected(order: &RuntimeMessage, size: f64) -> RuntimeMessage {
+    runtime(
+        "trade.spike-trigger-unprotected",
+        "Spike rule: {{size}} of {{order}} filled while it was being cancelled and has no stop. Set a stop now.",
+        [
+            ("order", order.clone().into()),
+            ("size", Param::Number(size)),
         ],
     )
 }
@@ -391,6 +414,34 @@ pub fn partly_sent(
             ("unconfirmed", list(unconfirmed).into()),
             ("unsent", list(unsent).into()),
         ],
+    )
+}
+
+/// The next page's notice of a firing whose page closed partway.
+pub fn page_closed(
+    symbol: &str,
+    sent: Vec<RuntimeMessage>,
+    unconfirmed: Vec<RuntimeMessage>,
+    unsent: Vec<RuntimeMessage>,
+) -> RuntimeMessage {
+    runtime(
+        "trade.spike-trigger-page-closed",
+        "Tealstreet closed while a spike rule was running on {{symbol}}. Sent: {{sent}}. Not confirmed: {{unconfirmed}}. Not sent: {{unsent}}",
+        [
+            ("symbol", text(symbol)),
+            ("sent", list(sent).into()),
+            ("unconfirmed", list(unconfirmed).into()),
+            ("unsent", list(unsent).into()),
+        ],
+    )
+}
+
+/// The next page's notice of orders still out when a stopped firing's page closed.
+pub fn page_closed_unconfirmed(orders: Vec<RuntimeMessage>) -> RuntimeMessage {
+    runtime(
+        "trade.spike-trigger-page-closed-unconfirmed",
+        "Tealstreet closed before a stopped spike rule's order was confirmed: {{orders}}. Check your open orders and positions.",
+        [("orders", list(orders).into())],
     )
 }
 

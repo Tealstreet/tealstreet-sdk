@@ -216,7 +216,8 @@ export function consumerFrame(
             trigger.indexOf(row.tpTriggerType) |
             (trigger.indexOf(row.slTriggerType) << 8) |
             ((row.extra?.stopScope === 'position' ? 1 : row.extra?.stopScope === 'standalone' ? 2 : 0) << 17) |
-            (Object.hasOwn(row, 'stopLoss') && row.stopLoss === undefined ? 1 << 19 : 0),
+            (Object.hasOwn(row, 'stopLoss') && row.stopLoss === undefined ? 1 << 19 : 0) |
+            ([undefined, 'long', 'short'].indexOf(row.positionSide) << 20),
         ),
         ...rows.map((row) => ref(row.symbol)),
       ],
@@ -309,6 +310,8 @@ export function consumerFrame(
       ],
       [[data.latency ?? 0]],
     );
+  const except = data.positionsCompleteExcept;
+  if (except) table(39, [except.length, ...except.map((name) => ref(name))], []);
   if (data.fetchedLeverage) {
     const entries = Object.entries(data.fetchedLeverage);
     const rows = entries.map(([, value]) => value);

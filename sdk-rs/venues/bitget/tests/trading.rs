@@ -517,7 +517,7 @@ fn sized_stop_clamps_and_floors_while_explicit_zero_stays_full_position() {
 }
 
 #[test]
-fn plan_size_uses_correct_hedge_side_and_dust_downgrades() {
+fn plan_size_uses_correct_hedge_side_and_dust_keeps_the_typed_size() {
     let mut h = Harness::classic();
     h.engine.store_mut().set_hedged(true);
     h.engine
@@ -530,8 +530,8 @@ fn plan_size_uses_correct_hedge_side_and_dust_downgrades() {
     );
     let (_, p) = body(&mut h, "/place-tpsl-order");
     assert_eq!(p["holdSide"], "long");
-    assert_eq!(p["planType"], "pos_loss");
-    assert!(p.get("size").is_none());
+    assert_eq!(p["planType"], "loss_plan");
+    assert_eq!(p["size"], "1");
 }
 
 #[test]
@@ -770,6 +770,15 @@ fn uta_client_only_cancel_omits_native_id_and_strategy_absence_is_idempotent() {
         ids: vec!["stop".into()],
     });
     h.respond("/cancel-strategy-order",400,r#"{"code":"45001","msg":"Failed to stop the strategy because the corresponding strategy ID could not be found","data":null}"#);
+    assert!(
+        !h.done.iter().any(|(id, _)| *id == 2),
+        "held for its history"
+    );
+    h.respond(
+        "/api/v3/trade/history-strategy-orders?category=USDT-FUTURES&type=tpsl",
+        200,
+        r#"{"code":"00000","data":{"list":[{"orderId":"stop","symbol":"BTCUSDT","qty":"1","status":"cancelled"}],"cursor":"1"}}"#,
+    );
     assert!(h.done.last().unwrap().1.is_ok());
 }
 
@@ -1392,47 +1401,42 @@ fn native_amend_receipt_excludes_unused_fallback_replacement() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
+fn cancellation_missing_from_store_errors_before_any_write() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
     use safe_cex_engine::{Action, Notice};
-    for mixed in [false, true] {
-        let mut h = Harness::classic();
-        h.engine.store_mut().set_orders(vec![Order {
-            id: "123".into(),
-            parent_id: None,
-            status: OrderStatus::Open,
-            symbol: "BTCUSDT".into(),
-            kind: OrderType::Limit,
-            side: OrderSide::Buy,
-            price: 90.0,
-            amount: 1.0,
-            filled: 0.0,
-            remaining: 1.0,
-            reduce_only: false,
-            close: None,
-            client_order_id: None,
-            time_in_force: None,
-            last_update: 0.0,
-            trigger_type: None,
-            take_profit: None,
-            stop_loss: None,
-            extra: None,
-        }]);
-        h.engine.drain_actions().for_each(drop);
-        h.engine.handle(
-            2000.0,
-            Event::Command(Command::CancelOrders {
-                command: 991,
-                ids: if mixed {
-                    vec!["123".into(), "456".into()]
-                } else {
-                    vec!["456".into()]
-                },
-            }),
-        );
-        let actions = plain(h.engine.drain_actions());
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(
+    let mut h = Harness::classic();
+    h.engine.store_mut().set_orders(vec![Order {
+        id: "123".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 90.0,
+        amount: 1.0,
+        filled: 0.0,
+        remaining: 1.0,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }]);
+    h.engine.drain_actions().for_each(drop);
+    h.engine.handle(
+        2000.0,
+        Event::Command(Command::CancelOrders {
+            command: 991,
+            ids: vec!["456".into()],
+        }),
+    );
+    let actions = plain(h.engine.drain_actions());
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
             actions.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 991, error })
@@ -1440,15 +1444,14 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             )),
             "missing cancellation error: {actions:?}"
         );
-        assert_eq!(
-            h.engine.store().order("123").unwrap().status,
-            OrderStatus::Open
-        );
-    }
+    assert_eq!(
+        h.engine.store().order("123").unwrap().status,
+        OrderStatus::Open
+    );
 }
 
 #[test]
-fn acknowledged_cancel_route_survives_missing_store_preflight_but_not_an_unknown_mixed_id() {
+fn acknowledged_cancel_route_survives_missing_store_preflight_beside_an_unknown_id() {
     use safe_cex_engine::{Action, Notice};
 
     for mixed in [false, true] {
@@ -1472,23 +1475,35 @@ fn acknowledged_cancel_route_survives_missing_store_preflight_but_not_an_unknown
         let out = plain(
             safe_cex_engine::test_support::prepared_actions(&mut h.engine, 2000.0).into_iter(),
         );
+        let cancel = out
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.contains("/batch-cancel-orders") => Some(r.clone()),
+                _ => None,
+            })
+            .expect("acknowledged native identity is sufficient before a stream echo");
+        let payload: Value = serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["orderIdList"], json!([{"orderId":"ack-only"}]));
         if mixed {
-            assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
+            h.engine.handle(
+                2001.0,
+                Event::HttpResponse {
+                    request: cancel.id,
+                    response: safe_cex_engine::Response {
+                        status: 200,
+                        headers: "",
+                        body: r#"{"code":"00000","data":{"successList":[{"orderId":"ack-only"}],"failureList":[]}}"#,
+                    },
+                },
+            );
+            let out = plain(
+                safe_cex_engine::test_support::prepared_actions(&mut h.engine, 2001.0).into_iter(),
+            );
             assert!(out.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 992, error })
-                    if error.legacy_text().contains("missing") && error.legacy_text().contains("isn’t among your open orders")
+                    if error.message.contains("Order missing isn’t in your open orders list")
             )));
-        } else {
-            let cancel = out
-                .iter()
-                .find_map(|a| match a {
-                    Action::Http(r) if r.url.contains("/batch-cancel-orders") => Some(r),
-                    _ => None,
-                })
-                .expect("acknowledged native identity is sufficient before a stream echo");
-            let payload: Value = serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
-            assert_eq!(payload["orderIdList"][0]["orderId"], "ack-only");
         }
     }
 }
@@ -1521,9 +1536,109 @@ fn app_protective_payload_with_matching_trigger_price_places_like_price_only() {
             assert_eq!(sent[0][field], price.to_string(), "{kind} {uta_mode}");
             assert_eq!(sent[0], sent[1], "{kind} {uta_mode}");
         }
+    }
+}
+
+/// TEAL-1178: Classic runs a plan at `executePrice`, UTA a strategy at its leg's limit price.
+#[test]
+fn a_limit_stop_sends_its_trigger_and_its_limit_price() {
+    let order = |kind: &str, side: &str, trigger: f64, limit: f64| json!({"symbol":"BTCUSDT","side":side,"type":kind,"timeInForce":"GoodTillCancel","reduceOnly":true,"price":limit,"triggerPrice":trigger,"amount":0.5});
+    for uta_mode in [false, true] {
+        for hedged in [false, true] {
+            for (kind, side, trigger, limit) in [
+                ("stop_market", "sell", 80.0, 79.0),
+                ("stop_market", "buy", 120.0, 121.0),
+                ("take_profit_market", "sell", 120.0, 119.0),
+                ("take_profit_market", "buy", 80.0, 81.0),
+            ] {
+                let mut h = if uta_mode { uta() } else { Harness::classic() };
+                h.engine.store_mut().set_hedged(hedged);
+                let mut held = h.engine.store().positions()[0].clone();
+                (held.side, held.contracts) = (
+                    if side == "sell" {
+                        PositionSide::Long
+                    } else {
+                        PositionSide::Short
+                    },
+                    1.0,
+                );
+                h.engine.store_mut().set_positions(vec![held]);
+                place(&mut h, vec![order(kind, side, trigger, limit)]);
+                let closes = if side == "sell" { "long" } else { "short" };
+                let stop = kind == "stop_market";
+                if uta_mode {
+                    let (_, p) = body(&mut h, "/place-strategy-order");
+                    let (at, run, px) = if stop {
+                        ("stopLoss", "slOrderType", "slLimitPrice")
+                    } else {
+                        ("takeProfit", "tpOrderType", "tpLimitPrice")
+                    };
+                    assert_eq!(p[at], trigger.to_string());
+                    assert_eq!(p[run], "limit");
+                    assert_eq!(p[px], limit.to_string());
+                    assert_eq!(p["tpslMode"], "partial");
+                    assert_eq!(p["posSide"], closes);
+                    assert_eq!(p["qty"], "0.5");
+                } else {
+                    let (_, p) = body(&mut h, "/place-tpsl-order");
+                    assert_eq!(p["triggerPrice"], trigger.to_string());
+                    assert_eq!(p["executePrice"], limit.to_string());
+                    assert_eq!(
+                        p["planType"],
+                        if stop { "loss_plan" } else { "profit_plan" }
+                    );
+                    let one_way = if side == "sell" { "buy" } else { "sell" };
+                    assert_eq!(p["holdSide"], if hedged { closes } else { one_way });
+                    assert_eq!(p["size"], "0.5");
+                }
+            }
+        }
+        // Without a seen position the typed size is kept, so the limit price still goes out (TEAL-1165).
         let mut h = if uta_mode { uta() } else { Harness::classic() };
-        place(&mut h, vec![app("stop_market", 80.0, 79.0)]);
-        assert!(h.done[0].1.is_err());
+        h.engine.store_mut().set_positions(vec![]);
+        place(&mut h, vec![order("stop_market", "sell", 80.0, 79.0)]);
+        // The empty read is confirmed against the account's position mode, then read again.
+        let empty = if uta_mode {
+            r#"{"code":"00000","data":{"list":[]}}"#
+        } else {
+            r#"{"code":"00000","data":[]}"#
+        };
+        for _ in 0..8 {
+            let reads = [
+                (
+                    "/account/account?",
+                    r#"{"code":"00000","data":{"posMode":"one_way_mode","marginMode":"crossed","crossedMarginLeverage":"20"}}"#,
+                ),
+                (
+                    "/account/settings",
+                    r#"{"code":"00000","data":{"holdMode":"hedge_mode"}}"#,
+                ),
+                ("/current-position", empty),
+                ("/all-position", empty),
+            ];
+            let next = reads
+                .into_iter()
+                .find(|(path, _)| h.requests.iter().any(|r| r.url.contains(path)));
+            match next {
+                Some((path, reply)) if h.done.is_empty() => h.respond(path, 200, reply),
+                _ => break,
+            }
+        }
+        assert!(h.done.is_empty(), "{:?}", h.done);
+        if uta_mode {
+            let (_, p) = body(&mut h, "/place-strategy-order");
+            assert_eq!(p["stopLoss"], "80");
+            assert_eq!(p["slOrderType"], "limit");
+            assert_eq!(p["slLimitPrice"], "79");
+            assert_eq!(p["tpslMode"], "partial");
+            assert_eq!(p["qty"], "0.5");
+        } else {
+            let (_, p) = body(&mut h, "/place-tpsl-order");
+            assert_eq!(p["triggerPrice"], "80");
+            assert_eq!(p["executePrice"], "79");
+            assert_eq!(p["planType"], "loss_plan");
+            assert_eq!(p["size"], "0.5");
+        }
         assert!(h.requests.iter().all(|r| r.method == Method::Get));
     }
 }
@@ -1748,6 +1863,7 @@ fn a_symbol_cancel_finding_an_order_gone_succeeds() {
         200,
         r#"{"code":"25204","msg":"Order does not exist"}"#,
     );
+    h.answer_gone("ack-only", "canceled", "0");
     assert!(
         h.done.iter().any(|(id, r)| *id == 2 && r.is_ok()),
         "{:?}",
@@ -2151,4 +2267,567 @@ fn retained_whole_position_cancels_keep_their_plan_and_client_identity_before_pr
             h.done
         );
     }
+}
+
+/// How Bitget answers one stop in a [`StopRun`].
+#[derive(Clone, Copy)]
+enum StopReply {
+    Refused(&'static str),
+    Unproven,
+    ServerError,
+    Lost,
+}
+impl StopReply {
+    fn answer(&self, h: &mut Harness, request: safe_cex_engine::RequestId) {
+        match self {
+            Self::Refused(code) => h.reply(
+                request,
+                400,
+                &json!({"code":code,"msg":"Insufficient available quantity in position","data":null}).to_string(),
+            ),
+            Self::Unproven => h.reply(
+                request,
+                200,
+                r#"{"code":"40725","msg":"service return an error","data":null}"#,
+            ),
+            Self::ServerError => h.reply(request, 503, "unavailable"),
+            Self::Lost => h.event(Event::HttpFailed {
+                request,
+                error: "connection reset",
+            }),
+        }
+    }
+}
+const TOO_LARGE: StopReply = StopReply::Refused("25225");
+
+/// TEAL-1297: a batch with a stop, on Classic or a unified account, against an open position.
+struct StopRun {
+    is_uta: bool,
+    hedged: bool,
+    side: PositionSide,
+    contracts: f64,
+    stop_replies: Vec<StopReply>,
+    /// Answers to the plain orders sent after a stop.
+    rest_replies: Vec<StopReply>,
+    refuse_first_batch: bool,
+}
+struct StopResult {
+    h: Harness,
+    /// Every write in order: a stop's size, or "orders" with their sizes.
+    sent: Vec<String>,
+    stop_clients: Vec<String>,
+}
+impl StopRun {
+    fn new(is_uta: bool) -> Self {
+        Self {
+            is_uta,
+            hedged: false,
+            side: PositionSide::Long,
+            contracts: 1.0,
+            stop_replies: vec![],
+            rest_replies: vec![],
+            refuse_first_batch: false,
+        }
+    }
+    fn reads(&self) -> [(&'static str, String); 3] {
+        let mode = if self.hedged {
+            "hedge_mode"
+        } else {
+            "one_way_mode"
+        };
+        let rows = if self.contracts > 0.0 {
+            let side = if self.side == PositionSide::Long {
+                "long"
+            } else {
+                "short"
+            };
+            POSITION
+                .replace("\"holdSide\":\"long\"", &format!("\"holdSide\":\"{side}\""))
+                .replace(
+                    "\"posMode\":\"one_way_mode\"",
+                    &format!("\"posMode\":\"{mode}\""),
+                )
+        } else {
+            r#"{"code":"00000","data":[]}"#.to_owned()
+        };
+        [
+            (
+                "/account/account?",
+                json!({"code":"00000","data":{"posMode":mode,"marginMode":"crossed","crossedMarginLeverage":"20"}}).to_string(),
+            ),
+            (
+                "/account/settings",
+                json!({"code":"00000","data":{"holdMode":mode}}).to_string(),
+            ),
+            if self.is_uta {
+                (
+                    "/current-position",
+                    rows.replace("\"data\":[", "\"data\":{\"list\":[")
+                        .replace("]}", "]}}"),
+                )
+            } else {
+                ("/all-position", rows)
+            },
+        ]
+    }
+    fn send(self, orders: Vec<Value>) -> StopResult {
+        let mut h = if self.is_uta {
+            uta()
+        } else {
+            Harness::classic()
+        };
+        h.engine.store_mut().set_hedged(self.hedged);
+        if self.contracts > 0.0 {
+            h.engine.store_mut().update_positions(|p| {
+                p.contracts = self.contracts;
+                p.side = self.side;
+            });
+        } else {
+            h.engine.store_mut().set_positions(vec![]);
+        }
+        h.events.clear();
+        place(&mut h, orders);
+        let reads = self.reads();
+        let mut replies = self.stop_replies.into_iter();
+        let mut rest_replies = self.rest_replies.into_iter();
+        let mut refuse_batch = self.refuse_first_batch;
+        let (mut sent, mut stop_clients) = (vec![], vec![]);
+        for _ in 0..40 {
+            if let Some(index) = h.requests.iter().position(|r| r.method == Method::Post) {
+                let request = h.requests.remove(index);
+                let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+                let is_stop = request.url.contains("/place-strategy-order")
+                    || request.url.contains("/place-tpsl-order");
+                if is_stop {
+                    let size = &body[if self.is_uta { "qty" } else { "size" }];
+                    sent.push(size.as_str().unwrap_or("whole").to_owned());
+                    stop_clients.push(body["clientOid"].as_str().unwrap().to_owned());
+                    match replies.next() {
+                        Some(reply) => reply.answer(&mut h, request.id),
+                        None => h.reply(
+                            request.id,
+                            200,
+                            &json!({"code":"00000","data":{"orderId":format!("stop-{}", sent.len()),"clientOid":body["clientOid"]}}).to_string(),
+                        ),
+                    }
+                    continue;
+                }
+                let rows = body["orderList"].as_array().cloned();
+                let sizes: Vec<_> = rows
+                    .as_deref()
+                    .unwrap_or(std::slice::from_ref(&body))
+                    .iter()
+                    .map(|row| {
+                        let size = row["size"].as_str().or(row["qty"].as_str());
+                        size.unwrap().to_owned()
+                    })
+                    .collect();
+                sent.push(format!("orders {}", sizes.join(",")));
+                if !stop_clients.is_empty()
+                    && let Some(reply) = rest_replies.next()
+                {
+                    reply.answer(&mut h, request.id);
+                    continue;
+                }
+                if std::mem::take(&mut refuse_batch) {
+                    h.reply(
+                        request.id,
+                        200,
+                        r#"{"code":"40017","msg":"native refusal","data":null}"#,
+                    );
+                } else if rows.is_some() {
+                    let ids: Vec<_> = (0..sizes.len())
+                        .map(|index| format!("order-{}-{index}", sent.len()))
+                        .collect();
+                    let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+                    batch_success(&mut h, request.id, &ids);
+                } else {
+                    h.reply(
+                        request.id,
+                        200,
+                        &json!({"code":"00000","data":{"orderId":format!("order-{}", sent.len())}})
+                            .to_string(),
+                    );
+                }
+                continue;
+            }
+            if !h.done.is_empty() {
+                break;
+            }
+            let read = reads
+                .iter()
+                .find(|(path, _)| h.requests.iter().any(|r| r.url.contains(path)));
+            let Some((path, reply)) = read else { break };
+            h.respond(path, 200, reply);
+        }
+        StopResult {
+            h,
+            sent,
+            stop_clients,
+        }
+    }
+}
+impl StopResult {
+    fn error(&self) -> &safe_cex_engine::VenueError {
+        assert_eq!(self.h.done.len(), 1, "{:?}", self.sent);
+        &self.h.failures[0]
+    }
+    fn is_ok(&self) -> bool {
+        assert_eq!(self.h.done.len(), 1, "{:?}", self.sent);
+        self.h.done[0].1.is_ok()
+    }
+    fn warnings(&self) -> Vec<&str> {
+        self.h
+            .events
+            .iter()
+            .filter(|event| event.code == safe_cex_engine::log::code::ORDER_PARTIALLY_FILLED)
+            .map(|event| event.message.as_str())
+            .collect()
+    }
+}
+fn market_order(side: &str, amount: f64) -> Value {
+    json!({"symbol":"BTCUSDT","type":"market","side":side,"amount":amount})
+}
+fn reduce_order(amount: f64) -> Value {
+    json!({"symbol":"BTCUSDT","type":"market","side":"sell","amount":amount,"reduceOnly":true})
+}
+fn resting_target(amount: f64) -> Value {
+    json!({"symbol":"BTCUSDT","type":"limit","side":"sell","amount":amount,"price":110,"reduceOnly":true})
+}
+fn stop_of(amount: f64) -> Value {
+    json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":amount,"price":80})
+}
+fn target_of(amount: f64) -> Value {
+    json!({"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":amount,"price":120})
+}
+const COVERS_ONE: &str = "Your BTCUSDT stop loss covers 1 BTC. The other 0.4 BTC has no stop loss. Check your position and add one if you need it.";
+
+#[test]
+fn a_stop_covers_the_position_and_the_orders_sent_with_it() {
+    let plain = StopRun::new;
+    let hedge = |is_uta| StopRun {
+        hedged: true,
+        ..StopRun::new(is_uta)
+    };
+    let short = |is_uta| StopRun {
+        side: PositionSide::Short,
+        ..StopRun::new(is_uta)
+    };
+    let flat = |is_uta| StopRun {
+        contracts: 0.0,
+        ..StopRun::new(is_uta)
+    };
+    type Start<'a> = &'a dyn Fn(bool) -> StopRun;
+    let cases: [(&str, Start<'_>, Vec<Value>, &str); 10] = [
+        (
+            "position plus entry",
+            &plain,
+            vec![market_order("buy", 0.4), stop_of(1.4)],
+            "1.4",
+        ),
+        (
+            "never above the sum",
+            &plain,
+            vec![market_order("buy", 0.4), stop_of(5.0)],
+            "1.4",
+        ),
+        (
+            "smaller as asked",
+            &plain,
+            vec![market_order("buy", 0.4), stop_of(0.3)],
+            "0.3",
+        ),
+        (
+            "every entry",
+            &plain,
+            vec![
+                market_order("buy", 0.4),
+                market_order("buy", 0.2),
+                stop_of(5.0),
+            ],
+            "1.6",
+        ),
+        (
+            "entry from flat",
+            &flat,
+            vec![market_order("buy", 0.4), stop_of(0.4)],
+            "0.4",
+        ),
+        ("on its own", &plain, vec![stop_of(1.4)], "1"),
+        (
+            "reduce-only market order",
+            &plain,
+            vec![reduce_order(0.4), stop_of(1.0)],
+            "0.6",
+        ),
+        (
+            "one-way plain sell",
+            &plain,
+            vec![market_order("sell", 0.4), stop_of(1.0)],
+            "0.6",
+        ),
+        (
+            "one-way flip",
+            &short,
+            vec![market_order("buy", 1.4), stop_of(1.4)],
+            "0.4",
+        ),
+        (
+            "hedge sell opens the other side",
+            &hedge,
+            vec![market_order("sell", 0.4), stop_of(1.0)],
+            "1",
+        ),
+    ];
+    for is_uta in [false, true] {
+        for (name, start, orders, expected) in &cases {
+            let run = start(is_uta).send(orders.clone());
+            assert_eq!(run.sent.last().unwrap(), expected, "{name}, uta={is_uta}");
+            assert_eq!(run.stop_clients.len(), 1, "{name}, uta={is_uta}");
+            assert!(run.is_ok(), "{name}, uta={is_uta}: {:?}", run.h.done);
+            assert!(run.warnings().is_empty(), "{name}, uta={is_uta}");
+        }
+    }
+}
+
+#[test]
+fn a_full_stop_goes_out_before_the_targets_that_rest() {
+    for is_uta in [false, true] {
+        for last in [0.33, 0.34] {
+            let mut orders: Vec<_> = [0.33, 0.33, last].map(resting_target).into();
+            orders.push(stop_of(1.0));
+            let run = StopRun::new(is_uta).send(orders);
+            let targets = if is_uta {
+                vec![
+                    "orders 0.33".to_owned(),
+                    "orders 0.33".into(),
+                    format!("orders {last}"),
+                ]
+            } else {
+                vec![format!("orders 0.33,0.33,{last}")]
+            };
+            assert_eq!(run.sent[0], "1", "uta={is_uta}, last={last}");
+            assert_eq!(run.sent[1..], targets, "uta={is_uta}, last={last}");
+            assert!(run.is_ok(), "uta={is_uta}, last={last}");
+            assert!(run.warnings().is_empty(), "uta={is_uta}, last={last}");
+        }
+    }
+}
+
+/// Whatever Bitget answers to the stop, everything behind it is sent once and the stop never again.
+#[test]
+fn a_failed_stop_does_not_hold_back_the_legs_behind_it() {
+    use safe_cex_engine::Outcome;
+    for is_uta in [false, true] {
+        for (name, reply, result, outcome) in [
+            ("refused", TOO_LARGE, "not placed", None),
+            (
+                "unproven",
+                StopReply::Unproven,
+                "sent but not confirmed",
+                Some(Outcome::Unknown),
+            ),
+            (
+                "server error",
+                StopReply::ServerError,
+                "sent but not confirmed",
+                Some(Outcome::Unknown),
+            ),
+            (
+                "lost",
+                StopReply::Lost,
+                "sent but not confirmed",
+                Some(Outcome::Unknown),
+            ),
+        ] {
+            let run = StopRun {
+                stop_replies: vec![reply],
+                ..StopRun::new(is_uta)
+            }
+            .send(vec![
+                resting_target(0.2),
+                resting_target(0.3),
+                stop_of(1.0),
+                target_of(1.0),
+            ]);
+            let name = format!("{name}, uta={is_uta}");
+            let targets: &[&str] = if is_uta {
+                &["orders 0.2", "orders 0.3"]
+            } else {
+                &["orders 0.2,0.3"]
+            };
+            assert_eq!(run.sent[..2], ["1", "1"], "{name}");
+            assert_eq!(run.sent[2..], *targets, "{name}");
+            let error = run.error();
+            assert_eq!(error.outcome, outcome, "{name}: {error:?}");
+            let expected = format!("BTCUSDT stop loss at 80 {result}: ");
+            assert!(error.message.starts_with(&expected), "{name}: {error:?}");
+            assert!(!error.message.contains("not sent"), "{name}: {error:?}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_stop_and_a_refused_target_are_both_reported_in_order() {
+    for is_uta in [false, true] {
+        let run = StopRun {
+            stop_replies: vec![TOO_LARGE],
+            rest_replies: vec![StopReply::Refused("43012")],
+            ..StopRun::new(is_uta)
+        }
+        .send(vec![resting_target(0.4), stop_of(1.0)]);
+        assert_eq!(run.sent, ["1", "orders 0.4"], "uta={is_uta}");
+        let error = run.error();
+        let stop = error.message.find("BTCUSDT stop loss at 80 not placed: ");
+        let target = (error.message).find("BTCUSDT sell limit order at 110 not placed: ");
+        assert_eq!(stop, Some(0), "uta={is_uta}: {error:?}");
+        assert!(target.is_some(), "uta={is_uta}: {error:?}");
+    }
+}
+
+/// A refused entry still ends a unified batch; the stop behind it is named.
+#[test]
+fn a_stop_that_is_never_sent_is_named() {
+    let mut h = uta();
+    place(&mut h, vec![market_order("buy", 0.4), stop_of(1.4)]);
+    let entry = h.take("/place-order");
+    h.reply(
+        entry.id,
+        400,
+        r#"{"code":"43012","msg":"Insufficient balance","data":null}"#,
+    );
+    let error = &h.failures[0];
+    assert!(
+        error.message.contains("not sent: BTCUSDT stop loss at 80"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_take_profit_follows_the_same_rules() {
+    for is_uta in [false, true] {
+        let run = StopRun {
+            stop_replies: vec![TOO_LARGE],
+            ..StopRun::new(is_uta)
+        }
+        .send(vec![market_order("buy", 0.4), target_of(1.4)]);
+        assert_eq!(run.sent, ["orders 0.4", "1.4", "1"], "uta={is_uta}");
+        assert!(run.is_ok(), "uta={is_uta}: {:?}", run.h.done);
+        assert_eq!(
+            run.warnings(),
+            [COVERS_ONE.replace("stop loss", "take profit")]
+        );
+
+        let run = StopRun {
+            stop_replies: vec![TOO_LARGE],
+            ..StopRun::new(is_uta)
+        }
+        .send(vec![target_of(1.0), resting_target(0.4)]);
+        assert_eq!(run.sent, ["1", "orders 0.4"], "uta={is_uta}");
+        let error = run.error();
+        assert!(
+            (error.message).starts_with("BTCUSDT take profit at 120 not placed: "),
+            "uta={is_uta}: {error:?}"
+        );
+    }
+}
+
+/// With under one lot of position there is no smaller size to send.
+#[test]
+fn a_position_under_one_lot_earns_no_smaller_stop() {
+    for is_uta in [false, true] {
+        let run = StopRun {
+            contracts: 0.00001,
+            stop_replies: vec![TOO_LARGE],
+            ..StopRun::new(is_uta)
+        }
+        .send(vec![market_order("buy", 0.4), stop_of(0.4)]);
+        assert_eq!(run.sent, ["orders 0.4", "0.4"], "uta={is_uta}");
+        assert!(!run.is_ok(), "uta={is_uta}");
+    }
+}
+
+/// 43012 is a balance refusal: any definite refusal earns the smaller send.
+#[test]
+fn a_refused_larger_stop_is_sent_once_as_a_new_order_at_the_position_size() {
+    for is_uta in [false, true] {
+        for code in ["25225", "43012"] {
+            let run = StopRun {
+                stop_replies: vec![StopReply::Refused(code)],
+                ..StopRun::new(is_uta)
+            }
+            .send(vec![market_order("buy", 0.4), stop_of(1.4)]);
+            assert_eq!(run.sent, ["orders 0.4", "1.4", "1"], "{code}, uta={is_uta}");
+            assert!(run.is_ok(), "{code}, uta={is_uta}: {:?}", run.h.done);
+            assert_eq!(run.warnings(), [COVERS_ONE], "{code}, uta={is_uta}");
+
+            // The first is recorded as refused; the second is told under its own new ID.
+            assert_ne!(run.stop_clients[0], run.stop_clients[1]);
+            let refused = run
+                .h
+                .events
+                .iter()
+                .filter(|event| event.code == "bitget.close.diagnostic")
+                .count();
+            assert_eq!(refused, 1, "{code}, uta={is_uta}");
+            let told: Vec<_> = run
+                .h
+                .progress
+                .iter()
+                .flat_map(|(_, receipts)| receipts)
+                .map(|receipt| receipt.identity.clone())
+                .collect();
+            assert!(run.stop_clients.iter().all(|id| told.contains(id)));
+        }
+    }
+}
+
+#[test]
+fn a_smaller_stop_that_does_not_land_says_nothing_covers_the_position() {
+    let not_placed = "Your BTCUSDT stop loss was not placed, so 1.4 BTC has no stop loss. Check your position and add one.";
+    let unsure = "We couldn’t confirm your BTCUSDT stop loss, so 1.4 BTC may have no stop loss. Check your open orders and position.";
+    for is_uta in [false, true] {
+        for (name, reply, message) in [
+            ("refused", TOO_LARGE, not_placed),
+            ("unproven", StopReply::Unproven, unsure),
+            ("lost", StopReply::Lost, unsure),
+        ] {
+            let run = StopRun {
+                stop_replies: vec![TOO_LARGE, reply],
+                ..StopRun::new(is_uta)
+            }
+            .send(vec![market_order("buy", 0.4), stop_of(1.4)]);
+            assert_eq!(run.sent, ["orders 0.4", "1.4", "1"], "{name}, uta={is_uta}");
+            assert!(!run.is_ok(), "{name}, uta={is_uta}");
+            assert_eq!(run.warnings(), [message], "{name}, uta={is_uta}");
+        }
+    }
+}
+
+#[test]
+fn an_unknown_answer_to_a_larger_stop_sends_nothing_again() {
+    for is_uta in [false, true] {
+        for reply in [StopReply::Unproven, StopReply::Lost] {
+            let run = StopRun {
+                stop_replies: vec![reply],
+                ..StopRun::new(is_uta)
+            }
+            .send(vec![market_order("buy", 0.4), stop_of(1.4)]);
+            assert_eq!(run.sent, ["orders 0.4", "1.4"], "uta={is_uta}");
+            assert!(!run.is_ok(), "uta={is_uta}");
+        }
+    }
+}
+
+/// A bare Classic refusal lets the batch go on, so the stop must not count that entry.
+#[test]
+fn a_refused_entry_is_left_out_of_the_stop_and_the_warning() {
+    let run = StopRun {
+        refuse_first_batch: true,
+        ..StopRun::new(false)
+    }
+    .send(vec![market_order("buy", 0.4), stop_of(1.4)]);
+    assert_eq!(run.sent, ["orders 0.4", "1"]);
+    assert!(!run.is_ok(), "the entry's refusal is still reported");
+    assert!(run.warnings().is_empty());
 }

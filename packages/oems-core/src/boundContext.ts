@@ -116,6 +116,7 @@ const boundOrder = (order: OemsOrderRef): OemsOrderRef => ({
   nativeRemaining: nullableNum(order.nativeRemaining),
   price: num(order.price),
   reduceOnly: order.reduceOnly === true,
+  ...(order.closesPosition === true ? { closesPosition: true } : {}),
   ...optionFlag(order),
 });
 
