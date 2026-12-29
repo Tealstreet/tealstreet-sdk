@@ -267,6 +267,11 @@ impl Links {
             .find(|(known, _)| known == id)
             .and_then(|(_, client)| client.as_deref())
     }
+    /// Whether separate TP/SL orders this client placed may belong to entry `id`. A bracket
+    /// any tab dropped while open can no longer be named, so it may be this one.
+    pub(super) fn may_have_legs(&self, id: &str) -> bool {
+        self.unknown(id) || entry_link(self.get(id)).is_some() || self.dropped_open() > 0
+    }
     /// The stem `order` was placed with, by its own client ID or its native ID here.
     pub(super) fn stem(&self, order: &Order) -> Option<String> {
         [order.client_order_id.as_deref(), self.get(&order.id)]

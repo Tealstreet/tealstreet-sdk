@@ -1551,3 +1551,126 @@ fn caller_namespace_survives_attached_children_and_protective_placement() {
     assert_eq!(row["conditionOrder"], true);
     assert_eq!(row["open"], "CLOSE");
 }
+
+/// TEAL-1219: a long scaled order goes out one order at a time, inside the documented limit.
+#[test]
+fn a_long_scaled_order_stays_inside_the_order_limit() {
+    for legs in [100, 340] {
+        let mut h = Harness::new();
+        let orders = (0..legs).map(|_| serde_json::from_str(
+                r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}"#,
+            )
+            .unwrap()).collect();
+        let now = h.now;
+        let ladder = safe_cex_engine::test_support::ladder(&mut h.e, now, orders, |r, n| {
+            (r.method == Method::Post && r.url.contains("/fapi/v2/order"))
+                .then(|| format!(r#"{{"code":"0","data":{{"orderId":{}}}}}"#, n + 1))
+        });
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(
+            ladder.most_in(10_000.) <= 200,
+            "{}",
+            ladder.most_in(10_000.)
+        );
+    }
+}
+
+use safe_cex_engine::test_support::LADDER;
+fn long_ladder(
+    legs: usize,
+    commands: Vec<(usize, Command)>,
+    between: bool,
+) -> safe_cex_engine::test_support::Interrupted {
+    let mut h = Harness::new();
+    h.order(0.0);
+    let order: PlaceOrderOpts = serde_json::from_str(
+        r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}"#,
+    )
+    .unwrap();
+    let orders = vec![order; legs];
+    let now = h.now;
+    safe_cex_engine::test_support::interrupted(&mut h.e, now, orders, commands, between, |r, n| {
+        let id = if r.url.contains("/fapi/v2/cancel") {
+            body(r)["orderId"].to_string().replace('"', "")
+        } else {
+            (n + 1).to_string()
+        };
+        (r.method == Method::Post && r.url.contains("/fapi/v2/"))
+            .then(|| format!(r#"{{"code":"0","data":{{"orderId":{id}}}}}"#))
+    })
+}
+
+/// TEAL-1219: a cancel that covers a long scaled order ends it, and does not wait for it.
+#[test]
+fn a_cancel_ends_a_long_scaled_order_at_once() {
+    for between in [false, true] {
+        for (cancel, cancelled) in [
+            (
+                Command::CancelOrders {
+                    command: 2,
+                    ids: vec!["3".into()],
+                },
+                1,
+            ),
+            (
+                Command::CancelSymbolOrders {
+                    command: 2,
+                    symbol: "E-BTC-USDT".into(),
+                },
+                // The leg in flight when it came, and the order that already rested, too.
+                51,
+            ),
+        ] {
+            let run = long_ladder(200, vec![(50, cancel)], between);
+            assert_eq!(run.count("/fapi/v2/order"), 50, "{:?}", run.ended);
+            assert_eq!(run.count("/fapi/v2/cancel"), cancelled);
+            run.follows_at_once(50, "/fapi/v2/cancel");
+            let (placed, words) = run.stopped(LADDER);
+            assert_eq!(placed, 50);
+            assert!(
+                words.contains("weren’t sent because you cancelled the orders"),
+                "{words}"
+            );
+            let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
+            assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
+            run.succeeded(2);
+        }
+    }
+}
+
+/// TEAL-1219: closing positions never waits behind a long scaled order, which goes on after it.
+#[test]
+fn a_close_goes_ahead_of_a_long_scaled_order() {
+    for between in [false, true] {
+        let close = Command::PlaceOrders {
+            command: 2,
+            orders: vec![
+                serde_json::from_str::<PlaceOrderOpts>(
+                    r#"{"symbol":"E-BTC-USDT","type":"market","side":"sell","amount":0.001}"#,
+                )
+                .unwrap();
+                2
+            ],
+        };
+        let run = long_ladder(200, vec![(50, close)], between);
+        run.close_goes_first(50, "MARKET");
+        run.succeeded(2);
+        run.succeeded(LADDER);
+    }
+}
+
+#[test]
+fn an_unrelated_cancel_does_not_wait_for_a_long_scaled_order() {
+    for between in [false, true] {
+        let cancel = Command::CancelOrders {
+            command: 2,
+            ids: vec!["2334151155877155281".into()],
+        };
+        let run = long_ladder(200, vec![(50, cancel)], between);
+        run.follows_at_once(50, "/fapi/v2/cancel");
+        run.succeeded(2);
+        assert_eq!(run.count("/fapi/v2/order"), 200);
+        assert!(run.result(LADDER).is_ok());
+    }
+}

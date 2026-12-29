@@ -662,7 +662,9 @@ steps:
 - The put-back keeps the old order's `algoClOrdId`. OKX refuses it only while the first order
   is live (`51068`) and takes it again right after the cancel (checked live on Spot,
   2026-12-29, for a stop and a take profit). If OKX still answers `51068`, the put-back goes
-  out once more under a fresh ID and the orders are read again.
+  out once more under a fresh ID and the orders are read again. A bracket's stop stays tied to
+  its entry through that, however often it is put back. Under a fresh ID only this client's
+  memory holds the tie: a restart, or a put-back whose reply never came, loses it.
 - An unconfirmed pair or restore sends nothing more and says which of the two is in doubt.
 - A pair or put-back that never left is not called refused. A plan the engine has ended
   refuses the put-back as well as the pair; the trader is then told there is no protection.
