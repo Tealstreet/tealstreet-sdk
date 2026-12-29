@@ -263,6 +263,11 @@ own row says (TEAL-1262, `src/gone_order.rs`): `GET /trade/order`, or `/trade/or
 algo. `canceled` succeeds, `filled` is `ORDER_GONE`, and an `effective` algo stays Unknown, since it
 does not say what its order filled. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
 
+An entry answered `51400` whose own stop-loss or take-profit the same cancel names is read before
+any of those (TEAL-1361): it may have filled, and then they protect a position. They are cancelled
+only when its row reads cancelled with a fill of exactly zero. Anything else, no answer included,
+keeps them, each reported as not sent, and the entry gets the result its row proves.
+
 `51400` stays quiet behind any genuine sibling failure, its row Unknown. On the protective cancel/replace path, which still
 stops on a nonzero envelope, an already-absent row supplies the native code/reason
 instead of an empty `OKX 1:`. Complete identity-validated cancellation batches

@@ -85,6 +85,17 @@ fn drive(
     answer: impl Fn(&str) -> (&'static str, &'static str),
     whole: impl Fn(usize) -> Option<&'static str>,
 ) -> Run {
+    drive_with(e, cancel, answer, whole, |_| Some(("canceled", "0")))
+}
+
+/// `read` gives an entry's state and filled size, or no readable row.
+fn drive_with(
+    e: &mut Engine<Okx>,
+    cancel: Command,
+    answer: impl Fn(&str) -> (&'static str, &'static str),
+    whole: impl Fn(usize) -> Option<&'static str>,
+    read: impl Fn(&str) -> Option<(&'static str, &'static str)>,
+) -> Run {
     e.handle(8., Event::Command(cancel));
     let mut run = Run {
         sent: Vec::new(),
@@ -121,9 +132,11 @@ fn drive(
                             "2" => format!("{OTHER_LINK}B"),
                             _ => String::new(),
                         };
-                        let state = envelope(&format!(
-                            r#"{{"instId":"BTC-USDT-SWAP","ordId":"{id}","clOrdId":"{client}","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}}"#
-                        ));
+                        let state = read(id).map_or_else(
+                            || r#"{"code":"51603","msg":"Order does not exist","data":[]}"#.into(),
+                            |(state, filled)| envelope(&format!(
+                            r#"{{"instId":"BTC-USDT-SWAP","ordId":"{id}","clOrdId":"{client}","state":"{state}","accFillSz":"{filled}","sz":"1","side":"buy","ordType":"limit"}}"#
+                        )));
                         reply(e, &action, &state, 9. + f64::from(step));
                     }
                 }
@@ -377,6 +390,138 @@ fn a_refused_entry_in_any_batch_keeps_its_own_stop() {
             })
             .collect();
         assert_eq!(statuses(failure(&run)), expected, "{refused:?} refused");
+    }
+}
+
+/// OKX's recorded answer to a cancel of an order that is no longer open, however it ended.
+const GONE: (&str, &str) = (
+    "51400",
+    "Order cancellation failed as the order has been filled, canceled or does not exist.",
+);
+
+/// TEAL-1361: an entry that filled just before its cancel leaves a position, and its stop with
+/// it. Only a read that shows the entry cancelled with nothing filled lets the stop go.
+#[test]
+fn an_entry_already_gone_keeps_its_stop_unless_it_ended_unfilled() {
+    let book = [
+        row("1", OrderType::Limit, &format!("{LINK}B")),
+        row("2", OrderType::Limit, &format!("{OTHER_LINK}B")),
+        row("11_sl", OrderType::StopLoss, &format!("{LINK}s")),
+        row("12_tp", OrderType::TakeProfit, &format!("{LINK}t")),
+        row("21_sl", OrderType::StopLoss, &format!("{OTHER_LINK}s")),
+        row("22_tp", OrderType::TakeProfit, &format!("{OTHER_LINK}t")),
+    ];
+    let ids: Vec<&str> = book.iter().map(|order| order.id.as_str()).collect();
+    for (read, kept) in [
+        (Some(("canceled", "0")), false),
+        (Some(("mmp_canceled", "0")), false),
+        (Some(("filled", "1")), true),
+        (Some(("canceled", "0.4")), true),
+        (Some(("canceled", "")), true),
+        (Some(("live", "0")), true),
+        (Some(("partially_filled", "0.4")), true),
+        (None, true),
+    ] {
+        let mut e = trading_engine();
+        e.store_mut().set_orders(book.to_vec());
+        let cancel = Command::CancelOrders {
+            command: OWNER,
+            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        };
+        let answer = |id: &str| if id == "1" { GONE } else { ACCEPTED };
+        let own = |id: &str| {
+            if id == "1" {
+                read
+            } else {
+                Some(("canceled", "0"))
+            }
+        };
+        let run = drive_with(&mut e, cancel, answer, |_| None, own);
+        let legs: &[&str] = if kept {
+            &["21", "22"]
+        } else {
+            &["11", "12", "21", "22"]
+        };
+        assert_eq!(run.sent[0], ["1", "2"], "{read:?}");
+        assert_eq!(run.sent[1..].concat(), legs, "{read:?}");
+        if kept {
+            let error = failure(&run);
+            let rows = statuses(error);
+            assert_eq!(
+                rows[1..],
+                ["applied", "notSent", "notSent", "applied", "applied"],
+                "{read:?}"
+            );
+            let (own, words) = match read {
+                Some(("filled", _)) => ("notSent", "had already filled before the cancel"),
+                Some(("canceled", _)) => ("applied", ""),
+                _ => ("unknown", "whether it filled is not confirmed yet"),
+            };
+            assert_eq!(rows[0], own, "{read:?}");
+            assert!(error.message.contains(words), "{}", error.message);
+            assert!(error.message.contains("it was kept"), "{}", error.message);
+        } else {
+            assert!(matches!(run.end, Some(Ok(_))), "{read:?} {:?}", run.end);
+        }
+    }
+}
+
+/// No answer to that read proves nothing either: the stop stays, and its cancel is never sent.
+#[test]
+fn an_entry_already_gone_keeps_its_stop_when_its_read_gets_no_answer() {
+    for status in [None, Some(503)] {
+        let mut e = trading_engine();
+        e.store_mut().set_orders(vec![
+            row("1", OrderType::Limit, &format!("{LINK}B")),
+            row("11_sl", OrderType::StopLoss, &format!("{LINK}s")),
+        ]);
+        let cancel = Command::CancelOrders {
+            command: OWNER,
+            ids: vec!["1".into(), "11_sl".into()],
+        };
+        e.handle(8., Event::Command(cancel));
+        let mut out = prepared(&mut e, 8.);
+        let mut ends = Vec::new();
+        for step in 0..20 {
+            let now = 9. + 1_000. * f64::from(step);
+            for action in std::mem::take(&mut out) {
+                match &action {
+                    Action::Http(r) if r.method == Method::Get => e.handle(
+                        now,
+                        match status {
+                            Some(status) => Event::HttpResponse {
+                                request: r.id,
+                                response: safe_cex_engine::Response {
+                                    status,
+                                    headers: "",
+                                    body: "",
+                                },
+                            },
+                            None => Event::HttpFailed {
+                                request: r.id,
+                                error: "socket closed",
+                            },
+                        },
+                    ),
+                    Action::Http(r) => {
+                        assert!(r.url.ends_with("cancel-batch-orders"), "{}", r.url);
+                        let gone = format!(
+                            r#"{{"code":"1","msg":"","data":[{{"ordId":"1","sCode":"{}","sMsg":"{}"}}]}}"#,
+                            GONE.0, GONE.1
+                        );
+                        reply(&mut e, &action, &gone, now);
+                    }
+                    Action::Notice(Notice::CommandFailed { command, error }) => {
+                        assert_eq!(*command, OWNER);
+                        ends.push(statuses(error));
+                    }
+                    Action::Notice(Notice::CommandDone { .. }) => panic!("not a success"),
+                    _ => {}
+                }
+            }
+            out = prepared(&mut e, now);
+        }
+        assert_eq!(ends, [["unknown", "notSent"]], "{status:?}");
     }
 }
 

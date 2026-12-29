@@ -87,7 +87,7 @@ impl Okx {
 }
 
 /// `None` while the row is live, absent (`51603`) or not this order's.
-fn order_end(body: &str, native: &str) -> Option<OrderEnd> {
+pub(crate) fn order_end(body: &str, native: &str) -> Option<OrderEnd> {
     let envelope: wire::Envelope<'_> = serde_json::from_str(body).ok()?;
     if envelope.code != "0" {
         return None;
