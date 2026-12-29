@@ -439,6 +439,8 @@ pub struct AccountHandle {
     reports_unreadable_orders: bool,
     /// `Venue::fences_command_writes`: only then does `command_with_authority` take an authority.
     fences_command_writes: bool,
+    /// `Venue::added_fee_rate`.
+    added_fee_rate: f64,
     events: crate::Events,
     sockets: Arc<std::sync::Mutex<crate::SocketHealth>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
@@ -499,6 +501,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
     }
     let capabilities = crate::app_record::app_capabilities(host.engine.capabilities());
     let reports_unreadable_orders = host.engine.reports_unreadable_orders();
+    let added_fee_rate = host.engine.added_fee_rate();
     let events = host.event_sender();
     let sockets = host.socket_health.cell();
     let (commands, inbox) = mpsc::channel(256);
@@ -526,6 +529,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         capabilities,
         reports_unreadable_orders,
         fences_command_writes: V::fences_command_writes(),
+        added_fee_rate,
         events,
         sockets,
         store_inputs,
@@ -645,6 +649,9 @@ impl AccountHandle {
     ) {
         self.store_inputs.lock().unwrap().algos(chasers, twaps);
     }
+    pub fn store_grids(&self, grids: Vec<serde_json::Value>) {
+        self.store_inputs.lock().unwrap().grids(grids);
+    }
     /// Publish pending native UI changes before retiring this account actor.
     pub async fn flush_store_frames(&self) {
         let (reply, done) = oneshot::channel();
@@ -664,6 +671,11 @@ impl AccountHandle {
     /// Whether this venue fences every command write, so a send authority is taken, not refused.
     pub fn fences_command_writes(&self) -> bool {
         self.fences_command_writes
+    }
+
+    /// The fee our orders add to the market's maker and taker rates, as a fraction of notional.
+    pub fn added_fee_rate(&self) -> f64 {
+        self.added_fee_rate
     }
 
     /// Per-channel socket state the host has observed, for `store.socketHealth`.

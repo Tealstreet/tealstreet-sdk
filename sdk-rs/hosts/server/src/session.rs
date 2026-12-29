@@ -2126,7 +2126,7 @@ impl Session {
         Ok(())
     }
 
-    async fn join(
+    pub(crate) async fn join(
         &mut self,
         account: Arc<Account>,
         out: Out,
@@ -2699,13 +2699,15 @@ impl Session {
                             | "twap:start"
                             | "twap:amend"
                             | "twap:resume"
-                    ) || op == "twap:state"
-                        && msg.data.as_array().is_some_and(|rows| {
-                            rows.iter().any(|row| {
-                                serde_json::from_value::<PersistedTwap>(row.clone())
-                                    .is_ok_and(|entry| entry.state.status == TwapStatus::Running)
-                            })
-                        })) =>
+                    ) || op.starts_with("grid:") && op != "grid:stop"
+                        || op == "twap:state"
+                            && msg.data.as_array().is_some_and(|rows| {
+                                rows.iter().any(|row| {
+                                    serde_json::from_value::<PersistedTwap>(row.clone()).is_ok_and(
+                                        |entry| entry.state.status == TwapStatus::Running,
+                                    )
+                                })
+                            })) =>
             {
                 let message = format!(
                     "DelegatedActionUnavailable: DELEGATED {op} is unavailable; only place and reduce-only close are enabled"
@@ -2722,6 +2724,9 @@ impl Session {
                 } else {
                     self.send(envelope::error(Some(&name), &message));
                 }
+            }
+            (op, _, _) if let Some(closed) = crate::algos::grids_closed(op) => {
+                self.send(envelope::error(Some(&name), closed));
             }
             (op, _, _) if crate::algos::OPS.contains(&op) => {
                 let account = &self.joined[&name].account;

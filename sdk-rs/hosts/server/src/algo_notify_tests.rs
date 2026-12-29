@@ -343,6 +343,76 @@ fn a_box_stop_reports_each_running_chase_and_twap_as_a_server_restart() {
     assert!(sent(&cosigned_notifier).is_empty());
 }
 
+fn grid(id: &str, side: GridSide, paused: bool) -> GridJob {
+    GridJob {
+        id: id.into(),
+        symbol: "BTC".into(),
+        side,
+        paused,
+        settling: false,
+    }
+}
+
+fn grid_state(id: &str, status: &str, reason: &str) -> String {
+    json!({"grids": [{"id": id, "symbol": "BTC", "side": "short", "status": status, "reason": reason}]})
+        .to_string()
+}
+
+#[test]
+fn a_grid_reports_every_pause_and_end_the_user_did_not_ask_for() {
+    let (tap, notifier) = tap(true, false);
+    // Restored paused, resumed and paused by the user: all of it known to them.
+    tap.observe("grid:stateUpdate", &grid_state("g", "paused", "ownerMoved"));
+    tap.observe("grid:stateUpdate", &grid_state("g", "running", ""));
+    tap.observe("grid:stateUpdate", &grid_state("g", "paused", "user"));
+    tap.observe("grid:stateUpdate", &grid_state("g", "running", ""));
+    assert!(sent(&notifier).is_empty());
+    tap.observe(
+        "grid:stateUpdate",
+        &grid_state("g", "paused", "positionMismatch"),
+    );
+    tap.observe(
+        "grid:stateUpdate",
+        &grid_state("g", "paused", "positionMismatch"),
+    );
+    assert_eq!(sent(&notifier).len(), 1, "one per pause");
+    let end = |reason: &str| {
+        json!({"id": "g", "symbol": "BTC", "side": "short", "reason": reason}).to_string()
+    };
+    tap.observe("grid:complete", &end("user"));
+    tap.observe("grid:complete", &end("duration"));
+    let queued = sent(&notifier);
+    assert_eq!(queued.len(), 2);
+    let shown = |n: usize| (&queued[n]["t0"]["algo"], &queued[n]["t0"]["side"]);
+    assert_eq!(shown(0), (&json!("grid"), &json!("sell")));
+    assert_ne!(queued[0]["t0"]["cause"], queued[1]["t0"]["cause"]);
+}
+
+#[test]
+fn an_account_stop_reports_only_the_grids_still_trading() {
+    let grids = [
+        grid("g", GridSide::Long, false),
+        grid("p", GridSide::Short, true),
+    ];
+    let (tap, notifier) = tap(true, false);
+    tap.end();
+    tap.grids_stopped(&grids, Some(StopReason::NoClient48h));
+    tap.grids_stopped(&grids, None);
+    let queued = sent(&notifier);
+    assert_eq!(queued.len(), 2, "{queued:?}");
+    assert_eq!(queued[0]["t0"]["side"], "buy");
+    let jobs = grid_jobs(&grids);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(
+        (jobs[0].job_id.as_str(), jobs[0].side),
+        ("g", Some(Side::Buy))
+    );
+
+    let (cosigned, notifier) = self::tap(false, false);
+    cosigned.grids_stopped(&grids, Some(StopReason::ServerRestart));
+    assert!(sent(&notifier).is_empty());
+}
+
 /// A tap whose account names its resident's epochs in `outbox`.
 fn tap_with_epochs(delegated: bool) -> (Rc<Tap>, Arc<Outbox>) {
     let (tap, outbox) = tap(delegated, false);

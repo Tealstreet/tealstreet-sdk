@@ -5,6 +5,8 @@
 //! `DELEGATED_RETENTION.md`.
 use crate::event_link::Outbox;
 use crate::host_notify::{Draft, Scope, plain_symbol};
+use safe_cex_algo_grid::factory::GridJob;
+use safe_cex_algo_grid::{GridSide, StopReason};
 use safe_cex_algos::{AccountPort, AlgoStore, Change, CommandFuture};
 use safe_cex_engine::engine::{Command, CommandId, Fill};
 use safe_cex_engine::error::Outcome;
@@ -221,6 +223,8 @@ pub(crate) struct Tap {
     fills: RefCell<HashMap<(String, String), PendingFill>>,
     pub(crate) wake: tokio::sync::Notify,
     twaps: RefCell<HashMap<String, TwapSeen>>,
+    /// Each grid by id, and whether it was last seen paused.
+    grids: RefCell<HashMap<String, bool>>,
     /// TWAPs a client stop was dispatched for; removed when it is refused.
     client_stopped: RefCell<HashSet<String>>,
     rejected: RefCell<HashMap<(&'static str, String, bool), Instant>>,
@@ -307,6 +311,37 @@ pub(crate) fn epoch_jobs(
     chases.chain(twaps).collect()
 }
 
+/// The grids an `epoch` frame lists: each one trading, under the side it opens with.
+pub(crate) fn grid_jobs(grids: &[GridJob]) -> Vec<EpochJob> {
+    let running = grids.iter().filter(|grid| !grid.paused);
+    running
+        .map(|grid| EpochJob {
+            job_id: grid.id.clone(),
+            venue: String::new(),
+            symbol: plain_symbol(&grid.symbol),
+            side: Some(grid_side(grid.side)),
+            algo: AlgoType::Grid,
+        })
+        .collect()
+}
+
+fn grid_side(side: GridSide) -> Side {
+    match side {
+        GridSide::Long => Side::Buy,
+        GridSide::Short => Side::Sell,
+    }
+}
+
+/// A grid's pause or end by `reason`; `None` for what the user asked for.
+fn grid_end(reason: &str) -> Option<End> {
+    match reason {
+        "user" => None,
+        "duration" => Some(End::Finished),
+        "serverRestart" | "ownerMoved" => Some(End::ServerStopped),
+        _ => Some(End::Errored),
+    }
+}
+
 fn side_of(value: &Value) -> Option<Side> {
     match value.as_str()? {
         "buy" => Some(Side::Buy),
@@ -363,6 +398,7 @@ impl Tap {
             fills: RefCell::default(),
             wake: tokio::sync::Notify::new(),
             twaps: RefCell::default(),
+            grids: RefCell::default(),
             client_stopped: RefCell::default(),
             rejected: RefCell::default(),
             chases: RefCell::default(),
@@ -678,6 +714,8 @@ impl Tap {
         match op {
             "chaser:complete" => self.chase_ended(data),
             "twap:stateUpdate" => self.twaps_changed(data),
+            "grid:stateUpdate" => self.grids_changed(data),
+            "grid:complete" => self.grid_ended(data),
             "error" => self.twap_error(data),
             _ => {}
         }
@@ -713,6 +751,67 @@ impl Tap {
         self.algo_stopped(AlgoType::Chase, id, symbol, side_of(&end["side"]), how);
     }
 
+    /// A grid pauses by itself and can run again, so each pause the user did not ask for is
+    /// told, not only its end.
+    fn grids_changed(&self, data: &str) {
+        let Ok(data) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
+        for row in data["grids"].as_array().into_iter().flatten() {
+            let Some(id) = row["id"].as_str() else {
+                continue;
+            };
+            let paused = row["status"] == "paused";
+            let was = self.grids.borrow_mut().insert(id.to_owned(), paused);
+            // One first seen paused was restored so.
+            if paused && was == Some(false) {
+                self.grid_stopped(row);
+            }
+        }
+    }
+
+    fn grid_ended(&self, data: &str) {
+        let Ok(row) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
+        if let Some(id) = row["id"].as_str() {
+            self.grids.borrow_mut().remove(id);
+        }
+        self.grid_stopped(&row);
+    }
+
+    fn grid_stopped(&self, row: &Value) {
+        let (Some(id), Some(symbol)) = (row["id"].as_str(), row["symbol"].as_str()) else {
+            return;
+        };
+        let Some(end) = grid_end(row["reason"].as_str().unwrap_or_default()) else {
+            return;
+        };
+        if self.ended.get() || !self.delegated() {
+            return;
+        }
+        let side = match row["side"].as_str() {
+            Some("long") => Some(Side::Buy),
+            Some("short") => Some(Side::Sell),
+            _ => None,
+        };
+        self.algo_stopped(AlgoType::Grid, id, symbol, side, end);
+    }
+
+    /// The account is going, whatever the cause: one `algo.stopped` per grid still trading.
+    /// `None` is a failed algo feed. It reports after the Tap ended, as `server_stopped` does.
+    pub(crate) fn grids_stopped(&self, grids: &[GridJob], reason: Option<StopReason>) {
+        if !self.delegated() {
+            return;
+        }
+        let end = reason.map_or(Some(End::FeedFailed), |reason| grid_end(reason.as_str()));
+        let Some(end) = end else { return };
+        for grid in grids.iter().filter(|grid| !grid.paused) {
+            let side = Some(grid_side(grid.side));
+            self.algo_stopped(AlgoType::Grid, &grid.id, &grid.symbol, side, end);
+        }
+    }
+
     /// One `algo.stopped`, keyed per algo end. A TWAP stopped by a box stop or
     /// a failed feed gets an id minted once per stop (§6.4): the TWAP is
     /// restored under its id, and sharing the key would make the gateway drop
@@ -720,6 +819,8 @@ impl Tap {
     fn algo_stopped(&self, algo: AlgoType, id: &str, symbol: &str, side: Option<Side>, end: End) {
         let name = algo_name(algo);
         let natural_key = match (algo, end) {
+            // It can pause any number of times.
+            (AlgoType::Grid, _) => format!("{name}\0{id}\0{}", self.notify.now_ms()),
             (AlgoType::Twap, End::ServerStopped) => {
                 format!("{name}\0{id}\0serverRestart\0{}", self.notify.now_ms())
             }

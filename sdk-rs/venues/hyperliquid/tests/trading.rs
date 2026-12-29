@@ -466,6 +466,42 @@ fn a_look_up_names_the_stop_sent_with_an_entry_until_a_list_does() {
     );
 }
 
+/// A refused entry frees its client ID, so the next one under it may have no stop.
+#[test]
+fn a_look_up_never_names_the_stop_of_an_earlier_entry_with_the_same_id() {
+    let (mut e, _) = ready("disabled");
+    for (at, stop, status) in [
+        (
+            2000.0,
+            r#","stopLoss":80"#,
+            r#"{"error":"Insufficient margin to place order. asset=0"}"#,
+        ),
+        (2050.0, "", r#"{"resting":{"oid":9}}"#),
+    ] {
+        e.handle(
+            at,
+            Event::Command(Command::PlaceOrders {
+                command: at as _,
+                orders: vec![opts(&format!(
+                    r#"{{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1{stop},"clientOrderId":"{CLOID}"}}"#
+                ))],
+            }),
+        );
+        let r = write(&mut e);
+        reply(
+            &mut e,
+            &r,
+            200,
+            &format!(
+                r#"{{"status":"ok","response":{{"type":"order","data":{{"statuses":[{status}]}}}}}}"#
+            ),
+        );
+    }
+    let answer = look_up(&mut e);
+    assert_eq!(answer["order"]["id"], "9");
+    assert!(answer.get("attachedStopClientId").is_none(), "{answer}");
+}
+
 #[test]
 fn full_position_stop_without_oid_is_an_accepted_setting() {
     let (mut e, _) = ready("disabled");

@@ -4386,6 +4386,7 @@ impl Registry {
             | Disposal::JoinFailed
             | Disposal::SocketClosed => DisposalCause::Stopped,
         };
+        account.running.mark_disposal(disposal);
         self.stop(account, reason, stopped, cause, None);
     }
 
@@ -5391,6 +5392,7 @@ pub mod testing {
                 30 => "displayedPositions",
                 31 => "displayedMargin",
                 32 => "balanceInfo",
+                41 => "activeGrids",
                 _ => continue,
             };
             let value = safe_cex_store_frames::decode_section(payload).expect("native section");

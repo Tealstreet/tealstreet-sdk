@@ -77,6 +77,7 @@ pub mod section {
     /// For a frame-fed engine: prices seen again without changing, on symbols with an order
     /// or a position. [symbol ref, pad, f64 last/mark/index ages in ms (NaN: not seen again)].
     pub const TICKER_REFERENCES: u16 = 40;
+    // 41 is `store_frame_wire::Section::ActiveGrids`.
 }
 
 pub mod ticker_receipt_flag {

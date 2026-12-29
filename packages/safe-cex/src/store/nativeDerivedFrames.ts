@@ -23,6 +23,7 @@ export function readNativeDerivedSections(
   read('socketHealth', () => frame.socketHealth?.(state));
   read('activeChasers', () => frame.activeChasers?.(state));
   read('activeTWAPs', () => frame.activeTWAPs?.(state));
+  read('activeGrids', () => frame.activeGrids?.(state));
   read('ordersRisk', () => frame.ordersRisk?.(state));
   read('displayedPositions', () => frame.displayedPositions?.(state));
   read('displayedMargin', () => frame.displayedMargin?.(state));

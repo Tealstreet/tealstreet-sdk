@@ -16,8 +16,8 @@ use tokio::sync::Notify;
 
 use crate::answer;
 use crate::book::{Effect, GridBook, Key, OnDuration, Settings, View};
-use crate::outcome::CancelOutcome;
-use crate::plan::{GridParams, GridPlan, GridSide, PlanContext, Quote, Spacing, plan};
+use crate::outcome::{CancelOutcome, StopReason};
+use crate::plan::{GridParams, GridPlan, GridSide, PlanContext, Quote, Spacing, Terms, plan};
 
 /// The first eight hex digits of every grid order's client ID ("tsgd"), which an attached
 /// stop inherits.
@@ -28,10 +28,14 @@ pub const CANCEL_ANSWER_MS: u64 = 8_000;
 /// only refuses a command that starts late: nothing ends one that is already on its way.
 /// Longer than that wait, so a slow answer is still used.
 pub const ANSWER_MS: u64 = safe_cex_engine::DEFAULT_COMMAND_WAIT_MS as u64 + 10_000;
+/// How often a shutdown looks whether its cancels are answered.
+const SETTLE_POLL_MS: u64 = 25;
 /// The only venue whose attached stops are proven (contract, section 12).
 const VENUE: &str = "hyperliquid";
 
 pub const GRID_OPS: &[&str] = &[
+    "grid:plan",
+    "grid:state",
     "grid:start",
     "grid:update",
     "grid:pause",
@@ -43,6 +47,10 @@ pub const GRID_OPS: &[&str] = &[
 pub trait GridHost {
     /// Fees (a builder fee included), margin and maintenance for a grid on `symbol` now.
     fn context(&self, symbol: &str) -> Result<PlanContext, String>;
+    /// Fees and market rules alone, which a restored grid needs before its margin is known.
+    fn terms(&self, symbol: &str) -> Result<Terms, String> {
+        self.context(symbol).map(|context| context.terms())
+    }
     /// Why no grid may start on `symbol`: another algo is opening there, or a kill switch.
     fn refuses_start(&self, symbol: &str) -> Option<String> {
         let _ = symbol;
@@ -66,6 +74,8 @@ struct Inner {
     started: Cell<bool>,
     seed: RandomState,
     minted: Cell<u64>,
+    /// The server is letting the account go: nothing new may start.
+    closing: Cell<bool>,
 }
 
 #[derive(Deserialize)]
@@ -112,6 +122,25 @@ struct Update {
     range: Option<Range>,
     #[serde(default)]
     plan: Option<Value>,
+}
+
+/// Places nothing. The answer is a `grid:plan` event with the same `requestId`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Ask {
+    request_id: String,
+    symbol: String,
+    #[serde(flatten)]
+    range: Range,
+}
+
+/// A grid's last state frame, of which only this much is read.
+#[derive(Deserialize)]
+struct Restore {
+    id: String,
+    symbol: String,
+    status: String,
+    saved: Value,
 }
 
 #[derive(Deserialize)]
@@ -198,14 +227,118 @@ impl GridFactory {
             started: Cell::new(false),
             seed: RandomState::new(),
             minted: Cell::new(0),
+            closing: Cell::new(false),
         }))
     }
 
-    /// Every grid's state frame, for the account's store.
+    /// Every grid's state frame, for the account's store, with what a restore needs.
     pub fn active_grids(&self) -> Vec<Value> {
         let grids = self.0.grids.borrow();
-        grids.iter().map(|grid| self.0.state(grid)).collect()
+        let frame = |grid: &GridBook| {
+            let mut state = self.0.state(grid);
+            state["saved"] = grid.saved();
+            state
+        };
+        grids.iter().map(frame).collect()
     }
+
+    /// Cancels every grid's levels before the account goes, all at once. Positions and their
+    /// stops stay, and nothing can start afterwards. Returns whether all of it was confirmed
+    /// within [`CANCEL_ANSWER_MS`].
+    pub async fn shutdown(&self, reason: StopReason) -> bool {
+        self.0.closing.set(true);
+        self.pause_all(reason);
+        self.0.settled().await
+    }
+
+    /// Pauses every running grid and cancels its levels. Unlike a shutdown, they may resume.
+    pub fn pause_all(&self, reason: StopReason) {
+        for id in self.0.ids() {
+            let effects = self.0.with(&id, |grid, view| grid.suspend(reason, view));
+            self.0.run(&id, effects.unwrap_or_default());
+        }
+        self.0.publish();
+        self.0.woken.notify_one();
+    }
+
+    /// The server may not trade for this account any more: every grid is shown as paused, and
+    /// nothing is cancelled.
+    pub fn freeze(&self, reason: StopReason) {
+        self.0.closing.set(true);
+        for grid in self.0.grids.borrow_mut().iter_mut() {
+            grid.freeze(reason);
+        }
+        self.0.publish();
+    }
+
+    /// Every grid here, for what the host counts and announces.
+    pub fn jobs(&self) -> Vec<GridJob> {
+        let grids = self.0.grids.borrow();
+        let job = |grid: &GridBook| GridJob {
+            id: grid.id.clone(),
+            symbol: grid.symbol.clone(),
+            side: grid.side(),
+            paused: grid.is_paused(),
+            settling: grid.is_settling(),
+        };
+        grids.iter().map(job).collect()
+    }
+
+    /// The symbol and ID of each order that can still trade. `None` was never named.
+    pub fn resting(&self) -> Vec<(String, Option<String>)> {
+        let grids = self.0.grids.borrow();
+        let named = |grid: &GridBook| {
+            let symbol = grid.symbol.clone();
+            let ids = grid.resting_ids().into_iter();
+            ids.map(move |id| (symbol.clone(), id)).collect::<Vec<_>>()
+        };
+        grids.iter().flat_map(named).collect()
+    }
+
+    /// A nuke's first step: ends every grid and waits for its levels to go. The nuke itself
+    /// cancels the stops and closes the position.
+    pub async fn stop_for_nuke(&self) -> NukeStop {
+        let stopped = self.0.ids();
+        let symbols: Vec<(String, String)> = stopped
+            .iter()
+            .filter_map(|id| Some((id.clone(), self.0.find(id).ok()?)))
+            .collect();
+        for id in &stopped {
+            // An `Err` is a grid that has just ended.
+            let _ = self.0.control(id, |grid, view| grid.stop(false, view));
+        }
+        self.0.settled().await;
+        let grids = self.0.grids.borrow();
+        let left = symbols.into_iter().flat_map(|(id, symbol)| {
+            let grid = grids.iter().find(|grid| grid.id == id);
+            let resting = grid.map(GridBook::resting_ids).unwrap_or_default();
+            resting.into_iter().map(move |id| (symbol.clone(), id))
+        });
+        NukeStop {
+            left: left.collect(),
+            stopped,
+        }
+    }
+}
+
+/// One grid, as the host counts it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridJob {
+    pub id: String,
+    pub symbol: String,
+    pub side: GridSide,
+    pub paused: bool,
+    /// It waits for an order that can still trade.
+    pub settling: bool,
+}
+
+/// What [`GridFactory::stop_for_nuke`] did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NukeStop {
+    /// The grids it ended.
+    pub stopped: Vec<String>,
+    /// The symbol and ID of each order that may still trade. `None` was never named.
+    pub left: Vec<(String, Option<String>)>,
 }
 
 impl AlgoFactory for GridFactory {
@@ -221,7 +354,12 @@ impl AlgoFactory for GridFactory {
         if inner.cx.scope.is_disposed() {
             return Err("The account is stopping".into());
         }
+        if inner.closing.get() && matches!(op, "grid:start" | "grid:resume" | "grid:state") {
+            return Err("The server is restarting. Try again in a moment.".into());
+        }
         match op {
+            "grid:plan" => inner.ask(parse(op, data)?),
+            "grid:state" => inner.restore(parse(op, data)?),
             "grid:start" => inner.start(parse(op, data)?),
             "grid:update" => inner.update(parse(op, data)?),
             "grid:pause" => inner.control(&parse::<Target>(op, data)?.id, GridBook::pause),
@@ -250,6 +388,85 @@ impl Inner {
             .find(|grid| grid.id == id)
             .map(|grid| grid.symbol.clone())
             .ok_or_else(|| "The grid isn’t running".to_owned())
+    }
+
+    /// Until nothing the grids sent can still trade or is waited for, or the time is up.
+    async fn settled(&self) -> bool {
+        let deadline = self.cx.now_ms() + CANCEL_ANSWER_MS as f64;
+        loop {
+            if !self.grids.borrow().iter().any(GridBook::is_settling) {
+                let grids = self.grids.borrow();
+                return grids.iter().all(|grid| grid.resting_ids().is_empty());
+            }
+            if self.cx.now_ms() >= deadline {
+                return false;
+            }
+            executor::sleep_ms(SETTLE_POLL_MS).await;
+        }
+    }
+
+    fn ask(&self, ask: Ask) -> Result<(), String> {
+        let planned = ask.range.params().and_then(|params| {
+            let context = self.host.context(&ask.symbol)?;
+            plan(&params, &context).map_err(|refusal| format!("{refusal:?}"))
+        });
+        let answer = match planned {
+            Ok(plan) => json!({"requestId": ask.request_id, "plan": plan_json(&plan)}),
+            Err(error) => json!({"requestId": ask.request_id, "error": error}),
+        };
+        self.cx.port.emit("grid:plan", answer.to_string());
+        Ok(())
+    }
+
+    /// Takes up grids another server let go. One that runs here already is left alone: the
+    /// client's copy is older. A refused one is named and does not hold up the others.
+    fn restore(self: &Rc<Self>, rows: Vec<Restore>) -> Result<(), String> {
+        let mut refused = Vec::new();
+        for row in rows {
+            if row.status == "stopped" || self.find(&row.id).is_ok() {
+                continue;
+            }
+            let symbol = row.symbol.clone();
+            if let Err(error) = self.restore_one(row) {
+                refused.push(format!("{symbol}: {error}"));
+            }
+        }
+        if !self.grids.borrow().is_empty() {
+            self.ensure_driver();
+            self.advance(|_, _| {});
+        }
+        if refused.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "Some grids couldn’t be restored, and their orders may still be open. Check your open orders. {}",
+            refused.join(". ")
+        ))
+    }
+
+    fn restore_one(&self, row: Restore) -> Result<(), String> {
+        {
+            let store = self.cx.port.store();
+            if store.venue != VENUE {
+                return Err("Grids are only available on Hyperliquid".into());
+            }
+            if !store.markets.contains_key(&row.symbol) {
+                return Err("the market isn’t available".into());
+            }
+        }
+        if self
+            .grids
+            .borrow()
+            .iter()
+            .any(|grid| grid.symbol == row.symbol)
+        {
+            return Err("another grid is already on this market".into());
+        }
+        let terms = self.host.terms(&row.symbol)?;
+        let now = self.cx.now_ms();
+        let grid = GridBook::restore(row.id, row.symbol, row.saved, terms, CLIENT_ID_MARKER, now)?;
+        self.grids.borrow_mut().push(grid);
+        Ok(())
     }
 
     fn start(self: &Rc<Self>, start: Start) -> Result<(), String> {
@@ -303,7 +520,15 @@ impl Inner {
             duration_ms,
         };
         let now = self.cx.now_ms();
-        let grid = GridBook::new(start.id, symbol, params, settings, &context, plan, now);
+        let grid = GridBook::new(
+            start.id,
+            symbol,
+            params,
+            settings,
+            context.terms(),
+            plan,
+            now,
+        );
         self.grids.borrow_mut().push(grid);
         self.ensure_driver();
         self.advance(|_, _| {});
@@ -450,7 +675,7 @@ impl Inner {
     }
 
     fn publish(&self) {
-        let states: Vec<Value> = {
+        let mut states: Vec<Value> = {
             let grids = self.grids.borrow();
             grids.iter().map(|grid| self.state(grid)).collect()
         };
@@ -462,6 +687,10 @@ impl Inner {
             return;
         }
         self.published.replace(settled);
+        // Built only for a frame that goes out: this runs on every price.
+        for (state, grid) in states.iter_mut().zip(self.grids.borrow().iter()) {
+            state["saved"] = grid.saved();
+        }
         self.cx
             .port
             .emit("grid:stateUpdate", json!({ "grids": states }).to_string());
