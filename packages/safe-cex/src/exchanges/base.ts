@@ -568,6 +568,11 @@ export interface Exchange {
   fetchPositions: (symbols?: string[]) => Promise<Position[]>;
   fetchOrders: (symbols?: string[]) => Promise<Order[]>;
   syncAccountState: () => void;
+  /**
+   * Ask for a fresh read of the account's orders, for these symbols or all of them. Resolves once
+   * the read is accepted; the orders follow in `store`. Rejects where the exchange has no such read.
+   */
+  refreshAccountOrders: (symbols?: string[]) => Promise<void>;
   start: () => Promise<void>;
   // Rust accounts resolve with the algos the nuke stopped first.
   nuke: (tries?: number) => Promise<void | NukeResult>;
@@ -1095,6 +1100,10 @@ export class BaseExchange implements Exchange {
 
   /** Synchronize an in-process native account mirror before a store-based decision. No network refresh. */
   syncAccountState = (): void => {};
+
+  refreshAccountOrders = async (_symbols?: string[]): Promise<void> => {
+    await Promise.reject(new Error('Not implemented'));
+  };
 
   fetchMarkets = async (): Promise<Market[]> => {
     await Promise.reject(new Error('Not implemented'));

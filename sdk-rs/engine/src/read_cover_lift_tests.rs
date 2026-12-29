@@ -233,6 +233,7 @@ fn a_fence_asks_once_for_its_symbols_timed_for_its_grace() {
         held(&mut engine),
         [("BTCUSDT".to_owned(), crate::frame_fed::FENCE_GRACE_MS)]
     );
+    assert_eq!(engine.held_orders().as_deref(), Some("BTCUSDT"));
     engine.reconcile_uncertain(MARKED + 10.);
     assert!(
         held(&mut engine).is_empty(),
@@ -244,6 +245,7 @@ fn a_fence_asks_once_for_its_symbols_timed_for_its_grace() {
 fn a_source_without_the_bit_is_never_asked() {
     let mut engine = fenced_page(false);
     assert!(held(&mut engine).is_empty());
+    assert_eq!(engine.held_orders(), None);
 }
 
 /// A symbol fenced while an ask is out is named in a new ask with the others;
@@ -261,6 +263,7 @@ fn a_newly_fenced_symbol_is_asked_for_beside_the_standing_ones() {
             crate::frame_fed::FENCE_GRACE_MS - 1_000.
         )]
     );
+    assert_eq!(engine.held_orders().as_deref(), Some("BTCUSDT,ETHUSDT"));
 }
 
 /// After a partial lift the fences still standing are asked for afresh; after
@@ -280,10 +283,12 @@ fn a_partial_lift_re_asks_for_what_still_stands() {
             MARKED + 500. + crate::frame_fed::FENCE_GRACE_MS - FRESH
         )]
     );
+    assert_eq!(engine.held_orders().as_deref(), Some("ETHUSDT"));
     let account = source(FRESH + 500., None, &[Read::Account(FRESH + 500.)]);
     engine.apply_frame(FRESH + 500., &account, false).unwrap();
     assert!(!fenced(&engine, "ETHUSDT"));
     assert!(held(&mut engine).is_empty());
+    assert_eq!(engine.held_orders(), None);
 }
 
 #[test]
@@ -297,6 +302,7 @@ fn an_all_symbols_fence_asks_for_the_account() {
         held(&mut engine),
         [(String::new(), crate::frame_fed::FENCE_GRACE_MS)]
     );
+    assert_eq!(engine.held_orders().as_deref(), Some(""));
 }
 
 fn strip_sections(frame: &[u8], drop: &[u16]) -> Vec<u8> {

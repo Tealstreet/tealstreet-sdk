@@ -243,6 +243,9 @@ const bybitClientOrderIdRule = patternClientOrderIdRule('Bybit', /^[A-Za-z0-9_-]
 const LIGHTER_TIER_SYNC_MS = 15_000;
 /** Past a hold's `liftAfterMs`, so the source's read goes out after the write it must cover. */
 const SOURCE_ORDERS_SLACK_MS = 500;
+/** Pauses between repeated orders asks while the engine still holds a symbol: the first, doubling to the longest. */
+const SOURCE_ORDERS_FIRST_PAUSE_MS = 5_000;
+const SOURCE_ORDERS_LONGEST_PAUSE_MS = 60_000;
 /** The engine's unsynced grace, for an `orders.held` event that names none. */
 const UNSYNCED_FENCE_GRACE_MS = 30_000;
 /** TS replaces `balance.info` on each REST balance tick; the engine caches the same payload. */
@@ -1914,7 +1917,11 @@ export class RustEngineExchange extends BaseExchange {
     }
     if (rejected || pageStarved || !display) return false;
     this.settleWorkerFrameRecovery();
-    if (this.sourceOrdersAwaited !== undefined && sourceFrameHasOrders(frame)) this.settleSourceOrders();
+    const repeating = this.sourceOrdersAsk?.pause !== undefined;
+    if ((repeating || this.sourceOrdersAwaited !== undefined) && sourceFrameHasOrders(frame)) {
+      this.settleSourceOrders();
+      if (repeating && this.heldOrders() === undefined) this.dropSourceOrdersAsk();
+    }
     return true;
   }
 
@@ -1976,7 +1983,8 @@ export class RustEngineExchange extends BaseExchange {
     });
   };
 
-  private sourceOrdersAsk: { symbols: string[] | undefined; due: number } | undefined;
+  /** The next orders ask. `pause` marks a repeat: how long it waits after the ask before it. */
+  private sourceOrdersAsk: { symbols: string[] | undefined; due: number; pause?: number } | undefined;
   private sourceOrdersTimer: ReturnType<typeof setTimeout> | undefined;
   private sourceCancelChecks: { id: string; symbol: string }[] = [];
 
@@ -1984,7 +1992,7 @@ export class RustEngineExchange extends BaseExchange {
    * A frame-fed engine holds an uncertain write until its data source sends orders from a read
    * sent after it. The source never saw that write, so the page asks once `liftAfterMs` has
    * passed. Each event names every standing symbol (`''` is the account), timed for the oldest:
-   * the latest names replace the ask, and the earliest due time stands.
+   * the latest names replace the ask, and the earliest due time of the asks not yet sent stands.
    */
   private askSourceForOrders = (fields: Record<string, unknown> | undefined) => {
     const liftAfterMs = fields?.liftAfterMs;
@@ -1994,18 +2002,40 @@ export class RustEngineExchange extends BaseExchange {
         : UNSYNCED_FENCE_GRACE_MS;
     const named = typeof fields?.symbols === 'string' ? fields.symbols.split(',') : [''];
     const symbols = named.includes('') ? undefined : named;
-    const due = Math.min(this.sourceOrdersAsk?.due ?? Infinity, Date.now() + lift + SOURCE_ORDERS_SLACK_MS);
-    this.sourceOrdersAsk = { symbols, due };
-    clearTimeout(this.sourceOrdersTimer);
-    this.sourceOrdersTimer = setTimeout(this.sendSourceOrdersAsk, Math.max(0, due - Date.now()));
+    const waiting = this.sourceOrdersAsk;
+    const firstDue = waiting && waiting.pause === undefined ? waiting.due : Infinity;
+    this.armSourceOrdersAsk({ symbols, due: Math.min(firstDue, Date.now() + lift + SOURCE_ORDERS_SLACK_MS) });
   };
+
+  private armSourceOrdersAsk = (ask: NonNullable<typeof this.sourceOrdersAsk>) => {
+    this.sourceOrdersAsk = ask;
+    clearTimeout(this.sourceOrdersTimer);
+    this.sourceOrdersTimer = setTimeout(this.sendSourceOrdersAsk, Math.max(0, ask.due - Date.now()));
+  };
+
+  private dropSourceOrdersAsk = () => {
+    clearTimeout(this.sourceOrdersTimer);
+    this.sourceOrdersTimer = undefined;
+    this.sourceOrdersAsk = undefined;
+  };
+
+  /** What the page engine still holds for an uncertain write, as `orders.held` names it. */
+  private heldOrders = (): string | undefined =>
+    this.isDisposed || this.engineFailure ? undefined : this.host?.heldOrders?.();
 
   private sendSourceOrdersAsk = () => {
     const ask = this.sourceOrdersAsk;
-    this.sourceOrdersAsk = undefined;
-    this.sourceOrdersTimer = undefined;
+    this.dropSourceOrdersAsk();
     if (!ask || this.isDisposed || this.engineFailure) return;
-    this.refreshSourceOrders(ask.symbols);
+    // The question, its answer or the orders after it can be lost, so it repeats while the engine holds.
+    const held = this.heldOrders();
+    if (ask.pause !== undefined && held === undefined) return;
+    const symbols = ask.pause === undefined ? ask.symbols : held ? held.split(',') : undefined;
+    if (held !== undefined) {
+      const pause = Math.min((ask.pause ?? SOURCE_ORDERS_FIRST_PAUSE_MS / 2) * 2, SOURCE_ORDERS_LONGEST_PAUSE_MS);
+      this.armSourceOrdersAsk({ symbols, due: Date.now() + pause, pause });
+    }
+    this.refreshSourceOrders(symbols);
   };
 
   /** Source order reads asked for and not yet answered: the held writes they settle are still open. */
@@ -5670,9 +5700,7 @@ export class RustEngineExchange extends BaseExchange {
   dispose() {
     this.stopTimeSync?.();
     this.stopTimeSync = undefined;
-    clearTimeout(this.sourceOrdersTimer);
-    this.sourceOrdersTimer = undefined;
-    this.sourceOrdersAsk = undefined;
+    this.dropSourceOrdersAsk();
     this.settleSourceOrders();
     this.candleSourceLease?.release();
     this.candleSourceLease = undefined;
