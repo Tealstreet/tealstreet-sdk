@@ -2186,7 +2186,8 @@ A blocked placement emits no exchange `error`: its caller gets the rejection and
 **An edit or cancel of an order the venue says is already filled or cancelled carries
 `cause_code: ORDER_GONE`** (engine `ErrorCause::OrderGone`, set through
 `Fact::order_gone`, TEALSTREET-NEXT-ENQ). Only a proven refusal carries it: the write
-changed nothing, so the host sink may report it as a warning. The toast and the
+changed nothing, so the host sink may report it as a warning. It is `rejected`, or `notSent`
+when the venue's own fill report stopped a Lighter edit before it was sent (FH3). The toast and the
 rejection are unchanged, and an Unknown outcome never carries it.
 **A write the venue refused for its transaction nonce, after the venue's own resync,
 carries `cause_code: STALE_NONCE`** (Lighter `21104`, TEALSTREET-NEXT-FC5). It was not
