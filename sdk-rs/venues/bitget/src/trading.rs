@@ -3,6 +3,7 @@ use crate::gone_order::{Book, Target};
 use crate::wire::{Envelope, Identifier, Number, SymbolConfig, UtaSettings};
 use crate::{BitgetFutures, Pending, paths, sign};
 use safe_cex_engine::Level;
+use safe_cex_engine::cancel_split::CancelGroup;
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Row, Verdict, WriteFact,
 };
@@ -21,6 +22,9 @@ use safe_cex_engine::request_context::{
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::ticker_interest::unread;
+use safe_cex_engine::write_plan::{
+    AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult,
+};
 use safe_cex_engine::{
     Command, CommandId, CredentialSlot, Cx, ErrorKind, Method, Outcome, Response, VenueError, num,
 };
@@ -31,6 +35,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 #[path = "protective_quote_tests.rs"]
 mod protective_quote_tests;
 
+/// Bitget's own cap on one Classic batch cancel.
+const CANCEL_BATCH_LIMIT: usize = 50;
 /// Each call's own bound; the streamed Plan has no whole-job deadline.
 const CALL_MS: u32 = 20_000;
 /// Native wait for Classic/UTA account detection (scoped engine condition wait).
@@ -276,6 +282,8 @@ enum Parked {
 
 struct Job {
     id: CommandId,
+    /// Each order this cancel named, as a batch answer that failed over some of them says.
+    cancel_rows: Vec<ElementResult>,
     preflight: Preflight,
     plan: Option<Plan>,
     parked: Option<Parked>,
@@ -994,6 +1002,7 @@ impl BitgetFutures {
             .collect();
         let job = Job {
             id: command_id(&intent).expect("trade command"),
+            cancel_rows: Vec::new(),
             preflight,
             plan: None,
             parked: None,
@@ -1511,6 +1520,18 @@ impl BitgetFutures {
             && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
         {
             error.outcome = None;
+        }
+        if error.elements.is_none() && !job.cancel_rows.is_empty() {
+            let rows = std::mem::take(&mut job.cancel_rows).into_iter();
+            let rows = rows.enumerate().map(|(index, result)| ElementOutcome {
+                element: Element {
+                    index,
+                    client_order_id: None,
+                    role: None,
+                },
+                result,
+            });
+            error.elements = Some(Box::new(ElementOutcomes(rows.collect())));
         }
         match (&job.plan, job.note.take()) {
             (None, note) => {
@@ -3234,6 +3255,18 @@ impl BitgetFutures {
         Ok(diagnostic_payload(o, p))
     }
 
+    /// Which cancels one request can hold: a Classic batch of one symbol's plain orders.
+    pub(crate) fn shared_cancel(&self, order: &Order) -> CancelGroup {
+        if self.account.uta || is_algo(order.kind) {
+            return CancelGroup::ALONE;
+        }
+        CancelGroup {
+            key: 1,
+            max: CANCEL_BATCH_LIMIT,
+            one_symbol: true,
+        }
+    }
+
     fn cancel_calls(
         &self,
         cx: &Cx<'_, Pending>,
@@ -3331,7 +3364,7 @@ impl BitgetFutures {
         }
         let mut normal_calls = vec![];
         for (symbol, rows) in normal {
-            for chunk in rows.chunks(50) {
+            for chunk in rows.chunks(CANCEL_BATCH_LIMIT) {
                 let mut p = self.classic(cx, &symbol)?;
                 p.order_id_list = Some(
                     chunk
@@ -4488,6 +4521,9 @@ impl BitgetFutures {
                         write_noted = true;
                     }
                 }
+            }
+            if job.is_plain_cancel() && request.call.path == paths::BATCH_CANCEL {
+                job.cancel_rows = batch_cancel_rows(&job.intent, orders, &accepted, failure_list);
             }
             if !failures.is_empty() {
                 error = Some(format!(
@@ -6221,6 +6257,63 @@ impl BitgetFutures {
 }
 fn native_id(order: &Order) -> String {
     order.parent_id.clone().unwrap_or_else(|| order.id.clone())
+}
+/// One result for each order the cancel names, in its order; none when the call lacks one.
+fn batch_cancel_rows(
+    intent: &Command,
+    orders: &[Order],
+    accepted: &HashSet<String>,
+    failures: &[Failure],
+) -> Vec<ElementResult> {
+    let Command::CancelOrders { ids: named, .. } = intent else {
+        return Vec::new();
+    };
+    let row = |id: &str| {
+        let order = orders.iter().find(|o| o.id == id || native_id(o) == id)?;
+        let native = native_id(order);
+        if accepted.contains(&native) {
+            return Some(ElementResult::Applied {
+                effect: AppliedEffect::Cancel,
+                target_order_id: Some(id.to_owned()),
+                position_key: None,
+            });
+        }
+        let refusal = failures.iter().find(|row| {
+            row.order(orders)
+                .is_some_and(|own| native_id(own) == native)
+        });
+        let Some(refusal) = refusal else {
+            let error = VenueError::new("Bitget didn’t confirm this cancellation");
+            return Some(ElementResult::Unknown {
+                error: Box::new(error.outcome(Outcome::Unknown)),
+            });
+        };
+        let code = refusal.error_code.0.map(|code| code as i64);
+        let native = Native {
+            code: code.map_or(NativeCode::None, NativeCode::Int),
+            message: &refusal.error_msg,
+        };
+        let verdict = CODES.verdict(&native, Intent::Cancel);
+        let mut error = VenueError::new(refusal.error_msg.clone());
+        error.kind = verdict.kind();
+        if let Some(code) = code {
+            error = error.venue_code(code.to_string());
+        }
+        Some(if verdict.is_refusal() {
+            ElementResult::NotSent {
+                error: Some(Box::new(error.outcome(Outcome::Rejected))),
+            }
+        } else {
+            ElementResult::Unknown {
+                error: Box::new(error.outcome(Outcome::Unknown)),
+            }
+        })
+    };
+    named
+        .iter()
+        .map(|id| row(id))
+        .collect::<Option<_>>()
+        .unwrap_or_default()
 }
 fn related(orders: &[Order], order: &Order) -> Vec<Order> {
     let id = native_id(order);

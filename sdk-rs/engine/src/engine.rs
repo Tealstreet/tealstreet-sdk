@@ -5722,6 +5722,20 @@ pub trait Venue {
     fn cancel_group(&self, _order: &crate::model::Order) -> crate::cancel_split::CancelGroup {
         crate::cancel_split::CancelGroup::ALONE
     }
+    /// An unclear answer about one order leaves the cancels after it unsent.
+    #[cfg(feature = "cancel-split")]
+    fn unclear_cancel_stops_the_rest() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    /// What an entry shares with the stop-loss and take-profit orders its cancel also ends, for
+    /// a venue that links them by client ID. They then stay in one part, as `parent_id` rows do.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_family(&self, _order: &crate::model::Order) -> Option<String> {
+        None
+    }
     /// `guard_order_mutations` for one command, for a venue that serializes only
     /// the mutations whose own steps (such as a cancel-then-replace) must not overlap.
     fn guards_order_mutation(&self, _store: &Store, _command: &Command) -> bool {
@@ -8279,6 +8293,22 @@ impl<V: Venue> Engine<V> {
                 } else {
                     command
                 };
+                // TEAL-1285: a pair the venue can't link must never become two separate orders.
+                if let Command::PlaceOrders { command, orders } = &command
+                    && orders.iter().any(PlaceOrderOpts::linked_exit_pair)
+                    && let Some(refusal) = orders.iter().find_map(|order| {
+                        order.linked_exit_refusal(
+                            self.venue.capabilities().linked_sell_exits,
+                            self.venue.display_name(),
+                        )
+                    })
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(refusal).outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
                 #[cfg(feature = "cancel-split")]
                 let command = if V::splits_cancels() {
                     let venue = &self.venue;
@@ -8291,7 +8321,10 @@ impl<V: Venue> Engine<V> {
                     #[cfg(target_arch = "wasm32")]
                     let fenced = false;
                     let splits = &mut cx.io.core.cancel_splits;
-                    let first = splits.begin(&command, cx.store, fenced, group);
+                    let halts = V::unclear_cancel_stops_the_rest();
+                    let first = splits.begin(&command, cx.store, fenced, halts, group, |order| {
+                        venue.cancel_family(order)
+                    });
                     first.unwrap_or(command)
                 } else {
                     command
@@ -8318,10 +8351,11 @@ impl<V: Venue> Engine<V> {
                 }
                 // AGT-120: legs on an order that can only reduce would outlive the position,
                 // so the whole command is refused before any lock, fence or venue sees it.
+                // A linked pair has no entry to outlive: its two sides are the order.
                 if let Command::PlaceOrders { command, orders } = &command
-                    && orders
-                        .iter()
-                        .any(crate::model::PlaceOrderOpts::reduce_only_with_attached_legs)
+                    && orders.iter().any(|order| {
+                        order.reduce_only_with_attached_legs() && !order.linked_exit_pair()
+                    })
                 {
                     cx.refuse_before_entry(
                         *command,

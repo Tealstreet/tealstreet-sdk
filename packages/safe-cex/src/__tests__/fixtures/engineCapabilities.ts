@@ -30,6 +30,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
   const record: EngineCapabilities = {
     refusesRestingEntryLegs: is('paradex', 'binancespot', 'krakenspot'),
     attachedStopStartsWhenWhole: is('hyperliquid'),
+    linkedSellExits: is('okxspot', 'okxdemospot'),
     reduceOnlyMarket: is(
       'bingx',
       'weex',

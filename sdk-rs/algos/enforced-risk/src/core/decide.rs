@@ -940,8 +940,8 @@ pub(crate) fn decide_opening(
     })
 }
 
-/// TS: exactOpening. An at-once opening the strict walk refuses or caps may fit in the listed worlds
-/// (TEAL-491). TS default: `verdictOnly` false.
+/// TS: exactOpening. An opening the strict walk refuses or caps may fit in the listed worlds (TEAL-491):
+/// one that fills at once, or a limit resting on the loss side with a stop. TS default: `verdictOnly` false.
 #[allow(clippy::neg_cmp_op_on_partial_ord)] // JS `!(x > 0)`: NaN reads as not positive
 pub(crate) fn exact_opening(
     book: &Book,
@@ -961,7 +961,8 @@ pub(crate) fn exact_opening(
     let AccountPolicy::Enforced(policy) = &book.policy else {
         return decision;
     };
-    if !executes_at_once(candidate) || !book.positions_loaded {
+    let rests = !executes_at_once(candidate);
+    if (rests && !valid_price(candidate.attached_stop)) || !book.positions_loaded {
         return decision;
     }
     if !valid_price(book.reference_price) || !conversion_ready(ctx) || !costs_ready(ctx, policy) {
@@ -981,26 +982,35 @@ pub(crate) fn exact_opening(
         exposure.opening_size / sum_sizes(&candidate.legs),
     );
     let budget = ExactBudget::fresh();
+    // under auto stop loss a bare resting order and one with its stop attached count the same (TEAL-1181)
+    let both = [candidate.attached_stop, None];
+    let brackets = if rests && !candidate.own_stop {
+        &both[..]
+    } else {
+        &both[..1]
+    };
     let worst_with = |legs: Vec<Leg>| -> Option<(f64, f64)> {
-        let opening = ExactOpening {
-            legs,
-            attached_stop: candidate.attached_stop,
-        };
-        let exact = exact_venue_worlds(
-            book,
-            side,
-            policy,
-            &position,
-            ExactOptions {
-                opening: Some(&opening),
-                budget: Some(&budget),
-                ..ExactOptions::default()
-            },
-        )?;
-        Some((
-            math_max_of(exact.worlds.iter().map(|world| world.loss)),
-            exact.max_loss,
-        ))
+        let mut worst = (f64::NEG_INFINITY, f64::INFINITY);
+        for &attached_stop in brackets {
+            let opening = ExactOpening {
+                legs: legs.clone(),
+                attached_stop,
+            };
+            let exact = exact_venue_worlds(
+                book,
+                side,
+                policy,
+                &position,
+                ExactOptions {
+                    opening: Some(&opening),
+                    budget: Some(&budget),
+                    ..ExactOptions::default()
+                },
+            )?;
+            let loss = math_max_of(exact.worlds.iter().map(|world| world.loss));
+            worst = (math_max_of([worst.0, loss]), worst.1.min(exact.max_loss));
+        }
+        Some(worst)
     };
     let whole = worst_with(opening_legs.clone());
     if let Some((loss, max_loss)) = whole

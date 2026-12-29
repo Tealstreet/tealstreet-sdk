@@ -118,6 +118,12 @@ pub struct WritePlan {
     journal: Vec<ElementOutcome>,
 }
 
+impl From<Vec<ElementOutcome>> for WritePlan {
+    fn from(journal: Vec<ElementOutcome>) -> Self {
+        Self { journal }
+    }
+}
+
 impl WritePlan {
     /// Describe logical elements without validating or retaining wire payloads.
     pub fn new(elements: Vec<Element>) -> Self {

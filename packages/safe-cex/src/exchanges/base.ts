@@ -344,6 +344,14 @@ export const refusesRestingEntryLegs = (capabilities: Partial<EngineCapabilities
 export const attachedStopStartsWhenWhole = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.attachedStopStartsWhenWhole === true;
 
+/**
+ * Whether one `conditional` sell with a `stopLoss` and a `takeProfit`, and no `price` or `triggerPrice`,
+ * is placed as one linked pair: the venue cancels one side when the other triggers (TEAL-1285). Unknown
+ * and older engines read false. The engine refuses the pair unsent there, so never send two orders instead.
+ */
+export const linkedSellExits = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.linkedSellExits === true;
+
 /** Unknown and older market metadata never grants closing credit. */
 export const reduceOnlyMarket = (market: Partial<Market> | undefined): boolean => market?.reduceOnlyMarket === true;
 

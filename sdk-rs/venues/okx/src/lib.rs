@@ -997,6 +997,19 @@ impl Venue for Okx {
         true
     }
 
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        _order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        trading::SHARED_CANCEL
+    }
+    fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
+        self.bracket_stem(order)
+    }
+
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_telemetry::project)
     }
@@ -1191,6 +1204,7 @@ impl Venue for Okx {
                 client_order_lookup: true,
                 symbol_cancel_misses_unseen: true,
                 order_read_covers: true,
+                linked_sell_exits: true,
                 ..safe_cex_engine::Capabilities::BASE
             };
         }

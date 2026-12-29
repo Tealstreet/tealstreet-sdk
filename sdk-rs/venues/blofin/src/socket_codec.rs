@@ -377,7 +377,9 @@ impl Blofin {
             }
             LifecycleEvent::Retired { .. } if private => {
                 self.account.connection.socket = None;
-                self.account.authenticated = false;
+                if std::mem::take(&mut self.account.authenticated) {
+                    self.positions_stream_gap(cx);
+                }
             }
             LifecycleEvent::Retired { .. } => {
                 self.public.socket = None;

@@ -76,16 +76,17 @@ const LINKED_UNKNOWN_TEXT: &str = "Hyperliquid could not confirm the replacement
 
 pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     // Projection consumes presents; appended stop notes also strip the final period.
-    // Keep this venue-owned warning through the final formatter.
+    // Keep this venue-owned warning through the final formatter. An entry never reached has no
+    // text here: the engine tries it again itself (`Split::never_begun`, TEAL-1306).
     if [
         LINKED_UNKNOWN_TEXT.trim_end_matches('.'),
         stop_move::UNCONFIRMED,
         protective::RESTORE_UNCONFIRMED,
+        cover::CANCEL_UNCONFIRMED,
     ]
     .iter()
     .any(|start| error.message.starts_with(start))
         || error.message.ends_with(safe_cex_engine::error::CANCEL_HELD)
-        || error.message.ends_with(cover::NOT_REACHED)
     {
         return error.message.clone();
     }
