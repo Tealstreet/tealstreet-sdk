@@ -197,6 +197,10 @@ trait AnyEngine {
     fn handle(&mut self, now: f64, event: Event<'_>);
     /// The data source's clock offset for a frame-fed engine.
     fn set_source_clock_offset(&mut self, _offset_ms: Option<f64>) {}
+    /// `Engine::held_orders`: what a frame-fed engine's uncertain writes still hold.
+    fn held_orders(&self) -> Option<String> {
+        None
+    }
     /// `Engine::export_restart_state`: venue state kept across a restart.
     fn export_restart_state(&mut self, _scope: &str) -> Option<Vec<u8>> {
         None
@@ -424,6 +428,9 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn set_source_clock_offset(&mut self, offset_ms: Option<f64>) {
         Engine::set_source_clock_offset(self, offset_ms);
+    }
+    fn held_orders(&self) -> Option<String> {
+        Engine::held_orders(self)
     }
     fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
         Engine::export_restart_state(self, scope)
@@ -1571,6 +1578,13 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = setSourceClockOffset)]
     pub fn set_source_clock_offset(&mut self, offset_ms: Option<f64>) {
         self.inner.set_source_clock_offset(offset_ms);
+    }
+
+    /// The symbols a frame-fed engine still holds for an uncertain write,
+    /// comma-joined (`""`: the account), or `undefined` when it holds none.
+    #[wasm_bindgen(js_name = heldOrders)]
+    pub fn held_orders(&self) -> Option<String> {
+        self.inner.held_orders()
     }
 
     /// Venue state the host keeps for `scope` (its account) across an engine

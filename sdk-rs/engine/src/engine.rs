@@ -7091,6 +7091,19 @@ impl<V: Venue> Engine<V> {
         }
     }
 
+    /// The symbols a frame-fed engine's uncertain writes still hold, comma-joined as
+    /// `orders.held` names them (`""`: the account); `None` once every hold is lifted.
+    pub fn held_orders(&self) -> Option<String> {
+        #[cfg(feature = "order-locks")]
+        if self.source_read_covers {
+            let standing = (self.io.core.order_locks.uncertain_epochs())
+                .map(|(symbol, _)| symbol.to_owned())
+                .collect();
+            return held_symbols(standing).map(|(_, named)| named);
+        }
+        None
+    }
+
     /// The venue's restart state sealed for the host's account `scope`
     /// (`crate::restart_state`); `None` when the venue keeps none.
     pub fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
@@ -10724,15 +10737,20 @@ fn orders_held_notice(
     } else {
         crate::frame_fed::UNSYNCED_FENCE_GRACE_MS
     };
-    let mut symbols: Vec<String> = standing.into_iter().map(|(symbol, _)| symbol).collect();
-    symbols.sort();
-    let named = if symbols.iter().any(String::is_empty) {
-        String::new()
-    } else {
-        symbols.join(",")
-    };
+    let (symbols, named) = held_symbols(standing.into_iter().map(|(symbol, _)| symbol).collect())?;
     *held = symbols;
     Some((named, (oldest + grace - now).max(0.)))
+}
+
+/// Held symbols sorted, and as `orders.held` names them; `None` when nothing is held.
+#[cfg(feature = "order-locks")]
+fn held_symbols(mut symbols: Vec<String>) -> Option<(Vec<String>, String)> {
+    symbols.sort();
+    let named = match symbols.first()?.as_str() {
+        "" => String::new(),
+        _ => symbols.join(","),
+    };
+    Some((symbols, named))
 }
 
 /// Live sockets that declared a role, for reconnect and private-traffic counts.

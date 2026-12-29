@@ -220,6 +220,11 @@ the existing worker-method bridge. The hosted server maps it to
 `liftAfterMs` is timed for the oldest standing mark, re-announced after a
 partial lift (from #2990, gap 2), and reset on a full lift (gap 3).
 
+A question, its answer or the orders after it can be lost (TEAL-1371). So while
+`Engine::held_orders` still names a symbol, the wrapper asks again for what is
+held then: 5 s after the first ask, doubling to 60 s, on the same single timer.
+An orders frame that lifts the last fence, disposal or an engine failure ends it.
+
 ### 5.2 Source
 
 Per account: at most **one refresh read in flight** plus **one pending

@@ -246,8 +246,18 @@ it('a lost page placement asks the server for a fresh read of the held symbol', 
   const orderAsks = asks.filter((ask) => ask.method === 'refreshAccountOrders');
   expect(orderAsks).toEqual([{ method: 'refreshAccountOrders', args: [[BTC]] }]);
 
+  // That answer brought no list, so the engine still holds the symbol and the page asks again.
+  await new Promise((resolve) => setTimeout(resolve, 5_000));
+  expect(asks.filter((ask) => ask.method === 'refreshAccountOrders')).toEqual([orderAsks[0], orderAsks[0]]);
+  expect(exchange.holdsUncertainWrites).toBe(true);
+
   serverReads.splice(0);
   await server.refreshAccountOrders(...(orderAsks[0].args as [string[]]));
   await settled();
   expect(serverReads).toContain('GET /v5/order/realtime');
-}, 20_000);
+
+  // The list from that read frees the symbol, and the question ends with it.
+  exchange.ingestSourceFrame(server.snapshotFrame()!, true);
+  expect(exchange.holdsUncertainWrites).toBe(false);
+  expect(exchange.hasUnsettledWrites).toBe(false);
+}, 30_000);
