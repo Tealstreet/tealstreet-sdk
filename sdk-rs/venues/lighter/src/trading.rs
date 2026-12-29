@@ -559,6 +559,17 @@ impl Lighter {
                     refuse(cx, not_sent("Lighter order not found"));
                     return;
                 };
+                // Only a filled order keeps its row; a cancelled one is not found above.
+                if old.status == OrderStatus::Closed {
+                    refuse(
+                        cx,
+                        not_sent(
+                            "Lighter order was already filled or cancelled; check Open Orders",
+                        )
+                        .cause_code(safe_cex_engine::ErrorCause::OrderGone),
+                    );
+                    return;
+                }
                 if !matches!(old.status, OrderStatus::Open | OrderStatus::Creating) {
                     refuse(cx, not_sent("Lighter order is not open for amendment"));
                     return;
