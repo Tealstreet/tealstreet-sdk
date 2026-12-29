@@ -422,7 +422,7 @@ pub(crate) fn leg_decision(
     let row = serde_json::from_str::<OrderRow>(nested.order.unwrap_or(raw).get()).ok()?;
     Some(match leg_verdict(&row, shape)? {
         Verdict::Live => Ok(()),
-        Verdict::Refused(refusal) => Err(refused(&refusal)),
+        Verdict::Refused(refusal) => Err(refused(&refusal, true)),
     })
 }
 /// With Lighter's code, when it gave one, as an immediate refusal carries it.
@@ -432,10 +432,11 @@ fn coded(error: VenueError, refusal: &Refusal) -> VenueError {
         None => error,
     }
 }
-/// A refused placement in the user's words.
-fn refused(refusal: &Refusal) -> VenueError {
+/// A refused placement in the user's words. A group's code can be any leg's, and its entry is never
+/// reduce-only, so there `NOTHING_TO_REDUCE` keeps Lighter's own words.
+fn refused(refusal: &Refusal, group: bool) -> VenueError {
     let native = refusal.native.as_str();
-    if native == REDUCE_ONLY_STATUS || refusal.code == Some(NOTHING_TO_REDUCE) {
+    if native == REDUCE_ONLY_STATUS || (!group && refusal.code == Some(NOTHING_TO_REDUCE)) {
         return coded(VenueError::reduce_only_refused(native), refusal);
     }
     let message = format!(
@@ -903,37 +904,33 @@ impl Lighter {
                     .and_then(|index| proof.shapes.get(index))
                     .is_some_and(|shape| shape.trigger);
                 let status = reply.as_ref().and_then(|r| r.status.as_ref()?.integer());
-                // A group is one transaction: what it says holds for every leg.
-                let of_tx = if proof.group {
-                    proof.unresolved()
-                } else {
-                    vec![id.clone()]
-                };
                 match (status, effect) {
-                    // It took its nonce, so the next write keeps the one after it.
+                    // It took its nonce, so the next write keeps the one after it. A group's error
+                    // does not say which of its orders exist, so there only their rows decide.
                     (
                         Some(status),
                         Some(Effect::Failed {
                             refusal,
                             made_nothing,
                         }),
-                    ) if executed(status) => {
-                        if !proof.group
-                            && changed_nothing(refusal.code, made_nothing, proof.modify, stop)
-                        {
+                    ) if executed(status) && !proof.group => {
+                        if changed_nothing(refusal.code, made_nothing, proof.modify, stop) {
                             proof.verdicts.insert(id, Verdict::Refused(refusal));
                         } else if !proof.modify && made_nothing {
                             let sent = proof.reads;
-                            for id in of_tx {
-                                let evidence = (sent, refusal.clone());
-                                proof.errored.entry(id).or_insert(evidence);
-                            }
+                            proof.errored.entry(id).or_insert((sent, refusal));
                         }
                     }
                     (Some(0), _) => {
                         // A zero with no reason may be a default: it proves nothing.
                         if let Some(refusal) = reply.as_ref().and_then(TxReply::failure) {
-                            for id in of_tx {
+                            // A group is one transaction: its failure refuses every leg.
+                            let failed = if proof.group {
+                                proof.unresolved()
+                            } else {
+                                vec![id]
+                            };
+                            for id in failed {
                                 proof.verdicts.insert(id, Verdict::Refused(refusal.clone()));
                             }
                             // A failed tx may not consume its nonce; the next write
@@ -1133,7 +1130,7 @@ impl Lighter {
                     order_ids: vec![leg.id.clone()],
                 }
             } else if let Some((_, refusal)) = refused.iter().find(|(id, _)| *id == leg.id) {
-                let mut error = self::refused(refusal);
+                let mut error = self::refused(refusal, true);
                 if refusal.native == CHILD_STATUS {
                     error.message = "cancelled by Lighter".into();
                 }
@@ -1224,9 +1221,10 @@ impl Lighter {
             }
         } else if refused.len() == ids.len() {
             let (_, refusal) = &refused[0];
-            let mut error = self::refused(refusal);
+            let mut error = self::refused(refusal, group);
             // Lighter says the same for a position on the wrong side, which is not this cause.
-            if refusal.code == Some(NOTHING_TO_REDUCE)
+            if !group
+                && refusal.code == Some(NOTHING_TO_REDUCE)
                 && let Some(symbol) = cx.store.order(&ids[0]).map(|order| order.symbol.clone())
                 && !cx
                     .store
