@@ -1665,7 +1665,7 @@ fn coinbase_reached(input: &Wire, expected: &Wire) -> BTreeSet<String> {
 }
 
 /// A case that takes longer is named in the log with its time, never its values: the log is public.
-const SLOW_CASE: Duration = Duration::from_secs(1);
+const SLOW_CASE: Duration = Duration::from_secs(15);
 
 /// Runs the web oracle with `env` and every printed case through `run`. Its stderr goes to a file beside the
 /// report, never to the log: CI runs this in a public mirror's job and the oracle is private NX code.
