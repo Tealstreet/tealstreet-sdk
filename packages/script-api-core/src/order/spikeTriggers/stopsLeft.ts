@@ -13,6 +13,8 @@ export type SpikeStopsLeft = {
   readonly reason?: string;
   /** One of them is not reduce-only, so on a flat side it opens a position when it triggers. */
   readonly mayOpen: boolean;
+  /** Beside a cancel that failed, others stayed because they may be the other hedge position's. */
+  readonly keptUnknown?: true;
 };
 
 const KEY = {
@@ -42,13 +44,16 @@ const MAY_OPEN: SpikeMessage = {
 };
 
 export const spikeStopsLeftMessage = (
-  { symbol, positionSide: side }: SpikeAction & { readonly kind: 'close' },
-  { cause, reason = '', mayOpen }: SpikeStopsLeft,
+  close: Pick<SpikeAction & { readonly kind: 'close' }, 'symbol' | 'positionSide'>,
+  { cause, reason = '', mayOpen, keptUnknown }: SpikeStopsLeft,
 ): SpikeMessage => {
+  const { symbol, positionSide: side } = close;
   const left: SpikeMessage = {
     key: KEY[cause],
     params: { symbol, side, ...(cause === 'refused' ? { reason: { parenthesized: reason } } : {}) },
     text: `Spike rule: ${symbol} ${side}: ${SAYS[cause](reason)}`,
   };
-  return mayOpen ? joinSpikeMessages([left, MAY_OPEN]) : left;
+  // "cancel them yourself" is about its own stops, so the ones it must not be read for are named beside it
+  const kept = keptUnknown ? [spikeStopsLeftMessage(close, { cause: 'sideUnknown', mayOpen: false })] : [];
+  return joinSpikeMessages([left, ...kept, ...(mayOpen ? [MAY_OPEN] : [])]);
 };

@@ -167,10 +167,16 @@ impl StagedPosition {
                 .unwrap_or(1.0);
         }
         if !self.mode {
-            p.position_mode = Some(if config.map_or(store.hedged(), |c| c.hedged) {
-                PositionMode::Hedged
-            } else {
-                PositionMode::Oneway
+            // The store reads one-way until the account's mode arrives, so before that it proves nothing.
+            let hedged = config
+                .map(|c| c.hedged)
+                .or_else(|| account.mode_known.then(|| store.hedged()));
+            p.position_mode = hedged.map(|hedged| {
+                if hedged {
+                    PositionMode::Hedged
+                } else {
+                    PositionMode::Oneway
+                }
             });
         }
         p.id = if p.position_mode == Some(PositionMode::Hedged) {
@@ -209,6 +215,7 @@ pub struct State {
     order_parts: u8,
     orders_failed: bool,
     pub configs: HashMap<String, Config>,
+    mode_known: bool,
     settings_failures: u32,
     settings_retry_at: f64,
     tombstones: HashMap<String, f64>,
@@ -749,6 +756,7 @@ impl WeexFutures {
                     return;
                 };
                 cx.store.set_hedged(row.dual_side_position);
+                self.account.mode_known = true;
                 cx.store
                     .update_markets(|market| market.is_read_only = Some(!row.can_trade));
             }
