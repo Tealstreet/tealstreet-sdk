@@ -591,16 +591,25 @@ entries } }` names every entry the trader can cancel (working rows and
   protection. The gate walks without it, so what it would have closed prices as
   unstopped (a whole one leaves the trade `none`, a sized one is as if absent),
   rather than refusing it as a bracket: dropping it can only add loss, so it
-  fails closed, and reduce-only stops never reach the gate to be refused. An
-  edit that leaves a stop-limit there is not priced (`stopNotFound` for farther
-  or smaller; moved farther past its own limit, the refusal says so and names
-  the farthest price that passes where there is one, review A N3 of round 6).
+  fails closed, and reduce-only stops never reach the gate to be refused. A
+  closer (or larger and not farther) edit that leaves a stop-limit there
+  passes outright (TEAL-493, #4290's residual): it was there before too, so it
+  protects nothing on either side of the edit, in every venue world as in the
+  walk. A farther or smaller edit that leaves it there is not priced
+  (`stopNotFound`; moved farther past its own limit, the refusal says so and
+  names the farthest price that passes where there is one, review A N3 of
+  round 6).
   Host contract: an edit moves the trigger and keeps the limit (OKX's amend
   resends the stored limit; `UpdateOrderOpts` carries no limit). Moved closer
   across its limit (TEAL-493), it is judged like any closer edit, against the
   trade without it: its floor before is the venue's own world, since the stop
   protected nothing there. Judged against the max loss alone, safe edits of an
-  over-risked trade were refused. A smaller edit keeps the max loss alone as
+  over-risked trade were refused. Beside an entry the old stop already left
+  beyond, some safe crossings stay refused (stop-edit property run 70): the
+  strict count over-reads there, and the listing cannot prove them where an
+  entry may fill in part. Never judge one on the book without that entry: a
+  sized stop-limit across its limit can flatten the trade and take the bracket
+  that would have closed it. A smaller edit keeps the max loss alone as
   its bound: its branch walks no stranding views, and made smaller across its
   limit such a stop can flatten the trade before an entry fills, a
   position-scoped stop going with it (reviews A and B of #4290). Within the max
