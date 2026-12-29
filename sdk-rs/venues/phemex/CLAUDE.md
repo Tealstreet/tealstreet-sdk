@@ -78,7 +78,8 @@ one answer, so its 20-row cut (`RESTING_LIST_MAX_ROWS`) is more careful than Phe
 An error code outside the documented refusals (`listed` in `trade_response_inner`, and `REFUSALS`) stays
 Unknown, but its number is kept as `venueCode`: the shown text replaces Phemex's, and without the code
 nobody could tell which answer ended a ladder (TEALSTREET-NEXT-FGQ). 11031 and 11032, the account's
-conditional and active order limits, are refusals.
+conditional and active order limits, are refusals. Their sentences are the app's
+`exchange-conditional-order-limit` and `exchange-open-order-limit`, so change both together.
 
 The 32-job trading cap refuses new writes before any position-mode read or mutation is admitted.
 It returns `rateLimited` / `notSent` with `PHEMEX_TRADING_CAPACITY`. A chaser stops on this
