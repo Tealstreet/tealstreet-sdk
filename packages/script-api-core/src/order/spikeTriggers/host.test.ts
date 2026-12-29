@@ -294,6 +294,10 @@ describe('a firing', () => {
         { cause: 'open', mayOpen: false },
         'Spike rule: BTCUSDT long: the position is still open, so its stops were kept. Check your position and open orders.',
       ],
+      [
+        { cause: 'sideUnknown', mayOpen: true },
+        'Spike rule: BTCUSDT long: the position is closed. Some stop orders were kept, because we couldn’t tell which position they belong to. Check your open orders. At least one of them is not reduce-only, so it can open a new position if it triggers.',
+      ],
     ] as const)('names the market, the side and why: %o', async (left, text) => {
       const { deps, end } = await start();
       expect(deps.onEvent).not.toHaveBeenCalled();

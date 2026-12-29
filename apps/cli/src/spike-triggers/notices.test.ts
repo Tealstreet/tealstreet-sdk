@@ -5,8 +5,10 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { MemoryPreprocessStore } from '@tealstreet/cli-core';
 import { recordSpikeEvent } from '../audit-log';
+import { autoStopLeaseKey } from '../auto-stop/lease';
 import { setSpikeEngineHostClass } from './core';
 import { startSpikeTriggers } from './index';
+import { createSpikeLeftBehind } from './left-behind';
 
 const rule = vi.hoisted(() => ({ id: 'r1', account: 'main', symbol: 'BTCUSDT', armed: true }));
 const stop = { id: 'sl-1', symbol: 'BTCUSDT', side: 'sell', type: 'stop_market', status: 'open', reduceOnly: true };
@@ -64,6 +66,8 @@ class OneClose {
   free() {}
 }
 
+const accountConfig = { exchange: 'bybit', name: 'main', apiKey: 'k', apiSecret: 's' } as ExchangeAccountConfig;
+
 const market = { symbol: 'BTCUSDT', precision: { amount: 0.001, price: 0.1 }, limits: { amount: { min: 0.001 } } };
 const run = (loaded: object) => {
   const long = { symbol: 'BTCUSDT', side: 'long', contracts: 1, extra: { contractsNative: 1 } };
@@ -94,7 +98,6 @@ const run = (loaded: object) => {
   });
   const warned: string[] = [];
   const ignore = () => undefined;
-  const accountConfig = { exchange: 'bybit', name: 'main', apiKey: 'k', apiSecret: 's' } as ExchangeAccountConfig;
   const end = startSpikeTriggers(
     {
       accounts: () => [{ name: 'main', exchange: exchange as unknown as ExchangeLike, accountConfig }],
@@ -154,4 +157,22 @@ it('cancels them and prints nothing once a current list proves it', async () => 
   end();
   expect(orders.cancel).toHaveBeenCalledExactlyOnceWith([stop]);
   expect(warned).toEqual([]);
+});
+
+it('holds what an earlier session left open until a current list of the orders has come', async () => {
+  const message = { key: 'trade.kept', params: {}, text: 'kept' };
+  createSpikeLeftBehind(autoStopLeaseKey(accountConfig)!, 'cli-earlier').save([
+    { firingId: 'f0', claimed: true, message: null, resting: [], stops: { orderIds: ['sl-1'], message } },
+  ]);
+  const { warned, end, store } = run({});
+  orders.market.mockResolvedValue({ ids: [], sent: 1 });
+  store.orders = [];
+  Object.assign(store.loaded, { ordersStale: true });
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(warned).toEqual([]);
+  store.orders = [stop];
+  Object.assign(store.loaded, { ordersStale: false });
+  await vi.advanceTimersByTimeAsync(2_000);
+  end();
+  expect(warned).toEqual(['[main] kept']);
 });
