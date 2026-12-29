@@ -74,6 +74,36 @@ export const awaitCancelSettled = async (
   }
 };
 
+/** A read of the open orders that has not landed by then proves nothing. */
+const ORDERS_READ_WAIT_MS = 10_000;
+
+/** Rust engines can say when a read asked for now is what the store holds; the others cannot be asked. */
+type OrdersReadEngine = {
+  requestOrdersRead?: (symbols: string[]) => Promise<string>;
+  store: { hasOrdersReadCover?: (symbol: string, token: string) => boolean };
+};
+
+/** Has the venue list the symbol's open orders again: true once `store.orders` holds the answer to this very read. */
+export const readOrdersAgain = async (
+  exchange: Exchange,
+  symbol: string,
+  { sleep, isCurrent }: Pick<SettleClock, 'sleep'> & { readonly isCurrent: () => boolean },
+): Promise<boolean> => {
+  const engine = exchange as unknown as OrdersReadEngine;
+  if (!engine.requestOrdersRead || !engine.store.hasOrdersReadCover) return false;
+  let token: string | undefined;
+  let failed = false;
+  void engine.requestOrdersRead([symbol]).then(
+    (answered) => (token = answered),
+    () => (failed = true),
+  );
+  for (let waited = 0; waited <= ORDERS_READ_WAIT_MS && !failed && isCurrent(); waited += LOOK_EVERY_MS) {
+    if (token !== undefined && engine.store.hasOrdersReadCover(symbol, token)) return true;
+    await sleep(LOOK_EVERY_MS);
+  }
+  return false;
+};
+
 /**
  * The order's fills as the venue reports them, or undefined when the venue
  * cannot say: no fill history, a failed read, or a full page that may be

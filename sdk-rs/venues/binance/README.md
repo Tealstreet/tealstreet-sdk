@@ -334,6 +334,18 @@ USD-M and COIN-M were not live-checked: the team has no key for those accounts
 yet.
 
 
+## Reading the order list
+
+The open orders are read at startup and again as soon as the account stream opens, the first
+time as after a reconnect: an order placed before the stream opens is pushed to no one. A
+startup list still in flight is followed by that second one. A normal start therefore makes
+two reads (`openOrders` and the open stop orders each time), as before; the second used to
+wait 10 s.
+
+Each order event also asks for a read 10 s after the last event of a burst. Steady events
+postpone it to at most 30 s after the first, so an active account makes at most two reads a
+minute because of them, never one per event.
+
 ## User data stream outages
 
 A failed listenKey create retries from 5 s up to every 60 s, a failed keepalive every 60 s. Each failure
