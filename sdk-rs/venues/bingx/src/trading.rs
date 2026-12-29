@@ -30,7 +30,9 @@ pub(crate) const KEY_REFUSALS: [i64; 4] = [100001, 100004, 100413, 100419];
 use crate::sign::{Credentials, Params};
 pub(crate) use cascade::{OPEN_ORDERS, not_open, order_end};
 use context::{Entry, SERIAL, TABLE};
-use safe_cex_engine::cancel_split::{CancelGroup, HELD_LEG, stops_the_rest};
+use safe_cex_engine::cancel_split::{
+    CancelGroup, HELD_LEG, PART_FILLED_LEG, kept_leg, stops_the_rest,
+};
 use safe_cex_engine::classify::{Intent, Native, NativeCode, Verdict, WriteFact};
 use safe_cex_engine::error::{GONE_ORDER_TEXT, already_filled, closed_unconfirmed};
 use safe_cex_engine::gone_order::OrderEnd;
@@ -355,7 +357,7 @@ impl Run {
     }
 
     /// An entry that is live or may have filled keeps its stop: its named legs are not cancelled.
-    fn hold_legs(&mut self, entry: &str) {
+    fn hold_legs(&mut self, entry: &str, why: &str) {
         let Job {
             steps,
             missed,
@@ -374,8 +376,8 @@ impl Run {
                 return true;
             };
             self.writes
-                .withhold(leg, &VenueError::new(HELD_LEG).outcome(Outcome::NotSent));
-            missed.push(format!("Order {leg} was not cancelled: {HELD_LEG}."));
+                .withhold(leg, &VenueError::new(why).outcome(Outcome::NotSent));
+            missed.push(kept_leg(leg, why));
             false
         });
     }
@@ -390,12 +392,12 @@ impl Run {
         if let Some(end) = end {
             self.writes.ended(entry, end, &symbol);
         }
-        if cascade::cancelled_unfilled(body, entry)
-            || !self.job.named_legs.iter().any(|(id, _)| id == entry)
-        {
+        let filled = cascade::cancelled_fill(body, entry);
+        if filled == Some(0.0) || !self.job.named_legs.iter().any(|(id, _)| id == entry) {
             return;
         }
-        self.hold_legs(entry);
+        let part = filled.is_some_and(|filled| filled > 0.0);
+        self.hold_legs(entry, if part { PART_FILLED_LEG } else { HELD_LEG });
         let why = match end {
             Some(OrderEnd::Filled(amount)) => already_filled(&symbol, amount),
             Some(OrderEnd::Cancelled) => return,
@@ -1256,8 +1258,7 @@ impl Trading {
                 Ok(slot) => slot,
                 Err(error) => {
                     let error = error.venue_error().outcome(Outcome::NotSent);
-                    run.writes.record_failure(write, &step.call, error.clone());
-                    let error = run.failure(error);
+                    let error = run.refuse(write, step, error);
                     let _ = cx.fail_plan(&plan, error);
                     return;
                 }
@@ -1277,8 +1278,7 @@ impl Trading {
                 Ok(context) => context,
                 Err(error) => {
                     let error = error.venue_error().outcome(Outcome::NotSent);
-                    run.writes.record_failure(write, &step.call, error.clone());
-                    let error = run.failure(error);
+                    let error = run.refuse(write, step, error);
                     let _ = cx.fail_plan(&plan, error);
                     return;
                 }
@@ -2171,7 +2171,7 @@ impl Trading {
             && let Call::Cancel { ids, .. } = &request.call
             && let [id] = ids.as_slice()
         {
-            run.hold_legs(id);
+            run.hold_legs(id, HELD_LEG);
         }
         if absent
             && let Call::Cancel { ids, symbol, .. } = &request.call
@@ -2364,6 +2364,15 @@ impl Trading {
                 run.job.next_call(),
             )
             .map(|slot| run.next = Some(slot))
+            .inspect(|()| {
+                // The cascade's bound is not for the orders the trader named.
+                let next = run.job.steps.front().map(|step| &step.call);
+                if let Some(Call::Cancel { link, .. }) = next
+                    && !matches!(link, Some(cascade::Link::Leg(..)))
+                {
+                    cx.end_independent_writes(&request.context);
+                }
+            })
         } else {
             cx.finish_plan_call(&request.plan, &request.slot, &request.context)
         };

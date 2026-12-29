@@ -275,6 +275,8 @@ calls, and its preflight carries a read role. After each linked entry's cancel:
    way (an error status, an unreadable answer, a timeout, a dropped connection) keeps only
    that entry's stops; the other cancels still go out. A named stop whose client ID is
    not known here counts as the entry's when it is on the same symbol and opposite side.
+   The same goes for an entry whose own cancel BingX refuses: it is still open, so its named
+   stops, and those that count as its own, are kept.
 3. Each leg the entry names that this client placed is read by the order ID
    BingX gave it (`GET /openApi/swap/v2/trade/order?orderId`). It is cancelled
    only if BingX reports it NEW, PENDING, WORKING or PARTIALLY_FILLED, with that

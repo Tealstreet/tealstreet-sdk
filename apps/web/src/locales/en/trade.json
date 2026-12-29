@@ -671,6 +671,7 @@
     "cancel-held-anyway": "Cancel anyway",
     "cancel-held-anyway-hint": "The filled part will have no stop.",
     "cancel-held-anyway-done": "Order cancelled. The filled part has no stop.",
+    "cancel-held-entry-part-filled": "Order {{id}} was not cancelled: part of its entry had already filled, so it was kept.",
     "stop-waits-for-fill": "Waiting for full fill",
     "stop-waits-for-fill-hint": "This stop starts only once its order has filled completely. If you cancel before that, the filled part first gets a stop of its own.",
     "cancel-unconfirmed-buy": "Buy {{type}} {{symbol}}",
