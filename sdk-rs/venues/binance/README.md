@@ -206,6 +206,8 @@ answer they are kept, and each one's result is "not sent". The entry's own resul
 follows its row. A USD-M or COIN-M stop's row lacks its client ID, so `algo_clients`
 keeps it from the open-algo list and `ALGO_UPDATE`; where neither gave one (a frame-fed
 engine), a stop of the same symbol on the opposite side counts as the entry's.
+The same goes for an entry whose own cancel Binance refuses: it is still open, so its named
+stops, and those that count as its own, are kept.
 
 **A possible fill always wins** (TEAL-178). Every source that can report an
 order's fill calls one intake (`report_execution`) before its own acceptance

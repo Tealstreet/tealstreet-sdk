@@ -2088,12 +2088,10 @@ pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
     }
 }
 /// The order's own row shows it cancelled with a fill of exactly zero.
-pub(super) fn cancelled_unfilled(body: &str, id: &str) -> bool {
-    order_end(body, id) == Some(OrderEnd::Cancelled)
-        && serde_json::from_str::<Reply<'_>>(body)
-            .ok()
-            .and_then(|reply| row(reply.data)?.filled())
-            == Some(0.0)
+pub(super) fn cancelled_fill(body: &str, id: &str) -> Option<f64> {
+    order_end(body, id).filter(|end| *end == OrderEnd::Cancelled)?;
+    let reply = serde_json::from_str::<Reply<'_>>(body).ok()?;
+    row(reply.data)?.filled()
 }
 fn read_step(link: Link, params: Params) -> Step {
     Step {
@@ -2810,6 +2808,22 @@ impl Run {
             .kind(ErrorKind::Rejected)
             .outcome(Outcome::Rejected)
         })
+    }
+    /// `step` could not be issued, so nothing of it was sent: it is told like those behind it.
+    pub(super) fn refuse(&mut self, write: usize, step: Step, error: VenueError) -> VenueError {
+        self.writes.record_failure(write, &step.call, error.clone());
+        if let (
+            Call::Cancel {
+                link: Some(link), ..
+            },
+            Some(cascade),
+        ) = (&step.call, self.job.cascade.as_mut())
+        {
+            cascade.not_sent(*link, "its cancel wasn’t sent");
+        }
+        self.job.steps.push_front(step);
+        self.abandon(&error);
+        self.failure(error)
     }
     /// A cascade's serial Plan ending early: every cancel it never attempted is
     /// reported not cancelled, with the cause, in its row and in the terminal text.
