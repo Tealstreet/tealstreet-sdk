@@ -24,19 +24,20 @@ const REFUSED: &str = r#"{"code":110411,"msg":"would immediately trigger"}"#;
 
 impl Stopped {
     /// Stops the next `times` placements here.
-    fn stop(self, times: usize) {
+    fn stop(self, h: &Harness, times: usize) {
+        let refused = std::iter::repeat_n(Error::Stale, times);
+        let mut refusals = h.engine.venue().trading.refusals.lock().unwrap();
         match self {
-            Call => trading::REFUSALS
-                .with_borrow_mut(|r| r.calls.extend(std::iter::repeat_n(Error::Stale, times))),
-            Leg => trading::REFUSALS
-                .with_borrow_mut(|r| r.legs.extend(std::iter::repeat_n(Error::Stale, times))),
+            Call => refusals.calls.extend(refused),
+            Leg => refusals.legs.extend(refused),
             Signing => SIGNING_FAILURES.set(times),
             Release => RELEASE_VETOES.set(times),
         }
     }
     /// Every stop armed was used, so the case was really exercised.
-    fn used(self) {
-        trading::REFUSALS.with_borrow(|r| assert!(r.calls.is_empty() && r.legs.is_empty()));
+    fn used(self, h: &Harness) {
+        let refusals = h.engine.venue().trading.refusals.lock().unwrap();
+        assert!(refusals.calls.is_empty() && refusals.legs.is_empty());
         assert_eq!(SIGNING_FAILURES.get(), 0, "{self:?}");
         assert_eq!(RELEASE_VETOES.get(), 0, "{self:?}");
     }
@@ -51,7 +52,7 @@ fn failure(h: &Harness) -> &VenueError {
     &h.failures[0]
 }
 fn unprotected(h: &Harness, at: Stopped) {
-    at.used();
+    at.used(h);
     assert!(h.requests.is_empty(), "{at:?}: {:?}", h.requests);
     let error = failure(h);
     assert!(error.message.ends_with(GONE), "{at:?}: {error:?}");
@@ -87,9 +88,9 @@ fn a_replacement_that_never_left_puts_the_old_stop_back_once() {
     for at in EACH {
         let mut h = guarded_stop(true);
         edit_stop(&mut h);
-        at.stop(1);
+        at.stop(&h, 1);
         cancel_stop(&mut h);
-        at.used();
+        at.used(&h);
         let [body] = posts(&h)[..] else {
             panic!("{at:?}: {:?} {:?}", h.sent, h.failures)
         };
@@ -132,7 +133,7 @@ fn a_put_back_that_never_left_either_keeps_both_reasons() {
     for at in EACH {
         let mut h = guarded_stop(true);
         edit_stop(&mut h);
-        at.stop(2);
+        at.stop(&h, 2);
         cancel_stop(&mut h);
         assert!(posts(&h).is_empty(), "{at:?}");
         assert!(failure(&h).message.contains(UNPREPARED), "{at:?}");
@@ -147,9 +148,9 @@ fn a_put_back_that_never_left_after_a_refusal_keeps_the_refusal() {
         let mut h = guarded_stop(true);
         edit_stop(&mut h);
         cancel_stop(&mut h);
-        at.stop(1);
+        at.stop(&h, 1);
         h.reply(REFUSED);
-        at.used();
+        at.used(&h);
         assert_eq!(posts(&h).len(), 1, "{at:?}: only the refused replacement");
         assert!(h.requests.is_empty(), "{at:?}");
         let error = failure(&h);
@@ -173,7 +174,7 @@ fn a_put_back_bingx_refuses_or_leaves_unclear_is_never_resent() {
         for refused in [true, false] {
             let mut h = guarded_stop(true);
             edit_stop(&mut h);
-            at.stop(1);
+            at.stop(&h, 1);
             cancel_stop(&mut h);
             if refused {
                 h.reply(REFUSED);
@@ -207,7 +208,7 @@ fn an_order_that_filled_during_the_move_is_not_put_back() {
             o.filled = 0.25;
             o.remaining = o.amount - 0.25;
         });
-        at.stop(1);
+        at.stop(&h, 1);
         h.collect();
         assert!(posts(&h).is_empty(), "{at:?}");
         unprotected(&h, at);
@@ -232,9 +233,9 @@ fn an_order_whose_tp_sl_is_in_doubt_is_not_put_back() {
                     text: seen,
                 },
             );
-            at.stop(1);
+            at.stop(&h, 1);
             h.collect();
-            at.used();
+            at.used(&h);
             assert!(posts(&h).is_empty(), "{at:?}");
             assert!(h.requests.is_empty(), "{at:?}: {:?}", h.requests);
             let error = failure(&h);
@@ -254,7 +255,7 @@ fn an_order_whose_tp_sl_is_in_doubt_is_not_put_back() {
 fn a_closing_limit_or_split_stop_that_never_left_puts_nothing_back() {
     for at in EACH {
         let mut h = closing_limit();
-        at.stop(1);
+        at.stop(&h, 1);
         cancel_limit(&mut h);
         assert!(posts(&h).is_empty(), "{at:?}");
         unprotected(&h, at);
@@ -272,7 +273,7 @@ fn a_closing_limit_or_split_stop_that_never_left_puts_nothing_back() {
         h.engine.store_mut().set_markets(vec![native]);
         h.engine.store_mut().set_positions(vec![position()]);
         edit_stop(&mut h);
-        at.stop(1);
+        at.stop(&h, 1);
         cancel_stop(&mut h);
         assert!(posts(&h).is_empty(), "{at:?}");
         unprotected(&h, at);

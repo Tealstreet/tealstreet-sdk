@@ -228,6 +228,8 @@ struct Job {
     gone_entries: HashMap<String, String>,
 }
 struct Run {
+    #[cfg(test)]
+    refusals: std::sync::Arc<std::sync::Mutex<Refusals>>,
     job: Job,
     writes: Journals,
     plan: Plan,
@@ -523,13 +525,11 @@ pub(crate) struct Refusals {
     pub calls: VecDeque<Error>,
     pub legs: VecDeque<Error>,
 }
-#[cfg(test)]
-thread_local! {
-    pub(crate) static REFUSALS: std::cell::RefCell<Refusals> = Default::default();
-}
 
 #[derive(Default)]
 pub struct Trading {
+    #[cfg(test)]
+    pub(crate) refusals: std::sync::Arc<std::sync::Mutex<Refusals>>,
     replacement_ids: VecDeque<String>,
     jobs: HashMap<CommandId, Run>,
     references: HashMap<String, protection::References>,
@@ -1206,6 +1206,8 @@ impl Trading {
             self.jobs.insert(
                 id,
                 Run {
+                    #[cfg(test)]
+                    refusals: self.refusals.clone(),
                     job,
                     writes,
                     plan,
@@ -1295,7 +1297,7 @@ impl Trading {
             };
             #[cfg(test)]
             let refused = (intent == Some(Intent::Place))
-                .then(|| REFUSALS.with_borrow_mut(|refusals| refusals.legs.pop_front()))
+                .then(|| run.refusals.lock().unwrap().legs.pop_front())
                 .flatten();
             #[cfg(not(test))]
             let refused = None;
@@ -2428,7 +2430,7 @@ impl Trading {
     ) -> Result<(), Error> {
         #[cfg(test)]
         if run.job.cancelled
-            && let Some(reason) = REFUSALS.with_borrow_mut(|refusals| refusals.calls.pop_front())
+            && let Some(reason) = run.refusals.lock().unwrap().calls.pop_front()
         {
             return Err(reason);
         }
