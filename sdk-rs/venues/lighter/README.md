@@ -105,8 +105,9 @@ read), and `tx?by=hash` for a placement whose row has not appeared. An `open` or
 cancellation (`canceled-margin-not-allowed`, `-post-only`, `-reduce-only`,
 `-position-not-allowed`, `-too-much-slippage`, `-not-enough-liquidity`,
 `-self-trade`, `-invalid-balance`), an unfilled market/IOC order that ended
-(`canceled`, `canceled-expired`, ...), or a failed transaction (`status` 0) refuses it
-`Rejected` with the venue reason and withdraws the optimistic row. Only exact
+(`canceled`, `canceled-expired`, ...), or a failed transaction (`status` 0 with a reason
+in `event_info`, or for a group in its `oe`) refuses it `Rejected` with the venue reason and code, and
+withdraws the optimistic row. A `status` 0 that gives no code or text proves nothing. Only exact
 statuses resolve: `in-progress`, an unlisted spelling and a non-trigger `pending`
 keep polling. A mix of refused and live lots, or no proof by the bound, is
 Unknown; nothing is resent.
@@ -143,7 +144,10 @@ has another shape than a single order's (recorded 2026-12-29): it lists its orde
 `to` and `t` under `oe`. Some
 refused: a known partial result that names the refused leg and its reason, keeps the
 live IDs, and carries each leg's role and result in `elements`. A refused entry refuses
-its stops, whose rows may lag. A stop ended as `canceled-child` was placed only if its
+its stops, whose rows may lag. Lighter lists the rows together, 0.9 seconds after the answer when
+measured; a late refusal lists none, and just the failed transaction (`status` 0) reports it, in
+Lighter's own words: a group's entry is never reduce-only, so `21738` does not say that it was.
+A row missing beside a resting entry is decided the same way. A stop ended as `canceled-child` was placed only if its
 entry rested and then ended with no fill: Lighter also cancels the stops when the trader
 cancels a partly filled entry, and that position has none. A leg with no decision by the
 bound is Unknown, and nothing is resent. Until then a cancel or edit of a leg by its
