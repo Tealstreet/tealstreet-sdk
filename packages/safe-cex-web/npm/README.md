@@ -169,6 +169,11 @@ Until the server has sent the account's prices, positions and orders again:
 - An order already sent is never sent again. An answer that comes back after the sleep still counts, and
   the order ends as the exchange said. With no answer within the order's time limit it fails with
   `outcome: 'unknown'`: check the open orders. Some devices count the sleep toward that limit.
+- Chasers and TWAPs run on the server, but the browser signs their orders. A TWAP part that falls due while
+  the browser sleeps is skipped and not made up later; the TWAP goes on with its next part.
+- A chaser that needs a new price while the browser sleeps is ended by the server. Its last order may still
+  be open and can fill: the server keeps trying to cancel it for a while, but the browser must be awake to
+  sign that. Check the open orders after a sleep.
 - A clock set forward by more than 10 seconds looks the same and costs one reconnect.
 
 ## When the data is current
