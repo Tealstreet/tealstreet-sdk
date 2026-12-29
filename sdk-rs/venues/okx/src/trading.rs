@@ -4917,6 +4917,14 @@ impl Okx {
             (false, false) => SwapEnd::NotSent,
         };
         let left_behind = job.swap.as_ref().and_then(|a| a.left_behind(swap_end));
+        // Why the pair isn't there comes first, whatever then stopped the put-back.
+        if let Some(swap) = &job.swap
+            && matches!(swap.source, SwapSource::Pair(_))
+            && let Some(first) = &swap.refusal
+            && !error.message.starts_with(&first.message)
+        {
+            error.message = format!("{}; {}", first.message, error.message);
+        }
         if let Some(words) = &left_behind
             && error.protection != Some(safe_cex_engine::error::Protection::Restored)
         {
