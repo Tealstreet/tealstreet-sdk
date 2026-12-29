@@ -5,7 +5,7 @@ use super::*;
 use crate::wire::OrderRow;
 use safe_cex_engine::error::{CANCEL_HELD, ErrorCause, already_filled, closed_unconfirmed};
 use safe_cex_engine::stop_move::{SHOWN_WAIT_MS, names};
-use safe_cex_engine::write_plan::ElementResult;
+use safe_cex_engine::write_plan::{Element, ElementOutcome, ElementResult};
 
 const LOOK_MS: f64 = 250.0;
 /// Looks between two order reads.
@@ -15,10 +15,6 @@ const FINAL_RETRY_MS: f64 = 200.0;
 /// Auto stop loss's own client ID namespace.
 const AUTO_STOP_TAG: &str = "0x74736173";
 const TOO_SMALL: &str = "Order must have minimum value of $10.";
-
-/// Ends the text of an entry never reached: trying again protects its filled part.
-pub(super) const NOT_REACHED: &str =
-    "was not cancelled, because cancelling the other orders failed. Try it again.";
 
 /// Starts the text of an entry's own unconfirmed cancel, which also says what its filled part has.
 pub(super) const CANCEL_UNCONFIRMED: &str = "Cancelling your ";
@@ -100,12 +96,20 @@ impl Filled {
     }
 }
 
+/// An order left open, and why, in the words the user reads.
+struct Kept {
+    id: String,
+    text: String,
+}
+
 pub(super) struct Cover {
     stage: Stage,
     /// Entries not judged yet.
     entries: Vec<Order>,
     /// Every order this command names: a stop it cancels itself is not replaced.
     named: HashSet<String>,
+    /// The same orders as the command lists them: their IDs and client IDs.
+    targets: Vec<(String, Option<String>)>,
     dexes: VecDeque<String>,
     judged: Vec<Filled>,
     /// Entries that need no stop of their own.
@@ -116,8 +120,13 @@ pub(super) struct Cover {
     ended_first: Vec<VenueError>,
     /// The final error names every order already.
     told_all: bool,
-    /// Orders left open, in the words the user reads.
-    kept: Vec<String>,
+    kept: Vec<Kept>,
+    /// What a lost answer leaves open besides the named orders.
+    unproven: Option<String>,
+    /// Entries whose own turn began, and why the command ended before their cancel. Another try
+    /// could place a second stop, so the engine gets a reason and makes none.
+    begun: HashSet<String>,
+    ended_by: String,
     /// Orders this command did cancel, named beside a held one.
     cancelled: Vec<String>,
     wait: Option<Wait>,
@@ -158,6 +167,33 @@ fn stored_position(store: &safe_cex_engine::Store, entry: &Order) -> f64 {
 }
 
 impl Cover {
+    fn new(
+        entries: Vec<Order>,
+        named: HashSet<String>,
+        targets: Vec<(String, Option<String>)>,
+        dexes: VecDeque<String>,
+    ) -> Self {
+        Self {
+            stage: Stage::Judging,
+            entries,
+            named,
+            targets,
+            dexes,
+            judged: Vec::new(),
+            plain: Vec::new(),
+            filled: VecDeque::new(),
+            now: None,
+            ended_first: Vec::new(),
+            told_all: false,
+            kept: Vec::new(),
+            unproven: None,
+            begun: HashSet::new(),
+            ended_by: String::new(),
+            cancelled: Vec::new(),
+            wait: None,
+            reading: None,
+        }
+    }
     pub(super) fn waiting(&self) -> bool {
         self.wait.is_some()
     }
@@ -182,11 +218,73 @@ impl Cover {
             .map(|order| order.symbol.as_str())
     }
     fn keep(&mut self, filled: &Filled, reason: &str) {
-        self.kept.push(format!(
-            "Your {} was not cancelled. {} of it has filled, and {reason}: {CANCEL_HELD}",
-            filled.named(),
-            filled.filled
-        ));
+        self.hold(&filled.entry, held(filled, reason));
+    }
+    fn hold(&mut self, order: &Order, text: String) {
+        self.kept.push(Kept {
+            id: order.id.clone(),
+            text,
+        });
+    }
+    /// One result for each order the command names, in its order, then what is unproven besides.
+    /// The journal has one row per write, and a stop's comes before its entry's.
+    pub(super) fn outcomes(&self, journal: &write_plan::Journal) -> Vec<ElementOutcome> {
+        let sent = journal.cancelled();
+        let own = self.targets.iter().map(|(id, client)| {
+            let result = (sent.get(id.as_str()).cloned()).unwrap_or_else(|| self.unsent(id));
+            (client.clone(), result)
+        });
+        let waiting = (self.now.as_ref()).filter(|_| journal.sending_stop(|id| self.names(id)));
+        let besides = (self.unproven.clone()).or_else(|| Some(self.lost_stop(waiting?)));
+        let besides = besides.map(|text| {
+            let mut error = VenueError::new(text).outcome(Outcome::Unknown);
+            error.presents = true;
+            let error = Box::new(error);
+            (None, ElementResult::Unknown { error })
+        });
+        own.chain(besides)
+            .enumerate()
+            .map(|(index, (client_order_id, result))| ElementOutcome {
+                element: Element {
+                    index,
+                    client_order_id,
+                    role: None,
+                },
+                result,
+            })
+            .collect()
+    }
+    /// Why no cancel went out for this order. One never reached has no reason of its own, so
+    /// the engine still gives it its turn.
+    fn unsent(&self, id: &str) -> ElementResult {
+        let kept = self.kept.iter().find(|kept| kept.id == id);
+        let waiting = (self.now.as_ref())
+            .filter(|now| self.stage == Stage::Placing && now.entry.id == id)
+            .map(|filled| held(filled, &unconfirmed_reason(filled)));
+        let text = kept.map(|kept| kept.text.clone()).or(waiting);
+        let error = text.map(|text| {
+            let mut error = VenueError::new(text)
+                .kind(ErrorKind::Rejected)
+                .outcome(Outcome::Rejected);
+            error.presents = true;
+            Box::new(error)
+        });
+        let error = error.or_else(|| {
+            let ended = VenueError::new(self.ended_by.clone()).outcome(Outcome::NotSent);
+            (self.begun.contains(id)).then(|| Box::new(ended))
+        });
+        ElementResult::NotSent { error }
+    }
+    /// What an unanswered write about the separate stop leaves open.
+    fn lost_stop(&self, filled: &Filled) -> String {
+        match self.stage {
+            Stage::Topping => late_fill_bare(filled, filled.size, "was not confirmed"),
+            Stage::Dropping => both_stops(filled),
+            _ => format!(
+                "A separate stop at {} may still be open. Check your open orders.",
+                filled.stop
+            ),
+        }
     }
     pub(super) fn note_cancelled(&mut self, order: &Order) {
         // The separate stop it takes back is not an order the user named.
@@ -223,18 +321,16 @@ impl Cover {
             many => format!("{} other orders were cancelled. ", many.len()),
         };
         let ended = self.ended_first.iter().map(|error| error.message.as_str());
-        let stayed: Vec<_> = ended.chain(self.kept.iter().map(String::as_str)).collect();
+        let stayed: Vec<_> = ended
+            .chain(self.kept.iter().map(|kept| kept.text.as_str()))
+            .collect();
         format!("{went}{}", stayed.join(" "))
     }
-    /// The entries never reached, after an end no write may follow.
-    fn keep_rest(&mut self) {
-        for order in self.entries.drain(..) {
-            self.kept
-                .push(format!("Your {} {NOT_REACHED}", entry_text(&order)));
-        }
-        for filled in std::mem::take(&mut self.filled) {
-            self.keep(&filled, "a separate stop for that part was not tried");
-        }
+    /// No write may follow this command's end: the entries never reached are the engine's to
+    /// try again.
+    fn leave_rest(&mut self) {
+        self.entries.clear();
+        self.filled.clear();
     }
     fn kept_error(&self) -> VenueError {
         let unproven = |error: &VenueError| error.outcome == Some(Outcome::Unknown);
@@ -254,6 +350,19 @@ impl Cover {
     }
 }
 
+fn held(filled: &Filled, reason: &str) -> String {
+    format!(
+        "Your {} was not cancelled. {} of it has filled, and {reason}: {CANCEL_HELD}",
+        filled.named(),
+        filled.filled
+    )
+}
+fn unconfirmed_reason(filled: &Filled) -> String {
+    format!(
+        "a separate stop at {} for that part wasn’t confirmed, so it may still be open. Check your open orders",
+        filled.stop
+    )
+}
 fn unread(order: &Order) -> String {
     format!(
         "Your {} was not cancelled, because Hyperliquid did not say how much of it has filled: {CANCEL_HELD}",
@@ -270,6 +379,9 @@ impl Hyperliquid {
         orders: Vec<Order>,
     ) -> (VecDeque<Step>, Option<Box<Cover>>) {
         let named: HashSet<String> = orders.iter().map(|order| order.id.clone()).collect();
+        let targets = (orders.iter())
+            .map(|order| (order.id.clone(), order.client_order_id.clone()))
+            .collect();
         let known = cx.store.loaded().orders && !cx.store.loaded().orders_stale;
         let (entries, plain): (Vec<_>, Vec<_>) = orders.into_iter().partition(|order| {
             order.kind == OrderType::Limit
@@ -297,24 +409,8 @@ impl Hyperliquid {
                 dexes.push_back(dex);
             }
         }
-        let cover = (!entries.is_empty()).then(|| {
-            Box::new(Cover {
-                stage: Stage::Judging,
-                entries,
-                named,
-                dexes,
-                judged: Vec::new(),
-                plain: Vec::new(),
-                filled: VecDeque::new(),
-                now: None,
-                ended_first: Vec::new(),
-                told_all: false,
-                kept: Vec::new(),
-                cancelled: Vec::new(),
-                wait: None,
-                reading: None,
-            })
-        });
+        let cover =
+            (!entries.is_empty()).then(|| Box::new(Cover::new(entries, named, targets, dexes)));
         (steps, cover)
     }
 
@@ -398,6 +494,7 @@ impl Hyperliquid {
                             filled.size,
                             cloid,
                         )));
+                        cover.begun.insert(filled.entry.id.clone());
                         cover.now = Some(filled);
                         cover.stage = Stage::Placing;
                         false
@@ -527,10 +624,10 @@ impl Hyperliquid {
         if cover.stage == Stage::Judging {
             cover.dexes.clear();
             for filled in std::mem::take(&mut cover.judged) {
-                cover.kept.push(unread(&filled.entry));
+                cover.hold(&filled.entry, unread(&filled.entry));
             }
             for order in std::mem::take(&mut cover.entries) {
-                cover.kept.push(unread(&order));
+                cover.hold(&order, unread(&order));
             }
             self.read_judgement(cx);
             return;
@@ -1005,6 +1102,7 @@ impl Hyperliquid {
             return Some(error);
         }
         let words = error.message.clone();
+        cover.ended_by.clone_from(&words);
         let definite = error.kind != Some(ErrorKind::RateLimited)
             && match error.outcome {
                 Some(Outcome::NotSent) => error.kind != Some(ErrorKind::Timeout),
@@ -1018,15 +1116,16 @@ impl Hyperliquid {
             // The orders that needed no stop failed: the rest are still judged and told.
             Stage::Judging | Stage::Next | Stage::Clearing | Stage::Closing => {
                 if let Some(filled) = cover.now.take() {
+                    let covered = format!("{}.", so_far(&filled));
                     error.message = format!(
-                        "{CANCEL_UNCONFIRMED}{} wasn’t confirmed, so it may still be open. {}. {words}",
+                        "{CANCEL_UNCONFIRMED}{} wasn’t confirmed, so it may still be open. {covered} {words}",
                         filled.named(),
-                        so_far(&filled)
                     );
+                    cover.unproven = Some(covered);
                     error.outcome = Some(Outcome::Unknown);
                     error.presents = true;
                 }
-                cover.keep_rest();
+                cover.leave_rest();
                 if cover.has_told() {
                     // Kept text replaces the engine's own, so it says the unconfirmed part itself.
                     if !error.presents {
@@ -1069,7 +1168,7 @@ impl Hyperliquid {
                         format!("a separate stop for that part could not be sent ({words})");
                     cover.keep(&filled, &reason);
                 }
-                cover.keep_rest();
+                cover.leave_rest();
                 let mut told = cover.kept_error();
                 told.kind = error.kind;
                 Some(told)
@@ -1093,10 +1192,11 @@ impl Hyperliquid {
                         self.pump_trades(cx);
                         return None;
                     }
+                    cover.unproven = Some(late.clone());
                     error.message = late;
                     error.presents = true;
                 }
-                cover.keep_rest();
+                cover.leave_rest();
                 if cover.has_told() {
                     error.message = format!("{} {}", error.message, cover.told());
                 }
@@ -1110,8 +1210,9 @@ impl Hyperliquid {
                         self.pump_trades(cx);
                         return None;
                     }
+                    cover.unproven = Some(both_stops(&filled));
                 }
-                cover.keep_rest();
+                cover.leave_rest();
                 if cover.has_told() {
                     error.message = format!("{} {}", error.message, cover.told());
                     error.presents = true;
@@ -1127,6 +1228,7 @@ impl Cover {
     /// what fills meanwhile, that part can be large enough for one.
     fn clear_bare(&mut self, store: &safe_cex_engine::Store, mut filled: Filled) -> Step {
         filled.placed = None;
+        self.begun.insert(filled.entry.id.clone());
         let entry = store.order(&filled.entry.id).unwrap_or(&filled.entry);
         let entry = entry.clone();
         self.now = Some(filled);
@@ -1160,13 +1262,10 @@ fn listed<'a>(store: &'a safe_cex_engine::Store, filled: &Filled) -> Option<&'a 
 /// Nobody can say whether the separate stop rests, so it counts as missing and is not sent again.
 fn unconfirmed(cover: &mut Cover) -> VenueError {
     if let Some(filled) = cover.now.take() {
-        let reason = format!(
-            "a separate stop at {} for that part wasn’t confirmed, so it may still be open. Check your open orders",
-            filled.stop
-        );
-        cover.keep(&filled, &reason);
+        cover.unproven = Some(cover.lost_stop(&filled));
+        cover.keep(&filled, &unconfirmed_reason(&filled));
     }
-    cover.keep_rest();
+    cover.leave_rest();
     let mut error = cover.kept_error();
     error.outcome = Some(Outcome::Unknown);
     error
@@ -1266,5 +1365,29 @@ fn separate_stop(filled: &Filled, amount: f64, cloid: String) -> PlaceOrderOpts 
         // It never grows with the position.
         attached_stop_scope: Some(AttachedStopScope::Order),
         replaces_order_id: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No cancel of it was even begun, and its separate stop may rest: without a reason of its
+    /// own the engine would try the entry again and could place a second stop.
+    #[test]
+    fn an_entry_with_a_separate_stop_never_asks_for_another_try() {
+        let targets = ["9", "20"].map(|id| (id.to_owned(), None));
+        let (named, dexes) = (HashSet::new(), VecDeque::new());
+        let mut cover = Cover::new(Vec::new(), named, targets.into(), dexes);
+        cover.begun.insert("9".into());
+        cover.ended_by = "why".into();
+        let rows = cover.outcomes(&write_plan::Journal::default());
+        let reasons: Vec<_> = (rows.iter())
+            .map(|row| match &row.result {
+                ElementResult::NotSent { error } => error.as_ref().map(|own| &*own.message),
+                _ => panic!("nothing was sent"),
+            })
+            .collect();
+        assert_eq!(reasons, [Some("why"), None]);
     }
 }

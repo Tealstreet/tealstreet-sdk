@@ -703,11 +703,28 @@ impl Venue for BitunixFutures {
                     cx.notice(Level::Warn, code::STREAM_MALFORMED, e);
                 }
             }
-            Err(e) => cx.notice(
-                Level::Warn,
-                code::STREAM_MALFORMED,
-                format!("invalid Bitunix frame: {e}"),
-            ),
+            Err(e) => {
+                #[derive(serde::Deserialize)]
+                struct Topic<'a> {
+                    ch: &'a str,
+                }
+                // The update is lost: handle it as a position event without data.
+                if private
+                    && serde_json::from_str::<Topic<'_>>(text)
+                        .is_ok_and(|event| event.ch == "position")
+                {
+                    let lost = Message {
+                        ch: "position".into(),
+                        ..Message::default()
+                    };
+                    self.private_message(cx, &lost);
+                }
+                cx.notice(
+                    Level::Warn,
+                    code::STREAM_MALFORMED,
+                    format!("invalid Bitunix frame: {e}"),
+                );
+            }
         }
     }
     fn on_close(&mut self, _: &mut Cx<'_, Pending>, _: SocketId, _: u16) {}

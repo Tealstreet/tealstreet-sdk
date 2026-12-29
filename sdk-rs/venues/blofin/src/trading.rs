@@ -304,6 +304,8 @@ struct Job {
 struct Owed {
     /// The first row is a leg removal and the second its fallback cancel.
     leg_fallback: bool,
+    /// How that removal itself ended, for when its fallback cancel changes nothing.
+    leg_removal: Option<ElementResult>,
     /// The orders a cancel names, in the command's order.
     named: Vec<String>,
     /// The order each journal row cancels, by its native ID.
@@ -1167,19 +1169,34 @@ impl Job {
     }
 
     fn settle_write(&mut self, index: Option<usize>, results: Vec<ElementResult>) {
-        if let (Some(writes), Some(index)) = (&mut self.writes, index) {
-            // The first row is the named order's: how its fallback cancel ended is its result.
-            if let (true, 1, [own]) = (self.owed.leg_fallback, index, results.as_slice())
-                && !matches!(own, ElementResult::NotSent { .. })
-            {
-                let _ = writes.record(0, own.clone());
-            }
+        if let Some(index) = index {
             for (offset, result) in results.into_iter().enumerate() {
-                let recorded = writes.record(index + offset, result);
-                debug_assert!(recorded.is_ok(), "BloFin reporting index missing");
+                self.record_write(index + offset, result);
             }
         }
         self.pending_write = None;
+    }
+
+    /// The journal's one writer. A leg removal's first row is the named leg's: once its fallback
+    /// cancel is sent, that one's result is the leg's too, unless that cancel changed nothing.
+    fn record_write(&mut self, index: usize, result: ElementResult) {
+        let Some(writes) = &mut self.writes else {
+            return;
+        };
+        let own = match index {
+            0 if self.owed.leg_fallback => {
+                self.owed.leg_removal = Some(result.clone());
+                None
+            }
+            1 if self.owed.leg_fallback => match result {
+                ElementResult::NotSent { .. } => self.owed.leg_removal.clone(),
+                _ => Some(result.clone()),
+            },
+            _ => None,
+        };
+        let own = own.is_none_or(|own| writes.record(0, own).is_ok());
+        let recorded = writes.record(index, result).is_ok();
+        debug_assert!(own && recorded, "BloFin reporting index missing");
     }
 
     fn settle_pending(&mut self, error: &VenueError) {
@@ -3937,16 +3954,13 @@ impl Blofin {
         if let Some(index) = write_index {
             let count = step.element_count();
             active.job.pending_write = Some((index, count));
-            if let Some(writes) = &mut active.job.writes {
-                for offset in 0..count {
-                    let recorded = writes.record(
-                        index + offset,
-                        ElementResult::Unknown {
-                            error: Box::new(unknown("Write dispatched; awaiting outcome")),
-                        },
-                    );
-                    debug_assert!(recorded.is_ok(), "BloFin reporting index missing");
-                }
+            for offset in 0..count {
+                active.job.record_write(
+                    index + offset,
+                    ElementResult::Unknown {
+                        error: Box::new(unknown("Write dispatched; awaiting outcome")),
+                    },
+                );
             }
         }
         let plan = active.plan.clone().expect("admitted Plan");
@@ -5254,6 +5268,10 @@ impl Blofin {
                         found_gone.push((index, canceled));
                         let row = request.write_index.filter(|_| !canceled);
                         job.owed.gone.extend(row.map(|first| first + index));
+                        // The named leg's own row ends as its fallback cancel does.
+                        if job.owed.leg_fallback && row == Some(1) {
+                            job.owed.gone.push(0);
+                        }
                         let end = canceled.then_some(OrderEnd::Cancelled);
                         self.cancel_found_gone(cx, request.command, target, end);
                     }

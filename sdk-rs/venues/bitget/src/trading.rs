@@ -4522,7 +4522,7 @@ impl BitgetFutures {
                     }
                 }
             }
-            if job.is_plain_cancel() && request.call.path == paths::BATCH_CANCEL {
+            if request.call.path == paths::BATCH_CANCEL {
                 job.cancel_rows = batch_cancel_rows(&job.intent, orders, &accepted, failure_list);
             }
             if !failures.is_empty() {
@@ -6265,8 +6265,12 @@ fn batch_cancel_rows(
     accepted: &HashSet<String>,
     failures: &[Failure],
 ) -> Vec<ElementResult> {
-    let Command::CancelOrders { ids: named, .. } = intent else {
-        return Vec::new();
+    let named: Vec<&str> = match intent {
+        Command::CancelOrders { ids, .. } => ids.iter().map(String::as_str).collect(),
+        Command::CancelOrdersWithSymbols { orders, .. } => {
+            orders.iter().map(|named| named.id.as_str()).collect()
+        }
+        _ => return Vec::new(),
     };
     let row = |id: &str| {
         let order = orders.iter().find(|o| o.id == id || native_id(o) == id)?;

@@ -1,7 +1,7 @@
 //! TEAL-1306: a cancel of several orders sends every cancel it can, in Bitget's own
 //! batches, and answers for each order.
 mod support;
-use safe_cex_engine::model::{Order, OrderStatus, OrderType};
+use safe_cex_engine::model::{CancelOrderRef, Order, OrderStatus, OrderType};
 use safe_cex_engine::{Command, ErrorKind, Outcome, VenueError};
 use serde_json::{Value, json};
 use support::*;
@@ -108,6 +108,33 @@ fn a_refused_cancel_in_any_place_stops_no_other() {
             h.engine.store().order(&refused).unwrap().status,
             OrderStatus::Open
         );
+    }
+}
+
+/// A cancel that names each order's symbol goes out in the same batches.
+#[test]
+fn a_refused_cancel_with_its_symbol_keeps_every_other_result() {
+    for own_orders in [false, true] {
+        for at in 0..3 {
+            let mut h = resting(3);
+            let named = ids(1..=3);
+            h.command(Command::CancelOrdersWithSymbols {
+                command: 7,
+                orders: (named.iter())
+                    .map(|id| CancelOrderRef {
+                        id: id.clone(),
+                        symbol: "BTCUSDT".into(),
+                    })
+                    .collect(),
+                own_orders,
+            });
+            assert_eq!(settle(&mut h, &[(&named[at], "40762")]), [["1", "2", "3"]]);
+            let error = failure(&h);
+            assert_eq!(error.outcome, None);
+            let mut expected = ["applied"; 3];
+            expected[at] = "notSent";
+            assert_eq!(statuses(error), expected);
+        }
     }
 }
 
