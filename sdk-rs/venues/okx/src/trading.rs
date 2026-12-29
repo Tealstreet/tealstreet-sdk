@@ -622,8 +622,14 @@ impl Cascade {
 const NOTE_BUDGET: usize = 3_500;
 /// Without a cascade or an unlinked lot the detail is the plain cancel report.
 fn bounded_notes(cascade: &[Cascade], unlinked: &[String], notes: Vec<String>) -> String {
-    // A whole sentence brings its own full stop.
-    let detailed = notes.join_with(". ").replace(".. ", ". ");
+    let mut detailed = String::new();
+    for note in &notes {
+        // A whole sentence brings its own full stop.
+        if !detailed.is_empty() {
+            detailed.push_str(if detailed.ends_with('.') { " " } else { ". " });
+        }
+        detailed.push_str(note);
+    }
     let cascade: Vec<&str> = cascade
         .iter()
         .filter(|c| c.bracket())
@@ -823,16 +829,15 @@ impl CancelReport {
     }
 }
 /// 51400 covers a filled entry, whose stop now protects a position. So an entry with a named leg
-/// still to cancel is read first, and only a cancel with nothing filled lets that leg go.
-/// `independent`: the cancels behind a read still go out when it gets no answer.
+/// still to cancel is read next, and only a cancel with nothing filled lets that leg go.
+/// `independent`: the cancels behind a read still go out when it gets no answer. That bound is
+/// 120 calls, so no batch of the trader's own may stand before the read.
 fn read_gone_entries(
     job: &mut Job,
     acks: &[Ack<'_>],
     requested: &[Requested],
     mut independent: impl FnMut() -> bool,
 ) {
-    let regular = |step: &Step| step.path == "/api/v5/trade/cancel-batch-orders";
-    let at = (job.steps.iter().position(|step| !regular(step))).unwrap_or(job.steps.len());
     for (ack, target) in acks.iter().zip(requested) {
         let entry = target.id();
         if ack.s_code != "51400" || !(job.cancel_report.linked.iter()).any(|(own, _)| own == entry)
@@ -848,7 +853,7 @@ fn read_gone_entries(
                     safe_cex_engine::url::encode_component(entry)
                 ));
                 read.cascade = Some(CascadeStep::Gone(index));
-                job.steps.insert(at, read);
+                job.steps.push_front(read);
             }
             _ => job
                 .cancel_report

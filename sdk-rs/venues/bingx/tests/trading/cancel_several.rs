@@ -486,7 +486,7 @@ fn with_many(h: &mut Harness, ids: &[&str], count: usize) -> Vec<String> {
 /// read of it leave a cancel of any size its other orders.
 #[test]
 fn a_gone_entry_does_not_cut_a_large_cancel_short() {
-    for lost in [None, Some(Lost::Dropped), Some(Lost::TimedOut)] {
+    for lost in [None].into_iter().chain(LOST.map(Some)) {
         let mut h = linked_as("es", 0.0);
         let ids = with_many(&mut h, &["21", "22"], 150);
         cancel(&mut h, &ids.iter().map(String::as_str).collect::<Vec<_>>());
@@ -496,7 +496,9 @@ fn a_gone_entry_does_not_cut_a_large_cancel_short() {
         };
         assert_eq!(sent.len(), 151, "{lost:?}");
         let rows = statuses(failure(&h));
-        assert_eq!(rows[1], "notSent", "{lost:?}");
+        let own = if lost.is_some() { "unknown" } else { "notSent" };
+        assert_eq!(rows.len(), ids.len(), "{lost:?}");
+        assert_eq!(rows[..2], [own, "notSent"], "{lost:?}");
         assert!(rows[2..].iter().all(|row| row == "applied"), "{rows:?}");
     }
 }

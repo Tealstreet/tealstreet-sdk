@@ -460,7 +460,7 @@ fn a_portfolio_margin_entry_already_gone_keeps_its_stop_unless_it_ended_unfilled
 }
 
 /// A read of the gone entry that fails in any way keeps its own stop and no other: the cancels
-/// of another entry, its stop, a separate stop and a plain order all still go out.
+/// of another entry, its stop, a separate stop and 26 plain orders all still go out.
 #[test]
 fn a_failed_read_of_a_gone_entry_keeps_only_its_own_stop() {
     let other = LINK.replace("AbCd", "DcBa");
@@ -471,12 +471,13 @@ fn a_failed_read_of_a_gone_entry_keeps_only_its_own_stop() {
     let stop = |id: u64, client: &str| {
         algo_row(id, 's', "STOP_MARKET", true, "BOTH").replace(&format!("{LINK}s"), client)
     };
-    let entries = [
+    let mut entries = vec![
         row(77, &format!("{LINK}S")),
         row(87, &format!("{other}S")),
         row(81, "plain-81"),
-    ]
-    .join(",");
+    ];
+    entries.extend((1000..1025).map(|id| row(id, &format!("plain-{id}"))));
+    let entries = entries.join(",");
     let stops = [
         stop(201, &format!("{LINK}s")),
         stop(202, &format!("{other}s")),
@@ -489,7 +490,11 @@ fn a_failed_read_of_a_gone_entry_keeps_only_its_own_stop() {
             &format!("[{}]", stops.join(",")),
         );
         h.now += SETTLED_MS;
-        cancel_all(&mut h, &["77", "201", "87", "202", "203", "81"]);
+        let mut ids: Vec<String> = ["77", "201", "87", "202", "203", "81"]
+            .map(Into::into)
+            .into();
+        ids.extend((1000..1025).map(|id| id.to_string()));
+        cancel_all(&mut h, &ids.iter().map(String::as_str).collect::<Vec<_>>());
         let mut stops_cancelled = Vec::new();
         let mut reads = 0;
         for _ in 0..600 {
@@ -547,9 +552,8 @@ fn a_failed_read_of_a_gone_entry_keeps_only_its_own_stop() {
         stops_cancelled.sort();
         assert_eq!(stops_cancelled, ["202", "203"], "{lost}");
         let error = failure(&h);
-        let expected = [
-            "unknown", "notSent", "applied", "applied", "applied", "applied",
-        ];
+        let mut expected = vec!["unknown", "notSent"];
+        expected.resize(ids.len(), "applied");
         assert_eq!(statuses(error), expected, "{lost} {}", error.message);
     }
 }

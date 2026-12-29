@@ -1123,14 +1123,15 @@ mod serial_plans {
     #[test]
     fn serial_23_an_uncertain_write_keeps_the_cleanup() {
         let mut e = engine(Serial {
-            total: 4,
+            total: 6,
             cleanup: Some((3, 2)),
             ..Default::default()
         });
         command(&mut e, 0., None);
         admitted(&e);
         let (actions, _) = drive(&mut e, 0., ["ok:a", "unknown", "ok:c", "ok:d"]);
-        assert_eq!(e.venue.given_back, [false, false]);
+        assert_eq!(e.venue.given_back, [false, false, false]);
+        assert_eq!(e.venue.unissued, Some(Error::Capacity), "the call past the bound");
         let error = failed(&actions).expect("one terminal");
         assert_eq!(error.outcome, Some(crate::Outcome::Unknown));
     }
