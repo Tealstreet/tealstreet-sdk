@@ -267,14 +267,15 @@ The same rule covers a `limit` or `market` order with a non-zero `triggerPrice`:
 trigger, then goes out at its limit or at market. Adapters that never read the trigger there put
 the order straight on the book. `Venue::trigger_entries` says what a venue does instead:
 
-| Venue                                     | Result                                                                       |
-| ----------------------------------------- | ---------------------------------------------------------------------------- |
-| Bybit, Binance USD-M and Portfolio Margin | sent as `conditional`, keeps `reduceOnly` and `timeInForce`                  |
-| BloFin                                    | sent as `conditional`, keeps `reduceOnly`; good-till-cancelled only          |
-| Paradex                                   | sent as `conditional`, limit only, keeps `timeInForce`; `reduceOnly` refused |
-| OKX, WEEX                                 | sent as `conditional`, good-till-cancelled only; `reduceOnly` refused        |
-| Backpack                                  | sent as typed: its limit and market orders take a trigger                    |
-| Every other venue                         | refused `NotSent`                                                            |
+| Venue                                     | Result                                                                                          |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Bybit, Binance USD-M and Portfolio Margin | sent as `conditional`, keeps `reduceOnly` and `timeInForce`                                     |
+| BloFin                                    | sent as `conditional`, keeps `reduceOnly`; good-till-cancelled only                             |
+| Paradex                                   | sent as `conditional`, limit only, keeps `timeInForce`; `reduceOnly` refused                    |
+| OKX                                       | sent as `conditional`, good-till-cancelled only; `reduceOnly` in hedge mode, refused in one-way |
+| WEEX                                      | sent as `conditional`, good-till-cancelled only; `reduceOnly` refused                           |
+| Backpack                                  | sent as typed: its limit and market orders take a trigger                                       |
+| Every other venue                         | refused `NotSent`                                                                               |
 
 `close` with a trigger is refused everywhere the order would become a `conditional`. A flag the
 venue's trigger order cannot carry is refused, never dropped. A typed `conditional` with

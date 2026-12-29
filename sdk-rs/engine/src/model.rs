@@ -903,6 +903,13 @@ pub struct PlaceOrderOpts {
     pub replaces_order_id: Option<String>,
 }
 
+/// Why a venue that can't put `reduceOnly` on a trigger order refuses one (TEAL-1194, TEAL-1232).
+pub fn reduce_only_trigger_refusal(venue: &str) -> String {
+    format!(
+        "{venue} can't hold a reduce-only order with a trigger price. Use a stop-loss or take-profit instead."
+    )
+}
+
 /// How a venue takes a limit or market order that waits for `triggerPrice` (TEAL-1194).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriggerEntries {
@@ -1002,9 +1009,7 @@ impl PlaceOrderOpts {
         };
         let closing = self.close == Some(true);
         if (closing || self.reduce_only == Some(true)) && !reduce_only {
-            return Some(format!(
-                "{venue} can't hold a reduce-only order with a trigger price. Use a stop-loss or take-profit instead."
-            ));
+            return Some(reduce_only_trigger_refusal(venue));
         }
         if typed {
             return None;
