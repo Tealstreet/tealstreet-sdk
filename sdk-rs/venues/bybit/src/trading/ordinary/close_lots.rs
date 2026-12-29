@@ -25,11 +25,12 @@ pub(super) enum Refusal {
     Covered,
 }
 
-pub(super) fn refusal(code: i64, message: &str) -> Option<Refusal> {
+/// `one_way`: only there does a position on the order's own side leave none on the other.
+pub(super) fn refusal(code: i64, message: &str, one_way: bool) -> Option<Refusal> {
     (code == REDUCE_ONLY_REFUSED_CODE).then(|| {
         let message = message.to_ascii_lowercase();
-        if message.contains("position is zero")
-            || message.contains("same side with current position")
+        if message.contains("current position is zero")
+            || one_way && message.contains("same side with current position")
         {
             Refusal::Flat
         } else {
@@ -42,6 +43,8 @@ pub(super) fn refusal(code: i64, message: &str) -> Option<Refusal> {
 pub(super) struct Close {
     symbol: String,
     side: OrderSide,
+    /// The market is known to be in one-way mode.
+    one_way: bool,
     /// The orders its accepted lots became.
     pub placed: Vec<String>,
     /// Lots found nothing left, and nothing yet proves the side flat.
@@ -59,7 +62,7 @@ enum Read {
 }
 
 impl Close {
-    pub fn of(command: &Command) -> Option<Self> {
+    pub fn of(command: &Command, hedged: impl Fn(&str) -> Option<bool>) -> Option<Self> {
         let Command::PlaceOrders { orders, .. } = command else {
             return None;
         };
@@ -69,6 +72,7 @@ impl Close {
         (order.kind == OrderType::Market && order.reduce_only == Some(true)).then(|| Self {
             symbol: order.symbol.clone(),
             side: order.side,
+            one_way: hedged(&order.symbol) == Some(false),
             placed: Vec::new(),
             unproven: false,
             held: Vec::new(),
@@ -85,7 +89,7 @@ impl Close {
             match row {
                 Row::Accepted(_) => accepted = true,
                 Row::Refused { code, message } => {
-                    let refusal = refusal(*code, message).filter(|_| accepted)?;
+                    let refusal = refusal(*code, message, self.one_way).filter(|_| accepted)?;
                     if found != Some(Refusal::Flat) {
                         found = Some(refusal);
                     }
@@ -93,16 +97,6 @@ impl Close {
             }
         }
         found
-    }
-
-    /// The orders to record for an answer that placed `own`. The engine takes no placement answer
-    /// without an order: where every lot found nothing left, the one that closed the side is it.
-    pub fn answered_by(&self, own: Vec<String>) -> Vec<String> {
-        if own.is_empty() {
-            self.placed.last().cloned().into_iter().collect()
-        } else {
-            own
-        }
     }
 
     /// Bybit's own words, which the reported error replaces with ours.
