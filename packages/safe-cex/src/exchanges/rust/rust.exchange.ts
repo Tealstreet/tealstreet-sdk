@@ -203,7 +203,7 @@ import {
   rustPublicFeedIdentity,
   serveInProcessPublicData,
 } from './publicFeed';
-import { HeldOrdersKeeper, heldOrdersScopes, WHOLE_ACCOUNT, type HeldWrite } from './heldOrders';
+import { HeldOrdersKeeper, heldOrdersAccount, WHOLE_ACCOUNT, type HeldWrite } from './heldOrders';
 import { restartStateScope, restoreRestartState, saveRestartState } from './restartState';
 import { RUST_SOCKET_STALE_MS, RustSocketHandle } from './rustSockets';
 import { failedPrivateReadKind, startupDiagnosticTags } from './startupDiagnostics';
@@ -2728,7 +2728,7 @@ export class RustEngineExchange extends BaseExchange {
       ? restartStateScope(this.name, this.options.key, this.options.testnet === true)
       : undefined;
     if (this.frameFedEngine) {
-      this.heldOrdersKeeper = new HeldOrdersKeeper(this.name, heldOrdersScopes(this.name, this.options), {
+      this.heldOrdersKeeper = new HeldOrdersKeeper(this.name, heldOrdersAccount(this.name, this.options), {
         unanswered: () => {
           if (this.engineFailure || !this.host) throw this.engineFailure ?? new Error('no engine');
           return this.host.unansweredOrders?.();
@@ -4116,8 +4116,12 @@ export class RustEngineExchange extends BaseExchange {
         }
       }
     } catch (error) {
-      const outcome = classifiedError(error)?.outcome;
-      answered = outcome === 'notSent' || outcome === 'rejected';
+      try {
+        const outcome = classifiedError(error)?.outcome;
+        answered = outcome === 'notSent' || outcome === 'rejected';
+      } catch {
+        /* An unreadable failure is no answer, and reaches the caller as itself. */
+      }
       if (op === 'cancelOrders' || op === 'cancelOrdersWithSymbols') this.noteBracketLinks(error);
       // The web's placement failure names the order; a second raw report would only repeat it.
       const callerReports = op === 'placeOrders' && this.options.callerReportsPlacementFailures;

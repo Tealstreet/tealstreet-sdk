@@ -1078,11 +1078,12 @@ orders can be lost (TEAL-1371); an engine build without `heldOrders` is asked fo
 once and its `holdsUncertainWrites` reads false, and one that cannot answer counts as still holding. `holdsUncertainWrites` is true for as long as
 anything is held; `hasUnsettledWrites` counts only the first ask, up to its 30 s deadline, so a long hold
 never puts off a reload. A reload frees nothing: a new page engine holds what the account's earlier ones left
-unanswered (`heldOrders.ts`). In one page (a rebuild, a dead engine, changed settings) they hand
-it over in memory; for a page load each engine keeps its own localStorage entry (coin, send time, end of
+unanswered (`heldOrders.ts`). In one page (a rebuild, a dead engine, changed settings) they leave
+it in memory for the account's next engine and hand it to the open ones; without an id or a wallet to tell accounts
+apart that is every engine of that exchange; for a page load each engine keeps its own localStorage entry (coin, send time, end of
 the write's own wait), written before an order leaves, and nothing is refused when storage fails. An engine
 holds a Web Lock named as its entry, and another removes that entry only once it gets the lock. Entries are named
-by `ExchangeOptions.accountId` (a saved account's `syncId`), else by exchange and public wallet address; without
+by `ExchangeOptions.accountId` (a saved account's `syncId`), else by exchange and public wallet address, never the API key; without
 either nothing is stored. A carried hold lifts on a read sent after the write's own wait, or ends 10 minutes
 after the send. The source's engine (`refreshOrders`) bounds the reads. A plain Unknown
 cancel has no placement fence: for a source-refreshing venue,

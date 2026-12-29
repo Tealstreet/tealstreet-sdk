@@ -231,17 +231,22 @@ time its order left and the time until which it could still land: the send plus 
 wait, or the moment its answer was given up on.
 
 - **In one page** (a rebuild, a dead engine, changed settings) the closing
-  engine hands them to the account's other engines, or leaves them for its next one. This
-  needs no storage.
+  engine leaves them for the account's next one, and hands them to the open ones too. This
+  needs no storage. Accounts are told apart by exchange, the host's account id, network and
+  public wallet. Where that cannot say, as without an id and a wallet or when an account gets
+  its first id, every engine of that exchange that may be the account's takes the coin, and it
+  stays there for later ones until its 10 minutes are over.
 - **For a page load** each engine keeps one localStorage entry, written before an order leaves
   and after every answer or lift. It is named by the host's account id, else by exchange and
-  public wallet address; without either nothing is stored. The engine holds a Web Lock of the
+  public wallet address (never the API key); without either nothing is stored. An engine with
+  both also reads the entries named by its wallet. The engine holds a Web Lock of the
   entry's name while it lives. A new engine copies every entry of its account and removes one
   only once it gets that lock.
 
 The new engine passes each coin to `Engine::hold_orders`, marked at that moment or at the time
 its order could still land, whichever is later, so only a read sent a grace after that lifts it;
-the source's older list never does. This holds for the stamp rule of a source without
+the source's older list never does. A fence is never marked earlier than the one before it, so
+sealing the coin again does not shorten that. This holds for the stamp rule of a source without
 read covers too, which the wrapper asks for later snapshots.
 
 A coin may be one no read ever covers, such as a delisted one. So a carried hold ends 10

@@ -20,8 +20,8 @@ type HeldTimes = { sent: number; lands: number };
 type HeldOrders = Map<string, HeldTimes>;
 /** One coin of a write, `open` until its answer. */
 export type HeldWrite = HeldTimes & { coin: string; open: boolean };
-/** What an earlier engine left, its storage entry, if it has one, and whether this page closed it. */
-type Handover = { held: HeldOrders; entry?: string; closed?: boolean };
+/** What an earlier engine left, its storage entry, if it has one, and its account if this page closed it. */
+type Handover = { held: HeldOrders; entry?: string; from?: HeldOrdersAccount };
 
 type PageEngine = {
   /** Coins with an order in flight or without an answer, comma-joined. Throws when it cannot say. */
@@ -35,7 +35,6 @@ type PageEngine = {
 };
 
 type AccountOptions = {
-  key?: string;
   testnet?: boolean;
   accountId?: string;
   vault?: string;
@@ -44,21 +43,34 @@ type AccountOptions = {
   auth?: { userAddress?: string };
 };
 
-/**
- * `page` groups an account's engines in this page: the host's account id, else the venue. `storage`
- * names its entries: that id, else the account's public wallet address; undefined, storing nothing,
- * without either.
- */
-export const heldOrdersScopes = (venue: string, options: AccountOptions): { page: string; storage?: string } => {
-  const { accountId, vault, paradexAddress, auth, key, subaccount } = options;
+/** Whose orders they are, as far as the host says: the saved account's id and its public wallet. */
+export type HeldOrdersAccount = { venue: string; testnet: boolean; id?: string; wallet?: string };
+
+/** Never the API key: where it is an address (Hyperliquid, AsterDEX) it is the signer's, not the account's. */
+export const heldOrdersAccount = (venue: string, options: AccountOptions): HeldOrdersAccount => {
+  const { accountId, vault, paradexAddress, auth, subaccount } = options;
   const id = accountId?.trim();
-  if (id) return { page: `${venue}:id:${id}`, storage: `${venue}:id:${id}` };
-  const address = [vault, paradexAddress, auth?.userAddress, /^0x[0-9a-f]{40}$/i.test(key ?? '') ? key : undefined]
-    .find((value) => value?.trim())
-    ?.trim()
-    .toLowerCase();
-  const network = options.testnet === true ? 'testnet' : 'live';
-  return { page: venue, ...(address ? { storage: [venue, network, address, subaccount ?? ''].join(':') } : {}) };
+  const address = [vault, paradexAddress, auth?.userAddress].map((value) => value?.trim().toLowerCase()).find(Boolean);
+  return {
+    venue,
+    testnet: options.testnet === true,
+    ...(id ? { id } : {}),
+    ...(address ? { wallet: `${address}:${subaccount ?? ''}` } : {}),
+  };
+};
+
+/** What the account's entries may be named by, its own first; without any it stores nothing. */
+export const entryNames = ({ venue, testnet, id, wallet }: HeldOrdersAccount): string[] => [
+  ...(id ? [`${venue}:id:${id}`] : []),
+  ...(wallet ? [`${venue}:${testnet ? 'testnet' : 'live'}:${wallet}`] : []),
+];
+
+/** Undefined when nothing tells them apart, as when an account gets its first id. */
+export const sameAccount = (a: HeldOrdersAccount, b: HeldOrdersAccount): boolean | undefined => {
+  if (a.venue !== b.venue) return false;
+  if (a.id && b.id) return a.id === b.id;
+  if (a.testnet !== b.testnet) return false;
+  return a.wallet && b.wallet ? a.wallet === b.wallet : undefined;
 };
 
 const locks = (): LockManager | undefined => (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
@@ -83,9 +95,11 @@ const readEntry = (value: string | null): HeldOrders | undefined => {
   }
 };
 
-/** This page's engines by account, and what closed ones left while no other was there. */
-const pageEngines = new Map<string, Set<HeldOrdersKeeper>>();
-const leftBehind = new Map<string, Handover[]>();
+const isRecent = ({ sent }: HeldTimes) => Date.now() - sent < HELD_ORDER_LIMIT_MS;
+
+/** This page's engines, and what closed ones left for their account's next one. */
+const pageEngines = new Set<HeldOrdersKeeper>();
+const leftBehind = new Set<Handover>();
 
 export class HeldOrdersKeeper {
   private readonly entry?: string;
@@ -101,20 +115,25 @@ export class HeldOrdersKeeper {
 
   constructor(
     private readonly name: string,
-    private readonly scopes: { page: string; storage?: string },
+    private readonly account: HeldOrdersAccount,
     private readonly engine: PageEngine,
   ) {
-    if (scopes.storage !== undefined && browserStorage('localStorage'))
-      this.entry = `${STORAGE_PREFIX}${scopes.storage}\n${uuid()}`;
+    const [ownName] = entryNames(account);
+    if (ownName && browserStorage('localStorage')) this.entry = `${STORAGE_PREFIX}${ownName}\n${uuid()}`;
   }
 
   /** Join the account's engines and take over what earlier ones left. */
   start() {
-    const engines = pageEngines.get(this.scopes.page) ?? new Set();
-    pageEngines.set(this.scopes.page, engines.add(this));
+    pageEngines.add(this);
     this.lockEntry();
-    const left = leftBehind.get(this.scopes.page) ?? [];
-    leftBehind.delete(this.scopes.page);
+    const left: Handover[] = [];
+    for (const handover of [...leftBehind]) {
+      const same = sameAccount(handover.from!, this.account);
+      const recent = [...handover.held.values()].some(isRecent);
+      if (recent && same !== false) left.push(handover);
+      // One that may be another account's stays for that account's next engine.
+      if (same || !recent) leftBehind.delete(handover);
+    }
     this.take([...left, ...this.readEntries()]);
   }
 
@@ -156,8 +175,8 @@ export class HeldOrdersKeeper {
         if (text === undefined) store?.removeItem(this.entry);
         else store?.setItem(this.entry, text);
         this.saved = text;
+        this.saveError = undefined;
       }
-      this.saveError = undefined;
       return true;
     } catch (error) {
       // Storage never stops an order.
@@ -171,25 +190,21 @@ export class HeldOrdersKeeper {
     }
   }
 
-  /** The engine is going: the account's other engines, or its next one, take over what is unanswered. */
+  /**
+   * The engine is going: the account's next engine takes over what is unanswered, and so do the open
+   * ones that are not known to be another account's.
+   */
   close() {
     if (this.closed) return;
     this.save();
     this.closed = true;
-    const others = pageEngines.get(this.scopes.page);
-    others?.delete(this);
-    if (!others?.size) pageEngines.delete(this.scopes.page);
+    pageEngines.delete(this);
     if (this.held.size) {
-      const left = [{ held: this.held, entry: this.entry, closed: true }];
-      if (others?.size) for (const other of [...others]) other.take(left);
-      else this.leave(left);
+      const left = { held: this.held, entry: this.entry, from: this.account };
+      leftBehind.add(left);
+      for (const other of [...pageEngines]) if (sameAccount(this.account, other.account) !== false) other.take([left]);
     }
     this.releaseLock?.();
-  }
-
-  /** For the account's next engine in this page. */
-  private leave(left: Handover[]) {
-    leftBehind.set(this.scopes.page, [...(leftBehind.get(this.scopes.page) ?? []), ...left]);
   }
 
   private current(): HeldOrders {
@@ -232,15 +247,17 @@ export class HeldOrdersKeeper {
         return;
       }
       if (!taken) {
-        this.leave(left);
+        // An entry read from storage is still there.
+        for (const handover of left) if (handover.from) leftBehind.add(handover);
         return;
       }
     }
     for (const [coin, times] of held) this.writes.push({ coin, ...times, open: false });
     if (this.save()) {
-      for (const { entry, closed } of left) {
-        if (entry !== undefined && closed) this.remove(entry);
-        else if (entry !== undefined) this.removeWhenOwnerGone(entry);
+      for (const { entry, from } of left) {
+        if (entry === undefined) continue;
+        if (!from) this.removeWhenOwnerGone(entry);
+        else if (sameAccount(from, this.account)) this.remove(entry);
       }
     }
     this.engine.took();
@@ -271,16 +288,16 @@ export class HeldOrdersKeeper {
     const left: Handover[] = [];
     try {
       const store = browserStorage('localStorage')!;
-      const own = `${STORAGE_PREFIX}${this.scopes.storage}\n`;
+      const own = entryNames(this.account).map((name) => `${STORAGE_PREFIX}${name}\n`);
       const keys = Array.from({ length: store.length }, (_, index) => store.key(index));
       for (const entry of keys) {
         if (!entry?.startsWith(STORAGE_PREFIX) || entry === this.entry) continue;
         const held = readEntry(store.getItem(entry));
-        const live = held && [...held.values()].some(({ sent }) => Date.now() - sent < HELD_ORDER_LIMIT_MS);
+        const live = held && [...held.values()].some(isRecent);
         if (!live) {
           diagnosticConsole.warn(`${this.name} ignored a held orders entry: ${held ? 'too old' : 'unreadable'}`);
           this.removeWhenOwnerGone(entry, true);
-        } else if (entry.startsWith(own)) left.push({ held, entry });
+        } else if (own.some((prefix) => entry.startsWith(prefix))) left.push({ held, entry });
       }
     } catch (error) {
       diagnosticConsole.warn(`${this.name} could not read held orders`, error);

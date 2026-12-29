@@ -12,7 +12,7 @@ import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { SECTION } from '@tealstreet/safe-cex-wasm/wire';
 import visibleCancelOrder from '../../../../sdk-rs/engine/tests/fixtures/visible-cancel-order.json';
 import { serializeCommandError } from '../commandOutcome';
-import { heldOrdersScopes } from '../exchanges/rust/heldOrders';
+import { entryNames, heldOrdersAccount, sameAccount } from '../exchanges/rust/heldOrders';
 import {
   PAGE_MARKETS_LOADING,
   PAGE_MARKETS_MISSING,
@@ -2235,14 +2235,11 @@ describe('unanswered orders kept for the next page engine', () => {
   beforeEach(() => void (tab = stubTabStorage()));
   afterEach(async () => {
     live.splice(0).forEach((exchange) => exchange.dispose());
+    // What the last engines left in this page's memory is gone for one that starts ten minutes later.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 2 * 600_000);
+    (await open(fakeEngine())).dispose();
     vi.useRealTimers();
-    // What the last engines left in this page's memory goes to one that takes it.
-    for (const accountId of ['acct-1', undefined]) {
-      const last = fakeEngine();
-      const exchange = await open(last, { accountId });
-      last.unanswered = undefined;
-      exchange.dispose();
-    }
     live.splice(0);
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -2280,17 +2277,35 @@ describe('unanswered orders kept for the next page engine', () => {
     expect(JSON.stringify(entries())).not.toMatch(/visible/);
   });
 
-  it('without an account id only a public wallet address names an entry', () => {
+  it('without an account id only the public wallet of the account names an entry, never the key', () => {
     const address = `0x${'Ab'.repeat(20)}`;
-    expect(heldOrdersScopes('hyperliquid', { key: address })).toEqual({
-      page: 'hyperliquid',
-      storage: `hyperliquid:live:${address.toLowerCase()}:`,
-    });
-    expect(heldOrdersScopes('hyperliquid', { key: address, vault: '0xVault', testnet: true }).storage).toBe(
+    const names = (venue: string, options: Record<string, unknown>) => entryNames(heldOrdersAccount(venue, options));
+    expect(names('hyperliquid', { key: address, vault: '0xVault', testnet: true })).toEqual([
       'hyperliquid:testnet:0xvault:',
-    );
-    expect(heldOrdersScopes('paradex', { key: 'k', paradexAddress: '0x1' }).storage).toBe('paradex:live:0x1:');
-    for (const key of ['api-key', `0x${'ab'.repeat(32)}`]) expect(heldOrdersScopes('bybit', { key })).toEqual({ page: 'bybit' });
+    ]);
+    expect(names('paradex', { key: 'k', paradexAddress: '0x1' })).toEqual(['paradex:live:0x1:']);
+    expect(names('asterdex', { key: 'k', auth: { userAddress: address }, subaccount: '2' })).toEqual([
+      `asterdex:live:${address.toLowerCase()}:2`,
+    ]);
+    for (const venue of ['hyperliquid', 'asterdex', 'bybit'])
+      for (const key of [address, 'api-key', `0x${'ab'.repeat(32)}`]) expect(names(venue, { key })).toEqual([]);
+  });
+
+  it('tells two accounts apart by exchange, id, network or wallet, and says when it cannot', () => {
+    const account = (options: Record<string, unknown>, venue = 'hyperliquid') => heldOrdersAccount(venue, options);
+    expect(sameAccount(account({ accountId: 'a' }), account({ accountId: 'a', vault: '0x1' }))).toBe(true);
+    expect(sameAccount(account({ vault: '0x1' }), account({ accountId: 'a', vault: '0X1' }))).toBe(true);
+    for (const [one, other] of [
+      [account({ accountId: 'a' }), account({ accountId: 'b' })],
+      [account({ vault: '0x1' }), account({ vault: '0x2' })],
+      [account({ vault: '0x1' }), account({ accountId: 'a', vault: '0x2' })],
+      [account({ vault: '0x1' }), account({ vault: '0x1', subaccount: '2' })],
+      [account({}), account({ testnet: true })],
+      [account({}), account({}, 'bybit')],
+    ])
+      expect(sameAccount(one, other)).toBe(false);
+    expect(sameAccount(account({}), account({}))).toBeUndefined();
+    expect(sameAccount(account({}), account({ accountId: 'a' }))).toBeUndefined();
   });
 
   it('after a page load the new engine holds the coin and the old entry goes', async () => {
@@ -2347,6 +2362,56 @@ describe('unanswered orders kept for the next page engine', () => {
     const next = fakeEngine();
     await open(next, { accountId, key: 'new-key' });
     expect(next.taken).toEqual(['BTCUSDT']);
+  });
+
+  const wallet = { accountId: undefined, vault: '0xAa' };
+
+  it.each([
+    ['without an id, after a reload', { accountId: undefined }, { accountId: undefined }],
+    ['without an id, with a new key', { accountId: undefined }, { accountId: undefined, key: 'new-key' }],
+    ['known by its wallet, with a new key', wallet, { ...wallet, key: 'new-key' }],
+    ['that got its id', { accountId: undefined }, { accountId: 'acct-1' }],
+    ['known by its wallet that got its id', wallet, { ...wallet, accountId: 'acct-1' }],
+  ])('an account %s still holds its coin while another one is open', async (_what, before, after) => {
+    const other = fakeEngine();
+    await open(other, { accountId: undefined, key: 'other-key' });
+    const { exchange } = await openWithLostOrder('BTCUSDT', before);
+    exchange.dispose();
+    // A third one that starts first takes nothing away.
+    await open(fakeEngine(), { accountId: undefined, key: 'third-key' });
+    const next = fakeEngine();
+    await open(next, after);
+    expect(next.taken).toEqual(['BTCUSDT']);
+    expect(other.taken).toEqual(['BTCUSDT']);
+  });
+
+  it.each([
+    ['its id', { accountId: 'acct-2' }, { accountId: 'acct-3' }],
+    ['its wallet', wallet, { accountId: undefined, vault: '0xBb' }],
+  ])('an account told apart by %s holds nothing, open or opened later', async (_what, own, others) => {
+    const beside = fakeEngine();
+    await open(beside, others);
+    const { exchange } = await openWithLostOrder('BTCUSDT', own);
+    const [[entry]] = entries();
+    exchange.dispose();
+    const later = fakeEngine();
+    await open(later, others);
+    expect(beside.taken).toEqual([]);
+    expect(later.taken).toEqual([]);
+    expect(tab.rows.has(entry)).toBe(true);
+    const next = fakeEngine();
+    await open(next, own);
+    expect(next.taken).toEqual(['BTCUSDT']);
+    expect(tab.rows.has(entry)).toBe(false);
+  });
+
+  it('an account that got its id is still remembered after a page reload', async () => {
+    await openWithLostOrder('BTCUSDT', wallet);
+    tab.endPages();
+    const next = fakeEngine();
+    await open(next, { ...wallet, accountId: 'acct-1' });
+    expect(next.taken).toEqual(['BTCUSDT']);
+    expect(entries().map(([key]) => key.split('\n')[1])).toEqual(['bybit:id:acct-1']);
   });
 
   it('another account holds nothing', async () => {
@@ -2515,7 +2580,7 @@ describe('unanswered orders kept for the next page engine', () => {
     tab.state.full = true;
     await expect(exchange.placeOrder(order)).resolves.toEqual(['placed-1']);
     await expect(exchange.placeOrder(order)).resolves.toEqual(['placed-1']);
-    expect(warn.mock.calls.filter(([text]) => String(text).includes('not saved for a reload'))).not.toHaveLength(0);
+    expect(warn.mock.calls.filter(([text]) => String(text).includes('not saved for a reload'))).toHaveLength(1);
   });
 
   it('asks for a later snapshot while a source that names no reads leaves the coin held', async () => {

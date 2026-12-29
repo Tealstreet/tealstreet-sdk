@@ -6819,7 +6819,6 @@ impl<V: Venue> Engine<V> {
                     None => self.announce_orders_held(now),
                 }
             } else if let Some(cover) = cover {
-                // In order: a carried hold may be marked later than the fences after it.
                 let lifted = self
                     .fence_marks
                     .iter()
@@ -7129,6 +7128,14 @@ impl<V: Venue> Engine<V> {
         None
     }
 
+    /// When fence `token` was raised, never earlier than the one before it: a symbol sealed
+    /// again keeps waiting until its carried order can no longer land.
+    #[cfg(feature = "order-locks")]
+    fn mark_fence(&mut self, token: u64, at: f64) {
+        let before = self.fence_marks.last().map_or(at, |(_, before)| *before);
+        self.fence_marks.push((token, at.max(before)));
+    }
+
     /// Hold `symbol` (`""`: the account) for an order an earlier engine left without an
     /// answer. It may still land until `lands_by`, so only a read sent after both that
     /// and this call lifts it. At `ends_at` it ends unread: no read may ever cover it.
@@ -7149,7 +7156,7 @@ impl<V: Venue> Engine<V> {
                 let ends_at = carried.map_or(ends_at, |(.., end)| end.max(ends_at));
                 self.carried_holds.push((symbol.to_owned(), token, ends_at));
             }
-            self.fence_marks.push((token, now.max(lands_by)));
+            self.mark_fence(token, now.max(lands_by));
             self.reconcile_uncertain(now);
         }
         #[cfg(not(feature = "order-locks"))]
@@ -9127,7 +9134,7 @@ impl<V: Venue> Engine<V> {
                 .last()
                 .is_none_or(|(mark, _)| *mark < token)
             {
-                self.fence_marks.push((token, now));
+                self.mark_fence(token, now);
             }
             self.announce_orders_held(now);
             let next = if self.venue.refreshes_orders() {

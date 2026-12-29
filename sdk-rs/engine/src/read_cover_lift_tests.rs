@@ -628,6 +628,54 @@ fn a_hold_taken_over_waits_for_a_read_sent_after_the_writes_own_wait() {
     }
 }
 
+/// Sealed again after the take-over, by any of these, the coin still waits that long.
+#[test]
+fn a_hold_taken_over_and_sealed_again_still_waits_for_the_writes_own_wait() {
+    use crate::order_locks::OrderLocks;
+    let btc = || Some(["BTCUSDT".to_owned()]);
+    let gone = |locks: &mut OrderLocks, _: &Store| {
+        locks.mark_uncertain(btc().as_ref().map(<[_; 1]>::as_slice), false)
+    };
+    let close = |locks: &mut OrderLocks, store: &Store| {
+        let order =
+            r#"{"symbol":"BTCUSDT","type":"market","side":"sell","amount":1,"reduceOnly":true}"#;
+        let order = serde_json::from_str(order).unwrap();
+        let place = Command::PlaceOrders {
+            command: 7,
+            orders: vec![order],
+        };
+        locks.admit_unscoped(&place, store, false, true).unwrap();
+        assert!(locks.settle_mark(7, true).is_some());
+    };
+    let account = |locks: &mut OrderLocks, _: &Store| locks.fence(None);
+    type Seal<'a> = &'a dyn Fn(&mut OrderLocks, &Store);
+    let seals: [(&str, Seal); 3] = [
+        ("a cancel that found its order gone", &gone),
+        ("a reduce-only order without an answer", &close),
+        ("the whole account", &account),
+    ];
+    let lands_by = MARKED + 9_500.;
+    let grace = crate::frame_fed::FENCE_GRACE_MS;
+    for (what, seal) in seals {
+        for bit in [true, false] {
+            let mut engine = page();
+            engine.io.core.order_locks = OrderLocks::fencing_placements(true);
+            take_over(&mut engine, "BTCUSDT", lands_by);
+            seal(&mut engine.io.core.order_locks, &engine.store);
+            engine.reconcile_uncertain(MARKED + 1_000.);
+            let mut read = |at: f64, snapshot| {
+                let reads: &[Read] = if bit { &[Read::Account(at)] } else { &[] };
+                let frame = source(at, Some(bit), reads);
+                engine.apply_frame(at, &frame, snapshot).unwrap();
+                fenced(&engine, "BTCUSDT")
+            };
+            assert!(read(MARKED + 5_000., true), "{what}, {bit}: early");
+            assert!(read(lands_by + grace - 1., false), "{what}, {bit}");
+            assert!(!read(lands_by + grace, false), "{what}, {bit}: late");
+        }
+    }
+}
+
 /// A later fence of this engine's own, marked earlier than a carried one still may be.
 #[test]
 fn a_source_without_the_bit_lifts_no_carried_hold_with_a_later_fence() {
