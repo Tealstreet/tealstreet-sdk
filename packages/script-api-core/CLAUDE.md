@@ -604,12 +604,12 @@ entries } }` names every entry the trader can cancel (working rows and
   across its limit (TEAL-493), it is judged like any closer edit, against the
   trade without it: its floor before is the venue's own world, since the stop
   protected nothing there. Judged against the max loss alone, safe edits of an
-  over-risked trade were refused. No rule-B proof covers it (it is a new stop),
-  and beside an entry the old stop already left beyond the strict count after
-  can over-read the floor before (stop-edit property run 70: 41.78 before and
-  after against a floor of 40.28), so where the strict judge refuses, the
-  venue's listed worlds of the book without those entries decide it, as the
-  strict judge already sets them aside. A smaller edit keeps the max loss alone as
+  over-risked trade were refused. Beside an entry the old stop already left
+  beyond, some safe crossings stay refused (stop-edit property run 70): the
+  strict count over-reads there, and the listing cannot prove them where an
+  entry may fill in part. Never judge one on the book without that entry: a
+  sized stop-limit across its limit can flatten the trade and take the bracket
+  that would have closed it. A smaller edit keeps the max loss alone as
   its bound: its branch walks no stranding views, and made smaller across its
   limit such a stop can flatten the trade before an entry fills, a
   position-scoped stop going with it (reviews A and B of #4290). Within the max

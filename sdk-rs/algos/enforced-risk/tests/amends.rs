@@ -231,10 +231,9 @@ fn teal_493_a_farther_stop_limit_is_never_offered_a_price_past_its_limit() {
 }
 
 #[test]
-fn teal_493_a_stop_limit_across_its_limit_beside_a_stranded_entry_is_listed() {
-    // Both stop-limits protect nothing. Moved across its limit either closes part of the trade sooner and no world is
-    // worse; the strict count over-reads the venue floor before, so only the listing of the book without the stopless
-    // buy past every stop (already left beyond) admits it.
+fn teal_493_a_stop_limit_across_its_limit_beside_a_stranded_entry_stays_refused() {
+    // Moving either stop-limit across its limit is safe, but the strict count over-reads the floor before, and the listing
+    // cannot prove it: the stopless buy, already left beyond every stop, may fill in part.
     for side in [PositionSide::Long, PositionSide::Short] {
         let long = side == PositionSide::Long;
         let at = |x: f64| if long { x } else { 120_000.0 - x };
@@ -252,17 +251,61 @@ fn teal_493_a_stop_limit_across_its_limit_beside_a_stranded_entry_is_listed() {
                 to_native_size: Some(size),
                 reduce_only: Some(true),
             };
-            for mode in [AmendMode::Refuse, AmendMode::Snap] {
-                assert!(
-                    matches!(
-                        decide_stop_edit(&book, side, &edit, mode),
-                        StopEditDecision::Allow(_)
-                    ),
-                    "{side:?} {id}"
-                );
-            }
+            assert_refused_across_its_limit(&book, side, &edit);
         }
     }
+}
+
+#[test]
+fn teal_493_a_sized_stop_limit_across_its_limit_may_not_unbound_the_trade() {
+    // Every size is one lot, so nothing fills in part. Before, once `e2` fills, its whole bracket closes `e` too. After,
+    // the two sized stops flatten the trade first, that bracket goes with it, and `e` fills with nothing to close it.
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let long = side == PositionSide::Long;
+        let at = |x: f64| if long { x } else { 120_000.0 - x };
+        let mut book = property_book(
+            side,
+            0.001,
+            &[
+                ("s1", 59_200.0, 0.001, None),
+                ("edited", 59_100.0, 0.001, Some(59_250.0)),
+            ],
+            &[
+                ("e2", 59_500.0, 0.001, Some(57_000.0)),
+                ("e", 58_000.0, 0.001, None),
+            ],
+            57_000.0,
+            "e",
+        );
+        book.policy = serde_json::from_value(
+            json!({"kind":"enforced","maxLoss":{"kind":"amount","value":2},"bufferBps":5}),
+        )
+        .unwrap();
+        let edit = StopEdit {
+            order_id: "edited".into(),
+            from_price: at(59_100.0),
+            to_price: at(59_400.0),
+            from_native_size: Some(StopSize::Native(0.001)),
+            to_native_size: Some(StopSize::Native(0.001)),
+            reduce_only: Some(true),
+        };
+        assert_refused_across_its_limit(&book, side, &edit);
+    }
+}
+
+fn assert_refused_across_its_limit(book: &Book, side: PositionSide, edit: &StopEdit) {
+    let refused = decide_stop_edit(book, side, edit, AmendMode::Refuse);
+    assert!(
+        matches!(&refused, StopEditDecision::Refuse(refuse) if refuse.reason == StopEditRefusal::ExceedsMaxLoss),
+        "{side:?} {}: {refused:?}",
+        edit.order_id
+    );
+    let snapped = decide_stop_edit(book, side, edit, AmendMode::Snap);
+    assert!(
+        !matches!(snapped, StopEditDecision::Allow(_)),
+        "{side:?} {}: {snapped:?}",
+        edit.order_id
+    );
 }
 
 #[test]

@@ -10342,13 +10342,13 @@ describe("Luke's review (TEAL-485)", () => {
         ).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop', unknownBracketEntries: [{ orderId: 'e1' }] });
       });
 
-      it(`${side}: TEAL-493: moved across its limit beside an entry it already left beyond, the venue's listed worlds judge it`, () => {
+      it(`${side}: TEAL-493: moved across its limit beside an entry it already left beyond, it stays refused where the listing cannot prove it safe`, () => {
         // The stop-edit property's run 70 (seed 2,100,001): long 0.016 @ 60,000, max loss 20, a whole stop at 59,777
         // limited at 59,794 and a stop for 0.006 at 59,863 limited at 59,864 (both protect nothing), a whole stop at
         // 57,715, a buy for 0.002 at 59,777 stopped at 58,464.75 and a stopless buy for 0.028 at 56,757.5 past every
         // stop. Either stop-limit moved across its limit closes part of the trade sooner, and no world is worse. The
         // strict count reads 41.78 before and after with the stopless buy set aside, past the venue floor's 40.28 before,
-        // so the strict judge refused `exceedsMaxLoss`; the listing of the book without that buy admits it
+        // and the venue's listing cannot prove the edit safe: the stopless buy may fill in part
         const at60 = (x: number) => (side === LONG ? x : 120_000 - x);
         const book = {
           ...enforcedRiskBook({
@@ -10388,10 +10388,48 @@ describe("Luke's review (TEAL-485)", () => {
           },
         ];
         for (const edit of edits) {
-          for (const mode of ['refuse', 'snap'] as const) {
-            expect(decideStopEdit(book, side, { ...edit, reduceOnly: true }, mode)).toMatchObject({ kind: 'allow' });
-          }
+          const asked = { ...edit, reduceOnly: true };
+          expect(decideStopEdit(book, side, asked, 'refuse')).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
+          expect(decideStopEdit(book, side, asked, 'snap').kind).not.toBe('allow');
         }
+      });
+
+      it(`${side}: TEAL-493: a sized stop-limit moved across its limit may not leave the trade unbounded`, () => {
+        // Every size is one lot, so nothing fills in part. Before, once `e2` fills, its whole bracket closes `e` too.
+        // After, the two sized stops flatten the trade first, that bracket goes with it, and `e` fills with nothing to
+        // close it
+        const at60 = (x: number) => (side === LONG ? x : 120_000 - x);
+        const lot = 0.001;
+        const book = {
+          ...enforcedRiskBook({
+            market,
+            referencePrice: 60_000,
+            maxLoss: { kind: 'amount', value: 2 },
+            positions: [openPosition(side, lot, 60_000, market)],
+            orders: [
+              stopOrder(side, at60(59_200), lot, { id: 's1', reduceOnly: true }),
+              stopOrder(side, at60(59_100), lot, {
+                id: 'edited',
+                reduceOnly: true,
+                extra: { conditionalOrderPrice: at60(59_250) },
+              }),
+              limitEntry(side, at60(59_500), lot, { id: 'e2', stopLoss: at60(57_000) }),
+              limitEntry(side, at60(58_000), lot, { id: 'e' }),
+            ],
+            farthestBrackets: record(side, at60(57_000)),
+          }),
+          bracketStopOf: (order: Order) => (order.id === 'e' ? null : undefined),
+        };
+        const edit = {
+          orderId: 'edited',
+          fromPrice: at60(59_100),
+          toPrice: at60(59_400),
+          fromNativeSize: lot,
+          toNativeSize: lot,
+          reduceOnly: true,
+        };
+        expect(decideStopEdit(book, side, edit, 'refuse')).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
+        expect(decideStopEdit(book, side, edit, 'snap').kind).not.toBe('allow');
       });
 
       it(`${side}: TEAL-493: a stop-limit moved farther is never offered a price past its kept limit`, () => {
@@ -15379,7 +15417,8 @@ describe("Luke's review (TEAL-485)", () => {
     expect(stats.overRefusedSized).toBeLessThanOrEqual((RUNS * 19) / 200);
     // TEAL-493: lowering edits of a stop-limit wrong-side before or after. Measured over 8 shards of 5,000 runs (seeds
     // 2,100,001, 2,105,001, 22,100,001, 22,105,001, 3,100,001, 3,105,001, 77,000,001, 77,005,001) against master on the
-    // same proposals: 160-197 over-refusals per shard, master 261-290. In a 600-run sample every one left was a
+    // same proposals, with a crossing rule since removed as unsound: 160-197 over-refusals per shard, master 261-290.
+    // Without it more crossings are refused, up to 306 over the 8 shards. In a 600-run sample every one left was a
     // stop-limit moved across its limit, refused `exceedsMaxLoss` where the strict count after over-reads the floor
     // before and the listing cannot read the book (reservations at more than one set of terms, unheard fills, riders,
     // fills in part): the strict walk's over-read, TEAL-491's

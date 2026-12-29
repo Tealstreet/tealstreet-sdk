@@ -152,7 +152,7 @@ const stopCloserInput = (rng: Rng) => {
 
 /**
  * TEAL-493: a stop-limit whose limit is on the wrong side of its trigger, so it protects nothing, moved closer: across
- * its limit (a new stop, judged on the venue's listed worlds beside an entry it already left beyond) or still short of
+ * its limit (a new stop, judged like any other beside an entry it already left beyond) or still short of
  * it (no change), larger or at its size, beside a farther whole stop, a stopless entry past it and a bracketed one.
  */
 const stopLimitCrossInput = (rng: Rng) => {

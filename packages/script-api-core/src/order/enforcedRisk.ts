@@ -5647,17 +5647,6 @@ const decideLoweringStopEdit = (
     );
   }
   if (after.fits) return { kind: 'allow' };
-  // A stop-limit that protected nothing before, moved across its limit, is a new stop: no rule-B proof covers it, and the
-  // strict count after may over-read the venue's floor before (TEAL-493). Its checks already set the entries the old stop
-  // left beyond aside, so the venue's listed worlds of the book without them judge it, every world of that book within
-  // the larger of the max loss and that world before.
-  if (
-    before.overrideStopProtectsNothing === true &&
-    already.length > 0 &&
-    unread.size === 0 &&
-    exactlyAdmits(withoutEntries(book, already), side, edit)
-  )
-    return { kind: 'allow' };
   const searchBudget: ExactBudget = { steps: MAX_EXACT_STEPS };
   const nearest = coveringStopPrice(
     edit,
