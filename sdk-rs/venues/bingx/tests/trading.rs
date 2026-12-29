@@ -368,6 +368,7 @@ struct Harness {
     done: Vec<Result<String, String>>,
     failures: Vec<safe_cex_engine::VenueError>,
     receipted: std::collections::HashSet<String>,
+    timers: Vec<(safe_cex_engine::TimerId, f64)>,
     sent: Vec<(safe_cex_engine::Method, String, Option<String>)>,
     now: f64,
 }
@@ -431,6 +432,7 @@ impl Harness {
             done: Vec::new(),
             failures: Vec::new(),
             receipted: Default::default(),
+            timers: Vec::new(),
             sent: Vec::new(),
             now: 1_000.,
         };
@@ -483,6 +485,8 @@ impl Harness {
                     self.failures.push(error.clone());
                     self.done.push(Err(error.legacy_text()))
                 }
+                Action::SetTimer { timer, at_ms } => self.timers.push((timer, at_ms)),
+                Action::ClearTimer { timer } => self.timers.retain(|(id, _)| *id != timer),
                 _ => {}
             }
         }
@@ -533,6 +537,19 @@ impl Harness {
             },
         );
         self.collect();
+    }
+    /// Leaves the first request unanswered until the engine's own bound ends it.
+    fn timed_out(&mut self) {
+        self.requests.remove(0);
+        while self.requests.is_empty() && self.done.is_empty() {
+            let due = |(at, _): &(usize, _)| self.timers[*at].1;
+            let next = (self.timers.iter().enumerate()).min_by(|a, b| due(a).total_cmp(&due(b)));
+            let at = next.expect("a bound").0;
+            let (timer, at_ms) = self.timers.remove(at);
+            self.now = self.now.max(at_ms);
+            self.engine.handle(self.now, Event::TimerFired { timer });
+            self.collect();
+        }
     }
     fn place(&mut self, orders: Vec<PlaceOrderOpts>) {
         self.command(Command::PlaceOrders { command: 1, orders });
@@ -4527,6 +4544,28 @@ fn a_stop_changed_locally_before_the_cancel_reply_is_never_replaced() {
         h.failures[0].outcome,
         Some(safe_cex_engine::Outcome::Unknown)
     );
+}
+
+#[test]
+fn only_a_whole_open_orders_list_shows_an_order_is_not_open() {
+    assert_eq!(trading::OPEN_ORDERS, "/openApi/swap/v2/trade/openOrders");
+    let list = |rows: &str| format!(r#"{{"code":0,"data":{{"orders":[{rows}]}}}}"#);
+    for (status, body, gone) in [
+        (200, list(""), true),
+        (200, r#"{"code":0,"data":[]}"#.to_owned(), true),
+        (200, list(r#"{"orderId":8}"#), true),
+        (200, list(r#"{"orderId":8},{"orderId":7}"#), false),
+        (200, list(r#"{"orderId":8},{"symbol":"BTC-USDT"}"#), false),
+        (200, r#"{"code":0}"#.to_owned(), false),
+        (
+            200,
+            r#"{"code":109425,"msg":"symbol not exist","data":[]}"#.to_owned(),
+            false,
+        ),
+        (500, list(""), false),
+    ] {
+        assert_eq!(trading::not_open(status, &body, "7"), gone, "{body}");
+    }
 }
 
 #[test]

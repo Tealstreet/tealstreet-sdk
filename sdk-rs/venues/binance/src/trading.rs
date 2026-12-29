@@ -8,12 +8,12 @@ use crate::wire::{BatchItem, PlacedOrder};
 use crate::{BinanceFutures, Pending};
 use safe_cex_engine::Level;
 use safe_cex_engine::bracket_link::{self, Layout, Note};
-use safe_cex_engine::cancel_split::{CancelGroup, rows_by_order};
+use safe_cex_engine::cancel_split::{CancelGroup, HELD_LEG, rows_by_order};
 use safe_cex_engine::classify::{
     CodeTable, Intent, Key, Native, NativeCode, Row, Verdict, WriteFact,
 };
 use safe_cex_engine::credential_selection::CredentialRole;
-use safe_cex_engine::error::{GONE_ORDER_TEXT, closed_unconfirmed};
+use safe_cex_engine::error::{GONE_ORDER_TEXT, already_filled, closed_unconfirmed};
 use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::json::{ArrayAt, ArraySplitter, ItemCheck};
 use safe_cex_engine::log::code;
@@ -262,6 +262,11 @@ struct Job {
     stop: bool,
     /// What a failed batch cancel's answer proves of each order it named.
     batch_cancel: Vec<BatchEnd>,
+    /// Each entry with a stop-loss or take-profit of its own that the same cancel names, as
+    /// the store had them when it was planned: a fill takes the entry's row away.
+    named_legs: Vec<(String, String)>,
+    /// Entries of those that Binance called gone, and how each ended once that is known.
+    gone_entries: Vec<(CancelTarget, Option<OrderEnd>)>,
     planning_error: Option<VenueError>,
     amendment: Option<Amendment>,
     /// The order a native modify is moving.
@@ -308,6 +313,8 @@ struct Job {
 #[derive(Clone, Copy, PartialEq)]
 enum BatchEnd {
     Cancelled,
+    /// Not open, by an answer that doesn't say whether it filled.
+    Gone,
     Refused,
     Unknown,
 }
@@ -794,6 +801,16 @@ impl Cascade {
     }
 }
 
+/// An order's own row reports a fill of exactly zero.
+fn nothing_filled(body: &str) -> bool {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row {
+        executed_qty: String,
+    }
+    serde_json::from_str::<Row>(body).is_ok_and(|row| row.executed_qty.parse() == Ok(0.0))
+}
+
 /// A leg whose cancel Binance never confirmed, named as possibly still open.
 fn unconfirmed_leg(name: &str, reason: Option<&str>) -> String {
     let reason = reason.map_or(String::new(), |reason| format!(" ({reason})"));
@@ -815,6 +832,8 @@ struct PlacementReport {
     cancels: Vec<String>,
     /// The same orders as the command names them.
     named: Vec<String>,
+    /// What each leg an entry that may have filled kept says for the failure.
+    held: Vec<String>,
 }
 
 impl PlacementReport {
@@ -844,6 +863,7 @@ impl PlacementReport {
             failure: None,
             cancels: Vec::new(),
             named: Vec::new(),
+            held: Vec::new(),
         }
     }
 
@@ -969,10 +989,17 @@ fn cancelled_row(id: &str) -> ElementResult {
     }
 }
 
+fn gone_row() -> ElementResult {
+    ElementResult::Unknown {
+        error: Box::new(closed_unconfirmed("", GONE_ORDER_TEXT, false)),
+    }
+}
+
 fn batch_cancel_row(id: &str, end: BatchEnd, error: &VenueError) -> ElementResult {
     let error = |outcome| Box::new(error.clone().outcome(outcome));
     match end {
         BatchEnd::Cancelled => cancelled_row(id),
+        BatchEnd::Gone => gone_row(),
         BatchEnd::Refused => ElementResult::NotSent {
             error: Some(error(Outcome::Rejected)),
         },
@@ -1051,6 +1078,131 @@ impl Job {
             let note = cascade.fence_note(evidence);
             self.cascade_notes.push(note);
         }
+    }
+
+    /// An entry that may have filled keeps its stop: its named legs still to be cancelled
+    /// are not, and each says so. False when it has none left.
+    fn hold_legs(&mut self, entry: &str) -> bool {
+        let mut held = Vec::new();
+        for step in &self.steps {
+            if let [planned] = step.as_slice()
+                && let Call::Cancel { ids, .. } = &planned.call
+                && let [id] = ids.as_slice()
+                && self
+                    .named_legs
+                    .iter()
+                    .any(|(own, leg)| own == entry && leg == id)
+            {
+                held.push(id.clone());
+            }
+        }
+        self.steps.retain(|step| {
+            !step.iter().any(|planned| match &planned.call {
+                Call::Cancel { ids, .. } => ids.iter().any(|id| held.contains(id)),
+                Call::VerifyPmAlgo { target, .. } => held.contains(&target.id),
+                _ => false,
+            })
+        });
+        let Some(report) = &mut self.report else {
+            return !held.is_empty();
+        };
+        for id in &held {
+            let error = VenueError::new(HELD_LEG).outcome(Outcome::NotSent);
+            let row = ElementResult::NotSent {
+                error: Some(Box::new(error)),
+            };
+            if let Some(at) = report.cancel_row(id) {
+                report.record(at..at + 1, vec![row], None);
+            }
+            report
+                .held
+                .push(format!("Order {id} was not cancelled: {HELD_LEG}."));
+        }
+        !held.is_empty()
+    }
+
+    /// The gone entry whose named leg `ids` cancels, with its cascade.
+    fn gone_entry_of(&self, ids: &[String]) -> Option<(usize, String)> {
+        let [id] = ids else { return None };
+        let (entry, _) = self.named_legs.iter().find(|(entry, leg)| {
+            leg == id && self.gone_entries.iter().any(|(gone, _)| gone.id == *entry)
+        })?;
+        let index = self.cascade.iter().position(|c| c.entry == *entry)?;
+        Some((index, entry.clone()))
+    }
+
+    /// Binance called `target` gone. Its named legs wait for its own row, which is read
+    /// before any of them is cancelled (TEAL-1361).
+    fn entry_gone(&mut self, target: &CancelTarget, end: Option<OrderEnd>) {
+        if !self.named_legs.iter().any(|(entry, _)| *entry == target.id) {
+            return;
+        }
+        self.gone_entries.push((target.clone(), end));
+        let read = self.steps.iter().position(|step| {
+            matches!(step.as_slice(), [Planned { call: Call::CascadeEntry(index), .. }]
+                if self.cascade[*index].entry == target.id)
+        });
+        let leg = |step: &Vec<Planned>| {
+            let proof = step.first().map(|planned| &planned.call);
+            matches!(
+                proof,
+                Some(Call::Cancel {
+                    proof: Some(CancelProof::Algo(_) | CancelProof::Strategy(_)),
+                    ..
+                })
+            )
+        };
+        let first_leg = self.steps.iter().position(leg);
+        match (end, read, first_leg) {
+            (None, Some(read), Some(at)) => {
+                let read = self.steps.remove(read).expect("found above");
+                self.steps.insert(at, read);
+            }
+            // Filled, or already partly filled before the cancel: no read could free them.
+            _ => {
+                self.hold_legs(&target.id);
+            }
+        }
+    }
+
+    /// The rows and the failure say how each gone entry that kept a leg ended.
+    fn report_gone_entries(&mut self) {
+        let Some(report) = &mut self.report else {
+            return;
+        };
+        for (target, end) in &self.gone_entries {
+            let error = match end {
+                Some(OrderEnd::Cancelled) => None,
+                Some(OrderEnd::Filled(amount)) => Some(already_filled(&target.symbol, *amount)),
+                _ => Some(closed_unconfirmed(&target.symbol, GONE_ORDER_TEXT, false)),
+            };
+            let row = match &error {
+                None => cancelled_row(&target.id),
+                Some(error) if error.outcome == Some(Outcome::Unknown) => ElementResult::Unknown {
+                    error: Box::new(error.clone()),
+                },
+                Some(error) => ElementResult::NotSent {
+                    error: Some(Box::new(error.clone())),
+                },
+            };
+            if let Some(at) = report.cancel_row(&target.id) {
+                report.record(at..at + 1, vec![row], None);
+            }
+            if let Some(error) = error.filter(|_| !report.held.is_empty()) {
+                report.failure.get_or_insert(error);
+            }
+        }
+        if report.held.is_empty() {
+            return;
+        }
+        let held = std::mem::take(&mut report.held).join(" ");
+        report.failure = Some(match report.failure.take() {
+            Some(mut error) => {
+                error.message = format!("{}. {held}", error.message.trim_end_matches('.'));
+                error
+            }
+            None => VenueError::new(held),
+        });
     }
 
     /// The cascade entry a queued leg read or leg cancel acts for.
@@ -1976,6 +2128,7 @@ impl BinanceFutures {
         let Some(step) = step.filter(|step| !step.is_empty()) else {
             self.finish_cascade(cx.store, command);
             let mut job = self.trading.jobs.remove(&command).expect("present");
+            job.report_gone_entries();
             if job.engine_unknown || job.native_unknown.is_some() {
                 self.queue_modify_reconciliation(command, job.modifying.take());
             }
@@ -2023,10 +2176,31 @@ impl BinanceFutures {
             }
             return;
         };
+        let (gone, cascaded) = match step.as_slice() {
+            [planned] => {
+                let gone = match &planned.call {
+                    Call::Cancel { ids, .. } => job.gone_entry_of(ids),
+                    _ => None,
+                };
+                (gone, job.cascade_of(&planned.call))
+            }
+            _ => (None, None),
+        };
+        // The user's own cancel of a gone entry's leg waits for the same evidence.
+        if let Some((index, entry)) = gone
+            && self.cascade_fenced(cx.store, command, index)
+        {
+            if let Some(job) = self.trading.jobs.get_mut(&command) {
+                job.steps.push_front(step);
+                job.hold_legs(&entry);
+            }
+            self.advance(cx, command);
+            return;
+        }
         // A fill seen for an entry keeps its legs: its queued leg reads and cancels
         // are dropped, a PM cancel's proof with them (TEAL-19).
         if let [planned] = step.as_slice()
-            && let Some(index) = job.cascade_of(&planned.call)
+            && let Some(index) = cascaded
             && self.cascade_fenced(cx.store, command, index)
         {
             if let Call::Cancel { ids, .. } = &planned.call
@@ -2198,7 +2372,10 @@ impl BinanceFutures {
         unsent: Option<Range<usize>>,
     ) -> VenueError {
         self.finish_cascade(cx.store, command);
-        let job = self.trading.jobs.remove(&command);
+        let mut job = self.trading.jobs.remove(&command);
+        if let Some(job) = &mut job {
+            job.report_gone_entries();
+        }
         // The old order is already cancelled: "not sent" alone would hide that.
         if let Some(gone) = job
             .as_ref()
@@ -3133,9 +3310,7 @@ impl BinanceFutures {
                         error: Box::new(error.clone()),
                     },
                     // Seen only when the command failed over another order.
-                    None if found_gone => ElementResult::Unknown {
-                        error: Box::new(closed_unconfirmed("", GONE_ORDER_TEXT, false)),
-                    },
+                    None if found_gone => gone_row(),
                     None => match &reporting_call {
                         Call::Cancel {
                             ids,
@@ -3163,7 +3338,13 @@ impl BinanceFutures {
                         },
                     },
                 };
-                if let (Some(error), Call::Cancel { ids, .. }) = (&error, &reporting_call) {
+                if let Call::Cancel { ids, .. } = &reporting_call
+                    && !job.batch_cancel.is_empty()
+                {
+                    let error = error
+                        .clone()
+                        .unwrap_or_else(|| VenueError::new(UNKNOWN_TEXT));
+                    let error = &error;
                     reported_rows = (ids.iter().zip(std::mem::take(&mut job.batch_cancel)))
                         .map(|(id, end)| batch_cancel_row(id, end, error))
                         .collect();
@@ -3659,6 +3840,7 @@ impl BinanceFutures {
         let mut ended = None;
         let mut fill = None;
         let mut open_fill = None;
+        let mut leg_missing = false;
         // Held apart while its answer is decided, so the retained fill evidence can be read.
         let Some(mut job) = self.trading.jobs.remove(&request.command) else {
             return;
@@ -3685,8 +3867,19 @@ impl BinanceFutures {
                     symbol: entry.symbol.clone(),
                     native: self.entry_native(entry),
                 };
-                if let Some(end) = body.as_ref().ok().and_then(|b| self.order_end(b, &read)) {
+                let end = body.as_ref().ok().and_then(|b| self.order_end(b, &read));
+                if let Some(end) = end {
                     cx.cancel_found_gone(request.command, &read.id, Some(end));
+                }
+                let mut gone = job.gone_entries.iter_mut();
+                if let Some((_, known)) = gone.find(|(gone, _)| gone.id == read.id) {
+                    *known = known.or(end);
+                    // Only an entry cancelled with nothing filled lets its named legs go.
+                    if end != Some(OrderEnd::Cancelled)
+                        || !body.as_ref().is_ok_and(|body| nothing_filled(body))
+                    {
+                        job.hold_legs(&read.id);
+                    }
                 }
                 let cascade = &job.cascade[index];
                 let decided = body.map_err(|(_, message)| message).and_then(|body| {
@@ -3885,6 +4078,7 @@ impl BinanceFutures {
             Call::CascadeLeg(index, kind) => {
                 let cascade = &job.cascade[index];
                 let expected = format!("{}{}", cascade.stem, bracket_link::leg_mark(kind));
+                leg_missing = matches!(body, Err((UNKNOWN_ORDER | NO_SUCH_ORDER, _)));
                 let live = match body {
                     // The entry names this leg, so absence on a recent entry may be a
                     // placement still in flight; on an older one it was never placed.
@@ -4010,6 +4204,10 @@ impl BinanceFutures {
         }
         if let Some((target, ack)) = open_fill {
             self.apply_read_fill(cx, &target, &ack);
+        }
+        // Its row can't be tied to that answer, and a quiet account sends no event: read the list.
+        if leg_missing {
+            self.schedule_orders_refresh(cx);
         }
         if done {
             self.advance(cx, request.command);
@@ -5303,13 +5501,45 @@ impl BinanceFutures {
     /// What a linked entry's client ID shares with its stop-loss's and take-profit's.
     pub(crate) fn bracket_stem(&self, order: &Order) -> Option<String> {
         let link = self.link()?;
-        let id = order.client_order_id.as_deref().unwrap_or(&order.id);
+        let id = (order.client_order_id.as_ref())
+            .or_else(|| self.account.algo_clients.get(&order.id))
+            .unwrap_or(&order.id);
         (id.is_ascii() && link.reserved(id) && !link.unsealed(id))
             .then(|| id[..id.len() - 1].to_owned())
     }
 
+    pub(crate) fn entry_gone(
+        &mut self,
+        command: CommandId,
+        target: &CancelTarget,
+        end: Option<OrderEnd>,
+    ) {
+        if let Some(job) = self.trading.jobs.get_mut(&command) {
+            job.entry_gone(target, end);
+        }
+    }
+
     fn reported_cancel(&self, orders: &[Order]) -> Job {
         let mut job = self.plan_cancel(orders);
+        let leg = |order: &Order| matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit);
+        for entry in orders.iter().filter(|order| !leg(order)) {
+            let Some(stem) = self.bracket_stem(entry) else {
+                continue;
+            };
+            // A stop whose client ID this session never saw may be the entry's.
+            let unknown = |leg: &Order| {
+                !self.options.portfolio_margin
+                    && leg.client_order_id.is_none()
+                    && !self.account.algo_clients.contains_key(&leg.id)
+                    && leg.symbol == entry.symbol
+                    && leg.side != entry.side
+            };
+            let legs = orders.iter().filter(|order| leg(order));
+            let legs =
+                legs.filter(|leg| self.bracket_stem(leg).as_ref() == Some(&stem) || unknown(leg));
+            job.named_legs
+                .extend(legs.map(|leg| (entry.id.clone(), leg.id.clone())));
+        }
         job.report = Some(PlacementReport::of_cancel(&job.steps, orders));
         job
     }
@@ -7356,6 +7586,16 @@ impl BinanceFutures {
                     job.batch_cancel = (targets.iter())
                         .map(|target| target.native.as_ref().map_or(BatchEnd::Unknown, end))
                         .collect();
+                }
+                if error.is_none()
+                    && *found_gone | (unknown_rows > 0)
+                    && let Some(job) = self.trading.jobs.get_mut(&command)
+                {
+                    let end = |target: &CancelTarget| match target.native {
+                        Some(native) if cancelled.contains(&native) => BatchEnd::Cancelled,
+                        _ => BatchEnd::Gone,
+                    };
+                    job.batch_cancel = targets.iter().map(end).collect();
                 }
                 if error.is_none() && unknown_rows > 0 {
                     let gone: Vec<_> = targets

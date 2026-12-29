@@ -6,7 +6,8 @@ use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Released, Row, SatisfiedIntent, Verdict,
     WriteFact,
 };
-use safe_cex_engine::error::{ErrorCause, GONE_ORDER_TEXT, closed_unconfirmed};
+use safe_cex_engine::error::{ErrorCause, GONE_ORDER_TEXT, already_filled, closed_unconfirmed};
+use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::log::Level;
 use safe_cex_engine::model::*;
 use safe_cex_engine::protective_amend::{attached_leg_refusal, fresh_reference};
@@ -590,6 +591,9 @@ enum CascadeStep {
     Lot(usize, usize),
     /// The cancel of one live leg.
     Cancel(usize, OrderType),
+    /// An entry OKX answered 51400 for, by its place in `cancelling_regular`, read before
+    /// the cancels of its own named legs (TEAL-1361).
+    Gone(usize),
 }
 impl Cascade {
     /// Known as a bracket: placed with a link, or an ID-less entry whose
@@ -655,8 +659,11 @@ fn cascade_notes(job: &Job) -> Vec<String> {
             | CascadeStep::Leg(index, _)
             | CascadeStep::Cancel(index, _) => job.cascade[index].bracket(),
             CascadeStep::Lot(..) => true,
+            // Its legs' cancels still wait behind it, and each has its own row.
+            CascadeStep::Gone(_) => false,
         })
         .map(|step| match step {
+            CascadeStep::Gone(_) => unreachable!("filtered out above"),
             CascadeStep::Entry(index) => job.cascade[index].unconfirmed("not checked"),
             CascadeStep::Leg(index, kind) | CascadeStep::Cancel(index, kind) => {
                 job.cascade[index].leg_unknown(kind, "not confirmed")
@@ -678,7 +685,8 @@ fn cascade_notes(job: &Job) -> Vec<String> {
 struct CancelReport {
     /// A cascaded leg's display name by its requested native id.
     names: HashMap<String, String>,
-    /// Legs left open because their entry's zero fill wasn't proven (TEAL-19).
+    /// Legs left open because their entry's zero fill wasn't proven (TEAL-19), and named
+    /// entries that turned out filled.
     unconfirmed: Vec<String>,
     /// Entries too large to link, whose legs stay: each counts against the budget.
     unlinked: Vec<String>,
@@ -746,6 +754,30 @@ impl CancelReport {
         Some(rejection(message, self.first_code.as_deref(), status))
     }
 
+    /// An entry's own row said how it ended, so its result no longer waits to be confirmed.
+    fn gone_entry_ended(&mut self, entry: &str, end: OrderEnd, symbol: &str) {
+        let mut rows = self.outcomes.iter_mut();
+        let Some((_, row)) = rows.find(|(id, _)| id.as_deref() == Some(entry)) else {
+            return;
+        };
+        row.result = match end {
+            OrderEnd::Cancelled => ElementResult::Applied {
+                effect: AppliedEffect::Cancel,
+                target_order_id: Some(entry.to_owned()),
+                position_key: None,
+            },
+            OrderEnd::Filled(amount) => {
+                let error = already_filled(symbol, amount);
+                let said = error.message.trim_end_matches('.');
+                self.unconfirmed.push(said.to_owned());
+                ElementResult::NotSent {
+                    error: Some(Box::new(error)),
+                }
+            }
+            OrderEnd::Triggered => return,
+        };
+    }
+
     /// A live entry keeps its stop: takes the legs of the refused `entries` out of the cancels
     /// still to be sent, and reports each as not sent.
     fn hold_legs(&mut self, entries: &[&str], steps: &mut VecDeque<Step>) {
@@ -781,6 +813,38 @@ impl CancelReport {
             step.expected = kept.len();
             !kept.is_empty()
         });
+    }
+}
+/// 51400 covers a filled entry, whose stop now protects a position. So an entry with a named leg
+/// still to cancel is read first, and only a cancel with nothing filled lets that leg go.
+/// `independent`: the cancels behind a read still go out when it gets no answer.
+fn read_gone_entries(
+    job: &mut Job,
+    acks: &[Ack<'_>],
+    requested: &[Requested],
+    mut independent: impl FnMut() -> bool,
+) {
+    let regular = |step: &Step| step.path == "/api/v5/trade/cancel-batch-orders";
+    let at = (job.steps.iter().position(|step| !regular(step))).unwrap_or(job.steps.len());
+    for (ack, target) in acks.iter().zip(requested) {
+        let entry = target.id();
+        if ack.s_code != "51400" || !(job.cancel_report.linked.iter()).any(|(own, _)| own == entry)
+        {
+            continue;
+        }
+        let index = job.cancelling_regular.iter().position(|own| own == entry);
+        match (index, step("/api/v5/trade/order", &(), 0, false)) {
+            (Some(index), Ok(mut read)) if independent() => {
+                read.query = Some(format!(
+                    "instId={}&ordId={}",
+                    safe_cex_engine::url::encode_component(&target.inst_id),
+                    safe_cex_engine::url::encode_component(entry)
+                ));
+                read.cascade = Some(CascadeStep::Gone(index));
+                job.steps.insert(at, read);
+            }
+            _ => job.cancel_report.hold_legs(&[entry], &mut job.steps),
+        }
     }
 }
 fn own_rows(
@@ -3438,6 +3502,25 @@ impl Okx {
                     }
                 }
             }
+            CascadeStep::Gone(index) => {
+                let entry = job.cancelling_regular[index].clone();
+                let end = (rows.is_ok())
+                    .then(|| crate::gone_order::order_end(response.body, &entry))
+                    .flatten();
+                let row = rows.ok().and_then(|rows| rows.into_iter().next());
+                let unfilled = (row.as_ref()).is_some_and(|row| row.acc_fill_sz.parse() == Ok(0.0));
+                if end != Some(OrderEnd::Cancelled) || !unfilled {
+                    job.cancel_report.hold_legs(&[&entry], &mut job.steps);
+                }
+                if let Some(end) = end {
+                    let market = row.and_then(|row| cx.store.market_by_id(row.inst_id));
+                    let symbol = market.map_or("", |market| &market.symbol);
+                    job.cancel_report.gone_entry_ended(&entry, end, symbol);
+                    for id in job.named.iter().filter(|id| native_id(id) == entry) {
+                        cx.cancel_found_gone(request.command, id, Some(end));
+                    }
+                }
+            }
             CascadeStep::Cancel(..) => unreachable!("leg cancels settle as writes"),
         }
         for (offset, next) in follow.into_iter().enumerate() {
@@ -4362,6 +4445,10 @@ impl Okx {
                 .map(|(_, target)| target.id())
                 .collect();
             job.cancel_report.hold_legs(&refused, &mut job.steps);
+            read_gone_entries(job, &acks, &requested, || {
+                let admitted = cx.plan_independent_writes(&request.context, 120, 120_000);
+                admitted.is_ok()
+            });
             // 51400 covers a fill too: each such order's own status decides (TEAL-1262).
             for (ack, target) in acks.iter().zip(&requested) {
                 if ack.s_code == "51400" {
@@ -4567,6 +4654,18 @@ impl Okx {
         mut error: VenueError,
         mut uncertain: bool,
     ) {
+        // A lost read proves nothing of its entry, whose legs stay: the other cancels go on.
+        if cx.independent_write_plan_active(&request.context)
+            && let Some(at @ CascadeStep::Gone(_)) =
+                (self.trading.jobs.get(&request.command)).and_then(|job| job.steps.front()?.cascade)
+        {
+            let unread = Response {
+                status: 200,
+                headers: "",
+                body: "",
+            };
+            return self.cascade_response(cx, request, unread, at);
+        }
         if cx.independent_write_plan_active(&request.context)
             && let Some(job) = self.trading.jobs.get_mut(&request.command)
             && let Some(CascadeStep::Cancel(index, kind)) =
@@ -4605,7 +4704,12 @@ impl Okx {
             && job.steps.front().is_some_and(|step| {
                 matches!(
                     step.cascade,
-                    Some(CascadeStep::Entry(_) | CascadeStep::Lot(..) | CascadeStep::Leg(..))
+                    Some(
+                        CascadeStep::Entry(_)
+                            | CascadeStep::Lot(..)
+                            | CascadeStep::Leg(..)
+                            | CascadeStep::Gone(_)
+                    )
                 )
             })
         {

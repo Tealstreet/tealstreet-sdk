@@ -697,8 +697,11 @@ fn pm_old_symbol_strategy_ack_and_stream_cannot_retire_the_new_symbol_row() {
         assert_eq!(h.engine.store().order("stop"), Some(&before));
         h.message("/pm/ws", &update("ETHUSDT", 43, "NEW"));
         h.advance(10_000.0);
-        h.respond("/papi/v1/um/openOrders", 200, "[]");
-        h.respond("/papi/v1/um/algo/openAlgoOrders", 200, r#"[{"symbol":"ETHUSDT","algoId":43,"clientAlgoId":"stop","algoStatus":"NEW","orderType":"STOP_MARKET","quantity":"9","price":"0","side":"SELL","triggerPrice":"89"}]"#);
+        // The list already out when that event's read fell due predates it, so one more follows.
+        for _ in 0..2 {
+            h.respond("/papi/v1/um/openOrders", 200, "[]");
+            h.respond("/papi/v1/um/algo/openAlgoOrders", 200, r#"[{"symbol":"ETHUSDT","algoId":43,"clientAlgoId":"stop","algoStatus":"NEW","orderType":"STOP_MARKET","quantity":"9","price":"0","side":"SELL","triggerPrice":"89"}]"#);
+        }
         assert_eq!(h.engine.store().orders().len(), 1);
         let current = h.engine.store().order("stop").unwrap();
         assert_eq!(
