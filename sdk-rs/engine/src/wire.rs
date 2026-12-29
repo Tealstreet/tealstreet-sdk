@@ -76,7 +76,7 @@ pub mod section {
     pub const POSITIONS_COMPLETE_EXCEPT: u16 = 39;
     /// After a STATUS with ORDERS_STALE: u32 count, then count u32 symbol refs, the only
     /// symbols the order list is stale for. Absent beside that bit means the whole account (TEAL-992).
-    pub const ORDERS_STALE_SYMBOLS: u16 = 40;
+    pub const ORDERS_STALE_SYMBOLS: u16 = 42;
 }
 
 pub mod ticker_receipt_flag {
