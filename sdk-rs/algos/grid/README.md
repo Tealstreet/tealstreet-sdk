@@ -128,7 +128,11 @@ one is cancelled (`replace_whole`).
 levels and keeps the position and its stops, and waits at most 8 seconds for all of them
 together. A state frame carries `saved`, which the client sends back in `grid:state`. A
 restored grid is always paused and trusts none of it: every order is read again, what still
-rests is cancelled, and a position it cannot account for shows `positionMismatch`. The saved
+rests is cancelled, and a position it cannot account for shows `positionMismatch`. A part fill
+had no working stop while no server ran, so the grid first reads every level and gets a live
+stop for each part fill, and only then cancels any level (`stops_first`; lead, 2026-12-29). It
+does not wait for a stop that was refused or cannot be confirmed, nor in a loss close, and never
+longer than 30 seconds. The saved
 copy comes from the client, so a changed one is refused (`Saved::is_sound`), and only client IDs
 with the grid's marker are accepted. `stop_for_nuke` ends the grids and names what may rest.
 `pause_all` is a shutdown that can be resumed, for a drain. `freeze` only marks the grids paused

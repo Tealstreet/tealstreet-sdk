@@ -34,6 +34,8 @@ const PROTECTION_RETRY_MS: f64 = 250.0;
 const POSITION_GRACE_MS: f64 = 5_000.0;
 const POSITION_REREAD_MS: f64 = 2_000.0;
 const POST_ONLY_RETRY_MS: f64 = 1_000.0;
+/// The longest a restored grid's cancels wait for the stops of its part fills.
+const RESTORE_STOPS_MS: f64 = 30_000.0;
 const KEPT_ENDED_ORDERS: usize = 512;
 const KEPT_STRAY_FILLS: usize = 256;
 
@@ -231,6 +233,8 @@ pub(crate) struct GridBook {
     close_retry_at: f64,
     close_after_closes: bool,
     close_given_up: bool,
+    /// Until then a restored grid's cancels wait for the stops of its part fills.
+    stops_first_until: Option<f64>,
     effects: Vec<Effect>,
 }
 
@@ -359,6 +363,7 @@ impl GridBook {
             close_retry_at: 0.0,
             close_after_closes: false,
             close_given_up: false,
+            stops_first_until: None,
             effects: Vec::new(),
         }
     }
@@ -448,6 +453,7 @@ impl GridBook {
             grid.reason = saved.reason;
             grid.detail = saved.detail;
         }
+        grid.stops_first_until = Some(now + RESTORE_STOPS_MS);
         grid.reconcile(now);
         Ok(grid)
     }
@@ -1486,11 +1492,21 @@ impl GridBook {
             for index in 0..self.levels.len() {
                 self.protect(index, view);
                 self.drop_shared_stops(index);
-                self.cancel_level(index, view);
+                if self.stops_first_until.is_none() {
+                    self.cancel_level(index, view);
+                }
+            }
+            if self.stops_first_until.is_some() && !self.stops_first(view.now) {
+                self.stops_first_until = None;
+                for index in 0..self.levels.len() {
+                    self.cancel_level(index, view);
+                }
             }
             // Opening orders go first: only they can add to the position.
             for index in 0..self.levels.len() {
-                self.cancel_closes(index);
+                if self.stops_first_until.is_none() {
+                    self.cancel_closes(index);
+                }
                 self.fit_stops(index, view);
                 self.clear(index, view.live);
             }
@@ -1506,6 +1522,31 @@ impl GridBook {
             self.finish(view);
         }
         std::mem::take(&mut self.effects)
+    }
+
+    /// A part fill has no working stop while no server runs. So a restored grid reads every
+    /// level and stops what filled before it cancels any of them (lead, 2026-12-29). It does
+    /// not wait for a stop that cannot come, nor in a loss close.
+    fn stops_first(&self, now: f64) -> bool {
+        if self.closing() || self.stops_first_until.is_none_or(|until| now >= until) {
+            return false;
+        }
+        (0..self.levels.len()).any(|index| {
+            let level = &self.levels[index];
+            if level.open.is_some_and(|key| self.orders[&key].being_read()) {
+                return true;
+            }
+            let bare = self.bare(index);
+            let own_lost = self.full(index)
+                && level
+                    .attached
+                    .is_some_and(|key| self.orders[&key].is_lost());
+            bare != Some(0.0)
+                && !self.attached_covers(index)
+                && !own_lost
+                && !self.stop_given_up(index)
+                && !self.cannot_stop(bare)
+        })
     }
 
     fn run_checks(&mut self, now: f64) {
@@ -2354,6 +2395,7 @@ impl GridBook {
             ])
             .chain(duration)
             .chain(grace)
+            .chain(self.stops_first_until)
             .filter(|at| *at > now)
             .min_by(f64::total_cmp)
     }

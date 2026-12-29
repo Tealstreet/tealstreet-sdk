@@ -2130,6 +2130,125 @@ async fn a_grid_restored_after_a_crash_counts_what_filled_and_cancels_what_rests
     .await;
 }
 
+/// A grid whose server crashed, brought back after `fills` came in, with `faults` on what
+/// it sends. Returns what it wrote, with the time since the restore.
+async fn restored_after(
+    fills: &[(f64, f64)],
+    faults: Vec<(Kind, Fault)>,
+    resume: bool,
+) -> (Grid, Vec<(f64, String)>) {
+    let grid = resting().await;
+    let kept = saved(&grid);
+    let grid = grid.moved();
+    for (price, amount) in fills {
+        grid.sim.execute(grid.sim.level_at(*price), *amount);
+    }
+    grid.sim.writes.borrow_mut().clear();
+    for (kind, fault) in faults {
+        grid.sim.fail(kind, [fault]);
+    }
+    let from = now_ms();
+    grid.op("grid:state", kept).unwrap();
+    if resume {
+        grid.op("grid:resume", json!({"id": "g"})).unwrap();
+    }
+    wait(60_000).await;
+    let wrote = grid.sim.writes.borrow().clone();
+    let wrote = wrote.into_iter().map(|(at, what)| (at - from, what));
+    let wrote = wrote.collect();
+    (grid, wrote)
+}
+
+fn first(wrote: &[(f64, String)], what: &str) -> usize {
+    let at = wrote.iter().position(|(_, wrote)| wrote == what);
+    at.unwrap_or_else(|| panic!("no {what} in {wrote:?}"))
+}
+
+/// A part fill has no working stop while no server runs, so its stop is live before the
+/// restored grid cancels or opens any level (lead, 2026-12-29).
+#[tokio::test(start_paused = true)]
+async fn a_restored_grid_stops_every_part_fill_before_it_touches_a_level() {
+    run(async {
+        for fills in [
+            &[(1_000.0, 0.4)][..],
+            &[(950.0, 0.4)],
+            &[(900.0, 0.4)],
+            &[(1_000.0, 1.0), (975.0, 0.4), (900.0, 0.3)],
+        ] {
+            let parts = fills.iter().filter(|(_, amount)| *amount < 1.0).count();
+            let (grid, wrote) = restored_after(fills, vec![], false).await;
+            let stops = wrote.iter().take_while(|(_, what)| what == "Stop").count();
+            assert_eq!(stops, parts, "{fills:?}: {wrote:?}");
+            assert_eq!(grid.level_prices(), [] as [f64; 0]);
+            assert_eq!(grid.sim.sent(Kind::Market), 0);
+
+            // Resumed at once, it opens nothing before those stops either.
+            let (_, wrote) = restored_after(fills, vec![], true).await;
+            let level = wrote.iter().position(|(_, what)| what.contains("Level"));
+            let stops = wrote[..level.unwrap_or(wrote.len())]
+                .iter()
+                .filter(|(_, what)| what == "Stop")
+                .count();
+            assert_eq!(stops, parts, "{fills:?}: {wrote:?}");
+        }
+    })
+    .await;
+}
+
+/// The stop's answer is lost, so the other levels wait until a look-up finds it.
+#[tokio::test(start_paused = true)]
+async fn a_restored_grid_waits_until_the_stop_of_a_part_fill_is_confirmed() {
+    run(async {
+        let lost = Fault::Lose { landed: true };
+        let (grid, wrote) = restored_after(&[(900.0, 0.4)], vec![(Kind::Stop, lost)], false).await;
+        let (stop, cancel) = (first(&wrote, "Stop"), first(&wrote, "cancel Level"));
+        assert!(wrote[cancel].0 >= wrote[stop].0 + 1_000.0, "{wrote:?}");
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+    })
+    .await;
+}
+
+/// A stop that cannot come must not keep the levels resting.
+#[tokio::test(start_paused = true)]
+async fn a_restored_grid_does_not_wait_for_a_stop_that_cannot_come() {
+    run(async {
+        let (grid, wrote) =
+            restored_after(&[(900.0, 0.4)], vec![(Kind::Stop, rejected())], false).await;
+        assert!(
+            wrote[first(&wrote, "cancel Level")].0 < 1_000.0,
+            "{wrote:?}"
+        );
+        assert_eq!(grid.sim.sent(Kind::Market), 1, "the part is closed instead");
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+
+        // The close is refused too, so the part stays without cover, and the trader is told.
+        let mut refused = vec![(Kind::Stop, rejected())];
+        refused.extend((0..10).map(|_| (Kind::Market, rejected())));
+        let (grid, wrote) = restored_after(&[(900.0, 0.4)], refused, false).await;
+        assert!(
+            wrote[first(&wrote, "cancel Level")].0 < 1_000.0,
+            "{wrote:?}"
+        );
+        assert_eq!(grid.state()["unprotectedSize"], 0.4);
+
+        // Look-ups never find it, so the wait ends when they run out.
+        let lost = vec![(Kind::Stop, Fault::Lose { landed: false })];
+        let (grid, wrote) = restored_after(&[(900.0, 0.4)], lost, false).await;
+        let at = wrote[first(&wrote, "cancel Level")].0;
+        assert!((15_000.0..20_000.0).contains(&at), "{wrote:?}");
+        assert_eq!(grid.level_prices(), [] as [f64; 0]);
+        status(&grid, "paused", "stopUnconfirmed");
+
+        // Never answered: the other levels go after 30 seconds.
+        let (grid, wrote) =
+            restored_after(&[(900.0, 0.4)], vec![(Kind::Stop, Fault::Hang)], false).await;
+        let at = wrote[first(&wrote, "cancel Level")].0;
+        assert!((30_000.0..31_000.0).contains(&at), "{wrote:?}");
+        assert_eq!(grid.level_prices(), [900.0]);
+    })
+    .await;
+}
+
 /// The crash came before the exchange's answer.
 #[tokio::test(start_paused = true)]
 async fn an_order_saved_on_its_way_out_is_looked_up_after_a_restore() {
