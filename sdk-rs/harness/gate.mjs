@@ -330,10 +330,6 @@ for (let run = 0; run < (rustOnly ? 0 : correctnessRuns); run++) {
     if (missingWrites) differences.push(`${impl}: ${missingWrites} required taped write(s) never sent`);
     if (invalidSignatures) differences.push(`${impl}: ${invalidSignatures} invalid signatures`);
   }
-  if (JSON.stringify(ts.wsRequests) !== JSON.stringify(rust.wsRequests))
-    differences.push(
-      `websocket requests differ: ts=${JSON.stringify(ts.wsRequests)} rust=${JSON.stringify(rust.wsRequests)}`,
-    );
   const candidateBefore = structuredClone(rust);
   const overwritten = runAuditedFixer(values.venue, ts, applyTsCorrections);
   fixerReports.push({ run, ...overwritten });
@@ -342,6 +338,10 @@ for (let run = 0; run < (rustOnly ? 0 : correctnessRuns); run++) {
     console.log(`fixer ${values.venue} ${field}: ${count} overwritten field(s)`);
   console.log(`fixer ${values.venue}: ${overwritten.total} overwritten field(s)`);
   if (!isDeepStrictEqual(candidateBefore, rust)) differences.push('fixer modified Rust candidate output');
+  if (JSON.stringify(ts.wsRequests) !== JSON.stringify(rust.wsRequests))
+    differences.push(
+      `websocket requests differ: ts=${JSON.stringify(ts.wsRequests)} rust=${JSON.stringify(rust.wsRequests)}`,
+    );
   if (isPrivate && ts.account && rust.account) {
     for (const field of ['hedged', 'balance', 'orders', 'positions', 'flatPositionPnl', 'settings', 'fills']) {
       differences.push(...valueDifferences(ts.account[field], rust.account[field], `account ${field}`));

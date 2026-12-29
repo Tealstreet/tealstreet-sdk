@@ -37,7 +37,7 @@ fn startup_authenticates_and_loads_account_atomically() {
             .iter()
             .filter(|a| matches!(a,Action::WsSend{text,..}if text.contains("\"subscribe\"")))
             .count(),
-        4
+        5
     );
     h.seed();
     let b = h.e.store().balance();
@@ -2427,6 +2427,8 @@ fn jittered(actual: f64, nominal: f64) -> bool {
 fn auth_failure_ticks_are_jittered_while_healthy_ticks_keep_their_cadence() {
     let mut h = Harness::new();
     h.seed();
+    // Unanswered, so no follow-up read's window lands after the next tick's timer.
+    h.scripts_usdc = true;
     let mut now = 10_000.0;
     let mut tick = h.tick;
     let fire = |h: &mut Harness, timer, now: f64| {
