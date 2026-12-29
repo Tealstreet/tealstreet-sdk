@@ -73,6 +73,16 @@ impl Venue for TestVenue {
     fn restart_links_dropped(&self) -> Option<u32> {
         Some(self.trading.restart_links_dropped())
     }
+    // As `Bingx`: a cancel of several orders is split.
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(&self, _: &Order) -> safe_cex_engine::cancel_split::CancelGroup {
+        trading::shared_cancel()
+    }
+    fn cancel_family(&self, order: &Order) -> Option<String> {
+        self.trading.bracket_stem(order)
+    }
     // As `Bingx`: its native trigger kind decides and it checks the trigger itself.
     fn judges_protective_amend(
         &self,
@@ -343,6 +353,8 @@ impl Venue for TestVenue {
 mod after_failure;
 #[path = "trading/allocation.rs"]
 mod allocation;
+#[path = "trading/cancel_several.rs"]
+mod cancel_several;
 #[path = "trading/entry_cancel_cascade.rs"]
 mod entry_cancel_cascade;
 #[path = "trading/price_band.rs"]
@@ -356,6 +368,7 @@ struct Harness {
     done: Vec<Result<String, String>>,
     failures: Vec<safe_cex_engine::VenueError>,
     receipted: std::collections::HashSet<String>,
+    timers: Vec<(safe_cex_engine::TimerId, f64)>,
     sent: Vec<(safe_cex_engine::Method, String, Option<String>)>,
     now: f64,
 }
@@ -419,6 +432,7 @@ impl Harness {
             done: Vec::new(),
             failures: Vec::new(),
             receipted: Default::default(),
+            timers: Vec::new(),
             sent: Vec::new(),
             now: 1_000.,
         };
@@ -471,6 +485,8 @@ impl Harness {
                     self.failures.push(error.clone());
                     self.done.push(Err(error.legacy_text()))
                 }
+                Action::SetTimer { timer, at_ms } => self.timers.push((timer, at_ms)),
+                Action::ClearTimer { timer } => self.timers.retain(|(id, _)| *id != timer),
                 _ => {}
             }
         }
@@ -521,6 +537,19 @@ impl Harness {
             },
         );
         self.collect();
+    }
+    /// Leaves the first request unanswered until the engine's own bound ends it.
+    fn timed_out(&mut self) {
+        self.requests.remove(0);
+        while self.requests.is_empty() && self.done.is_empty() {
+            let due = |(at, _): &(usize, _)| self.timers[*at].1;
+            let next = (self.timers.iter().enumerate()).min_by(|a, b| due(a).total_cmp(&due(b)));
+            let at = next.expect("a bound").0;
+            let (timer, at_ms) = self.timers.remove(at);
+            self.now = self.now.max(at_ms);
+            self.engine.handle(self.now, Event::TimerFired { timer });
+            self.collect();
+        }
     }
     fn place(&mut self, orders: Vec<PlaceOrderOpts>) {
         self.command(Command::PlaceOrders { command: 1, orders });
@@ -2649,18 +2678,19 @@ fn attached_trigger_market_brackets_move_by_cancel_and_replacement() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
-    for ids in [vec!["404".to_string()], vec![order().id, "404".into()]] {
-        let mut h = Harness::new(None);
-        h.engine.store_mut().set_orders(vec![order()]);
-        h.command(Command::CancelOrders { command: 1, ids });
-        assert!(h.requests.is_empty());
-        assert!(h.done[0].as_ref().unwrap_err().contains("404"));
-        assert_eq!(
-            h.engine.store().order(&order().id).unwrap().status,
-            OrderStatus::Open
-        );
-    }
+fn cancellation_missing_from_store_errors_before_any_write() {
+    let mut h = Harness::new(None);
+    h.engine.store_mut().set_orders(vec![order()]);
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["404".into()],
+    });
+    assert!(h.requests.is_empty());
+    assert!(h.done[0].as_ref().unwrap_err().contains("404"));
+    assert_eq!(
+        h.engine.store().order(&order().id).unwrap().status,
+        OrderStatus::Open
+    );
 }
 
 #[test]
@@ -4514,6 +4544,28 @@ fn a_stop_changed_locally_before_the_cancel_reply_is_never_replaced() {
         h.failures[0].outcome,
         Some(safe_cex_engine::Outcome::Unknown)
     );
+}
+
+#[test]
+fn only_a_whole_open_orders_list_shows_an_order_is_not_open() {
+    assert_eq!(trading::OPEN_ORDERS, "/openApi/swap/v2/trade/openOrders");
+    let list = |rows: &str| format!(r#"{{"code":0,"data":{{"orders":[{rows}]}}}}"#);
+    for (status, body, gone) in [
+        (200, list(""), true),
+        (200, r#"{"code":0,"data":[]}"#.to_owned(), true),
+        (200, list(r#"{"orderId":8}"#), true),
+        (200, list(r#"{"orderId":8},{"orderId":7}"#), false),
+        (200, list(r#"{"orderId":8},{"symbol":"BTC-USDT"}"#), false),
+        (200, r#"{"code":0}"#.to_owned(), false),
+        (
+            200,
+            r#"{"code":109425,"msg":"symbol not exist","data":[]}"#.to_owned(),
+            false,
+        ),
+        (500, list(""), false),
+    ] {
+        assert_eq!(trading::not_open(status, &body, "7"), gone, "{body}");
+    }
 }
 
 #[test]

@@ -330,6 +330,8 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
 - **A counted order that leaves the list asks for that read itself** (`countedOrderLeft`, web's TEAL-1096): the reads after
   its answer stopped while it rested, so a cancelled entry counted until the next opening, which it made refuse. The read
   goes out 1.5 s later, since one update without a row is no proof; an opening typed within those 2 s still counts it.
+  When to read is `script-api-core/src/order/evidenceReads.ts`, meant for every host. A failed read's wait outlives its
+  loop, so an order that keeps leaving and coming back brings no read forward while reads fail.
 - **The minimum a sized-down order is held to is the engine's** (`cliSmallestOrder` over `exchange.sliceMinimum`; the Rust
   hosts read the same `Venue::order_minimum`). Never `market.limits.amount.min`: OKX, BloFin and MEXC publish it in coins
   and take orders in contracts, so an order far above the minimum was refused. Read it in the gate only, never in

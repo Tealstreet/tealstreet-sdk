@@ -708,6 +708,18 @@ impl Account {
             None,
         );
     }
+    /// An order that may have filled is no longer open: what it opened or closed shows here.
+    pub(crate) fn order_may_have_filled(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        credentials: &Credentials,
+    ) {
+        // Frame-fed: the data source reads positions.
+        if !cx.frame_fed() {
+            self.bump_positions();
+            self.fetch_positions(cx, credentials);
+        }
+    }
     /// `readPositions`: wait on the next read. One already out may predate the
     /// close, so it is followed by a new read and never answers.
     pub(crate) fn read_positions(&mut self, cx: &mut Cx<'_, Pending>, credentials: &Credentials) {

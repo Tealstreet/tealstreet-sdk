@@ -13,6 +13,8 @@ use std::rc::Rc;
 /// Reads the venue has answered: each token and how its order ended.
 type Answers = Rc<RefCell<Vec<(u64, Option<OrderEnd>)>>>;
 
+const DOUBT: &str = "symbol not exist";
+
 /// Answers every cancel at once: each `gone` order it names was found gone.
 #[derive(Default)]
 struct Probe {
@@ -22,6 +24,9 @@ struct Probe {
     fails: bool,
     /// The orders' rows leave the store, no copy kept, before the cancel is answered.
     drops_rows: bool,
+    /// The venue's words only may mean these are gone; what it was told of each.
+    doubts: bool,
+    held: Vec<bool>,
     reads: Vec<GoneRead>,
     answers: Answers,
 }
@@ -34,6 +39,10 @@ impl Probe {
         for (id, end) in &self.gone {
             if self.drops_rows {
                 cx.store.remove_orders(&[id]);
+            }
+            if self.doubts {
+                let error = VenueError::new(DOUBT).outcome(Outcome::Unknown);
+                self.held.push(cx.cancel_doubted(command, id, error));
             }
             cx.cancel_found_gone(command, id, *end);
         }
@@ -243,6 +252,52 @@ fn a_proven_cancel_publishes_the_venues_own_success() {
     assert!(rig.done.is_empty(), "held until the status: {:?}", rig.done);
     rig.answer(Some(OrderEnd::Cancelled));
     assert_eq!(rig.done, vec![(1, Ok("[]".to_owned()))]);
+}
+
+/// An answer that never said the order is gone ends as a read proves, and else in its own
+/// words: nothing tells the caller that the order was already closed.
+#[test]
+fn a_doubted_cancel_is_done_only_once_a_read_proves_it() {
+    for (end, message) in [
+        (Some(OrderEnd::Cancelled), None),
+        (FILLED, Some("already filled")),
+        (None, Some(DOUBT)),
+    ] {
+        let mut rig = Rig::new(Probe {
+            doubts: true,
+            ..gone(&["a"])
+        });
+        rig.cancel(1, &["a"]);
+        assert_eq!(rig.engine.venue().held, [true]);
+        assert!(rig.done.is_empty(), "held until a read: {:?}", rig.done);
+        assert!(rig.reads()[0].doubted);
+        rig.answer(end);
+        rig.at(1_000. + GONE_BOUND_MS);
+        let Some(message) = message else {
+            assert_eq!(rig.done, vec![(1, Ok("[]".to_owned()))]);
+            continue;
+        };
+        let error = rig.error();
+        assert!(error.message.contains(message), "{}", error.message);
+        assert_eq!(error.outcome == Some(Outcome::Unknown), end.is_none());
+    }
+}
+
+/// Nothing holds an edit's own cancel, so its venue is told to report the answer itself.
+#[test]
+fn a_doubted_cancel_inside_an_edit_is_not_held() {
+    let mut rig = Rig::new(Probe {
+        doubts: true,
+        ..gone(&["a"])
+    });
+    rig.event(Event::Command(Command::AmendOrder {
+        command: 1,
+        id: "a".into(),
+        price: Some(1.),
+        amount: None,
+    }));
+    assert_eq!(rig.engine.venue().held, [false]);
+    assert!(rig.reads().is_empty());
 }
 
 #[test]

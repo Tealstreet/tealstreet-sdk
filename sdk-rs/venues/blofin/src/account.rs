@@ -213,6 +213,11 @@ pub(crate) struct Account {
     positions_gap: u32,
     pub(crate) fresh_positions: FreshPositions,
     fresh_positions_timer: Option<TimerId>,
+    /// A position update was lost and no read since has replaced it.
+    positions_lost: bool,
+    lost_positions_timer: Option<TimerId>,
+    /// Reads sent for lost updates since the last push that could be read.
+    lost_positions_reads: u32,
     /// The typed cause of the read failure being delivered, for its waiters.
     pub(crate) read_error: Option<VenueError>,
     pub sources: HashMap<String, Source>,
@@ -924,7 +929,11 @@ impl Blofin {
     }
     pub(crate) fn refresh_account(&mut self, cx: &mut Cx<'_, Pending>) {
         // Frame-fed: positions and balance arrive as frames.
-        if cx.frame_fed() || self.account.account_busy || !self.signed() {
+        if cx.frame_fed()
+            || self.account.account_busy
+            || self.account.startup_rejected
+            || !self.signed()
+        {
             return;
         }
         self.account.account_busy = true;
@@ -981,6 +990,20 @@ impl Blofin {
             self.account.fresh_positions_timer = Some(cx.set_timer(FRESH_POSITIONS_RETRY_MS));
         }
     }
+    /// The list proves nothing until a read sent after the lost update lands.
+    fn lost_position_update(&mut self, cx: &mut Cx<'_, Pending>) {
+        cx.store.invalidate_positions();
+        self.account.positions_lost = true;
+        self.read_lost_positions(cx);
+    }
+    fn read_lost_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.positions_lost && self.account.lost_positions_timer.is_none() {
+            // Up to the regular read's own pace: accounts on one address share its rate limit.
+            let delay = Backoff::new(FRESH_POSITIONS_RETRY_MS, 5, 10_000.0)
+                .delay(self.account.lost_positions_reads);
+            self.account.lost_positions_timer = Some(cx.set_timer(delay));
+        }
+    }
     pub(crate) fn reconcile_uncertain_orders(&mut self, cx: &mut Cx<'_, Pending>) {
         if !cx.reconcile_reask() {
             self.account.uncertainty_generation =
@@ -1000,7 +1023,11 @@ impl Blofin {
     }
     pub(crate) fn refresh_orders(&mut self, cx: &mut Cx<'_, Pending>, attempt: u32) {
         // Frame-fed: the data source's ORDERS frames are the reconcile.
-        if cx.frame_fed() || self.account.orders_busy || !self.signed() {
+        if cx.frame_fed()
+            || self.account.orders_busy
+            || self.account.startup_rejected
+            || !self.signed()
+        {
             return;
         }
         let Some(snapshot) = cx.store.begin_orders_snapshot() else {
@@ -1156,6 +1183,9 @@ impl Blofin {
             }];
         }
         if !o.tpsl_id.is_empty() {
+            // The filled entry's own leg, now the position's: named by its entry, but standalone.
+            let entry = (!matches!(o.source_order_id.as_ref(), "" | "0"))
+                .then(|| o.source_order_id.to_string());
             return [
                 (OrderType::TakeProfit, o.tp_trigger_price.0, "take_profit"),
                 (OrderType::StopLoss, o.sl_trigger_price.0, "stop_loss"),
@@ -1164,6 +1194,7 @@ impl Blofin {
             .filter(|(_, p, _)| *p > 0.0)
             .map(|(kind, price, suffix)| Order {
                 id: format!("{}__{suffix}", o.tpsl_id),
+                parent_id: entry.clone(),
                 kind,
                 price,
                 side: if o.order_id.is_empty() {
@@ -1182,6 +1213,7 @@ impl Blofin {
                     sl_trigger_type: (kind == OrderType::StopLoss)
                         .then_some(sl_trigger_type)
                         .flatten(),
+                    stop_scope: entry.is_some().then_some(StopScope::Standalone),
                     ..base.extra.clone().unwrap_or_default()
                 }),
                 ..base.clone()
@@ -1880,10 +1912,13 @@ impl Blofin {
                 // Used margin and UPnL sum the rows, so the balance waits for a clean read.
                 self.account.account_busy = false;
                 if positions_revision == self.account.positions_revision {
+                    self.account.positions_lost = false;
                     // A rejected row cannot prove its position flat; keep the stored copy.
                     let positions =
                         positions.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     self.commit_positions(cx, positions);
+                } else {
+                    self.read_lost_positions(cx);
                 }
                 let error = VenueError::new("BloFin positions: a row could not be mapped");
                 self.account.fresh_positions.failed(cx, 0, read, &error);
@@ -1927,6 +1962,7 @@ impl Blofin {
             } => {
                 self.account.account_busy = false;
                 if positions_revision == self.account.positions_revision {
+                    self.account.positions_lost = false;
                     self.account.position_skips.clear();
                     self.commit_positions(cx, positions.commit([], |p| p.id.clone()));
                     if read > self.account.positions_gap {
@@ -1939,6 +1975,8 @@ impl Blofin {
                         cx.store.reconcile_positions(false);
                         self.refresh_account(cx);
                     }
+                } else if self.account.positions_lost {
+                    self.read_lost_positions(cx);
                 } else if !Self::positions_proven(cx) {
                     self.arm_positions_reread(cx);
                 }
@@ -2336,6 +2374,23 @@ impl Blofin {
             return;
         }
         let Ok(message) = serde_json::from_str::<Message<'_>>(text) else {
+            #[derive(Deserialize)]
+            struct Topic<'a> {
+                #[serde(borrow)]
+                arg: Channel<'a>,
+            }
+            #[derive(Deserialize)]
+            struct Channel<'a> {
+                channel: &'a str,
+            }
+            // The update is lost, so the list proves nothing until it is read again.
+            if self.account.authenticated
+                && serde_json::from_str::<Topic<'_>>(text)
+                    .is_ok_and(|event| event.arg.channel == "positions")
+            {
+                self.account.positions_revision += 1;
+                self.lost_position_update(cx);
+            }
             return;
         };
         if message.event == "subscribe" && message.arg.channel == "orders-algo" {
@@ -2651,6 +2706,7 @@ impl Blofin {
                             }
                             Err(_) => {
                                 cx.notice(Level::Error, code::ROW_SKIPPED, "Malformed BloFin position row; retaining known position and balance totals");
+                                self.lost_position_update(cx);
                                 #[derive(serde::Deserialize)]
                                 struct Identity<'a> {
                                     #[serde(borrow, rename = "instId")]
@@ -2660,16 +2716,17 @@ impl Blofin {
                                 else {
                                     // With no identity, any missing known position might be
                                     // the malformed row. Preserve this authoritative snapshot.
-                                    cx.store.invalidate_positions();
                                     return;
                                 };
                                 let Some(market) = cx.store.market_by_id(&identity.inst_id) else {
-                                    cx.store.invalidate_positions();
                                     return;
                                 };
                                 malformed.insert(market.symbol.clone());
                             }
                         }
+                    }
+                    if malformed.is_empty() {
+                        self.account.lost_positions_reads = 0;
                     }
                     // Preserve the complete affected symbol, including both hedge legs.
                     positions.retain(|position| !malformed.contains(&position.symbol));
@@ -2719,7 +2776,7 @@ impl Blofin {
                         cx.store.set_balance(balance);
                     }
                 } else {
-                    cx.store.invalidate_positions();
+                    self.lost_position_update(cx);
                 }
             }
             // Equity alone, without the margin in use: the first balance is the read's (TEAL-1133).
@@ -3009,6 +3066,14 @@ impl Blofin {
         if self.account.fresh_positions_timer == Some(timer) {
             self.account.fresh_positions_timer = None;
             if self.account.fresh_positions.owed(0) || !Self::positions_proven(cx) {
+                self.refresh_account(cx);
+            }
+            return true;
+        }
+        if self.account.lost_positions_timer == Some(timer) {
+            self.account.lost_positions_timer = None;
+            if self.account.positions_lost && !self.account.account_busy {
+                self.account.lost_positions_reads += 1;
                 self.refresh_account(cx);
             }
             return true;

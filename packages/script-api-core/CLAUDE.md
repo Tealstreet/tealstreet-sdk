@@ -70,6 +70,14 @@ A host supplies `SpikeOrders` (its own gated order path), a `SpikeElection`, the
 translator. Never decide here whether a rule fires: `execute.ts` only reports what the venue proved, and an order
 with an unknown answer is reported `unknown`, never sent again. A host that watches a chase's start or must not reload
 between a stop and its confirmation supplies `releaseChase` / `trackWrites`; `noteOutcome` tells it how far a firing got.
+A close's leftover stops go only once `sideOpen` (`order/positionSideOpen.ts`) proves the side flat: **a missing position
+row proves nothing** unless the list is current and covers that market. Unproven within 10 s, they stay.
+**A missing order row proves nothing either**: only a current list, or the exchange's answer, says a stop is gone. A failed
+cancel is sent once more only after `readOrdersAgain` still lists the stop and the side is still flat, never without that
+read. Whatever stays is told with its cause (`stopsLeft.ts`): a lasting notice, and the firing's line beside its steps.
+**In hedge mode only orders proven that position's go** (`closeOrdersBySide`, TEAL-1359): the row's `positionSide`, else
+reduce-only or close. A plain stop without either may open the other position, so it stays and the trader is told.
+The wait is in `saveUnfinished` from the fill on, so a host that ends meanwhile leaves the next one to tell.
 `refusingUnproven` in `host.ts` is the one gate on what `engine.configure` gets: where the exchange can't
 report fills, a rule with several actions never reaches the engine, however it was stored, and while the exchange is still
 loading it waits. Ask `exchangeProvesFills`: `capabilities.fillHistory` reads `true` until the engine's record arrives.

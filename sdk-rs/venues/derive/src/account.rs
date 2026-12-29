@@ -629,6 +629,23 @@ impl Derive {
             return;
         }
         let Ok(message) = serde_json::from_str::<Message<'_>>(text) else {
+            #[derive(Deserialize)]
+            struct Topic<'a> {
+                #[serde(borrow)]
+                params: Channel<'a>,
+            }
+            #[derive(Deserialize)]
+            struct Channel<'a> {
+                channel: &'a str,
+            }
+            // The update is lost, so the list proves nothing until it is read again.
+            if serde_json::from_str::<Topic<'_>>(text).is_ok_and(|event| {
+                event.params.channel.ends_with(".balances")
+                    || event.params.channel.ends_with(".trades")
+            }) {
+                self.account.positions_moved = true;
+                self.request_snapshot(cx);
+            }
             return;
         };
         if message.id.is_some() {

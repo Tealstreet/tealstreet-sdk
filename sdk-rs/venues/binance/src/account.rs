@@ -45,6 +45,8 @@ const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
 const FRESH_PAUSED: &str = "Binance background reads are paused near the weight limit";
 /// Order events trigger a full REST order snapshot this long after the last one.
 const ORDERS_REFRESH_DEBOUNCE_MS: f64 = 10_000.0;
+/// Steady order events postpone the read no further than this after the first of them.
+const ORDERS_REFRESH_LIMIT_MS: f64 = 30_000.0;
 const ORDERS_RETRY_MS: f64 = 15_000.0;
 /// -2011 is no proof the order is gone. Snapshots still listing the row this many
 /// times (one refresh debounce apart, past any read lag) mean the order is live.
@@ -276,6 +278,9 @@ pub struct AccountState {
     pub(crate) regular_trailing: HashMap<String, crate::trading::NativeTrailing>,
     /// Orders whose native type executes at a limit price once triggered.
     pub(crate) limit_stops: HashSet<String>,
+    /// The client algo ID of USD-M and COIN-M algo orders by algo ID, which their rows lack: it
+    /// ties a stop to its entry. From the last open-algo snapshot and the updates since.
+    pub(crate) algo_clients: HashMap<String, String>,
     /// Spot orders in a Binance order list: cancelling one cancels the whole list.
     pub(crate) linked: HashSet<String>,
     /// The native hedge side of open rows; `reduceOnly` alone does not prove it.
@@ -313,6 +318,8 @@ pub struct AccountState {
     orders_generation: u32,
     orders: Option<OrdersJoin>,
     orders_refresh_timer: Option<TimerId>,
+    /// When the pending refresh is due however many events follow.
+    orders_refresh_by: Option<f64>,
     orders_stale: bool,
     /// A reconcile asked while a snapshot was in flight: read again once it settles.
     orders_owed: bool,
@@ -770,12 +777,17 @@ impl BinanceFutures {
         );
     }
 
-    /// Coalesce bursts of order events into one REST snapshot.
+    /// Coalesce bursts of order events into one REST snapshot, within `ORDERS_REFRESH_LIMIT_MS`.
     pub(crate) fn schedule_orders_refresh(&mut self, cx: &mut Cx<'_, Pending>) {
         if let Some(timer) = self.account.orders_refresh_timer.take() {
             cx.clear_timer(timer);
         }
-        self.account.orders_refresh_timer = Some(cx.set_timer(ORDERS_REFRESH_DEBOUNCE_MS));
+        let by = *self
+            .account
+            .orders_refresh_by
+            .get_or_insert(cx.now + ORDERS_REFRESH_LIMIT_MS);
+        let wait = ORDERS_REFRESH_DEBOUNCE_MS.min(by - cx.now).max(1.0);
+        self.account.orders_refresh_timer = Some(cx.set_timer(wait));
     }
 
     fn schedule_position_repair(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -815,16 +827,14 @@ impl BinanceFutures {
         // the startup snapshot was read before the stream subscribed.
         self.account.resync_orders_on_open = false;
         self.account.stream_outage = None;
-        if cx.store.loaded().orders_stale && !cx.frame_fed() {
-            // A stop placed during the gap must not wait out the burst debounce. A list already
-            // in flight was asked for before the reopen: another follows it.
+        if !cx.frame_fed() {
+            // An order placed before the open must not wait out the burst debounce. A list
+            // already in flight was asked for before the open: another follows it.
             if self.account.orders.is_some() {
                 self.account.orders_owed = true;
             } else {
                 self.fetch_orders(cx);
             }
-        } else if !cx.frame_fed() {
-            self.schedule_orders_refresh(cx);
         }
         // A snapshot from before the open still in flight proves nothing: repair after it.
         if !self.is_spot() && !cx.frame_fed() {
@@ -854,6 +864,9 @@ impl BinanceFutures {
             self.listen_key_request(cx, Method::Put, Request::Keepalive);
         } else if account.orders_refresh_timer == Some(timer) {
             account.orders_refresh_timer = None;
+            account.orders_refresh_by = None;
+            // A read already out may predate the event: this one follows it.
+            account.orders_owed |= account.orders.is_some();
             self.fetch_orders(cx);
         } else if account.repair_timer == Some(timer) {
             account.repair_timer = None;
@@ -1662,6 +1675,7 @@ impl BinanceFutures {
                 let mut limit_stops = Vec::new();
                 let mut position_sides = Vec::new();
                 let mut trailing = HashMap::new();
+                let mut algo_clients = HashMap::new();
                 let (parsed, undecodable) = each_decodable::<OpenAlgoOrder>(body, |o| {
                     if &*o.order_type == "TRAILING_STOP_MARKET"
                         && let Some(rate) = o
@@ -1681,6 +1695,9 @@ impl BinanceFutures {
                                     .map(str::to_owned),
                             },
                         );
+                    }
+                    if let Some(client) = &o.client_algo_id {
+                        algo_clients.insert(o.algo_id.to_string(), client.to_string());
                     }
                     let Some(kind) = order_type(&o.order_type) else {
                         let id = o.algo_id.to_string();
@@ -1730,6 +1747,7 @@ impl BinanceFutures {
                 rejected.extend(undecodable);
                 if parsed.is_ok() {
                     self.account.trailing = trailing;
+                    self.account.algo_clients = algo_clients;
                 }
                 let read = cx.order_read_mark();
                 if let Some(join) = &mut self.account.orders
@@ -2906,6 +2924,9 @@ impl BinanceFutures {
     fn on_algo_update(&mut self, cx: &mut Cx<'_, Pending>, o: AlgoUpdate<'_>) {
         let id = o.aid.to_string();
         cx.store.invalidate_order_snapshots();
+        if let Some(client) = &o.caid {
+            (self.account.algo_clients).insert(id.clone(), client.to_string());
+        }
         // A fired trigger's order fills under its own matching-engine id, so
         // its fills name the algo that placed it (AGT-196). Native only.
         #[cfg(not(target_arch = "wasm32"))]

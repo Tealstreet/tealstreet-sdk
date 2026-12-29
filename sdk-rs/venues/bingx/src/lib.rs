@@ -3,6 +3,7 @@ use safe_cex_engine::ControlFrame;
 pub mod account;
 pub mod account_wire;
 mod clock;
+mod gone_order;
 mod history;
 mod identity;
 mod managed;
@@ -31,7 +32,7 @@ use safe_cex_engine::{
 use serde::Deserialize;
 use sign::{Credentials, Params};
 use socket_codec::Connection;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wire::*;
 
 #[derive(Clone, Debug, Default)]
@@ -45,10 +46,7 @@ pub enum Pending {
     Identity(safe_cex_engine::selected_read::AdmittedRead),
     Account(account::Request),
     Trade(trading::Request),
-    GoneOrder {
-        token: u64,
-        id: String,
-    },
+    GoneOrder(gone_order::Read),
     ProtectiveReference(Box<trading::ReferenceRead>),
     PriceBand(Box<trading::BandRead>),
     PositionMode(Box<trading::ModeRead>),
@@ -171,6 +169,8 @@ struct BookState {
 pub struct Bingx {
     config_error: Option<&'static str>,
     account: account::Account,
+    /// Doubted orders found not open, whose positions read is asked for once.
+    unlisted: HashSet<String>,
     trading: trading::Trading,
     history: history::History,
     credentials: Option<Credentials>,
@@ -214,6 +214,7 @@ impl Bingx {
         };
         Self {
             config_error,
+            unlisted: HashSet::new(),
             account: account::Account::with_slots(Slots::new(
                 credentials
                     .as_ref()
@@ -737,8 +738,8 @@ impl Bingx {
                 self.identity_failed(cx, read, error.into());
                 return;
             }
-            Pending::GoneOrder { token, .. } => {
-                cx.gone_order_read(token, None);
+            Pending::GoneOrder(read) => {
+                Self::gone_read_failed(cx, &read);
                 return;
             }
             Pending::History(request) => {
@@ -976,6 +977,19 @@ impl Venue for Bingx {
         true
     }
 
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        _order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        trading::shared_cancel()
+    }
+    fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
+        self.trading.bracket_stem(order)
+    }
+
     /// `tradeMinUSDT`, as `trading.rs` refuses a manual order below it.
     fn order_minimum(
         &self,
@@ -1199,7 +1213,7 @@ impl Venue for Bingx {
                 self.account.on_item(cx, request, item);
                 self.observe_orders(cx);
             }
-            Pending::Trade(_) | Pending::GoneOrder { .. } => {}
+            Pending::Trade(_) | Pending::GoneOrder(_) => {}
             Pending::ProtectiveReference(read) => read.item(cx, item),
             Pending::PriceBand(_) | Pending::PositionMode(_) => {}
             Pending::History(request) => self.history.on_item(cx, request, item),
@@ -1382,11 +1396,8 @@ impl Venue for Bingx {
             self.identity_response(cx, read, response);
             return;
         }
-        if let Pending::GoneOrder { token, id } = pending {
-            let end = success(response)
-                .ok()
-                .and_then(|_| trading::order_end(response.body, &id));
-            cx.gone_order_read(token, end);
+        if let Pending::GoneOrder(read) = pending {
+            self.gone_read_response(cx, read, response);
             return;
         }
         let pending = match pending {
@@ -1768,32 +1779,7 @@ impl Venue for Bingx {
         cx: &mut Cx<'_, Pending>,
         read: safe_cex_engine::gone_order::GoneRead,
     ) {
-        let token = read.token;
-        let market = cx
-            .store
-            .market(&read.symbol)
-            .map(|market| market.id.clone());
-        let queued = market.is_some_and(|market| {
-            managed::read(
-                cx,
-                &self.account.slots,
-                managed::Read {
-                    method: Method::Get,
-                    path: trading::ORDER,
-                    params: Params::new()
-                        .str("symbol", &market)
-                        .str("orderId", &read.id),
-                    at: None,
-                },
-                Pending::GoneOrder { token, id: read.id },
-                safe_cex_engine::request_context::Scope::Background,
-                safe_cex_engine::selected_read::ReadRole::Read { scope: None },
-            )
-            .is_ok()
-        });
-        if !queued {
-            cx.gone_order_read(token, None);
-        }
+        self.start_gone_read(cx, read);
     }
     // Every open-orders read commits its cover (`Account::on_response`).
     fn refreshes_orders(&self) -> bool {

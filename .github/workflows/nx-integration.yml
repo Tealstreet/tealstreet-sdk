@@ -270,6 +270,8 @@ jobs:
         working-directory: nx/sdk-rs
         env:
           ENFORCED_RISK_NX_ROOT: ${{ github.workspace }}/nx
+          # Unoptimized, one case of six quick buys takes most of a minute here and nears the time cap.
+          CARGO_PROFILE_TEST_OPT_LEVEL: '2'
           CHECK_NAME: enforced-risk web parity
           CHECK_COMMANDS: |
             rustup show

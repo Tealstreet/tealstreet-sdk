@@ -1063,13 +1063,23 @@ impl BybitLinear {
             return Err("Market maximum quantity is not aligned to quantity precision".into());
         }
         // Both TS products use equal main lots plus the rounded remainder.
+        // In whole steps where the maximum has them: `152.7 % 50.9` leaves a step that is not there.
+        let (whole, largest, unit) = if num::adjust(max, p_amount) == max {
+            (
+                (amount / p_amount).round(),
+                (max / p_amount).round(),
+                p_amount,
+            )
+        } else {
+            (amount, max, 1.0)
+        };
         let lots = if amount > max {
-            (amount / max).ceil() as usize
+            (whole / largest).ceil() as usize
         } else {
             1
         };
         let rest = if amount > max {
-            num::adjust(amount % max, p_amount)
+            num::adjust(whole % largest * unit, p_amount)
         } else {
             0.0
         };
@@ -1800,6 +1810,7 @@ impl BybitLinear {
         CancelGroup {
             key: self.category_for(&order.symbol) as u8 + 1,
             max: CANCEL_BATCH_LIMIT,
+            one_symbol: false,
         }
     }
 

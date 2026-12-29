@@ -28,10 +28,12 @@ mod write_plan;
 /// incorrect key, IP not whitelisted. Reads and writes share this one list.
 pub(crate) const KEY_REFUSALS: [i64; 4] = [100001, 100004, 100413, 100419];
 use crate::sign::{Credentials, Params};
-pub(crate) use cascade::order_end;
+pub(crate) use cascade::{OPEN_ORDERS, not_open, order_end};
 use context::{Entry, SERIAL, TABLE};
+use safe_cex_engine::cancel_split::{CancelGroup, HELD_LEG, stops_the_rest};
 use safe_cex_engine::classify::{Intent, Native, NativeCode, Verdict, WriteFact};
-use safe_cex_engine::error::{GONE_ORDER_TEXT, closed_unconfirmed};
+use safe_cex_engine::error::{GONE_ORDER_TEXT, already_filled, closed_unconfirmed};
+use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::model::{
     MarginType, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus, OrderType,
     PlaceOrderOpts, PositionSide, StopTriggerType, TimeInForce,
@@ -124,6 +126,8 @@ enum Call {
         ids: Vec<String>,
         symbol: String,
         absent_ok: bool,
+        /// A stop or take profit.
+        stop: bool,
         /// Its part in an entry-cancel TP/SL cascade (TEAL-179).
         link: Option<cascade::Link>,
     },
@@ -202,6 +206,11 @@ struct Job {
     missed: Vec<String>,
     /// Entries this cancel covers whose client ID the store never knew.
     unidentified: Vec<String>,
+    /// Each entry with a stop-loss or take-profit of its own that the same cancel names, as the
+    /// store had them when it was planned: a fill takes the entry's row away.
+    named_legs: Vec<(String, String)>,
+    /// Entries BingX called gone whose read is still to come, with their symbols.
+    gone_entries: HashMap<String, String>,
 }
 struct Run {
     job: Job,
@@ -331,6 +340,56 @@ impl Run {
         if cx.fail_plan(&request.plan, error.clone()).is_ok() && unknown {
             self.emit_native_unknown(cx, request.command, status, &error);
         }
+    }
+
+    /// An entry that is live or may have filled keeps its stop: its named legs are not cancelled.
+    fn hold_legs(&mut self, entry: &str) {
+        let Job {
+            steps,
+            missed,
+            named_legs,
+            ..
+        } = &mut self.job;
+        steps.retain(|step| {
+            let Call::Cancel {
+                ids, link: None, ..
+            } = &step.call
+            else {
+                return true;
+            };
+            let own = |leg: &String| named_legs.iter().any(|(id, own)| id == entry && own == leg);
+            let Some(leg) = ids.first().filter(|id| own(id)) else {
+                return true;
+            };
+            self.writes
+                .withhold(leg, &VenueError::new(HELD_LEG).outcome(Outcome::NotSent));
+            missed.push(format!("Order {leg} was not cancelled: {HELD_LEG}."));
+            false
+        });
+    }
+
+    /// The read of an entry BingX called gone, before any of its named legs is cancelled
+    /// (TEAL-1361): only one cancelled with nothing filled lets them go.
+    fn gone_entry_read(&mut self, entry: &str, body: &str) {
+        let Some(symbol) = self.job.gone_entries.remove(entry) else {
+            return;
+        };
+        let end = order_end(body, entry);
+        if let Some(end) = end {
+            self.writes.ended(entry, end, &symbol);
+        }
+        if cascade::cancelled_unfilled(body, entry)
+            || !self.job.named_legs.iter().any(|(id, _)| id == entry)
+        {
+            return;
+        }
+        self.hold_legs(entry);
+        let why = match end {
+            Some(OrderEnd::Filled(amount)) => already_filled(&symbol, amount),
+            Some(OrderEnd::Cancelled) => return,
+            _ => closed_unconfirmed(&symbol, GONE_ORDER_TEXT, false),
+        };
+        self.error.get_or_insert(why);
     }
 
     /// Every terminal names the legs a cascade left unresolved or unchecked.
@@ -739,6 +798,16 @@ fn validated_placement(response: Response<'_>) -> Result<String, VenueError> {
         return Err(unknown("BingX refused placement"));
     }
     placement_id(&envelope.data.unwrap_or_default())
+}
+
+/// One job takes every order of a cancel: it goes on after a refusal, and sends every
+/// entry's cancel before the first leg's.
+pub(crate) fn shared_cancel() -> CancelGroup {
+    CancelGroup {
+        key: 1,
+        max: usize::MAX,
+        one_symbol: false,
+    }
 }
 
 impl Trading {
@@ -1325,8 +1394,17 @@ impl Trading {
             let _ = cx.fail_plan(&request.plan, error);
             return;
         }
-        // A lost cascade read writes nothing: the entry cancel already settled.
-        if matches!(request.call, Call::Read { .. }) {
+        // A lost cascade read writes nothing: the entry cancel already settled. Where later calls
+        // may go on, it is an unreadable answer: only that entry keeps its legs (TEAL-1361).
+        if let Call::Read { link } = request.call {
+            if cx.independent_write_plan_active(&request.context) {
+                let lost = Response {
+                    status: 0,
+                    headers: "",
+                    body: "",
+                };
+                return self.cascade_read(cx, credentials, request, link, lost);
+            }
             let error = VenueError::new(format!(
                 "BingX’s follow-up check after the cancel failed: {}",
                 error.message
@@ -1496,6 +1574,43 @@ impl Trading {
         }
     }
 
+    /// BingX refused the cancel of a stop on its own with [`context::SYMBOL_NOT_EXIST`]. The
+    /// engine then holds it for a read, and this error is what it reports if none proves the
+    /// stop gone.
+    fn doubted_stop(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        status: u16,
+        envelope: Option<&Envelope<'_>>,
+    ) -> Option<VenueError> {
+        let Call::Cancel {
+            ids,
+            absent_ok: true,
+            stop: true,
+            link: None,
+            ..
+        } = &request.call
+        else {
+            return None;
+        };
+        let ([id], Some(envelope)) = (ids.as_slice(), envelope) else {
+            return None;
+        };
+        if envelope.code != context::SYMBOL_NOT_EXIST || !(200..300).contains(&status) {
+            return None;
+        }
+        let native = Native {
+            code: NativeCode::Int(envelope.code),
+            message: &envelope.msg,
+        };
+        let said = format!("BingX {}: {}", envelope.code, envelope.msg);
+        let fact = cx.classify_write(&request.context, &TABLE, Some(&native), said);
+        let error = present_unknown(fact.ok()?.error().clone(), None);
+        cx.cancel_doubted(request.command, id, error.clone())
+            .then_some(error)
+    }
+
     pub fn on_response(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1576,17 +1691,19 @@ impl Trading {
         if missing_order {
             let _ = cx.present_plan_failure(&request.plan, MISSING_ORDER_WORDS);
         }
-        let absent = envelope
-            .as_ref()
-            .is_ok_and(|e| e.code == 80016 || missing_order)
-            && !guarded
-            && matches!(
-                call,
-                Call::Cancel {
-                    absent_ok: true,
-                    ..
-                }
-            );
+        let doubt = self.doubted_stop(cx, &request, response.status, envelope.as_ref().ok());
+        let absent = doubt.is_some()
+            || envelope
+                .as_ref()
+                .is_ok_and(|e| e.code == 80016 || missing_order)
+                && !guarded
+                && matches!(
+                    call,
+                    Call::Cancel {
+                        absent_ok: true,
+                        ..
+                    }
+                );
         // Only an unguarded limit move still uses cancelReplace.
         let canceled = !guarded
             && matches!(call, Call::Replace { .. })
@@ -1742,7 +1859,7 @@ impl Trading {
                 &context::DUPLICATE_TABLE
             } else if timestamp {
                 &context::TIMESTAMP_TABLE
-            } else if missing_order {
+            } else if missing_order || doubt.is_some() {
                 &context::MISSING_ORDER_TABLE
             } else {
                 &TABLE
@@ -1918,7 +2035,7 @@ impl Trading {
         if absent {
             // Seen only when the command fails over another order: a success waits for
             // each gone order's own status (TEAL-1262).
-            let gone = closed_unconfirmed("", GONE_ORDER_TEXT, false);
+            let gone = doubt.unwrap_or_else(|| closed_unconfirmed("", GONE_ORDER_TEXT, false));
             run.writes.settle(&request, &Err(gone), canceled);
         } else {
             run.writes.settle(&request, &result, canceled);
@@ -1954,7 +2071,26 @@ impl Trading {
                 },
             }
         }
+        // A rejected key or a rate limit would answer every later cancel the same way.
+        let halts = uncertain
+            || matches!(call, Call::Cancel { .. })
+                && (run.job.continue_on_error || run.job.continue_after_refusal)
+                && result.as_ref().is_err_and(stops_the_rest);
+        if !halts
+            && result.is_err()
+            && let Call::Cancel { ids, .. } = &request.call
+            && let [id] = ids.as_slice()
+        {
+            run.hold_legs(id);
+        }
+        if absent
+            && let Call::Cancel { ids, symbol, .. } = &request.call
+            && let [id] = ids.as_slice()
+        {
+            run.job.gone_entries.insert(id.clone(), symbol.clone());
+        }
         let mut leg_refused = false;
+        let mut reading = false;
         if let (
             Call::Cancel {
                 link: Some(link), ..
@@ -1969,15 +2105,28 @@ impl Trading {
                         run.job.steps.insert(offset, step);
                     }
                     run.job.steps.extend(cascade.deferred());
+                    reading = cascade.reading(index);
+                    if absent && reading {
+                        // Lets the other cancels go out if that read gets no answer.
+                        let _ = cx.plan_independent_writes(&request.context, 120, 120_000);
+                    }
                 }
                 cascade::Link::Leg(index, kind) => {
                     cascade.after_leg_cancel(index, kind, &result);
                     // A refused leg cancel is named in the cascade's terminal detail.
-                    leg_refused = result.is_err() && !uncertain;
+                    leg_refused = result.is_err() && !halts;
                 }
                 // A probe is a read, never a cancel.
                 cascade::Link::Probe(_) => {}
             }
+        }
+        if absent
+            && !reading
+            && let Call::Cancel { ids, .. } = &request.call
+            && let [id] = ids.as_slice()
+        {
+            // No read of its row follows, so nothing proves how it ended.
+            run.gone_entry_read(id, response.body);
         }
         if let (Call::Place, Ok([id])) = (&request.call, result.as_deref()) {
             self.links.remember_on(
@@ -2037,21 +2186,21 @@ impl Trading {
                 } else {
                     error
                 };
-                if uncertain {
+                if halts {
                     run.abandon(&error);
                 }
-                if guarded || uncertain || run.error.is_none() {
+                if guarded || halts || run.error.is_none() {
                     run.error = Some(error);
                 }
-                if guarded || uncertain {
+                if guarded || halts {
                     run.job.steps.clear();
                 }
             }
         }
         // An ordered write continues only from this call's accepted DATA.
-        if uncertain {
+        if halts {
             let error = run.failure(run.error.clone().unwrap_or_else(|| unknown(UNKNOWN_WORDS)));
-            if cx.fail_plan(&request.plan, error.clone()).is_ok() {
+            if cx.fail_plan(&request.plan, error.clone()).is_ok() && uncertain {
                 run.emit_native_unknown(cx, request.command, response.status, &error);
             }
             return;
@@ -2168,14 +2317,17 @@ impl Trading {
             let _ = cx.finish_plan_call(&request.plan, &request.slot, &request.context);
             return;
         };
-        if let Some(cascade) = run.job.cascade.as_mut() {
-            if let Some(id) = cascade.entry_id(link)
-                && (200..300).contains(&response.status)
-                && let Some(end) = order_end(response.body, id)
-            {
+        if let Some(cascade) = run.job.cascade.as_ref()
+            && let Some(id) = cascade.entry_id(link).map(str::to_owned)
+        {
+            let ok = (200..300).contains(&response.status);
+            if ok && let Some(end) = order_end(response.body, &id) {
                 // Read here already: the gone entry's cancel needs no second read.
-                cx.cancel_found_gone(request.command, id, Some(end));
+                cx.cancel_found_gone(request.command, &id, Some(end));
             }
+            run.gone_entry_read(&id, if ok { response.body } else { "" });
+        }
+        if let Some(cascade) = run.job.cascade.as_mut() {
             let follow = cascade.after_read(link, response.status, response.body, &facts);
             if !follow.is_empty()
                 && let Err(error) = cx.plan_independent_writes(&request.context, 120, 120_000)
@@ -2512,6 +2664,10 @@ impl Trading {
                     ids: vec![id.clone()],
                     symbol: o.symbol.clone(),
                     absent_ok: true,
+                    stop: matches!(
+                        o.kind,
+                        OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
+                    ),
                     link: None,
                 },
                 role: None,
@@ -2519,12 +2675,41 @@ impl Trading {
         }
         Ok(job)
     }
+    /// What a linked entry and its legs share in their client IDs.
+    pub(crate) fn bracket_stem(&self, order: &Order) -> Option<String> {
+        self.links.stem(order)
+    }
     /// A user's cancel: an unfilled linked entry also takes its legs (TEAL-179).
     fn cancel_orders(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Result<Job, String> {
         let mut job = self.cancel(cx, ids)?;
         let unidentified = cascade::unidentified(cx, &self.links, ids);
         cascade::attach(cx, &self.links, &mut job, ids, &unidentified);
         job.unidentified = unidentified;
+        // A named leg waits for its own entry's answer, so the calls go one after another.
+        let leg = |order: &Order| matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit);
+        let orders: Vec<&Order> = ids.iter().filter_map(|id| cx.store.order(id)).collect();
+        let stems: Vec<_> = (orders.iter())
+            .filter_map(|order| self.links.stem(order))
+            .collect();
+        for entry in orders.iter().filter(|order| !leg(order)) {
+            let Some(stem) = self.links.stem(entry) else {
+                continue;
+            };
+            // A stop no saved link names may be the entry's.
+            let unknown = |leg: &Order| {
+                self.links.unlinked(leg) && leg.symbol == entry.symbol && leg.side != entry.side
+            };
+            let legs = orders.iter().filter(|order| {
+                leg(order) && (self.links.stem(order).as_ref() == Some(&stem) || unknown(order))
+            });
+            job.named_legs
+                .extend(legs.map(|leg| (entry.id.clone(), leg.id.clone())));
+        }
+        if !job.named_legs.is_empty() || (1..stems.len()).any(|at| stems[..at].contains(&stems[at]))
+        {
+            job.continue_on_error = false;
+            job.continue_after_refusal = true;
+        }
         Ok(job)
     }
     fn cancel_all(&self, cx: &Cx<'_, Pending>, symbol: &str) -> Result<Job, String> {
@@ -2544,6 +2729,7 @@ impl Trading {
                 ids,
                 symbol: symbol.into(),
                 absent_ok: false,
+                stop: false,
                 link: None,
             },
         ))

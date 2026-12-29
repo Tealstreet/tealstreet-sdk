@@ -1229,9 +1229,13 @@ fn independent_cancel_unknown_halts_the_sibling_without_retry() {
     assert_eq!(failures(&next).len(), 1);
     let error = &failures(&next)[0];
     assert_eq!(error.outcome, Some(Outcome::Unknown));
-    const ENGINE_UNKNOWN_TEXT: &str =
-        "We couldn’t confirm this change. Check your open orders before trying again.";
-    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT));
+    assert!(
+        error.message.contains(
+            "We couldn’t confirm the cancel of your BTCUSDT order, so it may still be open."
+        ),
+        "{}",
+        error.message
+    );
     let rows = error.elements.as_ref().expect("complete cancel report");
     assert_eq!(rows.len(), 2);
     assert!(matches!(
@@ -1240,7 +1244,7 @@ fn independent_cancel_unknown_halts_the_sibling_without_retry() {
     ));
     assert!(matches!(
         &rows[1].result,
-        safe_cex_engine::write_plan::ElementResult::NotSent { error: None }
+        safe_cex_engine::write_plan::ElementResult::NotSent { .. }
     ));
     assert_eq!(
         e.store().order("old-a").unwrap().status,

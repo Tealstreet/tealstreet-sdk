@@ -984,3 +984,21 @@ fn one_option_catalogue_read_keeps_the_universe_it_started_with() {
         "one perp, one option of universe 3"
     );
 }
+
+/// TEAL-1296: a position message the SDK cannot decode is an update it lost.
+#[test]
+fn an_undecodable_position_update_has_the_list_read_again() {
+    for channel in ["trades", "balances"] {
+        let mut h = loaded("");
+        let socket = log_in(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", ""));
+        assert_eq!(held(&mut h), (0, true));
+        let frame = format!(r#"{{"method":7,"params":{{"channel":"9.{channel}","data":[]}}}}"#);
+        h.ws(socket, &frame);
+        assert_eq!(held(&mut h), (0, false), "{channel}");
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", LONG));
+        assert_eq!(held(&mut h), (1, true), "{channel}");
+    }
+}

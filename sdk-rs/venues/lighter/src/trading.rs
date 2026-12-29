@@ -5,7 +5,7 @@ pub(crate) mod protection;
 mod reference;
 use crate::{Lighter, Pending, sign};
 pub use placement::ProofRead;
-pub(crate) use placement::{ended_with_its_entry, leg_decision};
+pub(crate) use placement::{ended_with_its_entry, leg_decision, taken};
 pub(crate) use reference::PRICE_READ_PACING;
 pub use reference::ReferenceRead;
 use safe_cex_engine::builder_fee::BuilderFee;
@@ -99,7 +99,7 @@ struct Job {
     effective: bool,
     reference_checked: bool,
     /// Every grouped-order leg this job prepared, entry included; held against cancel/amend.
-    group_legs: Vec<(String, placement::Shape)>,
+    group_legs: Vec<placement::GroupLeg>,
     /// Legs of acknowledged groups that the stream or a snapshot must prove.
     group_accepted: Vec<String>,
     group_seen: HashSet<String>,
@@ -344,7 +344,7 @@ impl Lighter {
             .iter_mut()
             .chain(self.trading.queue.iter_mut())
         {
-            if job.group_legs.iter().any(|(own, _)| own == client_index) {
+            if job.group_legs.iter().any(|leg| leg.id == client_index) {
                 job.group_seen.insert(client_index.to_string());
             }
         }
@@ -379,12 +379,6 @@ impl Lighter {
     /// After every step: park in a settle-only wait until the stream proves
     /// each acknowledged leg, or fail Unknown with every id.
     fn trade_settle_group(&mut self, cx: &mut Cx<'_, Pending>) {
-        // Frame-fed: no private stream, and ingested orders carry native ids,
-        // not the client order indexes that prove legs. Unknown now, never resent.
-        if cx.frame_fed() {
-            self.trade_group_unconfirmed(cx);
-            return;
-        }
         let job = self.trading.active.as_mut().unwrap();
         let (Some(plan), Some(slot), Some(context)) =
             (job.plan.clone(), job.slot.take(), job.live.take())
@@ -434,12 +428,7 @@ impl Lighter {
         }
         self.trading.next_nonce.invalidate();
         self.refresh_orders(cx);
-        let message = if cx.frame_fed() {
-            "Lighter accepted the grouped order but this session cannot confirm its legs; check open orders before retrying"
-        } else {
-            "Lighter accepted the grouped order but the account stream did not confirm every leg; check open orders before retrying"
-        };
-        self.trade_finish(cx, uncertain(message));
+        self.trade_finish(cx, uncertain("Lighter accepted the grouped order but the account stream did not confirm every leg; check open orders before retrying"));
     }
 
     pub(crate) fn trade_execution_observed(&mut self, id: &str, timestamp: f64) {
@@ -878,11 +867,11 @@ impl Lighter {
         let group_legs = steps
             .iter()
             .filter_map(|step| match step {
-                Step::Group { orders, .. } => Some(
-                    orders
-                        .iter()
-                        .map(|p| (p.order.id.clone(), placement::Shape::of(&p.native))),
-                ),
+                Step::Group { orders, .. } => Some(orders.iter().map(|p| placement::GroupLeg {
+                    id: p.order.id.clone(),
+                    shape: placement::Shape::of(&p.native),
+                    role: safe_cex_engine::write_plan::LegRole::of_kind(p.order.kind),
+                })),
                 _ => None,
             })
             .flatten()
@@ -956,7 +945,7 @@ impl Lighter {
             .iter()
             .chain(self.trading.queue.iter())
             .flat_map(|job| &job.group_legs)
-            .find_map(|(leg, shape)| (leg == id).then_some(*shape))
+            .find_map(|leg| (leg.id == id).then_some(leg.shape))
     }
 
     /// None for an exempt account or a zero or unknown rate: no integrator attributes,
@@ -1934,15 +1923,19 @@ impl Lighter {
                 };
                 // The ACK proves the sequencer queued it, not that it rests or
                 // filled. Ordinary placements wait for venue proof; a put-back
-                // keeps its own RestoreProof, and groups their stream proof.
+                // keeps its own RestoreProof, and groups their stream proof, except
+                // on a frame-fed engine: it has no stream, so it reads their rows too.
                 let job = self.trading.active.as_ref().unwrap();
-                let prove = matches!(job.steps.front(), Some(Step::Place(_)))
-                    && !job.protection.as_ref().is_some_and(|edit| edit.restoring);
+                let read_group =
+                    cx.frame_fed() && matches!(job.steps.front(), Some(Step::Group { .. }));
+                let prove = read_group
+                    || matches!(job.steps.front(), Some(Step::Place(_)))
+                        && !job.protection.as_ref().is_some_and(|edit| edit.restoring);
                 // A plain limit modify the venue refuses (margin) fails its tx (AGT-77).
                 let prove_modify =
                     matches!(job.steps.front(), Some(Step::Modify(_))) && job.protection.is_none();
                 let shapes: Vec<placement::Shape> = match job.steps.front() {
-                    Some(Step::Place(orders)) => orders
+                    Some(Step::Place(orders) | Step::Group { orders, .. }) => orders
                         .iter()
                         .map(|p| placement::Shape::of(&p.native))
                         .collect(),
@@ -1980,7 +1973,9 @@ impl Lighter {
                 let step = job.steps.pop_front().unwrap();
                 // The next transaction gets its own fresh-nonce retry.
                 job.retried_nonce = false;
-                if let Step::Group { orders, .. } = &step {
+                if let Step::Group { orders, .. } = &step
+                    && !read_group
+                {
                     let job = self.trading.active.as_mut().unwrap();
                     job.group_accepted
                         .extend(orders.iter().map(|p| p.order.id.clone()));
@@ -2070,6 +2065,7 @@ impl Lighter {
                     if !prove_modify {
                         self.trade_await_proof(cx, |deadline, token| {
                             placement::Proof::new(receipt, ids, hashes, shapes, deadline, token)
+                                .of_group(read_group)
                         });
                         return;
                     }
