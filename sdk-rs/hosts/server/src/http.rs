@@ -1158,6 +1158,7 @@ mod tests {
                     crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
                 ),
                 resident_transfer: false,
+                router_transfer_key: None,
             },
             started: Instant::now(),
             public_per_ip: Default::default(),
@@ -1442,6 +1443,7 @@ mod tests {
                             crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
                         ),
                         resident_transfer: false,
+                        router_transfer_key: None,
                     },
                     started: Instant::now(),
                     public_per_ip: Default::default(),
@@ -1698,6 +1700,7 @@ mod tests {
                 idle_release_ttl: ttl,
                 router_lease: Default::default(),
                 resident_transfer: false,
+                router_transfer_key: None,
             },
             started: Instant::now(),
             public_per_ip: Mutex::default(),
@@ -2029,6 +2032,7 @@ mod tests {
         router_lease: Default::default(),
                     idle_release_ttl: Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS),
                     resident_transfer: false,
+                    router_transfer_key: None,
                 };
                 let app = Arc::new(App {
                     registry: registry.clone(),

@@ -17,6 +17,8 @@ pub struct Config {
     pub router_lease: crate::router_lease::Config,
     pub idle_release_ttl: Duration,
     pub resident_transfer: bool,
+    /// Router Ed25519 public key for transfer envelope verification.
+    pub router_transfer_key: Option<ed25519_dalek::VerifyingKey>,
 }
 
 impl Config {
@@ -72,6 +74,9 @@ impl Config {
             idle_release_ttl,
             resident_transfer: parse_boolean_flag(var("TEALSTREET_RESIDENT_TRANSFER").as_deref())
                 .map_err(|_| "TEALSTREET_RESIDENT_TRANSFER must be 0 or 1")?,
+            router_transfer_key: crate::resident_transfer::parse_router_public_key(
+                var("TEALSTREET_ROUTER_TRANSFER_KEY").as_deref(),
+            )?,
             access: crate::access::Config::parse(
                 var("TEALSTREET_ACCESS_TEAM_DOMAIN").as_deref(),
                 var("TEALSTREET_ACCESS_AUD").as_deref(),
