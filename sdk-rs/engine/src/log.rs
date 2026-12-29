@@ -195,12 +195,16 @@ pub mod code {
     pub const WS_DISCONNECTED: &str = "ws.disconnected";
     /// A public socket has not opened in 20 s; a browser sees a refused upgrade only as this.
     pub const PUBLIC_FEED_UNAVAILABLE: &str = "ws.public_unavailable";
+    /// A public socket opened after `PUBLIC_FEED_UNAVAILABLE`; hosts can take that notice down.
+    pub const PUBLIC_FEED_RECOVERED: &str = "ws.public_recovered";
     /// A private or user-data stream could not be established or kept alive.
     pub const STREAM_UNAVAILABLE: &str = "stream.unavailable";
     /// A frame or response could not be decoded and was ignored.
     pub const STREAM_MALFORMED: &str = "stream.malformed";
     /// The venue refused a subscription, or one would exceed its limits.
     pub const SUBSCRIPTION_REJECTED: &str = "subscription.rejected";
+    /// This engine has no feed of its own, so it counts no ticker deliveries: a price rule can't run.
+    pub const TICKER_RECEIPTS_UNSUPPORTED: &str = "ticker_receipts.unsupported";
     /// A demanded stream will be subscribed when its existing startup work completes.
     pub const SUBSCRIPTION_DEFERRED: &str = "subscription.deferred";
     /// A repair ran: its topic, whether it resubscribed or reconnected, and the feed's last data.
@@ -219,14 +223,15 @@ pub mod code {
     /// A price needed for valuation is missing; the previous value is kept.
     pub const VALUATION_UNAVAILABLE: &str = "valuation.unavailable";
     /// The venue rejected an order write. With an `orderId` field it is the venue's decision
-    /// on that acknowledged order (`Cx::order_rejected`).
+    /// on that acknowledged order (`Cx::exchange_cancelled`, `Cx::leg_dropped`).
     pub const ORDER_REJECTED: &str = "order.rejected";
     /// The venue's decision to take the acknowledged order named by `orderId`. Only a venue
     /// that decides after its placement answer sends it (`Cx::order_accepted`).
     pub const ORDER_ACCEPTED: &str = "order.accepted";
     /// The account's order stream is subscribed (`Cx::order_stream_live`).
     pub const ORDER_STREAM_LIVE: &str = "orders.stream_live";
-    /// A market order filled in part and the venue cancelled the rest. Hosts show it to the user.
+    /// An order was carried out only in part: a market order's rest was cancelled, or a stop does
+    /// not cover its whole size. Hosts show it to the user.
     pub const ORDER_PARTIALLY_FILLED: &str = "order.partially_filled";
     /// One leg of a multi-order command (bracket, close, replace) failed.
     pub const CHILD_LEG_FAILED: &str = "child_leg.failed";

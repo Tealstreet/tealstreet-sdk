@@ -27,11 +27,16 @@ export const cliRiskMessages = {
   stopSlot: () =>
     'Not sent. Enforced risk mode sends this order with the stop loss it was checked against, and the order carries a different one. Remove the order’s own stop loss, or set the planned stop to it.',
   notSent: (message: string) => `Not sent. ${message}`,
+  accountNotLoaded: () => 'Not sent. The account’s data is not loaded yet.',
   accountUnknown: () => 'Not sent. Enforced risk mode cannot tell which saved account this order is for.',
   cannotConfirmFills: (venue: string, algo?: 'chase' | 'TWAP') =>
     algo
       ? `Not started. Enforced risk mode can't confirm fills on ${venue} from the CLI yet, so it can't count this ${algo} toward your max loss. A reduce-only ${algo} still starts.`
       : `Not sent. Enforced risk mode can't confirm fills on ${venue} from the CLI yet, so it can't count this order toward your max loss. Place the order from the web app.`,
+  marketStopUnsupported: () =>
+    "Not sent. This venue can't place a stop loss with a market order, and enforced risk mode needs one to open this position.",
+  marketStopOversized: (max: number) =>
+    `Not sent. This venue can't place a stop loss with a market order larger than ${displaySize(max)}, and enforced risk mode needs one to open this position.`,
   restingNeedsStop: () => "The CLI can't attach a stop loss to a resting order yet.",
   algoNeedsStop: (kind: 'chase' | 'TWAP') =>
     `Not started. A ${kind} can't carry a stop loss, so under enforced risk mode an opening ${kind} starts only beside a position whose stops already cover it. A reduce-only ${kind} still starts.`,

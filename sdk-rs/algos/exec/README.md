@@ -31,6 +31,7 @@ to the server registry (the native server already does this). Integration tests 
 scope and typed engine commands. Network and venue execution are not exercised.
 Payload bounds and bare-chain failure behavior are specified in the caller
 fragment, including the intentional cross-symbol ID-suffix cancellation rule.
+A final `anyway` on a filtered or ID cancel sends `withoutStop: true` (TEAL-1267), as cli-core does.
 
 Buy/sell sizes accept USD prefix/suffix or balance/position percentages and
 convert into native contracts. Price, lot rounding, protective stop, reduce-only
@@ -41,8 +42,14 @@ issue one engine command at a time, preparing each successor from the current
 store; failures stop that symbol fan-out without retry. An explicit semicolon
 chain continues after failures as in TS, except a failed sleep/wait stops its
 remaining steps so a false condition cannot release a trade.
+On a Spot market a sized `stop buy` is sent as an ordinary buy, never reduce-only,
+and a buy that could only close a position (`stop buy` with no size, `trail`) is
+refused before any call, as cli-core does (TEAL-1255).
 Successful capture data contains only the native returned IDs, including [].
 The account budget now counts every dispatched call, not just @ slices.
+
+On a Spot market `stop sell` needs a size: Spot has no position to cover, so an
+unsized one is refused before any call, as cli-core does (TEAL-1290).
 
 Inject `ExecFactory::with_algos(account_name, chasers, twap)` with the same
 ChaserBook and cloned TwapFactory registered for direct ops. The account name

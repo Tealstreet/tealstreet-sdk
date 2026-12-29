@@ -150,6 +150,22 @@ describe('audit regression: OKX opening conditional orders', () => {
     });
   });
 
+  it.each([
+    [OrderType.StopLoss, OrderSide.Sell, 59_000, 58_900, 'sl'],
+    [OrderType.StopLoss, OrderSide.Buy, 61_000, 61_100, 'sl'],
+    [OrderType.TakeProfit, OrderSide.Sell, 61_000, 60_900, 'tp'],
+    [OrderType.TakeProfit, OrderSide.Buy, 59_000, 59_100, 'tp'],
+  ])('sends a %s %s stop-limit with both its prices', async (type, side, triggerPrice, price, leg) => {
+    const { exchange, post } = createExchange();
+    const order = { symbol: 'BTCUSDT', type, side, amount: 0.1, triggerPrice, reduceOnly: true };
+    await exchange.placeOrder({ ...order, price });
+    await exchange.placeOrder({ ...order, price: triggerPrice });
+    expect(post.mock.calls.map(([, body]) => [body[`${leg}TriggerPx`], body[`${leg}OrdPx`]])).toEqual([
+      [`${triggerPrice}`, `${price}`],
+      [`${triggerPrice}`, '-1'],
+    ]);
+  });
+
   it('keeps opening conditional posSide even when a reduceOnly flag is present in hedge mode', async () => {
     const { exchange, post } = createExchange();
     exchange._accountPositionMode = PositionMode.Hedged;

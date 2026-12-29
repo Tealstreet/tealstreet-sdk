@@ -1173,3 +1173,85 @@ pub fn ladder<V: Venue>(
         result: result.map(count),
     }
 }
+
+/// Drops a private socket and answers what the venue does next, until its currency balances are
+/// current again. Only a read that `is_balance` names may make them so. `answer` gives a
+/// response body, `None` leaving the request open; `says` is what the venue's server sends
+/// back on a private socket for each text it gets, and for "" once the socket opens.
+pub fn balances_are_read_again_after_a_reconnect<V: Venue>(
+    engine: &mut Engine<V>,
+    mut now: f64,
+    private: SocketId,
+    is_balance: impl Fn(&HttpRequest) -> bool,
+    says: impl Fn(&str) -> Option<String>,
+    answer: impl Fn(&HttpRequest) -> Option<String>,
+) {
+    assert!(engine.store().currency_balances_current(), "at the start");
+    engine.handle(
+        now,
+        crate::Event::WsClosed {
+            socket: private,
+            code: 1006,
+        },
+    );
+    let mut timers: Vec<(f64, TimerId)> = Vec::new();
+    let mut open = None;
+    for _ in 0..500 {
+        let actions = prepared_actions(engine, now);
+        let quiet = actions.is_empty();
+        for action in actions {
+            assert!(!engine.store().currency_balances_current(), "{action:?}");
+            match action {
+                Action::SetTimer { timer, at_ms } => timers.push((at_ms, timer)),
+                Action::ClearTimer { timer } => timers.retain(|(_, known)| *known != timer),
+                Action::WsConnect {
+                    socket,
+                    channel: Some(crate::SocketChannel::Private),
+                    ..
+                } => {
+                    engine.handle(now, crate::Event::WsOpened { socket });
+                    open = Some(socket);
+                    if let Some(text) = says("") {
+                        let text = &text;
+                        engine.handle(now, crate::Event::WsMessage { socket, text });
+                    }
+                }
+                Action::WsSend { socket, text } if open == Some(socket) => {
+                    if let Some(text) = says(&text) {
+                        let text = &text;
+                        engine.handle(now, crate::Event::WsMessage { socket, text });
+                    }
+                }
+                Action::Http(request) => {
+                    let Some(body) = answer(&request) else {
+                        continue;
+                    };
+                    let response = Response {
+                        status: 200,
+                        headers: "",
+                        body: &body,
+                    };
+                    engine.handle(
+                        now,
+                        crate::Event::HttpResponse {
+                            request: request.id,
+                            response,
+                        },
+                    );
+                    if engine.store().currency_balances_current() {
+                        assert!(is_balance(&request), "{}", request.url);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        timers.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if quiet && !timers.is_empty() {
+            let (at, timer) = timers.remove(0);
+            now = now.max(at);
+            engine.handle(now, crate::Event::TimerFired { timer });
+        }
+    }
+    panic!("the venue never read its balances again");
+}

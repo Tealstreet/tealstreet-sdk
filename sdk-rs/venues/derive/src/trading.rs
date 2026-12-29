@@ -1,6 +1,7 @@
 //! Derive writes run one at a time through an engine serial plan. An order reply
 //! carries the venue order id; a reply that is not a definite result is Unknown
 //! and never resent. Spec: docs/plans/DERIVE_RUST_PORT.md "Trading".
+use crate::account::{CLOSING_MARK, read_label};
 use crate::order_sign::{self, OrderParams, Terms};
 use crate::venue::{Derive, Pending};
 use safe_cex_engine::credential_selection::{CredentialRole, Slots};
@@ -164,8 +165,9 @@ impl Derive {
                 let refs = ids
                     .into_iter()
                     .map(|id| {
+                        // A row an out-of-date list dropped may still rest.
                         cx.store
-                            .order(&id)
+                            .last_known_order(&id)
                             .map(|o| CancelOrderRef {
                                 id: id.clone(),
                                 symbol: o.symbol.clone(),
@@ -183,7 +185,7 @@ impl Derive {
             } => {
                 let refs = orders
                     .into_iter()
-                    .map(|named| match cx.store.order(&named.id) {
+                    .map(|named| match cx.store.last_known_order(&named.id) {
                         Some(order) => Ok(CancelOrderRef {
                             id: named.id,
                             symbol: order.symbol.clone(),
@@ -391,9 +393,21 @@ impl Derive {
             {
                 return Err("Derive order size is outside the market's limits".into());
             }
+            let marks = trigger && reduce_only;
             if let Some(label) = &opts.client_order_id {
                 if label.is_empty() || label.len() > MAX_LABEL_BYTES {
                     return Err("Derive clientOrderId must be 1 to 64 bytes".into());
+                }
+                if label.starts_with(CLOSING_MARK) {
+                    return Err(format!(
+                        "Derive clientOrderId can’t start with {CLOSING_MARK}: it marks a stop that only closes"
+                    ));
+                }
+                if marks && CLOSING_MARK.len() + label.len() > MAX_LABEL_BYTES {
+                    return Err(format!(
+                        "Derive clientOrderId on a reduce-only stop or target can be at most {} bytes",
+                        MAX_LABEL_BYTES - CLOSING_MARK.len()
+                    ));
                 }
                 if !labels.insert(label.clone())
                     || cx
@@ -405,6 +419,12 @@ impl Derive {
                     return Err(format!("Derive clientOrderId {label} is already in use"));
                 }
             }
+            let label = if marks {
+                let own = opts.client_order_id.as_deref().unwrap_or_default();
+                Some(format!("{CLOSING_MARK}{own}"))
+            } else {
+                opts.client_order_id.clone()
+            };
             let index = cx.store.ticker(&opts.symbol).map_or(0., |t| t.index);
             let max_fee = max_fee(identity, limit, index, amount)?;
             steps.push_back(Step {
@@ -423,7 +443,7 @@ impl Derive {
                         limit_price: decimal(limit)?,
                         max_fee,
                         reduce_only: reduce_only.then_some(true),
-                        label: opts.client_order_id.clone(),
+                        label,
                         referral_code: crate::REFERRAL_CODE,
                         trigger_type: trigger.then_some(if opts.kind == OrderType::StopLoss {
                             "stoploss"
@@ -627,7 +647,8 @@ impl Derive {
                 if market.is_read_only == Some(true) {
                     return Err("Derive option markets are read-only".into());
                 }
-                let call = if cx.store.order(&r.id).is_some_and(|o| is_trigger(o.kind)) {
+                let row = cx.store.last_known_order(&r.id);
+                let call = if row.is_some_and(|o| is_trigger(o.kind)) {
                     Call::CancelTrigger {
                         order_id: r.id.clone(),
                     }
@@ -776,14 +797,15 @@ impl Derive {
                         params
                             .label
                             .iter()
-                            .map(|label| OrderIdentityReceipt {
+                            .filter_map(|label| read_label(label, params.trigger_type.is_some()).1)
+                            .map(|own_id| OrderIdentityReceipt {
                                 symbol: cx
                                     .store
                                     .market_by_id(&params.instrument_name)
                                     .map(|m| m.symbol.clone())
                                     .unwrap_or_default(),
                                 kind: OrderIdentityKind::ClientOrderId,
-                                identity: label.clone(),
+                                identity: own_id.to_owned(),
                             })
                             .collect(),
                     );
@@ -995,14 +1017,20 @@ impl Derive {
         let result = match reply {
             Ok(result) => result,
             Err(refusal) => {
-                let (error, native) = *refusal;
+                let (mut error, native) = *refusal;
+                if matches!(request.effect, Effect::Cancel(_) | Effect::CancelSymbol(_))
+                    && let Some(kind) = native.and_then(refused_for_all)
+                {
+                    error.kind = Some(kind);
+                }
                 if error.outcome == Some(Outcome::Rejected) {
                     let table = safe_cex_engine::classify::CodeTable {
-                        rows: &[],
+                        rows: &RATE_LIMIT_ROWS,
                         success: &[],
-                        unlisted: safe_cex_engine::classify::Verdict::Refused(
-                            ErrorKind::InvalidInput,
-                        ),
+                        unlisted: safe_cex_engine::classify::Verdict::Refused(match error.kind {
+                            None | Some(ErrorKind::Rejected) => ErrorKind::InvalidInput,
+                            Some(kind) => kind,
+                        }),
                         status: &[],
                     };
                     let native = native.map(|code| safe_cex_engine::classify::Native {
@@ -1382,6 +1410,28 @@ enum Detail {
 /// Derive's order and engine confirmation timeouts (9000, 9001), whose docs say the
 /// order was accepted and its state must be queried before resubmitting.
 const MAY_HAVE_ACTED: [i64; 3] = [-32603, 9000, 9001];
+
+/// Derive's own "Rate limit exceeded" answer: refused before it ran.
+const RATE_LIMITED: i64 = -32_000;
+const RATE_LIMIT_ROWS: [safe_cex_engine::classify::Row; 1] = [safe_cex_engine::classify::Row {
+    key: safe_cex_engine::classify::Key::Int(RATE_LIMITED),
+    verdict: safe_cex_engine::classify::Verdict::RateLimitRefused,
+    only: None,
+}];
+
+/// The refusals that say nothing about one order, so the next cancel would get the same:
+/// a rate limit, the account, key or permission, or a paused exchange.
+/// https://docs.derive.xyz/error-codes
+fn refused_for_all(code: i64) -> Option<ErrorKind> {
+    Some(match code {
+        RATE_LIMITED => ErrorKind::RateLimited,
+        401 | 14_000 | 14_001 | 14_014 | 14_020 | 14_023 | 14_026 => ErrorKind::AuthInvalid,
+        14_030 => ErrorKind::AuthExpired,
+        403 | 14_021 | 14_031 | 16_000..=16_002 => ErrorKind::AuthPermission,
+        9002 | 9003 => ErrorKind::VenueUnavailable,
+        _ => return None,
+    })
+}
 
 /// The JSON-RPC result, or why there is none. A well-formed error envelope below
 /// HTTP 500 is a refusal; anything else may have executed.

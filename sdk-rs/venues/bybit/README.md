@@ -56,34 +56,28 @@ server-held credential lifecycle are outside v1.
 
 ## Setup
 
-Keep the simulator address in deployment/local environment configuration. Never
-commit the deployment IP or credentials. The browser SDK reads these public
-endpoint variables:
+HyroTrader has two hosts, fixed in
+`packages/safe-cex/src/exchanges/bybit/hyrotrader-hosts.json` with no build override, so a
+key can never be sent anywhere else. Never commit credentials.
 
-- `NEXT_PUBLIC_HYROTRADER_SIMULATOR_REST_URL`
-- `NEXT_PUBLIC_HYROTRADER_SIMULATOR_PUBLIC_WS_URL`
-- `NEXT_PUBLIC_HYROTRADER_SIMULATOR_PRIVATE_WS_URL`
-- `NEXT_PUBLIC_HYROTRADER_PROD_REST_URL`
-- `NEXT_PUBLIC_HYROTRADER_PROD_PUBLIC_WS_URL`
-- `NEXT_PUBLIC_HYROTRADER_PROD_PRIVATE_WS_URL`
+- Production, for every real (challenge) account: `https://sim-bybit.hyro.trade`.
+- Shared demo simulator, only for accounts marked `hyrotraderDemo`:
+  `https://sim-tealstreet.hyro.site`. It does not know challenge keys.
 
-Public/private WS overrides are optional when the deployment uses the matching
-`/v5/public/linear` and `/v5/private` paths on the REST authority; the SDK derives
-those URLs. Ordinary browser accounts default production/challenge REST to
-`https://sim-tealstreet.hyro.site`; `NEXT_PUBLIC_HYROTRADER_PROD_*` values override
-that default. Explicit demo accounts still need their separate simulator map.
-All three final URLs must be present and valid before native startup.
-The `NEXT_PUBLIC_*` origins are browser-visible; real challenge keys and secrets
-come from the user's account, never a production build-time credential variable.
+The sockets are `/v5/public/linear` and `/v5/private` on the same host. Real challenge
+keys and secrets come from the user's account, never a build-time credential variable.
 The shared demo account's disposable credentials belong only to its separate
 web-owned configuration.
 
-`extra.hyrotraderMode: 'demo'` selects the simulator map. Explicit `production`
-selects only production origins on the requested network; a missing selected
-endpoint refuses with typed `invalidInput` / `notSent` before I/O. Configured
-production testnet does not require livenet URLs. Omitted mode defaults to
-production; only `demo` selects simulator. Neither mode falls back to Bybit
-live, testnet or demo hosts. Native callers can instead supply `Options.endpoints`
+`extra.hyrotraderMode: 'demo'` selects the demo host; omitted or `production` selects
+the production host. Neither mode falls back to the other or to a Bybit host: both hosts
+refuse an unknown key with the same answer, so a retry could not tell the two apart.
+A missing selected endpoint refuses with typed `invalidInput` / `notSent` before I/O.
+Hosted engines use the same two hosts (`sdk-rs/hosts/native/src/routing/resolve.rs`),
+pinned to that file by `routing_hyrotrader.rs`. The hosted init carries
+`extra: { hyrotraderMode: 'demo' }` for a demo account only; the server picks one of its
+own two constants from that mark, never a URL from the client, and anything else is production.
+Native callers can instead supply `Options.endpoints`
 with `Variant::Hyrotrader` through the normal signing-provider setup.
 
 ## Supported contract and limitations
@@ -125,9 +119,20 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   resting (terminal, Triggered, PendingCancel) are never edited and need
   neither; one with no price keeps the stored order's price, or zero. Before this, one such row made the whole orders snapshot malformed and
   froze every write (TEAL-21).
-- A native `110001` cancel answer satisfies the cancellation intent without a
-  resend. Existing fresh-read, fill-retention and unknown-outcome protections
+- A native `110001`/`170213` cancel answer is never resent, and does not say whether the
+  order filled: a plain cancel ends as the order's own status says (TEAL-1262, "A cancel that finds its order already gone" in `sdk-rs/README.md`). Existing fresh-read, fill-retention and unknown-outcome protections
   remain authoritative; it does not invent a cancellation or fill event.
+  That answer for a whole batch, without naming its orders, has each of them read
+  (TEAL-1306).
+- An attached leg cancelled together with its entry, when Bybit answers that the entry is
+  gone, ends with the entry only if the entry was cancelled without any fill. A partly
+  filled entry reads `Cancelled` with a non-zero `cumExecQty` while a separate
+  `PartialStopLoss` for the filled part stays `Untriggered` (inverse, live 2026-12-28), so
+  the leg is reported unknown and "may still be open" (TEAL-1354). HyroTrader shares the
+  rule; its rows were not measured.
+- A cancel of several orders goes out in parts of up to ten orders of one category, or one
+  order each without a batch endpoint, and a refused part or row stops no other; see
+  [Cancelling several orders at once](../../README.md#cancelling-several-orders-at-once-teal-1306).
 - `CancelOrdersWithSymbols` cancels an id the store holds no row for only when
   the command carries `own_orders`: the chaser or a TWAP naming an order it placed,
   so the symbol is proven. Any other caller's rowless id is refused NotSent before
@@ -283,6 +288,24 @@ are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconci
 - A wallet push drops any wallet read still in flight, so an older read never
   overwrites it.
 
+## Spot free balance per coin (TEAL-1293)
+
+`bybitspot` publishes each coin of the unified wallet at `balance.currencies` (`total`, `used`,
+`free`), from the wallet read and every wallet push. Other Bybit engines publish none, so perp
+sizing never reads a coin row as margin. `free` follows
+[Bybit's wallet docs](https://bybit-exchange.github.io/docs/v5/account/wallet-balance):
+
+- `walletBalance - locked`, where `locked` is what resting Spot orders hold.
+- Isolated margin also subtracts `totalPositionIM`, `totalOrderIM` and `bonus`.
+- Cross and portfolio margin with margin in use (`totalInitialMargin` not 0): no more than
+  `totalAvailableBalance` in that coin, at the wallet's own `usdValue / equity`. This can offer
+  less than Bybit would take. A coin that backs no margin is not limited this way.
+
+A figure Bybit did not send makes `free` and `used` NaN, which hosts read as unknown. It is never
+0. Nothing is published before a whole wallet read, because a push may name only the changed
+coins and a coin missing from the list reads as not held; a push that overtakes that first read
+asks for it again. A classic account's contract wallet holds no Spot coins, so it publishes none.
+
 ## Amend acknowledgements (TEAL-226)
 
 Before a Partial TP/SL edit, the guard still requires the captured order (apart
@@ -371,14 +394,35 @@ same-symbol/same-side reduce-only peer IDs for every create-batch, each with the
 request rows that could resize it. In hedge mode only a row closing that leg
 counts (Sell on `positionIdx` 1, Buy on 2); an opening row never shrinks a position.
 Aligned response/status rows may subtract those known peers; requested echoes
-match their targets, and a single remaining unnamed identity is unambiguous.
-Multiple unnamed new identities, foreign/duplicate IDs, conflicting echoes,
+match their targets. Rows left without a client ID are the remaining orders in
+the order sent, but only when their numbers are equal: a peer the snapshot missed
+adds a row, so the whole reply stays Unknown (TEAL-1350; Bybit's docs show request
+order in their example and state no rule). Foreign/duplicate IDs, conflicting echoes,
 misaligned arrays, a rejected peer, or a peer without an accepted caller row on
 its own symbol and side (nothing else could have resized it) remain Unknown
 without resending. The peer
 is never a caller result or algo-owned order; its private stream owns its state.
 Scope decoding shares the acknowledgement field codec, and duplicate checks
 borrow identities before moving caller results. Membership checks copy no ID strings.
+**A split close whose later lots find nothing left is done, once that is proven** (TEAL-1350,
+`ordinary/close_lots.rs`). One reduce-only market order above the largest order size goes out as lots, at its full
+size: cutting it to a position the store may hold too small would leave part of it open. Bybit refuses the lots the
+position no longer covers with `110017`, whose words matter:
+
+| Bybit's words | Proves |
+|---|---|
+| "current position is zero…" | the side is flat: done, and no further batch goes out |
+| "…same side with current position" | the same, but only on a market known to be one-way; a hedged one holds both sides, so it is read like the next row |
+| "orderQty will be truncated to zero" | nothing: also sent while the position is open and other reduce-only orders cover it |
+
+Recorded live 2026-12-29 (linear, one-way): four half-position lots gave two accepted and two "truncated to zero"; so did
+a second reduce-only limit beside an open, fully covered position. The other two texts are recorded for single orders
+only, and hedge mode not at all. After "truncated to zero", or words not listed, the rest is sent as usual; one second
+after the last answer (the list lags the fills) `/v5/position/list` is read for the symbol, within five seconds. Only that
+side's own readable row at size 0 (or, one-way, a position on the other side) makes the close done, and a newer stream
+frame that shows it open wins, also after the account's own position read has landed in between. Anything else, any other refusal, or no accepted lot before the first refusal is reported
+as for any split order; only when a later batch is refused for another reason does the headline name that reason
+instead of the first `110017`. Hyro and Spot are not included.
 This follows Bybit's documented [reduce-only resizing](https://www.bybit.com/en/help-center/article/Reduce-Only-Order?category=5f2fb74e9c8b771130).
 
 ## Browser reachability and beta gates
@@ -555,6 +599,12 @@ the add moved the first entry's stop. With `Partial` the same pair left two `Par
 orders, 150 at 0.044 and 150 at 0.046 (BTCUSD inverse alike). A resting entry gets its leg
 only on fill, and a fill's leg is a Partial position stop, so later edits take the Partial
 stop path (`plan_partial_stop_amend`; TEAL-159).
+
+A trigger entry carrying a stop is listed with `stopOrderType: Stop` and the leg's own `tpslMode`
+(live 2026-12-27, TEAL-1286). `map_order` keeps it an opening `Conditional` with the stop as its
+leg; only a closing row's `tpslMode` marks a position TP/SL. Its fill creates a `PartialStopLoss`
+for the filled size, and a part-filled limit entry has one for the filled part. The position's own
+`stopLoss` stays empty. HyroTrader's rows were not measured and keep their earlier reading.
 
 Spot keeps its own attached-leg fields, and HyroTrader keeps first-and-remainder Full legs:
 the Hyro simulator ignores `tpslMode` and still replaced the first stop with a 300 one at 0.046.

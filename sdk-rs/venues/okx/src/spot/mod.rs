@@ -228,15 +228,6 @@ impl SpotBalances {
     }
 }
 
-/// Both triggers on a conditional with no separate entry denote one native OCO.
-pub(super) fn is_oco(order: &PlaceOrderOpts) -> bool {
-    order.kind == OrderType::Conditional
-        && order.price.is_none()
-        && order.trigger_price.is_none()
-        && order.stop_loss.is_some_and(|px| px != 0.0)
-        && order.take_profit.is_some_and(|px| px != 0.0)
-}
-
 pub(super) fn price(value: f64, market: &Market) -> Result<String, String> {
     if !value.is_finite() {
         return Err("OKX Spot price must be finite".into());
@@ -246,20 +237,6 @@ pub(super) fn price(value: f64, market: &Market) -> Result<String, String> {
         Ok(safe_cex_engine::num::format(price))
     } else {
         Err("OKX Spot price must be positive after tick adjustment".into())
-    }
-}
-
-/// Why a buy marked to only reduce or close a position is refused: Spot holds no short,
-/// so it would spend cash under a label that promises it can't.
-pub(super) fn position_only_buy(order: &PlaceOrderOpts) -> Option<&'static str> {
-    if order.side != OrderSide::Buy {
-        None
-    } else if order.reduce_only == Some(true) {
-        Some("Reduce only can't be used on a Spot buy: there is no position to reduce.")
-    } else if order.close == Some(true) {
-        Some("Close can't be used on a Spot buy: there is no position to close.")
-    } else {
-        None
     }
 }
 
@@ -291,10 +268,8 @@ pub(super) fn validate_order(order: &PlaceOrderOpts, market: &Market) -> Result<
     }) {
         return Err("OKX Spot supports GTC and post-only limit orders".into());
     }
-    if is_oco(order) {
-        if order.side == OrderSide::Buy {
-            return Err("OKX Spot OCO market legs require a sell size in base currency".into());
-        }
+    // The engine admits only sells: OKX documents no base-currency size for an OCO's market buy.
+    if order.linked_exit_pair() {
         return Ok(());
     }
     if order.has_attached_legs() {

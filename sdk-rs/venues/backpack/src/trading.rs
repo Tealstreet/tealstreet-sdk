@@ -1819,12 +1819,16 @@ impl Backpack {
             if !(200..300).contains(&response.status) {
                 return Err(format!(
                     "Backpack HTTP {}: {}",
-                    response.status, response.body
+                    response.status,
+                    refusal_text(response.body)
                 ));
             }
             // Some API errors are returned with HTTP 200.
             if refused_in_body(response.body) {
-                return Err(format!("Backpack write rejected: {}", response.body));
+                return Err(format!(
+                    "Backpack write rejected: {}",
+                    refusal_text(response.body)
+                ));
             }
             match &request.step {
                 Step::Place { order, .. } => {
@@ -2939,6 +2943,49 @@ fn refused_in_body(body: &str) -> bool {
             .is_ok_and(|error| error.error.is_some() || error.code.is_some())
 }
 
+/// The venue's own reason and code for a failed request, never its whole reply.
+pub(crate) fn refusal_text(body: &str) -> String {
+    use serde_json::value::RawValue;
+    #[derive(Deserialize)]
+    struct Reply<'a> {
+        #[serde(borrow)]
+        code: Option<&'a RawValue>,
+        #[serde(borrow)]
+        message: Option<&'a RawValue>,
+        #[serde(borrow)]
+        error: Option<&'a RawValue>,
+    }
+    fn text(raw: Option<&RawValue>) -> Option<String> {
+        serde_json::from_str::<String>(raw?.get()).ok()
+    }
+    const NO_REASON: &str = "no reason given";
+    let (message, code) = match serde_json::from_str::<Reply<'_>>(body) {
+        Err(_) => (body.to_owned(), None),
+        Ok(reply) => {
+            let nested = reply
+                .error
+                .and_then(|error| serde_json::from_str::<Reply<'_>>(error.get()).ok());
+            let (raw_code, raw_message) = nested.map_or((reply.code, reply.message), |nested| {
+                (nested.code, nested.message)
+            });
+            let code = text(raw_code).or_else(|| {
+                safe_cex_engine::classify::decode_int(raw_code?.get()).map(|code| code.to_string())
+            });
+            let message = text(raw_message).or_else(|| text(reply.error));
+            (message.unwrap_or_default(), code)
+        }
+    };
+    // Cleaned apart, so a long message is cut and its code stays.
+    let message = safe_cex_engine::diagnostic::venue_reason(&message);
+    let code = safe_cex_engine::diagnostic::venue_reason(code.as_deref().unwrap_or_default());
+    match (message.is_empty(), code.is_empty()) {
+        (false, false) => format!("{message}, code {code}"),
+        (false, true) => message,
+        (true, false) => format!("code {code}"),
+        (true, true) => NO_REASON.into(),
+    }
+}
+
 /// A rejected HTTP write: 408 and 5xx do not prove the venue refused it.
 pub(crate) fn http_failure(status: u16, message: String) -> VenueError {
     let error = VenueError::new(message);
@@ -3287,5 +3334,40 @@ mod managed_repair_gate_tests {
         );
         assert!(!actions.iter().any(|action| matches!(action,
             safe_cex_engine::Action::Http(http) if http.method != Method::Get)));
+    }
+
+    #[test]
+    fn a_refusal_says_the_reason_and_code_only() {
+        for (body, said) in [
+            (
+                r#"{"code":"INVALID_ORDER","message":"Bad \"price\"","detail":"made-up"}"#,
+                r#"Bad "price", code INVALID_ORDER"#,
+            ),
+            (r#"{"message":"rejected"}"#, "rejected"),
+            (r#"{"code":4001}"#, "code 4001"),
+            (
+                r#"{"error":{"code":4001,"message":"expired"}}"#,
+                "expired, code 4001",
+            ),
+            (r#"{"error":"refused"}"#, "refused"),
+            (r#"{"detail":"made-up"}"#, "no reason given"),
+            ("", "no reason given"),
+            (" \n", "no reason given"),
+            ("unavailable\n", "unavailable"),
+            ("try\r\nagain", "try again"),
+            (r#"{"message":"try\nagain"}"#, "try again"),
+            (
+                "<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n</html>",
+                "an HTML page",
+            ),
+        ] {
+            assert_eq!(super::refusal_text(body), said, "{body}");
+        }
+        let long = "a page ".repeat(100);
+        assert_eq!(super::refusal_text(&long).len(), 200);
+        assert_eq!(
+            super::refusal_text(&format!(r#"{{"code":4001,"message":"{long}"}}"#)),
+            format!("{}, code 4001", &long[..200])
+        );
     }
 }

@@ -2,6 +2,7 @@
 //! Every account op resolves through (this socket's user, accounts it joined).
 use crate::accounts::now_ms;
 use crate::accounts::{Account, Disposal, PUBLIC_ACCOUNT, PUBLIC_EXCHANGE, Registry};
+use crate::algos::event_field;
 use crate::delegated::probe::{ProbeRefusal, RefusalStage};
 use crate::envelope::{self, AccountMsg, Inbound, InitPayload};
 use crate::methods::{self, Plan};
@@ -9,6 +10,8 @@ use crate::out::Out;
 use crate::publication::Preferences;
 use crate::state::{Log, Metrics};
 use safe_cex_algo_twap::{PersistedTwap, TwapStatus};
+use safe_cex_engine::Command;
+use safe_cex_engine::builder_fee::BuilderFee;
 use safe_cex_engine::capabilities::CancelAll;
 use safe_cex_engine::store_frame_wire::delta::SectionDeltas;
 use safe_cex_native::{AccountHandle, ClientLink, Outgoing, SocketSummary};
@@ -19,7 +22,8 @@ use std::sync::{Arc, Mutex};
 use tokio::task::JoinHandle;
 
 pub(crate) mod bounds;
-mod history_completeness;
+pub(crate) mod history_completeness;
+mod late_decisions;
 mod order_actions;
 pub(crate) mod order_frames;
 mod settings;
@@ -27,6 +31,7 @@ mod settings;
 use bounds::EARLY_TOPICS;
 use bounds::{SESSION_LABELS, SESSION_NAME_BYTES};
 use history_completeness::HistoryCompleteness;
+use late_decisions::LateDecisions;
 pub(crate) use order_frames::{delegated_intent_receipt, strip_roles};
 
 #[cfg(test)]
@@ -71,6 +76,8 @@ struct Pending {
     audit: Option<Audit>,
     /// Tells the account's resident Auto SL how the whole orders this placed ended.
     whole_orders: Option<crate::resident_auto_stop::WholeOrdersWatch>,
+    /// Which orders it places are stops or targets, on a venue that decides after its answer.
+    legs: safe_cex_algos::decisions::Legs,
 }
 
 struct Audit {
@@ -78,6 +85,8 @@ struct Audit {
     origin: String,
     fields: serde_json::Map<String, Value>,
     stages: crate::audit::Stages,
+    /// Held from the hand-off until the reply, on a server-run account only.
+    sent: Option<crate::algos::OrderSent>,
 }
 
 struct Group {
@@ -150,6 +159,8 @@ pub struct Session {
     stopping: Vec<Arc<safe_cex_remote_signer::SignerLink>>,
     /// Current fallback reply registration, independent of live account authority.
     registration_outputs: HashMap<String, Out>,
+    /// The builder rate this device named per registered account, given to each client that joins.
+    builder_fees: HashMap<String, BuilderFee>,
     /// A held client's account has loaded: `(account name, client id)`.
     loaded: tokio::sync::mpsc::UnboundedSender<(String, u64)>,
     loaded_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(String, u64)>>,
@@ -244,6 +255,9 @@ const SNAPSHOT_HOLD_CHECK: std::time::Duration = std::time::Duration::from_milli
 /// How long a hold's load check may wait on the engine; a miss is retried next hold tick.
 const HOLD_LOAD_CHECK: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// The trader's builder rate for an account's later orders (TEAL-758); never a rebuild.
+const SET_BUILDER_FEE: &str = "set-builder-fee";
+
 /// Connection-local, like `set-publish-interval`: it selects this socket's ticker rows only.
 const SET_ACTIVE_TICKER_SYMBOLS: &str = "set-active-ticker-symbols";
 
@@ -330,6 +344,7 @@ impl Session {
             joined: HashMap::new(),
             stopping: Vec::new(),
             registration_outputs: HashMap::new(),
+            builder_fees: HashMap::new(),
             loaded,
             loaded_rx: Some(loaded_rx),
             dropped,
@@ -380,17 +395,17 @@ impl Session {
     }
 
     /// Whether a drain moves this socket now: break-glass moves every socket,
-    /// a waiting drain only one whose accounts run no chase or TWAP.
+    /// a waiting drain only one whose accounts run no chase or TWAP and have no server-run
+    /// order out.
     pub fn drain_close(&mut self) -> Option<Close> {
         let user_moves = self.router_fenced() || self.draining_closed();
         let moves = user_moves
             || match self.registry.drain_state() {
                 crate::accounts::Drain::Off => false,
                 crate::accounts::Drain::Now => true,
-                crate::accounts::Drain::Waiting => !self
-                    .joined
-                    .values()
-                    .any(|joined| joined.account.running.any()),
+                crate::accounts::Drain::Waiting => !self.joined.values().any(|joined| {
+                    joined.account.running.any() || joined.account.running.has_sent_orders()
+                }),
             };
         self.moved |= moves;
         moves.then_some(Close::Moved)
@@ -1129,17 +1144,18 @@ impl Session {
     }
 
     /// Called once after the upgrade, for `resumable=1` sockets.
-    pub async fn open(&mut self) {
+    /// The close to send at once, for a token that ended while the socket was opening. No session
+    /// frame goes first: the page would swap the id it can still resume for this empty one.
+    pub async fn open(&mut self) -> Option<Close> {
         if !self.identity.resumable {
-            return;
+            return None;
         }
         if self.identity.user.is_some() && !self.admission_token_valid() {
-            self.send(envelope::session(&self.resume_id, false));
-            return;
+            return Some(Close::Policy(crate::auth::TOKEN_EXPIRED));
         }
         if self.draining_closed() {
             self.send(envelope::session(&self.resume_id, false));
-            return;
+            return None;
         }
         if let Some(user) = &self.identity.user {
             self.taken_over =
@@ -1149,7 +1165,7 @@ impl Session {
         if self.identity.user.is_some() && self.identity.resume_from.is_some() {
             // The resume id rides the URL; resuming waits for the first frame's in-band proof.
             self.resume_pending = true;
-            return;
+            return None;
         }
         self.send(envelope::session_with_delegated(
             &self.resume_id,
@@ -1157,6 +1173,7 @@ impl Session {
             &self.resume_proof,
             &[],
         ));
+        None
     }
 
     /// A presented resume's first frame, as the client sends it: the parking session's proof.
@@ -1578,6 +1595,12 @@ impl Session {
                 }
                 self.reset_settings(request);
             }
+            Inbound::RiskPolicy(policy) => {
+                if !authenticated {
+                    return Err(Close::Policy("Unauthenticated risk policy rejected"));
+                }
+                self.deliver_risk_policy(policy);
+            }
             Inbound::Msg(msg) => {
                 if msg.op == "set-publish-interval" {
                     self.set_publish_interval(msg);
@@ -1654,6 +1677,7 @@ impl Session {
                 self.cancel_verification(&account_name);
                 self.handovers.forget(&account_name);
                 self.registration_outputs.remove(&account_name);
+                self.builder_fees.remove(&account_name);
                 self.out.retire_account(&account_name);
                 if let Some(joined) = self.joined.remove(&account_name) {
                     Log::info(&format!(
@@ -1833,6 +1857,7 @@ impl Session {
         }
         self.registration_outputs
             .insert(init.account_name.clone(), out.clone());
+        self.note_builder_fee(&init);
         Log::info(&format!(
             "init {} ({}) socket {} session {}",
             init.account_name,
@@ -2111,6 +2136,13 @@ impl Session {
         let name = out.account_label(&account.name).to_owned();
         match self.client(&account, out.clone(), interval).await {
             Ok(client) => {
+                Log::info(&format!(
+                    "attached {name} ({}) {admitted_mode:?} client {} socket {} session {}",
+                    account.venue,
+                    client.id,
+                    self.socket,
+                    self.resume_id_prefix()
+                ));
                 if let Some(algos) = &account.algos {
                     let _ = algos.send(crate::algos::AlgoInput::Joined {
                         socket: self.socket,
@@ -2159,6 +2191,9 @@ impl Session {
             account.handle.leave(id);
             return Err(crate::auth::TOKEN_EXPIRED);
         }
+        if let Some(fee) = self.builder_fees.get(out.account_label(&account.name)) {
+            Self::send_builder_fee(account, id, *fee);
+        }
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let draining = Arc::new(AtomicBool::new(false));
         let hold = (!account.is_public()).then(|| Hold {
@@ -2178,6 +2213,7 @@ impl Session {
             draining.clone(),
             hold,
             publish_rx,
+            LateDecisions::new(&account.venue),
         ));
         Ok(Client {
             id,
@@ -2426,6 +2462,84 @@ impl Session {
             .send_modify(|preferences| preferences.tickers = tickers);
     }
 
+    /// What a new init says of the rate; one that says nothing leaves a resident's alone.
+    fn note_builder_fee(&mut self, init: &InitPayload) {
+        if init.builder_fee_bps == BuilderFee::Standard {
+            self.builder_fees.remove(&init.account_name);
+        } else {
+            self.builder_fees
+                .insert(init.account_name.clone(), init.builder_fee_bps);
+        }
+    }
+
+    /// Works before the account joins too: `client` hands the noted rate to the engine.
+    fn set_builder_fee(&mut self, msg: AccountMsg) {
+        let Some(name) = msg.account_name else {
+            return;
+        };
+        // A partner's accounts keep the standard fee, as `permitted_settings` does at init.
+        if crate::auth::is_flowstack_user(self.user())
+            || !self.registration_outputs.contains_key(&name)
+        {
+            Log::warn(&format!("{name}: builder rate not applied"));
+            return;
+        }
+        let fee = BuilderFee::from_bps(msg.data["builderFeeBps"].as_f64());
+        self.builder_fees
+            .entry(name.clone())
+            .or_default()
+            .update(fee);
+        if let Some(joined) = self.joined.get(&name)
+            && self.registry.holds(&joined.account, self.socket)
+        {
+            Self::send_builder_fee(&joined.account, joined.client.id, fee);
+        }
+    }
+
+    fn send_builder_fee(account: &Account, client: u64, fee: BuilderFee) {
+        if !account.is_public()
+            && !account
+                .handle
+                .command(client, Command::SetBuilderFee { fee })
+        {
+            Log::warn(&format!("{}: builder rate was not queued", account.name));
+        }
+    }
+
+    fn deliver_risk_policy(&self, policy: envelope::RiskPolicy) {
+        let name = &policy.account_name;
+        let Some(joined) = self.joined.get(name) else {
+            return;
+        };
+        if policy.revision > 9_007_199_254_740_991
+            || !policy.mode["enabled"].is_boolean()
+            || !policy.mode["autoStopLoss"].is_boolean()
+            || joined.admitted_mode != envelope::AccountSigningMode::Delegated
+            || joined.account.delegated().is_none()
+            || !joined.account.running.io_allowed()
+            // an equal one is news: the settings route never raises the revision for an exclusion
+            // or an ownership change
+            || joined
+                .account
+                .running
+                .automation_risk_policy()
+                .is_some_and(|(reported, _)| reported > policy.revision)
+            || self.pending_verifications.contains_key(name)
+            || self.moved_by_drain()
+            || !joined.out.order_binding(policy.instance_id.as_deref())
+            || !self.registry.holds_label(
+                &joined.account,
+                self.socket,
+                joined.out.account_label(&joined.account.name),
+            )
+        {
+            return;
+        }
+        joined
+            .account
+            .deliver_risk_policy(policy.delivery(&joined.account.name));
+    }
+
     async fn msg(&mut self, msg: AccountMsg) {
         if let Some(name) = msg.account_name.as_deref() {
             if name.len() > SESSION_NAME_BYTES {
@@ -2443,6 +2557,10 @@ impl Session {
         }
         if msg.op == SET_ACTIVE_TICKER_SYMBOLS {
             self.set_active_ticker_symbols(msg);
+            return;
+        }
+        if msg.op == SET_BUILDER_FEE {
+            self.set_builder_fee(msg);
             return;
         }
         let Some(name) = msg.account_name.clone() else {
@@ -2667,6 +2785,7 @@ impl Session {
         let result = match serde_json::from_value::<InitPayload>(data["settings"].clone()) {
             Ok(init) if init.account_name == name => {
                 let init = self.permitted_settings(init);
+                self.note_builder_fee(&init);
                 let joined = &self.joined[name];
                 let account = joined.account.clone();
                 let admitted_mode = joined.admitted_mode;
@@ -3336,6 +3455,7 @@ impl Session {
             incomplete: None,
             audit: None,
             whole_orders: None,
+            legs: Default::default(),
         };
         if !self.joined[name].account.running.io_allowed() {
             self.command_failure(
@@ -3402,11 +3522,15 @@ impl Session {
                 admitted: Some(std::time::Instant::now()),
                 ..Default::default()
             },
+            sent: None,
         });
         completion.audit = audit;
         completion.whole_orders = joined.account.watch_whole_orders(&command);
+        completion.legs = late_decisions::legs(&joined.account.venue, &command);
         joined.client.pending.lock().unwrap().insert(id, completion);
         let (client, handle) = (joined.client.id, joined.account.handle.clone());
+        let server_run =
+            (joined.account.delegated().is_some()).then(|| joined.account.running.clone());
         let (pending, out, name) = (joined.client.pending.clone(), out, name.to_owned());
         let waiter =
             after_load.then(|| (handle.clone(), pending.clone(), out.clone(), name.clone()));
@@ -3466,6 +3590,7 @@ impl Session {
                 .and_then(|entry| entry.audit.as_mut())
             {
                 audit.stages.queued = Some(std::time::Instant::now());
+                audit.sent = server_run.as_ref().map(crate::algos::OrderSent::new);
             }
             let failure = match handle.input(client, &command.to_string()) {
                 Ok(true) => None,
@@ -3991,6 +4116,7 @@ async fn pump(
     draining: Arc<AtomicBool>,
     mut hold: Option<Hold>,
     mut publication: tokio::sync::watch::Receiver<Preferences>,
+    mut late: LateDecisions,
 ) {
     // Set while frames are withheld: when holding began.
     let mut held: Option<std::time::Instant> = None;
@@ -4051,6 +4177,13 @@ async fn pump(
             _ = async { match deadline { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending::<()>().await } }, if !draining.load(Ordering::Relaxed) => {
                 continue;
             }
+            _ = async { match late.deadline() { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
+                late.settle(&out, &name, &pending);
+                if draining.load(Ordering::Relaxed) && pending.lock().unwrap().is_empty() {
+                    break;
+                }
+                continue;
+            }
             _ = hold_tick.tick(), if held.is_some() && hold.is_some() => {
                 release_hold(&handle, &name, &mut hold, held.expect("holding")).await;
                 continue;
@@ -4059,7 +4192,11 @@ async fn pump(
         };
         match item {
             Outgoing::Frame(bytes) => {
+                let heard = late.receive_fills(&out, &name, &bytes, &pending);
                 if draining.load(Ordering::Relaxed) {
+                    if heard && pending.lock().unwrap().is_empty() {
+                        break;
+                    }
                     continue;
                 }
                 // An unloaded private account sends nothing yet: the client keeps
@@ -4088,6 +4225,9 @@ async fn pump(
                         if !publish_frames(&out, &name, &mut seq, &mut deltas, frames) {
                             break;
                         }
+                        if initial && seq > 0 {
+                            Log::info(&format!("first full data sent {name} client {client}"));
+                        }
                     }
                     Err(_) => {
                         Log::warn("public publication baseline invalid; requesting snapshot");
@@ -4100,7 +4240,7 @@ async fn pump(
                 let Ok(notice) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
-                notice_to_msg(&out, &name, &notice, &pending);
+                late.receive(&out, &name, notice, &pending);
                 if draining.load(Ordering::Relaxed) && pending.lock().unwrap().is_empty() {
                     break;
                 }
@@ -4123,6 +4263,7 @@ async fn pump(
         );
         settle(&out, &name, pending, Err(detail));
     }
+    late.close(&out, &name);
 }
 
 /// The engine's notices that startup is still waiting or retrying a read, for the journal
@@ -4137,13 +4278,30 @@ fn startup_waiting_line(name: &str, notice: &Value) -> Option<String> {
     })
 }
 
+fn refusal_is_shown(notice: &Value) -> bool {
+    notice["code"] == "order.rejected" && notice["level"] == "error"
+}
+
+/// The text a page shows for an order the exchange refused or cancelled.
+fn relay_refusal(out: &Out, name: &str, notice: &Value) {
+    use safe_cex_engine::exchange_cancel::EXCHANGE_CANCEL;
+    // An exchange cancel is on the event with its order (TEAL-1190). The text still goes
+    // out for apps that predate that, marked so an app that reads the event drops it.
+    let marked = notice["fields"].get(EXCHANGE_CANCEL).is_some();
+    let data = if marked {
+        json!([notice["message"], { EXCHANGE_CANCEL: true }])
+    } else {
+        json!([notice["message"]])
+    };
+    let _ = out.send(envelope::msg(name, "error", data));
+}
+
 fn notice_to_msg(
     out: &Out,
     name: &str,
     notice: &Value,
     pending: &Arc<Mutex<HashMap<u32, Pending>>>,
 ) {
-    use safe_cex_engine::exchange_cancel::EXCHANGE_CANCEL;
     let kind = notice["type"].as_str().unwrap_or("");
     // As the SDK bridge: a partial history read is answered with its rows and a
     // positive `completeness` marker, never as complete.
@@ -4182,7 +4340,12 @@ fn notice_to_msg(
     match (kind, waiting) {
         ("done", Some(mut pending)) => {
             if let Some(audit) = pending.audit.as_mut() {
-                audit.stages.responded = Some(std::time::Instant::now());
+                let now = Some(std::time::Instant::now());
+                if audit.stages.responded.is_none() {
+                    audit.stages.responded = now;
+                } else {
+                    audit.stages.decided = now;
+                }
             }
             let outcome = match (
                 notice.get("result").and_then(Value::as_str),
@@ -4221,16 +4384,8 @@ fn notice_to_msg(
                 Log::warn(&line);
             }
             let _ = out.send(envelope::msg(name, "engine-event", notice.clone()));
-            if notice["code"] == "order.rejected" && notice["level"] == "error" {
-                // An exchange cancel is on the event with its order (TEAL-1190). The text still goes
-                // out for apps that predate that, marked so an app that reads the event drops it.
-                let marked = notice["fields"].get(EXCHANGE_CANCEL).is_some();
-                let data = if marked {
-                    json!([notice["message"], { EXCHANGE_CANCEL: true }])
-                } else {
-                    json!([notice["message"]])
-                };
-                let _ = out.send(envelope::msg(name, "error", data));
+            if refusal_is_shown(notice) {
+                relay_refusal(out, name, notice);
             } else if notice["code"] == "order.partially_filled" {
                 // Only the fill's own notice has numbers; the others with this code are text alone.
                 let fields = &notice["fields"];
@@ -4292,12 +4447,14 @@ pub fn unauthenticated_init_refusal(init: &InitPayload) -> Option<&'static str> 
         init.proxy_region.is_some(),
         init.verbose.is_some(),
         init.hyperliquid_builder.is_some(),
+        init.builder_fee_bps != BuilderFee::Standard,
         init.vault.is_some(),
         init.bybit_site_id.is_some(),
         init.enable_spot_markets.is_some(),
         init.enable_inverse_markets.is_some(),
         init.enable_option_markets.is_some(),
         init.okx_broker_id.is_some(),
+        init.extra.is_some(),
     ];
     present
         .contains(&true)
@@ -4324,6 +4481,7 @@ mod tests {
     mod paradex_local_proof;
     mod provider_handover_refusals;
     mod publish_interval;
+    mod resume_after_move;
     mod session_bounds;
     mod signing_diagnostics;
     mod token_expiry;
@@ -4773,6 +4931,7 @@ mod tests {
                 fee_tenths_bps: 50.0,
             }),
             okx_broker_id: Some("SyntheticSub1".into()),
+            builder_fee_bps: BuilderFee::Rate(50),
             ..acct_init()
         };
         let (flowstack, _sent) = user_session(registry.clone(), "fs:app:u");
@@ -4786,6 +4945,41 @@ mod tests {
             assert!(kept.get(field).is_none(), "{venue}");
             assert_eq!(kept["brokerAttribution"], true);
             assert!(options(&tealstreet).get(field).is_some(), "{venue}");
+        }
+        for (session, expected) in [
+            (&flowstack, BuilderFee::Standard),
+            (&tealstreet, BuilderFee::Rate(50)),
+        ] {
+            let init = session.permitted_settings(chosen("asterdex"));
+            assert_eq!(init.builder_fee_bps, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_device_names_the_rate_of_its_own_registered_accounts_only() {
+        let registry = crate::accounts::tests::registry();
+        let name = acct_init().account_name;
+        for (user, registered, expected) in [
+            ("u", true, Some(BuilderFee::Rate(100))),
+            ("u", false, None),
+            ("fs:app:u", true, None),
+        ] {
+            let (mut session, _sent) = user_session(registry.clone(), user);
+            if registered {
+                let out = session.out.clone();
+                session.registration_outputs.insert(name.clone(), out);
+            }
+            // A failed re-read keeps the known rate.
+            for bps in [json!(1), Value::Null] {
+                session
+                    .msg(AccountMsg {
+                        op: SET_BUILDER_FEE.into(),
+                        data: json!({ "builderFeeBps": bps }),
+                        account_name: Some(name.clone()),
+                    })
+                    .await;
+            }
+            assert_eq!(session.builder_fees.get(&name).copied(), expected, "{user}");
         }
     }
 
@@ -5476,6 +5670,43 @@ mod tests {
         })
         .await
         .expect("control account loads before its first snapshot");
+    }
+
+    #[tokio::test]
+    async fn an_attach_and_its_first_full_data_are_each_logged_once() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let init = InitPayload {
+                    key: "synthetic-logged-attach".into(),
+                    ..acct_init()
+                };
+                let account = crate::accounts::testing::trading_account(&registry, "u", &init);
+                callback_account_loaded(&account).await;
+                let (mut session, mut sent) = user_session(registry, "u");
+                let log = crate::state::log_capture::capture();
+                session.init(init).await.unwrap();
+                assert_eq!(callback_snapshot(&mut sent).await, (1, true));
+                let client = session.joined["acct"].client.id;
+                let attached = format!(
+                    "attached acct ({}) Cosigned client {client} socket {} session {}",
+                    account.venue,
+                    session.socket,
+                    session.resume_id_prefix()
+                );
+                let delivered = format!("first full data sent acct client {client}");
+                session.close();
+                let lines = log.finish();
+                for line in [&attached, &delivered] {
+                    assert_eq!(
+                        lines.iter().filter(|l| l.contains(line.as_str())).count(),
+                        1,
+                        "{line}: {lines:?}"
+                    );
+                }
+                assert!(!lines.iter().any(|l| l.contains("synthetic-logged-attach")));
+            })
+            .await;
     }
 
     async fn queued_callback_keeps_its_original_account(held_load: bool) {
@@ -7304,6 +7535,7 @@ mod tests {
                     Arc::default(),
                     Some(Hold { client: 1, loaded }),
                     tokio::sync::watch::channel(Preferences::default()).1,
+                    LateDecisions::new("testvenue"),
                 ));
                 let mut accepted = 0;
                 for _ in 0..100 {
@@ -7561,6 +7793,7 @@ mod tests {
                 Arc::default(),
                 Some(Hold { client, loaded }),
                 tokio::sync::watch::channel(Preferences::default()).1,
+                LateDecisions::new("testvenue"),
             ));
             (sent, task)
         }
@@ -7815,6 +8048,7 @@ mod tests {
                         Arc::default(),
                         Some(Hold { client: 1, loaded }),
                         tokio::sync::watch::channel(Preferences::default()).1,
+                        LateDecisions::new("testvenue"),
                     ));
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                     while let Ok(text) = sent.try_recv() {
@@ -8006,6 +8240,7 @@ mod tests {
                 incomplete: None,
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
         notice_to_msg(&out, "acct", &json!({"type":"event","command":1}), &pending);
@@ -8044,6 +8279,7 @@ mod tests {
                 incomplete: None,
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
         let event = json!({"type":"event","level":"info","code":"history.incomplete","message":"partial","fields":{"command":3}});
@@ -8121,6 +8357,7 @@ mod tests {
                 incomplete: None,
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
         let notice =
@@ -8149,6 +8386,7 @@ mod tests {
                 incomplete: None,
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
         let message = "Your BTCUSDT edit was sent before the old stop’s cancellation was confirmed ({}). Check your open orders for a second stop.";
@@ -8215,6 +8453,7 @@ mod tests {
                     incomplete: None,
                     audit: None,
                     whole_orders: watch,
+                    legs: Default::default(),
                 },
             )])));
             assert!(matches!(
@@ -8248,6 +8487,7 @@ mod tests {
                 incomplete: None,
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
         let notice = json!({"type":"done","command":3,"result":"[\"o1\"]"});

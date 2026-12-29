@@ -1123,3 +1123,60 @@ fn eea_streamed_catalogue_list_200_error_resets_signature_streak() {
         r#"{"code":"50011","msg":"synthetic rate interruption","data":[]}"#,
     );
 }
+
+const XPERP: &str = r#"{"instId":"BTC-USD-UM","instType":"FUTURES","ruleType":"xperp","ctType":"linear","ctVal":"0.001","ctValCcy":"BTC","settleCcy":"USD","uly":"BTC-USD","state":"live","lotSz":"1","tickSz":"0.1","minSz":"1","maxIcebergSz":"1000","maxLmtSz":"1000","maxMktSz":"1000","maxStopSz":"1000","maxTriggerSz":"1000","maxTwapSz":"1000","lever":"10"}"#;
+const PRICE_READS: [&str; 2] = [
+    "/api/v5/market/tickers?instType=SWAP",
+    "/api/v5/market/tickers?instType=FUTURES",
+];
+
+/// Start an EU account that lists `swaps` and `futures`, answer every price read with `prices`
+/// (swaps, then futures), and count the price reads of ten minutes.
+fn eea_price_reads(swaps: &str, futures: &str, prices: [&str; 2]) -> (Engine<Okx>, usize) {
+    let (mut engine, mut rig, config) = eea_config(false, false);
+    let read = config_ok(&mut engine, &mut rig, &config);
+    respond(&mut engine, &read, 200, &envelope(swaps), 2.);
+    let out = rig.take(&mut engine, 2.);
+    let read = out
+        .iter()
+        .find(|a| is_get(a, "/api/v5/account/instruments?instType=FUTURES"))
+        .unwrap();
+    respond(&mut engine, read, 200, &envelope(futures), 3.);
+    let (mut now, mut out, mut reads) = (3., rig.take(&mut engine, 3.), 0);
+    while now < 600_000. {
+        let asked = out
+            .iter()
+            .find_map(|a| Some((a, PRICE_READS.iter().position(|path| is_get(a, path))?)));
+        if let Some((read, part)) = asked {
+            reads += 1;
+            respond(&mut engine, read, 200, &envelope(prices[part]), now);
+            out = rig.take(&mut engine, now);
+        } else if let Some((at, next)) = rig.fire_next(&mut engine) {
+            (now, out) = (at, next);
+        } else {
+            break;
+        }
+    }
+    (engine, reads)
+}
+
+/// OKX answers with every market's price, listed for this account or not (TEAL-1349).
+#[test]
+fn an_eu_account_with_one_kind_of_market_reads_prices_once() {
+    let xperp = TICKER.replace("BTC-USDT-SWAP", "BTC-USD-UM");
+    for (swaps, futures, symbol) in [("", XPERP, "BTCUSDUM"), (MARKET, "", "BTCUSDT")] {
+        let (engine, reads) = eea_price_reads(swaps, futures, [TICKER, &xperp]);
+        assert_eq!(reads, 2, "{symbol}: swaps once, futures once");
+        assert!(engine.store().loaded().tickers);
+        assert_eq!(engine.store().tickers().len(), 1);
+        assert!(engine.store().ticker(symbol).unwrap().last > 0.);
+    }
+}
+
+#[test]
+fn a_price_answer_without_any_listed_market_is_still_read_again() {
+    let other = TICKER.replace("BTC-USDT-SWAP", "OTHER-USDT-SWAP");
+    let xperp = TICKER.replace("BTC-USDT-SWAP", "BTC-USD-UM");
+    let (_, reads) = eea_price_reads(MARKET, XPERP, [&other, &xperp]);
+    assert!(reads > 10, "{reads}");
+}

@@ -538,6 +538,13 @@ impl crate::engine::CoreCx<'_> {
         } else {
             reason.venue_error()
         };
+        #[cfg(feature = "cancel-split")]
+        let (held, error) = match self.cancel_part_ended(command, Err(error)) {
+            Some(Err(error)) => (false, error),
+            _ => (true, VenueError::new(String::new())),
+        };
+        #[cfg(not(feature = "cancel-split"))]
+        let held = false;
         #[cfg(feature = "order-locks")]
         {
             self.io.core.order_locks.finish(command, true);
@@ -550,6 +557,9 @@ impl crate::engine::CoreCx<'_> {
             .core
             .visible_cancel_commands
             .retain(|id| *id != command);
+        if held {
+            return CommandEntryError::Rejected(reason);
+        }
         self.io.finish_command_wait(command);
         self.io
             .core
