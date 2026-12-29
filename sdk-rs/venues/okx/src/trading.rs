@@ -945,6 +945,13 @@ struct StopSwap {
     restore: Option<Step>,
     refusal: Option<VenueError>,
 }
+/// How the swap's last write ended.
+#[derive(Clone, Copy, PartialEq)]
+enum SwapEnd {
+    Unknown,
+    Refused,
+    NotSent,
+}
 enum SwapSource {
     Trailing(Box<TrailingSource>),
     Pair(Box<PairSource>),
@@ -956,8 +963,13 @@ struct TrailingSource {
 }
 impl StopSwap {
     /// `None` until the old order's cancel landed: it may still stand.
-    fn left_behind(&self, uncertain: bool) -> Option<&'static str> {
-        (self.phase != SwapPhase::Cancel).then(|| self.source.left_behind(uncertain))
+    fn left_behind(&self, end: SwapEnd) -> Option<String> {
+        let restoring = match self.phase {
+            SwapPhase::Cancel => return None,
+            SwapPhase::Replace => false,
+            SwapPhase::Restore => true,
+        };
+        Some(self.source.left_behind(restoring, end))
     }
 }
 /// A Spot stop or take profit a linked pair takes the place of (TEAL-1285).
@@ -975,20 +987,36 @@ impl SwapSource {
     }
 
     /// What is left once the old order's cancel landed and nothing is proven in its place.
-    fn left_behind(&self, uncertain: bool) -> &'static str {
-        match (self, uncertain) {
-            (Self::Trailing(_), true) => {
-                "Your old trailing stop was cancelled, but its replacement wasn’t confirmed, so this position may have no stop. Check your open orders before adding another stop."
+    /// `restoring`: the replacement was refused, and `end` is the put-back's.
+    fn left_behind(&self, restoring: bool, end: SwapEnd) -> String {
+        let pair = match self {
+            Self::Trailing(_) if end == SwapEnd::Unknown => {
+                return "Your old trailing stop was cancelled, but its replacement wasn’t confirmed, so this position may have no stop. Check your open orders before adding another stop.".into();
             }
-            (Self::Trailing(_), false) => {
-                "The old OKX trailing stop was canceled and could not be replaced; the position is unprotected"
+            Self::Trailing(_) => {
+                return "The old OKX trailing stop was canceled and could not be replaced; the position is unprotected".into();
             }
-            (Self::Pair(_), true) => {
-                "Your open order was cancelled, but its replacement wasn’t confirmed, so both your take profit and stop loss may be gone. Check your open orders before adding another."
-            }
-            (Self::Pair(_), false) => {
-                "Your open order was cancelled, but its replacement and the put-back were both refused, so these coins have no take profit or stop loss"
-            }
+            Self::Pair(pair) => pair,
+        };
+        let symbol = &pair.resting.symbol;
+        let what = if pair.resting.kind == OrderType::TakeProfit {
+            "take profit"
+        } else {
+            "stop"
+        };
+        match (restoring, end) {
+            (false, SwapEnd::Unknown) => "Your open order was cancelled, but its replacement wasn’t confirmed, so both your take profit and stop loss may be gone. Check your open orders before adding another.".into(),
+            (true, SwapEnd::Unknown) => format!(
+                "Your {symbol} replacement {what} was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection."
+            ),
+            (true, SwapEnd::Refused) => "Your open order was cancelled, but its replacement and the put-back were both refused, so these coins have no take profit or stop loss".into(),
+            (true, SwapEnd::NotSent) => format!(
+                "Your {symbol} {what} was removed: its replacement was refused and the put-back could not be sent, please re-place it"
+            ),
+            (false, SwapEnd::Refused) => format!(
+                "Your {symbol} {what} was removed: its replacement was refused, please re-place it"
+            ),
+            (false, SwapEnd::NotSent) => "protection is not in place; re-place it now".into(),
         }
     }
 
@@ -1807,7 +1835,8 @@ impl Okx {
         original.price = Some(resting.price);
         original.stop_loss = None;
         original.take_profit = None;
-        original.client_order_id = None;
+        // OKX frees the ID with the cancel, so whoever tracks the order by it still finds it.
+        original.client_order_id = resting.client_order_id.clone();
         let original = self.order_payload(cx, &original, resting.amount)?;
         let mut result = self.plan_cancel(cx, vec![id.into()])?;
         result.steps.push_back(placement_step(
@@ -2915,7 +2944,11 @@ impl Okx {
             }
         };
         // The engine ends a 5xx itself, so what it may have cost is said before the send.
-        if let Some(words) = job.swap.as_ref().and_then(|a| a.left_behind(true)) {
+        if let Some(words) = job
+            .swap
+            .as_ref()
+            .and_then(|a| a.left_behind(SwapEnd::Unknown))
+        {
             let _ = cx.present_plan_failure(&plan, words);
         }
         let step = job.steps.front().expect("issued step");
@@ -4139,6 +4172,22 @@ impl Okx {
             }
             return self.end(cx, request.command, Some(&request), error, true);
         }
+        // Already gone (51400) may mean it just sold the coins: nothing takes its place, and
+        // only a read clears its row.
+        if first_code == Some("51400")
+            && job.swap.as_ref().is_some_and(|swap| {
+                swap.phase == SwapPhase::Cancel && matches!(swap.source, SwapSource::Pair(_))
+            })
+        {
+            let mut error = rejection(
+                "The order to link is no longer open. Nothing was placed.".into(),
+                first_code,
+                response.status,
+            );
+            error.cause_code = Some(ErrorCause::OrderGone);
+            error.presents = true;
+            return self.end(cx, request.command, Some(&request), error, false);
+        }
         let read_after =
             continue_cancel_errors && acks.iter().any(|a| !matches!(a.s_code, "" | "0"));
         // A cancellation whose rows are all identity-validated and proven settles
@@ -4212,16 +4261,6 @@ impl Okx {
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
-        // Already gone (51400) may mean it just sold the coins: nothing takes its place.
-        if acks.iter().any(|a| !matches!(a.s_code, "" | "0"))
-            && job.swap.as_ref().is_some_and(|swap| {
-                swap.phase == SwapPhase::Cancel && matches!(swap.source, SwapSource::Pair(_))
-            })
-        {
-            let error = VenueError::new("The order to link is no longer open. Nothing was placed.")
-                .outcome(Outcome::Rejected);
-            return self.end(cx, request.command, Some(&request), error, false);
-        }
         // A leg join or deletion is still an amend-algos ack: it moves no row
         // and asks for the census an edit's ack does (TEAL-231).
         let leg_amended = !matches!(job.finish, Finish::Amend(_))
@@ -4527,6 +4566,7 @@ impl Okx {
         if !uncertain && error.cause_code == Some(ErrorCause::OrderGone) {
             self.schedule_amend_census(cx);
         }
+        let mut sent = current.is_some() && error.outcome != Some(Outcome::NotSent);
         if !uncertain
             && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
             && let Some(request) = current
@@ -4550,6 +4590,7 @@ impl Okx {
                         return;
                     }
                     Err(reason) => {
+                        sent = false;
                         error.message = format!(
                             "{}; restoring the original order couldn’t be prepared: {reason}",
                             error.message
@@ -4634,14 +4675,19 @@ impl Okx {
             error.message = format!("{}; your stop is unchanged by this edit", error.message);
             error.presents = true;
         }
-        let left_behind = job.swap.as_ref().and_then(|a| a.left_behind(uncertain));
-        if let Some(words) = left_behind
+        let swap_end = match (uncertain, sent) {
+            (true, _) => SwapEnd::Unknown,
+            (false, true) => SwapEnd::Refused,
+            (false, false) => SwapEnd::NotSent,
+        };
+        let left_behind = job.swap.as_ref().and_then(|a| a.left_behind(swap_end));
+        if let Some(words) = &left_behind
             && error.protection != Some(safe_cex_engine::error::Protection::Restored)
         {
             error.presents = true;
             // Unconfirmed, these words say all of it, so nothing generic is joined to them.
             error.message = if uncertain {
-                words.into()
+                words.clone()
             } else {
                 error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
                 format!("{}; {words}", error.message)

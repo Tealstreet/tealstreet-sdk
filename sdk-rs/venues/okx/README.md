@@ -640,9 +640,13 @@ steps:
 - Refused before the cancel: the order changed, already has two sides, executes at a
   limit price, or the last price is stale or not between the two prices.
 - A cancel that is refused, unconfirmed or finds the order gone (`51400`, it may just have
-  fired) places nothing.
+  fired) places nothing. A gone order is read again at once, so its row does not stay open.
 - A refused pair puts the old order back, under a new algo ID, and the command still fails.
-- An unconfirmed pair or restore sends nothing more and says both may be gone.
+  The put-back keeps the old order's `algoClOrdId`: OKX refuses it only while the first
+  order is live (`51068`) and takes it again right after the cancel (checked live on Spot,
+  2026-12-29, for a stop and a take profit).
+- An unconfirmed pair or restore sends nothing more and says which of the two is in doubt.
+- A pair or put-back that never left is not called refused.
 
 `tests/fixtures/spot-linked-pair.json` holds the recorded replies.
 
