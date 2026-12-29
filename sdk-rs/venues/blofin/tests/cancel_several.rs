@@ -343,3 +343,77 @@ fn a_pause_separates_two_kinds_of_cancel() {
         assert_eq!(cancels(&h), 1, "{path}");
     }
 }
+
+/// BloFin refused to take one leg off its order, so the whole order's cancel went out. Whatever
+/// comes back for that one, or nothing, the leg may be gone and is never told as not sent.
+#[test]
+fn a_fallback_cancel_without_a_clear_answer_leaves_its_leg_unknown() {
+    let pair = json!({"arg": {"channel": "orders-algo"}, "data": [{
+        "instId": "BTC-USDT", "tpslId": "91", "side": "sell", "size": "4",
+        "marginMode": "cross", "positionSide": "net", "tpTriggerPrice": "65000",
+        "slTriggerPrice": "55000", "slTriggerPriceType": "mark", "state": "live"
+    }]});
+    for (status, body) in [
+        (Some(502), "bad gateway"),
+        (Some(200), "<html></html>"),
+        (Some(200), r#"{"code":"0","data":[]}"#),
+        (None, ""),
+    ] {
+        for ids in [&["91__take_profit"][..], &["91__take_profit", "12"]] {
+            let mut h = Harness::new();
+            h.open_private();
+            h.seed();
+            h.ws(&pair.to_string());
+            h.ws(&json!({"arg": {"channel": "orders"}, "data": [{
+                "instId": "BTC-USDT", "orderCategory": "normal", "orderId": "12",
+                "orderType": "limit", "side": "buy", "marginMode": "cross",
+                "positionSide": "net", "size": "10", "price": "60000", "state": "live"
+            }]})
+            .to_string());
+            h.pending.clear();
+            cancel(&mut h, ids);
+            let mut fallback = 0;
+            for _ in 0..40 {
+                h.collect();
+                if !h.failures.is_empty() {
+                    break;
+                }
+                let Some(at) = h.pending.iter().position(|r| r.url.contains("/trade/")) else {
+                    advance(&mut h, 1000.);
+                    continue;
+                };
+                let request = h.pending.remove(at);
+                let (status, body) = if request.url.contains("amend-tpsl") {
+                    let refused = r#"{"code":"102014","msg":"amend refused","data":null}"#;
+                    (Some(200), refused)
+                } else if request.url.contains("cancel-tpsl") {
+                    fallback += 1;
+                    (status, body)
+                } else {
+                    let done = r#"{"code":"0","data":[{"orderId":"12","code":"0","msg":""}]}"#;
+                    (Some(200), done)
+                };
+                let request = request.id;
+                let event = match status {
+                    Some(status) => Event::HttpResponse {
+                        request,
+                        response: safe_cex_engine::Response {
+                            status,
+                            headers: "",
+                            body,
+                        },
+                    },
+                    None => Event::HttpFailed {
+                        request,
+                        error: "socket closed",
+                    },
+                };
+                h.handle(h.now, event);
+            }
+            assert_eq!(fallback, 1, "{status:?} {body}: sent once");
+            let error = h.failures.last().expect("a failure");
+            assert_eq!(error.outcome, Some(Outcome::Unknown), "{status:?} {body}");
+            assert_eq!(statuses(error)[0], "unknown", "{status:?} {body}");
+        }
+    }
+}

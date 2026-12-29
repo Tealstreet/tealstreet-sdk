@@ -1159,6 +1159,14 @@ impl Job {
                 };
             }
         }
+        // The first row is the named order's: once its fallback cancel is sent, that one's
+        // result is its own, also while no answer has come.
+        if self.owed.leg_fallback
+            && let [own, fallback, ..] = rows.as_mut_slice()
+            && !matches!(fallback.result, ElementResult::NotSent { .. })
+        {
+            own.result = fallback.result.clone();
+        }
         if self.owed.named.is_empty() {
             return Some(rows);
         }
@@ -1168,12 +1176,6 @@ impl Job {
 
     fn settle_write(&mut self, index: Option<usize>, results: Vec<ElementResult>) {
         if let (Some(writes), Some(index)) = (&mut self.writes, index) {
-            // The first row is the named order's: how its fallback cancel ended is its result.
-            if let (true, 1, [own]) = (self.owed.leg_fallback, index, results.as_slice())
-                && !matches!(own, ElementResult::NotSent { .. })
-            {
-                let _ = writes.record(0, own.clone());
-            }
             for (offset, result) in results.into_iter().enumerate() {
                 let recorded = writes.record(index + offset, result);
                 debug_assert!(recorded.is_ok(), "BloFin reporting index missing");
