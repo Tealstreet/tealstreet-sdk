@@ -4,8 +4,8 @@ import type { SpikeAction, SpikeActionResult, SpikeCancelStep, SpikeSendStep, Sp
 import type { SpikeStopsLeft } from './stopsLeft';
 import type { SpikeText } from './text';
 
-import { OrderSide, OrderStatus, OrderType, PositionMode } from '@tealstreet/safe-cex/src/types';
-import { closeOrdersBySide } from '../attachedLegs';
+import { OrderSide, OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
+import { closeOrdersBySide, provenOneWay } from '../attachedLegs';
 import { nativeAmountRules } from '../nativeAmountRules';
 import { sideOpen } from '../positionSideOpen';
 import { nativePositionSize } from '../positionSizing';
@@ -241,17 +241,6 @@ export const createSpikeExecutor = (
   const legOf = (action: SpikeCloseAction) =>
     exchange.store.positions?.find((row) => row.symbol === action.symbol && row.side === action.positionSide);
 
-  /**
-   * Proven one-way: the closed position's own row says so and nothing says hedged. The account's flag proves nothing
-   * alone: it reads false until the venue's mode is read, and some venues set the mode per market.
-   */
-  const isOneWay = (leg: Position): boolean =>
-    leg.positionMode === PositionMode.OneWay &&
-    exchange.store.options?.isHedged !== true &&
-    !(exchange.store.positions ?? []).some(
-      (row) => row.symbol === leg.symbol && row.positionMode === PositionMode.Hedged,
-    );
-
   const sendMarket = async ({ id, action, ruleId, firingId }: SpikeSendStep): Promise<SpikeSendEnd> => {
     const { symbol, size, side } = action;
     const leg = action.kind === 'close' ? legOf(action) : undefined;
@@ -259,7 +248,7 @@ export const createSpikeExecutor = (
     const whole = leg && market ? nativePositionSize(leg, market) : null;
     const stops =
       leg && whole != null && size >= whole
-        ? closeOrdersBySide(exchange.store.orders, symbol, side, isOneWay(leg))
+        ? closeOrdersBySide(exchange.store.orders, symbol, side, provenOneWay(exchange.store, leg))
         : { own: [], unknown: [] };
     const leftover = [...stops.own, ...stops.unknown];
     const refused = closeRefusal(action);
