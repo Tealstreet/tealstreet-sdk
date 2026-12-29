@@ -65,7 +65,11 @@ on `fills-history` (10 per 2 s). Each endpoint gets the orders axis's 50-page
 budget; a spent budget ends the window `pageBudget`, a repeated cursor
 `cursorStalled`, and a failed or unsigned later page `laterPageFailed`. A page
 that could not reach its 20 s leg timeout inside the command wait is not sent;
-the window ends `requestBudget`. Each stop keeps the accepted rows. A limited read still takes one page per endpoint, without a
+the window ends `requestBudget`. Each stop keeps the accepted rows.
+Any history page that got no usable answer (a lost connection, HTTP 5xx, or a 2xx that is not OKX's JSON)
+is asked for once more after a second, once per read and only if that answer still fits the wait. After
+that the read fails as `VenueUnavailable`. Its message never quotes a web page. A refusal is not repeated,
+and neither is a lookup by client order ID. A limited read still takes one page per endpoint, without a
 cursor. OKX no longer reports `pageFull`.
 
 ## Execution parity

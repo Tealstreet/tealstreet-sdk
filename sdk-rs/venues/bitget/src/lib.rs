@@ -1700,7 +1700,7 @@ impl BitgetFutures {
             return;
         }
         let valid = serde_json::from_str::<Envelope<IgnoredAny>>(response.body)
-            .map_err(|e| e.to_string())
+            .map_err(|_| wire::unreadable(response.status))
             .and_then(Envelope::checked);
         if valid.is_err() || response.status != 200 {
             if discovery_context(&pending).is_some() {

@@ -1845,6 +1845,9 @@ impl Venue for Okx {
                     };
                     self.account_failed(cx, request, error);
                 }
+                Pending::History(request) => {
+                    self.history_refused(cx, *request, &response, error);
+                }
                 pending => self.request_failed(cx, pending, &error),
             }
             return;
@@ -2286,6 +2289,13 @@ impl Venue for Okx {
         error: safe_cex_engine::VenueError,
     ) {
         match pending {
+            // A lost connection is tried once more; a read that used its 20 s, or never left, is not.
+            Pending::History(read)
+                if error.kind == Some(safe_cex_engine::ErrorKind::Network)
+                    && error.outcome != Some(safe_cex_engine::Outcome::NotSent) =>
+            {
+                self.history_unanswered(cx, *read, error);
+            }
             Pending::History(read) => self.history_failed(cx, *read, error),
             Pending::Closed(read) => Self::closed_http_failed(cx, *read, error),
             Pending::Account(account::Request::Leverage { context, .. }) => {
