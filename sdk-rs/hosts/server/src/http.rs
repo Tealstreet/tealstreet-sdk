@@ -169,8 +169,42 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
         .route(
+            "/proof/resident-transfer/seal",
+            post(transfer_seal)
+                .with_state(proof.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::resident_transfer::TRANSFER_BODY_LIMIT,
+                )),
+        )
+        .route(
+            "/proof/resident-transfer/open",
+            post(transfer_open)
+                .with_state(proof.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::resident_transfer::TRANSFER_BODY_LIMIT,
+                )),
+        )
+        .route(
+            "/proof/resident-transfer/activate",
+            post(transfer_activate)
+                .with_state(proof.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/proof/resident-transfer/erase",
+            post(transfer_erase)
+                .with_state(proof.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
             "/proof/resident-transfer/discard",
             post(transfer_discard)
+                .with_state(proof.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/proof/resident-transfer/status",
+            post(transfer_status)
                 .with_state(proof)
                 .layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
@@ -886,6 +920,142 @@ async fn transfer_discard(
         StatusCode::OK,
         crate::resident_transfer::handle_discard(&request, &proof.attempts),
     )
+}
+
+async fn transfer_seal(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let Some(router_key) = &proof.router_transfer_key else {
+        return no_store_json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "transfer-not-configured", "bootId": crate::state::boot_id()}),
+        );
+    };
+    let envelope = match verify_transfer_envelope(&headers, &body, "seal", router_key) {
+        Ok(e) => e,
+        Err(response) => return response,
+    };
+    let Ok(request) =
+        serde_json::from_slice::<crate::resident_transfer::SealRequest>(&body)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let now_ms = crate::accounts::now_ms();
+    match proof
+        .transfer
+        .handle_seal(&request, &envelope, now_ms, &proof.attempts)
+    {
+        Ok(body) => no_store_json_response(StatusCode::OK, body),
+        Err((status, body)) => no_store_json_response(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::CONFLICT),
+            body,
+        ),
+    }
+}
+
+async fn transfer_open(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let Some(router_key) = &proof.router_transfer_key else {
+        return no_store_json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "transfer-not-configured", "bootId": crate::state::boot_id()}),
+        );
+    };
+    let envelope = match verify_transfer_envelope(&headers, &body, "open", router_key) {
+        Ok(e) => e,
+        Err(response) => return response,
+    };
+    let Ok(request) =
+        serde_json::from_slice::<crate::resident_transfer::OpenRequest>(&body)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match crate::resident_transfer::handle_open(&request, &envelope, &proof.attempts) {
+        Ok(body) => no_store_json_response(StatusCode::OK, body),
+        Err((status, body)) => no_store_json_response(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::CONFLICT),
+            body,
+        ),
+    }
+}
+
+async fn transfer_activate(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let Some(router_key) = &proof.router_transfer_key else {
+        return no_store_json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "transfer-not-configured", "bootId": crate::state::boot_id()}),
+        );
+    };
+    let envelope = match verify_transfer_envelope(&headers, &body, "activate", router_key) {
+        Ok(e) => e,
+        Err(response) => return response,
+    };
+    let Ok(request) =
+        serde_json::from_slice::<crate::resident_transfer::ActivateRequest>(&body)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match crate::resident_transfer::handle_activate(&request, &envelope, &proof.attempts) {
+        Ok(body) => no_store_json_response(StatusCode::OK, body),
+        Err((status, body)) => no_store_json_response(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::CONFLICT),
+            body,
+        ),
+    }
+}
+
+async fn transfer_erase(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let Some(router_key) = &proof.router_transfer_key else {
+        return no_store_json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "transfer-not-configured", "bootId": crate::state::boot_id()}),
+        );
+    };
+    let envelope = match verify_transfer_envelope(&headers, &body, "erase", router_key) {
+        Ok(e) => e,
+        Err(response) => return response,
+    };
+    let Ok(request) =
+        serde_json::from_slice::<crate::resident_transfer::EraseRequest>(&body)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match crate::resident_transfer::handle_erase(&request, &envelope, &proof.attempts) {
+        Ok(body) => no_store_json_response(StatusCode::OK, body),
+        Err((status, body)) => no_store_json_response(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::CONFLICT),
+            body,
+        ),
+    }
 }
 
 pub fn capabilities_json() -> serde_json::Value {

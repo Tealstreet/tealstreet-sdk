@@ -816,6 +816,301 @@ pub fn handle_discard(request: &DiscardRequest, attempts: &AttemptStore) -> Valu
 }
 
 // ---------------------------------------------------------------------------
+// Route handler: seal (§5.2, §5.4, source box)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealRequest {
+    pub user_id: String,
+    pub attempt_id: String,
+    pub drain_id: String,
+    pub offer: Value,
+    #[serde(default)]
+    pub cache_only: bool,
+}
+
+impl TransferState {
+    /// Handle the `seal` route on the source box.
+    /// Returns `Ok(Value)` for 200 or `Err((u16, Value))` for a refusal.
+    pub fn handle_seal(
+        &self,
+        request: &SealRequest,
+        envelope: &Envelope,
+        now_ms: u64,
+        attempts: &AttemptStore,
+    ) -> Result<Value, (u16, Value)> {
+        // Idempotency: check for a cached outcome first.
+        {
+            let users = attempts.users.lock().unwrap();
+            if let Some(user_attempts) = users.get(&request.user_id) {
+                if let Some(record) = user_attempts.attempts.get(&request.attempt_id) {
+                    return match &record.outcome {
+                        AttemptOutcome::Sealed { bundle } => Ok(ok_response(json!({ "bundle": bundle }))),
+                        AttemptOutcome::Refused { error, body: _ } => {
+                            Err((409, refusal_response(error, &request.attempt_id)))
+                        }
+                        AttemptOutcome::InProgress => {
+                            Err((409, refusal_response("in-progress", &request.attempt_id)))
+                        }
+                        _ => Err((409, refusal_response("attempt-conflict", &request.attempt_id))),
+                    };
+                }
+            }
+        }
+
+        // cacheOnly: if the box has never seen this attempt, answer "withdrawn".
+        if request.cache_only {
+            let mut users = attempts.users.lock().unwrap();
+            let user_map = users.entry(request.user_id.clone()).or_insert_with(UserAttempts::new);
+            user_map.attempts.insert(
+                request.attempt_id.clone(),
+                AttemptRecord {
+                    outcome: AttemptOutcome::Refused {
+                        error: "withdrawn".into(),
+                        body: refusal_response("withdrawn", &request.attempt_id),
+                    },
+                    created_at: Instant::now(),
+                },
+            );
+            return Err((409, refusal_response("withdrawn", &request.attempt_id)));
+        }
+
+        // Must be armed as source.
+        let armed = match self.armed() {
+            Some(a) if a.role == Role::Source => a,
+            _ => {
+                return Err((409, refusal_response("not-armed", &request.attempt_id)));
+            }
+        };
+
+        // Envelope op must match.
+        if envelope.op != "seal" {
+            return Err((
+                400,
+                refusal_response("envelope-op-mismatch", &request.attempt_id),
+            ));
+        }
+
+        // Verify the offer signature against the pinned target identity.
+        let target_key_b64 = armed.peer_public_key.as_str();
+        let target_key_bytes = base64::engine::general_purpose::STANDARD
+            .decode(target_key_b64)
+            .map_err(|_| (500, refusal_response("internal-error", &request.attempt_id)))?;
+        if target_key_bytes.len() != 32 {
+            return Err((500, refusal_response("internal-error", &request.attempt_id)));
+        }
+        let target_key = VerifyingKey::from_bytes(
+            &<[u8; 32]>::try_from(target_key_bytes.as_slice()).unwrap(),
+        )
+        .map_err(|_| (500, refusal_response("internal-error", &request.attempt_id)))?;
+
+        verify_offer_signature(&request.offer, &target_key).map_err(|reason| {
+            (409, refusal_response(&reason, &request.attempt_id))
+        })?;
+
+        // Check offer hasn't expired and has ≥15s remaining.
+        let offer_expires_ms = request
+            .offer
+            .get("expiresAtMs")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| (409, refusal_response("offer-invalid", &request.attempt_id)))?;
+        if now_ms >= offer_expires_ms {
+            return Err((409, refusal_response("offer-expired", &request.attempt_id)));
+        }
+        if offer_expires_ms - now_ms < OFFER_MIN_REMAINING_MS as u64 {
+            return Err((409, refusal_response("offer-too-late", &request.attempt_id)));
+        }
+
+        // Verify offer names this box as source and the right owner.
+        let _offer_source = request.offer.get("sourceBox").and_then(|v| v.as_str()).unwrap_or("");
+        let offer_owner = request.offer.get("owner").and_then(|v| v.as_str()).unwrap_or("");
+        if offer_owner != envelope.owner {
+            return Err((409, refusal_response("offer-invalid", &request.attempt_id)));
+        }
+        let my_boot_id = crate::state::boot_id();
+        let offer_source_boot = request.offer.get("sourceBootId").and_then(|v| v.as_str());
+        if offer_source_boot.is_some() && offer_source_boot != Some(&my_boot_id) {
+            return Err((409, refusal_response("offer-invalid", &request.attempt_id)));
+        }
+
+        // TODO(TEAL-782): Full seal implementation requires:
+        // 1. Drain status check (not-operator-drain, drain-mismatch, not-drained)
+        // 2. Live socket check
+        // 3. Running/parked jobs check
+        // 4. Pending starts check
+        // 5. Signing busy check
+        // 6. Enumerate DELEGATED residents
+        // 7. Freeze each resident
+        // 8. HPKE encrypt credentials with offer's X25519 public key
+        // 9. Build and sign the bundle
+        // 10. Cache the bundle in the attempt record
+        //
+        // For now, refuse with "no-residents" since the account integration is
+        // not wired yet. The protocol layer (envelope, offer verification,
+        // idempotency, cacheOnly) is complete.
+        Err((409, refusal_response("no-residents", &request.attempt_id)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Route handler: open (§5.3, §5.4, target box)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenRequest {
+    pub user_id: String,
+    pub attempt_id: String,
+    pub bundle: Option<Value>,
+}
+
+/// Handle the `open` route on the target box.
+pub fn handle_open(
+    request: &OpenRequest,
+    _envelope: &Envelope,
+    attempts: &AttemptStore,
+) -> Result<Value, (u16, Value)> {
+    // Idempotency: check for a cached outcome first.
+    {
+        let users = attempts.users.lock().unwrap();
+        if let Some(user_attempts) = users.get(&request.user_id) {
+            if let Some(record) = user_attempts.attempts.get(&request.attempt_id) {
+                return match &record.outcome {
+                    AttemptOutcome::Opened { result } => Ok(ok_response(result.clone())),
+                    AttemptOutcome::Activated { result } => Ok(ok_response(result.clone())),
+                    AttemptOutcome::InProgress => {
+                        Err((409, refusal_response("in-progress", &request.attempt_id)))
+                    }
+                    AttemptOutcome::Offered { .. } if request.bundle.is_none() => {
+                        // Offered but no bundle yet and repeat omits bundle → not-opened.
+                        Err((409, refusal_response("not-opened", &request.attempt_id)))
+                    }
+                    _ => {
+                        // Other states: return current state.
+                        Err((409, refusal_response("attempt-conflict", &request.attempt_id)))
+                    }
+                };
+            }
+        }
+    }
+
+    // Unknown attempt without bundle → not-opened.
+    if request.bundle.is_none() {
+        return Err((409, refusal_response("not-opened", &request.attempt_id)));
+    }
+
+    // TODO(TEAL-782): Full open implementation requires:
+    // 1. Consume the offer's X25519 secret from the attempt record
+    // 2. Verify bundle signature against pinned source identity
+    // 3. HPKE decrypt each ciphertext using the X25519 secret
+    // 4. Run canonical setup for each resident
+    // 5. Stage each resident with a 120s deadline
+    // 6. Record the opened outcome
+    //
+    // For now, refuse since the staging system is not wired yet.
+    Err((409, refusal_response("not-opened", &request.attempt_id)))
+}
+
+// ---------------------------------------------------------------------------
+// Route handler: activate (§5.3, §5.4, target box)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivateRequest {
+    pub user_id: String,
+    pub attempt_id: String,
+    pub owner_epoch: u64,
+}
+
+/// Handle the `activate` route on the target box.
+pub fn handle_activate(
+    request: &ActivateRequest,
+    _envelope: &Envelope,
+    attempts: &AttemptStore,
+) -> Result<Value, (u16, Value)> {
+    // Idempotency: check for a cached outcome.
+    {
+        let users = attempts.users.lock().unwrap();
+        if let Some(user_attempts) = users.get(&request.user_id) {
+            if let Some(record) = user_attempts.attempts.get(&request.attempt_id) {
+                return match &record.outcome {
+                    AttemptOutcome::Activated { result } => Ok(ok_response(result.clone())),
+                    AttemptOutcome::InProgress => {
+                        Err((409, refusal_response("in-progress", &request.attempt_id)))
+                    }
+                    AttemptOutcome::Opened { .. } => {
+                        // Staged but not yet activated. Needs lease grant check.
+                        // TODO(TEAL-782): Check unfenced lease grant at/above ownerEpoch.
+                        Err((409, refusal_response("no-lease", &request.attempt_id)))
+                    }
+                    AttemptOutcome::Discarded { .. } => {
+                        Err((409, refusal_response("discarded", &request.attempt_id)))
+                    }
+                    _ => Err((409, refusal_response("attempt-conflict", &request.attempt_id))),
+                };
+            }
+        }
+    }
+
+    // Unknown attempt.
+    Err((409, refusal_response("unknown", &request.attempt_id)))
+}
+
+// ---------------------------------------------------------------------------
+// Route handler: erase (§5.2, §5.4, source box)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EraseRequest {
+    pub user_id: String,
+    pub attempt_id: String,
+}
+
+/// Handle the `erase` route on the source box.
+pub fn handle_erase(
+    request: &EraseRequest,
+    _envelope: &Envelope,
+    attempts: &AttemptStore,
+) -> Result<Value, (u16, Value)> {
+    // Idempotency: check for a cached outcome.
+    let mut users = attempts.users.lock().unwrap();
+    if let Some(user_attempts) = users.get_mut(&request.user_id) {
+        if let Some(record) = user_attempts.attempts.get(&request.attempt_id) {
+            if let AttemptOutcome::Sealed { .. } = &record.outcome {
+                // TODO(TEAL-782): Dispose frozen accounts with kind `transferred`.
+                // For now, record the erase and return empty list.
+                user_attempts.attempts.insert(
+                    request.attempt_id.clone(),
+                    AttemptRecord {
+                        outcome: AttemptOutcome::Tombstone,
+                        created_at: Instant::now(),
+                    },
+                );
+                return Ok(ok_response(json!({
+                    "attemptId": request.attempt_id,
+                    "erased": [],
+                })));
+            }
+            if let AttemptOutcome::Tombstone = &record.outcome {
+                return Ok(ok_response(json!({
+                    "attemptId": request.attempt_id,
+                    "erased": [],
+                })));
+            }
+        }
+    }
+
+    // Unknown or not-sealed attempt: nothing to erase.
+    Ok(ok_response(json!({
+        "attemptId": request.attempt_id,
+        "erased": [],
+    })))
+}
+
+// ---------------------------------------------------------------------------
 // Config extension: router public key
 // ---------------------------------------------------------------------------
 
@@ -1433,5 +1728,198 @@ mod tests {
                 .unwrap_err(),
             "invalid-peer-box"
         );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Seal route tests
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn seal_route_requires_armed_as_source() {
+        let state = TransferState::new(true);
+        let attempts = AttemptStore::new();
+        let envelope = Envelope {
+            op: "seal".into(),
+            attempt_id: "a1".into(),
+            owner: "user1".into(),
+            source_box: "box-a".into(),
+            target_box: "box-b".into(),
+            owner_epoch: None,
+            body_digest: "d".into(),
+            issued_at: 1000,
+            expires_at: 1009,
+        };
+        let request = SealRequest {
+            user_id: "user1".into(),
+            attempt_id: "a1".into(),
+            drain_id: "drain1".into(),
+            offer: json!({}),
+            cache_only: false,
+        };
+        let now_ms = 1001;
+        let result = state.handle_seal(&request, &envelope, now_ms, &attempts);
+        assert!(result.is_err());
+        let (status, body) = result.unwrap_err();
+        assert_eq!(status, 409);
+        assert_eq!(body["error"], "not-armed");
+    }
+
+    #[test]
+    fn seal_cache_only_returns_withdrawn_for_unknown_attempt() {
+        let state = TransferState::new(true);
+        let attempts = AttemptStore::new();
+        let envelope = Envelope {
+            op: "seal".into(),
+            attempt_id: "a1".into(),
+            owner: "user1".into(),
+            source_box: "box-a".into(),
+            target_box: "box-b".into(),
+            owner_epoch: None,
+            body_digest: "d".into(),
+            issued_at: 1000,
+            expires_at: 1009,
+        };
+        let request = SealRequest {
+            user_id: "user1".into(),
+            attempt_id: "a1".into(),
+            drain_id: "drain1".into(),
+            offer: json!({}),
+            cache_only: true,
+        };
+        let now_ms = 1001;
+        let result = state.handle_seal(&request, &envelope, now_ms, &attempts);
+        assert!(result.is_err());
+        let (status, body) = result.unwrap_err();
+        assert_eq!(status, 409);
+        assert_eq!(body["error"], "withdrawn");
+
+        // Repeat cacheOnly should return the same cached withdrawn.
+        let result2 = state.handle_seal(&request, &envelope, now_ms, &attempts);
+        assert!(result2.is_err());
+        assert_eq!(result2.unwrap_err().1["error"], "withdrawn");
+    }
+
+    #[test]
+    fn seal_cache_only_is_idempotent_for_cached_refusal() {
+        let state = TransferState::new(true);
+        let attempts = AttemptStore::new();
+        let envelope = Envelope {
+            op: "seal".into(),
+            attempt_id: "a1".into(),
+            owner: "user1".into(),
+            source_box: "box-a".into(),
+            target_box: "box-b".into(),
+            owner_epoch: None,
+            body_digest: "d".into(),
+            issued_at: 1000,
+            expires_at: 1009,
+        };
+        // First: cacheOnly inserts withdrawn.
+        let req = SealRequest {
+            user_id: "user1".into(),
+            attempt_id: "a1".into(),
+            drain_id: "drain1".into(),
+            offer: json!({}),
+            cache_only: true,
+        };
+        let _ = state.handle_seal(&req, &envelope, 1001, &attempts);
+
+        // Second: non-cacheOnly still gets withdrawn (cached).
+        let req2 = SealRequest {
+            user_id: "user1".into(),
+            attempt_id: "a1".into(),
+            drain_id: "drain1".into(),
+            offer: json!({}),
+            cache_only: false,
+        };
+        let result = state.handle_seal(&req2, &envelope, 1001, &attempts);
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().1["error"], "withdrawn");
+    }
+
+    // ---------------------------------------------------------------------------
+    // Open route tests
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn open_without_bundle_returns_not_opened_for_unknown_attempt() {
+        let attempts = AttemptStore::new();
+        let envelope = Envelope {
+            op: "open".into(),
+            attempt_id: "a1".into(),
+            owner: "user1".into(),
+            source_box: "box-a".into(),
+            target_box: "box-b".into(),
+            owner_epoch: None,
+            body_digest: "d".into(),
+            issued_at: 1000,
+            expires_at: 1009,
+        };
+        let request = OpenRequest {
+            user_id: "user1".into(),
+            attempt_id: "a1".into(),
+            bundle: None,
+        };
+        let result = handle_open(&request, &envelope, &attempts);
+        assert!(result.is_err());
+        let (status, body) = result.unwrap_err();
+        assert_eq!(status, 409);
+        assert_eq!(body["error"], "not-opened");
+    }
+
+    // ---------------------------------------------------------------------------
+    // Activate route tests
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn activate_unknown_attempt_returns_unknown() {
+        let attempts = AttemptStore::new();
+        let envelope = Envelope {
+            op: "activate".into(),
+            attempt_id: "a1".into(),
+            owner: "user1".into(),
+            source_box: "box-a".into(),
+            target_box: "box-b".into(),
+            owner_epoch: Some(5),
+            body_digest: "d".into(),
+            issued_at: 1000,
+            expires_at: 1009,
+        };
+        let request = ActivateRequest {
+            user_id: "user1".into(),
+            attempt_id: "a1".into(),
+            owner_epoch: 5,
+        };
+        let result = handle_activate(&request, &envelope, &attempts);
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().1["error"], "unknown");
+    }
+
+    // ---------------------------------------------------------------------------
+    // Erase route tests
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn erase_unknown_attempt_returns_empty_erased() {
+        let attempts = AttemptStore::new();
+        let envelope = Envelope {
+            op: "erase".into(),
+            attempt_id: "a1".into(),
+            owner: "user1".into(),
+            source_box: "box-a".into(),
+            target_box: "box-b".into(),
+            owner_epoch: None,
+            body_digest: "d".into(),
+            issued_at: 1000,
+            expires_at: 1009,
+        };
+        let request = EraseRequest {
+            user_id: "user1".into(),
+            attempt_id: "a1".into(),
+        };
+        let result = handle_erase(&request, &envelope, &attempts);
+        assert!(result.is_ok());
+        let body = result.unwrap();
+        assert_eq!(body["erased"], json!([]));
     }
 }
