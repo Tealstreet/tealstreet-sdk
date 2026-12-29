@@ -49,6 +49,10 @@ mod legacy {
             #[serde(default)]
             all: bool,
         },
+        #[cfg(feature = "command-builder-fee")]
+        SetBuilderFee {
+            bps: crate::builder_fee::BuilderFee,
+        },
         SubscribeOrderBook {
             symbol: String,
         },
@@ -73,6 +77,8 @@ mod legacy {
         CancelOrders {
             command: u32,
             ids: Vec<String>,
+            #[serde(default, rename = "withoutStop")]
+            without_stop: bool,
         },
         CancelVisibleOrder {
             command: u32,
@@ -313,6 +319,8 @@ mod legacy {
                         }
                     },
                 },
+                #[cfg(feature = "command-builder-fee")]
+                CommandIn::SetBuilderFee { bps } => Self::SetBuilderFee { fee: bps },
                 CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
                 CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
                 CommandIn::SubscribeCandles { symbol, interval } => {
@@ -323,7 +331,14 @@ mod legacy {
                 }
                 CommandIn::RepairSubscription { topic } => Self::RepairSubscription(topic),
                 CommandIn::PlaceOrders { command, orders } => Self::PlaceOrders { command, orders },
-                CommandIn::CancelOrders { command, ids } => Self::CancelOrders { command, ids },
+                CommandIn::CancelOrders {
+                    command,
+                    ids,
+                    without_stop,
+                } => match without_stop {
+                    true => Self::CancelOrdersWithoutStop { command, ids },
+                    false => Self::CancelOrders { command, ids },
+                },
                 CommandIn::CancelVisibleOrder { command, order } => {
                     Self::CancelVisibleOrder { command, order }
                 }
@@ -764,6 +779,11 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("symbols", r#"["BTCUSDT"]"#),
             ("all", "true"),
         ],
+    ]);
+    #[cfg(feature = "command-builder-fee")]
+    all.extend([
+        vec![("op", r#""setBuilderFee""#), ("bps", "null")],
+        vec![("op", r#""setBuilderFee""#), ("bps", "1.5")],
     ]);
     #[cfg(feature = "command-options")]
     all.extend([

@@ -168,6 +168,7 @@ fn ready(variant: Variant) -> Harness {
     } else {
         futures_ready(variant)
     };
+    h.answer_open_reads();
     h.requests.clear();
     h
 }
@@ -502,6 +503,7 @@ fn a_two_read_census_begun_before_the_unknown_write_does_not_release_it() {
 fn a_census_whose_halves_release_either_side_of_the_unknown_write_does_not_release_it() {
     let variant = Variant::UsdM;
     let mut h = futures_loaded(variant, Harness::started_deferred(keyed(variant)));
+    h.answer_open_reads();
     h.requests.clear();
     h.hold_signatures(true);
     h.message("/private/ws", r#"{"e":"ORDER_TRADE_UPDATE","o":{"i":99,"c":"other","s":"BTCUSDT","S":"BUY","o":"LIMIT","X":"NEW","p":"99","q":"0.01","z":"0"}}"#);

@@ -4,6 +4,7 @@ mod account;
 mod closed;
 #[path = "sign/dispatch.rs"]
 pub mod dispatch_signing;
+mod gone_order;
 mod history;
 mod socket_codec;
 mod trading;
@@ -528,6 +529,28 @@ impl Venue for Blofin {
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true
+    }
+
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        self.shared_cancel(order)
+    }
+    // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS goes on.
+    fn unclear_cancel_stops_the_rest() -> bool {
+        true
+    }
+
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.gone_order_get(cx, read);
     }
 
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {

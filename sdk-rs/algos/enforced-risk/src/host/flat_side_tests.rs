@@ -155,6 +155,7 @@ impl Scene {
             positions_undated: self.positions_undated,
             private_live: self.private_live,
             orders_loaded: self.orders_loaded,
+            orders_list_read: self.orders_loaded,
             orders_stale: self.orders_stale,
             positions_stale: self.positions_stale,
             account_orders_read_at: None,

@@ -583,21 +583,14 @@ describe('Bybit inverse contracts on the bybit connection', () => {
   });
 
   it('keeps inverse off HyroTrader, whose simulator streams linear only, even when the account asks for it', async () => {
-    vi.stubEnv('NEXT_PUBLIC_HYROTRADER_SIMULATOR_REST_URL', 'https://simulator.test');
-    vi.resetModules();
-    try {
-      const { HyrotraderExchange } = await import('./reference/bybit/hyrotrader.exchange');
-      const { FrameStore: FrameStore } = await import('../store/frameStore');
-      const exchange = new HyrotraderExchange(
-        'hyrotrader',
-        { key: 'k', secret: 's', enableInverseMarkets: true, tuning: { consoleLogging: false } } as any,
-        new FrameStore(),
-      );
-      expect(exchange.publicWebsocketSecondary).toBeUndefined();
-      exchange.dispose();
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    const { HyrotraderExchange } = await import('./reference/bybit/hyrotrader.exchange');
+    const exchange = new HyrotraderExchange(
+      'hyrotrader',
+      { key: 'k', secret: 's', enableInverseMarkets: true, tuning: { consoleLogging: false } } as any,
+      new FrameStore(),
+    );
+    expect(exchange.publicWebsocketSecondary).toBeUndefined();
+    exchange.dispose();
   });
 
   it('keeps inverse off when public data comes from a shared source', () => {

@@ -187,6 +187,8 @@ struct Snapshot {
     /// The number of this snapshot's positions read, and whether it rejected a row.
     read: u32,
     rejected: bool,
+    /// What the positions read could not show, by `RowAdmission::unproven`.
+    missing: Vec<String>,
     positions: Option<Vec<Position>>,
     orders: Option<(Vec<Order>, OrdersRead)>,
     metadata: Option<(String, String, String)>,
@@ -810,6 +812,7 @@ impl ApexOmni {
             revision: self.account.revision,
             read: self.account.positions_read + 1,
             rejected: false,
+            missing: Vec::new(),
             positions: None,
             orders: None,
             metadata: None,
@@ -970,16 +973,20 @@ impl ApexOmni {
                     Ok(None) => {}
                     Err(_) => {
                         let key = wire::row_key(item);
-                        let symbol = cx
+                        let listed = cx
                             .store
                             .market_by_id(&key.symbol)
                             .or_else(|| cx.store.market(&key.symbol))
-                            .map_or(key.symbol.as_str(), |market| market.symbol.as_str())
-                            .to_owned();
+                            .map(|market| market.symbol.clone());
+                        let missing = match &listed {
+                            Some(_) => "",
+                            None => key.symbol.as_str(),
+                        };
+                        let symbol = listed.as_deref().unwrap_or(&key.symbol).to_owned();
                         let legs = [PositionSide::Long, PositionSide::Short]
                             .map(|side| position_id(&symbol, side))
                             .into();
-                        reject(cx, rows, "position", &symbol, legs, "");
+                        reject(cx, rows, "position", &symbol, legs, missing);
                     }
                 }
             }
@@ -1071,6 +1078,7 @@ impl ApexOmni {
                     return;
                 };
                 let rejected = rows.rejected() != 0;
+                let missing = rows.unproven().to_vec();
                 let rows = rows.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                 let fees = metadata
                     .contract_account
@@ -1090,13 +1098,15 @@ impl ApexOmni {
                     {
                         snapshot.positions = Some(rows);
                         snapshot.rejected = rejected;
+                        snapshot.missing = missing;
                         snapshot.metadata = Some((metadata.id, fees.0, fees.1));
                     }
                     self.commit_snapshot(cx);
                 } else {
                     let held = self.commit_positions(cx, rows, revision);
-                    cx.store.reconcile_positions(
-                        !rejected && !held && revision == self.account.revision,
+                    cx.store.reconcile_positions_except(
+                        !held && revision == self.account.revision,
+                        &missing,
                     );
                     self.settle_fresh_positions(cx, read, rejected, held);
                     self.account.account_id = metadata.id;
@@ -1316,8 +1326,9 @@ impl ApexOmni {
             snapshot.positions.expect("positions"),
             snapshot.revision,
         );
-        cx.store.reconcile_positions(
-            !snapshot.rejected && !held && snapshot.revision == self.account.revision,
+        cx.store.reconcile_positions_except(
+            !held && snapshot.revision == self.account.revision,
+            &snapshot.missing,
         );
         self.settle_fresh_positions(cx, snapshot.read, snapshot.rejected, held);
         let (orders, read) = snapshot.orders.expect("orders");
@@ -1358,7 +1369,7 @@ impl ApexOmni {
     ) {
         if rejected {
             let error = VenueError::new("ApeX positions: a row could not be mapped");
-            self.account.fresh_positions.failed(cx, 0, read, &error);
+            self.account.fresh_positions.unmapped(cx, 0, read, &error);
         } else if !held {
             self.account.fresh_positions.committed(cx, 0, read, &[]);
         }
@@ -2019,7 +2030,7 @@ impl ApexOmni {
                             .kind(ErrorKind::Rejected)
                             .outcome(Outcome::Rejected)
                     };
-                    cx.order_rejected(order, &error);
+                    cx.exchange_cancelled_row(Some(order), &error);
                 }
             }
             OrderStatus::Closed => {

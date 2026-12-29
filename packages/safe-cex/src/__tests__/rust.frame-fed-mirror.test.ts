@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { SECTION } from '@tealstreet/safe-cex-wasm/wire';
 import visibleCancelOrder from '../../../../sdk-rs/engine/tests/fixtures/visible-cancel-order.json';
+import { serializeCommandError } from '../commandOutcome';
 import {
   PAGE_MARKETS_LOADING,
   PAGE_MARKETS_MISSING,
@@ -163,6 +164,7 @@ const mirrorWith = (fake: Fake, failure?: Record<string, unknown>, results: Reco
       key: 'k',
       secret: 's',
       ...(fake.venue.startsWith('bitget') ? { passphrase: 'fixture' } : {}),
+      ...(fake.venue === 'paradex' ? { paradexAddress: '0x1', subkeyAddress: '0x2' } : {}),
       workerMirror: true,
       publicDataOnly: false,
     },
@@ -250,6 +252,129 @@ describe('frame-fed main-thread mirror', () => {
     expect(mirror.calls).not.toContain('setLeverage');
     expect(mirror.calls).not.toContain('cancelSymbolOrders');
     expect(mirror.calls).not.toContain('updateOrder');
+  });
+
+  describe('a placement Paradex decides after its answer (TEAL-1283)', () => {
+    afterEach(() => vi.useRealTimers());
+
+    const refusal = {
+      code: 'order.rejected',
+      level: 'error',
+      message: 'Paradex order rejected: NOT_ENOUGH_MARGIN',
+      fields: { orderId: 'placed-1', orderType: 'limit' },
+    };
+    const acceptance = { code: 'order.accepted', level: 'info', message: '', fields: { orderId: 'placed-1' } };
+    const place = async (venue: ExchangeName = 'paradex') => {
+      const fake = fakeEngine({ venue });
+      const page = mirrorWith(fake).exchange;
+      exchange = page;
+      await page.frameFedReady;
+      vi.useFakeTimers();
+      const shown: unknown[] = [];
+      page.on('error', (message: unknown) => shown.push(message));
+      let settled = false;
+      const result = page.placeOrder(order).then(
+        (ids) => ({ ids }),
+        (error: unknown) => ({ error: serializeCommandError(error) }),
+      );
+      void result.then(() => (settled = true));
+      // As the worker and the exchange server relay their engine's refusal: the event, then its error.
+      const source = (event: object, error?: string) => {
+        page.emitter.emit('engine-event', event, 'source');
+        if (error) page.emitter.emit('error', error);
+      };
+      const sourceError = (error: string) => page.emitter.emit('error', error);
+      const sent = () => fake.commands.filter(({ op }) => op === 'placeOrders').length;
+      await vi.advanceTimersByTimeAsync(1);
+      return { result, shown, source, sourceError, sent, isSettled: () => settled };
+    };
+
+    it('is placed once the source engine reports it accepted', async () => {
+      const page = await place();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(page.isSettled()).toBe(false);
+      page.source(acceptance);
+      expect(await page.result).toEqual({ ids: ['placed-1'] });
+      expect(page.sent()).toBe(1);
+    });
+
+    // The exchange server relays the bare message; the worker's error has a prefix.
+    it.each(['', 'Exchange Error: '])('is refused with the reason, told once (source error "%s…")', async (prefix) => {
+      const page = await place();
+      page.source(refusal, `${prefix}${refusal.message}`);
+      expect(await page.result).toMatchObject({ error: { message: refusal.message, outcome: 'rejected' } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.shown).toEqual([refusal.message]);
+    });
+
+    // The event and its error are separate messages, so the placement can end between them.
+    describe.each(['', 'Exchange Error: '])('with the error a message later (source error "%s…")', (prefix) => {
+      const error = `${prefix}${refusal.message}`;
+      const refused = async () => {
+        const page = await place();
+        page.source(refusal);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await page.result).toMatchObject({ error: { message: refusal.message, outcome: 'rejected' } });
+        expect(page.shown).toEqual([refusal.message]);
+        return page;
+      };
+
+      it('tells the refusal once', async () => {
+        const page = await refused();
+        page.sourceError(error);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(page.shown).toEqual([refusal.message]);
+      });
+
+      it('drops that error only, and only once', async () => {
+        const page = await refused();
+        page.sourceError(`${prefix}Paradex order rejected: OTHER_REASON`);
+        page.sourceError(error);
+        page.sourceError(error);
+        expect(page.shown).toEqual([refusal.message, `${prefix}Paradex order rejected: OTHER_REASON`, error]);
+      });
+
+      it('shows another order refused in the same words', async () => {
+        const page = await refused();
+        page.source({ ...refusal, fields: { ...refusal.fields, orderId: 'other' } });
+        await vi.advanceTimersByTimeAsync(0);
+        page.sourceError(error);
+        expect(page.shown).toEqual([refusal.message, error]);
+      });
+
+      it('hides nothing once the window ends', async () => {
+        const page = await refused();
+        await vi.advanceTimersByTimeAsync(1_000);
+        page.sourceError(error);
+        expect(page.shown).toEqual([refusal.message, error]);
+      });
+    });
+
+    it('still shows the refusal of an order this page did not place', async () => {
+      const page = await place();
+      page.source({ ...refusal, fields: { ...refusal.fields, orderId: 'other' } }, refusal.message);
+      page.source({ code: 'request.failed', level: 'error', message: 'read failed' }, 'read failed');
+      expect(page.shown).toEqual(['read failed']);
+      page.source(acceptance);
+      expect(await page.result).toEqual({ ids: ['placed-1'] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.shown).toEqual(['read failed', refusal.message]);
+      page.source(refusal, refusal.message);
+      expect(page.shown).toHaveLength(3);
+    });
+
+    it('is unknown after 5 s without a decision, and is never sent again', async () => {
+      const page = await place();
+      await vi.advanceTimersByTimeAsync(4_900);
+      expect(page.isSettled()).toBe(false);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await page.result).toMatchObject({ error: { outcome: 'unknown', partialOrderIds: ['placed-1'] } });
+      expect(page.sent()).toBe(1);
+    });
+
+    it('leaves a venue that is not confirmed on the page as it was', async () => {
+      expect(await (await place('mexc')).result).toEqual({ ids: ['placed-1'] });
+    });
   });
 
   describe('a placement clicked while the page engine loads', () => {
@@ -1147,6 +1272,92 @@ describe('frame-fed main-thread mirror', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  /** `original` with a server's capabilities record; `enums` and `options` are its second and third words. */
+  const withCapabilities = (original: ArrayBuffer, enums: number, options: number) => {
+    const bytes = new Uint8Array(original.byteLength + 24);
+    bytes.set(new Uint8Array(original));
+    const view = new DataView(bytes.buffer);
+    view.setUint16(6, view.getUint16(6, true) + 1, true);
+    view.setUint16(original.byteLength, SECTION.CAPABILITIES, true);
+    view.setUint32(original.byteLength + 4, 16, true);
+    // Fill, order and income history, and options.
+    view.setUint32(original.byteLength + 8, (0b111 << 1) | (1 << 10), true);
+    view.setUint32(original.byteLength + 12, enums, true);
+    view.setUint32(original.byteLength + 16, options, true);
+    return bytes.buffer;
+  };
+
+  // The outage (TEAL-1299): one value newer than the app refused the whole snapshot, so nothing loaded.
+  it.each([
+    ['without an engine of its own', false],
+    ['with an engine of its own', true],
+  ])('loads the account of a page %s when the server is newer than the app', async (_, supported) => {
+    const fake = fakeEngine({ supported });
+    const mirror = mirrorWith(fake);
+    exchange = mirror.exchange;
+    await exchange.frameFedReady;
+    const rejected = vi.fn();
+    const logged = vi.fn();
+    for (const event of ['workerBookFrameRejected', 'workerCandleFrameRejected', 'frameFed:needsSnapshot'])
+      exchange.on(event, rejected);
+    exchange.on('log', logged);
+    const loaded = { markets: true, tickers: true, balance: true, orders: true, positions: true };
+    const position = { id: 'held', symbol: 'BTCUSDT', side: PositionSide.Long, entryPrice: 1, notional: 2, leverage: 3 };
+    const facts = {
+      markets: [
+        {
+          ...{ id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', active: true, contractSize: 1 },
+          precision: { amount: 0.001, price: 0.01 },
+          limits: { amount: { min: 0.001, max: 100 }, leverage: { min: 1, max: 100 } },
+        },
+      ],
+      balance: { used: 0, free: 1, total: 100, upnl: 0 },
+      orders: [restingOrder],
+      positions: [{ ...position, unrealizedPnl: 0, contracts: 1, liquidationPrice: 0.5 }],
+      loaded: { ...loaded, positionsComplete: true },
+    } as never;
+    // positionHistory, closedPositionFormat and fillHistoryTime; then the greeks source and the RFQ role.
+    const newer = withCapabilities(consumerFrame(facts), 0xfff00000, (1 << 0) | (15 << 12) | (15 << 16));
+    expect(exchange.ingestSourceFrame(newer, true)).toBe(true);
+    expect(exchange.ingestSourceFrame(newer, true)).toBe(true);
+    expect(rejected).not.toHaveBeenCalled();
+    const { store } = exchange;
+    expect(store.markets.map(({ symbol }) => symbol)).toEqual(['BTCUSDT']);
+    expect(store.balance.total).toBe(100);
+    expect(store.orders.map(({ id }) => id)).toEqual([restingOrder.id]);
+    expect(store.positions.map(({ symbol }) => symbol)).toEqual(['BTCUSDT']);
+    const notices = logged.mock.calls.map(([text]) => String(text)).filter((text) => text.includes('newer than'));
+    if (supported) {
+      // Its own engine reads its history, and is never newer than the page.
+      expect(notices).toEqual([]);
+      return;
+    }
+
+    expect(exchange.engineCapabilities).toMatchObject({
+      ...{ positionHistory: 'unsupported', closedPositionFormat: 'unsupported', fillHistoryTime: 'unknown' },
+      optionCapabilities: { chain: true, accountGreeks: 'none', rfq: 'none' },
+    });
+    expect(exchange.capabilities).toMatchObject({ fillHistory: true, optionChain: true, accountGreeks: false });
+    // Once, though two snapshots came: the field and its number, nothing of the account.
+    expect(notices).toEqual(
+      ['positionHistory', 'closedPositionFormat', 'fillHistoryTime', 'accountGreeks', 'rfq'].map(
+        (field) => `[bybit] The server's ${field} (15) is newer than this app, which can't use it`,
+      ),
+    );
+    mirror.calls.length = 0;
+    const refusal = { outcome: 'notSent', message: expect.stringContaining('this app is older than the server') };
+    await expect(exchange.fetchAccountGreeks()).rejects.toMatchObject(refusal);
+    expect(mirror.calls).toEqual([]);
+    // The server converts the window by its own rule, so the read goes to it as it was asked.
+    const asked = vi.fn();
+    exchange.on('callMethod', asked);
+    await expect(exchange.fetchHistoricalFills({ from: 1, to: 2 })).resolves.toEqual([]);
+    expect(asked).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ method: 'fetchHistoricalFills', args: [{ from: 1, to: 2 }] }),
+    );
+    expect(fake.commands).toEqual([]);
   });
 
   it.each([

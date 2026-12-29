@@ -10,6 +10,7 @@ import type {
 
 import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
 import { OrderSide, OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
+import { createEvidenceReads } from '@tealstreet/script-api-core/src/order/evidenceReads';
 import { cliTradeSpec, nativeRemainingOf } from './book';
 import { cliEnforcedRiskHost } from './host';
 import { EMPTY_RESERVATIONS, isHedgedTrade, isWorkingOpeningRow, legPositions, reservationOp } from './policy';
@@ -41,7 +42,6 @@ interface Flight {
 const ledgers = new Map<string, EnforcedRiskReservations>();
 const flights = new Map<string, Flight>();
 const exchanges = new Map<string, ReadableExchange>();
-const readLoops = new Map<string, { timer: ReturnType<typeof setTimeout> | undefined; attempt: number }>();
 /** Brackets sent with opening orders, per account and symbol: part of the side's farthest-bracket record. */
 const sentBrackets = new Map<string, SentBrackets>();
 
@@ -253,6 +253,16 @@ const stillHeld = (account: string, held: Iterable<readonly [string, boolean]>):
 const isSendOf = (r: EnforcedRiskReservation, o: Order): boolean =>
   r.venueOrderIds.includes(o.id) || (o.clientOrderId !== undefined && r.clientIds.includes(o.clientOrderId));
 
+const isOpenRow = (o: Order): boolean => o.status !== OrderStatus.Closed && o.status !== OrderStatus.Canceled;
+
+/** A counted order that rested is gone from the list: only a read lets it go, and nothing else would ask for one. */
+const countedOrderLeft = (account: string, before: readonly Order[], after: readonly Order[]): boolean => {
+  const { sends } = cliLedgerOf(account);
+  if (sends.length === 0) return false;
+  const open = new Set(after.filter(isOpenRow).map((o) => o.id));
+  return before.some((o) => isOpenRow(o) && !open.has(o.id) && sends.some((r) => isSendOf(r, o)));
+};
+
 /** The sends the gate is told are held: an order they make smaller, or refuse, says so. None while the orders load. */
 export const heldCliSends = (account: string): string[] => {
   const watch = watches.get(account);
@@ -352,7 +362,7 @@ const holdUnlisted = (account: string, watch: ListWatch, before: readonly Order[
       held: [...watch.held].flatMap(([id, reserved]) => (reserved ? [id] : [])),
       at: now(),
     });
-    const open = listed.filter((o) => o.status !== OrderStatus.Closed && o.status !== OrderStatus.Canceled);
+    const open = listed.filter(isOpenRow);
     const held = new Map(watch.held);
     for (const r of cliLedgerOf(account).sends) {
       if (r.symbol !== symbol) continue;
@@ -432,6 +442,7 @@ export const noteCliStore = (account: string, exchange: ExchangeLike): void => {
   }
   watch.closes = closes;
   const orders = store.orders ?? [];
+  if (watch.orders !== orders && countedOrderLeft(account, watch.orders ?? [], orders)) venueReads.soon(account);
   const seen = JSON.stringify([current, loaded?.positionsComplete, ordered]);
   const reordered = watch.orders !== orders;
   const changed = watch.positions !== store.positions || watch.loaded !== seen || reordered;
@@ -477,10 +488,10 @@ export const forgetCliExchange = (exchange: ExchangeLike): void => {
   for (const [account, held] of exchanges) if (held === exchange) exchanges.delete(account);
 };
 
-/** The account's symbols whose count may be low, judged on the positions the store shows now. */
-export const unprovenCliFills = (account: string, exchange: ExchangeLike): string[] => {
-  noteCliStore(account, exchange);
+/** The account's held fills against the positions the store shows now: the symbols still low, and the keys proven. */
+const judgeUnproven = (account: string, exchange: ExchangeLike) => {
   const symbols = new Set<string>();
+  const proven: string[] = [];
   for (const [key, held] of unproven) {
     if (held.account !== account) continue;
     const market = marketOf(exchange, held.symbol);
@@ -489,10 +500,22 @@ export const unprovenCliFills = (account: string, exchange: ExchangeLike): strin
     const noise = 1e-9 * (Math.abs(position ?? 0) + Math.abs(held.moved));
     // flat proves it too, but not where the fills are still to show
     const closed = position === 0 && held.from !== null && held.from !== 0;
-    if (closed || (movedBy !== null && Math.abs(movedBy - held.moved) <= noise)) unproven.delete(key);
+    if (closed || (movedBy !== null && Math.abs(movedBy - held.moved) <= noise)) proven.push(key);
     else symbols.add(held.symbol);
   }
-  return [...symbols];
+  return { symbols: [...symbols], proven };
+};
+
+/** The account's symbols whose count may be low. A read: it settles nothing. */
+export const symbolsWithUnprovenFills = (account: string, exchange: ExchangeLike): string[] =>
+  judgeUnproven(account, exchange).symbols;
+
+/** The same after taking in the store, forgetting the fills it proves now: a later move must not bring them back. */
+export const unprovenCliFills = (account: string, exchange: ExchangeLike): string[] => {
+  noteCliStore(account, exchange);
+  const { symbols, proven } = judgeUnproven(account, exchange);
+  for (const key of proven) unproven.delete(key);
+  return symbols;
 };
 
 const noteUnproven = (
@@ -574,8 +597,6 @@ export const noteCliPositions = (account: string, exchange: ExchangeLike, symbol
   stepCliLedger(account, { op: 'absorbFills', account, symbol, positions: legs });
 };
 
-const READ_BACKOFF_MS = [1_500, 3_000, 6_000, 15_000, 30_000, 60_000];
-
 /** A held send a read could release: answered or timed out, and not resting under a live row. */
 const readableSymbols = (account: string, orders: readonly Order[]) => {
   const symbols = new Set<string>();
@@ -649,48 +670,30 @@ const runVenueRead = async (account: string, symbol: string): Promise<void> => {
 const hasReadWork = (account: string): boolean =>
   cliLedgerOf(account).sends.length > 0 || [...unproven.values()].some((held) => held.account === account);
 
-/** Keep reading while a held send could be released by a read; stop once none is. Timers are unref'd. */
-export const scheduleCliVenueReads = (account: string): void => {
-  if (!hasReadWork(account) || readLoops.has(account)) return;
-  const loop: { timer: ReturnType<typeof setTimeout> | undefined; attempt: number } = { timer: undefined, attempt: 0 };
-  readLoops.set(account, loop);
-  const arm = (delay: number) => {
-    loop.timer = setTimeout(tick, delay);
-    (loop.timer as { unref?: () => void }).unref?.();
-  };
-  const tick = async () => {
-    loop.timer = undefined;
-    try {
-      const exchange = exchanges.get(account);
-      // without a fresh positions read no read can release anything: fills or a restart must
-      const symbols =
-        exchange && hasFreshPositionsRead(exchange)
-          ? readableSymbols(account, exchange.store?.orders ?? [])
-          : new Set<string>();
-      if (exchange && hasFreshPositionsRead(exchange))
-        for (const symbol of unprovenCliFills(account, exchange)) symbols.add(symbol);
-      if (symbols.size === 0) {
-        // nothing readable now; a later answer schedules again
-        readLoops.delete(account);
-        return;
-      }
-      for (const symbol of symbols) await runVenueRead(account, symbol);
-    } catch {
-      // a failed read (or a crate step that refused it) proves nothing; the next attempt reads again
-    }
-    if (!readLoops.has(account) || readLoops.get(account) !== loop) return;
-    const delay = READ_BACKOFF_MS[Math.min(loop.attempt, READ_BACKOFF_MS.length - 1)];
-    loop.attempt += 1;
-    if (hasReadWork(account)) arm(delay);
-    else readLoops.delete(account);
-  };
-  arm(READ_BACKOFF_MS[0]);
-};
+const venueReads = createEvidenceReads({
+  hasWork: hasReadWork,
+  plan: (account) => {
+    const exchange = exchanges.get(account);
+    // without a fresh positions read no read can release anything: fills or a restart must
+    if (!exchange || !hasFreshPositionsRead(exchange)) return {};
+    const symbols = readableSymbols(account, exchange.store?.orders ?? []);
+    for (const symbol of unprovenCliFills(account, exchange)) symbols.add(symbol);
+    // nothing readable now; a later answer schedules again
+    if (symbols.size === 0) return {};
+    return {
+      read: async () => {
+        for (const symbol of symbols) await runVenueRead(account, symbol);
+      },
+    };
+  },
+});
+
+/** Keep reading while a held send could be released by a read; stop once none is. */
+export const scheduleCliVenueReads = (account: string): void => venueReads.start(account);
 
 /** A new sign-in or a test: forget every ledger, record and timer. */
 export const resetCliLedgers = (): void => {
-  for (const loop of readLoops.values()) if (loop.timer !== undefined) clearTimeout(loop.timer);
-  readLoops.clear();
+  venueReads.stop();
   for (const watch of watches.values()) watch.unsubscribe();
   watches.clear();
   ledgers.clear();

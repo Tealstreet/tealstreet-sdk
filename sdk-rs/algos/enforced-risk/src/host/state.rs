@@ -124,6 +124,24 @@ pub enum ExclusionMark {
     Pending,
 }
 
+/// A resident's own whole stop on an Orderly side, as last listed (`follow_rebuilt_slot_stop`).
+#[derive(Clone, Debug)]
+struct OwnSlotStop {
+    id: String,
+    trigger: f64,
+    /// Its recorded own time.
+    since: f64,
+    seen_at: f64,
+    /// When the lists since stopped showing any whole stop there: a rebuild may be under way.
+    left_at: Option<f64>,
+    /// Other whole stops listed beside it, by when each joined it; `None` for one already there when this
+    /// one was first listed, which is never its rebuild.
+    beside: BTreeMap<String, Option<f64>>,
+    take_profits: BTreeSet<String>,
+    /// When the side's take profits last changed while it rested.
+    pair_changed_at: Option<f64>,
+}
+
 /// A mark the settings carry, and what the resident holds the side as instead: free of it (seen
 /// flat, or judged within its max loss), or excluded (judged past it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +241,12 @@ pub struct AutoStopState {
     /// TS: placedAgain. Stops a take profit's answer named, by account and row id: ours once seen
     /// at the price ours held.
     placed_again: BTreeMap<(String, String), PlacedAgain>,
+    /// Rust only (TEAL-1005): a resident's own whole stop on each Orderly side, by `own_slot_key`, as last
+    /// listed. Memory only: a pair rebuilt while this box was away reads as the trader's.
+    slot_stops: BTreeMap<OwnSlotKey, OwnSlotStop>,
+    /// The stop each one followed across a rebuild stood for, by account and id: a trader's claim on
+    /// either ends the resident's ownership.
+    rebuilt_from: BTreeMap<(String, String), String>,
     first_seen: BTreeMap<String, f64>,
     moved_by_other: BTreeMap<String, f64>,
     has_reader: bool,
@@ -252,6 +276,13 @@ fn band_key(account: &str, symbol: &str, side: PositionSide) -> String {
 
 /// A resident stop's identity: its account, id, symbol and guarded side (`side_name`).
 type ScopeKey = (String, String, String, &'static str);
+
+/// Account, symbol and position side.
+type OwnSlotKey = (String, String, &'static str);
+
+fn own_slot_key(account: &str, symbol: &str, side: PositionSide) -> OwnSlotKey {
+    (account.to_owned(), symbol.to_owned(), side_name(side))
+}
 
 fn scope_key(account: &str, id: &str, symbol: &str, side: PositionSide) -> ScopeKey {
     (
@@ -452,8 +483,8 @@ fn full_leg_kind(exchange_name: &str) -> &'static str {
     }
 }
 
-/// TS: WORKING_LEG.
-fn is_working_leg(order: &Order) -> bool {
+/// TS: WORKING_LEG, and the web gate's `LIVE_ROW_STATUSES`.
+pub(crate) fn is_working_leg(order: &Order) -> bool {
     matches!(
         order.status,
         OrderStatus::Open | OrderStatus::Creating | OrderStatus::Updating
@@ -687,6 +718,8 @@ impl AutoStopState {
             resident: false,
             settings_lag: false,
             scoped: BTreeMap::new(),
+            slot_stops: BTreeMap::new(),
+            rebuilt_from: BTreeMap::new(),
         }
     }
 
@@ -969,6 +1002,10 @@ impl AutoStopState {
     /// Rust only (TEAL-656): whether the trader took `id`, the resident's own since `at`, after that,
     /// or at any time for one read back from a hold (`reconcile_held_auto_stop`).
     pub fn trader_took(&self, account: &str, id: &str, at: f64) -> bool {
+        self.took(account, id, at) || self.trader_took_original(account, id)
+    }
+
+    fn took(&self, account: &str, id: &str, at: f64) -> bool {
         if self.claimed_after_hold(account, id) {
             return true;
         }
@@ -977,6 +1014,234 @@ impl AutoStopState {
             .map_or(at, |own| math_max(own, at));
         self.newest_recorded(OwnedMap::Disowned, account, id)
             .is_some_and(|disowned| disowned > own)
+    }
+
+    /// Whether the trader took a stop that `id` stood for before Orderly rebuilt it (TEAL-1005).
+    fn trader_took_original(&self, account: &str, id: &str) -> bool {
+        let mut visited = BTreeSet::from([id]);
+        let mut next = self.rebuilt_original(account, id);
+        // an id met twice ends the walk
+        while let Some(original) = next.filter(|original| visited.insert(*original)) {
+            if self.took(account, original, f64::NEG_INFINITY) {
+                return true;
+            }
+            next = self.rebuilt_original(account, original);
+        }
+        false
+    }
+
+    /// The stop that `id` replaced when Orderly rebuilt its pair (TEAL-1005).
+    pub fn rebuilt_original(&self, account: &str, id: &str) -> Option<&str> {
+        self.rebuilt_from
+            .get(&(account.to_owned(), id.to_owned()))
+            .map(String::as_str)
+    }
+
+    /// How long a side whose own whole stop left an Orderly list, with none in its place, still waits for
+    /// the venue to finish a rebuild: `wait` at most, then a first stop is placed all the same.
+    pub fn rebuild_wait_left(
+        &self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        wait: f64,
+        now: f64,
+    ) -> f64 {
+        let last = self.slot_stops.get(&own_slot_key(account, symbol, side));
+        let left = last
+            .and_then(|last| last.left_at)
+            .map_or(0.0, |left_at| left_at + wait - now);
+        // a clock set back cannot stretch the wait
+        if left <= wait {
+            math_max(left, 0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Forgets the own whole stop of each side of `account` that `shown` holds no position on: its trade
+    /// ended, and no pass looks at a symbol with nothing left on it.
+    pub fn forget_ended_slot_stops(
+        &mut self,
+        account: &str,
+        shown: &dyn Fn(&str, PositionSide) -> bool,
+    ) {
+        self.slot_stops.retain(|(of, symbol, side), _| {
+            let side = match *side {
+                "short" => PositionSide::Short,
+                _ => PositionSide::Long,
+            };
+            of != account || shown(symbol, side)
+        });
+    }
+
+    /// Forgets the side's own whole stop: another trade is open there.
+    pub fn forget_slot_stop(&mut self, account: &str, symbol: &str, side: PositionSide) {
+        self.slot_stops.remove(&own_slot_key(account, symbol, side));
+    }
+
+    /// Whether a resident knew `order` as its own before seeing it on the side: it placed it, restored
+    /// it, or was delivered its id. Such a stop is not one it takes over (TEAL-1036).
+    pub fn resident_knows_own(&self, account: &str, order: &Order) -> bool {
+        self.resident
+            && (self.scoped.contains_key(&scope_key(
+                account,
+                &order.id,
+                &order.symbol,
+                stop_guards_side(order),
+            )) || recorded_ids_of(&order.id)
+                .iter()
+                .any(|name| recorded_at(&self.stored, OwnedMap::Ids, account, name).is_some()))
+    }
+
+    /// Rust only (TEAL-1005): Orderly rebuilds a position's whole stop under a new id when a take
+    /// profit joins or leaves its pair, and no answer names it to the resident. That stop is the
+    /// resident's own when all of this holds; anything less leaves it the trader's:
+    /// - the resident's own stop was listed on this symbol and side at this trigger, and is gone;
+    /// - this is the only whole stop there now, and was not there before the resident's own (the venue may
+    ///   list the new one before the old one leaves);
+    /// - the pair's take profit changed with it, which is what makes Orderly rebuild a pair;
+    /// - it shows within `OWNERSHIP_GIVE_UP_MS` in the same open trade, and nobody claimed either.
+    ///
+    /// A list out of date (`current` false) or a side not proven open settles nothing; one showing no whole
+    /// stop there only starts the wait of `rebuild_wait_left`.
+    #[allow(clippy::too_many_arguments)] // the view's own fields
+    pub fn follow_rebuilt_slot_stop(
+        &mut self,
+        account: &str,
+        exchange_name: &str,
+        orders: &[Rc<Order>],
+        symbol: &str,
+        side: PositionSide,
+        open: Option<bool>,
+        current: bool,
+        now: f64,
+    ) {
+        if !self.resident || !ORDERLY_VENUES.contains(&exchange_name) {
+            return;
+        }
+        let key = own_slot_key(account, symbol, side);
+        if open == Some(false) {
+            self.slot_stops.remove(&key);
+            return;
+        }
+        let listed: Vec<&Rc<Order>> = orders
+            .iter()
+            .filter(|o| {
+                is_working_leg(o)
+                    && is_loss_stop_for(o, symbol, side)
+                    && is_full_slot_stop(o, exchange_name)
+            })
+            .collect();
+        if !current || open.is_none() {
+            if let Some(last) = self.slot_stops.get_mut(&key) {
+                last.left_at = listed.is_empty().then(|| last.left_at.unwrap_or(now));
+            }
+            return;
+        }
+        let take_profits: BTreeSet<String> = orders
+            .iter()
+            .filter(|o| {
+                o.symbol == symbol
+                    && o.order_type == OrderType::TakeProfit
+                    && !matches!(o.status, OrderStatus::Canceled | OrderStatus::Closed)
+                    && stop_guards_side(o) == side
+                    && is_full_stop(o)
+            })
+            .map(|o| o.id.clone())
+            .collect();
+        let last = self.slot_stops.remove(&key);
+        let own = listed
+            .iter()
+            .find(|o| self.owns_auto_stop(o, orders, account, now));
+        if let Some(own) = own {
+            let Some(trigger) = stop_trigger_of(own) else {
+                return;
+            };
+            let last = last.filter(|last| last.id == own.id);
+            let pair_changed_at = last.as_ref().and_then(|last| {
+                if last.take_profits == take_profits {
+                    last.pair_changed_at
+                } else {
+                    Some(now)
+                }
+            });
+            let joined = |id: &str| {
+                let last = last.as_ref()?;
+                last.beside.get(id).copied().unwrap_or(Some(now))
+            };
+            let beside = listed.iter().filter(|o| o.id != own.id);
+            let beside = beside.map(|o| (o.id.clone(), joined(&o.id))).collect();
+            let since = self
+                .newest_recorded(OwnedMap::Ids, account, &own.id)
+                .or(last.as_ref().map(|last| last.since))
+                .unwrap_or(now);
+            self.slot_stops.insert(
+                key,
+                OwnSlotStop {
+                    id: own.id.clone(),
+                    trigger,
+                    since,
+                    seen_at: now,
+                    left_at: None,
+                    beside,
+                    take_profits,
+                    pair_changed_at,
+                },
+            );
+            return;
+        }
+        let Some(mut last) = last.filter(|last| now - last.seen_at < OWNERSHIP_GIVE_UP_MS) else {
+            return;
+        };
+        last.left_at = listed.is_empty().then(|| last.left_at.unwrap_or(now));
+        let rebuilt = match listed.as_slice() {
+            [] => {
+                self.slot_stops.insert(key, last);
+                return;
+            }
+            [rebuilt] => rebuilt,
+            _ => return,
+        };
+        let joined = last.beside.get(&rebuilt.id);
+        let same_stop = rebuilt.id != last.id
+            && joined.is_none_or(|at| at.is_some_and(|at| now - at < OWNERSHIP_GIVE_UP_MS))
+            && rebuilt
+                .client_order_id
+                .as_deref()
+                .is_none_or(|id| id.is_empty())
+            && stop_trigger_of(rebuilt).is_some_and(|at| same_price_loose(at, last.trigger))
+            && self.recorded_ownership(account, rebuilt).is_none()
+            && !self.trader_took(account, &last.id, last.since);
+        if !same_stop {
+            return;
+        }
+        let pair_changed = take_profits != last.take_profits
+            || last
+                .pair_changed_at
+                .is_some_and(|at| now - at < OWNERSHIP_GIVE_UP_MS);
+        if !pair_changed {
+            // the take profit's row may come in a later frame
+            self.slot_stops.insert(key, last);
+            return;
+        }
+        // as a hold read back: a trader's claim on the new id wins whatever its time (TEAL-931)
+        self.reconcile_held_auto_stop(&rebuilt.id, account, (symbol, side), last.since);
+        self.rebuilt_from
+            .insert((account.to_owned(), rebuilt.id.clone()), last.id);
+        let owned = &self.owned;
+        self.rebuilt_from
+            .retain(|(account, id), _| recorded_at(owned, OwnedMap::Ids, account, id).is_some());
+        self.follow_rebuilt_slot_stop(
+            account,
+            exchange_name,
+            orders,
+            symbol,
+            side,
+            open,
+            current,
+            now,
+        );
     }
 
     /// A trader's claim on a stop read back from a hold, whatever its time (TEAL-931).
@@ -1173,6 +1438,9 @@ impl AutoStopState {
         let own = self.newest_recorded(OwnedMap::Ids, account, id);
         if own.is_none() && disowned.is_none() {
             return None;
+        }
+        if self.trader_took_original(account, id) {
+            return Some(false);
         }
         Some(own.is_some_and(|own| disowned.is_none_or(|disowned| own > disowned)))
     }
@@ -1569,6 +1837,7 @@ impl AutoStopState {
                     && is_full_slot_stop(o, exchange_name)
             })
             .collect();
+        self.forget_slot_stop(account, symbol, side);
         let own_before: Vec<String> = slot
             .iter()
             .filter(|o| self.owns_auto_stop(o, orders, account, now))

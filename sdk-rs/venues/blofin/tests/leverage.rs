@@ -7,6 +7,12 @@ fn flat() -> Harness {
     h.open_private();
     h.seed();
     h.ws(r#"{"arg":{"channel":"positions"},"data":[]}"#);
+    // The push left out the held position, so a read settles whether it closed.
+    h.reply("account/positions", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "balances",
+        r#"{"code":"0","data":[{"currency":"USDT","balance":"1010"}]}"#,
+    );
     h.e.store_mut()
         .update_setting("BTCUSDT", |s| s.leverage = 0.0);
     h
@@ -246,6 +252,7 @@ fn exact_read_deadline_is_a_typed_timeout() {
     let timer = h
         .actions
         .iter()
+        .rev()
         .find_map(|a| match a {
             Action::SetTimer { timer, at_ms } if *at_ms == 20_001.0 => Some(*timer),
             _ => None,

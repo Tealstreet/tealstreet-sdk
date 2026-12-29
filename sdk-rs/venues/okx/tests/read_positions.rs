@@ -317,7 +317,8 @@ fn a_read_a_newer_stream_frame_held_is_not_a_commit() {
 
 fn push(h: &mut H, private: SocketId, channel: &str, rows: &str) {
     let frame = format!(r#"{{"arg":{{"channel":"{channel}"}},"data":[{rows}]}}"#);
-    ws(&mut h.e, private, &frame);
+    let (socket, text) = (private, frame.as_str());
+    h.e.handle(h.now, Event::WsMessage { socket, text });
     h.pump();
 }
 
@@ -347,19 +348,28 @@ fn a_push_with_an_unreadable_row_has_the_list_read_again() {
     assert!(h.e.store().positions_complete());
 }
 
+/// #4738's merge with #4805 changed this test: a clean push during a read no longer ends a proof the
+/// list already had (`positions_complete.rs`), so it starts from an unproven list.
 #[test]
 fn a_list_a_push_overtook_is_read_again_until_it_is_complete() {
     const ACCOUNT: &str =
         r#"{"totalEq":"5000","details":[{"ccy":"USDT","eq":"5000","availEq":"5000"}]}"#;
-    for (channel, row) in [("account", ACCOUNT), ("positions", POSITION)] {
+    const UNREADABLE: &str = r#"{"instId":"BTC-USDT-SWAP","pos":"bad"}"#;
+    // A balance push says nothing about positions, so the read it overtook still proves the list.
+    for (channel, row, proven) in [("account", ACCOUNT, true), ("positions", POSITION, false)] {
         let (mut h, private) = streaming();
-        h.read(48);
-        push(&mut h, private, channel, row);
-        h.read_all(POSITION);
+        push(&mut h, private, "positions", UNREADABLE);
         assert!(!h.e.store().positions_complete(), "{channel}");
         h.advance(h.now + 500.0);
+        assert!(h.has(POSITIONS), "{channel}: the unproven list is read");
+        push(&mut h, private, channel, row);
         h.read_all(POSITION);
-        assert!(h.e.store().positions_complete(), "{channel}");
+        assert_eq!(h.e.store().positions_complete(), proven, "{channel}");
+        if !proven {
+            h.advance(h.now + 500.0);
+            h.read_all(POSITION);
+            assert!(h.e.store().positions_complete(), "{channel}");
+        }
     }
 }
 
@@ -396,6 +406,11 @@ fn an_owned_row_outside_the_catalogue_is_named_and_a_flat_one_is_not() {
             "{name}"
         );
         assert_eq!(h.open(), 0.0, "{name}: the store is unchanged");
+        assert_eq!(
+            h.e.store().positions_complete_except().join(","),
+            "DOGE-USDT-SWAP",
+            "{name}"
+        );
 
         let flat = unlisted.replace("\"pos\":\"5\"", "\"pos\":\"0\"");
         let mut h = started(options());
@@ -403,4 +418,68 @@ fn an_owned_row_outside_the_catalogue_is_named_and_a_flat_one_is_not() {
         h.read_all(&flat);
         assert!(h.succeeded(71), "{name}: {:?}", h.done);
     }
+}
+
+/// TEAL-1296: a position message the SDK cannot decode is an update it lost.
+#[test]
+fn an_undecodable_position_push_has_the_list_read_again() {
+    let (mut h, private) = streaming();
+    assert!(h.e.store().positions_complete());
+    let frame = format!(r#"{{"arg":{{"channel":"positions"}},"action":null,"data":[{POSITION}]}}"#);
+    ws(&mut h.e, private, &frame);
+    h.pump();
+    assert_eq!(h.open(), 0.0, "the row was lost");
+    assert!(!h.e.store().positions_complete());
+    h.advance(h.now + 500.0);
+    h.read_all(POSITION);
+    assert!(h.open() == 0.05 && h.e.store().positions_complete());
+}
+
+/// TEAL-1258: a position the list already misses is pushed all day; only its end needs a new list.
+#[test]
+fn a_push_of_a_position_the_list_misses_keeps_what_it_proves() {
+    const GONE: &str = r#"{"instId":"NOT-LISTED-SWAP","pos":"1"}"#;
+    let (mut h, private) = streaming();
+    push(&mut h, private, "positions", GONE);
+    h.advance(h.now + 500.0);
+    h.read_all(&format!("{POSITION},{GONE}"));
+    let missing = |h: &H| h.e.store().positions_complete_except().join(",");
+    assert_eq!(missing(&h), "NOT-LISTED-SWAP");
+    push(&mut h, private, "positions", &format!("{POSITION},{GONE}"));
+    assert_eq!(missing(&h), "NOT-LISTED-SWAP");
+    h.advance(h.now + 1_000.0);
+    assert!(!h.has(POSITIONS), "nothing to read again");
+    push(
+        &mut h,
+        private,
+        "positions",
+        &GONE.replace(r#""1""#, r#""0""#),
+    );
+    assert!(missing(&h).is_empty() && !h.e.store().positions_complete());
+    h.advance(h.now + 500.0);
+    h.read_all(POSITION);
+    assert!(h.e.store().positions_complete());
+}
+
+/// TEAL-1258: DOGE is listed between the page that misses it and the risk read that settles the list.
+#[test]
+fn a_market_listed_while_the_positions_read_is_out_is_read_again() {
+    let unlisted = POSITION.replace("BTC-USDT-SWAP", "DOGE-USDT-SWAP");
+    let mut h = started(Options::default());
+    h.read(72);
+    h.answer(POSITIONS, &envelope(&unlisted));
+    let mut markets = h.e.store().markets().to_vec();
+    let btc = markets.iter().find(|m| m.id == "BTC-USDT-SWAP").unwrap();
+    let mut doge = btc.clone();
+    (doge.symbol, doge.id) = ("DOGEUSDT".into(), "DOGE-USDT-SWAP".into());
+    let btc = btc.symbol.clone();
+    markets.push(doge);
+    h.e.store_mut().set_markets(markets);
+    h.answer(RISK_PATH, &envelope(RISK));
+    for symbol in ["DOGEUSDT", &btc] {
+        assert!(!h.e.store().positions_complete_for(symbol), "{symbol}");
+    }
+    h.advance(h.now + 500.0);
+    h.read_all(POSITION);
+    assert!(h.e.store().positions_complete());
 }
