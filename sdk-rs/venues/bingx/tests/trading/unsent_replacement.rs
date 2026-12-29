@@ -2,6 +2,7 @@
 use super::*;
 use safe_cex_engine::error::Protection;
 use safe_cex_engine::request_context::Error;
+use safe_cex_engine::write_plan::ElementResult;
 use safe_cex_engine::{Method, Outcome, VenueError};
 
 /// Where a write is stopped before it leaves.
@@ -113,6 +114,15 @@ fn a_replacement_that_never_left_puts_the_old_stop_back_once() {
             error.message
         );
         assert_eq!(error.protection, Some(Protection::Restored), "{at:?}");
+        let rows = error
+            .elements
+            .as_ref()
+            .expect("the cancel and the replacement");
+        assert_eq!(rows.len(), 2, "{at:?}: {rows:?}");
+        assert!(
+            matches!(rows[1].result, ElementResult::NotSent { .. }),
+            "{at:?}: the put-back is not the replacement: {rows:?}"
+        );
         assert_ne!(error.outcome, Some(Outcome::Unknown), "{at:?}");
     }
 }

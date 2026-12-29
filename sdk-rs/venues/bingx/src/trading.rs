@@ -2398,6 +2398,14 @@ impl Trading {
         if let Err(reason) = Self::settle_call(cx, run, &request) {
             let mut reason = reason.venue_error();
             // After the cancel that call was the replacement: the old order takes its place.
+            if run.job.restoring.is_none()
+                && run.owes_placement()
+                && let Some(step) = run.job.steps.front()
+            {
+                // Its own row, so the put-back is never reported as the replacement.
+                let write = run.writes.begin(step);
+                run.writes.record_failure(write, &step.call, reason.clone());
+            }
             if run.owes_placement() && run.put_back_unsent(cx.store, &Call::Place, &reason) {
                 match Self::settle_call(cx, run, &request) {
                     Ok(()) => return self.advance(cx, credentials, request.command),
