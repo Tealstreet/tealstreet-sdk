@@ -466,6 +466,16 @@ fn a_terminal_leg_read_ends_its_held_row_as_the_private_stream_would() {
     }
 }
 
+/// Nothing else may happen on a quiet account, so that answer itself asks for the list.
+#[test]
+fn a_leg_binance_no_longer_finds_is_followed_by_a_list_read() {
+    let mut h =
+        cancel_sl_only_entry_with_held_leg(r#"{"code":-2013,"msg":"Order does not exist."}"#);
+    assert!(!h.has_request("/fapi/v1/openAlgoOrders"));
+    h.advance(10_000.0);
+    assert!(h.has_request("/fapi/v1/openAlgoOrders"), "{:?}", h.paths());
+}
+
 #[test]
 fn a_settled_missing_leg_leaves_its_held_row_to_the_orders_snapshot() {
     let mut h =

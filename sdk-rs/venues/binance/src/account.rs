@@ -865,6 +865,8 @@ impl BinanceFutures {
         } else if account.orders_refresh_timer == Some(timer) {
             account.orders_refresh_timer = None;
             account.orders_refresh_by = None;
+            // A read already out may predate the event: this one follows it.
+            account.orders_owed |= account.orders.is_some();
             self.fetch_orders(cx);
         } else if account.repair_timer == Some(timer) {
             account.repair_timer = None;

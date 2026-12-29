@@ -176,7 +176,7 @@ same `CancelOrders`/`CancelOrdersWithSymbols` command:
    cancel. Its held row ends as a confirmed cancel would end it, only when bound to
    that leg's Binance ID: `FINISHED` as closed, the others as cancelled. A leg
    Binance no longer finds carries no ID, so its held row is left to the orders
-   snapshot. `TRIGGERING`, `TRIGGERED` or any other status may have a live child
+   snapshot, which that answer asks for. `TRIGGERING`, `TRIGGERED` or any other status may have a live child
    order, so it is named, never counted as resolved. A cascaded PM
    leg's cancel is proven like any PM algo cancel (see PM algo cancel read-back).
 
@@ -339,12 +339,14 @@ yet.
 The open orders are read at startup and again as soon as the account stream opens, the first
 time as after a reconnect: an order placed before the stream opens is pushed to no one. A
 startup list still in flight is followed by that second one. A normal start therefore makes
-two reads (`openOrders` and the open stop orders each time), as before; the second used to
-wait 10 s.
+two reads (`openOrders` and the open stop orders each time; Spot reads `openOrders` alone),
+as before; the second used to wait 10 s.
 
-Each order event also asks for a read 10 s after the last event of a burst. Steady events
-postpone it to at most 30 s after the first, so an active account makes at most two reads a
-minute because of them, never one per event.
+Each order event also asks for a read 10 s after the last event of a burst. Events less than
+10 s apart postpone it to at most 30 s after the first, so they cause at most two reads a
+minute. Events further apart than that each get their own read. One that falls due while
+another read is out goes out when that one ends. A cascade's leg that Binance no longer finds
+also asks for a read, so its row does not stay open on a quiet account.
 
 ## User data stream outages
 

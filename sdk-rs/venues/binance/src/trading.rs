@@ -3840,6 +3840,7 @@ impl BinanceFutures {
         let mut ended = None;
         let mut fill = None;
         let mut open_fill = None;
+        let mut leg_missing = false;
         // Held apart while its answer is decided, so the retained fill evidence can be read.
         let Some(mut job) = self.trading.jobs.remove(&request.command) else {
             return;
@@ -4077,6 +4078,7 @@ impl BinanceFutures {
             Call::CascadeLeg(index, kind) => {
                 let cascade = &job.cascade[index];
                 let expected = format!("{}{}", cascade.stem, bracket_link::leg_mark(kind));
+                leg_missing = matches!(body, Err((UNKNOWN_ORDER | NO_SUCH_ORDER, _)));
                 let live = match body {
                     // The entry names this leg, so absence on a recent entry may be a
                     // placement still in flight; on an older one it was never placed.
@@ -4202,6 +4204,10 @@ impl BinanceFutures {
         }
         if let Some((target, ack)) = open_fill {
             self.apply_read_fill(cx, &target, &ack);
+        }
+        // Its row can't be tied to that answer, and a quiet account sends no event: read the list.
+        if leg_missing {
+            self.schedule_orders_refresh(cx);
         }
         if done {
             self.advance(cx, request.command);
