@@ -59,7 +59,7 @@ impl Rig {
                 max,
                 one_symbol,
             },
-            |order| order.id.split_once('-').map(|(stem, _)| stem.to_owned()),
+            |id, _| id.split_once('-').map(|(stem, _)| stem.to_owned()),
         );
         let part = named(&first.expect("a split cancel"));
         Self {
@@ -489,7 +489,7 @@ fn cancel_anyway_stays_so_in_every_part() {
         ids: vec!["1".into(), "2".into()],
     };
     let mut splits = Splits::default();
-    let own = |order: &Order| Some(order.id.clone());
+    let own = |_: &str, row: Option<&Order>| row.map(|order| order.id.clone());
     let first = splits.begin(&command, &store, false, false, |_| CancelGroup::ALONE, own);
     let anyway = |part: Option<Command>, id: &str| matches!(part, Some(Command::CancelOrdersWithoutStop { ids, .. }) if ids == [id]);
     assert!(anyway(first, "1"));
@@ -511,7 +511,7 @@ fn a_client_id_two_orders_share_is_not_told_as_missing() {
         ids: vec!["mine".into(), "1".into()],
     };
     let mut splits = Splits::default();
-    let family = |order: &Order| Some(order.id.clone());
+    let family = |_: &str, row: Option<&Order>| row.map(|order| order.id.clone());
     let first = splits.begin(
         &command,
         &store,

@@ -5736,6 +5736,12 @@ pub trait Venue {
     fn cancel_family(&self, _order: &crate::model::Order) -> Option<String> {
         None
     }
+    /// The same for an order whose placement the venue accepted but whose row has not arrived,
+    /// when it can be cancelled by this ID. `None` for any other ID.
+    #[cfg(feature = "cancel-split")]
+    fn acknowledged_cancel_family(&self, _id: &str) -> Option<String> {
+        None
+    }
     /// `guard_order_mutations` for one command, for a venue that serializes only
     /// the mutations whose own steps (such as a cancel-then-replace) must not overlap.
     fn guards_order_mutation(&self, _store: &Store, _command: &Command) -> bool {
@@ -8323,9 +8329,11 @@ impl<V: Venue> Engine<V> {
                     let fenced = false;
                     let splits = &mut cx.io.core.cancel_splits;
                     let halts = V::unclear_cancel_stops_the_rest();
-                    let first = splits.begin(&command, cx.store, fenced, halts, group, |order| {
-                        venue.cancel_family(order)
-                    });
+                    let family = |id: &str, row: Option<&crate::model::Order>| match row {
+                        Some(order) => venue.cancel_family(order),
+                        None => venue.acknowledged_cancel_family(id),
+                    };
+                    let first = splits.begin(&command, cx.store, fenced, halts, group, family);
                     first.unwrap_or(command)
                 } else {
                     command

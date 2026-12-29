@@ -97,6 +97,8 @@ struct Target {
     /// The order it ends with: an entry and its own stop-loss and take-profit are one family.
     family: String,
     known: bool,
+    /// The venue accepted it and can cancel it, though its row had not arrived.
+    acknowledged: bool,
     /// Its ID is a client ID that more than one open order has.
     shared: bool,
     ending: Option<Ending>,
@@ -167,7 +169,7 @@ impl Splits {
         fenced: bool,
         halts_unclear: bool,
         group: impl Fn(&Order) -> CancelGroup,
-        family: impl Fn(&Order) -> Option<String>,
+        family: impl Fn(&str, Option<&Order>) -> Option<String>,
     ) -> Option<Command> {
         let id = command.completion_id()?;
         if self.active.iter().any(|split| split.command == id) {
@@ -193,12 +195,14 @@ impl Splits {
             .map(|(id, symbol)| {
                 let row = store.last_known_order(id);
                 let own = row.and_then(Order::attached_to).unwrap_or(id);
+                let family = family(id, row);
+                let acknowledged = row.is_none() && family.is_some();
                 Target {
                     id: id.to_owned(),
                     symbol: row.map_or(symbol, |row| &row.symbol).to_owned(),
-                    family: (row.and_then(&family))
-                        .unwrap_or_else(|| crate::order_locks::native(own).to_owned()),
-                    known: row.is_some(),
+                    family: family.unwrap_or_else(|| crate::order_locks::native(own).to_owned()),
+                    known: row.is_some() || acknowledged,
+                    acknowledged,
                     shared: shared(store, id),
                     ending: None,
                 }
@@ -215,7 +219,8 @@ impl Splits {
             let entry = family
                 .iter()
                 .find(|at| row(at).is_some_and(|order| !protective(order)));
-            let group = row(entry.unwrap_or(&family[0])).map_or(CancelGroup::ALONE, &group);
+            let listed = entry.or_else(|| family.iter().find(|at| row(at).is_some()));
+            let group = listed.and_then(row).map_or(CancelGroup::ALONE, &group);
             let symbol = |at: usize| &targets[at].symbol;
             match parts.iter_mut().find(|(own, part)| {
                 *own == group
@@ -450,7 +455,7 @@ impl Split {
         self.loaded = store.loaded().orders;
         for at in &self.running {
             let target = &mut self.targets[*at];
-            target.known = store.last_known_order(&target.id).is_some();
+            target.known = target.acknowledged || store.last_known_order(&target.id).is_some();
             target.shared = shared(store, &target.id);
         }
         let part = self.running.iter().map(|at| &self.targets[*at]);
