@@ -74,10 +74,14 @@ enum Why {
     Unconfirmed,
     /// Found gone: what its own status proves, in the words of `gone_order` (TEAL-1262).
     Gone(String),
+    /// Kept by its venue so its filled part keeps a stop (`CANCEL_HELD`), in the venue's words.
+    Held(String),
     /// Not in the open orders list, which is complete or still loading.
     Missing {
         loaded: bool,
     },
+    /// More than one open order has this client ID, so it says nothing about which is meant.
+    Shared(String),
 }
 
 #[derive(Clone)]
@@ -95,6 +99,8 @@ struct Target {
     known: bool,
     /// The venue accepted it and can cancel it, though its row had not arrived.
     acknowledged: bool,
+    /// Its ID is a client ID that more than one open order has.
+    shared: bool,
     ending: Option<Ending>,
 }
 
@@ -102,6 +108,8 @@ struct Split {
     command: CommandId,
     /// `own_orders` of a cancel that names each symbol.
     named: Option<bool>,
+    /// The trader's "cancel anyway".
+    without_stop: bool,
     targets: Vec<Target>,
     queue: VecDeque<Vec<usize>>,
     /// The part the venue has now; empty between two parts.
@@ -168,7 +176,7 @@ impl Splits {
             return None;
         }
         let (named, asked): (_, Vec<(&str, &str)>) = match command {
-            Command::CancelOrders { ids, .. } => {
+            Command::CancelOrders { ids, .. } | Command::CancelOrdersWithoutStop { ids, .. } => {
                 (None, ids.iter().map(|id| (id.as_str(), "")).collect())
             }
             Command::CancelOrdersWithSymbols {
@@ -195,6 +203,7 @@ impl Splits {
                     family: family.unwrap_or_else(|| crate::order_locks::native(own).to_owned()),
                     known: row.is_some() || acknowledged,
                     acknowledged,
+                    shared: shared(store, id),
                     ending: None,
                 }
             })
@@ -240,6 +249,7 @@ impl Splits {
         self.active.push(Split {
             command: id,
             named,
+            without_stop: matches!(command, Command::CancelOrdersWithoutStop { .. }),
             targets,
             queue,
             running: Vec::new(),
@@ -331,6 +341,11 @@ impl Splits {
     }
 }
 
+fn shared(store: &Store, id: &str) -> bool {
+    let own = |order: &&Order| order.client_order_id.as_deref() == Some(id);
+    store.orders().iter().filter(own).nth(1).is_some()
+}
+
 /// A part names its entries before the stops and take-profits.
 fn entries_first(targets: &[Target], mut part: Vec<usize>, store: &Store) -> Vec<usize> {
     let row = |at: &usize| store.last_known_order(&targets[*at].id);
@@ -382,7 +397,18 @@ pub fn stops_the_rest(error: &VenueError) -> bool {
 
 /// The exchange said the order is gone, which is an answer.
 fn found_gone(error: &VenueError) -> bool {
-    error.presents && error.message.contains(crate::error::GONE_ORDER_TEXT)
+    use crate::error::{FILL_UNCONFIRMED, GONE_ORDER_TEXT};
+    let said = |text| error.message.contains(text);
+    error.presents && (said(GONE_ORDER_TEXT) || said(FILL_UNCONFIRMED))
+}
+
+/// The venue read that the order had filled before its cancel, and says so.
+fn filled_first(error: &VenueError) -> bool {
+    error.presents && error.cause_code == Some(crate::error::ErrorCause::OrderGone)
+}
+
+fn held(error: &VenueError) -> bool {
+    error.presents && error.message.ends_with(crate::error::CANCEL_HELD)
 }
 
 /// A cancelled row says it is another order's than the one `id` has at its index.
@@ -430,13 +456,18 @@ impl Split {
         for at in &self.running {
             let target = &mut self.targets[*at];
             target.known = target.acknowledged || store.last_known_order(&target.id).is_some();
+            target.shared = shared(store, &target.id);
         }
         let part = self.running.iter().map(|at| &self.targets[*at]);
         Some(match self.named {
-            None => Command::CancelOrders {
-                command: self.command,
-                ids: part.map(|target| target.id.clone()).collect(),
-            },
+            None => {
+                let ids = part.map(|target| target.id.clone()).collect();
+                let command = self.command;
+                match self.without_stop {
+                    true => Command::CancelOrdersWithoutStop { command, ids },
+                    false => Command::CancelOrders { command, ids },
+                }
+            }
             Some(own_orders) => Command::CancelOrdersWithSymbols {
                 command: self.command,
                 orders: part
@@ -585,6 +616,12 @@ impl Split {
                 ElementResult::Unknown { error: own } if found_gone(&own) => {
                     Ending::Failed(Why::Gone(own.message.clone()), own)
                 }
+                ElementResult::NotSent { error: Some(own) } if held(&own) => {
+                    Ending::Failed(Why::Held(own.message.clone()), own)
+                }
+                ElementResult::NotSent { error: Some(own) } if filled_first(&own) => {
+                    Ending::Failed(Why::Gone(own.message.clone()), own)
+                }
                 ElementResult::NotSent { error: Some(own) }
                 | ElementResult::Unknown { error: own } => self.failed(*at, *own),
                 ElementResult::NotSent { error: None } => {
@@ -702,8 +739,11 @@ impl Split {
         error.elements = None;
         let why = match error.outcome {
             Some(Outcome::NotSent) if !self.targets[at].known && !stops_the_rest(&error) => {
-                Why::Missing {
-                    loaded: self.loaded,
+                match self.targets[at].shared {
+                    true => Why::Shared(self.targets[at].id.clone()),
+                    false => Why::Missing {
+                        loaded: self.loaded,
+                    },
                 }
             }
             Some(Outcome::NotSent) => Why::NotSent(error.message.clone()),
@@ -871,9 +911,12 @@ fn said(why: &Why, rows: &[&Target]) -> String {
             &format!("The cancel of {theirs} was not sent, so {they} may still be open"),
             reason,
         ),
-        Why::Gone(text) => text.clone(),
+        Why::Gone(text) | Why::Held(text) => text.clone(),
         Why::Unconfirmed => format!(
             "We couldn’t confirm the cancel of {theirs}, so {they} may still be open. Check your open orders and fills before trying again."
+        ),
+        Why::Shared(id) => format!(
+            "More than one open order has the client ID {id}, so nothing was sent for it. Use the order in Open Orders."
         ),
         Why::Missing { loaded } => {
             let mut ids: Vec<&str> = rows.iter().take(LISTED).map(|row| &*row.id).collect();
