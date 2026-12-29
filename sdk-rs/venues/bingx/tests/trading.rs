@@ -4530,6 +4530,39 @@ fn a_stop_changed_locally_before_the_cancel_reply_is_never_replaced() {
 }
 
 #[test]
+fn only_a_whole_open_orders_list_shows_an_order_is_not_open() {
+    assert_eq!(trading::OPEN_ORDERS, "/openApi/swap/v2/trade/openOrders");
+    let list = |rows: &str| format!(r#"{{"code":0,"data":{{"orders":[{rows}]}}}}"#);
+    for (status, body, gone) in [
+        (200, list(""), true),
+        (200, r#"{"code":0,"data":[]}"#.to_owned(), true),
+        (200, list(r#"{"orderId":8}"#), true),
+        (200, list(r#"{"orderId":8},{"orderId":7}"#), false),
+        (200, list(r#"{"orderId":8},{"symbol":"BTC-USDT"}"#), false),
+        (200, r#"{"code":0}"#.to_owned(), false),
+        (
+            200,
+            r#"{"code":109425,"msg":"symbol not exist","data":[]}"#.to_owned(),
+            false,
+        ),
+        (500, list(""), false),
+    ] {
+        assert_eq!(trading::not_open(status, &body, "7"), gone, "{body}");
+    }
+    for (code, none) in [
+        (80016, true),
+        (109421, true),
+        (109425, true),
+        (0, false),
+        (100500, false),
+    ] {
+        let body = format!(r#"{{"code":{code},"msg":"x"}}"#);
+        assert_eq!(trading::no_record(200, &body), none, "{code}");
+        assert!(!trading::no_record(500, &body), "{code}");
+    }
+}
+
+#[test]
 fn a_gone_order_ends_only_as_its_own_row_says() {
     use safe_cex_engine::gone_order::OrderEnd;
     let row = |id: &str, status: &str| {

@@ -17,7 +17,7 @@ const LINK_PREFIX: &str = "tslk";
 /// `tslk` and 32 lowercase hex digits.
 const STEM_LEN: usize = 36;
 /// Current All Open Orders, conditional orders included.
-const OPEN_ORDERS: &str = "/openApi/swap/v2/trade/openOrders";
+pub(crate) const OPEN_ORDERS: &str = "/openApi/swap/v2/trade/openOrders";
 /// Terminal text is budgeted (about 4 KB); past this the entries are listed instead.
 const NOTE_BUDGET: usize = 3_500;
 
@@ -2074,6 +2074,19 @@ pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
         _ => row.cancelled().then_some(OrderEnd::Cancelled),
     }
 }
+/// Whether this open-orders reply, read whole, does not list the order.
+pub(crate) fn not_open(status: u16, body: &str, id: &str) -> bool {
+    reply(status, body)
+        .and_then(|reply| match reply.code {
+            0 => open_rows(reply.data),
+            code => Err(format!("BingX {code}")),
+        })
+        .is_ok_and(|rows| rows.iter().all(|row| row.id() != id))
+}
+/// Whether BingX has no record of the one order asked for.
+pub(crate) fn no_record(status: u16, body: &str) -> bool {
+    reply(status, body).is_ok_and(|reply| absent(&reply) || reply.code == context::SYMBOL_NOT_EXIST)
+}
 fn read_step(link: Link, params: Params) -> Step {
     Step {
         receipts: Vec::new(),
@@ -2505,6 +2518,7 @@ impl Cascade {
                                 symbol: entry.symbol.clone(),
                                 // Just read open, so "order not exist" proves nothing.
                                 absent_ok: false,
+                                stop: false,
                                 link: Some(link),
                             },
                             role: None,

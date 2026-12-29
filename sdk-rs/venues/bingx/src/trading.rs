@@ -28,7 +28,7 @@ mod write_plan;
 /// incorrect key, IP not whitelisted. Reads and writes share this one list.
 pub(crate) const KEY_REFUSALS: [i64; 4] = [100001, 100004, 100413, 100419];
 use crate::sign::{Credentials, Params};
-pub(crate) use cascade::order_end;
+pub(crate) use cascade::{OPEN_ORDERS, no_record, not_open, order_end};
 use context::{Entry, SERIAL, TABLE};
 use safe_cex_engine::cancel_split::{CancelGroup, HELD_LEG, stops_the_rest};
 use safe_cex_engine::classify::{Intent, Native, NativeCode, Verdict, WriteFact};
@@ -125,6 +125,8 @@ enum Call {
         ids: Vec<String>,
         symbol: String,
         absent_ok: bool,
+        /// A stop or take profit.
+        stop: bool,
         /// Its part in an entry-cancel TP/SL cascade (TEAL-179).
         link: Option<cascade::Link>,
     },
@@ -1540,6 +1542,43 @@ impl Trading {
         }
     }
 
+    /// BingX refused the cancel of a stop on its own with [`context::SYMBOL_NOT_EXIST`]. The
+    /// engine then holds it for a read, and this error is what it reports if none proves the
+    /// stop gone.
+    fn doubted_stop(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        status: u16,
+        envelope: Option<&Envelope<'_>>,
+    ) -> Option<VenueError> {
+        let Call::Cancel {
+            ids,
+            absent_ok: true,
+            stop: true,
+            link: None,
+            ..
+        } = &request.call
+        else {
+            return None;
+        };
+        let ([id], Some(envelope)) = (ids.as_slice(), envelope) else {
+            return None;
+        };
+        if envelope.code != context::SYMBOL_NOT_EXIST || !(200..300).contains(&status) {
+            return None;
+        }
+        let native = Native {
+            code: NativeCode::Int(envelope.code),
+            message: &envelope.msg,
+        };
+        let said = format!("BingX {}: {}", envelope.code, envelope.msg);
+        let fact = cx.classify_write(&request.context, &TABLE, Some(&native), said);
+        let error = present_unknown(fact.ok()?.error().clone(), None);
+        cx.cancel_doubted(request.command, id, error.clone())
+            .then_some(error)
+    }
+
     pub fn on_response(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1620,17 +1659,19 @@ impl Trading {
         if missing_order {
             let _ = cx.present_plan_failure(&request.plan, MISSING_ORDER_WORDS);
         }
-        let absent = envelope
-            .as_ref()
-            .is_ok_and(|e| e.code == 80016 || missing_order)
-            && !guarded
-            && matches!(
-                call,
-                Call::Cancel {
-                    absent_ok: true,
-                    ..
-                }
-            );
+        let doubt = self.doubted_stop(cx, &request, response.status, envelope.as_ref().ok());
+        let absent = doubt.is_some()
+            || envelope
+                .as_ref()
+                .is_ok_and(|e| e.code == 80016 || missing_order)
+                && !guarded
+                && matches!(
+                    call,
+                    Call::Cancel {
+                        absent_ok: true,
+                        ..
+                    }
+                );
         // Only an unguarded limit move still uses cancelReplace.
         let canceled = !guarded
             && matches!(call, Call::Replace { .. })
@@ -1786,7 +1827,7 @@ impl Trading {
                 &context::DUPLICATE_TABLE
             } else if timestamp {
                 &context::TIMESTAMP_TABLE
-            } else if missing_order {
+            } else if missing_order || doubt.is_some() {
                 &context::MISSING_ORDER_TABLE
             } else {
                 &TABLE
@@ -1962,7 +2003,7 @@ impl Trading {
         if absent {
             // Seen only when the command fails over another order: a success waits for
             // each gone order's own status (TEAL-1262).
-            let gone = closed_unconfirmed("", GONE_ORDER_TEXT, false);
+            let gone = doubt.unwrap_or_else(|| closed_unconfirmed("", GONE_ORDER_TEXT, false));
             run.writes.settle(&request, &Err(gone), canceled);
         } else {
             run.writes.settle(&request, &result, canceled);
@@ -2567,6 +2608,10 @@ impl Trading {
                     ids: vec![id.clone()],
                     symbol: o.symbol.clone(),
                     absent_ok: true,
+                    stop: matches!(
+                        o.kind,
+                        OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
+                    ),
                     link: None,
                 },
                 role: None,
@@ -2612,6 +2657,7 @@ impl Trading {
                 ids,
                 symbol: symbol.into(),
                 absent_ok: false,
+                stop: false,
                 link: None,
             },
         ))

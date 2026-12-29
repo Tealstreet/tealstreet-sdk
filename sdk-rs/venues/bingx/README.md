@@ -546,6 +546,14 @@ is handled as `80016`: the order is not open, and its own status
 (`GET /openApi/swap/v2/trade/order`) decides how the command ends (TEAL-1262, "A cancel that finds its order already gone" in `sdk-rs/README.md`). A linked entry's
 read-back above serves as that read. Its symbols remain fenced until a fresh primary-key
 order snapshot reconciles them.
+
+BingX also answers `109425` "symbol not exist" to the cancel of a stop or take profit left over from a
+just-closed position, on a live market (TEALSTREET-NEXT-FK9). That proves nothing by itself. For such an
+order cancelled on its own, the engine holds the command (`Cx::cancel_doubted`) while `src/gone_order.rs`
+reads the market's open orders. Only when that whole list does not show the order is its own row read,
+which tells a cancelled stop from a filled one; no record of it counts as cancelled. A list that shows
+it, a failed or unreadable read, or no answer within 5 s keeps today's "couldn't confirm" with `109425`.
+Entries, linked entry/stop cancels, edits and symbol cancels keep `109425` as Unknown at once.
 Edits and protective cancels require their existing cancellation proof; a missing
 order reply never authorizes a replacement. Generic `109400`
 parameter and timestamp refusals keep their existing classifications.

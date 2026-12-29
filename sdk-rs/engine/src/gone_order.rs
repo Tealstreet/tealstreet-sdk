@@ -50,6 +50,9 @@ pub struct GoneRead {
     pub symbol: String,
     /// The order's row when the cancel found it gone, else as it was when the cancel was sent.
     pub order: Option<Box<Order>>,
+    /// The venue's answer did not say the order is gone ([`Cx::cancel_doubted`]): only a read
+    /// that does not show it open may answer an end.
+    pub doubted: bool,
 }
 
 /// An order a cancel names. A fill can take its row before the cancel is answered, so what
@@ -87,6 +90,8 @@ struct Row {
     symbol: String,
     order: Option<Box<Order>>,
     end: Option<OrderEnd>,
+    /// What to report while nothing proves an end the venue's answer did not claim.
+    doubt: Option<Box<VenueError>>,
     not_before: f64,
 }
 
@@ -188,6 +193,7 @@ impl GoneOrders {
                     id: row.id.clone(),
                     symbol: row.symbol.clone(),
                     order: row.order.clone(),
+                    doubted: row.doubt.is_some(),
                 });
             }
         }
@@ -228,7 +234,10 @@ fn verdict(hold: Hold, targets: Option<Vec<Named>>) -> Result<String, VenueError
             Some(OrderEnd::Cancelled) => continue,
             Some(OrderEnd::Filled(amount)) => already_filled(&row.symbol, amount),
             Some(OrderEnd::Triggered) => closed_unconfirmed(&row.symbol, GONE_ORDER_TEXT, true),
-            None => closed_unconfirmed(&row.symbol, GONE_ORDER_TEXT, false),
+            None => match &row.doubt {
+                Some(doubt) => (**doubt).clone(),
+                None => closed_unconfirmed(&row.symbol, GONE_ORDER_TEXT, false),
+            },
         };
         failures.push((row.id.clone(), error));
     }
@@ -297,12 +306,23 @@ impl<P> Cx<'_, P> {
     /// settles its own.
     #[inline]
     pub fn cancel_found_gone(&mut self, command: CommandId, id: &str, end: Option<OrderEnd>) {
-        let order = self
-            .store
-            .order(id)
-            .or_else(|| self.store.lost_order(id))
-            .cloned();
-        self.core().cancel_found_gone(command, id, end, order)
+        let order = self.kept_order(id);
+        self.core().cancel_found_gone(command, id, end, None, order);
+    }
+
+    /// The venue refused this plain cancel in words that may mean `id` is gone. Only a read
+    /// can make its success true, and `error` is reported when none does. False, and nothing
+    /// is held, unless the command is a plain cancel.
+    #[inline]
+    pub fn cancel_doubted(&mut self, command: CommandId, id: &str, error: VenueError) -> bool {
+        let order = self.kept_order(id);
+        self.core()
+            .cancel_found_gone(command, id, None, Some(Box::new(error)), order)
+    }
+
+    fn kept_order(&self, id: &str) -> Option<Order> {
+        let order = self.store.order(id).or_else(|| self.store.lost_order(id));
+        order.cloned()
     }
 
     /// The orders a cancel-all sent cancels for, so a gone one is told apart from the rest.
@@ -359,11 +379,12 @@ impl CoreCx<'_> {
         command: CommandId,
         id: &str,
         end: Option<OrderEnd>,
+        doubt: Option<Box<VenueError>>,
         order: Option<Order>,
-    ) {
+    ) -> bool {
         let gone = self.gone_orders();
         let Some(cancel) = gone.targets.iter().find(|held| held.command == command) else {
-            return;
+            return false;
         };
         let named = cancel.ids.iter().flatten().find(|named| named.id == id);
         let row = Row {
@@ -375,6 +396,7 @@ impl CoreCx<'_> {
             },
             order: (order.map(Box::new)).or_else(|| named.and_then(|named| named.order.clone())),
             end,
+            doubt,
             not_before: 0.,
         };
         match gone.holds.iter_mut().find(|hold| hold.command == command) {
@@ -389,6 +411,7 @@ impl CoreCx<'_> {
                 rows: vec![row],
             }),
         }
+        true
     }
 
     #[inline(never)]
