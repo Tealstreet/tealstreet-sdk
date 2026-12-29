@@ -108,6 +108,10 @@ pub(super) struct Cover {
     kept: Vec<Kept>,
     /// What a lost answer leaves open besides the named orders.
     unproven: Option<String>,
+    /// Entries a separate stop was made for, and why the command ended before their cancel.
+    /// Another try could place a second stop, so the engine gets a reason and makes none.
+    stops_made: HashSet<String>,
+    ended_by: String,
     /// Orders this command did cancel, named beside a held one.
     cancelled: Vec<String>,
     wait: Option<Wait>,
@@ -148,6 +152,35 @@ fn stored_position(store: &safe_cex_engine::Store, entry: &Order) -> f64 {
 }
 
 impl Cover {
+    fn new(
+        entries: Vec<Order>,
+        named: HashSet<String>,
+        targets: Vec<(String, Option<String>)>,
+        dexes: VecDeque<String>,
+    ) -> Self {
+        Self {
+            stage: Stage::Judging,
+            entries,
+            named,
+            targets,
+            dexes,
+            judged: Vec::new(),
+            plain: Vec::new(),
+            filled: VecDeque::new(),
+            now: None,
+            ended: None,
+            gone: false,
+            ended_first: Vec::new(),
+            told_all: false,
+            kept: Vec::new(),
+            unproven: None,
+            stops_made: HashSet::new(),
+            ended_by: String::new(),
+            cancelled: Vec::new(),
+            wait: None,
+            reading: None,
+        }
+    }
     pub(super) fn waiting(&self) -> bool {
         self.wait.is_some()
     }
@@ -223,6 +256,10 @@ impl Cover {
             error.presents = true;
             Box::new(error)
         });
+        let error = error.or_else(|| {
+            let ended = VenueError::new(self.ended_by.clone()).outcome(Outcome::NotSent);
+            (self.stops_made.contains(id)).then(|| Box::new(ended))
+        });
         ElementResult::NotSent { error }
     }
     /// What an unanswered write about the separate stop leaves open.
@@ -256,7 +293,7 @@ impl Cover {
     pub(super) fn ended_first(&mut self, error: VenueError) {
         self.ended_first.push(error);
     }
-    pub(super) fn has_told(&self) -> bool {
+    fn has_told(&self) -> bool {
         !self.kept.is_empty() || !self.ended_first.is_empty()
     }
     /// What went and what stayed. Held orders come last, so the text ends with their reason.
@@ -355,28 +392,8 @@ impl Hyperliquid {
                 dexes.push_back(dex);
             }
         }
-        let cover = (!entries.is_empty()).then(|| {
-            Box::new(Cover {
-                stage: Stage::Judging,
-                entries,
-                named,
-                targets,
-                dexes,
-                judged: Vec::new(),
-                plain: Vec::new(),
-                filled: VecDeque::new(),
-                now: None,
-                ended: None,
-                gone: false,
-                ended_first: Vec::new(),
-                told_all: false,
-                kept: Vec::new(),
-                unproven: None,
-                cancelled: Vec::new(),
-                wait: None,
-                reading: None,
-            })
-        });
+        let cover =
+            (!entries.is_empty()).then(|| Box::new(Cover::new(entries, named, targets, dexes)));
         (steps, cover)
     }
 
@@ -455,6 +472,7 @@ impl Hyperliquid {
                             filled.size,
                             cloid,
                         )));
+                        cover.stops_made.insert(filled.entry.id.clone());
                         cover.now = Some(filled);
                         cover.stage = Stage::Placing;
                         false
@@ -1037,6 +1055,7 @@ impl Hyperliquid {
             return Some(error);
         }
         let words = error.message.clone();
+        cover.ended_by.clone_from(&words);
         let definite = error.kind != Some(ErrorKind::RateLimited)
             && match error.outcome {
                 Some(Outcome::NotSent) => error.kind != Some(ErrorKind::Timeout),
@@ -1244,5 +1263,29 @@ fn separate_stop(filled: &Filled, amount: f64, cloid: String) -> PlaceOrderOpts 
         // It never grows with the position.
         attached_stop_scope: Some(AttachedStopScope::Order),
         replaces_order_id: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No cancel of it was even begun, and its separate stop may rest: without a reason of its
+    /// own the engine would try the entry again and could place a second stop.
+    #[test]
+    fn an_entry_with_a_separate_stop_never_asks_for_another_try() {
+        let targets = ["9", "20"].map(|id| (id.to_owned(), None));
+        let (named, dexes) = (HashSet::new(), VecDeque::new());
+        let mut cover = Cover::new(Vec::new(), named, targets.into(), dexes);
+        cover.stops_made.insert("9".into());
+        cover.ended_by = "why".into();
+        let rows = cover.outcomes(&write_plan::Journal::default());
+        let reasons: Vec<_> = (rows.iter())
+            .map(|row| match &row.result {
+                ElementResult::NotSent { error } => error.as_ref().map(|own| &*own.message),
+                _ => panic!("nothing was sent"),
+            })
+            .collect();
+        assert_eq!(reasons, [Some("why"), None]);
     }
 }

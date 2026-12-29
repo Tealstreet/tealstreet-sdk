@@ -80,6 +80,8 @@ enum Why {
     Missing {
         loaded: bool,
     },
+    /// More than one open order has this client ID, so it says nothing about which is meant.
+    Shared(String),
 }
 
 #[derive(Clone)]
@@ -95,6 +97,8 @@ struct Target {
     /// The order it ends with: an entry and its own stop-loss and take-profit are one family.
     family: String,
     known: bool,
+    /// Its ID is a client ID that more than one open order has.
+    shared: bool,
     ending: Option<Ending>,
 }
 
@@ -195,6 +199,7 @@ impl Splits {
                     family: (row.and_then(&family))
                         .unwrap_or_else(|| crate::order_locks::native(own).to_owned()),
                     known: row.is_some(),
+                    shared: shared(store, id),
                     ending: None,
                 }
             })
@@ -331,6 +336,11 @@ impl Splits {
     }
 }
 
+fn shared(store: &Store, id: &str) -> bool {
+    let own = |order: &&Order| order.client_order_id.as_deref() == Some(id);
+    store.orders().iter().filter(own).nth(1).is_some()
+}
+
 /// A part names its entries before the stops and take-profits.
 fn entries_first(targets: &[Target], mut part: Vec<usize>, store: &Store) -> Vec<usize> {
     let row = |at: &usize| store.last_known_order(&targets[*at].id);
@@ -441,6 +451,7 @@ impl Split {
         for at in &self.running {
             let target = &mut self.targets[*at];
             target.known = store.last_known_order(&target.id).is_some();
+            target.shared = shared(store, &target.id);
         }
         let part = self.running.iter().map(|at| &self.targets[*at]);
         Some(match self.named {
@@ -723,8 +734,11 @@ impl Split {
         error.elements = None;
         let why = match error.outcome {
             Some(Outcome::NotSent) if !self.targets[at].known && !stops_the_rest(&error) => {
-                Why::Missing {
-                    loaded: self.loaded,
+                match self.targets[at].shared {
+                    true => Why::Shared(self.targets[at].id.clone()),
+                    false => Why::Missing {
+                        loaded: self.loaded,
+                    },
                 }
             }
             Some(Outcome::NotSent) => Why::NotSent(error.message.clone()),
@@ -895,6 +909,9 @@ fn said(why: &Why, rows: &[&Target]) -> String {
         Why::Gone(text) | Why::Held(text) => text.clone(),
         Why::Unconfirmed => format!(
             "We couldn’t confirm the cancel of {theirs}, so {they} may still be open. Check your open orders and fills before trying again."
+        ),
+        Why::Shared(id) => format!(
+            "More than one open order has the client ID {id}, so nothing was sent for it. Use the order in Open Orders."
         ),
         Why::Missing { loaded } => {
             let mut ids: Vec<&str> = rows.iter().take(LISTED).map(|row| &*row.id).collect();

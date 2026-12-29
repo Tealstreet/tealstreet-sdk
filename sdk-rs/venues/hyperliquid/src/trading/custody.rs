@@ -672,10 +672,8 @@ impl Hyperliquid {
     ) {
         let result = result.map_err(|error| {
             let mut error = job.journal.failure(job.amend_error(error));
-            // Refused before anything went out, the command ends as a whole.
-            let own = (job.cover.as_deref())
-                .filter(|cover| error.outcome != Some(Outcome::NotSent) || cover.has_told());
-            if let Some(cover) = own {
+            // The journal's rows are in write order, so they never stand for the named orders.
+            if let Some(cover) = job.cover.as_deref() {
                 error.elements = Some(Box::new(ElementOutcomes(cover.outcomes(&job.journal))));
             }
             // The background referral write (`result`) reports no Unknown outcome.

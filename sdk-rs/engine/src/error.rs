@@ -21,7 +21,8 @@ pub const REDUCE_ONLY_REFUSED: &str = "the reduce-only order would not reduce a 
 pub const POST_ONLY_REFUSED: &str = "the post-only order would have taken liquidity";
 
 /// Ends the refusal of a cancel that would leave the filled part of an order without its stop
-/// (TEAL-1267). Consumers test `message.ends_with` it to offer the cancel without a stop.
+/// (TEAL-1267). Consumers test that the message contains it, as other orders' results may follow,
+/// to offer the cancel without a stop.
 pub const CANCEL_HELD: &str = "cancelling now would leave the filled part without a stop";
 
 /// What an order with no confirmed outcome tells the user, bracket-cancel notes included. NX

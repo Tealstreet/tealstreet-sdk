@@ -1654,6 +1654,8 @@ fn same_signer_engines_and_vaults_share_one_action_nonce_sequence() {
     assert!(second > first);
 }
 
+// The mixed batch moved to `cancel_several.rs`, `a_missing_order_in_any_place_blocks_no_other`:
+// a missing order no longer keeps the others from being cancelled (TEAL-1306, c9a416a864).
 #[test]
 fn cancellation_missing_from_store_errors_before_any_write() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
