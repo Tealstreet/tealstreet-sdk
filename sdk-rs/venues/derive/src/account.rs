@@ -36,6 +36,11 @@ const ORDERS_READ: OrderReadScope<'static> = OrderReadScope::Account {
     account: &["orders"],
 };
 
+/// Derive gives every wallet one subaccount in this risk universe. It only holds deposits that
+/// could not be applied and cannot trade.
+/// https://docs.derive.xyz/trading/managers-and-risk-universes#the-fallback-universe
+const FALLBACK_UNIVERSE: u64 = 0;
+
 /// The snapshot's first list, waiting for the book orders.
 pub struct TriggerRows {
     rows: Vec<Order>,
@@ -71,6 +76,11 @@ pub enum Request {
     Subaccounts {
         read: AdmittedRead,
     },
+    /// Read only when the wallet lists several subaccounts, to leave out its fallback one.
+    Portfolios {
+        read: AdmittedRead,
+        ids: Vec<u64>,
+    },
     /// The snapshot's first read: untriggered trigger orders, which `open_orders` leaves out.
     Triggers {
         read: AdmittedRead,
@@ -90,13 +100,14 @@ impl Request {
     /// Native startup membership, sampled when the read was issued.
     pub(crate) fn startup(&self) -> bool {
         match self {
-            Self::Subaccounts { .. } => true,
+            Self::Subaccounts { .. } | Self::Portfolios { .. } => true,
             Self::Snapshot { startup, .. } | Self::Triggers { startup, .. } => *startup,
         }
     }
     fn read(&self) -> &AdmittedRead {
         match self {
             Self::Subaccounts { read }
+            | Self::Portfolios { read, .. }
             | Self::Snapshot { read, .. }
             | Self::Triggers { read, .. } => read,
         }
@@ -116,6 +127,14 @@ pub(crate) struct RpcError {
 #[derive(Deserialize)]
 struct Subaccounts {
     subaccount_ids: Vec<u64>,
+}
+#[derive(Deserialize)]
+struct Portfolio {
+    subaccount_id: u64,
+    risk_universe_id: u64,
+    /// A placeholder row, whose universe is not the subaccount's.
+    #[serde(default)]
+    failed_to_fetch: bool,
 }
 #[derive(Deserialize)]
 struct TriggerOrders {
@@ -253,16 +272,25 @@ fn private_policy() -> FeedPolicy {
 }
 
 pub(crate) fn rpc_error(error: &RpcError, what: &str) -> VenueError {
-    // 14xxx are authentication and session-key scope refusals.
-    let kind = if (14_000..15_000).contains(&error.code) {
-        ErrorKind::AuthInvalid
-    } else {
-        ErrorKind::VenueUnavailable
+    let kind = match error.code {
+        // Authentication and session-key scope refusals.
+        14_000..15_000 => ErrorKind::AuthInvalid,
+        // A restricted region, or a disabled or blocked account: nothing about the key is wrong.
+        16_000..17_000 => ErrorKind::Rejected,
+        _ => ErrorKind::VenueUnavailable,
     };
     VenueError::new(format!("Derive {what} refused: {}", error.message))
         .kind(kind)
         .venue_code(error.code.to_string())
         .venue_message(error.message.clone())
+}
+
+/// The key or the account itself was refused, so reading again cannot succeed.
+fn refuses_account(error: &VenueError) -> bool {
+    matches!(
+        error.kind,
+        Some(ErrorKind::AuthInvalid | ErrorKind::Rejected)
+    )
 }
 
 /// The wait a rate-limited read asks for: Derive's error codes -32000 to -32099 with
@@ -330,7 +358,7 @@ impl Derive {
                 if matches!(kind, Kind::Snapshot { .. } | Kind::Triggers) {
                     self.snapshot_ended(cx);
                 }
-                self.account_read_failed(cx, "Derive private read unavailable", None);
+                self.account_read_failed(cx, VenueError::new("Derive private read unavailable"));
                 return;
             }
         };
@@ -358,6 +386,7 @@ impl Derive {
             |read| {
                 Pending::Account(match kind {
                     Kind::Subaccounts => Request::Subaccounts { read },
+                    Kind::Portfolios { ids } => Request::Portfolios { read, ids },
                     Kind::Triggers => Request::Triggers {
                         read,
                         orders_revision: current_revision,
@@ -400,16 +429,30 @@ impl Derive {
         }
         match self.options.subaccount_id {
             Some(id) => self.account_subaccount(cx, id),
-            None => {
-                #[derive(Serialize)]
-                struct Body<'a> {
-                    wallet: &'a str,
-                }
-                let wallet = self.wallet();
-                let body = serde_json::to_string(&Body { wallet: &wallet }).expect("wallet body");
-                self.private_read(cx, "get_subaccounts", body, Kind::Subaccounts);
-            }
+            None => self.wallet_read(cx, "get_subaccounts", Kind::Subaccounts),
         }
+    }
+
+    fn wallet_read(&mut self, cx: &mut Cx<'_, Pending>, method: &str, kind: Kind) {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            wallet: &'a str,
+        }
+        let wallet = self.wallet();
+        let body = serde_json::to_string(&Body { wallet: &wallet }).expect("wallet body");
+        self.private_read(cx, method, body, kind);
+    }
+
+    /// Several subaccounts could trade, so the user names one.
+    fn ambiguous_subaccount(&self, cx: &mut Cx<'_, Pending>, ids: &[u64]) {
+        let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
+        cx.startup_failed(
+            VenueError::new(format!(
+                "Derive wallet has several subaccounts ({}); enter one in the account's Subaccount field",
+                ids.join(", ")
+            ))
+            .kind(ErrorKind::InvalidInput),
+        );
     }
 
     fn account_subaccount(&mut self, cx: &mut Cx<'_, Pending>, id: u64) {
@@ -841,7 +884,9 @@ impl Derive {
         if cx.validate_http_context(job.read().context()).is_err() {
             match job {
                 Request::Snapshot { .. } | Request::Triggers { .. } => self.snapshot_ended(cx),
-                Request::Subaccounts { .. } => self.retry_selection(cx),
+                Request::Subaccounts { .. } | Request::Portfolios { .. } => {
+                    self.retry_selection(cx)
+                }
             }
             return;
         }
@@ -856,11 +901,7 @@ impl Derive {
                     Ok(Envelope {
                         error: Some(error), ..
                     }) => {
-                        return self.account_read_failed(
-                            cx,
-                            "Derive subaccount read refused",
-                            Some(rpc_error(&error, "subaccount read")),
-                        );
+                        return self.account_read_failed(cx, rpc_error(&error, "subaccount read"));
                     }
                     Ok(Envelope {
                         result: Some(result),
@@ -869,8 +910,10 @@ impl Derive {
                     _ => {
                         return self.account_read_failed(
                             cx,
-                            &format!("Derive subaccount read failed (HTTP {})", response.status),
-                            None,
+                            VenueError::new(format!(
+                                "Derive subaccount read failed (HTTP {})",
+                                response.status
+                            )),
                         );
                     }
                 };
@@ -880,12 +923,35 @@ impl Derive {
                         VenueError::new("Derive wallet has no subaccount; deposit on Derive first")
                             .kind(ErrorKind::InvalidInput),
                     ),
-                    _ => cx.startup_failed(
-                        VenueError::new(
-                            "Derive wallet has several subaccounts; choose one in the account settings",
-                        )
-                        .kind(ErrorKind::InvalidInput),
-                    ),
+                    _ => self.wallet_read(cx, "get_all_portfolios", Kind::Portfolios { ids }),
+                }
+            }
+            Request::Portfolios { mut ids, .. } => {
+                match serde_json::from_str::<Envelope<Vec<Portfolio>>>(response.body) {
+                    Ok(Envelope {
+                        result: Some(rows), ..
+                    }) if (200..300).contains(&response.status) => ids.retain(|id| {
+                        !rows.iter().any(|row| {
+                            row.subaccount_id == *id
+                                && row.risk_universe_id == FALLBACK_UNIVERSE
+                                && !row.failed_to_fetch
+                        })
+                    }),
+                    // Refused, so the fallback cannot be told apart: the user names one.
+                    Ok(Envelope { error: Some(_), .. }) => {}
+                    _ => {
+                        return self.account_read_failed(
+                            cx,
+                            VenueError::new(format!(
+                                "Derive subaccount read failed (HTTP {})",
+                                response.status
+                            )),
+                        );
+                    }
+                }
+                match ids.as_slice() {
+                    [id] => self.account_subaccount(cx, *id),
+                    ids => self.ambiguous_subaccount(cx, ids),
                 }
             }
             Request::Triggers {
@@ -910,12 +976,8 @@ impl Derive {
                         error: Some(error), ..
                     }) => {
                         let error = rpc_error(&error, "trigger order read");
-                        let auth = error.kind == Some(ErrorKind::AuthInvalid);
-                        self.account_read_failed(
-                            cx,
-                            "Derive trigger order read refused",
-                            Some(error),
-                        );
+                        let auth = refuses_account(&error);
+                        self.account_read_failed(cx, error);
                         if auth {
                             self.snapshot_ended(cx);
                             return;
@@ -925,11 +987,10 @@ impl Derive {
                     _ => {
                         self.account_read_failed(
                             cx,
-                            &format!(
+                            VenueError::new(format!(
                                 "Derive trigger order read failed (HTTP {})",
                                 response.status
-                            ),
-                            None,
+                            )),
                         );
                         None
                     }
@@ -956,15 +1017,13 @@ impl Derive {
                     }
                     Ok(Envelope {
                         error: Some(error), ..
-                    }) => self.account_read_failed(
-                        cx,
-                        "Derive account read refused",
-                        Some(rpc_error(&error, "account read")),
-                    ),
+                    }) => self.account_read_failed(cx, rpc_error(&error, "account read")),
                     _ => self.account_read_failed(
                         cx,
-                        &format!("Derive account read failed (HTTP {})", response.status),
-                        None,
+                        VenueError::new(format!(
+                            "Derive account read failed (HTTP {})",
+                            response.status
+                        )),
                     ),
                 }
                 if self.account.snapshot_due {
@@ -1114,7 +1173,10 @@ impl Derive {
         if matches!(job, Request::Snapshot { .. }) {
             self.snapshot_ended(cx);
         }
-        self.account_read_failed(cx, &format!("Derive account read failed: {error}"), None);
+        self.account_read_failed(
+            cx,
+            VenueError::new(format!("Derive account read failed: {error}")),
+        );
         if matches!(job, Request::Triggers { .. }) {
             self.read_subaccount(cx, None);
             return;
@@ -1125,18 +1187,11 @@ impl Derive {
         }
     }
 
-    fn account_read_failed(
-        &mut self,
-        cx: &mut Cx<'_, Pending>,
-        message: &str,
-        error: Option<VenueError>,
-    ) {
-        let auth = error
-            .as_ref()
-            .is_some_and(|e| e.kind == Some(ErrorKind::AuthInvalid));
-        cx.notice(Level::Warn, code::REQUEST_FAILED, message);
-        if auth && !self.account.loaded {
-            cx.startup_failed(error.expect("auth error"));
+    /// The notice carries the venue's own words: without them a refusal reads as a slow load.
+    fn account_read_failed(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) {
+        cx.notice(Level::Warn, code::REQUEST_FAILED, &error.message);
+        if refuses_account(&error) && !self.account.loaded {
+            cx.startup_failed(error);
             return;
         }
         self.retry_selection(cx);
@@ -1187,6 +1242,7 @@ impl Derive {
 
 enum Kind {
     Subaccounts,
+    Portfolios { ids: Vec<u64> },
     Triggers,
     Snapshot { triggers: Option<TriggerRows> },
 }
