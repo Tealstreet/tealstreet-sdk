@@ -439,7 +439,10 @@ fn a_dropped_entry_named_with_its_legs_is_cancelled_once() {
         let request = take_entry_cancel(&mut h, "/v5/order/cancel-batch");
         h.reply(request, 200, reply);
         if reply == BATCH_GONE {
-            answer_gone(&mut h, "Cancelled", "0");
+            // Each leg it named ends by the entry's own fill (TEAL-1354).
+            for _ in TREE {
+                answer_gone(&mut h, "Cancelled", "0");
+            }
         }
         assert_eq!(h.result(7), Some(&Ok("[]".to_owned())), "{reply}");
         assert_kept(&h, &TREE, false, reply);

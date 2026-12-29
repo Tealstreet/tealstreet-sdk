@@ -14,7 +14,7 @@ import { startCliChase } from '@tealstreet/cli-core/src/order/startCliChase';
 import { tradfiPreflightMessage } from '@tealstreet/safe-cex/src/instrument-class/describe';
 import { classifyMarket } from '@tealstreet/safe-cex/src/instrument-class/resolve';
 import { OrderTimeInForce, OrderType } from '@tealstreet/safe-cex/src/types';
-import { convertFromNativeSizeToQuote } from '@tealstreet/safe-cex/src/utils/sizing';
+import { convertFromNativeSizeToBase, convertFromNativeSizeToQuote } from '@tealstreet/safe-cex/src/utils/sizing';
 import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
 import { recordSpikeEvent, type SpikeAuditDetail } from '../audit-log';
 import { describeCause } from '../error-cause';
@@ -58,13 +58,28 @@ export const createCliSpikeOrders = ({
     if (simulating()) throw notSent(new Error('Simulation is on, so nothing is sent'));
   };
 
+  const marketOf = (symbol: string) =>
+    exchange.store?.markets?.find((row) => row.symbol === symbol) as Market | undefined;
+  const priceOf = (symbol: string, price?: number) => {
+    const ticker = exchange.store?.tickers?.find((row) => row.symbol === symbol);
+    return price || ticker?.mark || ticker?.last;
+  };
+
+  /** A native size for the audit log, in coins as the rule was typed; as sent, and said so, where it can't be converted. */
+  const coins = (symbol: string, size: number, price?: number): string => {
+    const market = marketOf(symbol);
+    const at = priceOf(symbol, price);
+    return market && (!market.isInverse || at)
+      ? String(convertFromNativeSizeToBase(size, market, at ?? 0))
+      : `${size} contracts`;
+  };
+
   /** The web's order path asks this at every send. Asked before Auto SL's wait, and again as the order goes out. */
   const enforceCeiling = ({ symbol, amount, price }: PlaceOrderOpts) => {
     const ceiling = fatFingerCeiling();
     if (!(ceiling > 0)) return;
-    const market = exchange.store?.markets?.find((row) => row.symbol === symbol) as Market | undefined;
-    const ticker = exchange.store?.tickers?.find((row) => row.symbol === symbol);
-    const at = price || ticker?.mark || ticker?.last;
+    const market = marketOf(symbol);
+    const at = priceOf(symbol, price);
     if (!market || !at) throw new Error('The price is unknown, so the fat finger limit could not be checked');
     if (convertFromNativeSizeToQuote(amount, market, at) > ceiling)
       throw new Error(`Fat Finger Protection: Max allowed order size is $${ceiling}`);
@@ -123,7 +138,14 @@ export const createCliSpikeOrders = ({
 
   const place = (opts: PlaceOrderOpts, ruleId?: string): Promise<SpikeSent> =>
     audited(
-      [opts.side, opts.amount, opts.symbol, opts.type, opts.price, opts.reduceOnly && 'reduce-only']
+      [
+        opts.side,
+        coins(opts.symbol, opts.amount, opts.price),
+        opts.symbol,
+        opts.type,
+        opts.price,
+        opts.reduceOnly && 'reduce-only',
+      ]
         .filter(Boolean)
         .join(' '),
       ({ ids }) => (ids.length > 0 ? { orderIds: [...ids] } : { ok: false, error: 'sent, not confirmed' }),
@@ -174,7 +196,7 @@ export const createCliSpikeOrders = ({
       ),
     startChase: (action, job) =>
       audited(
-        `chase ${action.side} ${action.size} ${action.symbol} reduce-only`,
+        `chase ${action.side} ${coins(action.symbol, action.size)} ${action.symbol} reduce-only`,
         () => ({}),
         async () => {
           refuseSimulated();

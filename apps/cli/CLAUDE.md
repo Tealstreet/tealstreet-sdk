@@ -482,6 +482,7 @@ The CLI HOSTS the crate's `SpikeEngineHost` through the host shared with the web
   the size and price of that moment. A market opening whose price stalled (`priceAge.ts`) is refused at both, limit on
   or off. A rule's close skips the TradFi preflight (`prepareRuleClose`); a typed close does not. No order id back is
   audited `sent, not confirmed`.
+  Sizes here are the venue's own; the audit line shows coins (`coins`), as rules are typed.
 - **Simulation is standing `off`**: every send is refused `notSent`, and so is every cancel except of a rule's own limit.
   Stopping a chase still works.
 - **On exit** `stopAutoStop()` stops the hosts, then `spikeOrdersEnded()` waits up to 5 s for their cancels and chases

@@ -223,7 +223,7 @@ pub mod code {
     /// A price needed for valuation is missing; the previous value is kept.
     pub const VALUATION_UNAVAILABLE: &str = "valuation.unavailable";
     /// The venue rejected an order write. With an `orderId` field it is the venue's decision
-    /// on that acknowledged order (`Cx::order_rejected`).
+    /// on that acknowledged order (`Cx::exchange_cancelled`, `Cx::leg_dropped`).
     pub const ORDER_REJECTED: &str = "order.rejected";
     /// The venue's decision to take the acknowledged order named by `orderId`. Only a venue
     /// that decides after its placement answer sends it (`Cx::order_accepted`).

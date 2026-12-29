@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-28 — #4905 raises combined for one result per cancelled order
+
+A cancel of several orders on Binance, BingX, Bitget, BloFin and OKX now gives every order its own cancel and its own
+result (TEAL-1306). The growth is the engine's shared code that splits such a cancel, now built into five more venues, and in
+each of them the code that ties a result to its order's ID and keeps a stop whose entry was not cancelled. CI measured
+`3744d37a` at the size below, 9887 B over. The cap is rule 17 on that: plus the 131072 B reserve, rounded up to a KiB. The
+family caps stay.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [24276639](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52395955911/job/162072611005) | 24266752 | 24408064 |
+
 ## 2026-12-28 — combined after #4750 met the PRs merged before it
 
 #4750 raised the cap for the size CI measured on master `138caab4`. The PRs merged between that commit and #4750 (`git log

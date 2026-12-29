@@ -587,12 +587,17 @@ pub struct OrderExtra {
     /// one-way or unknown row: enforced risk trusts a set leg in any position mode (TEAL-487).
     #[serde(skip)]
     pub position_side: Option<PositionSide>,
+    /// The venue's own row says it has taken this order: resting, or waiting for its trigger or
+    /// entry. False says nothing: the venue is still processing it, or its adapter does not tell.
+    #[serde(skip)]
+    pub taken: bool,
 }
 
 /// ORDERS' per-row trigger word: bits 0-7 the take-profit trigger and 8-15 the
 /// stop-loss trigger (0 none, else the type + 1), bit 16 `OrderExtra::native_algo`,
 /// bits 17-18 the stop scope (0 unknown, 1 position, 2 standalone), bit 19
-/// `OrderExtra::stop_loss_absent` and bits 20-21 the hedge leg (0 none, 1 long, 2 short).
+/// `OrderExtra::stop_loss_absent`, bits 20-21 the hedge leg (0 none, 1 long, 2 short) and
+/// bit 22 `OrderExtra::taken`.
 /// Decoders mask each field, so a bit an older build does not know is ignored.
 pub mod order_trigger_word {
     pub const TP_SHIFT: u32 = 0;
@@ -604,6 +609,7 @@ pub mod order_trigger_word {
     pub const STOP_LOSS_ABSENT: u32 = 1 << 19;
     pub const POSITION_SIDE_SHIFT: u32 = 20;
     pub const POSITION_SIDE_MASK: u32 = 3;
+    pub const TAKEN: u32 = 1 << 22;
 
     pub fn stop_scope(word: u32) -> Option<super::StopScope> {
         match (word >> STOP_SCOPE_SHIFT) & STOP_SCOPE_MASK {
@@ -642,6 +648,18 @@ pub mod order_trigger_word {
             } else {
                 0
             }
+            | if extra.taken { TAKEN } else { 0 }
+    }
+}
+
+impl Order {
+    /// The order this one is part of. A standalone stop may name its filled entry too, but is an
+    /// order of its own, with its own edit and cancel (TEAL-1252).
+    pub fn attached_to(&self) -> Option<&str> {
+        let scope = self.extra.as_ref().and_then(|extra| extra.stop_scope);
+        self.parent_id
+            .as_deref()
+            .filter(|_| scope != Some(StopScope::Standalone))
     }
 }
 

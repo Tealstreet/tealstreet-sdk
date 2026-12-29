@@ -139,6 +139,8 @@ pub struct StoreView<'a> {
     pub private_live: bool,
     /// `store.loaded?.orders !== false`.
     pub orders_loaded: bool,
+    /// `store.loaded?.orders === true`: false too while that is not known.
+    pub orders_list_read: bool,
     /// A retained order view cannot prove that a venue's stop slot cleared.
     pub orders_stale: bool,
     /// The positions list may miss what the private connection hid while it was down.

@@ -415,10 +415,100 @@ fn a_leg_of_a_filled_entry_is_not_called_cancelled() {
     seed_applied_cancel_orders(&mut h);
     cancel(&mut h, &["parent__stop_loss", "parent", "cancel-0"]);
     answer_cancel(&mut h, |_| GONE);
-    prove(&mut h, "parent", "Filled", "1");
+    prove_until_given_up(&mut h, "parent", "Filled", "1");
     answer_cancel(&mut h, |_| ACCEPTED);
     let error = applied_failure(&h, 7);
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert_eq!(statuses(error), ["unknown", "notSent", "applied"]);
     assert!(error.message.contains("may still be open"));
+}
+
+/// Answers every status read of `id` alike until the cancel ends or sends its next part.
+fn prove_until_given_up(h: &mut Harness, id: &str, status: &str, filled: &str) {
+    for _ in 0..40 {
+        if terminals(h) > 0 || h.has_request("/v5/order/cancel") {
+            return;
+        }
+        if h.has_request(&format!("orderId={id}")) {
+            prove(h, id, status, filled);
+        }
+        h.advance(200.0);
+    }
+    panic!("bounded");
+}
+
+/// Bybit lists a partly filled entry as `Cancelled` with a fill, and keeps a stop of its own for
+/// the filled part (live 2026-12-28), so only an entry cancelled unfilled takes its leg along.
+#[test]
+fn a_leg_of_a_partly_filled_entry_is_not_called_cancelled() {
+    for variant in [Variant::Demo, Variant::Spot, Variant::Hyrotrader] {
+        for (filled, leg) in [("0", "applied"), ("0.1", "unknown"), ("", "unknown")] {
+            let mut h = ready(variant);
+            seed_applied_cancel_orders(&mut h);
+            h.requests.clear();
+            cancel(&mut h, &["parent", "parent__stop_loss"]);
+            answer_cancel(&mut h, |id| {
+                assert_eq!(id, "parent");
+                GONE
+            });
+            prove_until_given_up(&mut h, "parent", "Cancelled", filled);
+            assert_eq!(terminals(&h), 1);
+            if leg == "applied" {
+                assert_eq!(h.result(7), Some(&Ok("[]".into())));
+                continue;
+            }
+            let error = applied_failure(&h, 7);
+            assert_eq!(error.outcome, Some(Outcome::Unknown));
+            assert_eq!(statuses(error), ["applied", leg]);
+            assert!(error.message.contains("may still be open"));
+        }
+    }
+}
+
+/// A whole batch answered gone covers the legs named with its entries too.
+#[test]
+fn a_whole_batch_answered_gone_reads_the_legs_it_named() {
+    let mut h = ready(Variant::Demo);
+    seed_applied_cancel_orders(&mut h);
+    cancel(&mut h, &["parent", "parent__stop_loss"]);
+    let request = h.take("/v5/order/cancel");
+    h.reply(
+        request.id,
+        200,
+        r#"{"retCode":110001,"retMsg":"order not exists or too late to cancel","result":{},"retExtInfo":{}}"#,
+    );
+    prove_until_given_up(&mut h, "parent", "Cancelled", "0.1");
+    assert_eq!(statuses(applied_failure(&h, 7)), ["applied", "unknown"]);
+}
+
+/// A leg its caller did not name is not part of that cancel's answer.
+#[test]
+fn a_leg_nobody_named_is_not_reported() {
+    let mut h = ready(Variant::Demo);
+    seed_applied_cancel_orders(&mut h);
+    cancel(&mut h, &["parent"]);
+    answer_cancel(&mut h, |_| GONE);
+    prove(&mut h, "parent", "Cancelled", "0.1");
+    assert_eq!(h.result(7), Some(&Ok("[]".into())));
+}
+
+/// HyroTrader cancels a market order by order: only legs it lists are read.
+#[test]
+fn a_hyrotrader_cancel_all_reads_only_the_legs_it_lists() {
+    let mut h = ready(Variant::Hyrotrader);
+    seed_applied_cancel_orders(&mut h);
+    h.requests.clear();
+    h.command(Command::CancelSymbolOrders {
+        command: 7,
+        symbol: "BTCUSDT".into(),
+    });
+    while h.has_request("/v5/order/cancel") {
+        answer_cancel(&mut h, |id| if id == "cancel-1" { ACCEPTED } else { GONE });
+        h.advance(1_000.0);
+    }
+    prove(&mut h, "parent", "Cancelled", "0");
+    prove(&mut h, "parent", "Cancelled", "0");
+    prove(&mut h, "cancel-0", "Cancelled", "0");
+    prove(&mut h, "cancel-2", "Cancelled", "0");
+    assert_eq!(h.result(7), Some(&Ok("[]".into())));
 }

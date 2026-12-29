@@ -1734,7 +1734,8 @@ fn a_post_only_cancel_keeps_its_notice_and_ends_with_the_typed_reason() {
     );
     assert!(h.actions.iter().any(|a| matches!(a,
         Action::Notice(safe_cex_engine::Notice::Event(event))
-            if event.message == expected && event.fields.contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into())))));
+            if event.message == expected && event.fields.contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into()))
+                && event.fields.contains(&("exchangeCancel", "postOnly".into())))));
 }
 
 #[test]
@@ -1871,7 +1872,10 @@ fn order_decisions(
                 if event.code == safe_cex_engine::log::code::ORDER_ACCEPTED
                     || event.code == safe_cex_engine::log::code::ORDER_REJECTED =>
             {
-                Some((event.code, event.fields.clone()))
+                // What a host waiting on the placement reads.
+                let mut fields = event.fields.clone();
+                fields.retain(|(name, _)| matches!(*name, "orderId" | "orderType" | "filled"));
+                Some((event.code, fields))
             }
             _ => None,
         })
@@ -1975,7 +1979,8 @@ fn each_refused_order_is_reported_once_and_post_only_keeps_its_typed_reason() {
             Action::Notice(safe_cex_engine::Notice::Event(event)) => {
                 assert_eq!(event.level, safe_cex_engine::Level::Error);
                 assert_eq!(event.code, safe_cex_engine::log::code::ORDER_REJECTED);
-                Some((event.fields[0].clone(), event.message.to_string()))
+                let id = event.fields.iter().find(|(name, _)| *name == "orderId");
+                Some((id.unwrap().clone(), event.message.to_string()))
             }
             _ => None,
         })

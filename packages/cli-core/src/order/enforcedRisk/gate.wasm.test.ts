@@ -15,6 +15,7 @@ import {
   gateCliAlgoStart,
   installCliEnforcedRiskSettlement,
   noteCliEnforcedRiskFill,
+  releaseUnsentCliOrders,
   resetCliEnforcedRiskLedgers,
 } from './gate';
 import { setCliEnforcedRiskHost } from './host';
@@ -641,6 +642,38 @@ describe('reservations price the next order beside the last', () => {
     const exchange = exchangeWith();
     expect(() => prepareCliOrders(exchange, [marketBuy(0.01), marketBuy(0.0001)])).toThrow();
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
+  it('gives a cancelled resting order’s room to the first opening after it', async () => {
+    vi.useFakeTimers();
+    const sizeOf = (exchange: ExchangeLike) => {
+      const prepared = prepareCliOrder(exchange, marketBuy(10));
+      releaseUnsentCliOrders([prepared]);
+      return prepared.amount!;
+    };
+    const free = sizeOf(exchangeWith());
+    const resting = limitEntry(PositionSide.Long, 59_500, 0.05, { id: 'e1', stopLoss: 59_000 });
+    const exchange = Object.assign(exchangeWith({ orders: [resting] }), {
+      capabilities: { freshPositions: true },
+      refreshAccountOrders: vi.fn(async () => {}),
+      readPositions: vi.fn(async () => ({ skipped: [], open: [] })),
+    });
+    expect(sizeOf(exchange)).toBeLessThan(free);
+    // it rests longer than any read its answer asked for
+    await vi.advanceTimersByTimeAsync(60_000);
+    exchange.store!.orders = [];
+    noteCliStore(ACCOUNT, exchange);
+    // one update without it proves nothing by itself
+    expect(sizeOf(exchange)).toBeLessThan(free);
+    await vi.advanceTimersByTimeAsync(60_000);
+    exchange.store!.orders = [resting];
+    noteCliStore(ACCOUNT, exchange);
+    expect(sizeOf(exchange)).toBeLessThan(free);
+    await vi.advanceTimersByTimeAsync(60_000);
+    exchange.store!.orders = [];
+    noteCliStore(ACCOUNT, exchange);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(sizeOf(exchange)).toBe(free);
   });
 
   it('reserves a resting opening order placed elsewhere before pricing beside it', () => {

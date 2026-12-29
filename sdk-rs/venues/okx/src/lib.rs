@@ -125,6 +125,8 @@ pub enum Pending {
         scope_start: usize,
         incomplete: bool,
         invalid: bool,
+        /// A row for a market the account does not list: OKX answers with every market of the kind.
+        unlisted: bool,
         seeded: u32,
     },
     /// One physical candle read (`leg`) under the command's admitted `root`.
@@ -579,6 +581,7 @@ impl Okx {
                 incomplete,
                 rows,
                 invalid: false,
+                unlisted: false,
                 seeded,
             },
         );
@@ -992,6 +995,19 @@ impl Venue for Okx {
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true
+    }
+
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        _order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        trading::SHARED_CANCEL
+    }
+    fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
+        self.bracket_stem(order)
     }
 
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
@@ -1609,6 +1625,7 @@ impl Venue for Okx {
                 kind,
                 rows,
                 invalid,
+                unlisted,
                 seeded,
                 ..
             } => match serde_json::from_str::<wire::Prices<'_>>(item) {
@@ -1656,9 +1673,11 @@ impl Venue for Okx {
                             }),
                             ..Ticker::default()
                         });
-                    } else {
+                    } else if p.inst_id.is_empty() {
                         *invalid = true;
                         safe_cex_engine::startup::skipped_row(cx);
+                    } else {
+                        *unlisted = true;
                     }
                 }
                 Err(_) => {
@@ -2046,12 +2065,22 @@ impl Venue for Okx {
                 kind,
                 rows,
                 invalid,
+                unlisted,
                 scope_start,
                 incomplete,
                 seeded,
                 ..
             } => 'settle: {
-                let incomplete = incomplete || (invalid && rows.len() == scope_start);
+                // No row matched. That is a whole answer when the account lists no such market, as
+                // an EU account with only X-Perps, asked for perpetual swaps.
+                let unmatched = unlisted
+                    && cx
+                        .store
+                        .markets()
+                        .iter()
+                        .any(|market| self.instrument_type(&market.id) == kind.as_str());
+                let incomplete =
+                    incomplete || ((invalid || unmatched) && rows.len() == scope_start);
                 if let Some(next) = self.next_instrument_type(kind) {
                     if let Some(context) = &discovery {
                         let _ = cx.finish_http_context(context);

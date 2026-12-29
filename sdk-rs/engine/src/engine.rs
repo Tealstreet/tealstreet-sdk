@@ -3676,7 +3676,7 @@ impl<P> Cx<'_, P> {
     }
 
     /// The venue took this acknowledged order. A venue that decides after its placement
-    /// answer reports each order's decision here or through [`Self::order_rejected`], so a
+    /// answer reports each order's decision here or through [`Self::exchange_cancelled`], so a
     /// host can wait for it; an undecided row is reported through neither. Call it for every
     /// decided row: only an order's first one is reported.
     pub fn order_accepted(&mut self, id: &str) {
@@ -3707,18 +3707,15 @@ impl<P> Cx<'_, P> {
         );
     }
 
-    /// The venue refused this acknowledged order after its placement answer. `filled` tells a
-    /// host that part of it had already executed.
-    pub fn order_rejected(&mut self, order: &crate::model::Order, error: &VenueError) {
-        let mut fields = vec![
-            ("orderId", order.id.as_str().into()),
-            ("orderType", order.kind.as_str().into()),
+    /// The venue dropped this acknowledged leg because its entry ended. Only a host waiting on
+    /// the placement needs it; the user is told about the entry, so it is `Info`.
+    pub fn leg_dropped(&mut self, leg: &crate::model::Order, error: &VenueError) {
+        let fields = vec![
+            ("orderId", leg.id.as_str().into()),
+            ("orderType", leg.kind.as_str().into()),
         ];
-        if order.filled > 0.0 {
-            fields.push(("filled", order.filled.into()));
-        }
         self.core()
-            .notice_error_with(Level::Error, log_code::ORDER_REJECTED, error, fields)
+            .notice_error_with(Level::Info, log_code::ORDER_REJECTED, error, fields)
     }
 
     #[inline]
@@ -5724,6 +5721,20 @@ pub trait Venue {
     #[cfg(feature = "cancel-split")]
     fn cancel_group(&self, _order: &crate::model::Order) -> crate::cancel_split::CancelGroup {
         crate::cancel_split::CancelGroup::ALONE
+    }
+    /// An unclear answer about one order leaves the cancels after it unsent.
+    #[cfg(feature = "cancel-split")]
+    fn unclear_cancel_stops_the_rest() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    /// What an entry shares with the stop-loss and take-profit orders its cancel also ends, for
+    /// a venue that links them by client ID. They then stay in one part, as `parent_id` rows do.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_family(&self, _order: &crate::model::Order) -> Option<String> {
+        None
     }
     /// `guard_order_mutations` for one command, for a venue that serializes only
     /// the mutations whose own steps (such as a cancel-then-replace) must not overlap.
@@ -8311,7 +8322,10 @@ impl<V: Venue> Engine<V> {
                     #[cfg(target_arch = "wasm32")]
                     let fenced = false;
                     let splits = &mut cx.io.core.cancel_splits;
-                    let first = splits.begin(&command, cx.store, fenced, group);
+                    let halts = V::unclear_cancel_stops_the_rest();
+                    let first = splits.begin(&command, cx.store, fenced, halts, group, |order| {
+                        venue.cancel_family(order)
+                    });
                     first.unwrap_or(command)
                 } else {
                     command

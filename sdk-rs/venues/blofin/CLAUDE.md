@@ -32,6 +32,18 @@ protection field reads as stored, and never for a leg edit (it reads its entry).
 BloFin sizes whole-position protection `-1`. Every row, TP/SL and trigger alike, lists it at amount 0, the
 amount it is placed with (TEAL-939); web knows a whole stop by that. `remaining_native` still carries the `-1`.
 
+`positions_complete` (TEAL-1252): only a full, clean `account/positions` read turns it on. Web takes a missing row on
+a complete list as a flat side and may treat its trade as closed, so nothing else may. A stream push keeps it on, or
+ends it: a row it cannot place, or a held position left out, which waits for a read. Live 2026-12-27, all 30 pushes
+held the whole list (three positions, two coins, one reconnect) and repeated it about every 2 s while anything was
+open, closed rows simply gone; BloFin documents that only for the first push. With the account's `multiPosition`
+switch on, one message may hold one of several positions, so there a push always ends it. A lost or renewed private
+stream ends it, and a read asked for before that fills the table but proves nothing. Ending it on every push made a
+flat account's first entry count twice in the web app and put its stop at half the distance. A list that misses only
+named markets (`positions_complete_except`, TEAL-1258) counts as proven here: a push that repeats those positions
+keeps the names, one that drops or adds such a position ends the proof and asks for a read. Only a read ever sets the
+names. Pinned by `tests/positions_complete.rs`.
+
 BloFin refuses some orders by cancelling them within seconds of `live`. An unfilled cancel the user
 did not ask for is `order.rejected`, under the ID the placement returned (`tpslId` for TP/SL, not the
 per-leg store ID). See `sdk-rs/README.md` "Orders decided after the placement answer" (TEAL-1184).

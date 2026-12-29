@@ -2030,7 +2030,7 @@ impl ApexOmni {
                             .kind(ErrorKind::Rejected)
                             .outcome(Outcome::Rejected)
                     };
-                    cx.order_rejected(order, &error);
+                    cx.exchange_cancelled_row(Some(order), &error);
                 }
             }
             OrderStatus::Closed => {
