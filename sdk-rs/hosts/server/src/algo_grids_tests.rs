@@ -404,6 +404,12 @@ impl Account {
         .await
     }
 
+    /// Nothing counts as running any more. The host recounts after a grid ends or pauses, so an
+    /// answer or a row can come first; until then a drain only waits a little longer.
+    async fn idle(&self) {
+        until("no running work", || (!self.running.any()).then_some(())).await;
+    }
+
     async fn plan(&self) -> Value {
         let mut ask = range();
         ask["requestId"] = "r".into();
@@ -846,7 +852,7 @@ async fn a_fence_sends_nothing_and_shows_the_grid_paused() {
             .unwrap();
         assert_eq!(account.row("paused").await["reason"], "ownerMoved");
         assert_eq!(account.script.count("cancel"), 0);
-        assert!(!account.running.any());
+        account.idle().await;
     })
     .await;
 }
@@ -858,10 +864,7 @@ async fn a_user_drain_pauses_the_grid_and_does_not_wait_for_it() {
         account.started().await;
         account.users.box_draining(true);
         assert_eq!(account.row("paused").await["reason"], "serverRestart");
-        until("the end of its orders", || {
-            (!account.running.any()).then_some(())
-        })
-        .await;
+        account.idle().await;
         assert_eq!(account.script.count("cancel"), 2);
         // The paused grid is still listed, for an owner that would release an idle user.
         assert!(account.running.jobs().0[0].parked);
@@ -924,7 +927,7 @@ async fn a_nuke_ends_the_grid_and_names_it() {
         assert_eq!(done["success"], true, "{done}");
         assert_eq!(done["result"]["stoppedGrids"], json!(["g"]), "{done}");
         assert_eq!(account.script.count("cancel"), 2);
-        assert!(!account.running.any());
+        account.idle().await;
     })
     .await;
 }
