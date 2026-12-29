@@ -745,12 +745,7 @@ fn lose_rows(h: &mut Harness, variant: Variant) {
     } else {
         "/dapi/v1/openOrders"
     };
-    for _ in 0..120 {
-        if h.has_request(read) {
-            break;
-        }
-        h.advance(1_000.0);
-    }
+    h.order_read_due();
     h.respond(read, 200, "[]");
     if variant != Variant::Spot {
         h.respond("/dapi/v1/openAlgoOrders", 200, "[]");

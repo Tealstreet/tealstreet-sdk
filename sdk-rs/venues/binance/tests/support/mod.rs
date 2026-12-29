@@ -481,6 +481,25 @@ impl Harness {
         }
     }
 
+    /// Makes the order list due as a trader's next order event does, with one that is no
+    /// order of the store's.
+    pub fn order_read_due(&mut self) {
+        let row = r#""i":99,"c":"poke","s":"POKE","S":"BUY","o":"POKE","x":"NEW","X":"NEW","p":"1","q":"1","l":"0","z":"0","L":"0""#;
+        if self.socket("ws-api/v3").is_some() {
+            let event =
+                format!(r#"{{"subscriptionId":0,"event":{{"e":"executionReport",{row}}}}}"#);
+            self.message("ws-api/v3", &event);
+        } else {
+            let mut paths = ["/private/ws", "/pm/ws", "/ws/"].into_iter();
+            let path = paths.find(|path| self.socket(path).is_some()).unwrap();
+            self.message(
+                path,
+                &format!(r#"{{"e":"ORDER_TRADE_UPDATE","o":{{{row}}}}}"#),
+            );
+        }
+        self.advance(10_000.0);
+    }
+
     pub fn message(&mut self, path: &str, text: &str) {
         let socket = self.socket(path).unwrap();
         self.event(Event::WsMessage { socket, text });

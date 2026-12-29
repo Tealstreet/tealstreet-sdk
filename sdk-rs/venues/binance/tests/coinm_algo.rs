@@ -548,12 +548,7 @@ fn an_algo_trailing_stops_put_back_restores_its_native_rate_on_the_algo_endpoint
 fn a_lost_algo_row_still_cancels_by_its_algo_id() {
     let mut h = ready();
     // A stale snapshot that misses the resting rows drops them.
-    for _ in 0..120 {
-        if h.has_request("/dapi/v1/openOrders") {
-            break;
-        }
-        h.advance(1_000.0);
-    }
+    h.order_read_due();
     h.respond("/dapi/v1/openOrders", 200, "[]");
     h.respond("/dapi/v1/openAlgoOrders", 200, "[]");
     assert!(h.engine.store().order("5550").is_none());

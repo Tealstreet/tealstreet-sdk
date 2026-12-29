@@ -475,8 +475,12 @@ fn a_settled_missing_leg_leaves_its_held_row_to_the_orders_snapshot() {
         h.engine.store().order("201").map(|order| order.status),
         Some(OrderStatus::Open)
     );
-    // The next periodic snapshot, not one fenced by the cascade, settles it.
-    h.advance(30_000.0);
+    // The next snapshot, not one fenced by the cascade, settles it. The clock's jump past the
+    // entry's age idled the stream out, so that is the one its reopening asks for.
+    h.advance(10_000.0);
+    h.respond("/fapi/v1/listenKey", 200, r#"{"listenKey":"reopened"}"#);
+    let socket = h.socket("/private/ws").unwrap();
+    h.event(Event::WsOpened { socket });
     while h.has_request("/fapi/v1/openAlgoOrders") {
         h.respond("/fapi/v1/openOrders", 200, "[]");
         h.respond("/fapi/v1/openAlgoOrders", 200, "[]");

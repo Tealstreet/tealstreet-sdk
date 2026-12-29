@@ -458,7 +458,7 @@ fn pm_native_limit_stop_refusal_control() {
 #[test]
 fn pm_rejected_numeric_row_cannot_change_retained_stop_metadata() {
     let mut h = pm_stop_setup();
-    h.advance(10000.);
+    h.order_read_due();
     h.respond(
         "/papi/v1/um/openOrders",
         200,

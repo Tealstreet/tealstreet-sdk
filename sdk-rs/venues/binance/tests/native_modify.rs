@@ -413,12 +413,12 @@ fn answer_on(
         symbol(variant)
     )
 }
-/// Answer the open-orders refresh startup schedules, so a later one is the amend's own.
+/// Gives the store the order as a list read shows it, so a later read is the amend's own.
 fn settle_startup_refresh(h: &mut Harness, variant: Variant) {
     settle_startup_refresh_on(h, variant, "BUY");
 }
 fn settle_startup_refresh_on(h: &mut Harness, variant: Variant, side: &str) {
-    h.advance(10_001.0);
+    h.order_read_due();
     let root = if variant == Variant::CoinM {
         "/dapi/v1"
     } else {

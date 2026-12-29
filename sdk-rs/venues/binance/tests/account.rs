@@ -1687,7 +1687,7 @@ fn risk_row(side: &str, amount: &str) -> String {
 #[test]
 fn a_skipped_position_row_with_no_stored_leg_is_an_error_logged_once_until_it_maps() {
     let mut h = ready();
-    h.advance(10_000.0);
+    h.order_read_due();
     h.respond("/fapi/v1/openOrders", 200, OPEN_ORDERS);
     h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
     let malformed = risk_row("SHORT", "-0.050").replace(r#""entryPrice":"95000.0","#, "");
@@ -2196,10 +2196,10 @@ fn a_fills_start_with_no_end_walks_every_seven_day_window_to_now() {
 // Live, 1 attempt in 5: a fill between the REST snapshot and the subscribe stayed lost for 75 s.
 #[test]
 fn the_first_private_open_reads_orders_and_positions() {
-    let mut h = ready();
-    assert_eq!(h.answered_count("ositionRisk"), 2, "startup, then the open");
-    h.advance(10_000.0);
-    assert!(h.has_request("/fapi/v1/openOrders"));
+    let h = ready();
+    for read in ["ositionRisk", "/openOrders", "/openAlgoOrders"] {
+        assert_eq!(h.answered_count(read), 2, "{read}: startup, then the open");
+    }
 }
 
 #[test]
@@ -2561,12 +2561,7 @@ fn a_put_back_of_unknown_outcome_claims_no_protection() {
 
 /// A stale snapshot that misses both resting rows drops them.
 fn lose_usd_m_rows(h: &mut Harness) {
-    for _ in 0..120 {
-        if h.has_request("/fapi/v1/openOrders") {
-            break;
-        }
-        h.advance(1_000.0);
-    }
+    h.order_read_due();
     h.respond("/fapi/v1/openOrders", 200, "[]");
     h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
     assert!(h.engine.store().lost_order("8389765519993909000").is_some());
@@ -2631,12 +2626,7 @@ fn usd_m_lost_limit_and_stop_rows_still_cancel_by_their_own_ids() {
 #[test]
 fn review_b_a_lost_row_the_stream_reports_filled_is_not_cancelled_as_success() {
     let mut h = ready();
-    for _ in 0..120 {
-        if h.has_request("/fapi/v1/openOrders") {
-            break;
-        }
-        h.advance(1_000.0);
-    }
+    h.order_read_due();
     h.respond("/fapi/v1/openOrders", 200, "[]");
     h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
     assert!(h.engine.store().order("8389765519993909000").is_none());
@@ -2664,12 +2654,7 @@ fn review_b_a_lost_row_the_stream_reports_filled_is_not_cancelled_as_success() {
 #[test]
 fn review_b_a_lost_algo_the_stream_reports_triggered_is_not_cancelled() {
     let mut h = ready();
-    for _ in 0..120 {
-        if h.has_request("/fapi/v1/openOrders") {
-            break;
-        }
-        h.advance(1_000.0);
-    }
+    h.order_read_due();
     h.respond("/fapi/v1/openOrders", 200, "[]");
     h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
     assert!(h.engine.store().order("2146760").is_none());
