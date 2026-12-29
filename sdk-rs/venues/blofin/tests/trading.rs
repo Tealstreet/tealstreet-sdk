@@ -1625,7 +1625,11 @@ fn cancel_with_refused_put_back(
 #[test]
 fn a_refused_put_back_after_an_acknowledged_cancel_reports_the_leg_gone() {
     let refused = r#"{"code":"102014","msg":"Order size is below the minimum","data":null}"#;
-    for put_back in [(200, REFUSED_TPSL_ROW), (200, refused), (400, refused)] {
+    for (put_back, reason) in [
+        ((200, REFUSED_TPSL_ROW), ""),
+        ((200, refused), "BloFin placement 102014: "),
+        ((400, refused), "BloFin HTTP 400: "),
+    ] {
         let h = cancel_with_refused_put_back(&["91__take_profit"], put_back, (200, ""));
         let error = assert_refused_tpsl_row(&h);
         let message = &error.message;
@@ -1644,6 +1648,22 @@ fn a_refused_put_back_after_an_acknowledged_cancel_reports_the_leg_gone() {
             error.protection,
             Some(safe_cex_engine::error::Protection::Unprotected),
             "{message}"
+        );
+        // The pair is gone, so the refused removal of its take profit is no longer news.
+        assert_eq!(
+            message,
+            &format!(
+                "BloFin refused the orders for BTCUSDT: {reason}Order size is below the minimum; Your BTCUSDT long position has no stop: the previous stop was cancelled and its replacement was declined"
+            ),
+            "{put_back:?}"
+        );
+        let elements = error.elements.as_ref().expect("a row for the leg");
+        assert!(
+            matches!(
+                elements[0].result,
+                safe_cex_engine::write_plan::ElementResult::Applied { .. }
+            ),
+            "{elements:?}"
         );
     }
 }
