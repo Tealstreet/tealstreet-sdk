@@ -2214,6 +2214,13 @@ impl Cascade {
         self.entries[index].state == State::Reading
     }
 
+    /// The entry's row is not asked for after all.
+    pub(super) fn unread(&mut self, index: usize) {
+        self.entries[index].state = State::Settled;
+        let note = self.entries[index].unconfirmed("not checked");
+        self.notes.push(note);
+    }
+
     pub(super) fn sent(&mut self, link: Link) {
         if let Link::Entry(index) = link {
             self.entries[index].sent = true;
@@ -2634,7 +2641,7 @@ impl Cascade {
 }
 
 /// One of the user's own cancels, not a cascade's leg cancel.
-fn user_cancel(step: &&Step) -> bool {
+pub(super) fn user_cancel(step: &&Step) -> bool {
     matches!(
         step.call,
         Call::Cancel {
