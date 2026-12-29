@@ -280,6 +280,7 @@ async fn partial_activation_paused_restore_and_cleanup_preserve_dispatch() {
                     origin,
                     twap_owner,
                     action: None,
+                    ..
                 }) = inbox.recv().await
                 else {
                     panic!("missing safe algo dispatch");
