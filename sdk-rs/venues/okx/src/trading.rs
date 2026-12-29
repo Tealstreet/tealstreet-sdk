@@ -432,6 +432,8 @@ struct Job {
     brackets: Vec<Bracket>,
     /// Native ids of every regular order this command cancels, cascade read or not.
     cancelling_regular: Vec<String>,
+    /// Gone entries' reads sent under the bound now held.
+    bounded_reads: usize,
     /// Ids cancelled from a kept copy, whose row a snapshot dropped (TEAL-289).
     lost: Vec<String>,
     /// The order ids this plain cancel was asked for, leg suffixes kept.
@@ -829,15 +831,11 @@ impl CancelReport {
     }
 }
 /// 51400 covers a filled entry, whose stop now protects a position. So an entry with a named leg
-/// still to cancel is read next, and only a cancel with nothing filled lets that leg go.
-/// `independent`: the cancels behind a read still go out when it gets no answer. That bound is
-/// 120 calls, so no batch of the trader's own may stand before the read.
-fn read_gone_entries(
-    job: &mut Job,
-    acks: &[Ack<'_>],
-    requested: &[Requested],
-    mut independent: impl FnMut() -> bool,
-) {
+/// still to cancel is read first, and only a cancel with nothing filled lets that leg go.
+/// The read waits behind the plain cancels, which no slow answer may hold up.
+fn read_gone_entries(job: &mut Job, acks: &[Ack<'_>], requested: &[Requested]) {
+    let regular = |step: &Step| step.path == "/api/v5/trade/cancel-batch-orders";
+    let at = (job.steps.iter().position(|step| !regular(step))).unwrap_or(job.steps.len());
     for (ack, target) in acks.iter().zip(requested) {
         let entry = target.id();
         if ack.s_code != "51400" || !(job.cancel_report.linked.iter()).any(|(own, _)| own == entry)
@@ -846,14 +844,14 @@ fn read_gone_entries(
         }
         let index = job.cancelling_regular.iter().position(|own| own == entry);
         match (index, step("/api/v5/trade/order", &(), 0, false)) {
-            (Some(index), Ok(mut read)) if independent() => {
+            (Some(index), Ok(mut read)) => {
                 read.query = Some(format!(
                     "instId={}&ordId={}",
                     safe_cex_engine::url::encode_component(&target.inst_id),
                     safe_cex_engine::url::encode_component(entry)
                 ));
                 read.cascade = Some(CascadeStep::Gone(index));
-                job.steps.push_front(read);
+                job.steps.insert(at, read);
             }
             _ => job
                 .cancel_report
@@ -861,9 +859,38 @@ fn read_gone_entries(
         }
     }
 }
-/// The cascade's bound is not for the orders the trader named: it ends before the next of them.
-fn end_cleanup(cx: &mut Cx<'_, Pending>, job: &Job, context: &Context) {
-    if (job.steps.front()).is_some_and(|step| step.cascade.is_none()) {
+/// Unanswered reads of 5 s each that one bound of 120 s has room for.
+const READS_PER_BOUND: usize = 20;
+/// Takes the bound for a gone entry's read only as that read goes out: with it, a lost read
+/// stops nothing else. A read that came back in time lets the next one take a new bound. An
+/// entry whose read gets none keeps its legs.
+fn admit_gone_read(cx: &mut Cx<'_, Pending>, job: &mut Job, context: &Context) {
+    while let Some(CascadeStep::Gone(index)) = job.steps.front().and_then(|step| step.cascade) {
+        if job.bounded_reads > 0 && cx.now < context.deadline() {
+            cx.end_independent_writes(context);
+            job.bounded_reads = 0;
+        }
+        let bounded = match job.bounded_reads {
+            0 => (cx.plan_independent_writes(context, 120, 120_000)).is_ok(),
+            reads => reads < READS_PER_BOUND,
+        };
+        if bounded {
+            job.bounded_reads += 1;
+            return;
+        }
+        job.steps.pop_front();
+        let entry = job.cancelling_regular[index].clone();
+        (job.cancel_report).hold_legs(&[&entry], HELD_LEG, &mut job.steps);
+    }
+}
+/// The bound is not for the orders the trader named, nor one read's for another entry's legs.
+fn end_cleanup(cx: &mut Cx<'_, Pending>, job: &mut Job, context: &Context) {
+    let next = job.steps.front().and_then(|step| step.cascade);
+    if matches!(next, Some(CascadeStep::Gone(_))) {
+        return;
+    }
+    let read = std::mem::take(&mut job.bounded_reads) > 0;
+    if read || next.is_none() {
         cx.end_independent_writes(context);
     }
 }
@@ -3543,6 +3570,7 @@ impl Okx {
         for (offset, next) in follow.into_iter().enumerate() {
             job.steps.insert(offset, next);
         }
+        admit_gone_read(cx, job, &request.context);
         let plan = job.plan.clone().expect("admitted Plan");
         if job.steps.is_empty() {
             if let Some(refusal) = (job.cancel_report).refusal(response.status, &job.cascade) {
@@ -4461,10 +4489,7 @@ impl Okx {
                 .collect();
             job.cancel_report
                 .hold_legs(&refused, HELD_LEG, &mut job.steps);
-            read_gone_entries(job, &acks, &requested, || {
-                let admitted = cx.plan_independent_writes(&request.context, 120, 120_000);
-                admitted.is_ok()
-            });
+            read_gone_entries(job, &acks, &requested);
             // 51400 covers a fill too: each such order's own status decides (TEAL-1262).
             for (ack, target) in acks.iter().zip(&requested) {
                 if ack.s_code == "51400" {
@@ -4508,6 +4533,7 @@ impl Okx {
         } else {
             job.effective = true;
         }
+        admit_gone_read(cx, job, &request.context);
         let cancel_refusal = if job.steps.is_empty() {
             job.cancel_report.refusal(response.status, &job.cascade)
         } else {
@@ -4533,7 +4559,7 @@ impl Okx {
             let (call, swaps) = (next_call(job), job.swap.is_some());
             match self.next_slot(cx, &plan, &request, call) {
                 Ok(slot) => {
-                    if let Some(job) = self.trading.jobs.get(&request.command) {
+                    if let Some(job) = self.trading.jobs.get_mut(&request.command) {
                         end_cleanup(cx, job, &request.context);
                     }
                     self.issue(cx, request.command, slot)
@@ -5733,6 +5759,7 @@ fn job(steps: Vec<Step>, finish: Finish) -> Job {
         cascade: Vec::new(),
         brackets: Vec::new(),
         cancelling_regular: Vec::new(),
+        bounded_reads: 0,
         lost: Vec::new(),
         named: Vec::new(),
     }

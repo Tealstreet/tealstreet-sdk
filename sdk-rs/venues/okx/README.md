@@ -272,8 +272,11 @@ any of those (TEAL-1361): it may have filled, and then they protect a position. 
 only when its row reads cancelled with a fill of exactly zero. Anything else keeps them, each reported
 as not sent, and the entry gets the result its row proves. A read that fails in any way (an error
 status, an unreadable answer, a timeout, a dropped connection) keeps only that entry's own legs; the
-other cancels still go out. The read goes out at once, before any batch still waiting: its
-clean-up is bounded to 120 calls, so a large cancel could use them up ahead of it.
+other cancels still go out. The reads go out behind every
+plain cancel, which never waits for them, and before the stops. The bound of 120 s that lets the other
+cancels go on is taken as a read goes out, and anew after each read that comes back in time. After 20
+reads in a row without any answer the entries left are not read, and their legs are kept. The same goes
+where the engine gives no bound, as when the last plain batch had a refused order.
 
 `51400` stays quiet behind any genuine sibling failure, its row Unknown. On the protective cancel/replace path, which still
 stops on a nonzero envelope, an already-absent row supplies the native code/reason
