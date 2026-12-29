@@ -8524,6 +8524,16 @@ impl<V: Venue> Engine<V> {
                     return;
                 }
                 let mut command = command;
+                // TEAL-1370: `close` only ever reduces a position, so every venue gets it as
+                // reduce-only. Spot has no position; an unlisted market is not taken for Spot.
+                if let Command::PlaceOrders { orders, .. } = &mut command {
+                    for order in orders.iter_mut().filter(|o| o.close == Some(true)) {
+                        let market = cx.store.market(&order.symbol);
+                        if market.is_none_or(|market| market.is_spot != Some(true)) {
+                            order.reduce_only = Some(true);
+                        }
+                    }
+                }
                 if let Command::PlaceOrders { command, orders } = &mut command
                     && let Some(reason) = orders.iter_mut().find_map(|order| {
                         order.settle_trigger(
@@ -14542,6 +14552,7 @@ mod placement_ack_tests {
     struct StoredOnly {
         needs_stored: bool,
         sent: Vec<String>,
+        placed: Vec<crate::model::PlaceOrderOpts>,
     }
 
     fn order(id: &str) -> Order {
@@ -14609,7 +14620,10 @@ mod placement_ack_tests {
         }
         fn on_command(&mut self, cx: &mut Cx<'_, ()>, command: Command) {
             match command {
-                Command::PlaceOrders { command, .. } => cx.done(command, r#"["7","8"]"#.into()),
+                Command::PlaceOrders { command, orders } => {
+                    self.placed.extend(orders);
+                    cx.done(command, r#"["7","8"]"#.into());
+                }
                 Command::CancelOrders { command, ids } => {
                     if let Some(id) = ids.iter().find(|id| cx.store.order(id).is_none()) {
                         cx.fail(command, format!("Order {id} not found"));
@@ -14641,6 +14655,7 @@ mod placement_ack_tests {
         let mut engine = crate::test_support::seeded_engine(StoredOnly {
             needs_stored,
             sent: Vec::new(),
+            placed: Vec::new(),
         });
         engine.start(0.);
         engine
@@ -14689,6 +14704,64 @@ mod placement_ack_tests {
                 Action::ClearTimer { .. } => None,
                 _ => armed,
             })
+    }
+
+    /// TEAL-1370: an order marked `close` only ever reduces a position. Spot has none, and
+    /// an order not marked `close` keeps its own flag.
+    #[test]
+    fn a_close_order_reaches_every_venue_as_reduce_only_except_on_spot() {
+        for (symbol, is_spot) in [
+            ("PERP", Some(Some(false))),
+            ("UNSET", Some(None)),
+            ("SPOT", Some(Some(true))),
+            ("UNLISTED", None),
+        ] {
+            for kind in ["limit", "market", "stop_market", "take_profit_market"] {
+                for close in [None, Some(false), Some(true)] {
+                    for reduce_only in [None, Some(false), Some(true)] {
+                        let mut engine = engine(false);
+                        let markets = is_spot.map(|is_spot| {
+                            let mut market: crate::model::Market =
+                                serde_json::from_value(serde_json::json!({
+                                    "id": symbol, "symbol": symbol, "base": symbol, "quote": "USD",
+                                    "active": true,
+                                    "precision": {"amount": 1, "price": 1},
+                                    "limits": {"amount": {"min": 1, "max": 100},
+                                               "leverage": {"min": 1, "max": 10}}
+                                }))
+                                .unwrap();
+                            market.is_spot = is_spot;
+                            market
+                        });
+                        engine
+                            .store_mut()
+                            .set_markets(markets.into_iter().collect());
+                        let sent: crate::model::PlaceOrderOpts =
+                            serde_json::from_value(serde_json::json!({
+                                "symbol": symbol, "type": kind, "side": "sell", "amount": 2,
+                                "price": 90, "close": close, "reduceOnly": reduce_only
+                            }))
+                            .unwrap();
+                        engine.handle(
+                            0.,
+                            Event::Command(Command::PlaceOrders {
+                                command: 1,
+                                orders: vec![sent.clone()],
+                            }),
+                        );
+                        let mut expected = sent;
+                        if close == Some(true) && is_spot != Some(Some(true)) {
+                            expected.reduce_only = Some(true);
+                        }
+                        assert_eq!(
+                            serde_json::to_value(&engine.venue.placed).unwrap(),
+                            serde_json::to_value([expected]).unwrap(),
+                            "{symbol} {kind} close {close:?} reduce-only {reduce_only:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // AGT-120: an order that can only reduce never carries legs, on any venue; the whole

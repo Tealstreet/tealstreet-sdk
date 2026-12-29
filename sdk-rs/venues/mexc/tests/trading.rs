@@ -4718,3 +4718,24 @@ fn http_write_refusal_keeps_the_venue_code_and_request_class() {
         assert_eq!((error.kind, error.outcome), by_status, "{status} {body}");
     }
 }
+
+/// TEAL-1370: a sized close names the native close side, never the one that opens.
+#[test]
+fn a_sized_close_order_closes_the_held_side() {
+    let mut e = with_long_position();
+    let opts: PlaceOrderOpts = serde_json::from_str(
+        r#"{"symbol":"BTCUSDT","type":"limit","side":"sell","amount":60,"price":60000,"close":true}"#,
+    )
+    .unwrap();
+    e.handle(
+        400.0,
+        Event::Command(Command::PlaceOrders {
+            command: 9,
+            orders: vec![opts],
+        }),
+    );
+    let sent = requests(&mut e);
+    let body = sent[0].body.clone().unwrap();
+    assert!(body.contains("\"side\":4"), "{body}");
+    assert!(body.contains("\"reduceOnly\":true"), "{body}");
+}

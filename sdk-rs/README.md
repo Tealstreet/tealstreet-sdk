@@ -277,6 +277,9 @@ the order straight on the book. `Venue::trigger_entries` says what a venue does 
 | Backpack                                  | sent as typed: its limit and market orders take a trigger                                       |
 | Every other venue                         | refused `NotSent`                                                                               |
 
+An order marked `close` only ever reduces a position: outside Spot the engine also marks it
+`reduceOnly` before the venue sees it (TEAL-1370).
+
 `close` with a trigger is refused everywhere the order would become a `conditional`. A flag the
 venue's trigger order cannot carry is refused, never dropped. A typed `conditional` with
 `reduceOnly` is refused by the same rule where the table says so: OKX used to drop the flag,

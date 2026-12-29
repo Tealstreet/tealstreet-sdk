@@ -71,6 +71,10 @@ for every venue and order kind (`PlaceOrderOpts::position_only_buy`, TEAL-1255):
 so it would spend cash. The whole command is refused. A Spot sell with either flag is sent as a plain
 cash sell, so an adapter must accept it and leave the flag off the wire.
 
+An order marked `close` only ever reduces a position (TEAL-1370). On every market that is not Spot the
+engine sets `reduceOnly` on it before any lock, fence or venue sees it, so an adapter reads `reduce_only`
+alone: one-way mode sends the flag, hedge mode names the held side.
+
 The capability `refusesRestingEntryLegs` (TEAL-1181, extension word bit 1) says the venue cannot tie
 a stop-loss or take-profit to a limit that may rest. The engine refuses such an order whole, `NotSent`,
 before any venue sees it. Binance Spot and Kraken Spot report it too (TEAL-1285); without

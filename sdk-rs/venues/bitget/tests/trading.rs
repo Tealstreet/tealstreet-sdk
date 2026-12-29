@@ -2831,3 +2831,25 @@ fn a_refused_entry_is_left_out_of_the_stop_and_the_warning() {
     assert!(!run.is_ok(), "the entry's refusal is still reported");
     assert!(run.warnings().is_empty());
 }
+
+/// TEAL-1370: one-way mode takes `reduceOnly`; classic hedge mode takes `tradeSide: close` with
+/// the held side in `side`.
+#[test]
+fn a_close_order_reduces_in_both_position_modes() {
+    for hedged in [false, true] {
+        let mut h = Harness::classic();
+        h.engine.store_mut().set_hedged(hedged);
+        let mut o = limit();
+        o["side"] = json!("sell");
+        o["close"] = json!(true);
+        place(&mut h, vec![o]);
+        let (_, p) = body(&mut h, "/batch-place-order");
+        let o = &p["orderList"][0];
+        assert_eq!(o["side"], if hedged { "buy" } else { "sell" });
+        assert_eq!(o.get("tradeSide"), hedged.then(|| json!("close")).as_ref());
+        assert_eq!(
+            o.get("reduceOnly"),
+            (!hedged).then(|| json!("YES")).as_ref()
+        );
+    }
+}
