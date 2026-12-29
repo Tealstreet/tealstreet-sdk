@@ -128,6 +128,10 @@ impl Adapter {
             let mut skipped = Vec::new();
             let mut refused: Vec<Value> = Vec::new();
             let mut positions = self.open_closable();
+            // Closed from the answer of the read below, never from an out-of-date list.
+            let waiting: Vec<Value> = positions
+                .extract_if(.., |position| self.needs_list(position))
+                .collect();
             for attempt in 0..=NUKE_CLOSE_RETRIES {
                 let mut failed = Vec::new();
                 let close_attempted = !positions.is_empty();
@@ -181,7 +185,12 @@ impl Adapter {
                             json!({"message":"Nuke was interrupted when the account closed. Check your orders and positions before trying again.","outcome":"unknown","partialOrderIds":ids}),
                         );
                     }
-                    let read = self.read_fresh_positions().await;
+                    let unread = attempt == 0 && !waiting.is_empty();
+                    let read = if unread {
+                        self.fresh_read(super::close::READ_LIMIT_MS).await
+                    } else {
+                        self.read_fresh_positions().await
+                    };
                     let store_open = self.open_closable();
                     let open = match read {
                         Ok(answer) => {
@@ -196,6 +205,11 @@ impl Adapter {
                         Err(error) => {
                             close_failures = still_open_failures(failed, &store_open);
                             let cause = error["message"].as_str().unwrap_or("read failed");
+                            for position in waiting.iter().filter(|_| unread) {
+                                let symbol = position["symbol"].as_str().unwrap_or("unknown");
+                                let error = json!({"message":format!("not sent, {cause}"),"outcome":"notSent"});
+                                close_failures.push(named(error, "close", symbol));
+                            }
                             let named = describe_open(&store_open);
                             let left = if named.is_empty() {
                                 String::new()
@@ -275,10 +289,9 @@ impl Adapter {
                     });
                     open
                 };
-                let complete = || self.snapshot()["loaded"]["positionsComplete"] == true;
                 // The venue may still be reading the list that the close moved.
                 for _ in 0..NUKE_FLAT_SETTLE_MS / NUKE_CLOSE_RETRY_MS {
-                    if complete() && left_open().is_empty() {
+                    if self.list_complete() && left_open().is_empty() {
                         break;
                     }
                     safe_cex_algos::executor::sleep_ms(NUKE_CLOSE_RETRY_MS).await;
@@ -286,7 +299,7 @@ impl Adapter {
                 let left = describe_open(&left_open());
                 if !left.is_empty() {
                     failures.push(json!({"message": format!("{NUKE_NOT_CONFIRMED}: These positions may still be open: {left}")}));
-                } else if !complete() {
+                } else if !self.list_complete() {
                     failures.push(json!({"message": NUKE_NOT_CONFIRMED}));
                 }
             }

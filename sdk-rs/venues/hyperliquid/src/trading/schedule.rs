@@ -72,6 +72,7 @@ impl Hyperliquid {
                 linked_entry: false,
                 entry_link: None,
                 stop_move: None,
+                cover: None,
                 fills: None,
                 batch: None,
                 result: None,

@@ -76,6 +76,7 @@ enum CommandIn {
     CancelOrders {
         command: u32,
         ids: Vec<String>,
+        without_stop: bool,
     },
     CancelVisibleOrder {
         command: u32,
@@ -405,10 +406,13 @@ struct PlaceOrdersIn {
 }
 
 #[derive(Deserialize)]
-#[serde(expecting = "struct variant CommandIn::CancelOrders with 2 elements")]
+#[serde(expecting = "struct variant CommandIn::CancelOrders with 3 elements")]
 struct CancelOrdersIn {
     command: u32,
     ids: Vec<String>,
+    /// Absent from every caller but the trader's own "cancel anyway" (TEAL-1267).
+    #[serde(default, rename = "withoutStop")]
+    without_stop: bool,
 }
 
 #[derive(Deserialize)]
@@ -793,8 +797,16 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             CommandIn::PlaceOrders { command, orders }
         }
         Op::CancelOrders => {
-            let CancelOrdersIn { command, ids } = payload(json)?;
-            CommandIn::CancelOrders { command, ids }
+            let CancelOrdersIn {
+                command,
+                ids,
+                without_stop,
+            } = payload(json)?;
+            CommandIn::CancelOrders {
+                command,
+                ids,
+                without_stop,
+            }
         }
         Op::CancelVisibleOrder => {
             let CancelVisibleOrderIn { command, order } = payload(json)?;
@@ -1143,7 +1155,14 @@ impl From<CommandIn> for Command {
             }
             CommandIn::RepairSubscription { topic } => Self::RepairSubscription(topic),
             CommandIn::PlaceOrders { command, orders } => Self::PlaceOrders { command, orders },
-            CommandIn::CancelOrders { command, ids } => Self::CancelOrders { command, ids },
+            CommandIn::CancelOrders {
+                command,
+                ids,
+                without_stop: false,
+            } => Self::CancelOrders { command, ids },
+            CommandIn::CancelOrders { command, ids, .. } => {
+                Self::CancelOrdersWithoutStop { command, ids }
+            }
             #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
             CommandIn::CancelOrdersWithSymbols { command, orders } => {
                 Self::CancelOrdersWithSymbols {

@@ -15,12 +15,12 @@ const FIRST: CommandId = 100;
 
 fn limit(symbol: &str, side: &str, price: f64) -> PlaceOrderOpts {
     serde_json::from_value(json!({
-        "symbol": symbol, "type": "limit", "side": side, "amount": 0.001, "price": price
+        "symbol": symbol, "type": "limit", "side": side, "amount": 1, "price": price
     }))
     .expect("fixture order")
 }
 
-/// The AGT-125 burst shape: far-from-market tiny limits, alternating markets.
+/// The AGT-125 burst shape: far-from-market limits, alternating markets.
 fn tap(index: usize) -> PlaceOrderOpts {
     if index.is_multiple_of(2) {
         limit("BTC-PERP", "buy", 50. + index as f64)
@@ -273,7 +273,7 @@ fn one_refused_row_fails_only_its_own_command() {
         statuses(vec![
             json!({"resting":{"oid":201}}),
             json!({"error":"Insufficient margin to place order. asset=1"}),
-            json!({"filled":{"totalSz":"0.001","avgPx":"52","oid":203}}),
+            json!({"filled":{"totalSz":"1","avgPx":"52","oid":203}}),
         ])
     });
     assert_eq!(trace.sizes(), [1, 3], "no resend of any row");
@@ -369,12 +369,13 @@ fn a_short_batch_reply_proves_nothing_for_any_command() {
 #[test]
 fn only_plain_placements_on_the_same_dex_join_and_queue_order_holds() {
     let mut stop: PlaceOrderOpts = serde_json::from_value(json!({
-        "symbol":"BTC-PERP","type":"stop_market","side":"sell","amount":0.001,"price":40,
+        "symbol":"BTC-PERP","type":"stop_market","side":"sell","amount":1,"price":40,
         "reduceOnly":true
     }))
     .unwrap();
     stop.client_order_id = None;
     let mut bracketed = limit("BTC-PERP", "buy", 60.);
+    bracketed.amount = 1.;
     bracketed.stop_loss = Some(40.);
     let commands = vec![
         vec![tap(0)],

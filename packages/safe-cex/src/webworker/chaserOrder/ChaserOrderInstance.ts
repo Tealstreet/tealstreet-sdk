@@ -41,8 +41,6 @@ export class ChaserOrderInstance {
   private _lastPartialFillAt = 0;
   // The captured exchange is this chase's account/session generation; disposal retires it.
   readonly exchange: Exchange;
-  readonly capacityRefusedCancelIds = new Set<string>();
-  repricingCancel?: { ids: readonly string[]; succeeded: Promise<boolean> };
   pendingPlacement?: Promise<string[]>;
 
   constructor(exchange: Exchange, options: ChaserOrderOptions) {

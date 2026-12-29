@@ -312,6 +312,7 @@ impl Hyperliquid {
                 crate::account::Placement {
                     order: order.clone(),
                     at: cx.now,
+                    with_legs: record.with_legs,
                 },
             );
         }

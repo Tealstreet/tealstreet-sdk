@@ -139,6 +139,14 @@ fn cancellation_keeps_routing_symbols_and_partial_errors_keep_real_ids() {
     )
     .unwrap();
     assert!(matches!(command, Command::CancelOrders { ids, .. } if ids == ["7"]));
+    let command = translate(
+        "cancelOrders",
+        &json!([[{"id":"7","symbol":"BTC-PERP"}], null, {"withoutStop": true}]),
+        1,
+        &safe_cex_engine::Capabilities::BASE,
+    )
+    .unwrap();
+    assert!(matches!(command, Command::CancelOrdersWithoutStop { ids, .. } if ids == ["7"]));
     let mut error = VenueError::new("lost").outcome(Outcome::Unknown);
     error.partial = Some(Box::new(Partial {
         order_ids: vec!["7".into()],
@@ -648,7 +656,12 @@ fn wait_market(port: &Port) {
 async fn nuke_empty_positions_need_completeness() {
     LocalSet::new()
         .run_until(async {
-            for (complete, later) in [(false, false), (true, true), (false, true)] {
+            for (complete, stale, later) in [
+                (false, false, false),
+                (true, false, true),
+                (false, false, true),
+                (true, true, true),
+            ] {
                 let port = Rc::new(Port::default());
                 wait_market(&port);
                 port.store
@@ -657,6 +670,12 @@ async fn nuke_empty_positions_need_completeness() {
                     .as_mut()
                     .unwrap()
                     .positions_complete = complete;
+                port.store
+                    .borrow_mut()
+                    .loaded
+                    .as_mut()
+                    .unwrap()
+                    .positions_stale = stale;
                 let cx = AlgoCx::new(port.clone(), Scope::new());
                 ExecFactory::default()
                     .handle(
@@ -671,13 +690,19 @@ async fn nuke_empty_positions_need_completeness() {
                     let result = events.iter().find(|(op, _)| op == "exec-result");
                     result.map(|(_, result)| result["success"] == true)
                 };
-                assert_eq!(reported(&port), complete.then_some(true));
+                assert_eq!(reported(&port), (complete && !stale).then_some(true));
                 port.store
                     .borrow_mut()
                     .loaded
                     .as_mut()
                     .unwrap()
                     .positions_complete = later;
+                port.store
+                    .borrow_mut()
+                    .loaded
+                    .as_mut()
+                    .unwrap()
+                    .positions_stale = false;
                 tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
                 assert!(port.commands.borrow().is_empty());
                 assert_eq!(reported(&port), Some(later));

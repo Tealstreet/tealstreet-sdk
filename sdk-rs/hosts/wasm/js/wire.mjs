@@ -43,6 +43,8 @@ export const SECTION = {
   OPTION_TICKERS: 37,
   TICKER_RECEIPTS: 38,
   POSITIONS_COMPLETE_EXCEPT: 39,
+  // Read by frame-fed engines only; a page store skips it.
+  TICKER_REFERENCES: 40,
 };
 
 export const NONE = 0xffffffff;
@@ -1248,6 +1250,8 @@ export class Frame {
     const extra = section.length >= 16 ? this.view.getUint32(section.offset + 12, true) : 0;
     record.reduceOnlyMarket = (extra & 1) !== 0;
     record.refusesRestingEntryLegs = (extra & 2) !== 0;
+    record.attachedStopStartsWhenWhole = (extra & 4) !== 0;
+    record.linkedSellExits = (extra & 8) !== 0;
     // Never framed: a mirror never asks for the referral code, only the engine that signs does.
     record.referrer = false;
     return record;

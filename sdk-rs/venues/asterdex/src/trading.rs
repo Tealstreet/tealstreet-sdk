@@ -335,6 +335,8 @@ enum Call {
     Modify {
         id: String,
         symbol: String,
+        /// It asks for the price and size the order already has, once rounded.
+        unchanged: bool,
     },
     /// Reaches orders the store has not seen; their rows follow from the stream.
     CancelSymbol(String),
@@ -1358,6 +1360,18 @@ impl AsterDex {
             }
             outcome => outcome,
         };
+        // The order already rests as asked. Any other modify refused this way stays a refusal.
+        let already_there = matches!(
+            (call, &outcome),
+            (
+                Call::Modify {
+                    unchanged: true,
+                    ..
+                },
+                Err((INVALID_MODIFICATION, _))
+            )
+        );
+        let outcome = if already_there { Ok("") } else { outcome };
         let replied = outcome.is_ok();
         // A 429 or a documented rate-limit code (-1003 TOO_MANY_REQUESTS, -1015
         // TOO_MANY_ORDERS) may have placed the order: a guarded leg's outcome is unknown.
@@ -1488,7 +1502,11 @@ impl AsterDex {
                     }
                 }
             }
-            (Call::Modify { id, symbol }, Ok(body)) => {
+            (Call::Modify { .. }, Ok(_)) if already_there => {
+                modify_proven = true;
+                Ok(())
+            }
+            (Call::Modify { id, symbol, .. }, Ok(body)) => {
                 let ack = serde_json::from_str::<ModifyAck>(body)
                     .ok()
                     .filter(|ack| ack.order_id.as_ref().is_some_and(|own| own.matches(&id)));
@@ -2350,6 +2368,8 @@ impl AsterDex {
             Call::Modify {
                 id: order.id.clone(),
                 symbol: order.symbol.clone(),
+                unchanged: num::format(price) == num::format(order.price)
+                    && num::format(quantity) == num::format(order.amount),
             },
         );
         job.result = Some(serde_json::to_string(&[&order.id]).unwrap_or_default());
@@ -2799,6 +2819,8 @@ fn protective_failure(code: i64, message: String) -> VenueError {
 /// failure, a non-JSON HTTP error or an unproven acknowledgement.
 /// REDUCE_ONLY_REJECT: nothing on the order's side to reduce.
 const REDUCE_ONLY_REJECT: i64 = -2022;
+/// "invalid order modification": undocumented, and Aster's answer to a modify that changes nothing.
+const INVALID_MODIFICATION: i64 = -2033;
 
 /// The user's words for a native refusal. A reduce-only refusal reads as the
 /// engine's one text on every venue; Aster's own words stay the venue message.

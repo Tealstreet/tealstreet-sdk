@@ -1,6 +1,7 @@
 //! Hyperliquid perpetuals: typed, deterministic state machines without I/O.
 mod account;
 mod candle_read;
+mod exchange_cancel;
 mod history;
 pub mod sign;
 mod socket_codec;
@@ -1438,6 +1439,21 @@ impl Venue for Hyperliquid {
         true
     }
 
+    fn splits_cancels() -> bool {
+        true
+    }
+    /// One signed action cancels any number of orders and answers for each.
+    fn cancel_group(
+        &self,
+        _order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        safe_cex_engine::cancel_split::CancelGroup {
+            key: 1,
+            max: usize::MAX,
+            one_symbol: false,
+        }
+    }
+
     /// Hyperliquid's flat minimum order value; metadata does not publish it.
     fn order_minimum(
         &self,
@@ -1552,6 +1568,9 @@ impl Venue for Hyperliquid {
                 // reduceOnlyCanceled (gitbook api/info-endpoint, TEAL-486). Spot has no positions.
                 enforces_reduce_only: true,
                 reduce_only_market: true,
+                // Live 2026-12-27 (TEAL-1267): the mark crossed the trigger of a part-filled
+                // entry's stop and it did not fire; cancelling that entry cancelled it.
+                attached_stop_starts_when_whole: true,
                 referrer: true,
                 ..safe_cex_engine::Capabilities::BASE
             }

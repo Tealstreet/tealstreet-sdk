@@ -160,6 +160,21 @@ the TS reference does. Any algo entry (`conditional`, `stop_market`,
 be placed without it; the whole command now refuses before any write with the
 engine's shared `stop_entry_legs_refusal` copy. A zero leg still means "none".
 
+## Attached legs on the wrong side (TEAL-1173)
+
+An entry's stop-loss and take-profit go out after the entry, and OKX judges them at the
+price then. A leg past its reference is refused (51304, 51279, …) with the entry already
+filled or resting. `plan_place` refuses the whole command before any write, through the
+engine's shared `protective_amend::attached_leg_refusal`: against the leg's own trigger
+source (mark for a stop, last for a target, unless the order names one) and against a
+resting limit's price. So a target between a resting entry and the market is refused too;
+OKX does not take it (live, 51279). Without a price seen within 5 s only a limit entry's stop is
+judged, against its limit: a marketable limit fills at the market, so its target may be right.
+A mark or index counts only once OKX's own channel delivered it: the REST seed fills both with the
+last price. Prices are compared as they are sent, rounded to the market's step.
+A leg that fails for any other reason is `notSent` or `unknown` under its `role`, with the
+entry's ID kept.
+
 ## Entire-position TP/SL (AGT-68, AGT-98)
 
 OKX keeps one entire-position (`closeFraction=1`) TP/SL algo per position and
@@ -522,6 +537,11 @@ genuine signature answers still receive only one retry before permanent refusal.
 Public/frame-fed, non-EEA and already-configured refresh paths retain their
 existing behavior. No startup step places or replays a trading write.
 
+OKX answers a price read with every market of that kind, listed for the account or not. An account
+with no market of a kind (an EU account that lists only X-Perps, asked for perpetual swaps) matches no
+row, and that part still counts as read (TEAL-1349). It is read again when a row cannot be read, or when the
+account does list such markets and none of them got a row.
+
 ## Ordinary-order history coverage
 
 An explicit range older than seven days reads ordinary recent history first,
@@ -598,7 +618,15 @@ disable OKX's automatic size reduction for insufficient funds. Use a sized
 stop-loss or take-profit for a native `conditional` order. To send a
 standalone OCO, submit a sell `conditional` with a base amount, both
 `stopLoss` and `takeProfit`, and no separate `price` or `triggerPrice`.
-Both legs trigger on the last trade and execute at market. A generic buy
+Both legs trigger on the last trade and execute at market. `linkedSellExits` says
+so to hosts (TEAL-1285); `reduceOnly` and `close` are accepted on it and not sent. A
+buy pair, or a sell whose take profit is not above its stop loss, is refused before
+sending, never split into two orders. Moving one leg goes
+through amend-algos and keeps the other. OKX can't remove one: on Spot it answers
+`51543`, "you can only adjust the price and quantity", so cancelling one leg alone is
+refused before sending and both are cancelled together. Checked live 2026-12-27, with a
+minimum-size pair: it reserves the coins once, each side moves in place under the same
+algoId, and when one side fires the algo reads `effective` and the other is gone. A generic buy
 trigger requires an execution limit because OKX documents base-currency
 market buy sizing for `conditional` and regular market orders only.
 A sell with `reduceOnly` or `close` is sent as a plain cash sell: it can only

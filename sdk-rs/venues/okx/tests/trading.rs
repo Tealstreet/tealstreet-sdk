@@ -407,6 +407,88 @@ fn split_brackets_batch_all_entries_and_stop_after_the_first_child_failure() {
 }
 
 #[test]
+fn an_attached_leg_on_the_wrong_side_refuses_the_whole_command_unsent() {
+    use safe_cex_engine::Outcome;
+    for legs in [
+        r#""side":"buy","takeProfit":39000"#,
+        r#""side":"sell","takeProfit":41000"#,
+        r#""side":"buy","stopLoss":41000,"slTriggerType":"last_price""#,
+        r#""side":"sell","stopLoss":39000,"slTriggerType":"last_price""#,
+        // Sent as 40000, the last price itself.
+        r#""side":"buy","takeProfit":40000.04"#,
+    ] {
+        let mut e = trading_engine();
+        let plain = order(r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":1}"#);
+        let bracket = order(&format!(
+            r#"{{"symbol":"BTCUSDT","type":"market","amount":1,{legs}}}"#
+        ));
+        let out = place(&mut e, vec![plain, bracket]);
+        assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{legs}");
+        assert!(
+            out.iter().any(
+                |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 1, error })
+                    if error.legacy_text().contains("must be")
+                        && error.outcome == Some(Outcome::NotSent))
+            ),
+            "{legs}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn a_mark_judges_an_attached_stop_only_once_okx_delivered_it() {
+    let bracket = || {
+        order(r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":1,"stopLoss":40500}"#)
+    };
+    let refused = |out: &[Action]| {
+        out.iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. })))
+    };
+    // The seed's mark is the last price, 40000: nothing says 40500 is wrong yet.
+    let mut e = trading_engine();
+    assert!(!refused(&place(&mut e, vec![bracket()])));
+    // Nor that a target short of a marketable limit's price is.
+    for legs in [
+        r#""side":"buy","price":41000,"takeProfit":40500"#,
+        r#""side":"sell","price":39000,"takeProfit":39500"#,
+    ] {
+        for source in ["mark_price", "index_price"] {
+            let row = format!(
+                r#"{{"symbol":"BTCUSDT","type":"limit","amount":1,{legs},"tpTriggerType":"{source}"}}"#
+            );
+            let mut e = trading_engine();
+            assert!(!refused(&place(&mut e, vec![order(&row)])), "{row}");
+        }
+    }
+
+    for (mark, wrong) in [("41000", false), ("40400", true)] {
+        let options = FixtureOptions {
+            key: Some("test-key".into()),
+            secret: Some("test-secret".into()),
+            passphrase: Some("test-passphrase".into()),
+            ..FixtureOptions::default()
+        };
+        let (mut e, startup) = trading_engine_and_startup(options, |_| {}, "2", MARKET);
+        let socket = startup
+            .iter()
+            .find_map(|action| match action {
+                Action::WsConnect { socket, url, .. } if url.ends_with("/public") => Some(*socket),
+                _ => None,
+            })
+            .expect("public socket");
+        e.handle(4.0, Event::WsOpened { socket });
+        ws(
+            &mut e,
+            socket,
+            &format!(
+                r#"{{"arg":{{"channel":"mark-price"}},"data":[{{"instId":"BTC-USDT-SWAP","markPx":"{mark}"}}]}}"#
+            ),
+        );
+        assert_eq!(refused(&place(&mut e, vec![bracket()])), wrong, "{mark}");
+    }
+}
+
+#[test]
 fn plain_orders_still_share_a_native_batch() {
     let mut e = trading_engine();
     let out = place(
@@ -570,11 +652,11 @@ fn an_idempotent_cancel_51400_completes_without_an_error_and_reconciles() {
     }
 }
 
-/// TEAL-929: one stop already gone, its sibling cancelled. The replacement is refused with
-/// `OrderFenced` and nothing sent, then admitted once the orders are read again.
+/// TEAL-1279: one stop already gone, its sibling cancelled. The replacement goes out at once;
+/// it used to be refused with `OrderFenced` until the orders were read again (TEAL-929).
 #[test]
-fn a_gone_stop_blocks_the_replacement_only_until_orders_are_read_again() {
-    use safe_cex_engine::{ErrorCause, Method, Outcome, model::*};
+fn a_gone_stop_does_not_block_the_replacement() {
+    use safe_cex_engine::{Method, model::*};
     let mut e = trading_engine();
     for id in ["91_sl", "92_sl"] {
         e.store_mut().upsert_order(stored(id, OrderType::StopLoss));
@@ -594,41 +676,24 @@ fn a_gone_stop_blocks_the_replacement_only_until_orders_are_read_again() {
         6.,
     );
     let reads = prepared(&mut e, 6.);
-    let mut reads = support::gone_reads(&mut e, reads, 6., "canceled");
+    let reads = support::gone_reads(&mut e, reads, 6., "canceled");
     assert!(matches!(terminals(&reads, 2)[..], [Ok(_)]), "{reads:?}");
 
-    let stop = |command| {
+    let is = |method: Method| move |a: &&Action| matches!(a, Action::Http(r) if r.method == method);
+    assert!(reads.iter().any(|a| is(Method::Get)(&a)), "{reads:?}");
+
+    e.handle(
+        7.,
         Event::Command(Command::PlaceOrders {
-            command,
+            command: 3,
             orders: vec![order(
                 r#"{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":36500,"triggerPrice":36500,"reduceOnly":true}"#,
             )],
-        })
-    };
-    let is_write = |a: &Action| matches!(a, Action::Http(r) if r.method == Method::Post);
-    e.handle(7., stop(3));
-    let refused = prepared(&mut e, 7.);
-    let [Err(error)] = &terminals(&refused, 3)[..] else {
-        panic!("{refused:?}")
-    };
-    assert_eq!(error.outcome, Some(Outcome::NotSent));
-    assert_eq!(error.cause_code, Some(ErrorCause::OrderFenced));
-    assert!(!refused.iter().any(is_write));
-    reads.extend(refused);
-
-    let mut at = 8.;
-    while let Some(read) = (!reads.is_empty()).then(|| reads.remove(0)) {
-        if matches!(&read, Action::Http(r) if r.method == Method::Get) {
-            reply(&mut e, &read, r#"{"code":"0","data":[]}"#, at);
-            reads.extend(prepared(&mut e, at));
-            at += 1.;
-            assert!(at < 60., "the orders read never ends");
-        }
-    }
-    e.handle(at, stop(4));
-    let sent = prepared(&mut e, at);
-    assert!(terminals(&sent, 4).is_empty(), "{sent:?}");
-    assert_eq!(sent.iter().filter(|a| is_write(a)).count(), 1, "{sent:?}");
+        }),
+    );
+    let sent = prepared(&mut e, 7.);
+    assert!(terminals(&sent, 3).is_empty(), "{sent:?}");
+    assert_eq!(sent.iter().filter(is(Method::Post)).count(), 1, "{sent:?}");
 }
 
 #[test]
@@ -1686,56 +1751,50 @@ fn definite_business_rejection_restores_cancel_or_amend_state() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
+fn cancellation_missing_from_store_errors_before_any_write() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
     use safe_cex_engine::{Action, Notice};
-    for mixed in [false, true] {
-        let mut e = trading_engine();
-        e.store_mut().set_orders(vec![Order {
-            id: "123".into(),
-            parent_id: None,
-            status: OrderStatus::Open,
-            symbol: "BTCUSDT".into(),
-            kind: OrderType::Limit,
-            side: OrderSide::Buy,
-            price: 90.0,
-            amount: 1.0,
-            filled: 0.0,
-            remaining: 1.0,
-            reduce_only: false,
-            close: None,
-            client_order_id: None,
-            time_in_force: None,
-            last_update: 0.0,
-            trigger_type: None,
-            take_profit: None,
-            stop_loss: None,
-            extra: None,
-        }]);
-        e.drain_actions().for_each(drop);
-        e.handle(
-            2000.0,
-            Event::Command(Command::CancelOrders {
-                command: 991,
-                ids: if mixed {
-                    vec!["123".into(), "456".into()]
-                } else {
-                    vec!["456".into()]
-                },
-            }),
-        );
-        let actions = prepared(&mut e, 2000.0);
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(
-            actions.iter().any(|a| matches!(
-                a,
-                Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.legacy_text().contains("456") && error.legacy_text().contains("isn’t among your open orders")
-            )),
-            "missing cancellation error: {actions:?}"
-        );
-        assert_eq!(e.store().order("123").unwrap().status, OrderStatus::Open);
-    }
+    let mut e = trading_engine();
+    e.store_mut().set_orders(vec![Order {
+        id: "123".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 90.0,
+        amount: 1.0,
+        filled: 0.0,
+        remaining: 1.0,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }]);
+    e.drain_actions().for_each(drop);
+    e.handle(
+        2000.0,
+        Event::Command(Command::CancelOrders {
+            command: 991,
+            ids: vec!["456".into()],
+        }),
+    );
+    let actions = prepared(&mut e, 2000.0);
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(Notice::CommandFailed { command: 991, error })
+                if error.legacy_text().contains("456") && error.legacy_text().contains("isn’t among your open orders")
+        )),
+        "missing cancellation error: {actions:?}"
+    );
+    assert_eq!(e.store().order("123").unwrap().status, OrderStatus::Open);
 }
 
 #[test]

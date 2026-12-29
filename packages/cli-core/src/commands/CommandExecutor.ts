@@ -4,6 +4,7 @@ import type { CommandContext, CommandResult as CmdResult } from './Command';
 import type { PreprocessStore } from '../preprocess/types';
 import { commandRegistry } from './CommandRegistry';
 import { parseArgs, refusedOrderToken } from './parseArgs';
+import { placementFailureText, watchFilledOrders } from '../order/placementFailureText';
 
 // Import all commands to register them
 import { HelpCommand } from './session/HelpCommand';
@@ -329,12 +330,14 @@ export async function executeCommand(
   }
 
   // Execute the command
+  const filled = watchFilledOrders(exchange);
   try {
     if (command.requiresConnection) exchange?.syncAccountState?.();
     const result = await command.execute(ctx);
     return convertResult(result);
   } catch (error) {
-    const message = (error as Error).message;
+    const details = error instanceof Error ? serializeCommandError(error) : undefined;
+    const message = details ? await placementFailureText(details, exchange, filled.ids) : (error as Error).message;
     // The exchange 'error' channel is filtered and deduplicated for account health,
     // so it cannot stand in for the command's own result line.
     adapter.printError(`Command failed: ${message}`);
@@ -343,8 +346,10 @@ export async function executeCommand(
       success: false,
       error: message,
       errorReported: true,
-      ...(error instanceof Error && { errorDetails: serializeCommandError(error) }),
+      ...(details && { errorDetails: details }),
     };
+  } finally {
+    filled.stop();
   }
 }
 

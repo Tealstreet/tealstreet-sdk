@@ -3512,6 +3512,15 @@ impl Venue for BybitLinear {
             ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
         }
     }
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        self.shared_cancel(order)
+    }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true
@@ -3657,7 +3666,7 @@ impl Venue for BybitLinear {
         let query = sign::Query::new()
             .str("category", self.paths.category)
             .str("symbol", &read.symbol)
-            .str("orderId", &read.id);
+            .str("orderId", trading::native_id(&read.id));
         self.send_read(
             cx,
             Rest::get("/v5/order/realtime", query).signed(),

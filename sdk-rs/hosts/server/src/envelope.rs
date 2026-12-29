@@ -119,12 +119,37 @@ pub struct InitPayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub okx_broker_id: Option<String>,
+    /// The browser's `options.extra`, of which only the HyroTrader demo mark is read.
+    #[serde(
+        default,
+        deserialize_with = "hyrotrader_extra",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extra: Option<InitExtra>,
     /// Diagnostics only; excluded from the init fingerprint.
     #[serde(skip_serializing)]
     pub verbose: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InitExtra {
+    pub hyrotrader_mode: HyrotraderDemo,
+}
+
+/// The one mode that changes anything: every other value is an ordinary account.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum HyrotraderDemo {
+    Demo,
+}
+
 impl InitPayload {
+    /// The shared HyroTrader demo account, which only the demo simulator knows.
+    pub(crate) fn is_hyrotrader_demo(&self) -> bool {
+        self.exchange_name == "hyrotrader" && self.extra.is_some() && self.testnet != Some(true)
+    }
+
     /// Drops the client's own choice of broker or builder, leaving the server's defaults.
     pub(crate) fn drop_client_broker(&mut self) {
         self.hyperliquid_builder = None;
@@ -170,6 +195,15 @@ fn lenient_text<'de, D: serde::Deserializer<'de>>(
         Value::String(text) => Some(text),
         _ => None,
     })
+}
+
+fn hyrotrader_extra<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<InitExtra>, D::Error> {
+    let extra = Value::deserialize(deserializer)?;
+    Ok((extra["hyrotraderMode"] == "demo").then_some(InitExtra {
+        hyrotrader_mode: HyrotraderDemo::Demo,
+    }))
 }
 
 fn key<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -266,6 +300,10 @@ pub struct RiskPolicy {
     pub excluded: Value,
     #[serde(default)]
     pub owned: Value,
+    /// The opaque key this client's pages know the account by between devices (TEAL-1248). An
+    /// older client leaves it out, and then no page is told that the resident writes.
+    #[serde(default)]
+    pub lease: Option<String>,
 }
 
 impl RiskPolicy {
@@ -307,6 +345,10 @@ impl RiskPolicy {
             owned: Value::Object(owned.collect()),
             mode_only,
             unsendable: self.unsendable,
+            lease: self
+                .lease
+                .clone()
+                .filter(|key| tealstreet_events::v1::valid_lease_key(key)),
             transit: None,
         }
     }
@@ -1197,6 +1239,24 @@ pub fn pong(accounts: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TEAL-1248: a key that is no short token is dropped, never the report.
+    #[test]
+    fn a_risk_policy_names_the_accounts_key_only_as_a_short_token() {
+        let lease = |key: serde_json::Value| {
+            let policy = json!({
+                "accountName": "a", "revision": 1, "mode": {"enabled": false},
+                "plannedStops": {}, "frozen": {}, "excluded": {}, "owned": {}, "lease": key,
+            });
+            let policy: RiskPolicy = serde_json::from_value(policy).unwrap();
+            let delivery = policy.delivery("a");
+            assert!(!delivery.mode_only);
+            delivery.lease
+        };
+        assert_eq!(lease(json!("asl:0123")).as_deref(), Some("asl:0123"));
+        assert_eq!(lease(json!(null)), None);
+        assert_eq!(lease(json!("has space")), None);
+    }
 
     /// The dropped-frame warning names only a short, plain `t` (TEAL-1264).
     #[test]

@@ -526,6 +526,44 @@ describe('place_stop_loss', () => {
     );
     expect(result.rejections[0].reason).toMatch(/to protect/);
   });
+
+  describe('a buy on a spot market (TEAL-1255)', () => {
+    const buy = (amount: number, price = 3_200) =>
+      plan({ kind: 'place_stop_loss', account: 'binance-main', symbol: 'ETHUSDT', side: 'buy', amount, price });
+
+    it('is an ordinary buy, never reduce-only', () => {
+      const result = resolve(buy(1));
+      expect(result.commands[0].args).toEqual([
+        { symbol: 'ETHUSDT', side: 'buy', type: 'stop_market', amount: 1, price: 3_200, reduceOnly: false },
+        'binance-main',
+      ]);
+      expect(result.commands[0].preview).toMatch(/ordinary spot buy/);
+    });
+
+    it('keeps the limits of an ordinary buy', () => {
+      expect(resolve(buy(40)).rejections[0].reason).toMatch(/fat-finger/);
+      expect(resolve(buy(6_000), { fatFingerNotional: 0 }).rejections[0].reason).toMatch(/maximum/);
+      expect(resolve(buy(0)).rejections[0].reason).toMatch(/rounds to zero/);
+    });
+
+    it('still refuses a trigger below the market', () => {
+      expect(resolve(buy(1, 3_000)).rejections[0].reason).toMatch(/fill immediately/);
+    });
+  });
+
+  it('still refuses a perp buy stop with no short to protect', () => {
+    const result = resolve(
+      plan({
+        kind: 'place_stop_loss',
+        account: 'binance-main',
+        symbol: 'BTCUSDT',
+        side: 'buy',
+        amount: 1,
+        price: 65_000,
+      }),
+    );
+    expect(result.rejections[0].reason).toMatch(/to protect/);
+  });
 });
 
 describe('amend_order', () => {

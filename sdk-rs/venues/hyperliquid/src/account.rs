@@ -121,6 +121,11 @@ pub enum Request {
         id: String,
         amend: crate::trading::AmendRead,
     },
+    /// What a cancel reads to protect the filled part of an entry (TEAL-1267).
+    Cover {
+        read: crate::trading::CoverRead,
+        amend: crate::trading::AmendRead,
+    },
     /// A cancelled order HL called already gone: its final status says whether it filled
     /// (TEAL-1262).
     CancelCheck {
@@ -165,6 +170,7 @@ impl Request {
             | Self::AmendLinks { .. }
             | Self::AmendOpen { .. }
             | Self::AmendFinal { .. }
+            | Self::Cover { .. }
             | Self::CancelCheck { .. }
             | Self::AmendMark { .. } => (ReadPriority::Foreground, false),
         };
@@ -188,6 +194,7 @@ impl Request {
             Self::AmendLinks { .. } => "amendLinks",
             Self::AmendOpen { .. } => "amendOpen",
             Self::AmendFinal { .. } => "amendFinal",
+            Self::Cover { .. } => "cancelStop",
             Self::CancelCheck { .. } => "cancelCheck",
             Self::AmendMark { .. } => "amendMark",
         }
@@ -201,6 +208,7 @@ impl Request {
             | Self::AmendSource { id, amend }
             | Self::AmendQuote { id, amend, .. }
             | Self::AmendMark { id, amend, .. } => Some((id, *amend)),
+            Self::Cover { amend, .. } => Some(("", *amend)),
             _ => None,
         }
     }
@@ -402,8 +410,15 @@ pub struct Account {
     state_refresh_timer: Option<TimerId>,
     pub orders_revision: HashMap<String, u64>,
     pub native_linked_orders: HashSet<String>,
+    /// Entries the trader chose to cancel without a stop for what filled (TEAL-1267).
+    pub without_stop: HashSet<String>,
+    /// The last entry or stop a stream frame cancelled: a pair ended by one cancel share its time.
+    pub cut: Vec<Cut>,
     /// The entries among `native_linked_orders`, each seen with its own `children`.
     pub native_linked_parents: HashSet<String>,
+    /// Live orders some row or placement showed to be a stop or target. Once triggered, a
+    /// stop-limit reads as a plain limit order.
+    pub(crate) stops: HashSet<String>,
     /// The attached orders last listed under each entry, by the entry's oid. A waiting stop
     /// has no row of its own, so this is what names it to a client-ID lookup.
     attached: BTreeMap<u64, Vec<AttachedOrder>>,
@@ -464,6 +479,8 @@ pub(crate) const RECORD_TTL_MS: f64 = 1_800_000.0;
 pub struct Placement {
     pub order: Order,
     pub at: f64,
+    /// Sent with a stop or take profit attached, so a cancel may have to protect what filled.
+    pub with_legs: bool,
 }
 impl Hyperliquid {
     pub(crate) fn apply_spot_ack_fills(&self, order: &mut Order) {
@@ -572,6 +589,7 @@ impl Hyperliquid {
                 | Request::AmendLinks { .. }
                 | Request::AmendOpen { .. }
                 | Request::AmendFinal { .. }
+                | Request::Cover { .. }
                 | Request::CancelCheck { .. }
                 | Request::AmendMark { .. }
                 | Request::Asset { .. } => {}
@@ -579,7 +597,16 @@ impl Hyperliquid {
             }
         }
         let weight = match &account_request {
-            Request::Role | Request::AmendRole { .. } => 60,
+            Request::Role
+            | Request::AmendRole { .. }
+            | Request::Cover {
+                read: crate::trading::CoverRead::Role,
+                ..
+            } => 60,
+            Request::Cover {
+                read: crate::trading::CoverRead::State(_) | crate::trading::CoverRead::Final,
+                ..
+            } => 2,
             Request::State { .. }
             | Request::Spot { .. }
             | Request::AmendSource { .. }
@@ -1289,6 +1316,70 @@ impl Hyperliquid {
             },
         );
         self.account.fence_read = false;
+    }
+    pub(crate) fn issue_cover_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: crate::trading::CoverRead,
+        amend: crate::trading::AmendRead,
+        entry: Option<&str>,
+    ) {
+        use crate::trading::CoverRead;
+        let user = match read {
+            CoverRead::Role => self.options.key.as_deref(),
+            _ => self.user(),
+        };
+        let Some(user) = user else {
+            self.cover_read_failed(cx, "the account is not resolved");
+            return;
+        };
+        let mut body = match &read {
+            CoverRead::Role => serde_json::json!({"type": "userRole", "user": user}),
+            CoverRead::Orders(_) => serde_json::json!({"type": "frontendOpenOrders", "user": user}),
+            CoverRead::State(_) => serde_json::json!({"type": "clearinghouseState", "user": user}),
+            CoverRead::Final => {
+                let oid = entry.and_then(|id| id.parse::<u64>().ok());
+                serde_json::json!({"type": "orderStatus", "user": user, "oid": oid})
+            }
+        };
+        if let CoverRead::Orders(dex) | CoverRead::State(dex) = &read
+            && !dex.is_empty()
+        {
+            body["dex"] = dex.as_str().into();
+        }
+        self.account.fence_read = true;
+        self.read_body(cx, body.to_string(), Request::Cover { read, amend });
+        self.account.fence_read = false;
+    }
+    fn cover_answer(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: crate::trading::CoverRead,
+        raw: &str,
+    ) {
+        use crate::trading::CoverRead;
+        match read {
+            CoverRead::Role => {
+                self.apply_role(raw);
+                self.cover_role_read(cx);
+            }
+            CoverRead::Orders(dex) => self.cover_orders_read(cx, &dex, raw),
+            CoverRead::State(_) => self.cover_state_read(cx, raw),
+            CoverRead::Final => {
+                #[derive(serde::Deserialize)]
+                struct Lookup<'a> {
+                    #[serde(default, borrow)]
+                    order: Option<crate::wire::OrderUpdate<'a>>,
+                }
+                let lookup = serde_json::from_str::<Lookup>(raw).ok();
+                let row = lookup.and_then(|lookup| lookup.order);
+                let read = row
+                    .as_ref()
+                    .map(|row| (row.status.as_ref(), row.order.orig_sz, row.order.sz))
+                    .ok_or("the order read was unreadable");
+                self.cover_final_read(cx, read);
+            }
+        }
     }
     /// The open orders on `symbol`'s dex, read for the active amend.
     pub(crate) fn read_amend_orders(
@@ -2048,6 +2139,11 @@ impl Hyperliquid {
                     .ok_or("the order read was unreadable");
                 self.final_fills_read(cx, &id, amend, read);
             }
+            Request::Cover { read, amend } => {
+                if self.amend_read_pending(cx, "", amend) {
+                    self.cover_answer(cx, read, raw);
+                }
+            }
             Request::CancelCheck { id, check } => {
                 #[derive(serde::Deserialize)]
                 struct Lookup<'a> {
@@ -2345,6 +2441,7 @@ impl Hyperliquid {
                     let id = row.oid.to_string();
                     // Linkage remains relevant even when a cancelled financial row is suppressed.
                     self.observe_order_links(&row);
+                    self.remember_stop(cx, &row, &id);
                     self.present_linked_amend(cx);
                     if !seen.insert(id.clone()) {
                         coverage.reject(Some(id));
@@ -2533,6 +2630,11 @@ impl Hyperliquid {
             Request::AmendFinal { id, amend } => {
                 if self.amend_read_current(&id, amend) {
                     self.final_fills_read(cx, &id, amend, Err(error));
+                }
+            }
+            Request::Cover { amend, .. } => {
+                if self.amend_read_current("", amend) {
+                    self.cover_read_failed(cx, error);
                 }
             }
             Request::CancelCheck { id, check } => {
@@ -2779,7 +2881,7 @@ impl Hyperliquid {
             ));
         }
     }
-    fn dex_of<'a>(&self, cx: &'a Cx<'_, Pending>, symbol: &str) -> &'a str {
+    pub(crate) fn dex_of<'a>(&self, cx: &'a Cx<'_, Pending>, symbol: &str) -> &'a str {
         cx.store
             .market(symbol)
             .and_then(|m| m.id.split_once(':'))
@@ -3878,6 +3980,93 @@ impl Hyperliquid {
             _ => {}
         }
     }
+    /// An entry cancelled in part takes its stop along, whoever cancelled it. Unless a running
+    /// cancel protects the filled part itself, the trader is told that it has no stop.
+    fn note_cut_entry(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        symbol: &str,
+        row: &OrderRow<'_>,
+        status: &str,
+        at: f64,
+    ) {
+        let filled = (row.orig_sz - row.sz).max(0.0);
+        if row.orig_sz > 0.0 {
+            self.cover_entry_ended(id, filled);
+        }
+        let chosen = self.account.without_stop.remove(id);
+        // For want of margin, Hyperliquid places the stop as if the entry had filled.
+        if status == "filled" || status == "marginCanceled" || !status.ends_with("anceled") {
+            return;
+        }
+        let stored = cx.store.order(id);
+        let stop = stored.map_or(row.is_trigger, |order| order.kind == OrderType::StopLoss);
+        let entry = stored.map_or(!row.is_trigger, |order| {
+            order.kind == OrderType::Limit && !order.reduce_only
+        });
+        // A stop this page was asked to cancel is one the trader gave up.
+        let asked = stop && stored.is_none_or(|order| order.status == OrderStatus::Canceling);
+        if chosen || asked || !(stop || (entry && filled > 0.0)) || self.covers(id) {
+            return;
+        }
+        let cut = Cut {
+            at,
+            symbol: symbol.to_owned(),
+            side: side(&row.side),
+            size: row.orig_sz,
+            filled: (!stop).then_some(filled),
+        };
+        let pair = self.account.cut.iter().position(|other| {
+            other.at == cut.at
+                && other.symbol == cut.symbol
+                && other.side != cut.side
+                && other.filled.is_some() != cut.filled.is_some()
+        });
+        let Some(pair) = pair else {
+            self.account.cut.retain(|other| other.at == cut.at);
+            self.account.cut.push(cut);
+            return;
+        };
+        let other = self.account.cut.remove(pair);
+        let entry = if cut.filled.is_some() { cut } else { other };
+        let filled = entry.filled.unwrap_or(0.0);
+        let covered = cx
+            .store
+            .orders()
+            .iter()
+            .filter(|order| {
+                order.id != id
+                    && order.kind == OrderType::StopLoss
+                    && order.symbol == symbol
+                    && order.side != entry.side
+                    && order.status == OrderStatus::Open
+            })
+            .map(|order| {
+                if order.amount == 0.0 {
+                    f64::INFINITY
+                } else {
+                    order.amount
+                }
+            })
+            .sum::<f64>();
+        let long = entry.side == OrderSide::Buy;
+        let held = cx.store.positions().iter().any(|position| {
+            position.symbol == symbol
+                && position.contracts > 0.0
+                && (position.side == PositionSide::Long) == long
+        });
+        if held && covered < filled {
+            cx.notice(
+                Level::Warn,
+                code::ORDER_PARTIALLY_FILLED,
+                format!(
+                    "Your {symbol} order was cancelled after {filled} of {} filled, and its stop was cancelled with it. The filled part has no stop. Add one now.",
+                    entry.size
+                ),
+            );
+        }
+    }
     fn trailing_orders_snapshot(&mut self, cx: &mut Cx<'_, Pending>, raw: &str) {
         let Ok(snapshot) = serde_json::from_str::<OpenOrdersEnvelope>(raw) else {
             return;
@@ -3955,8 +4144,13 @@ impl Hyperliquid {
         });
     }
     fn order_event(&mut self, cx: &mut Cx<'_, Pending>, update: OrderUpdate<'_>) {
+        let id = update.order.oid.to_string();
+        self.remember_stop(cx, &update.order, &id);
+        if update.status == "triggered" {
+            self.account.stops.insert(id.clone());
+        }
+        self.note_exchange_cancel(cx, &update, &id);
         let row = update.order;
-        let id = row.oid.to_string();
         let Some(symbol) = self.symbol(&row.coin).map(str::to_owned) else {
             return;
         };
@@ -3965,6 +4159,7 @@ impl Hyperliquid {
         self.observe_order_links(&row);
         self.present_linked_amend(cx);
         if terminal(&update.status) {
+            self.notice_refused_on_firing(cx, &id, &update.status);
             if failed_protective_status(&update.status)
                 && cx.store.order(&id).is_none()
                 && !self.account.suppressed.contains_key(&id)
@@ -3995,10 +4190,19 @@ impl Hyperliquid {
             if update.status == "filled" {
                 self.amend_source_filled(&id);
             }
+            self.note_cut_entry(
+                cx,
+                &id,
+                &symbol,
+                &row,
+                &update.status,
+                update.status_timestamp,
+            );
             // A terminal frame for an oid suppressed before this record existed belongs to
             // an older order, and must not release a newer placement that reused the cloid.
             // A suppression since (our own cancel ack) is this order's (TEAL-48).
             let suppressed_at = self.account.suppressed.insert(id.clone(), cx.now);
+            self.account.stops.remove(&id);
             cx.store.remove_orders(&[&id]);
             if let Some(c) = row.cloid
                 && self.account.records.get(c.as_ref()).is_none_or(|record| {
@@ -4089,6 +4293,58 @@ impl Hyperliquid {
             self.schedule_orders(cx);
         }
         cx.store.upsert_order(order);
+    }
+    /// A resting stop or take profit the venue refused as it fired (TEAL-1298). The stream's row
+    /// names no trigger, so the stored order says what it was. `reduceOnlyRejected` means the
+    /// position was already closed.
+    fn notice_refused_on_firing(&self, cx: &mut Cx<'_, Pending>, id: &str, status: &str) {
+        if !failed_protective_status(status)
+            || !status.to_ascii_lowercase().ends_with("rejected")
+            || status == "reduceOnlyRejected"
+            || self.account.suppressed.contains_key(id)
+        {
+            return;
+        }
+        let Some(order) = cx.store.order(id) else {
+            return;
+        };
+        if !matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit) {
+            return;
+        }
+        let too_small = status == "minTradeNtlRejected";
+        let minimum = crate::trading::MIN_ORDER_VALUE;
+        let reason = if too_small {
+            format!("it was worth under ${minimum}")
+        } else {
+            crate::trading::small_stop::refusal_words(status).to_owned()
+        };
+        // A trigger that is not reduce-only is an entry: no position was waiting for it.
+        let risk = if order.reduce_only {
+            " Your position may still be open."
+        } else {
+            ""
+        };
+        let symbol = order.symbol.clone();
+        let client_order_id = order.client_order_id.clone();
+        let message = format!(
+            "Your {symbol} {} was triggered, but Hyperliquid refused it ({reason}).{risk} Check your position.",
+            crate::trading::small_stop::trigger_word(order.kind, order.reduce_only)
+        );
+        let mut fields = vec![
+            ("symbol", symbol.into()),
+            ("orderId", id.into()),
+            ("orderType", order.kind.as_str().into()),
+            ("reduceOnly", order.reduce_only.into()),
+            ("status", status.into()),
+            ("fired", true.into()),
+        ];
+        if too_small {
+            fields.push(("minimumValue", minimum.into()));
+        }
+        if let Some(client_order_id) = client_order_id {
+            fields.push(("clientOrderId", client_order_id.into()));
+        }
+        cx.event(Level::Warn, code::CHILD_LEG_FAILED, message, fields);
     }
     fn match_preplacement(
         &mut self,
@@ -4373,6 +4629,16 @@ fn perp_coin(symbol: &str) -> String {
 /// Spot pairs are `@index` or `BASE/QUOTE`; perp coins are bare or `dex:COIN`.
 fn spot_coin(coin: &str) -> bool {
     coin.starts_with('@') || coin.contains('/')
+}
+/// One row a cancel ended, from the private stream.
+#[derive(Debug)]
+pub struct Cut {
+    at: f64,
+    symbol: String,
+    side: OrderSide,
+    size: f64,
+    /// What an entry had filled; `None` for a stop.
+    filled: Option<f64>,
 }
 pub(crate) fn valid_cloid(id: &str) -> bool {
     id.len() == 34

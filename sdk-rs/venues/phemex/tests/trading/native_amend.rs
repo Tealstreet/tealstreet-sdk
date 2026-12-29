@@ -74,6 +74,26 @@ fn a_refused_replace_leaves_the_order_and_is_rejected() {
 }
 
 #[test]
+fn an_edit_refused_by_a_full_market_says_so() {
+    let mut e = engine();
+    plain(&mut e);
+    let a = amend(&mut e, Some(67900.), None);
+    let a = respond(
+        &mut e,
+        &writes(&a)[0],
+        json!({"code":11150,"msg":"TE_OI_LIMIT_REDUCE_ONLY","data":null}),
+    );
+    let error = failure(&a);
+    assert_eq!(
+        error.message,
+        "Your BTCUSDT limit order was not changed: Phemex says this market is full right now \
+         and only takes orders that reduce a position (11150)"
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(e.store().order("old").unwrap().status, OrderStatus::Open);
+}
+
+#[test]
 fn an_answer_naming_another_order_is_unknown_and_never_resent() {
     let mut e = engine();
     plain(&mut e);

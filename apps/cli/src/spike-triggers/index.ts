@@ -21,6 +21,7 @@ import {
   spikeLeftOpenText,
   spikeMessageText,
 } from '@tealstreet/script-api-core/src/order/spikeTriggers/messages';
+import { trackPriceAge } from '@tealstreet/script-api-core/src/order/spikeTriggers/priceAge';
 import { englishText } from '@tealstreet/script-api-core/src/order/spikeTriggers/text';
 import { createWasmSpikeEngine } from '@tealstreet/script-api-core/src/order/spikeTriggers/wasmEngine';
 import { recordSpikeEvent, runWithAuditRunId } from '../audit-log';
@@ -95,6 +96,7 @@ const runAccount = (
   let standing: SpikeStanding = 'pending';
   let askedAt = 0;
   const locks = () => readSpikeSettings()?.positionLocks ?? [];
+  const prices = trackPriceAge(store, rulesNow);
   const orders = createCliSpikeOrders({
     account: name,
     exchange,
@@ -102,6 +104,7 @@ const runAccount = (
     simulating,
     fatFingerCeiling: () => readSpikeSettings()?.fatFingerCeiling ?? 0,
     autoStopActive: (symbol, side) => autoStopActive(exchange, name, symbol, side),
+    priceStalled: prices.stalled,
     isLocked: (symbol, side) =>
       locks().some((lock) => lock.account === name && lock.symbol === symbol && lock.side === side),
     notice: (text) => out.printWarning(`[${name}] ${text}`),
@@ -131,7 +134,7 @@ const runAccount = (
     };
   };
 
-  const stop = runSpikeAccount({
+  const stopRules = runSpikeAccount({
     exchange: full,
     subscribeSettings: onEnforcedRiskSettingsChanged,
     // Hyperliquid's last price is a traded one only while its trades stream
@@ -149,6 +152,7 @@ const runAccount = (
       return {
         engine: createWasmSpikeEngine(new EngineHost(JSON.stringify({ host: hostId, account: name, accountKey }))),
         deps: {
+          accountKey,
           createExecutor,
           election: {
             ...election,
@@ -183,6 +187,8 @@ const runAccount = (
           claim: claimSpikeFiring,
           readFirings: readSpikeFirings,
           onFirings: () => undefined,
+          // each step is printed and audited as it happens
+          noteOutcome: () => undefined,
           onEvent: ({ kind, feed, firingId, message }) => {
             if (!feed) return;
             const { severity } = SPIKE_EVENT_WEIGHT[kind];
@@ -213,6 +219,10 @@ const runAccount = (
       };
     },
   });
+  const stop = () => {
+    stopRules();
+    prices.stop();
+  };
   return { name, exchange, standing: () => standing, stop };
 };
 
