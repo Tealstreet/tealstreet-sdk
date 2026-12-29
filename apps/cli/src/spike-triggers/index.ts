@@ -13,10 +13,11 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { OrderStatus } from '@tealstreet/safe-cex/src/types';
 import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
+import { sideOpen } from '@tealstreet/script-api-core/src/order/positionSideOpen';
 import { hasSpikeRulesFor, runSpikeAccount } from '@tealstreet/script-api-core/src/order/spikeTriggers/accountRunner';
 import { spikeAccountView } from '@tealstreet/script-api-core/src/order/spikeTriggers/accountView';
 import { createSpikeExecutor } from '@tealstreet/script-api-core/src/order/spikeTriggers/execute';
-import { ordersCurrent } from '@tealstreet/script-api-core/src/order/spikeTriggers/leftBehind';
+import { leftBehindReady } from '@tealstreet/script-api-core/src/order/spikeTriggers/leftBehind';
 import {
   SPIKE_EVENT_WEIGHT,
   spikeLeftOpenText,
@@ -202,9 +203,11 @@ const runAccount = (
           },
           saveUnfinished: leftBehind.save,
           reportLeftBehind: (firings) => {
-            if (!ordersCurrent(store)) return false;
-            const { messages, open } = leftBehind.take(firings, (id) =>
-              store.orders.some((order) => order.id === id && order.status === OrderStatus.Open),
+            if (!leftBehindReady(store)) return false;
+            const { messages, open } = leftBehind.take(
+              firings,
+              (id) => store.orders.some((order) => order.id === id && order.status === OrderStatus.Open),
+              (symbol, side) => sideOpen(full, symbol, side) === false,
             );
             const told = [
               ...messages.map((message) => spikeMessageText(message)),

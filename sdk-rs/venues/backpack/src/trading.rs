@@ -16,7 +16,8 @@ use safe_cex_engine::request_context::{
 };
 use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, LegRole, WritePlan};
 use safe_cex_engine::{
-    Command, CommandId, CommandWait, Cx, ErrorKind, Method, Outcome, Response, VenueError, num,
+    Command, CommandId, CommandWait, Cx, ErrorKind, MAX_PLANNED_ORDERS, Method, Outcome, Response,
+    VenueError, num, too_many_orders,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1242,8 +1243,7 @@ impl Backpack {
                 let plan = match admitted {
                     Ok(plan) => plan,
                     Err(error) => {
-                        let mut error = error.venue_error();
-                        error = write_plan.attach(error);
+                        let error = write_plan.attach(error);
                         let _ = cx.fail_preflight(preflight, error);
                         return;
                     }
@@ -1294,7 +1294,7 @@ impl Backpack {
         &self,
         cx: &mut Cx<'_, Pending>,
         preflight: &Preflight,
-    ) -> Result<Plan, safe_cex_engine::request_context::Error> {
+    ) -> Result<Plan, VenueError> {
         cx.admit_serial_plan(
             preflight,
             mutation_call(),
@@ -1308,6 +1308,7 @@ impl Backpack {
             },
         )
         .map(|(plan, _)| plan)
+        .map_err(|error| error.venue_error())
     }
     fn admit_trade(
         &self,
@@ -1315,7 +1316,10 @@ impl Backpack {
         preflight: &Preflight,
         steps: &[Step],
         independent_calls: bool,
-    ) -> Result<Plan, safe_cex_engine::request_context::Error> {
+    ) -> Result<Plan, VenueError> {
+        if let Some(reason) = too_many_orders("Backpack", MAX_PLANNED_ORDERS, steps.len()) {
+            return Err(not_sent(reason).kind(ErrorKind::InvalidInput));
+        }
         let calls: Vec<_> = steps
             .iter()
             .map(|_| CallBound {
@@ -1347,6 +1351,7 @@ impl Backpack {
             },
             &[],
         )
+        .map_err(|error| error.venue_error())
     }
 
     pub(crate) fn trade_plan_ready(&mut self, cx: &mut Cx<'_, Pending>, plan: &Plan) {

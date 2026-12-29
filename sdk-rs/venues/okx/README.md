@@ -292,7 +292,11 @@ any of those (TEAL-1361): it may have filled, and then they protect a position. 
 only when its row reads cancelled with a fill of exactly zero. Anything else keeps them, each reported
 as not sent, and the entry gets the result its row proves. A read that fails in any way (an error
 status, an unreadable answer, a timeout, a dropped connection) keeps only that entry's own legs; the
-other cancels still go out.
+other cancels still go out. The reads go out behind every
+plain cancel, which never waits for them, and before the stops. The bound of 120 s that lets the other
+cancels go on is taken as a read goes out, and anew after each read that comes back in time. After 20
+reads in a row without any answer the entries left are not read, and their legs are kept. The same goes
+where the engine gives no bound, as when the last plain batch had a refused order.
 
 `51400` stays quiet behind any genuine sibling failure, its row Unknown. On the protective cancel/replace path, which still
 stops on a nonzero envelope, an already-absent row supplies the native code/reason
@@ -678,7 +682,9 @@ steps:
 - The put-back keeps the old order's `algoClOrdId`. OKX refuses it only while the first order
   is live (`51068`) and takes it again right after the cancel (checked live on Spot,
   2026-12-29, for a stop and a take profit). If OKX still answers `51068`, the put-back goes
-  out once more under a fresh ID and the orders are read again.
+  out once more under a fresh ID and the orders are read again. A bracket's stop stays tied to
+  its entry through that, however often it is put back. Under a fresh ID only this client's
+  memory holds the tie: a restart, or a put-back whose reply never came, loses it.
 - An unconfirmed pair or restore sends nothing more and says which of the two is in doubt.
 - A pair or put-back that never left is not called refused. A plan the engine has ended
   refuses the put-back as well as the pair; the trader is then told there is no protection.

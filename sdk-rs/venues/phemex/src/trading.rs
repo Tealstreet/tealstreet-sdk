@@ -39,8 +39,6 @@ pub(crate) struct State {
     /// Venue-originated late cancels, sent one at a time so no ack sees another's revision bump.
     late: VecDeque<Step>,
     repair: repair::State,
-    /// When every leg sent so far, spaced `LEG_GAP_MS` apart, would have gone out.
-    legs_paced_to: f64,
 }
 impl State {
     /// No command, nor any late cancel, still waits for its answer.
@@ -89,6 +87,8 @@ struct Job {
     deadline: Option<f64>,
     /// The next leg is admitted and waits for its turn (`trading_plan_ready`).
     pacing: bool,
+    /// The next leg's turn is past the last start its deadline allows.
+    late: bool,
     /// Phemex answered the live write 429, so it cannot still land.
     answered: bool,
 }
@@ -178,11 +178,6 @@ pub struct PlannedRequest {
 const WRITE_TIMEOUT_MS: u32 = 20_000;
 /// Kept free between a leg's own timeout and the caller's deadline, to report every leg.
 const STOP_MARGIN_MS: f64 = 5_000.;
-/// Phemex allows 500 contract requests a minute per user, reads and writes together, and
-/// browsers cannot see what is left. A minute's first `FREE_LEGS` go at once, then 300 a
-/// minute: at most 360, which leaves room for the account reads.
-const LEG_GAP_MS: f64 = 200.;
-const FREE_LEGS: f64 = 60.;
 /// The gap once `x-ratelimit-remaining-contract` shows the minute nearly spent.
 const LOW_BUDGET_LEG_GAP_MS: f64 = 3_000.;
 const LOW_BUDGET: u32 = 100;
@@ -2325,6 +2320,7 @@ impl PhemexPerpetuals {
                         restoring: false,
                         deadline,
                         pacing: false,
+                        late: false,
                         answered: false,
                     },
                 );
@@ -2399,12 +2395,13 @@ impl PhemexPerpetuals {
             return;
         };
         let started = job.placement_report.is_some() && job.signed_until.is_some();
-        if started && job.out_of_time(cx.now) {
-            let error = job.stopped_early("the exchange was answering too slowly");
+        let paused = cx.now < self.paused_until;
+        if started && (job.out_of_time(cx.now) || job.late && !paused) {
+            let error = job.stopped_early("time ran out");
             self.fail_unissued_trade(cx, id, error);
             return;
         }
-        if cx.now < self.paused_until {
+        if paused {
             if started {
                 let error = job
                     .stopped_early("Phemex’s request limit was reached")
@@ -2460,9 +2457,6 @@ impl PhemexPerpetuals {
             );
             return;
         };
-        if job.placement_report.is_some() && !started {
-            self.trading.legs_paced_to = self.trading.legs_paced_to.max(cx.now) + LEG_GAP_MS;
-        }
         let plan = job.plan.clone();
         let identity = job.identity.clone();
         let context = match cx.plan_leg_context(&plan, &slot) {
@@ -3321,7 +3315,8 @@ impl PhemexPerpetuals {
         }
     }
 
-    /// Admits the command's next write: at once, or when a multi-leg placement's turn comes.
+    /// Admits the command's next write: at once, or, for a multi-leg placement, once a nearly
+    /// spent minute or a 429 pause allows it. The engine spaces the legs (`order_limit`).
     fn continue_trade(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -3337,18 +3332,15 @@ impl PhemexPerpetuals {
         };
         let mut at = cx.now;
         if job.placement_report.is_some() {
-            let paced_to = self.trading.legs_paced_to.max(cx.now) + LEG_GAP_MS;
             let low = self
                 .contract_remaining
                 .is_some_and(|left| left <= LOW_BUDGET);
             let gap = if low { LOW_BUDGET_LEG_GAP_MS } else { 0. };
-            let turn = (cx.now + gap)
-                .max(paced_to - (FREE_LEGS + 1.) * LEG_GAP_MS)
-                .max(self.paused_until);
-            // A turn past the deadline is not worth waiting for: stop now and say so.
-            if !job.out_of_time(turn) {
+            let turn = (cx.now + gap).max(self.paused_until);
+            // A turn past the deadline is not waited for: `trade_next` stops there and says so.
+            job.late = job.out_of_time(turn);
+            if !job.late {
                 at = turn;
-                self.trading.legs_paced_to = paced_to;
             }
         }
         if at > cx.now {
@@ -3887,6 +3879,7 @@ mod tests {
                     restoring: false,
                     deadline: None,
                     pacing: false,
+                    late: false,
                     answered: false,
                 },
             );

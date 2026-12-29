@@ -27,6 +27,14 @@ impl CancelGroup {
 
 /// Why a named stop-loss or take-profit was not cancelled: a live entry keeps it.
 pub const HELD_LEG: &str = "its entry wasn’t cancelled, so it was kept";
+/// The same when its entry ended with part of it filled, which the stop still protects.
+pub const PART_FILLED_LEG: &str = "part of its entry had already filled, so it was kept";
+
+/// The sentence for a kept leg. The app translates the part-filled one by its exact words
+/// (`cancel-held-entry-part-filled`).
+pub fn kept_leg(id: &str, why: &str) -> String {
+    format!("Order {id} was not cancelled: {why}.")
+}
 
 /// A cancel's rows by the order each is for, never by the order they were sent in: a row gets
 /// the place in `named` of its own order. A row for an order `named` lacks, or a second one for
@@ -824,6 +832,9 @@ impl Split {
     fn failed(&self, at: usize, mut error: VenueError) -> Ending {
         error.elements = None;
         let why = match error.outcome {
+            Some(Outcome::NotSent) if error.message == PART_FILLED_LEG => {
+                Why::Held(kept_leg(&self.targets[at].id, PART_FILLED_LEG))
+            }
             Some(Outcome::NotSent) if !self.targets[at].known && !stops_the_rest(&error) => {
                 match self.targets[at].shared {
                     true => Why::Shared(self.targets[at].id.clone()),

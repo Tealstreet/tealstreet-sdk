@@ -129,7 +129,7 @@ fn a_put_back_the_engine_refuses_too_says_the_stop_is_gone() {
         assert_eq!(
             error.message,
             format!(
-                "{first}; restoring the original order couldn’t be prepared: {second}; protection is not in place; re-place it now"
+                "{first}; {second}; Your BTCUSDT stop was cancelled, but the linked pair was not sent and the stop could not be put back. These coins have no protection; please re-place it."
             )
         );
         assert_eq!(error.protection, Some(Protection::Unprotected));

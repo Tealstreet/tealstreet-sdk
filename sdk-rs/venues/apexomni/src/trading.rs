@@ -12,7 +12,8 @@ use safe_cex_engine::request_context::{
     PreflightPolicy, PreflightPurpose, RetryPolicy, UnprovenEvidence,
 };
 use safe_cex_engine::{
-    Command, CommandId, CredentialSlot, Cx, ErrorKind, Outcome, Response, VenueError, num,
+    Command, CommandId, CredentialSlot, Cx, ErrorKind, MAX_PLANNED_ORDERS, Outcome, Response,
+    VenueError, num, too_many_orders,
 };
 use serde::Deserialize;
 
@@ -1181,6 +1182,10 @@ impl ApexOmni {
                 }
                 _ => unreachable!("native preparation expanded"),
             }
+        }
+        // Each order keeps room for one resend.
+        if let Some(reason) = too_many_orders("ApeX", MAX_PLANNED_ORDERS / 2, waits.len()) {
+            return Err(not_sent(reason).kind(ErrorKind::InvalidInput));
         }
         let calls: Vec<_> = waits
             .iter()

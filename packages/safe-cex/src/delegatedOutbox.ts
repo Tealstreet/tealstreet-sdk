@@ -167,7 +167,8 @@ export const DELEGATED_RECEIPT_MAX_AGE_MS = 20_000;
 /**
  * A box-ACKed intent is admitted and may wait in the venue's write queue; that wait is not
  * the admission budget. It waits for its outcome this long (the receipt bound + the engine's
- * 120 s command wait + one 20 s venue write attempt), then is unknown (AGT-125). A write
+ * 120 s command wait + one 20 s venue write attempt), then is unknown (AGT-125). That wait
+ * is flat here: it grows only past 32 orders in one command, the most a box admits. A write
  * plan's own span can run longer, so this age never proves the box is done. Pinned by
  * `delegatedOutboxBounds.test.ts` against the Rust sources.
  */
