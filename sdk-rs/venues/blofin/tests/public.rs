@@ -149,22 +149,37 @@ fn watchdog_closes_silent_socket_but_accepts_inbound_traffic() {
     );
 }
 
+/// BloFin can stop sending `books5` for minutes while `books` keeps going, so nothing from it may
+/// stay in the book (TEAL-1384).
 #[test]
-fn top_five_snapshot_replaces_price_range_without_duplicate_or_unsorted_levels() {
+fn only_the_books_channel_writes_the_book() {
     let (mut e, s) = seeded();
-    e.handle(100.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":{"seqId":"1","bids":[["99","1"],["98","2"],["97","3"],["96","4"]],"asks":[["101","1"],["102","2"],["103","3"],["104","4"]]}}"#});
-    e.handle(101.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books5","instId":"BTC-USDT"},"data":{"bids":[["98","5"],["97","6"]],"asks":[["102","5"],["103","6"]]}}"#});
+    e.handle(100.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":{"seqId":"1","bids":[["99","1"],["98","2"]],"asks":[["101","1"],["102","2"]]}}"#});
+    e.handle(101.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"1","seqId":"2","bids":[["99","0"]],"asks":[["101","0"]]}}"#});
+    // Late: it still holds the two levels `books` has removed, and `books` will not remove them again.
+    e.handle(102.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books5","instId":"BTC-USDT"},"data":{"bids":[["99","1"],["98","2"]],"asks":[["101","1"],["102","2"]]}}"#});
+    e.handle(103.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"2","seqId":"3","bids":[["97","4"]],"asks":[]}}"#});
     assert_eq!(
         e.book("BTCUSDT").unwrap().bids(),
-        [(98.0, 5.0), (97.0, 6.0)]
+        [(98.0, 2.0), (97.0, 4.0)]
     );
+    assert_eq!(e.book("BTCUSDT").unwrap().asks(), [(102.0, 2.0)]);
+}
+
+/// The last trade is no bound on the book: bids above it and asks below it are real, and `books`
+/// sends a level again only when it changes (TEAL-1384).
+#[test]
+fn the_book_keeps_levels_past_the_last_trade() {
+    let (mut e, s) = seeded();
+    assert_eq!(e.store().ticker("BTCUSDT").unwrap().last, 100.0);
+    e.handle(100.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":{"seqId":"1","bids":[["102","1"],["101","2"],["99","3"]],"asks":[["103","1"]]}}"#});
+    assert_eq!(e.book("BTCUSDT").unwrap().best_bid(), Some(102.0));
+    e.handle(101.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"1","seqId":"2","bids":[["102","0"],["101","0"]],"asks":[["98.5","1"],["99.5","2"]]}}"#});
+    e.handle(102.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"2","seqId":"3","bids":[["99","0"],["98","3"]],"asks":[]}}"#});
     assert_eq!(
         e.book("BTCUSDT").unwrap().asks(),
-        [(102.0, 5.0), (103.0, 6.0)]
+        [(98.5, 1.0), (99.5, 2.0), (103.0, 1.0)]
     );
-    e.handle(102.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"1","seqId":"2","bids":[["97","0"]],"asks":[["103","8"]]}}"#});
-    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(98.0, 5.0)]);
-    assert_eq!(e.book("BTCUSDT").unwrap().asks()[1], (103.0, 8.0));
 }
 
 #[test]
@@ -191,15 +206,8 @@ fn candles_use_documented_volume_and_request_window() {
     e.handle(60_000.0,Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"candle1m","instId":"BTC-USDT"},"data":[["60000","99","102","98","100","9","10","42"]]}"#});
     assert!(e.take_frame(60_000.0).is_some());
     e.handle(60_001.0,Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books5","instId":"BTC-USDT"},"data":{"ts":"60001","bids":[["99","1"]],"asks":[["101","1"]]}}"#});
-    // books5 changed the book, but its median did not change the candle.
-    let frame = e.take_frame(60_001.0).unwrap();
-    let mut offset = 16;
-    while offset < frame.len() {
-        let kind = u16::from_le_bytes(frame[offset..offset + 2].try_into().unwrap());
-        assert_ne!(kind, 6);
-        let len = u32::from_le_bytes(frame[offset + 4..offset + 8].try_into().unwrap()) as usize;
-        offset += 8 + len;
-    }
+    // Its median did not change the candle, and it never writes the book.
+    assert!(e.take_frame(60_001.0).is_none());
     e.handle(
         120_000.0,
         Event::Command(Command::FetchCandles {
@@ -370,7 +378,7 @@ fn all_market_subscriptions_fit_4096_bytes() {
 }
 
 #[test]
-fn full_top_five_preserves_deeper_prices_and_thin_or_empty_sides_clear_them() {
+fn a_gap_between_sequences_past_js_integers_clears_the_book() {
     let (mut e, s) = seeded();
     let bids = (90..100).rev().map(|p| vec![p, 1]).collect::<Vec<_>>();
     let text=serde_json::json!({"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":{"seqId":"9007199254740993","bids":bids,"asks":[[101,1]]}}).to_string();
@@ -381,18 +389,7 @@ fn full_top_five_preserves_deeper_prices_and_thin_or_empty_sides_clear_them() {
             text: &text,
         },
     );
-    let bids = (94..99).rev().map(|p| vec![p, 2]).collect::<Vec<_>>();
-    let text=serde_json::json!({"arg":{"channel":"books5","instId":"BTC-USDT"},"data":{"bids":bids,"asks":[]}}).to_string();
-    e.handle(
-        2.0,
-        Event::WsMessage {
-            socket: s,
-            text: &text,
-        },
-    );
-    assert_eq!(e.book("BTCUSDT").unwrap().bids().len(), 9);
-    assert_eq!(e.book("BTCUSDT").unwrap().bids()[5], (93.0, 1.0));
-    assert!(e.book("BTCUSDT").unwrap().asks().is_empty());
+    assert_eq!(e.book("BTCUSDT").unwrap().bids().len(), 10);
     e.handle(3.0,Event::WsMessage{socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"9007199254740992","seqId":"9007199254740994","bids":[],"asks":[]}}"#});
     assert!(e.book("BTCUSDT").unwrap().is_empty());
 }

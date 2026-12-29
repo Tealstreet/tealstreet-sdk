@@ -409,13 +409,13 @@ impl Blofin {
                     }
                 }
             }
+            // It can stop for minutes while `books` goes on: a level left here would stay.
+            return;
         }
         let Some(state) = self.books.get_mut(symbol) else {
             return;
         };
-        let secondary = message.arg.channel == "books5";
-        if !secondary
-            && message.action == "update"
+        if message.action == "update"
             && (state.sequence.is_none()
                 || d.prev_seq_id.map(|n| n.0) != state.sequence
                 || d.seq_id.is_none())
@@ -429,64 +429,17 @@ impl Blofin {
             }
             return;
         }
-        if !secondary && message.action == "snapshot" {
+        if message.action == "snapshot" {
             state.book.clear();
             state.resync = false;
         }
-        if !secondary {
-            state.sequence = d.seq_id.map(|n| n.0);
-        }
+        state.sequence = d.seq_id.map(|n| n.0);
         for (side, rows) in [(BookSide::Bids, &d.bids), (BookSide::Asks, &d.asks)] {
-            if secondary {
-                let old = if side == BookSide::Bids {
-                    state.book.bids()
-                } else {
-                    state.book.asks()
-                };
-                let mut levels: Vec<_> = rows
-                    .iter()
-                    .filter(|r| r.len() >= 2 && r[1].0 != 0.0)
-                    .map(|r| (r[0].0, r[1].0))
-                    .collect();
-                if levels.len() >= 5
-                    && let Some(boundary) = levels.last().map(|(price, _)| *price)
-                {
-                    levels.extend(old.iter().copied().filter(|(price, _)| {
-                        if side == BookSide::Bids {
-                            *price < boundary
-                        } else {
-                            *price > boundary
-                        }
-                    }));
-                }
-                state.book.load_sorted(side, levels);
-            } else {
-                for row in rows {
-                    if row.len() >= 2 {
-                        state.book.apply(side, row[0].0, row[1].0);
-                    }
+            for row in rows {
+                if row.len() >= 2 {
+                    state.book.apply(side, row[0].0, row[1].0);
                 }
             }
-        }
-        if !secondary
-            && let Some(last) = cx.store.ticker(symbol).map(|t| t.last).filter(|v| *v > 0.0)
-        {
-            let bids = state
-                .book
-                .bids()
-                .iter()
-                .copied()
-                .filter(|(p, _)| *p <= last)
-                .collect::<Vec<_>>();
-            let asks = state
-                .book
-                .asks()
-                .iter()
-                .copied()
-                .filter(|(p, _)| *p >= last)
-                .collect::<Vec<_>>();
-            state.book.load_sorted(BookSide::Bids, bids);
-            state.book.load_sorted(BookSide::Asks, asks);
         }
         cx.book_changed(symbol);
     }

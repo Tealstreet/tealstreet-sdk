@@ -19,6 +19,11 @@ The tickers channel writes `last` as last, mark and index, and records all three
 row (`observe_ticker_fields`). Without that, a flat but live price aged past `FRESH_TICKER_MS` and
 the protective-edit guard refused the edit for want of a fresh price (the #4220 pattern).
 
+Only `books` writes the order book; `books5` only moves the open candle (TEAL-1384, live 2026-12-29). BloFin can stop
+sending `books5` for minutes while `books` goes on, and a level it left would stay until `books` touched that price.
+Never trim the book by the last trade: in 21 of 33 REST reads the real best bid was above it or the best ask below it,
+and `books` does not send a trimmed level again until it changes. The TS reference still merges and trims.
+
 An accepted amend-tpsl is read back from `orders-tpsl-pending`; a tpsl order missing there after
 the re-reads is read once from `orders-tpsl-history` (Sentry F97). Triggered (`effective`) with the
 edit is proven; `canceled`/`order_failed` reads "no longer open"; still missing keeps "is not listed".
