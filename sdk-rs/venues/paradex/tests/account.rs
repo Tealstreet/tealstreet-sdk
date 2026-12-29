@@ -2040,9 +2040,17 @@ fn a_refused_stop_is_named_and_one_closed_after_a_partial_fill_is_never_reported
             assert_eq!(decisions[0].0, ORDER_REJECTED);
             let has_fill = decisions[0].1.iter().any(|(field, _)| *field == "filled");
             assert_eq!(has_fill, remaining == "1");
-            let expected = format!("Paradex {name} rejected: REDUCE_ONLY_WILL_INCREASE");
+            let (expected, reason) = if has_fill {
+                let raw = format!("Paradex {name} rejected: REDUCE_ONLY_WILL_INCREASE");
+                (raw, "other")
+            } else {
+                let readable = safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+                let order = "Paradex cancelled the buy BTC-USD-PERP order";
+                (format!("{order}: {readable}"), "largerThanPosition")
+            };
             assert!(h.actions.iter().any(|a| matches!(a,
-                Action::Notice(safe_cex_engine::Notice::Event(event)) if event.message == expected)));
+                Action::Notice(safe_cex_engine::Notice::Event(event)) if event.message == expected
+                    && event.fields.contains(&("exchangeCancel", reason.into())))));
         }
     }
 }
