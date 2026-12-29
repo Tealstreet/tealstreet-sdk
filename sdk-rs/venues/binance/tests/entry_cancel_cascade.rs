@@ -2897,3 +2897,6 @@ fn independent_unknown_keeps_original_unprotected_evidence() {
     );
     assert!(nx_keeps_on_screen(&error.message), "{}", error.message);
 }
+
+#[path = "entry_cancel_cascade/cancel_several.rs"]
+mod cancel_several;

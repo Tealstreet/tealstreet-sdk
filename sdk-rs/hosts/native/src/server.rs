@@ -497,7 +497,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
             host.legacy_interest_observer = Some(observer.clone());
         }
     }
-    let capabilities = host.engine.capabilities();
+    let capabilities = crate::app_record::app_capabilities(host.engine.capabilities());
     let reports_unreadable_orders = host.engine.reports_unreadable_orders();
     let events = host.event_sender();
     let sockets = host.socket_health.cell();
@@ -656,7 +656,7 @@ impl AccountHandle {
         self.store_inputs.lock().unwrap().balance_info(info);
     }
 
-    /// The venue's engine capabilities, fixed at construction.
+    /// The venue's engine capabilities as apps are told them, fixed at construction.
     pub fn capabilities(&self) -> &safe_cex_engine::Capabilities {
         &self.capabilities
     }
@@ -1232,7 +1232,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         // Absolute values only: a one-off read leaves every stream baseline alone.
                         let frame = self
                             .host
-                            .turn(|host| host.engine.snapshot_frame((host.clock)()).to_vec());
+                            .turn(|host| crate::app_snapshot_frame(&mut host.engine, (host.clock)()));
                         if let Some(frame) = frame {
                             let frame = self.decorate_store_frame(frame, true);
                             let _ = reply.send(self.fit_snapshot(frame));
@@ -1285,7 +1285,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         self.flush();
         let snapshot = self
             .host
-            .turn(|host| host.engine.snapshot_frame((host.clock)()).to_vec());
+            .turn(|host| crate::app_snapshot_frame(&mut host.engine, (host.clock)()));
         let snapshot = snapshot.map(|frame| {
             let frame = self.decorate_store_frame(frame, true);
             Arc::<[u8]>::from(self.fit_snapshot(frame))
@@ -2554,6 +2554,7 @@ fn command_id(command: &mut Command) -> Option<&mut u32> {
         | Command::FetchAccountGreeks { command, .. }
         | Command::PlaceOrders { command, .. }
         | Command::CancelOrders { command, .. }
+        | Command::CancelOrdersWithoutStop { command, .. }
         | Command::CancelOrdersWithSymbols { command, .. }
         | Command::CancelVisibleOrder { command, .. }
         | Command::AmendOrder { command, .. }
@@ -2720,7 +2721,9 @@ fn segment_frame(frame: &[u8], max: usize) -> Option<Vec<Arc<[u8]>>> {
         at += bytes.len();
         match (kind, section_parent(kind)) {
             (section::STRINGS, _) => strings = bytes,
-            (section::STATUS | section::SETTINGS, _) => tail.push(bytes),
+            (section::STATUS | section::POSITIONS_COMPLETE_EXCEPT | section::SETTINGS, _) => {
+                tail.push(bytes)
+            }
             (_, Some(parent)) => {
                 let unit = units.last_mut().filter(|unit| unit.0 == parent)?;
                 unit.1 += bytes.len();
@@ -4331,6 +4334,26 @@ mod tests {
         assert!(segment_frame(&orphan, 900).is_none());
     }
 
+    /// TEAL-1258: the symbols a position list misses follow the STATUS they narrow.
+    #[test]
+    fn segments_keep_the_missing_position_symbols_with_their_status() {
+        use safe_cex_engine::wire::section::*;
+        let frame = kinded_frame(&[
+            (STATUS, 64),
+            (POSITIONS_COMPLETE_EXCEPT, 16),
+            (ORDERS, 400),
+            (POSITIONS, 400),
+            (BOOK, 400),
+        ]);
+        let segments = segment_frame(&frame, 900).expect("units fit");
+        assert!(segments.len() >= 2);
+        let kinds: Vec<u16> = safe_cex_engine::wire::sections(segments.last().unwrap())
+            .map(|(kind, _)| kind)
+            .collect();
+        let status = kinds.iter().position(|kind| *kind == STATUS).unwrap();
+        assert_eq!(kinds.get(status + 1), Some(&POSITIONS_COMPLETE_EXCEPT));
+    }
+
     /// Codex on #4068 at 435edbcd: a segment carrying a replacement POSITIONS table
     /// before its STATUS showed that table under the previous population's proof.
     #[test]
@@ -4994,6 +5017,48 @@ mod tests {
                     assert_eq!(handle.disposal_cause(), Some(expected), "{mode}");
                     assert_eq!(later.disposal_cause(), Some(expected), "{mode}");
                 }
+            })
+            .await;
+    }
+
+    /// TEAL-1307: older apps read only `Bybit` (3), in the frames an account sends and in its capabilities.
+    #[cfg(feature = "venues")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bybit_account_names_the_history_reader_older_apps_know() {
+        struct Account;
+        impl safe_cex_venues::Visit for Account {
+            type Output = AccountHandle;
+            fn visit<V: Venue + 'static>(
+                self,
+                engine: safe_cex_engine::Engine<V>,
+            ) -> AccountHandle {
+                let host = Host::new(engine, NoTransport);
+                spawn_account(host, ServerConfig::default()).unwrap().0
+            }
+        }
+        let history = |frame: &[u8]| {
+            let mut sections = safe_cex_engine::wire::sections(frame);
+            let (_, record) = sections
+                .find(|(kind, _)| *kind == safe_cex_engine::wire::section::CAPABILITIES)
+                .unwrap();
+            u32::from_le_bytes(record[4..8].try_into().unwrap()) >> 20 & 0xf
+        };
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let options = serde_json::from_str(r#"{ "publicDataOnly": true }"#).unwrap();
+                let entropy = safe_cex_engine::test_support::seeded_entropy(17);
+                let built = safe_cex_venues::build("bybit", options, Some(entropy), Account);
+                let handle = built.unwrap_or_else(|error| panic!("{}", error.message));
+                let named = safe_cex_engine::PositionHistory::Bybit;
+                assert_eq!(handle.capabilities().position_history, named);
+                assert_eq!(history(&handle.snapshot_frame().await.unwrap()), 3);
+                let mut link = handle.join(5, false).await.unwrap();
+                let joined = loop {
+                    if let Some(Outgoing::Frame(frame)) = link.outgoing.recv().await {
+                        break frame;
+                    }
+                };
+                assert_eq!(history(&joined), 3);
             })
             .await;
     }

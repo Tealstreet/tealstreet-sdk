@@ -2766,6 +2766,7 @@ mod tests {
                         "bingx",
                         "bitunix",
                         "blofin",
+                        "coinbase",
                         "cryptocom",
                         "hyperliquid",
                         "kraken",
@@ -3037,6 +3038,7 @@ mod tests {
                     venue,
                 ) || any(&OKX, venue),
                 refuses_resting_entry_legs: any(&["paradex", "binancespot", "krakenspot"], venue),
+                attached_stop_starts_when_whole: venue == "hyperliquid",
                 reduce_only_market: any(
                     &[
                         "bingx",

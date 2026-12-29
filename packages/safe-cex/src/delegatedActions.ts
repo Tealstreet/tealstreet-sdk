@@ -16,7 +16,12 @@ export type DelegatedAction =
   | { kind: 'cancelAll'; symbols?: string[] }
   | { kind: 'nuke' }
   | { kind: 'place'; orders: DelegatedOrderParams[] }
-  | { kind: 'cancelOrders'; orders: { id: string; symbol: string; type?: DelegatedOrderParams['type'] }[] }
+  | {
+      kind: 'cancelOrders';
+      orders: { id: string; symbol: string; type?: DelegatedOrderParams['type'] }[];
+      /** The trader's own "cancel anyway" after a held cancel (TEAL-1267). */
+      withoutStop?: true;
+    }
   | { kind: 'cancelSymbol'; symbol: string }
   | { kind: 'setLeverage'; symbol: string; leverage: number; side?: 'long' | 'short' }
   | { kind: 'setAllLeverage'; leverage: number }
@@ -76,7 +81,8 @@ export function isDelegatedAction(value: unknown): value is DelegatedAction {
       return keys(value, ['kind', 'order']) && isDelegatedOrderParams(value.order, true);
     case 'cancelOrders':
       return (
-        keys(value, ['kind', 'orders']) &&
+        keys(value, ['kind', 'orders', 'withoutStop']) &&
+        (!('withoutStop' in value) || value.withoutStop === true) &&
         Array.isArray(value.orders) &&
         value.orders.length > 0 &&
         value.orders.length <= 32 &&

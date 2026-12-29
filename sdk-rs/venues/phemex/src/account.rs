@@ -48,6 +48,8 @@ const SOCKET: Config = Config {
 #[derive(Default)]
 struct Slice {
     positions_clean: bool,
+    /// While clean, what its list could not show, by `RowAdmission::unproven`.
+    positions_missing: Vec<String>,
     /// `None` until a read or an account push carries this currency.
     balance: Option<Balance>,
     /// The venue's last answer: the account has no wallet in this currency.
@@ -78,6 +80,7 @@ impl Request {
         logged: &mut RowReports<String>,
         symbol: &str,
         size: f64,
+        missing: &str,
         message: String,
     ) {
         let stored = cx.store.positions().iter().any(|p| p.symbol == symbol);
@@ -93,7 +96,7 @@ impl Request {
             format!("{symbol}:long"),
             format!("{symbol}:short"),
         ] {
-            self.positions.reject(Some(id));
+            self.positions.reject_in(Some(id), missing);
         }
     }
 }
@@ -952,19 +955,36 @@ impl PhemexPerpetuals {
             slice.no_wallet = true;
             slice.misses = 0;
             slice.revision += 1;
-            slice.positions_clean =
-                request.position_observation == self.account.position_observation;
             cx.store.set_positions(cx.store.positions().to_vec());
-            cx.store.reconcile_positions_part(
-                self.account.slices.iter().all(|s| s.positions_clean),
-                CURRENCIES[currency],
-                &CURRENCIES,
-            );
+            self.reconcile_slice(cx, currency, request.position_observation, Vec::new());
             self.account_publish_balance(cx);
             let (key, cycle) = (currency as u8, request.cycle as u32);
             self.account.fresh_positions.committed(cx, key, cycle, &[]);
         }
         self.account_finish(cx, currency, false);
+    }
+    /// `currency`'s list landed, asked for at `observation` and showing all but `missing`.
+    fn reconcile_slice(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        currency: usize,
+        observation: u64,
+        missing: Vec<String>,
+    ) {
+        let slice = &mut self.account.slices[currency];
+        slice.positions_missing = missing;
+        slice.positions_clean = observation == self.account.position_observation;
+        let slices = &self.account.slices;
+        let missing: Vec<String> = slices
+            .iter()
+            .flat_map(|slice| slice.positions_missing.iter().cloned())
+            .collect();
+        cx.store.reconcile_positions_part(
+            slices.iter().all(|slice| slice.positions_clean),
+            &missing,
+            CURRENCIES[currency],
+            &CURRENCIES,
+        );
     }
     /// A read of `currency` failed or went unanswered; one read before keeps its last value.
     fn account_missed(&mut self, cx: &mut Cx<'_, Pending>, currency: usize) {
@@ -1065,6 +1085,7 @@ impl PhemexPerpetuals {
                     &mut self.account.skip_logged,
                     &symbol,
                     row.size,
+                    &symbol,
                     message,
                 );
             } else if row.size != 0.0 {
@@ -1086,6 +1107,7 @@ impl PhemexPerpetuals {
                 &mut self.account.skip_logged,
                 &symbol,
                 row.size,
+                "",
                 message,
             );
             return;
@@ -1102,6 +1124,7 @@ impl PhemexPerpetuals {
                 &mut self.account.skip_logged,
                 &symbol,
                 row.size,
+                "",
                 message,
             );
             return;
@@ -1247,18 +1270,10 @@ impl PhemexPerpetuals {
                     .filter(|p| request.positions.allows_absence(&p.id))
                     .map(|p| p.symbol.as_str()),
             );
+            let missing = request.positions.unproven().to_vec();
             positions.extend(request.positions.commit(slice, |p| p.id.clone()));
             cx.store.set_positions(positions);
-            self.account.slices[currency].positions_clean =
-                !rejected && request.position_observation == self.account.position_observation;
-            cx.store.reconcile_positions_part(
-                self.account
-                    .slices
-                    .iter()
-                    .all(|slice| slice.positions_clean),
-                CURRENCIES[currency],
-                &CURRENCIES,
-            );
+            self.reconcile_slice(cx, currency, request.position_observation, missing);
             for (symbol, context) in request.contexts {
                 self.account.install_context(cx, &symbol, context, true);
             }
@@ -1279,7 +1294,7 @@ impl PhemexPerpetuals {
             if rejected {
                 let error =
                     safe_cex_engine::VenueError::new("Phemex positions: a row could not be mapped");
-                self.account.fresh_positions.failed(cx, key, read, &error);
+                self.account.fresh_positions.unmapped(cx, key, read, &error);
             } else {
                 self.account.fresh_positions.committed(cx, key, read, &[]);
             }
@@ -1974,10 +1989,9 @@ impl PhemexPerpetuals {
                         self.account.uncertain_fills.remove(row.order_id.as_ref());
                     }
                 }
-                if self.account.terminals.contains_key(row.order_id.as_ref())
-                    || !safe_snapshot
-                        && version <= self.account.terminal_floor
-                        && self.account.terminal_floor > 0
+                if !safe_snapshot
+                    && version <= self.account.terminal_floor
+                    && self.account.terminal_floor > 0
                 {
                     continue;
                 }
@@ -1988,6 +2002,45 @@ impl PhemexPerpetuals {
                     .get(row.order_id.as_ref())
                     .is_some_and(|last| native_version > 0 && native_version < *last)
                 {
+                    continue;
+                }
+                if self.account.terminals.contains_key(row.order_id.as_ref()) {
+                    // A status-only cancel ack may precede the terminal frame
+                    // that reports its cumulative fill.
+                    let primary = &mapped[0];
+                    if !snapshot
+                        && version > 0
+                        && let Some(qty) = primary
+                            .extra
+                            .as_ref()
+                            .and_then(|e| e.filled_in_placement_units)
+                        && let Some(mut order) = cx.store.order(&primary.id).cloned()
+                        && matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                        && order.symbol == primary.symbol
+                        && order.amount == primary.amount
+                        && primary
+                            .client_order_id
+                            .as_ref()
+                            .is_none_or(|id| order.client_order_id.as_ref() == Some(id))
+                        && (order.status != primary.status
+                            || order
+                                .extra
+                                .as_ref()
+                                .and_then(|e| e.filled_in_placement_units)
+                                != Some(qty))
+                        && crate::account_wire::record_final_limit_fill(
+                            &mut order,
+                            primary.status,
+                            qty,
+                        )
+                    {
+                        if native_version > 0 {
+                            self.account
+                                .order_versions
+                                .insert(primary.id.clone(), native_version);
+                        }
+                        cx.store.upsert_order(order);
+                    }
                     continue;
                 }
                 if !snapshot {

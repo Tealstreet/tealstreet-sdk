@@ -132,6 +132,29 @@ function numericFrame(sections) {
   return new Frame(structuredClone(buffer, { transfer: [buffer] }));
 }
 
+test('the symbols a position list misses are named, and anything unreadable proves nothing', () => {
+  const kind = SECTION.POSITIONS_COMPLETE_EXCEPT;
+  const words = (section, values, revision) => ({
+    kind: section,
+    revision,
+    length: values.length * 4,
+    write(view, offset) {
+      values.forEach((value, i) => view.setUint32(offset + i * 4, value, true));
+    },
+  });
+  // A one-string table holding "BTC".
+  const strings = words(SECTION.STRINGS, [1, 0, 3, 0x00435442]);
+  const read = (...sections) => numericFrame([strings, ...sections]).positionsCompleteExcept();
+  assert.deepEqual(read(words(kind, [1, 0])), ['BTC']);
+  assert.equal(read(), undefined, 'an older source');
+  for (const [values, revision] of [[[0]], [[0, 0]], [[2, 0]], [[1, 7]], [[1, 0], 1]]) {
+    assert.equal(read(words(kind, values, revision)), undefined);
+  }
+  const many = (count) => words(kind, [count, ...Array(count).fill(0)]);
+  assert.equal(read(many(64))?.length, 64);
+  assert.equal(read(many(65)), undefined, 'more than a list may name');
+});
+
 const tickerTable = (start) => ({
   kind: SECTION.TICKERS,
   length: 16 + 11 * 16,
@@ -1212,6 +1235,7 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
     enforcesReduceOnly: false,
     reduceOnlyMarket: false,
     refusesRestingEntryLegs: false,
+    attachedStopStartsWhenWhole: false,
     referrer: false,
     account: 'afterLoad',
     cancelAll: 'eachPlacedSymbol',
@@ -1740,6 +1764,7 @@ test('the fourth-word capabilities default false on older frames', () => {
       ]);
       assert.equal(frame.capabilities().reduceOnlyMarket, length >= 16 && (extra & 1) !== 0);
       assert.equal(frame.capabilities().refusesRestingEntryLegs, length >= 16 && (extra & 2) !== 0);
+      assert.equal(frame.capabilities().attachedStopStartsWhenWhole, length >= 16 && (extra & 4) !== 0);
     }
   }
 });

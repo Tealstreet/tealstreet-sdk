@@ -93,7 +93,14 @@ fn source_frame_of(leverage: Option<f64>, more: Vec<Order>) -> Vec<u8> {
             s.margin_type = Some(MarginType::Cross);
         });
     }
-    let mut orders = vec![Order {
+    let mut orders = vec![resting()];
+    orders.extend(more);
+    source.set_orders(orders);
+    snapshot_frame(&source)
+}
+
+fn resting() -> Order {
+    Order {
         id: "42".into(),
         parent_id: None,
         status: OrderStatus::Open,
@@ -113,9 +120,10 @@ fn source_frame_of(leverage: Option<f64>, more: Vec<Order>) -> Vec<u8> {
         take_profit: None,
         stop_loss: None,
         extra: None,
-    }];
-    orders.extend(more);
-    source.set_orders(orders);
+    }
+}
+
+fn snapshot_frame(source: &safe_cex_engine::Store) -> Vec<u8> {
     let mut state = vec![1u8, 1];
     state.extend_from_slice(&ACCOUNT_INDEX.to_le_bytes());
     state.push(3);
@@ -183,6 +191,62 @@ fn ack(e: &mut Engine<Lighter>, timers: &mut Timers, r: &HttpRequest) -> Vec<Act
     let mut out = answer_proofs(e, NOW, actions, "open");
     out.extend(run(e, timers, NOW));
     out
+}
+
+/// The page's reads can fail while its data source still streams the account (FGM).
+#[test]
+fn a_stop_the_source_lists_as_taken_is_placed_even_when_the_page_reads_fail() {
+    for taken in [true, false] {
+        let (mut e, mut timers) = fed();
+        let stop = serde_json::from_value(serde_json::json!(
+            {"symbol":"ETH","type":"stop_market","side":"sell","amount":0.2,"price":80}
+        ))
+        .unwrap();
+        place(&mut e, 7, vec![stop]);
+        let sent = http(&seed_nonce(&mut e, &mut timers));
+        let send = sent.iter().find(|r| creates(r)).expect("stop write");
+        reply(&mut e, send, 200, r#"{"code":200,"tx_hash":"0xstop"}"#);
+        let reads = http(&run(&mut e, &mut timers, NOW));
+        let read = reads
+            .iter()
+            .find(|r| r.url.contains("/api/v1/accountOrders?"))
+            .expect("proof read");
+        let id = proof_ids(read).remove(0);
+
+        let mut source = safe_cex_engine::Store::default();
+        source.set_orders(vec![
+            resting(),
+            Order {
+                id: "77".into(),
+                kind: OrderType::StopLoss,
+                side: OrderSide::Sell,
+                price: 80.0,
+                amount: 0.2,
+                remaining: 0.2,
+                reduce_only: true,
+                client_order_id: Some(id.clone()),
+                extra: Some(OrderExtra {
+                    taken,
+                    ..OrderExtra::default()
+                }),
+                ..resting()
+            },
+        ]);
+        e.apply_frame(NOW, &snapshot_frame(&source), true).unwrap();
+        reply(&mut e, read, 429, "<html>Too many requests</html>");
+        let done = terminal(&run(&mut e, &mut timers, NOW), 7);
+        if !taken {
+            assert!(
+                done.is_none(),
+                "still in progress, or an older source: {done:?}"
+            );
+            continue;
+        }
+        let Some(Notice::CommandDone { result, .. }) = done else {
+            panic!("a listed stop is placed: {done:?}");
+        };
+        assert_eq!(result, format!("[\"{id}\"]"));
+    }
 }
 
 #[test]
@@ -683,6 +747,31 @@ fn a_group_refused_whole_gives_the_entrys_reason() {
     }
 }
 
+/// The transaction ran but reports an error. It holds for the whole group, and only once a later
+/// read shows none of its orders; a transaction that traded proves nothing.
+#[test]
+fn a_group_whose_transaction_ran_with_an_error_is_refused_whole_only_if_nothing_came_of_it() {
+    for (traded, code) in [(0, 0), (0, 21738), (5, 0)] {
+        let (mut e, mut timers) = fed();
+        let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+        let ids = legs(&sent);
+        let ae = serde_json::json!({"code": code, "message": "not enough margin"}).to_string();
+        let info = serde_json::json!({"ae": ae, "to": {"i": 0}, "t": {"s": traded}}).to_string();
+        let tx = serde_json::json!({"code": 200, "status": 2, "event_info": info}).to_string();
+        let (out, now) = settle(&mut e, &mut timers, &sent, &[], &tx);
+        let error = failed(&out);
+        assert!(http(&out).is_empty(), "sent once: {out:?}");
+        if traded > 0 {
+            assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+            continue;
+        }
+        assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+        assert!(now > NOW, "a read after the transaction's answer decides");
+        assert!(now < NOW + 1_000.0, "one transaction read serves every leg");
+        assert!(ids.iter().all(|id| e.store().order(id).is_none()));
+    }
+}
+
 /// Someone cancelled the accepted entry before the read: its children end with it.
 #[test]
 fn a_group_cancelled_after_its_entry_rested_was_placed() {
@@ -1160,7 +1249,7 @@ fn a_frame_fed_proven_modify_leaves_the_row_to_its_source() {
         &mut e,
         &tx,
         200,
-        r#"{"code":200,"hash":"0xmodify","status":2,"transaction_time":1796213362254877}"#,
+        r#"{"code":200,"hash":"0xmodify","status":2,"event_info":"{\"ae\":\"\"}","transaction_time":1796213362254877}"#,
     );
     let out = run(&mut e, &mut timers, NOW);
     assert!(terminal(&out, 79).is_some(), "{out:?}");

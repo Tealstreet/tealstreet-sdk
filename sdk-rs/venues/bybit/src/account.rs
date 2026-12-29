@@ -2068,7 +2068,7 @@ impl BybitLinear {
         );
         // An overtaken snapshot may still publish rows, but never proves absence.
         cx.store
-            .reconcile_positions(snapshot.unlisted.is_empty() && !moved);
+            .reconcile_positions_except(!moved, &snapshot.unlisted);
         cx.store.set_hedged(false);
         self.account.wallet = snapshot.wallet;
         self.account.coins = Some(snapshot.coins);
@@ -3061,12 +3061,12 @@ impl BybitLinear {
                 {
                     // EC_PostOnlyWillTakeLiquidity: native post-only cancellation.
                     // https://bybit-exchange.github.io/docs/v5/enum#rejectreason
-                    if reason == POST_ONLY_REJECT_REASON {
-                        let error = VenueError::post_only_refused(reason, reason);
-                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                    let error = if reason == POST_ONLY_REJECT_REASON {
+                        VenueError::post_only_refused(reason, reason)
                     } else {
-                        cx.notice(Level::Error, code::ORDER_REJECTED, reason.to_owned());
-                    }
+                        VenueError::new(reason)
+                    };
+                    cx.exchange_cancelled_row(mapped.orders.first(), &error);
                 }
                 let final_status = if status == "Filled" {
                     OrderStatus::Closed
@@ -4386,8 +4386,9 @@ impl BybitLinear {
             cx.store.set_position_greeks(greek_rows);
         }
         self.positions_loaded.insert(self.category);
-        if !join.rejected.any() && !frame_held && join.unlisted.is_empty() {
-            self.positions_clean.insert(self.category);
+        if !join.rejected.any() && !frame_held {
+            self.positions_clean
+                .insert(self.category, join.unlisted.clone());
         } else {
             self.positions_clean.remove(&self.category);
         }
@@ -4402,12 +4403,19 @@ impl BybitLinear {
                 .into_iter()
                 .map(Category::as_str)
                 .collect();
+            let categories = self.categories();
+            let missing: Vec<String> = categories
+                .iter()
+                .filter_map(|c| self.positions_clean.get(c))
+                .flatten()
+                .cloned()
+                .collect();
             cx.store.reconcile_positions_part(
                 !self.option_degraded
-                    && self
-                        .categories()
+                    && categories
                         .iter()
-                        .all(|c| self.positions_clean.contains(c)),
+                        .all(|c| self.positions_clean.contains_key(c)),
+                &missing,
                 self.category.as_str(),
                 &account,
             );

@@ -35,6 +35,7 @@ fn book(side: PositionSide) -> Book {
         farthest_brackets: PerSide::default(),
         reduce_only_market: true,
         attached_stop_on_resting: false,
+        entry_stop_refused: None,
         entry_stop_replacement_of: None,
         bracket_stop_of: Some(Rc::new(|_| Some(None))),
         known_stops_of: None,

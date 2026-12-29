@@ -269,19 +269,20 @@ fn rounded_attached_trigger_native_refusal_stops_later_placements() {
 #[test]
 // TS: packages/safe-cex/src/__tests__/reference/bitget/bitget.exchange.ts:2347-2359,2372-2388.
 // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: bitget | trading.rs/algo-price-and-quantity-validation
-fn algo_refusal_stops_later_algo_writes() {
+// TEAL-1297: one stop does not depend on another, so a refused one holds back nothing.
+fn algo_refusal_still_sends_the_later_algo_writes() {
     for uta in [false, true] {
         let mut h = ready(uta);
         place(&mut h, vec![stop(), stop()]);
-        let (r, _) = take_write(
-            &mut h,
-            if uta {
-                "/place-strategy-order"
-            } else {
-                "/place-tpsl-order"
-            },
-        );
+        let path = if uta {
+            "/place-strategy-order"
+        } else {
+            "/place-tpsl-order"
+        };
+        let (r, _) = take_write(&mut h, path);
         h.reply(r.id, 200, REJECTED);
+        let (r, body) = take_write(&mut h, path);
+        accepted(&mut h, r, &body);
         stopped(&h);
     }
 }
@@ -620,7 +621,6 @@ fn below_minimum_protective_quantity_is_sent_at_its_rounded_trigger() {
             assert_eq!(body["triggerPrice"], "80");
         }
         h.reply(r.id, 200, REJECTED);
-        stopped(&h);
     }
 }
 
@@ -831,9 +831,9 @@ fn unknown_exception_rounded_attached_trigger() {
 }
 
 #[test]
-// PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at
-// packages/safe-cex/src/__tests__/reference/bitget/bitget.exchange.ts:2351-2359,2379-2388.
-fn unknown_exception_algo_identity() {
+// Protective legs go on after an unknown stop, as TS does (TEAL-1297). Entries keep the
+// stop-after-UNKNOWN exception (Sean/daxx, 2026-11-08).
+fn an_unknown_stop_is_sent_once_and_the_stop_behind_it_still_goes() {
     for uta in [false, true] {
         let mut h = ready(uta);
         place(&mut h, vec![stop(), stop(), stop()]);
@@ -843,12 +843,17 @@ fn unknown_exception_algo_identity() {
             "/place-tpsl-order"
         };
         let (first, body) = take_write(&mut h, path);
-        let placed = vec![format!("native-{}", body["clientOid"].as_str().unwrap())];
+        let mut placed = vec![format!("native-{}", body["clientOid"].as_str().unwrap())];
         accepted(&mut h, first, &body);
         let (r, body) = take_write(&mut h, path);
         let identity = body["clientOid"].as_str().unwrap();
+        let identity = identity.to_owned();
         h.reply(r.id, 200, r#"{"code":"00000","data":{}}"#);
-        unknown_pin(&h, &placed, identity);
+        let (last, body) = take_write(&mut h, path);
+        assert_ne!(body["clientOid"].as_str().unwrap(), identity);
+        placed.push(format!("native-{}", body["clientOid"].as_str().unwrap()));
+        accepted(&mut h, last, &body);
+        unknown_pin(&h, &placed, &identity);
     }
 }
 

@@ -1397,6 +1397,7 @@ on this box; a stage that was never observed is omitted, never estimated.
 | `queued`    | the account engine's command queue accepted it, after any load wait; a busy or refused handoff has no `queued`                                 |
 | `sent`      | its native write identity arrives (`commandProgress`); the engine releases it immediately before that write's I/O, so only placements carry it |
 | `responded` | the native `done` completion arrives                                                                                                           |
+| `decided`   | a venue that decides after its answer (Paradex) had taken or refused every order, or the 5 s wait was over; absent elsewhere                   |
 | `replied`   | the outcome frame is accepted by the socket's output queue                                                                                     |
 
 The origin is `received`, or `admitted` when no frame preceded the command.
@@ -1407,7 +1408,8 @@ add only numbers to the existing allowlisted line; no new identifier is logged.
 `scripts/audit-latency.sh` (read-only, needs `jq`) reports per-venue
 p50/p95/p99 in milliseconds for `admit` (received to admitted), `queue`
 (admitted to queued), `release` (queued to sent), `venue` (sent to responded),
-`dispatch` (queued to responded, for every write), `reply` and `total`, plus
+`dispatch` (queued to responded, for every write), `decide` (responded to
+decided), `reply` (from the last of those two) and `total`, plus
 each venue's count of all audit lines, stamped or not, and of those whose
 result outcome is `unknown`:
 
@@ -1887,6 +1889,31 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   what it was), and any other mode clears it. The algo host reads whether any live holder
   maintains, and a count of maintaining holds ever recorded (a held socket that stops standing
   down counts too); any other live holder makes the account the client's. It never takes the TEAL-648 lease.
+- **Says what it places to pages it cannot see (TEAL-1248).** A LOCAL page on another device never attaches here, so
+  neither side saw the other and an account could get two stops. A client's `risk.policy` may name the opaque `lease` key
+  its pages claim the TEAL-648 lease by. While the resident is the writer and Auto SL is on, the event link repeats
+  `writers {owner, lease, covers}` every 2 s (`event_link/writers.rs`); the hub shows it beside that lease and such a page
+  leaves the covered stops to the server. `covers` names every kind of stop the resident places, so a new kind must be
+  added in `say_cover`. Any end (a client takes over, Auto SL off, a stop, a drop or a panic) goes at once; a dead box or
+  link lapses in 8 s and the page places again. With no key nothing is said. Two stops for a while beat none.
+- **Says nothing it cannot do (TEAL-1248).** The resident drops the cover when a placement was refused or failed, and when
+  it has waited `COVER_KEPT_MS` (8 s) for current lists, for a placement's answer or for an unknown one's outcome; a
+  shorter wait never flips the maintainer. Either list out of date counts on every venue, also where the resident still
+  plans on it: a position opened meanwhile does not show there. A rate-limited placement counts as an unknown one. It keeps trying, and its `writers` entry says `asks`: the hub answers `pages`
+  with what the page holding the lease says it places. The resident stops writing only while such a page says `autoStop`
+  (`page_places`), so with no page, an older page or an older hub it writes as before. The cover comes back once the lists
+  are current and the failed side holds its stop, is flat or is excluded, with the takeover below. The settle is skipped
+  only when the hub just said no page places them and none did meanwhile.
+  **One write stays its own (`cancel_orphans`):** on Coinbase US futures, where reduce-only is not enforced, it still
+  cancels a stop it placed whose side is flat, once both lists were read again since it saw that. The page cannot: the
+  stop has no tag, so it takes it for the trader's. A refused cancel is told once and tried again after 2 s, then up to 60 s.
+- **Takeover from a page it could not see.** When it starts saying so, its first write waits `TAKEOVER_SETTLE`, and the
+  maintainer (`MaintainerState::take_over`) removes no extra stop on a symbol until a complete positions list and an
+  orders read, both later than that, are in. An extra that read shows goes only at the kept stop's price or farther: the
+  nearer one TEAL-692 would remove stays. Where the engine can prove no such read, the extra stays: the read is asked for
+  again with a capped backoff for as long as it is wanted, and logged once when that passes a minute.
+  A page's stop is known by the auto stop tag, or as the whole stop holding the side's one slot. Where a venue lists it
+  with neither, the resident waits `OWNERSHIP_GIVE_UP_MS` (30 s) and then places its own beside it, and both stay.
 - **Not on Coinbase spot (`refuses_auto_stops`).** It holds no position for a stop to protect. The resident sends nothing
   there, tells a joiner `client`, and logs why once per account host. Coinbase futures and perpetuals are maintained since
   TEAL-1122 ("Coinbase US futures" below).

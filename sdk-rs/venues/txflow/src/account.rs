@@ -784,7 +784,7 @@ impl TxFlow {
                                 skip_level(!owned),
                                 format!("TxFlow skipped position on unlisted asset {asset}"),
                             );
-                            positions.reject(Some(format!("asset {asset}")));
+                            positions.reject_in(Some(format!("asset {asset}")), &asset.to_string());
                         }
                         Skipped::Legs { keys, owned } => {
                             let stored = keys.iter().any(|key| cx.store.position(key).is_some());
@@ -1155,10 +1155,10 @@ impl TxFlow {
         if positions.rejected() == 0 {
             self.account.skip_logged.clear();
         }
-        let complete = positions.rejected() == 0;
+        let missing = positions.unproven().to_vec();
         let positions = positions.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
         cx.store.set_positions(positions);
-        cx.store.reconcile_positions(complete);
+        cx.store.reconcile_positions_except(true, &missing);
     }
     fn asset_setting(
         &self,

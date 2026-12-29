@@ -310,6 +310,19 @@ fn reduce_only_abort((code, message): (String, String)) -> VenueError {
     };
     VenueError::reduce_only_refused(message).venue_code(code)
 }
+/// Phemex's code for a market at its open-interest limit (`TE_OI_LIMIT_REDUCE_ONLY`).
+/// https://phemex-docs.github.io/
+const MARKET_FULL: i64 = 11150;
+/// Phemex's answer as the trader reads it: code and words, or a sentence where the
+/// words are only a code name.
+fn refusal_text(code: i64, message: &str) -> String {
+    if code == MARKET_FULL {
+        return format!(
+            "Phemex says this market is full right now and only takes orders that reduce a position ({code})"
+        );
+    }
+    format!("Phemex {code} {message}")
+}
 /// How a failed write ended, which decides when its open orders are read.
 pub(crate) enum Outcome {
     /// The venue proved no order was created; no read is owed.
@@ -579,6 +592,7 @@ struct CancelAck {
     /// The venue no longer has these: filled or canceled, it cannot say which.
     gone: HashSet<String>,
     fills: Vec<(String, f64)>,
+    final_fills: HashMap<String, f64>,
     problem: Option<String>,
     refusals: HashMap<String, NativeCode<'static>>,
 }
@@ -593,6 +607,7 @@ fn gone_ack(ids: &[String]) -> CancelAck {
             .collect(),
         gone: ids.iter().cloned().collect(),
         fills: Vec::new(),
+        final_fills: HashMap::new(),
         problem: None,
         refusals: HashMap::new(),
     }
@@ -611,6 +626,7 @@ fn decode_cancel_ack(raw: &str, ids: &[String]) -> Result<CancelAck, String> {
     let mut problem = None;
     let mut refusals = HashMap::new();
     let mut fills = Vec::new();
+    let mut final_fills = HashMap::new();
     let positional = !array || rows.len() == ids.len();
     for (index, mut row) in rows.into_iter().enumerate() {
         if row.order_id.is_empty()
@@ -623,6 +639,7 @@ fn decode_cancel_ack(raw: &str, ids: &[String]) -> Result<CancelAck, String> {
         if !ids.contains(&row.order_id) || !seen.insert(row.order_id.clone()) {
             accepted.remove(&row.order_id);
             finalized.remove(&row.order_id);
+            final_fills.remove(&row.order_id);
             refusals.remove(&row.order_id);
             problem = Some("Phemex cancel identity mismatch".to_string());
             continue;
@@ -650,7 +667,8 @@ fn decode_cancel_ack(raw: &str, ids: &[String]) -> Result<CancelAck, String> {
             ));
             continue;
         }
-        let filled = row.cum_qty_rq.or(row.cum_qty).or(row.exec_qty);
+        let cumulative = row.cum_qty_rq.or(row.cum_qty);
+        let filled = cumulative.or(row.exec_qty);
         if filled.is_some_and(|v| !v.is_finite() || v < 0.0) {
             problem = Some("Phemex invalid cancel cumulative fill".into());
             continue;
@@ -672,6 +690,13 @@ fn decode_cancel_ack(raw: &str, ids: &[String]) -> Result<CancelAck, String> {
         }
         accepted.insert(row.order_id.clone());
         if let Some(status) = status {
+            if !pending_cancel
+                && !row.exec_status.eq_ignore_ascii_case("ReplaceToCanceled")
+                && row.cum_qty_rq.zip(row.cum_qty).is_none_or(|(a, b)| a == b)
+                && let Some(qty) = cumulative
+            {
+                final_fills.insert(row.order_id.clone(), qty);
+            }
             finalized.insert(row.order_id, status);
         }
     }
@@ -688,6 +713,7 @@ fn decode_cancel_ack(raw: &str, ids: &[String]) -> Result<CancelAck, String> {
         finalized,
         gone,
         fills,
+        final_fills,
         problem,
         refusals,
     })
@@ -2781,15 +2807,14 @@ impl PhemexPerpetuals {
                     resolved = true;
                     refusal_code = Some(NativeCode::Int(code));
                     return Err(format!(
-                        "Your {} {} was not changed: Phemex {} {}",
+                        "Your {} {} was not changed: {}",
                         before.symbol,
                         match before.kind {
                             OrderType::StopLoss => "stop loss",
                             OrderType::TakeProfit => "take profit",
                             _ => "limit order",
                         },
-                        code,
-                        env.msg
+                        refusal_text(code, &env.msg)
                     ));
                 }
                 if matches!(call, Call::Place { .. })
@@ -2808,7 +2833,7 @@ impl PhemexPerpetuals {
                 }
                 // The shown text replaces this one, so the code has to travel by itself.
                 unproven_code = (!resolved).then_some(code);
-                return Err(format!("Phemex {} {}", code, env.msg));
+                return Err(refusal_text(code, &env.msg));
             }
             match &request.call {
                 Call::Place {
@@ -3495,19 +3520,31 @@ impl PhemexPerpetuals {
                 }
             }
         }
-        for id in accepted {
-            self.trading.acknowledged.remove(id);
-        }
         for (id, status) in finalized {
+            let rowless = cx.store.order(id).is_none();
+            if let Some(&filled) = ack.final_fills.get(id) {
+                let row = cx
+                    .store
+                    .order(id)
+                    .cloned()
+                    .or_else(|| self.trading.acknowledged.get(id).cloned())
+                    .or_else(|| cx.store.lost_order(id).cloned());
+                if let Some(mut row) = row
+                    && crate::account_wire::record_final_limit_fill(&mut row, *status, filled)
+                {
+                    cx.store.upsert_order(row);
+                }
+            }
             self.account.terminal(id, cx.now);
             // A lost row has no row to finish: its kept copy, and its legs', end instead.
-            if matches!(status, OrderStatus::Closed | OrderStatus::Canceled)
-                && cx.store.order(id).is_none()
-            {
+            if matches!(status, OrderStatus::Closed | OrderStatus::Canceled) && rowless {
                 let legs = [format!("{id}__stop_loss"), format!("{id}__take_profit")];
                 cx.store
                     .forget_lost_orders(&[id.as_str(), legs[0].as_str(), legs[1].as_str()]);
             }
+        }
+        for id in accepted {
+            self.trading.acknowledged.remove(id);
         }
         for o in before {
             if native(&o.id).is_ok_and(|id| gone.contains(id)) {

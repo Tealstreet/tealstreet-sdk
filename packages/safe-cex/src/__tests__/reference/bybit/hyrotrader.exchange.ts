@@ -526,30 +526,18 @@ export class HyrotraderExchange extends BybitExchange {
     };
     if (this.hyrotraderMode() === 'demo') return simulator;
 
-    const production = {
+    return {
       label: 'production',
       rest: HYROTRADER_PROD_URL,
       ws: HYROTRADER_PROD_WS_URL,
     };
-    if (production.rest.livenet || production.rest.testnet) return production;
-
-    // V1 user-pasted challenge keys are production-mode accounts. The shipped
-    // production origin currently points at Hyro's TLS-fronted simulator; only
-    // bundled demo credentials are gated by `hyrotraderDemo`.
-    if (simulator.rest.livenet || simulator.rest.testnet) return simulator;
-
-    return production;
   }
 
   getBybitRestBaseUrl(network: 'livenet' | 'testnet') {
     const config = this.getConfiguredUrls();
     const baseUrl = config.rest[network];
     if (!baseUrl) {
-      const hint =
-        this.hyrotraderMode() === 'production'
-          ? ' Set NEXT_PUBLIC_HYROTRADER_PROD_REST_URL, or NEXT_PUBLIC_HYROTRADER_SIMULATOR_REST_URL while v1 is simulator-backed.'
-          : '';
-      throw new Error(`HyroTrader ${config.label} REST URL is not configured.${hint}`);
+      throw new Error(`HyroTrader ${config.label} REST URL is not configured.`);
     }
     return baseUrl;
   }
