@@ -106,6 +106,7 @@
     "conditional": "Conditional",
     "order-name-stop": "Stop",
     "order-name-infinity-stop": "Full Position TP/SL",
+    "order-name-partial-tpsl": "Partial TP/SL",
     "order-name-risk-calculator": "Risk Calculator",
     "order-name-bracket": "Bracket",
     "order-name-limit-slippage": "Limit Slippage",
