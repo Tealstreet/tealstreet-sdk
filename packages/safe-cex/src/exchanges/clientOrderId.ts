@@ -177,8 +177,11 @@ export const decodeWorkerOrderIds = (result: unknown): ReplacementOrderIds => {
 /**
  * No venue sets `definitive` true (TEAL-43): no venue bounds when an accepted order
  * shows up, and a refusal row may be another send's that reused the client ID.
+ * `ended` is that unfilled row (Phemex only): evidence only to a caller who knows its order ID.
  */
-export type ClientOrderLookup = { found: true; order: Order } | { found: false; definitive: boolean };
+export type ClientOrderLookup =
+  | { found: true; order: Order }
+  | { found: false; definitive: boolean; ended?: Order };
 
 // Where mappers put the venue's client ID on `info` (CLIENT_ORDER_IDS.md); `c` is Binance/BingX/Bitrue WS.
 const CLIENT_ID_INFO_FIELDS = [

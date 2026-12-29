@@ -88,8 +88,15 @@ impl Tape {
     #[cfg(feature = "delegated-order-frames")]
     fn finish_placed(&self) {
         let link = self.client_order_ids.lock().unwrap().last().cloned();
-        self.finish(json!({"list":[
+        self.finish(json!({"orderId":"native-one","list":[
             {"orderId":"native-one","orderLinkId":link,"symbol":"BTCUSDT"}
+        ]}));
+    }
+    /// The held edit or cancel of the resting order went through.
+    #[cfg(feature = "delegated-order-frames")]
+    fn finish_resting(&self) {
+        self.finish(json!({"orderId":"resting-order","list":[
+            {"orderId":"resting-order","orderLinkId":"resting-client","symbol":"BTCUSDT"}
         ]}));
     }
     fn finish(&self, result: Value) {
@@ -412,11 +419,46 @@ fn delegated_account_with_algos(
     }
 }
 
+/// `delegated_account_with_algos` built Cosigned and upgraded in place, so it can return to the
+/// browser's signer; every frame its browser is sent lands in `browser`.
+#[cfg(feature = "delegated-order-frames")]
+fn upgraded_account_with_algos(
+    registry: &Registry,
+    user: &str,
+    tape: Tape,
+    browser: Arc<Mutex<Vec<String>>>,
+) -> Arc<Account> {
+    let link = SignerLink::new(
+        7,
+        Arc::new(move |frame| {
+            browser.lock().unwrap().push(frame);
+            true
+        }),
+    );
+    let (account, inbox) =
+        delegated_account_linked(registry, user, "bybit", tape, Some(link.clone()));
+    testing::run_algos(account, link, inbox)
+}
+
 fn delegated_account_with_algo_inbox(
     registry: &Registry,
     user: &str,
     venue: &str,
     tape: Tape,
+) -> (
+    Arc<Account>,
+    mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
+) {
+    delegated_account_linked(registry, user, venue, tape, None)
+}
+
+/// With a `link`, the account was built Cosigned on it and upgraded in place.
+fn delegated_account_linked(
+    registry: &Registry,
+    user: &str,
+    venue: &str,
+    tape: Tape,
+    link: Option<Arc<SignerLink>>,
 ) -> (
     Arc<Account>,
     mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
@@ -434,11 +476,20 @@ fn delegated_account_with_algo_inbox(
         ),
     )
     .unwrap_or_else(|_| panic!("synthetic Bybit setup"));
+    let upgraded = link.as_ref().map(|link| {
+        let mut cosigned = init("bybit");
+        cosigned.key = setup.key.clone();
+        testing::upgraded_signing(&cosigned, link.clone(), prepared.resident.clone())
+    });
+    let (options, provider) = match &upgraded {
+        Some((options, _, provider)) => (options, provider.clone()),
+        None => (&prepared.options, prepared.resident.provider()),
+    };
     let (handle, _) = safe_cex_native::spawn_venue_account(
         "bybit",
-        &prepared.options,
+        options,
         tape,
-        Some(prepared.resident.provider()),
+        Some(provider),
         ServerConfig::default(),
     )
     .unwrap();
@@ -458,8 +509,11 @@ fn delegated_account_with_algo_inbox(
     let inner = Arc::get_mut(&mut account).unwrap();
     inner.handle.dispose();
     inner.handle = handle;
-    inner.link = None;
-    inner.signing.set_test_resident(prepared.resident);
+    inner.link = link;
+    match upgraded {
+        Some((_, signing, _)) => inner.signing = signing,
+        None => inner.signing.set_test_resident(prepared.resident),
+    }
     if venue == "bybit" {
         testing::bind_identity(&mut account, &setup);
     }
@@ -582,6 +636,22 @@ async fn joined_without_runtime_opt_in(
         .expect("synthetic private startup completes");
     }
     (session, sent)
+}
+
+/// Stops the account as a server shutdown does, once its algo host has begun to end.
+#[cfg(feature = "delegated-order-frames")]
+async fn shut_down(registry: &Arc<Registry>, account: &Arc<Account>) {
+    registry.user_drains.box_draining(true);
+    account.delegated().unwrap().revoke();
+    let (begun, stopping) = tokio::sync::oneshot::channel();
+    let dispose = crate::algos::AlgoInput::Dispose {
+        reason: "the server is restarting".into(),
+        stopped: None,
+        server_stopped: Some(begun),
+        signer_failed: false,
+    };
+    assert!(account.algos.as_ref().unwrap().send(dispose).is_ok());
+    stopping.await.unwrap();
 }
 
 fn placement() -> Value {

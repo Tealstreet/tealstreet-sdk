@@ -323,7 +323,19 @@ fn independent_cancel_unknown_stops() {
     });
     h.failed();
     assert_eq!(h.sent.len(), 1);
-    assert_unknown(&h, 0, 1);
+    assert!(h.requests.is_empty());
+    assert_eq!((h.failures.len(), h.done.len()), (1, 1));
+    let error = &h.failures[0];
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    for text in [
+        "We couldn’t confirm the cancel of your BTCUSDT order, so it may still be open.",
+        "The cancel of your BTCUSDT order was not sent, so it may still be open",
+    ] {
+        assert!(error.message.contains(text), "{}", error.message);
+    }
+    let rows = error.elements.as_ref().expect("a row for each order");
+    assert!(matches!(rows[0].result, ElementResult::Unknown { .. }));
+    assert!(matches!(rows[1].result, ElementResult::NotSent { .. }));
 }
 
 // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at

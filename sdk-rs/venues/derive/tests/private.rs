@@ -835,13 +835,18 @@ fn a_complete_position_list_proves_a_missing_row_flat() {
 /// Exposure the table cannot show must not read as flat.
 #[test]
 fn a_list_with_a_row_the_table_cannot_show_is_not_complete() {
-    for odd in [
-        LONG.replace("ETH-PERP", "DOGE-PERP"),
-        LONG.replace("ETH-PERP", "ETH-20261225-2000-C")
-            .replace(r#""perp""#, r#""option""#),
-        LONG.replace(r#""amount":"0.5""#, r#""amount":"0""#),
+    for (odd, missing) in [
+        (LONG.replace("ETH-PERP", "DOGE-PERP"), "DOGE-PERP"),
+        (
+            LONG.replace("ETH-PERP", "ETH-20261225-2000-C")
+                .replace(r#""perp""#, r#""option""#),
+            "ETH-20261225-2000-C",
+        ),
+        (LONG.replace(r#""amount":"0.5""#, r#""amount":"0""#), ""),
     ] {
-        assert_eq!(held(&mut loaded(&odd)), (0, false), "{odd}");
+        let mut h = loaded(&odd);
+        assert_eq!(held(&mut h), (0, false), "{odd}");
+        assert_eq!(h.e.store().positions_complete_except().join(","), missing);
         assert_eq!(
             held(&mut loaded(&format!("{POSITION},{odd}"))),
             (1, false),
@@ -1066,4 +1071,22 @@ fn one_option_catalogue_read_keeps_the_universe_it_started_with() {
         2,
         "one perp, one option of universe 3"
     );
+}
+
+/// TEAL-1296: a position message the SDK cannot decode is an update it lost.
+#[test]
+fn an_undecodable_position_update_has_the_list_read_again() {
+    for channel in ["trades", "balances"] {
+        let mut h = loaded("");
+        let socket = log_in(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", ""));
+        assert_eq!(held(&mut h), (0, true));
+        let frame = format!(r#"{{"method":7,"params":{{"channel":"9.{channel}","data":[]}}}}"#);
+        h.ws(socket, &frame);
+        assert_eq!(held(&mut h), (0, false), "{channel}");
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", LONG));
+        assert_eq!(held(&mut h), (1, true), "{channel}");
+    }
 }

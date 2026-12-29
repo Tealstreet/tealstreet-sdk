@@ -20,6 +20,11 @@ pub const REDUCE_ONLY_REFUSED: &str = "the reduce-only order would not reduce a 
 /// it, because it would have taken liquidity. Consumers test `message.ends_with` it (TEAL-209).
 pub const POST_ONLY_REFUSED: &str = "the post-only order would have taken liquidity";
 
+/// Ends the refusal of a cancel that would leave the filled part of an order without its stop
+/// (TEAL-1267). Consumers test that the message contains it, as other orders' results may follow,
+/// to offer the cancel without a stop.
+pub const CANCEL_HELD: &str = "cancelling now would leave the filled part without a stop";
+
 /// What an order with no confirmed outcome tells the user, bracket-cancel notes included. NX
 /// keeps this exact text on screen (`UNKNOWN_ORDER_OUTCOME_MESSAGE`), as it does "may still be open".
 pub const UNCONFIRMED_ORDER: &str =
@@ -120,8 +125,9 @@ pub enum ErrorCause {
     ReduceOnlyNoPosition,
     /// Native proof of a post-only refusal or auto-cancel because it would match.
     PostOnlyWouldTake,
-    /// The venue says the target order was already filled or cancelled, and this
-    /// write changed nothing: an expected refusal, never set on an Unknown outcome.
+    /// The target order was already filled or cancelled, and this write changed nothing:
+    /// the venue refused it, or its own report of the fill stopped it unsent. An expected
+    /// refusal, never set on an Unknown outcome.
     OrderGone,
     /// The venue refused the signed transaction's sequence number (nonce) even after a
     /// fresh resync, so it was not accepted: an expected refusal, never on an Unknown.
@@ -130,6 +136,9 @@ pub enum ErrorCause {
     /// Refused before entry: an earlier order on the symbol waits for a fresh orders read,
     /// after which the same order may be sent. Nothing went out.
     OrderFenced,
+    /// Tealstreet's own proxy refused our login before it forwards anything, so nothing was
+    /// sent. The SDK never resends the order on its own.
+    ProxyAuthorization,
     /// The Phemex trading table is full. The refused write was never dispatched.
     #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
     PhemexTradingCapacity,
@@ -858,10 +867,28 @@ impl VenueError {
         }
     }
 
+    /// An expected refusal is safe to present only when nothing else happened. A gone
+    /// order may also be known before the write is sent (TEALSTREET-NEXT-FH3).
+    #[inline(never)]
+    pub(crate) fn clear_unsafe_expected_refusal(&mut self) {
+        if self.cause_code.is_some_and(ErrorCause::expected_refusal)
+            && self.outcome != Some(Outcome::Rejected)
+            && !(self.cause_code == Some(ErrorCause::OrderGone) && self.unsent_without_effects())
+        {
+            self.cause_code = None;
+        }
+    }
+
     pub fn unsupported_venue_route() -> Self {
         Self::new("this venue route is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.")
             .kind(ErrorKind::Unsupported)
             .cause_code(ErrorCause::UnsupportedVenueRoute)
+    }
+
+    pub fn proxy_authorization() -> Self {
+        Self::new("We couldn’t send this through the Tealstreet proxy. Try again in a moment.")
+            .kind(ErrorKind::Network)
+            .cause_code(ErrorCause::ProxyAuthorization)
     }
 
     pub(crate) fn http_failure(message: &str, kind: ErrorKind) -> Self {
@@ -1446,6 +1473,53 @@ fn stop_ended_text(
             "Your {symbol} {position} position has no {order}: the previous {order} {ended} and its replacement was declined"
         )
     }
+}
+
+/// What the error for an unconfirmed gone order says of the venue's answer. The chaser matches it.
+pub const GONE_ORDER_TEXT: &str = "Order not found: already canceled or filled";
+
+fn their_order(symbol: &str) -> String {
+    if symbol.is_empty() {
+        return "Your order".to_owned();
+    }
+    format!("Your {symbol} order")
+}
+
+/// The refusal for an order proven to have filled before its cancel.
+pub fn already_filled(symbol: &str, amount: Option<(f64, f64)>) -> VenueError {
+    let amount = amount
+        .map(|(filled, size)| format!(" ({filled} of {size})"))
+        .unwrap_or_default();
+    let order = their_order(symbol);
+    let mut error = VenueError::new(format!(
+        "{order} had already filled{amount} before the cancel, so it was not cancelled."
+    ))
+    .kind(ErrorKind::Rejected)
+    .outcome(Outcome::Rejected);
+    error.cause_code = Some(ErrorCause::OrderGone);
+    error.presents = true;
+    error
+}
+
+/// Every `closed_unconfirmed` says this, whatever the venue's own words are.
+pub(crate) const FILL_UNCONFIRMED: &str = "whether it filled is not confirmed yet";
+
+/// The error for a gone order nothing proves cancelled or filled. `said` is the venue's name
+/// and words.
+pub fn closed_unconfirmed(symbol: &str, said: &str, triggered: bool) -> VenueError {
+    let closed = if triggered {
+        "had already triggered"
+    } else {
+        "was already closed"
+    };
+    let order = their_order(symbol);
+    let mut error = VenueError::new(format!(
+        "{order} {closed} when the cancel arrived ({said}), and {FILL_UNCONFIRMED}. Check your fills before placing it again."
+    ))
+    .kind(ErrorKind::Rejected)
+    .outcome(Outcome::Unknown);
+    error.presents = true;
+    error
 }
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.

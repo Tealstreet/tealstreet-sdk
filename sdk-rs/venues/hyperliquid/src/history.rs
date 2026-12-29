@@ -59,6 +59,20 @@ impl Request {
     pub(crate) fn streamed(&self) -> bool {
         self.kind != Kind::Lookup
     }
+    /// Fills asked for by order id over a stated window: an algo's cancelled orders, whose fills
+    /// decide what it may place next. No panel asks this way (they read from 0, or by symbol).
+    pub(crate) fn settles_orders(&self) -> bool {
+        self.kind == Kind::Fills
+            && self.from > 0.0
+            && matches!(
+                &self.query,
+                Query::Fills {
+                    order_id: Some(_),
+                    from_ms: Some(_),
+                    ..
+                }
+            )
+    }
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -163,6 +177,30 @@ struct PublicTrade<'a> {
     tid: u64,
 }
 impl Hyperliquid {
+    fn found(&self, order: &safe_cex_engine::model::Order) -> String {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Found<'a> {
+            found: bool,
+            order: &'a safe_cex_engine::model::Order,
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            attached: &'a [crate::account::AttachedOrder],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            attached_stop_client_id: Option<&'a str>,
+        }
+        let attached = self.attached_orders(&order.id);
+        let entry = order.client_order_id.as_deref();
+        serde_json::to_string(&Found {
+            found: true,
+            order,
+            attached,
+            // Only until the list names it.
+            attached_stop_client_id: entry
+                .filter(|_| attached.is_empty())
+                .and_then(|entry| self.attached_stop_client_id(entry)),
+        })
+        .unwrap()
+    }
     pub(crate) fn start_query(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -194,16 +232,8 @@ impl Hyperliquid {
                     return;
                 };
                 let result = if let Some(index) = cached {
-                    #[derive(Serialize)]
-                    struct Found<'a> {
-                        found: bool,
-                        order: &'a safe_cex_engine::model::Order,
-                    }
-                    serde_json::to_string(&Found {
-                        found: true,
-                        order: &cx.store.orders()[index],
-                    })
-                    .unwrap()
+                    let order = &cx.store.orders()[index];
+                    self.found(order)
                 } else {
                     "{\"found\":false,\"definitive\":false}".into()
                 };
@@ -412,7 +442,7 @@ impl Hyperliquid {
                     if let Query::Fills {
                         order_id: Some(id), ..
                     } = &read.query
-                        && *id != fill.oid.to_string()
+                        && !names_order(id, fill.oid)
                     {
                         return;
                     }
@@ -599,7 +629,7 @@ impl Hyperliquid {
     pub(crate) fn history_response(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        mut read: Request,
+        read: Request,
         response: Response<'_>,
     ) {
         if !read.valid_delivery(cx) {
@@ -617,6 +647,16 @@ impl Hyperliquid {
             return;
         }
         self.history_weight(cx, read.raw_count, read.streamed());
+        self.history_answer(cx, read, response);
+        // Only now: a next page asked for above keeps the weight this one gave back.
+        self.pump_reads(cx);
+    }
+    fn history_answer(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut read: Request,
+        response: Response<'_>,
+    ) {
         if read.kind == Kind::Lookup {
             #[derive(Deserialize)]
             struct Lookup<'a> {
@@ -656,12 +696,7 @@ impl Hyperliquid {
                         } else {
                             OrderStatus::Canceled
                         };
-                        #[derive(Serialize)]
-                        struct Found {
-                            found: bool,
-                            order: safe_cex_engine::model::Order,
-                        }
-                        Ok(serde_json::to_string(&Found { found: true, order }).unwrap())
+                        Ok(self.found(&order))
                     } else {
                         Ok("{\"found\":false,\"definitive\":false}".into())
                     }
@@ -709,6 +744,7 @@ impl Hyperliquid {
         // Output filtering must not determine progress or manufacture completeness.
         let more = ranged && read.added > 0;
         let next = more.then(|| format!("{}:{}", read.newest, read.seen.len()));
+        let gapped = gap.is_some();
         let leg = read.leg.as_ref().expect("validated history delivery");
         let Ok(mut page) = read.history.admit(cx, leg) else {
             return;
@@ -729,6 +765,18 @@ impl Hyperliquid {
             read.oldest_status = f64::INFINITY;
             read.leg = None;
             self.history_page(cx, read);
+            return;
+        }
+        if read.settles_orders()
+            && (gapped || matches!(step, CursorStep::Stalled(_)) || read.seen.len() >= FILLS_KEPT)
+        {
+            self.reject_history(
+                cx,
+                read,
+                VenueError::new(
+                    "Hyperliquid cut its list of fills off at its limit, so some may be missing",
+                ),
+            );
             return;
         }
         if read.kind == Kind::IncomeFills && matches!(&read.query, Query::Income { kind: None, .. })
@@ -787,10 +835,20 @@ impl Hyperliquid {
     ) {
         if read.kind == Kind::Lookup {
             let _ = cx.fail_context(read.root(), error);
+        } else if read.settles_orders() {
+            // The pages already read would pass for the whole answer.
+            self.reject_history(cx, read, error.into());
         } else {
             self.history_finish(cx, read, Err(error.into()));
         }
     }
+}
+/// Hyperliquid serves only an account's most recent 10,000 fills.
+const FILLS_KEPT: usize = 10_000;
+/// `ids` is one order id or several joined by commas.
+fn names_order(ids: &str, oid: u64) -> bool {
+    let oid = oid.to_string();
+    ids.split(',').any(|id| id == oid)
 }
 fn symbol_matches(query: &Query, symbol: &str) -> bool {
     let wanted = match query {

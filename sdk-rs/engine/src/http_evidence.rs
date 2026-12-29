@@ -121,7 +121,8 @@ impl UnprovenEvidence {
     /// orders a multi-step command leaves unresolved. Budgeted like other text.
     pub fn note(&mut self, text: &str) {
         let text = self.budget.text(text);
-        self.error.message = format!("{}. {text}", self.error.message);
+        let message = self.error.message.trim_end_matches('.');
+        self.error.message = format!("{message}. {text}");
         self.error.presents = true;
     }
 

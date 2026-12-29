@@ -102,11 +102,13 @@ fn bump_catches_each_order_error_and_does_not_retry_unknown() {
     e.complete(p.calls[2].0, Ok(json!([])), &mut p);
     e.complete(t, Ok(json!([])), &mut p);
     assert_eq!(p.calls.len(), 3);
-    assert_eq!(result(&p)["success"], true);
+    // TEAL-1108: a partial failure is a failure, and names every order.
+    assert_eq!(result(&p)["success"], false);
     assert!(
-        p.events
-            .iter()
-            .any(|(_, d)| d["message"] == "Bumped 2 order(s), 1 failed")
+        result(&p)["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Bumped: high, mid. Not confirmed: low (lost).")
     );
 }
 #[test]

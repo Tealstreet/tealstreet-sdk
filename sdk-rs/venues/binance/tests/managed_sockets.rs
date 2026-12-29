@@ -39,6 +39,7 @@ fn ready() -> Harness {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
+    h.answer_open_reads();
     h
 }
 

@@ -657,6 +657,10 @@ impl Venue for Derive {
             safe_cex_engine::AddressSetupSlots::Primary
         }
     }
+    /// One request cancels one order, so the engine sends each as its own part.
+    fn splits_cancels() -> bool {
+        true
+    }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true
@@ -724,6 +728,10 @@ impl Venue for Derive {
     }
     /// `get_order_history` has no order id or status filter, so the engine refuses both
     /// rather than ignore them.
+    /// The ticker carries no trade price: `last` is always the mark.
+    fn last_is_trade(&self, _: &safe_cex_engine::Store, _: &str) -> bool {
+        false
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,
