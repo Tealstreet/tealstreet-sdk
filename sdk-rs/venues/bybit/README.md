@@ -404,6 +404,24 @@ without resending. The peer
 is never a caller result or algo-owned order; its private stream owns its state.
 Scope decoding shares the acknowledgement field codec, and duplicate checks
 borrow identities before moving caller results. Membership checks copy no ID strings.
+**A split close whose later lots find nothing left is done, once that is proven** (TEAL-1350,
+`ordinary/close_lots.rs`). One reduce-only market order above the largest order size goes out as lots, at its full
+size: cutting it to a position the store may hold too small would leave part of it open. Bybit refuses the lots the
+position no longer covers with `110017`, whose words matter:
+
+| Bybit's words | Proves |
+|---|---|
+| "current position is zero…", "…same side with current position" | the side is flat: done, and no further batch goes out |
+| "orderQty will be truncated to zero" | nothing: also sent while the position is open and other reduce-only orders cover it |
+
+Recorded live 2026-12-29 (linear, one-way): four half-position lots gave two accepted and two "truncated to zero"; so did
+a second reduce-only limit beside an open, fully covered position. The other two texts are recorded for single orders
+only, and hedge mode not at all. After "truncated to zero", or words not listed, the rest is sent as usual; one second
+after the last answer (the list lags the fills) `/v5/position/list` is read for the symbol, within five seconds. Only that
+side's own readable row at size 0 (or, one-way, a position on the other side) makes the close done, and a newer stream
+frame that shows it open wins. Anything else, any other refusal, or no accepted lot before the first refusal is reported
+as for any split order; only when a later batch is refused for another reason does the headline name that reason
+instead of the first `110017`. Hyro and Spot are not included.
 This follows Bybit's documented [reduce-only resizing](https://www.bybit.com/en/help-center/article/Reduce-Only-Order?category=5f2fb74e9c8b771130).
 
 ## Browser reachability and beta gates

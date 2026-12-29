@@ -25,6 +25,8 @@ const ORDER_ID: &str = "fd4300ae-7847-404e-b947-b46980a4d140";
 mod balance_followups;
 #[path = "account/batch_create_peers.rs"]
 mod batch_create_peers;
+#[path = "account/close_lots.rs"]
+mod close_lots;
 #[path = "account/lost_row_cancel.rs"]
 mod lost_row_cancel;
 const OK_EMPTY: &str =
