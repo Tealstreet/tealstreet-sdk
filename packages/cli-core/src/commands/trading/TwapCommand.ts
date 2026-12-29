@@ -1,6 +1,7 @@
 import { OrderSide } from '@tealstreet/safe-cex/src/types';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
+import { matchTaskId } from '../matchTaskId';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { twapSliceMinimumError } from '@tealstreet/safe-cex/src/webworker/twap/twapSlicePlan';
 import { TwapStatus } from '@tealstreet/safe-cex/src/webworker/twap/TwapStatus';
@@ -263,7 +264,7 @@ export class TwapCommand extends TradingBaseCommand {
       const sliceInterval = (options.duration * 60_000) / options.ordersCount;
       const remainingSlices = options.ordersCount - state.ordersExecuted;
       const remaining = Math.max(0, remainingSlices * sliceInterval);
-      const remainingStr = remaining > 0 ? formatDuration(remaining) : 'done';
+      const remainingStr = remaining > 0 ? formatDuration(remaining) : state.status === TwapStatus.Running ? 'settling the last slice' : 'done';
 
       lines.push(`  ${DIM}[${shortId}]${RESET} ${sideColor}${sideStr}${RESET} ${options.activeMarket.symbol}`);
       lines.push(`    Progress: ${state.ordersExecuted}/${options.ordersCount} slices (${progress}%)`);
@@ -306,7 +307,8 @@ export class TwapCommand extends TradingBaseCommand {
     }
 
     // Find TWAP by ID prefix
-    const twap = Array.from(twapManager.runningTwaps.values()).find((t) => t.id.startsWith(target.toLowerCase()));
+    const { match: twap, ambiguous } = matchTaskId([...twapManager.runningTwaps.values()], target);
+    if (ambiguous) return this.error(ambiguous);
 
     if (!twap) {
       return this.error(`No TWAP found with ID starting with "${target}"`);

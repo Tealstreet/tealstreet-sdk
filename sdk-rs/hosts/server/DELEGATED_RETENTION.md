@@ -135,10 +135,13 @@ pushes then.
 
 Retention emits for DELEGATED residents only:
 
-- `delegated.shutdownWarning` at `deadline - 1 h`, by the same task that owns the
-  retention deadline, so cancelling retention also cancels the warning. It
+- `delegated.shutdownWarning` at `deadline - 12 h` and again at `deadline - 1 h`
+  (TEAL-1305), each with its own id and the same `deadline`, by the same task that owns the
+  retention deadline, so cancelling retention also cancels both warnings. Each
   rechecks the account incarnation, timer generation and live holders first.
-  An interval shorter than one hour (a nearly expired proxy token) has none.
+  A warning whose moment has passed when the interval starts is skipped: an interval
+  under twelve hours has only the last, one under an hour (a nearly expired proxy
+  token) has none. The gateway words the time left from `deadline`, so roll it first.
 - `delegated.shutdown` on expiry with cause `noClient48h` or `proxyTokenExpired`.
 - `delegated.shutdown` with cause `serverRestart` for each DELEGATED resident
   stopped by drain/SIGTERM. The gateway treats it as a diagnostic: it logs it

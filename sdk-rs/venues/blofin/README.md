@@ -71,11 +71,27 @@ and both legs; `102123`/`102122` (band) and `102051` (a move past the stop) left
 the entry, its price and both legs as they were. The read-back must show both
 legs' triggers as stored, and each present leg's execution price (`tpOrderPrice`/
 `slOrderPrice`) and trigger reference (`tpTriggerPriceType`/`slTriggerPriceType`)
-wherever the stored order knew them, read from the order or its first
-`attachAlgoOrders` entry as the census reads them; otherwise the accepted edit
-stays unconfirmed. Legacy TS
+wherever the stored order knew them, read from the order or else the
+`attachAlgoOrders` entry holding that leg (BloFin may list TP and SL as separate
+entries), as the census reads them; otherwise the accepted edit stays unconfirmed. Legacy TS
 cancelled and re-placed such an entry, which lost it to any of those refusals;
 this is a deliberate parity exception.
+
+An attached leg's own trigger is edited through its level: `amend-order` with
+`attachAlgoOrders: [{attachTpslId, newSlTriggerPrice}]`. The plain `newSlTriggerPrice` on the
+order is refused every time with `102136` ("Please update the app to the latest version."),
+siblings or not, tighter or looser, and nothing moves (live 2026-12-27 on DOGE-USDT, TEAL-1252).
+BloFin names the level (`attachTpslId`) in the pending list, order detail and the orders channel;
+the level's trigger type, execution price and other leg stay as they were, and the read-back
+checks each leg's trigger and stored type. `102067` ("filled, triggered, canceled or does not
+exist") refuses this edit alone: on any other amend, the amend-tpsl that drops one leg above all,
+it is Unknown and nothing more is sent, since the stop may have fired. VENUE_STATE does not
+carry the id, on purpose: a page and its server update at different times, and a page refuses
+every write on a version it cannot read. A frame-fed page reads the order first instead.
+
+An `amend-tpsl` puts every leg whose trigger type it omits on `last`, edited or not, and even
+for a size-only edit; it refuses a type for a leg the order lacks (`102034`). Each edit therefore
+restates a present leg's `mark` or `index` (live 2026-12-27, TEAL-1252). `amend-algo` keeps it.
 
 An attached leg's native cancel target is its entry, so cancelling only the leg
 would cancel the entry. A listed inline leg named without its entry is refused
@@ -159,6 +175,16 @@ as last), the reference the replacement sends, and last when the entry's source
 was carried, at planning and at the final send. A merged leg sends
 `last` for an unrecognised source. See
 [BloFin's trading API](https://docs.blofin.com/index.html#trading).
+
+Once an entry is fully filled BloFin replaces its attached leg with a TP/SL order under
+a new `tpslId`, with no client id. `sourceOrderId`, on the census and the
+`orders-algo` stream alike, is the only word of which entry it came from (live
+2026-12-27, TEAL-1252), so the row publishes it as `parentId` with `stopScope`
+`standalone`, as Orderly's do: Auto SL knows the stop of an entry it sent and places
+no second one, while the stop stays the position's own, with its own edit and cancel.
+OKX needs no such link, as its legs are separate orders under client ids derived from
+the entry's. A row with no `sourceOrderId` names no entry and is never matched to one by
+price or size: Auto SL then treats the stop as the trader's. TS published neither field.
 
 PARITY-EXCEPTION (AGT-46): TS refused reduce-only triggers; the port sends them
 on order-algo with the documented string `reduceOnly: "true"` and lists reduce-only
@@ -358,6 +384,14 @@ An id with no row, acknowledgement or routable copy is refused NotSent and never
 guessed onto a symbol: "Open orders are still loading" while the store's orders are
 unloaded, otherwise "isn’t among your open orders". BloFin does not answer
 `CancelOrdersWithSymbols`, so a named cancel is refused before planning.
+
+## A cancel that finds its order already gone (TEAL-1279)
+
+"Already gone" (1000, 102068, or 500 with BloFin's "does not exist" text) can mean the order
+filled. The engine reads the open orders once and new orders on the market go ahead meanwhile.
+An order that opens a position stays listed as `Canceling` until that read, so hosts keep
+counting its risk. A stop, take-profit or reduce-only order is removed at once: it adds no risk,
+and a new stop must not merge with one that is gone. An edit's own cancel is unchanged.
 
 ## Stale request timestamps (152405)
 

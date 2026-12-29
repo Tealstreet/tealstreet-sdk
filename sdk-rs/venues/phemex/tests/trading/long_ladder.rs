@@ -30,7 +30,12 @@ struct Run {
 /// Phemex, `latency` ms away, counting every contract request in its minute. `spent` were
 /// already used in the first one; `headers` is whether the host can read what is left.
 fn run(legs: usize, latency: f64, spent: usize, headers: bool) -> Run {
+    run_orders(ladder(legs), latency, spent, headers)
+}
+
+fn run_orders(orders: Vec<PlaceOrderOpts>, latency: f64, spent: usize, headers: bool) -> Run {
     let mut e = rejection_engine(vec![]);
+    e.spaced = Some(Default::default());
     let mut out = Run::default();
     let mut minutes = BTreeMap::from([(0_u64, spent)]);
     let mut timers: Vec<(TimerId, f64)> = Vec::new();
@@ -39,10 +44,7 @@ fn run(legs: usize, latency: f64, spent: usize, headers: bool) -> Run {
     let mut actions = at(
         &mut e,
         now,
-        Event::Command(Command::PlaceOrders {
-            command: 9,
-            orders: ladder(legs),
-        }),
+        Event::Command(Command::PlaceOrders { command: 9, orders }),
     );
     loop {
         for action in &actions {
@@ -183,6 +185,81 @@ fn a_ladder_too_slow_for_its_deadline_reports_every_leg_before_it() {
     assert!(error.message.starts_with(&words), "{}", error.message);
 }
 
+#[test]
+fn a_leg_whose_turn_is_past_the_deadline_is_not_sent() {
+    let mut e = rejection_engine(vec![]);
+    let mut a = at(
+        &mut e,
+        1000.,
+        Event::Command(Command::PlaceOrders {
+            command: 9,
+            orders: ladder(8),
+        }),
+    );
+    // Five legs take until 91 s; the last start that still fits the 121 s deadline is 96 s.
+    for (leg, now) in [19_000., 37_000., 55_000., 73_000., 91_000.]
+        .into_iter()
+        .enumerate()
+    {
+        let request = writes(&a).remove(0);
+        let body = ack(&request, &format!("id-{leg}")).to_string();
+        a = reply(&mut e, now, &request, 200, &body);
+    }
+    let request = writes(&a).remove(0);
+    let body = ack(&request, "id-5").to_string();
+    // Phemex has 50 requests left, so the next leg's turn is 3 s on, at 97 s.
+    let a = at(
+        &mut e,
+        94_000.,
+        Event::HttpResponse {
+            request: request.id,
+            response: Response {
+                status: 200,
+                headers: "x-ratelimit-remaining-contract: 50\r\n",
+                body: &body,
+            },
+        },
+    );
+    assert!(writes(&a).is_empty(), "sent past its deadline");
+    let error = failure(&a);
+    assert_eq!(tally(error), (6, 0, 2));
+    assert_eq!(error.outcome, None);
+    let words = "Placed 6 of 8 orders. 2 weren’t sent because time ran out.";
+    assert_eq!(error.message, words);
+}
+
+/// One order Phemex takes only in `lots` parts.
+fn split(lots: usize) -> Vec<PlaceOrderOpts> {
+    vec![PlaceOrderOpts {
+        amount: lots as f64,
+        ..opts("")
+    }]
+}
+
+#[test]
+fn one_order_in_many_lots_stays_inside_the_minute_limit() {
+    let out = run_orders(split(520), 5., 0, false);
+    assert_eq!(out.ended.unwrap().1.expect("placed"), 520);
+    assert_eq!((out.creates.len(), out.refused), (520, 0));
+}
+
+#[test]
+fn one_order_in_more_lots_than_its_wait_fits_says_how_many_were_sent() {
+    let out = run_orders(split(700), 5., 0, false);
+    let (ended, result) = out.ended.unwrap();
+    let error = result.expect_err("cannot fit");
+    assert!(ended < 121_000., "{ended}");
+    assert_eq!(out.refused, 0);
+    let (placed, unknown, unsent) = tally(&error);
+    assert_eq!((placed, unknown), (out.creates.len(), 0));
+    assert_eq!(placed + unsent, 700);
+    assert!(placed > 500, "{placed}");
+    assert_eq!(error.outcome, None, "some lots are live: {error:?}");
+    let words =
+        format!("Placed {placed} of 700 orders. {unsent} weren’t sent because time ran out.");
+    assert_eq!(error.message, words);
+}
+
 /// Places `legs` until `answered` are acknowledged; returns the next leg's request.
 fn part_way(e: &mut Engine<PhemexPerpetuals>, legs: usize, answered: usize) -> HttpRequest {
     let mut a = at(
@@ -301,5 +378,76 @@ fn an_unanswered_leg_seen_on_the_private_stream_stops_blocking_at_once() {
         let list = rows(vec![rest_row("landed", "leg-1"), rest_row("id-0", "leg-0")]);
         reply(&mut e, 2003., &read[0], 200, &list);
         assert_eq!(writes(&place_after(&mut e, 2004.)).len(), 1);
+    }
+}
+
+use safe_cex_engine::test_support::{LADDER, interrupted};
+/// `command` comes with the 70th order: the first 61 go without a wait.
+fn interrupted_ladder(
+    command: safe_cex_engine::Command,
+    between: bool,
+) -> safe_cex_engine::test_support::Interrupted {
+    let mut e = rejection_engine(vec![]);
+    let orders = ladder(200);
+    interrupted(
+        &mut e.inner,
+        1000.,
+        orders,
+        vec![(70, command)],
+        between,
+        |r, n| {
+            if r.method == safe_cex_engine::Method::Delete {
+                let ids = p(r, "orderID").unwrap();
+                let rows: Vec<_> = (ids.split(','))
+                    .map(|id| json!({"orderID":id,"ordStatus":"Canceled","bizError":0}))
+                    .collect();
+                return Some(json!({"code":0,"data":rows}).to_string());
+            }
+            (r.url.contains("/g-orders/create")).then(|| ack(r, &format!("id-{n}")).to_string())
+        },
+    )
+}
+
+/// TEAL-1219: a symbol's cancel ends a long scaled order at once; only its leg in flight goes first.
+#[test]
+fn a_symbol_cancel_ends_a_long_scaled_order_at_once() {
+    for between in [false, true] {
+        let cancel = safe_cex_engine::Command::CancelSymbolOrders {
+            command: 2,
+            symbol: "BTCUSDT".into(),
+        };
+        let run = interrupted_ladder(cancel, between);
+        let (placed, words) = run.stopped(LADDER);
+        assert_eq!(placed, 70, "{words}");
+        assert!(
+            words.contains("weren’t sent because you cancelled the orders"),
+            "{words}"
+        );
+        let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
+        assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
+        assert_eq!(run.count("/g-orders/create"), 70);
+        run.follows_at_once(70, "Delete");
+        run.succeeded(2);
+    }
+}
+
+/// TEAL-1219: closing positions never waits behind a long scaled order, which goes on after it.
+#[test]
+fn a_close_goes_ahead_of_a_long_scaled_order() {
+    for between in [false, true] {
+        let close = safe_cex_engine::Command::PlaceOrders {
+            command: 2,
+            orders: ["close-1", "close-2"]
+                .map(|id| PlaceOrderOpts {
+                    kind: OrderType::Market,
+                    price: None,
+                    ..opts(id)
+                })
+                .to_vec(),
+        };
+        let run = interrupted_ladder(close, between);
+        run.close_goes_first(70, "Market");
+        run.succeeded(2);
+        run.succeeded(LADDER);
     }
 }

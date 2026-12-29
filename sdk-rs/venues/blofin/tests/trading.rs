@@ -42,7 +42,7 @@ fn seed_attached_entry(h: &mut Harness, filled: u32) {
     } else {
         "partially_filled"
     };
-    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}","tpTriggerPrice":"65000","slTriggerPrice":"55000"}}]}}"#));
+    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}","tpTriggerPrice":"65000","slTriggerPrice":"55000","attachAlgoOrders":[{{"attachTpslId":"level-1","tpTriggerPrice":"65000","slTriggerPrice":"55000"}}]}}]}}"#));
     for path in [
         "orders-pending",
         "orders-tpsl-pending",
@@ -940,8 +940,13 @@ fn already_gone_cancel_only_removes_correlated_identity() {
     h.collect();
     h.reply("cancel-batch-orders",r#"{"code":"1","data":[{"orderId":"12","code":"1000","msg":"Cancel failed as the order has been filled, triggered, canceled or does not exist"}]}"#);
     assert!(!done(&h));
-    assert!(h.e.store().order("12").is_none());
-    assert!(h.e.store().order("123").is_some());
+    // An order that opens stays until the read; its near-namesake is never touched.
+    use safe_cex_engine::model::OrderStatus;
+    assert_eq!(
+        h.e.store().order("12").unwrap().status,
+        OrderStatus::Canceling
+    );
+    assert_eq!(h.e.store().order("123").unwrap().status, OrderStatus::Open);
 }
 #[test]
 fn rejected_cancel_prevents_amend_replacement() {
@@ -982,9 +987,10 @@ fn a_refused_take_profit_edit_leaves_it_in_place() {
     h.collect();
     let r = h.take("amend-tpsl");
     let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    // The type is sent too since TEAL-1252: without it BloFin resets the leg to last.
     assert_eq!(
         body,
-        serde_json::json!({"instId":"BTC-USDT","tpslId":"91","newTpTriggerPrice":"66000"})
+        serde_json::json!({"instId":"BTC-USDT","tpslId":"91","newTpTriggerPrice":"66000","newTpTriggerPriceType":"index"})
     );
     h.respond(
         r,
@@ -1619,7 +1625,11 @@ fn cancel_with_refused_put_back(
 #[test]
 fn a_refused_put_back_after_an_acknowledged_cancel_reports_the_leg_gone() {
     let refused = r#"{"code":"102014","msg":"Order size is below the minimum","data":null}"#;
-    for put_back in [(200, REFUSED_TPSL_ROW), (200, refused), (400, refused)] {
+    for (put_back, reason) in [
+        ((200, REFUSED_TPSL_ROW), ""),
+        ((200, refused), "BloFin placement 102014: "),
+        ((400, refused), "BloFin HTTP 400: "),
+    ] {
         let h = cancel_with_refused_put_back(&["91__take_profit"], put_back, (200, ""));
         let error = assert_refused_tpsl_row(&h);
         let message = &error.message;
@@ -1638,6 +1648,22 @@ fn a_refused_put_back_after_an_acknowledged_cancel_reports_the_leg_gone() {
             error.protection,
             Some(safe_cex_engine::error::Protection::Unprotected),
             "{message}"
+        );
+        // The pair is gone, so the refused removal of its take profit is no longer news.
+        assert_eq!(
+            message,
+            &format!(
+                "BloFin refused the orders for BTCUSDT: {reason}Order size is below the minimum; Your BTCUSDT long position has no stop: the previous stop was cancelled and its replacement was declined"
+            ),
+            "{put_back:?}"
+        );
+        let elements = error.elements.as_ref().expect("a row for the leg");
+        assert!(
+            matches!(
+                elements[0].result,
+                safe_cex_engine::write_plan::ElementResult::Applied { .. }
+            ),
+            "{elements:?}"
         );
     }
 }
@@ -2519,48 +2545,43 @@ fn ambiguous_placement_ack_cannot_authorize_empty_cancel_all_success() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
+fn cancellation_missing_from_store_errors_before_any_write() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
     use safe_cex_engine::{Action, Notice};
-    for mixed in [false, true] {
-        let mut h = Harness::new();
-        h.seed();
-        h.e.store_mut().set_orders(vec![Order {
-            id: "123".into(),
-            parent_id: None,
-            status: OrderStatus::Open,
-            symbol: "BTCUSDT".into(),
-            kind: OrderType::Limit,
-            side: OrderSide::Buy,
-            price: 90.0,
-            amount: 1.0,
-            filled: 0.0,
-            remaining: 1.0,
-            reduce_only: false,
-            close: None,
-            client_order_id: None,
-            time_in_force: None,
-            last_update: 0.0,
-            trigger_type: None,
-            take_profit: None,
-            stop_loss: None,
-            extra: None,
-        }]);
-        h.e.drain_actions().for_each(drop);
-        h.handle(
-            2000.0,
-            Event::Command(Command::CancelOrders {
-                command: 991,
-                ids: if mixed {
-                    vec!["123".into(), "456".into()]
-                } else {
-                    vec!["456".into()]
-                },
-            }),
-        );
-        let actions = h.e.drain_actions().collect::<Vec<_>>();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(
+    let mut h = Harness::new();
+    h.seed();
+    h.e.store_mut().set_orders(vec![Order {
+        id: "123".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 90.0,
+        amount: 1.0,
+        filled: 0.0,
+        remaining: 1.0,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }]);
+    h.e.drain_actions().for_each(drop);
+    h.handle(
+        2000.0,
+        Event::Command(Command::CancelOrders {
+            command: 991,
+            ids: vec!["456".into()],
+        }),
+    );
+    let actions = h.e.drain_actions().collect::<Vec<_>>();
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
             actions.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 991, error })
@@ -2569,8 +2590,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             )),
             "missing cancellation error: {actions:?}"
         );
-        assert_eq!(h.e.store().order("123").unwrap().status, OrderStatus::Open);
-    }
+    assert_eq!(h.e.store().order("123").unwrap().status, OrderStatus::Open);
 }
 
 #[test]
@@ -2662,7 +2682,7 @@ fn account_broker_id_changes_the_payload_broker_id_and_never_the_client_order_id
 }
 
 #[test]
-fn mixed_unknown_cancel_keeps_ack_route_and_sends_no_partial_write() {
+fn mixed_unknown_cancel_keeps_the_ack_route_and_names_the_missing_order() {
     for cached_first in [false, true] {
         let mut h = Harness::new();
         h.seed();
@@ -2684,6 +2704,15 @@ fn mixed_unknown_cancel_keeps_ack_route_and_sends_no_partial_write() {
             }),
         );
         h.collect();
+        let cancel = h.take("cancel-batch-orders");
+        let payload: serde_json::Value =
+            serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
+        assert_eq!(payload.as_array().unwrap().len(), 1);
+        assert_eq!(payload[0]["orderId"], "ack-only");
+        h.respond(
+            cancel,
+            r#"{"code":"0","data":[{"orderId":"ack-only","code":"103013","msg":"busy"}]}"#,
+        );
         assert!(
             h.pending
                 .iter()
@@ -2692,7 +2721,7 @@ fn mixed_unknown_cancel_keeps_ack_route_and_sends_no_partial_write() {
         assert!(h.actions.iter().any(|action| matches!(
             action,
             Action::Notice(Notice::CommandFailed { command: 991, error })
-                if error.legacy_text().contains("missing") && error.legacy_text().contains("isn’t among your open orders")
+                if error.legacy_text().contains("missing") && error.legacy_text().contains("isn’t in your open orders list")
         )));
         h.handle(
             3.,
@@ -3128,7 +3157,11 @@ fn a_partly_succeeded_cancel_envelope_stops_but_retains_applied_facts() {
         })
         .collect();
     assert_eq!(applied, [false, true]);
-    assert!(h.e.store().order("1000171264712").is_none());
+    // It stays listed until the order read answers (TEAL-1279).
+    assert_eq!(
+        h.e.store().order("1000171264712").unwrap().status,
+        safe_cex_engine::model::OrderStatus::Canceling
+    );
 }
 
 /// BloFin documents 1000 as an order already cancelled: without the ambiguous text it is
@@ -3301,6 +3334,19 @@ fn tp_removal_fallback_rechecks_size_at_http_release() {
     }
 }
 
+/// The shared cancel is vetoed whole, so each bracket is tried by itself: BloFin removes
+/// the one leg, which leaves the other in place however it changed (TEAL-1306).
+fn each_leg_goes_alone(h: &mut Harness, case: &str) {
+    h.collect();
+    let sent: Vec<_> = (h.requests.iter())
+        .filter(|(method, _)| *method == safe_cex_engine::Method::Post)
+        .collect();
+    assert!(
+        sent.len() == 1 && sent[0].1.ends_with("/amend-tpsl"),
+        "{case}: {sent:?}"
+    );
+}
+
 #[test]
 fn multi_id_cancel_rechecks_survivor_size_and_position_at_release() {
     let bracket = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#;
@@ -3351,14 +3397,7 @@ fn multi_id_cancel_rechecks_survivor_size_and_position_at_release() {
         if field.is_empty() {
             assert!(h.failures.is_empty());
         } else {
-            assert!(
-                h.actions.iter().any(|a| matches!(
-                    a,
-                    Action::Notice(Notice::CommandFailed { command: 7, error })
-                        if error.message.contains("protection changed")
-                )),
-                "{field}"
-            );
+            each_leg_goes_alone(&mut h, field);
         }
     }
 }
@@ -3404,12 +3443,7 @@ fn a_kept_take_profit_is_rechecked_at_cancel_release() {
             "{field}"
         );
         if !field.is_empty() {
-            assert!(
-                h.failures
-                    .last()
-                    .is_some_and(|e| e.message.contains("protection changed")),
-                "{field}"
-            );
+            each_leg_goes_alone(&mut h, field);
         }
     }
 }
@@ -3523,6 +3557,8 @@ fn every_cancel_chunk_goes_when_its_own_kept_legs_hold() {
         if case == "unchanged" {
             assert_eq!(restore, 211);
             assert!(h.failures.is_empty(), "{:?}", h.failures.last());
+        } else if case == "before first" {
+            each_leg_goes_alone(&mut h, case);
         } else {
             assert!(
                 h.failures

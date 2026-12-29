@@ -5,7 +5,7 @@ use safe_cex_engine::model::*;
 use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::write_plan::{Element, ElementResult, WritePlan};
 use safe_cex_engine::{
-    Command, CommandId, Cx, ErrorKind, Method, Outcome, Response, VenueError, num,
+    Command, CommandId, Cx, ErrorKind, Method, Outcome, Response, VenueError, num, too_many_orders,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -541,8 +541,11 @@ impl Coinbase {
         };
         match command {
             Command::PlaceOrders { orders, .. } => {
-                if orders.is_empty() || orders.len() > 100 {
-                    return Err("Coinbase placement batch must contain 1 to 100 orders".into());
+                if orders.is_empty() {
+                    return Err("There are no orders to place".into());
+                }
+                if let Some(reason) = too_many_orders("Coinbase", 100, orders.len()) {
+                    return Err(reason);
                 }
                 // the caller can cancel no old stop between two placements, so a second one would be refused halfway
                 let named: HashSet<_> = orders.iter().flat_map(|o| &o.replaces_order_id).collect();

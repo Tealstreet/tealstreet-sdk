@@ -543,6 +543,7 @@ is the async wrapper that resolves which positions to hand it.
 - If `amount !== 0` and the protected side is flat (or the position is smaller than one lot), the order falls back to position-level (`pos_loss`/`pos_profit`)
   in the old TypeScript code only. The Rust engine sends the typed size, because an entry sent just before can fill first (TEAL-1165; `sdk-rs/venues/bitget/README.md`)
 - Trailing stops always use `track_plan`
+- Sent together with other orders, the clamp is the position plus the batch's entries on that side, less the ones that close it at once; closing orders that rest are sent after the stop (TEAL-1297). See `sdk-rs/venues/bitget/README.md`, "Stops sent together with other orders"
 
 **Clamp, don't downgrade.** The match used to require `contracts >= amount`, so a
 sized stop that overshot the position by even one lot silently became a

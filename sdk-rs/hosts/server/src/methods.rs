@@ -562,14 +562,15 @@ pub fn translate(
                     true,
                 ))
             } else {
-                one(command(
-                    "cancelOrders",
-                    fields([
-                        ("ids", Value::Array(ids)),
-                        ("orders", Value::Array(descriptors)),
-                    ]),
-                    true,
-                ))
+                let mut out = fields([
+                    ("ids", Value::Array(ids)),
+                    ("orders", Value::Array(descriptors)),
+                ]);
+                // The page's own telemetry sits between them and never crosses.
+                if arg(args, 2)["withoutStop"] == true {
+                    out.insert("withoutStop".into(), true.into());
+                }
+                one(command("cancelOrders", out, true))
             }
         }
         "cancelSymbolOrders" => {
@@ -1277,8 +1278,12 @@ mod tests {
             cancel_with_symbols: true,
             ..caps()
         };
-        web("cancelOrders", orders, &with_symbols);
+        web("cancelOrders", orders.clone(), &with_symbols);
         web("cancelSymbolOrders", json!(["BTCUSDT"]), &caps());
+        // Only the trader's own "cancel anyway" reaches the engine as one (TEAL-1267).
+        assert!(command.get("withoutStop").is_none());
+        let anyway = json!([orders[0], null, {"withoutStop": true}]);
+        assert_eq!(web("cancelOrders", anyway, &caps()).0["withoutStop"], true);
     }
 
     #[test]

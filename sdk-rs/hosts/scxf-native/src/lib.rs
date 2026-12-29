@@ -1,5 +1,5 @@
 //! Decodes the native UI sections `safe_cex_engine::store_frame_wire` encodes
-//! (26..=33 and 39) into JSON text, for app hosts whose JSON parser is native (Hermes
+//! (26..=33 and 41) into JSON text, for app hosts whose JSON parser is native (Hermes
 //! `JSON.parse`, JSI `Value::createFromJsonUtf8`). The engine's frame ingest skips
 //! these sections. This crate has no dependencies, so tealstreet-mobile's
 //! `yarn sync` carries its sources without the engine; engine/tests/store_frame_json.rs
@@ -40,8 +40,8 @@ mod delta;
 /// `store_frame_wire::Section::SocketHealth`..`ManagedOrders`.
 pub const FIRST_KIND: u16 = 26;
 pub const LAST_KIND: u16 = 33;
-/// `Section::ActiveGrids`, apart from the others because 34..=38 were taken.
-pub const ACTIVE_GRIDS: u16 = 39;
+/// `Section::ActiveGrids`, apart from the others because 34..=40 were taken.
+pub const ACTIVE_GRIDS: u16 = 41;
 
 /// Every kind this decodes, in order.
 pub fn kinds() -> impl Iterator<Item = u16> {

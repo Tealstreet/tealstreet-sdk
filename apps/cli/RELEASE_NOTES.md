@@ -5,6 +5,94 @@ script extracts the section matching the current `package.json` version
 and uses it as the GitHub release body — so put the version heading
 above the new bullet points before running `yarn release`.
 
+## v0.10.31 — 2026-12-28
+
+- **New: the CLI keeps your Auto SL stops.** With Auto SL on, the interactive
+  CLI keeps a stop at your max loss on every open position, also while the app
+  is closed. One device at a time does this, and an open web app tab takes over
+  from the CLI. Turn Auto SL on in the web or mobile app. `autosl status` shows
+  what it is doing, and `autosl off` turns it off on every device.
+- **Auto SL says when it is waiting.** If it can't place a stop yet, for example
+  because a balance has not loaded, the interactive CLI warns after 15 seconds
+  and names each position without a stop, so you can place your own.
+  `autosl status` lists every wait and its reason.
+- **Enforced risk mode now uses the same rules as the web app.** An opening
+  order that is too big for your max loss is sized down or refused, and the CLI
+  says why. Closing orders always go through. `risk status` shows the settings
+  the CLI applies.
+- **New: spike rules in the CLI.** They place orders on their own when a price
+  moves by a set amount within a set time, as in the web app, and run while the
+  interactive CLI or the web app is open. `spike list`, `add`, `edit`, `arm`,
+  `disarm` and `remove` manage them. New and changed rules stay off until you
+  turn them on. A rule that opens a position needs Auto SL on. On an exchange
+  that cannot confirm order fills, a rule can have only one action. Order sizes
+  are shown in coins, also where the exchange counts contracts.
+- **A spike rule checks the Fat Finger Protection limit again just before its
+  opening order goes out.**
+- **A spike rule never opens a position with a market order while the price has
+  stopped updating,** with Fat Finger Protection on or off. The CLI says so. A
+  rule with several actions waits until the exchange has finished loading.
+- **A stop loss on the wrong side of the entry price is refused with Auto SL on
+  too,** because it would not protect the trade. A stop between the market and
+  a trigger order's own trigger price is now accepted, where the exchange can
+  attach a stop to that order.
+- **Under enforced risk mode, an entry whose stop loss the exchange won't take is
+  refused before anything is sent,** and the CLI says why. This covers Crypto.com,
+  Derive, TxFlow, Polymarket and most Coinbase markets, market orders on Kraken,
+  and very large market orders on ApeX.
+- **Adding to a position whose stops are all sized works again** when the market
+  order carries its own stop loss. It used to be refused as having none.
+- **After a lost connection, an order that may have filled still counts toward
+  your max loss** until your orders and your positions have been read again.
+- **Symbols work as in the web app.** `btc`, `BTC/USDT` and `BYBIT:BTCUSDT.P`
+  pick the right market on your account. A name that fits no market, or fits
+  several equally, is refused, and nothing is sent.
+- **Numbers are read in full or refused.** `87,500` and `1,5` now get an error
+  that says what to type instead.
+- **An order the exchange refuses just after accepting it is now reported** on
+  Paradex, ApeX, KuCoin, MEXC, BloFin and Lighter. If the entry went in but its
+  stop was refused, the CLI says so.
+- **Cancelling several orders: one bad order no longer spoils the rest** on
+  Binance, BingX, Bitget, BloFin, Bybit, Derive and OKX. A missing or refused
+  order does not stop the other cancels, and each order gets its own result.
+  After a rate limit or a lost connection, the CLI names the orders it did not
+  send a cancel for.
+- **Phemex: `twap` and `chase` count every fill before sending the rest.** If the
+  CLI can't tell how much was filled, it sends nothing more and says so.
+- **`twap stop`, `kill` and `chasers cancel` take the start of an ID in upper or
+  lower case.** If it fits several tasks, none is stopped and the CLI lists them.
+- **Break-even (`be`) leaves other orders alone.** It no longer moves or cancels
+  the stop of an entry that has not filled yet.
+- **Bitget unified accounts: a full stop covers the whole position.**
+- **Backpack: moving a part-filled order places only what is left of it.**
+- **Paradex: stops and take profits are moved in place.**
+- **Binance Spot: moving one side of a linked take profit and stop loss is
+  refused,** because Binance would cancel both.
+- **Spot: a reduce-only buy is refused,** since there is no position to reduce.
+- **Spot: `stop buy` with a size is now an ordinary buy.** It follows the same
+  checks as `buy`, including `fatfinger` and `budget`. Without a size it is
+  refused and asks for one. `trail` is refused if it would buy.
+- **`close` and `nuke` no longer rely on an out-of-date position list.** After a
+  dropped connection, `nuke` does not report success from an old list. Where the
+  exchange has no reduce-only market order but can be asked again, as on Coinbase
+  futures, a close reads your position first. If it can't, it is not sent and the
+  CLI says why.
+- **HyroTrader challenge accounts connect.** Their keys used to be refused because
+  the CLI used HyroTrader's demo server.
+- **Derive: `close all` no longer says a position may still be open after
+  everything has closed.**
+- **MEXC: closing orders and stops sized in dollars are rounded down to whole
+  contracts** instead of being refused.
+- **OKX and BloFin: an order sized down to your max loss is no longer refused
+  as below the market's minimum** when it is above it.
+- **Switching to an account that is still connecting waits for that
+  connection.** Typing `account <name>` right after starting the CLI used to
+  open a second one, so every fill was shown twice.
+- **Closing a live view keeps your earlier output on screen.**
+- **Demo money is left out of totals across accounts.**
+- **Bybit: accounts load on slow connections.** Market-list pages that already
+  loaded are kept, and a page that timed out is asked for again in smaller pieces.
+
 ## v0.10.0 — 2026-06-02
 
 Headless cross-trade engine + dual-runtime safety wiring.

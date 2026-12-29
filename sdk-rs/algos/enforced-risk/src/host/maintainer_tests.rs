@@ -225,6 +225,86 @@ fn never_cancels_the_full_stop_itself() {
     assert_eq!(cancelled, vec!["far".to_owned(), "near".to_owned()]);
 }
 
+/// A round, its settle, and the round that acts on it.
+fn settled_pass(world: &mut World) {
+    world.pass();
+    world.advance(3_500.0);
+    world.pass();
+}
+
+// TEAL-1248: a writer this host could not see maintained the account until now
+#[test]
+fn after_a_takeover_an_extra_stop_goes_only_once_both_lists_were_read_again() {
+    let mut world = World::new();
+    let covers = Rc::new(std::cell::Cell::new(false));
+    let answered = covers.clone();
+    world
+        .state
+        .set_stored_owned(&json!({ "ids": { ACCOUNT: { "f": 1 } }, "fresh": true }));
+    world.orders_read = Box::new(move |_| {
+        if answered.get() {
+            OrdersRead::Covers
+        } else {
+            OrdersRead::Pending
+        }
+    });
+    world.positions = vec![long(0.002)];
+    world.set_orders(vec![
+        full("f", 58_000.0),
+        partial("near", 0.001, 59_000.0),
+        partial("far", 0.001, 57_000.0),
+    ]);
+    world.maintainer.take_over(world.now, 0);
+    settled_pass(&mut world);
+    assert!(world.cancelled().is_empty());
+    let asked =
+        |event: &Event| matches!(event, Event::ReadOrders { symbol, .. } if symbol == SYMBOL);
+    assert!(world.events.iter().any(asked));
+    assert!(world.maintainer.awaits_orders_read());
+    let late = |world: &mut World, ms| world.maintainer.late_takeover_read(world.now, ms);
+    assert!(!late(&mut world, 60_000.0));
+    assert!(late(&mut world, 1.0));
+    assert!(!late(&mut world, 1.0), "said once");
+    // the orders alone are not enough
+    covers.set(true);
+    settled_pass(&mut world);
+    assert!(world.cancelled().is_empty());
+    // nor are lists that are out of date
+    world.positions_undated = 1;
+    world.positions_stale = true;
+    settled_pass(&mut world);
+    assert!(world.cancelled().is_empty());
+    world.positions_stale = false;
+    settled_pass(&mut world);
+    // the nearer one may be the other writer's: it stays
+    assert_eq!(world.cancelled(), vec!["far".to_owned()]);
+    assert!(!world.maintainer.awaits_orders_read());
+    // one that came after the takeover's read goes as it always did
+    world.set_orders(vec![
+        full("f", 58_000.0),
+        partial("near", 0.001, 59_000.0),
+        partial("late", 0.001, 59_000.0),
+    ]);
+    settled_pass(&mut world);
+    assert_eq!(world.cancelled(), vec!["far".to_owned(), "late".to_owned()]);
+}
+
+#[test]
+fn after_a_takeover_a_whole_account_read_needs_no_read_of_its_own() {
+    let mut world = World::new();
+    world.positions = vec![long(0.002)];
+    world.set_orders(vec![full("f", 58_000.0), partial("far", 0.001, 57_000.0)]);
+    world.maintainer.take_over(world.now, 0);
+    world.positions_undated = 1;
+    // a read sent before the takeover proves nothing
+    world.orders_read_at = Some(world.now);
+    settled_pass(&mut world);
+    assert!(world.cancelled().is_empty());
+    world.orders_read_at = Some(world.now);
+    settled_pass(&mut world);
+    assert_eq!(world.cancelled(), vec!["far".to_owned()]);
+}
+
 // TS: "places one Full stop where an add outgrew the Partial, never a sized stop for the added part"
 #[test]
 fn places_one_full_stop_and_cancels_the_partial_once_it_shows() {
@@ -2619,6 +2699,7 @@ fn view_of<'a>(
         positions_undated: 0,
         private_live: true,
         orders_loaded: true,
+        orders_list_read: true,
         orders_stale: false,
         positions_stale: false,
         account_orders_read_at: None,
@@ -2702,7 +2783,10 @@ enum Row {
 }
 
 /// Every venue whose auto stop is sized.
-const SIZED_ROWS: [(&str, Row); 21] = [
+const SIZED_ROWS: [(&str, Row); 24] = [
+    ("bybitspot", Row::Plain),
+    ("hyperliquidspot", Row::Plain),
+    ("kucoinspot", Row::Plain),
     ("backpack", Row::Plain),
     ("binanceoptions", Row::Plain),
     ("binancespot", Row::Plain),
@@ -2853,6 +2937,7 @@ fn a_tighten_moves_only_looser_own_stops() {
         positions_undated: 0,
         private_live: true,
         orders_loaded: true,
+        orders_list_read: true,
         orders_stale: false,
         positions_stale: false,
         account_orders_read_at: None,
@@ -4176,6 +4261,7 @@ fn tighten_before_an_entry(world: &mut World) -> SidePass {
             positions_undated: 0,
             private_live: true,
             orders_loaded: true,
+            orders_list_read: true,
             orders_stale: false,
             positions_stale: false,
             account_orders_read_at: None,
@@ -4206,6 +4292,23 @@ fn tighten_before_an_entry(world: &mut World) -> SidePass {
         step = world.step(|pass, ctx| pass.resolve(ctx, result.clone()), &mut pass);
     }
     pass
+}
+
+// the opening goes on: the exchange took the move, though its row still reads updating
+#[test]
+fn a_pre_entry_tighten_ends_with_its_accepted_move() {
+    let mut world = World::new();
+    world.exchange = "okx".into();
+    world.set_orders(vec![stop("loose", 57_000.0)]);
+    world.venue = Box::new(|action, orders| {
+        if let (Action::Amend { .. }, Some(row)) = (action, orders.first_mut()) {
+            Rc::make_mut(row).status = OrderStatus::Updating;
+        }
+        ok_venue(action, orders)
+    });
+    let pass = tighten_before_an_entry(&mut world);
+    assert_eq!(pass.tighten_result(), Some(&TightenResult::Done));
+    assert!(world.placed().is_empty(), "{:?}", world.sent);
 }
 
 #[test]

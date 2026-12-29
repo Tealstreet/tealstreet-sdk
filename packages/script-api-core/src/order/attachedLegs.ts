@@ -1,6 +1,14 @@
-import type { Order, OrderSide } from '@tealstreet/safe-cex/src/types';
+import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
+import type { Order, OrderSide, Position } from '@tealstreet/safe-cex/src/types';
 
-import { OrderStatus, OrderStopScope, OrderType } from '@tealstreet/safe-cex/src/types';
+import {
+  OrderSide as OrderSides,
+  OrderStatus,
+  OrderStopScope,
+  OrderType,
+  PositionMode,
+  PositionSide,
+} from '@tealstreet/safe-cex/src/types';
 import { isStopLikeOrderType } from './orderPricing';
 
 /**
@@ -68,14 +76,55 @@ export const isRestingEntryLeg = (order: Order, orders: readonly Order[]): boole
   );
 };
 
-/** The side's stops, take profits and other close orders, which a proven full close leaves with nothing to protect. */
+/** The position an order of `closeSide` closes: its own field names it, and a reduce-only or close order has no other. */
+const closesThatSide = (order: Order, closeSide: `${OrderSide}`): boolean | undefined => {
+  if (order.positionSide)
+    return order.positionSide === (closeSide === OrderSides.Sell ? PositionSide.Long : PositionSide.Short);
+  return order.reduceOnly || order.close === true ? true : undefined;
+};
+
+/**
+ * The stops, take profits and other close orders a full close leaves with nothing to protect, by whether they are that
+ * position's. In hedge mode a stop on the same order side may instead open the other position (TEAL-1359): most venues'
+ * rows don't say, and those are `unknown`. Only with `oneWay`, the market's mode proven, is there no other position.
+ */
+export const closeOrdersBySide = (
+  orders: readonly Order[],
+  symbol: string,
+  closeSide: `${OrderSide}`,
+  oneWay: boolean,
+): { readonly own: Order[]; readonly unknown: Order[] } => {
+  const own: Order[] = [];
+  const unknown: Order[] = [];
+  for (const order of orders) {
+    if (
+      order.symbol !== symbol ||
+      order.side !== closeSide ||
+      order.status !== OrderStatus.Open ||
+      order.type === OrderType.Market ||
+      !(isStopLikeOrderType(order.type) || order.reduceOnly || order.close) ||
+      isRestingEntryLeg(order, orders)
+    )
+      continue;
+    const closes = closesThatSide(order, closeSide) ?? (oneWay ? true : undefined);
+    if (closes === undefined) unknown.push(order);
+    else if (closes) own.push(order);
+  }
+  return { own, unknown };
+};
+
+/**
+ * Proven one-way: the position's own row says so and nothing says hedged. The account's flag proves nothing alone: it
+ * reads false until the venue's mode is read, and some venues set the mode per market.
+ */
+export const provenOneWay = (
+  store: Partial<Pick<Exchange['store'], 'options' | 'positions'>>,
+  position: Pick<Position, 'symbol' | 'positionMode'>,
+): boolean =>
+  position.positionMode === PositionMode.OneWay &&
+  store.options?.isHedged !== true &&
+  !(store.positions ?? []).some((row) => row.symbol === position.symbol && row.positionMode === PositionMode.Hedged);
+
+/** The same where the caller does not know the position mode: only an order that names another position is left out. */
 export const closeOrdersLeftBy = (orders: readonly Order[], symbol: string, closeSide: `${OrderSide}`): Order[] =>
-  orders.filter(
-    (order) =>
-      order.symbol === symbol &&
-      order.side === closeSide &&
-      order.status === OrderStatus.Open &&
-      order.type !== OrderType.Market &&
-      (isStopLikeOrderType(order.type) || order.reduceOnly || order.close) &&
-      !isRestingEntryLeg(order, orders),
-  );
+  closeOrdersBySide(orders, symbol, closeSide, true).own;

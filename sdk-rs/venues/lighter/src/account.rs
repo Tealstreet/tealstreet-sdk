@@ -4,6 +4,7 @@ use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::SnapshotCoverage;
 use safe_cex_engine::de::number;
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::fresh_positions::{self, FreshPositions};
 use safe_cex_engine::history::BackgroundCoverage;
 use safe_cex_engine::log::code;
@@ -548,6 +549,13 @@ enum OrderRowError {
 impl OrderRowError {
     fn serde(error: serde_json::Error) -> Self {
         Self::Invalid(error.to_string())
+    }
+}
+fn cancel_reason(order: &Order) -> CancelReason {
+    match order.extra.as_ref().and_then(|extra| extra.reject_reason) {
+        Some(RejectReason::PostOnly) => CancelReason::PostOnly,
+        Some(RejectReason::ReduceOnly) => CancelReason::ReduceOnly,
+        _ => CancelReason::Other,
     }
 }
 /// Native stream rejection with a readable post-only explanation.
@@ -1724,6 +1732,16 @@ impl Lighter {
                     invalid_limits = true;
                     return;
                 }
+                // Neither name it carries is a market the store lists.
+                let unlisted = [symbol, self.symbol_for_id(market_id)]
+                    .into_iter()
+                    .flatten()
+                    .all(|symbol| cx.store.market(symbol).is_none());
+                let missing = if unlisted {
+                    symbol.unwrap_or(market_id).to_owned()
+                } else {
+                    String::new()
+                };
                 let known = margin(row.margin_mode.as_ref()).is_some()
                     && (row.leverage.as_ref().is_some_and(|n| n.0 > 0.0)
                         || row
@@ -1755,7 +1773,7 @@ impl Lighter {
                         },
                     );
                     snapshot.skipped.push((identity.clone(), pnl));
-                    snapshot.coverage.reject(identity);
+                    snapshot.coverage.reject_in(identity, &missing);
                 }
             })?;
             if invalid_limits {
@@ -2072,6 +2090,8 @@ impl Lighter {
                 remaining_native: Some(remaining),
                 remaining_notional: Some(remaining_notional),
                 reject_reason,
+                // `in-progress` also reads as Open: only this says Lighter is done deciding.
+                taken: crate::trading::taken(&wire.status, protective),
                 ..OrderExtra::default()
             }),
         }))
@@ -2194,11 +2214,9 @@ impl Lighter {
             .collect::<Vec<_>>();
         positions.extend(kept);
         cx.store.set_positions(positions);
-        cx.store.reconcile_positions(
-            !rejected
-                && !held
-                && snapshot.unconfirmed_positions.is_empty()
-                && revision == self.account.revision,
+        cx.store.reconcile_positions_except(
+            !held && snapshot.unconfirmed_positions.is_empty() && revision == self.account.revision,
+            snapshot.coverage.unproven(),
         );
         let mut settings = snapshot
             .settings
@@ -2542,7 +2560,7 @@ impl Lighter {
                     let read = serial as u32;
                     if rejected {
                         let error = VenueError::new("Lighter positions: a row could not be mapped");
-                        self.account.fresh_positions.failed(cx, 0, read, &error);
+                        self.account.fresh_positions.unmapped(cx, 0, read, &error);
                     } else if !held {
                         self.account.fresh_positions.committed(cx, 0, read, &[]);
                     }
@@ -2889,14 +2907,17 @@ impl Lighter {
                         // The placement returned the client index, so its decision names that.
                         match crate::trading::leg_decision(row, shape) {
                             Some(Ok(())) => cx.order_accepted(index),
-                            Some(Err(error)) if !self.account.suppressed.contains(&order.id) => cx
-                                .order_rejected(
-                                    &Order {
-                                        id: index.into(),
-                                        ..order.clone()
-                                    },
-                                    &error,
-                                ),
+                            Some(Err(error)) if !self.account.suppressed.contains(&order.id) => {
+                                let order = Order {
+                                    id: index.into(),
+                                    ..order.clone()
+                                };
+                                if crate::trading::ended_with_its_entry(&error) {
+                                    cx.leg_dropped(&order, &error);
+                                } else {
+                                    cx.exchange_cancelled(&order, cancel_reason(&order), &error);
+                                }
+                            }
                             Some(Err(_)) => {}
                             None => proves_leg = false,
                         }
@@ -2933,7 +2954,7 @@ impl Lighter {
                         && cx.now - self.account.connection.connected_at > 5_000.0
                         && let Some(error) = rejection_error(row, &order)
                     {
-                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                        cx.exchange_cancelled(&order, cancel_reason(&order), &error);
                     }
                     if matches!(order.status, OrderStatus::Canceled | OrderStatus::Closed) {
                         self.protection.originals.remove(&order.id);

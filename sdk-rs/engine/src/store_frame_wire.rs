@@ -22,7 +22,7 @@ pub enum Section {
     BalanceInfo = 32,
     ManagedOrders = 33,
     /// Sent only once the account has had a grid. Older readers skip it.
-    ActiveGrids = 39,
+    ActiveGrids = 41,
 }
 
 impl Section {

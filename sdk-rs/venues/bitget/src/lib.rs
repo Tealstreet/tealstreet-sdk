@@ -945,6 +945,30 @@ impl Venue for BitgetFutures {
         true
     }
 
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        self.shared_cancel(order)
+    }
+
+    /// A placement's remaining legs go on after a stop whose answer is unknown (TEAL-1297).
+    fn independent_write_plans() -> bool {
+        true
+    }
+
+    fn independent_write_expired(
+        &mut self,
+        _cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        self.placement_expired(owner, error)
+    }
+
     /// `minTradeUSDT`. Coin-margined sizes are not dollar contracts, so it is not applied there.
     fn order_minimum(
         &self,
@@ -1388,6 +1412,8 @@ impl Venue for BitgetFutures {
         if discovery_context(&pending).is_some() {
             let error = safe_cex_engine::startup::public_response_error(status, None, None);
             self.discovery_failed(cx, &pending, error);
+        } else if matches!(pending, Pending::Candles { .. } | Pending::History(_)) {
+            self.on_request_failed(cx, pending, &wire::unreadable(status));
         } else {
             self.on_request_failed(cx, pending, error);
         }
@@ -1676,7 +1702,7 @@ impl BitgetFutures {
             return;
         }
         let valid = serde_json::from_str::<Envelope<IgnoredAny>>(response.body)
-            .map_err(|e| e.to_string())
+            .map_err(|_| wire::unreadable(response.status))
             .and_then(Envelope::checked);
         if valid.is_err() || response.status != 200 {
             if discovery_context(&pending).is_some() {

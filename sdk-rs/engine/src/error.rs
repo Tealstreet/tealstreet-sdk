@@ -20,6 +20,11 @@ pub const REDUCE_ONLY_REFUSED: &str = "the reduce-only order would not reduce a 
 /// it, because it would have taken liquidity. Consumers test `message.ends_with` it (TEAL-209).
 pub const POST_ONLY_REFUSED: &str = "the post-only order would have taken liquidity";
 
+/// Ends the refusal of a cancel that would leave the filled part of an order without its stop
+/// (TEAL-1267). Consumers test that the message contains it, as other orders' results may follow,
+/// to offer the cancel without a stop.
+pub const CANCEL_HELD: &str = "cancelling now would leave the filled part without a stop";
+
 /// What an order with no confirmed outcome tells the user, bracket-cancel notes included. NX
 /// keeps this exact text on screen (`UNKNOWN_ORDER_OUTCOME_MESSAGE`), as it does "may still be open".
 pub const UNCONFIRMED_ORDER: &str =
@@ -120,8 +125,9 @@ pub enum ErrorCause {
     ReduceOnlyNoPosition,
     /// Native proof of a post-only refusal or auto-cancel because it would match.
     PostOnlyWouldTake,
-    /// The venue says the target order was already filled or cancelled, and this
-    /// write changed nothing: an expected refusal, never set on an Unknown outcome.
+    /// The target order was already filled or cancelled, and this write changed nothing:
+    /// the venue refused it, or its own report of the fill stopped it unsent. An expected
+    /// refusal, never set on an Unknown outcome.
     OrderGone,
     /// The venue refused the signed transaction's sequence number (nonce) even after a
     /// fresh resync, so it was not accepted: an expected refusal, never on an Unknown.
@@ -861,6 +867,18 @@ impl VenueError {
         }
     }
 
+    /// An expected refusal is safe to present only when nothing else happened. A gone
+    /// order may also be known before the write is sent (TEALSTREET-NEXT-FH3).
+    #[inline(never)]
+    pub(crate) fn clear_unsafe_expected_refusal(&mut self) {
+        if self.cause_code.is_some_and(ErrorCause::expected_refusal)
+            && self.outcome != Some(Outcome::Rejected)
+            && !(self.cause_code == Some(ErrorCause::OrderGone) && self.unsent_without_effects())
+        {
+            self.cause_code = None;
+        }
+    }
+
     pub fn unsupported_venue_route() -> Self {
         Self::new("this venue route is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.")
             .kind(ErrorKind::Unsupported)
@@ -1483,6 +1501,9 @@ pub fn already_filled(symbol: &str, amount: Option<(f64, f64)>) -> VenueError {
     error
 }
 
+/// Every `closed_unconfirmed` says this, whatever the venue's own words are.
+pub(crate) const FILL_UNCONFIRMED: &str = "whether it filled is not confirmed yet";
+
 /// The error for a gone order nothing proves cancelled or filled. `said` is the venue's name
 /// and words.
 pub fn closed_unconfirmed(symbol: &str, said: &str, triggered: bool) -> VenueError {
@@ -1493,7 +1514,7 @@ pub fn closed_unconfirmed(symbol: &str, said: &str, triggered: bool) -> VenueErr
     };
     let order = their_order(symbol);
     let mut error = VenueError::new(format!(
-        "{order} {closed} when the cancel arrived ({said}), and whether it filled is not confirmed yet. Check your fills before placing it again."
+        "{order} {closed} when the cancel arrived ({said}), and {FILL_UNCONFIRMED}. Check your fills before placing it again."
     ))
     .kind(ErrorKind::Rejected)
     .outcome(Outcome::Unknown);

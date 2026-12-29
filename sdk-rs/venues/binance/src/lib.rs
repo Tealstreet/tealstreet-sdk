@@ -1475,9 +1475,27 @@ fn buffered(event: &DepthEvent<'_>) -> BufferedDepth {
 }
 
 impl Venue for BinanceFutures {
+    /// Spot `exchangeInfo` `rateLimits`: 100 ORDERS in 10 s. Futures place in batches.
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        self.is_spot()
+            .then(|| safe_cex_engine::OrderLimit::per(100, 10_000))
+    }
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true
+    }
+
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        self.shared_cancel(order)
+    }
+    fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
+        self.bracket_stem(order)
     }
 
     fn display_name(&self) -> Option<&str> {

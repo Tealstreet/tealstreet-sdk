@@ -55,7 +55,7 @@ fn ready_with_algo(algo: &str) -> Harness {
     }
     let socket = h.socket("/ws/coin-key").unwrap();
     h.event(Event::WsOpened { socket });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h
 }
@@ -548,12 +548,7 @@ fn an_algo_trailing_stops_put_back_restores_its_native_rate_on_the_algo_endpoint
 fn a_lost_algo_row_still_cancels_by_its_algo_id() {
     let mut h = ready();
     // A stale snapshot that misses the resting rows drops them.
-    for _ in 0..120 {
-        if h.has_request("/dapi/v1/openOrders") {
-            break;
-        }
-        h.advance(1_000.0);
-    }
+    h.order_read_due();
     h.respond("/dapi/v1/openOrders", 200, "[]");
     h.respond("/dapi/v1/openAlgoOrders", 200, "[]");
     assert!(h.engine.store().order("5550").is_none());
@@ -642,4 +637,75 @@ fn a_refused_whole_stop_puts_the_old_one_back_on_the_algo_endpoint() {
         "{}",
         error.message
     );
+}
+
+fn statuses(h: &Harness, command: u32) -> Vec<String> {
+    let Some(Err(_)) = h.result(command) else {
+        panic!("a failure: {:?}", h.result(command));
+    };
+    let error = &h.failures.last().unwrap().1;
+    let rows = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
+    let rows = rows.as_array().unwrap().iter().enumerate();
+    rows.map(|(index, row)| {
+        assert_eq!(row["index"], index, "the caller's order");
+        row["status"].as_str().unwrap().to_owned()
+    })
+    .collect()
+}
+
+/// TEAL-1306: a stop on the order endpoint goes out before the algo stops named ahead of it, and
+/// each still answers for itself, refused or unclear. An unclear cancel is never sent again.
+#[test]
+fn an_algo_stop_and_an_older_stop_keep_their_own_results() {
+    const ALGO_DONE: &str = r#"{"algoId":5550,"clientAlgoId":"algo","code":"200","msg":"success"}"#;
+    let older_done = LEGACY_STOP_ROW.replace(
+        r#""executedQty":"0""#,
+        r#""executedQty":"0","status":"CANCELED""#,
+    );
+    let refused = (400, r#"{"code":-2010,"msg":"cancel rejected"}"#);
+    let unclear = (200, r#"{"unexpected":true}"#);
+    let limited = (429, r#"{"code":-1003,"msg":"Too many requests"}"#);
+    let (older_ok, algo_ok) = ((200, older_done.as_str()), (200, ALGO_DONE));
+    for (older, algo, own) in [
+        (older_ok, refused, ("applied", "notSent")),
+        (refused, algo_ok, ("notSent", "applied")),
+        (older_ok, unclear, ("applied", "unknown")),
+        (unclear, algo_ok, ("unknown", "applied")),
+        (refused, unclear, ("notSent", "unknown")),
+        (unclear, refused, ("unknown", "notSent")),
+        (older_ok, limited, ("applied", "unknown")),
+        (limited, algo_ok, ("unknown", "notSent")),
+    ] {
+        for ids in [["5550", "14"], ["14", "5550"]] {
+            let mut h = ready();
+            h.event(Event::Command(Command::CancelOrders {
+                command: 5,
+                ids: ids.map(str::to_owned).to_vec(),
+            }));
+            let mut sent = Vec::new();
+            for _ in 0..40 {
+                while let Some(at) = h.requests.iter().position(|r| r.method == Method::Delete) {
+                    let request = h.requests.remove(at);
+                    let (id, (status, body)) = if request.url.contains("/algoOrder") {
+                        ("5550", algo)
+                    } else {
+                        ("14", older)
+                    };
+                    h.reply(request.id, status, "", body);
+                    sent.push(id);
+                }
+                h.advance(100.0);
+            }
+            sent.sort_unstable();
+            let ends = statuses(&h, 5);
+            let expected = ids.map(|id| if id == "14" { own.0 } else { own.1 });
+            assert_eq!(ends, expected, "{ids:?} {older:?} {algo:?}");
+            let went = if older == limited {
+                vec!["14"]
+            } else {
+                vec!["14", "5550"]
+            };
+            assert_eq!(sent, went);
+        }
+    }
 }

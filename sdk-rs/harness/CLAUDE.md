@@ -63,11 +63,16 @@ CI runs it only against the scripted `grid-proof-venue.mjs`, which is not venue 
 ## Older apps read the server's account record (TEAL-1307)
 
 `Rust / native released-reader` loads every exchange's account record from this checkout with
-the reader of the phone app people have today, and fails naming the exchange, field and value.
+the reader of the phone app people have today, and with the oldest one a fresh install starts on. It
+fails naming the exchange, field and value.
 
-- **Pin owner: after each phone update is live, the mobile release lane sets `app` and `sdkCommit` in `sdk-rs/harness/released-app.json` to that update's version and the SDK commit it contains.**
+- **Pin owner: after each phone update is live, the mobile release lane sets `app` and `sdkCommit` in `sdk-rs/harness/released-app.json` to that update's version and the SDK commit it contains.** `oldest` moves to a new store build's own version and commit only once the previous store build is out of use: a phone that has it can still open with its own reader.
 - A phone learns a new value only from a reader already on master. So: a PR where the readers
   accept the value and nothing sends it, then a phone update, then the pin, then the PR that sends it.
+- A value only `oldest` refuses waits for a new store build, or the server keeps sending the older
+  value: `app_capabilities` in `hosts/native/src/app_record.rs` does that for Bybit's history reader (8, sent as 3).
+  When `oldest` reads 8, the test that it refuses 8 fails: then remove that arm and send 8.
+  An engine in the browser keeps the newer value.
 - A value the released reader does not know passes when the account still loads with every
   other row right, so a tolerant field needs no pin move.
 - Not covered: values that only live exchange data produces, and the server's JSON messages.

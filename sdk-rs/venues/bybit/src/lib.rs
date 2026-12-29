@@ -465,7 +465,8 @@ pub struct BybitLinear {
     wallet_values: Option<HashMap<String, f64>>,
     orders_loaded: HashSet<Category>,
     positions_loaded: HashSet<Category>,
-    positions_clean: HashSet<Category>,
+    /// Each category whose last list was whole, with the symbols it could not show.
+    positions_clean: HashMap<Category, Vec<String>>,
     variant: Variant,
     paths: Paths,
     config_error: Option<String>,
@@ -744,7 +745,7 @@ impl BybitLinear {
             wallet_values: None,
             orders_loaded: HashSet::new(),
             positions_loaded: HashSet::new(),
-            positions_clean: HashSet::new(),
+            positions_clean: HashMap::new(),
             variant: options.variant,
             paths,
             config_error,
@@ -3511,6 +3512,15 @@ impl Venue for BybitLinear {
             ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
         }
     }
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        self.shared_cancel(order)
+    }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true
@@ -3656,7 +3666,7 @@ impl Venue for BybitLinear {
         let query = sign::Query::new()
             .str("category", self.paths.category)
             .str("symbol", &read.symbol)
-            .str("orderId", &read.id);
+            .str("orderId", trading::native_id(&read.id));
         self.send_read(
             cx,
             Rest::get("/v5/order/realtime", query).signed(),
@@ -4275,6 +4285,7 @@ impl Venue for BybitLinear {
 
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
         if self.on_unlisted_timer(cx, timer)
+            || self.on_close_timer(cx, timer)
             || self.on_option_timer(cx, timer)
             || self.on_ticker_interest_timer(cx, timer)
         {

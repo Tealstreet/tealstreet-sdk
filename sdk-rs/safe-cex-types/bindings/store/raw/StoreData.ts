@@ -14,4 +14,10 @@ export type StoreData = { latency: number | null, balance: Balance, markets: Arr
 /**
  * Absent until the account has had a grid.
  */
-activeGrids?: ActiveGrid[], loaded: StoreDataLoaded, options: StoreOptions, updateIds: StoreUpdateIds, messageHandlerStats?: Partial<Record<MessageHandlerStatsType, MessageHandlersStats>>, requestStats?: RequestOutcomeCounts, fetchedLeverage: Record<string, FetchedLeverage> , socketHealth?: { publicHealthy: boolean; privateHealthy: boolean; publicInitialized: boolean; privateInitialized: boolean; businessInitialized?: boolean; businessDisconnectCount?: number; publicLastMessage?: number; privateLastMessage?: number; reconnectDiagnostics?: AccountReconnectDiagnostics; publicCloseCode?: number; privateCloseCode?: number; publicCloseCountTotal?: number; privateCloseCountTotal?: number; publicCloseStreak?: number; privateCloseStreak?: number; publicReconnectPaused?: boolean; privateReconnectPaused?: boolean; privateDegradedReason?: string; }, };
+activeGrids?: ActiveGrid[], loaded: StoreDataLoaded,
+/**
+ * The only symbols, or market ids, whose positions the list can't show: markets the
+ * SDK doesn't list. Present only while `loaded.positionsComplete` is absent and every other
+ * listed symbol is proven (TEAL-1258).
+ */
+positionsCompleteExcept?: Array<string>, options: StoreOptions, updateIds: StoreUpdateIds, messageHandlerStats?: Partial<Record<MessageHandlerStatsType, MessageHandlersStats>>, requestStats?: RequestOutcomeCounts, fetchedLeverage: Record<string, FetchedLeverage> , socketHealth?: { publicHealthy: boolean; privateHealthy: boolean; publicInitialized: boolean; privateInitialized: boolean; businessInitialized?: boolean; businessDisconnectCount?: number; publicLastMessage?: number; privateLastMessage?: number; reconnectDiagnostics?: AccountReconnectDiagnostics; publicCloseCode?: number; privateCloseCode?: number; publicCloseCountTotal?: number; privateCloseCountTotal?: number; publicCloseStreak?: number; privateCloseStreak?: number; publicReconnectPaused?: boolean; privateReconnectPaused?: boolean; privateDegradedReason?: string; }, };

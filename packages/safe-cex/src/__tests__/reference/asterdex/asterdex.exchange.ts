@@ -77,6 +77,7 @@ import { loop } from '../../../utils/loop';
 import { adjust } from '../../../utils/safe-math';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { LadderPace } from '../ladderPace';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -1046,6 +1047,9 @@ export class AsterDEXExchange extends BaseExchange {
     }
   };
 
+  /** 300 orders in any 10 s, as the Rust venue's `order_limit`. */
+  private ladderPace = LadderPace.per(300, 10_000);
+
   placeOrders = async (orders: AsterDEXPlaceOrderOpts[], skipAlgoCapacityCheck = false): Promise<string[]> => {
     // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
     if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
@@ -1056,6 +1060,7 @@ export class AsterDEXExchange extends BaseExchange {
 
     for (const opts of orders) {
       try {
+        await this.ladderPace.turn(orders.length);
         const result = await this.placeOrder(opts, skipAlgoCapacityCheck);
         if (result && result.length > 0) {
           orderIds.push(...result);

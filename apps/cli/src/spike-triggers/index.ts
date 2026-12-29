@@ -13,14 +13,17 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { OrderStatus } from '@tealstreet/safe-cex/src/types';
 import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
+import { sideOpen } from '@tealstreet/script-api-core/src/order/positionSideOpen';
 import { hasSpikeRulesFor, runSpikeAccount } from '@tealstreet/script-api-core/src/order/spikeTriggers/accountRunner';
 import { spikeAccountView } from '@tealstreet/script-api-core/src/order/spikeTriggers/accountView';
 import { createSpikeExecutor } from '@tealstreet/script-api-core/src/order/spikeTriggers/execute';
+import { leftBehindReady } from '@tealstreet/script-api-core/src/order/spikeTriggers/leftBehind';
 import {
   SPIKE_EVENT_WEIGHT,
   spikeLeftOpenText,
   spikeMessageText,
 } from '@tealstreet/script-api-core/src/order/spikeTriggers/messages';
+import { trackPriceAge } from '@tealstreet/script-api-core/src/order/spikeTriggers/priceAge';
 import { englishText } from '@tealstreet/script-api-core/src/order/spikeTriggers/text';
 import { createWasmSpikeEngine } from '@tealstreet/script-api-core/src/order/spikeTriggers/wasmEngine';
 import { recordSpikeEvent, runWithAuditRunId } from '../audit-log';
@@ -95,6 +98,7 @@ const runAccount = (
   let standing: SpikeStanding = 'pending';
   let askedAt = 0;
   const locks = () => readSpikeSettings()?.positionLocks ?? [];
+  const prices = trackPriceAge(store, rulesNow);
   const orders = createCliSpikeOrders({
     account: name,
     exchange,
@@ -102,6 +106,7 @@ const runAccount = (
     simulating,
     fatFingerCeiling: () => readSpikeSettings()?.fatFingerCeiling ?? 0,
     autoStopActive: (symbol, side) => autoStopActive(exchange, name, symbol, side),
+    priceStalled: prices.stalled,
     isLocked: (symbol, side) =>
       locks().some((lock) => lock.account === name && lock.symbol === symbol && lock.side === side),
     notice: (text) => out.printWarning(`[${name}] ${text}`),
@@ -131,7 +136,7 @@ const runAccount = (
     };
   };
 
-  const stop = runSpikeAccount({
+  const stopRules = runSpikeAccount({
     exchange: full,
     subscribeSettings: onEnforcedRiskSettingsChanged,
     // Hyperliquid's last price is a traded one only while its trades stream
@@ -149,6 +154,7 @@ const runAccount = (
       return {
         engine: createWasmSpikeEngine(new EngineHost(JSON.stringify({ host: hostId, account: name, accountKey }))),
         deps: {
+          accountKey,
           createExecutor,
           election: {
             ...election,
@@ -183,6 +189,8 @@ const runAccount = (
           claim: claimSpikeFiring,
           readFirings: readSpikeFirings,
           onFirings: () => undefined,
+          // each step is printed and audited as it happens
+          noteOutcome: () => undefined,
           onEvent: ({ kind, feed, firingId, message }) => {
             if (!feed) return;
             const { severity } = SPIKE_EVENT_WEIGHT[kind];
@@ -195,9 +203,11 @@ const runAccount = (
           },
           saveUnfinished: leftBehind.save,
           reportLeftBehind: (firings) => {
-            if (!store.loaded.orders) return false;
-            const { messages, open } = leftBehind.take(firings, (id) =>
-              store.orders.some((order) => order.id === id && order.status === OrderStatus.Open),
+            if (!leftBehindReady(store)) return false;
+            const { messages, open } = leftBehind.take(
+              firings,
+              (id) => store.orders.some((order) => order.id === id && order.status === OrderStatus.Open),
+              (symbol, side) => sideOpen(full, symbol, side) === false,
             );
             const told = [
               ...messages.map((message) => spikeMessageText(message)),
@@ -213,6 +223,10 @@ const runAccount = (
       };
     },
   });
+  const stop = () => {
+    stopRules();
+    prices.stop();
+  };
   return { name, exchange, standing: () => standing, stop };
 };
 

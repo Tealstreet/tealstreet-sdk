@@ -1362,6 +1362,7 @@ impl Venue for Grvt {
                     .collect();
                 self.metadata = metadata;
                 cx.store.set_markets(rows);
+                self.relist_outlisted_positions(cx);
                 cx.store.set_tickers(tickers);
                 self.connect(cx);
                 if first {
@@ -1745,13 +1746,14 @@ impl Venue for Grvt {
             | Command::FetchOptionChains { .. }
             | Command::FetchAccountGreeks { .. } => Self::unsupported_command(cx, Operation::Read),
             // Only AmendOrderWithSymbol and SetStpMode reach here. The rest went to `trade_command`
-            // above (CancelOrdersWithSymbols as CancelOrders); this match is exhaustive.
+            // above (CancelOrdersWithSymbols and CancelOrdersWithoutStop as CancelOrders); this match is exhaustive.
             Command::CancelOrdersWithSymbols { .. }
             | Command::CancelVisibleOrder { .. }
             | Command::AmendOrderWithSymbol { .. }
             | Command::SetStpMode { .. }
             | Command::PlaceOrders { .. }
             | Command::CancelOrders { .. }
+            | Command::CancelOrdersWithoutStop { .. }
             | Command::AmendOrder { .. }
             | Command::CancelSymbolOrders { .. }
             | Command::SetLeverage { .. }

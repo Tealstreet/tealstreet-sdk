@@ -25,6 +25,8 @@ const ORDER_ID: &str = "fd4300ae-7847-404e-b947-b46980a4d140";
 mod balance_followups;
 #[path = "account/batch_create_peers.rs"]
 mod batch_create_peers;
+#[path = "account/close_lots.rs"]
+mod close_lots;
 #[path = "account/lost_row_cancel.rs"]
 mod lost_row_cancel;
 const OK_EMPTY: &str =
@@ -518,7 +520,9 @@ fn order_and_execution_frames_drive_the_lifecycle_and_report_each_execution() {
 
     assert!(h.notices.iter().any(|notice| matches!(notice,
         safe_cex_engine::Notice::Event(event) if event.code == "order.rejected"
-            && event.fields.contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into())))));
+            && event.fields.contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into()))
+            && event.fields.contains(&("exchangeCancel", "postOnly".into()))
+            && event.fields.contains(&("orderId", "maker-1".into())))));
 
     // The shared private socket carries other categories; this connection ignores them.
     h.message(
@@ -1516,59 +1520,53 @@ fn normal_business_rejections_remain_actionable_after_a_signature_retry() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
+fn cancellation_missing_from_store_errors_before_any_write() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
     use safe_cex_engine::{Action, Notice};
-    for mixed in [false, true] {
-        let mut h = ready();
-        h.engine.store_mut().set_orders(vec![Order {
-            id: "123".into(),
-            parent_id: None,
-            status: OrderStatus::Open,
-            symbol: "BTCUSDT".into(),
-            kind: OrderType::Limit,
-            side: OrderSide::Buy,
-            price: 90.0,
-            amount: 1.0,
-            filled: 0.0,
-            remaining: 1.0,
-            reduce_only: false,
-            close: None,
-            client_order_id: None,
-            time_in_force: None,
-            last_update: 0.0,
-            trigger_type: None,
-            take_profit: None,
-            stop_loss: None,
-            extra: None,
-        }]);
-        h.engine.drain_actions().for_each(drop);
-        h.engine.handle(
-            2000.0,
-            Event::Command(Command::CancelOrders {
-                command: 991,
-                ids: if mixed {
-                    vec!["123".into(), "456".into()]
-                } else {
-                    vec!["456".into()]
-                },
-            }),
-        );
-        let actions = h.engine.drain_actions().collect::<Vec<_>>();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(
-            actions.iter().any(|a| matches!(
-                a,
-                Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.message.contains("456") && error.message.contains("isn’t among your open orders")
-            )),
-            "missing cancellation error: {actions:?}"
-        );
-        assert_eq!(
-            h.engine.store().order("123").unwrap().status,
-            OrderStatus::Open
-        );
-    }
+    let mut h = ready();
+    h.engine.store_mut().set_orders(vec![Order {
+        id: "123".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 90.0,
+        amount: 1.0,
+        filled: 0.0,
+        remaining: 1.0,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }]);
+    h.engine.drain_actions().for_each(drop);
+    h.engine.handle(
+        2000.0,
+        Event::Command(Command::CancelOrders {
+            command: 991,
+            ids: vec!["456".into()],
+        }),
+    );
+    let actions = h.engine.drain_actions().collect::<Vec<_>>();
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(Notice::CommandFailed { command: 991, error })
+                if error.message.contains("456") && error.message.contains("isn’t among your open orders")
+        )),
+        "missing cancellation error: {actions:?}"
+    );
+    assert_eq!(
+        h.engine.store().order("123").unwrap().status,
+        OrderStatus::Open
+    );
 }
 
 // Drive the actual account loop through slow/fast updates, a parked stale callback,

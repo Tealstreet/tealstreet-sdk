@@ -1,0 +1,285 @@
+{
+  "_about": "OKX Spot replies recorded live 2026-12-27 (TEAL-1285). IDs, times, the instrument, prices and sizes are replaced.",
+  "stopRow": {
+    "code": "0",
+    "data": [
+      {
+        "activePx": "",
+        "actualPx": "",
+        "actualSide": "",
+        "actualSz": "0",
+        "advChaseParams": [],
+        "advanceOrdType": "",
+        "aggressiveness": "",
+        "algoClOrdId": "",
+        "algoId": "777",
+        "amendPxOnTriggerType": "0",
+        "attachAlgoOrds": [],
+        "cTime": "1700000000000",
+        "callbackRatio": "",
+        "callbackSpread": "",
+        "ccy": "BTC",
+        "chaseType": "",
+        "chaseVal": "",
+        "clOrdId": "",
+        "closeFraction": "",
+        "failCode": "0",
+        "instId": "BTC-USDT",
+        "instType": "SPOT",
+        "isTradeBorrowMode": "",
+        "last": "40000",
+        "lever": "",
+        "linkedOrd": {
+          "ordId": ""
+        },
+        "lmtOrderNumber": "",
+        "maxChaseType": "",
+        "maxChaseVal": "",
+        "moveTriggerPx": "",
+        "ordId": "",
+        "ordIdList": [],
+        "ordPx": "",
+        "ordType": "conditional",
+        "posSide": "net",
+        "pxLimit": "",
+        "pxSpread": "",
+        "pxVar": "",
+        "quickMgnType": "",
+        "reduceOnly": "false",
+        "side": "sell",
+        "slOrdPx": "-1",
+        "slTriggerPx": "35000",
+        "slTriggerPxType": "last",
+        "state": "live",
+        "subAlgoIdList": [],
+        "sz": "0.001",
+        "szLimit": "",
+        "tag": "",
+        "tdMode": "cash",
+        "tgtCcy": "",
+        "timeInterval": "",
+        "tpOrdPx": "",
+        "tpTriggerPx": "",
+        "tpTriggerPxType": "",
+        "tradeQuoteCcy": "USDT",
+        "triggerParams": [],
+        "triggerPx": "",
+        "triggerPxType": "",
+        "triggerTime": "",
+        "uTime": "1700000000000"
+      }
+    ],
+    "msg": ""
+  },
+  "addSideRefused": {
+    "code": "1",
+    "data": [
+      {
+        "algoClOrdId": "",
+        "algoId": "777",
+        "reqId": "",
+        "sCode": "51543",
+        "sMsg": "When modifying take-profit or stop-loss orders for spot or margin trading, you can only adjust the price and quantity. Cancel the order and place a new one for other actions. "
+      }
+    ],
+    "msg": ""
+  },
+  "pairBesideStopRefused": {
+    "code": "1",
+    "data": [
+      {
+        "algoClOrdId": "",
+        "algoId": "",
+        "clOrdId": "",
+        "sCode": "51008",
+        "sMsg": "Order failed. Your available BTC balance is insufficient, and your available margin (in USD) is too low for borrowing. ",
+        "tag": ""
+      }
+    ],
+    "msg": ""
+  },
+  "pairAccepted": {
+    "code": "0",
+    "data": [
+      {
+        "algoClOrdId": "",
+        "algoId": "777",
+        "clOrdId": "",
+        "sCode": "0",
+        "sMsg": "",
+        "tag": ""
+      }
+    ],
+    "msg": ""
+  },
+  "pairRow": {
+    "code": "0",
+    "data": [
+      {
+        "activePx": "",
+        "actualPx": "",
+        "actualSide": "",
+        "actualSz": "0",
+        "advChaseParams": [],
+        "advanceOrdType": "",
+        "aggressiveness": "",
+        "algoClOrdId": "",
+        "algoId": "777",
+        "amendPxOnTriggerType": "0",
+        "attachAlgoOrds": [],
+        "cTime": "1700000000000",
+        "callbackRatio": "",
+        "callbackSpread": "",
+        "ccy": "BTC",
+        "chaseType": "",
+        "chaseVal": "",
+        "clOrdId": "",
+        "closeFraction": "",
+        "failCode": "0",
+        "instId": "BTC-USDT",
+        "instType": "SPOT",
+        "isTradeBorrowMode": "",
+        "last": "40000",
+        "lever": "",
+        "linkedOrd": {
+          "ordId": ""
+        },
+        "lmtOrderNumber": "",
+        "maxChaseType": "",
+        "maxChaseVal": "",
+        "moveTriggerPx": "",
+        "ordId": "",
+        "ordIdList": [],
+        "ordPx": "",
+        "ordType": "oco",
+        "posSide": "net",
+        "pxLimit": "",
+        "pxSpread": "",
+        "pxVar": "",
+        "quickMgnType": "",
+        "reduceOnly": "false",
+        "side": "sell",
+        "slOrdPx": "-1",
+        "slTriggerPx": "35000",
+        "slTriggerPxType": "last",
+        "state": "live",
+        "subAlgoIdList": [],
+        "sz": "0.001",
+        "szLimit": "",
+        "tag": "",
+        "tdMode": "cash",
+        "tgtCcy": "",
+        "timeInterval": "",
+        "tpOrdPx": "-1",
+        "tpTriggerPx": "45000",
+        "tpTriggerPxType": "last",
+        "tradeQuoteCcy": "USDT",
+        "triggerParams": [],
+        "triggerPx": "",
+        "triggerPxType": "",
+        "triggerTime": "",
+        "uTime": "1700000000000"
+      }
+    ],
+    "msg": ""
+  },
+  "moveSideAccepted": {
+    "code": "0",
+    "data": [
+      {
+        "algoClOrdId": "",
+        "algoId": "777",
+        "reqId": "",
+        "sCode": "0",
+        "sMsg": ""
+      }
+    ],
+    "msg": ""
+  },
+  "removeSideRefused": {
+    "code": "1",
+    "data": [
+      {
+        "algoClOrdId": "",
+        "algoId": "777",
+        "reqId": "",
+        "sCode": "51543",
+        "sMsg": "When modifying take-profit or stop-loss orders for spot or margin trading, you can only adjust the price and quantity. Cancel the order and place a new one for other actions. "
+      }
+    ],
+    "msg": ""
+  },
+  "pairAfterOneSideFired": {
+    "code": "0",
+    "data": [
+      {
+        "activePx": "",
+        "actualPx": "",
+        "actualSide": "tp",
+        "actualSz": "0.001",
+        "advChaseParams": [],
+        "advanceOrdType": "",
+        "aggressiveness": "",
+        "algoClOrdId": "",
+        "algoId": "777",
+        "amendPxOnTriggerType": "0",
+        "attachAlgoOrds": [],
+        "cTime": "1700000000000",
+        "callbackRatio": "",
+        "callbackSpread": "",
+        "ccy": "BTC",
+        "chaseType": "",
+        "chaseVal": "",
+        "clOrdId": "",
+        "closeFraction": "",
+        "failCode": "0",
+        "instId": "BTC-USDT",
+        "instType": "SPOT",
+        "isTradeBorrowMode": "",
+        "last": "40000",
+        "lever": "",
+        "linkedOrd": {
+          "ordId": ""
+        },
+        "lmtOrderNumber": "",
+        "maxChaseType": "",
+        "maxChaseVal": "",
+        "moveTriggerPx": "",
+        "ordId": "901",
+        "ordIdList": [
+          "901"
+        ],
+        "ordPx": "",
+        "ordType": "oco",
+        "posSide": "net",
+        "pxLimit": "",
+        "pxSpread": "",
+        "pxVar": "",
+        "quickMgnType": "",
+        "reduceOnly": "false",
+        "side": "sell",
+        "slOrdPx": "-1",
+        "slTriggerPx": "35000",
+        "slTriggerPxType": "last",
+        "state": "effective",
+        "subAlgoIdList": [],
+        "sz": "0.001",
+        "szLimit": "",
+        "tag": "",
+        "tdMode": "cash",
+        "tgtCcy": "",
+        "timeInterval": "",
+        "tpOrdPx": "-1",
+        "tpTriggerPx": "45000",
+        "tpTriggerPxType": "last",
+        "tradeQuoteCcy": "USDT",
+        "triggerParams": [],
+        "triggerPx": "",
+        "triggerPxType": "",
+        "triggerTime": "1700000000000",
+        "uTime": "1700000000000"
+      }
+    ],
+    "msg": ""
+  }
+}

@@ -253,24 +253,112 @@ fn single_subaccount_snapshot_and_signed_reads() {
     assert_eq!(order.client_order_id.as_deref(), Some("caller-1"));
 }
 
+const SEVERAL: &str = r#"{"result":{"subaccount_ids":[8,9,10],"wallet":"0x1111111111111111111111111111111111111111"}}"#;
+
+fn portfolios(rows: &[(u64, u64, bool)]) -> String {
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|(id, universe, failed)| {
+            format!(
+                r#"{{"subaccount_id":{id},"risk_universe_id":{universe},"failed_to_fetch":{failed},"positions":[],"open_orders":[]}}"#
+            )
+        })
+        .collect();
+    format!(r#"{{"result":[{}]}}"#, rows.join(","))
+}
+
+fn startup_failure(h: &Harness) -> Option<&str> {
+    h.actions.iter().find_map(|a| match a {
+        Action::Notice(Notice::StartupFailed { error, .. }) => Some(error.message.as_str()),
+        _ => None,
+    })
+}
+
 #[test]
-fn several_subaccounts_without_a_choice_refuse_startup() {
+fn the_fallback_subaccount_every_wallet_has_is_never_a_choice() {
     let mut h = Harness::new(None);
     h.seed_public();
     h.reply(
         "/private/get_subaccounts",
-        r#"{"result":{"subaccount_ids":[9,10],"wallet":"0x1111111111111111111111111111111111111111"}}"#,
+        r#"{"result":{"subaccount_ids":[8,9],"wallet":"0x1111111111111111111111111111111111111111"}}"#,
     );
-    assert!(
-        h.requests
-            .iter()
-            .all(|r| !r.url.ends_with("/private/get_subaccount"))
+    let request = h.reply(
+        "/private/get_all_portfolios",
+        &portfolios(&[(8, 0, false), (9, 1, false)]),
     );
-    assert!(
-        h.actions
-            .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })))
+    assert_eq!(
+        request.body.as_deref(),
+        Some(r#"{"wallet":"0x1111111111111111111111111111111111111111"}"#)
     );
+    assert_login_headers(&request);
+    assert_eq!(startup_failure(&h), None);
+    let read = h.reply(
+        "/private/get_trigger_orders",
+        r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
+    );
+    assert_eq!(read.body.as_deref(), Some(r#"{"subaccount_id":9}"#));
+}
+
+#[test]
+fn several_tradable_subaccounts_refuse_startup_and_name_the_choices() {
+    // A placeholder row's universe is not the subaccount's, and a refused read names none:
+    // neither may drop a subaccount from the choice.
+    let refused = r#"{"error":{"code":14031,"message":"Unauthorized Key Scope","data":null}}"#;
+    for (reply, choices) in [
+        (
+            portfolios(&[(8, 0, false), (9, 1, false), (10, 4, false)]),
+            "9, 10",
+        ),
+        (
+            portfolios(&[(8, 0, false), (9, 1, false), (10, 0, true)]),
+            "9, 10",
+        ),
+        (refused.to_owned(), "8, 9, 10"),
+    ] {
+        let mut h = Harness::new(None);
+        h.seed_public();
+        h.reply("/private/get_subaccounts", SEVERAL);
+        h.reply("/private/get_all_portfolios", &reply);
+        assert_eq!(
+            startup_failure(&h),
+            Some(
+                format!(
+                    "Derive wallet has several subaccounts ({choices}); enter one in the account's Subaccount field"
+                )
+                .as_str()
+            )
+        );
+        assert!(
+            h.requests
+                .iter()
+                .all(|r| !r.url.ends_with("/private/get_trigger_orders"))
+        );
+    }
+}
+
+#[test]
+fn a_refused_account_read_says_why() {
+    // A blocked account ends startup; anything else is reported and read again.
+    for (code, message, ends) in [
+        (14026, "Session key not found", true),
+        (16000, "You are in a restricted region", true),
+        (-32602, "Invalid params", false),
+    ] {
+        let mut h = Harness::new(None);
+        h.seed_public();
+        h.reply(
+            "/private/get_subaccounts",
+            &format!(r#"{{"error":{{"code":{code},"message":"{message}","data":null}}}}"#),
+        );
+        let expected = format!("Derive subaccount read refused: {message}");
+        assert_eq!(startup_failure(&h), ends.then_some(expected.as_str()));
+        assert!(
+            h.actions
+                .iter()
+                .any(|a| matches!(a, Action::Notice(Notice::Event(e)) if e.message == expected)),
+            "{code}"
+        );
+    }
 }
 
 #[test]
@@ -747,13 +835,18 @@ fn a_complete_position_list_proves_a_missing_row_flat() {
 /// Exposure the table cannot show must not read as flat.
 #[test]
 fn a_list_with_a_row_the_table_cannot_show_is_not_complete() {
-    for odd in [
-        LONG.replace("ETH-PERP", "DOGE-PERP"),
-        LONG.replace("ETH-PERP", "ETH-20261225-2000-C")
-            .replace(r#""perp""#, r#""option""#),
-        LONG.replace(r#""amount":"0.5""#, r#""amount":"0""#),
+    for (odd, missing) in [
+        (LONG.replace("ETH-PERP", "DOGE-PERP"), "DOGE-PERP"),
+        (
+            LONG.replace("ETH-PERP", "ETH-20261225-2000-C")
+                .replace(r#""perp""#, r#""option""#),
+            "ETH-20261225-2000-C",
+        ),
+        (LONG.replace(r#""amount":"0.5""#, r#""amount":"0""#), ""),
     ] {
-        assert_eq!(held(&mut loaded(&odd)), (0, false), "{odd}");
+        let mut h = loaded(&odd);
+        assert_eq!(held(&mut h), (0, false), "{odd}");
+        assert_eq!(h.e.store().positions_complete_except().join(","), missing);
         assert_eq!(
             held(&mut loaded(&format!("{POSITION},{odd}"))),
             (1, false),
@@ -978,4 +1071,22 @@ fn one_option_catalogue_read_keeps_the_universe_it_started_with() {
         2,
         "one perp, one option of universe 3"
     );
+}
+
+/// TEAL-1296: a position message the SDK cannot decode is an update it lost.
+#[test]
+fn an_undecodable_position_update_has_the_list_read_again() {
+    for channel in ["trades", "balances"] {
+        let mut h = loaded("");
+        let socket = log_in(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", ""));
+        assert_eq!(held(&mut h), (0, true));
+        let frame = format!(r#"{{"method":7,"params":{{"channel":"9.{channel}","data":[]}}}}"#);
+        h.ws(socket, &frame);
+        assert_eq!(held(&mut h), (0, false), "{channel}");
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", LONG));
+        assert_eq!(held(&mut h), (1, true), "{channel}");
+    }
 }

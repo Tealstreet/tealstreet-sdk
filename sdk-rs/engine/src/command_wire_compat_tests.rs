@@ -77,6 +77,8 @@ mod legacy {
         CancelOrders {
             command: u32,
             ids: Vec<String>,
+            #[serde(default, rename = "withoutStop")]
+            without_stop: bool,
         },
         CancelVisibleOrder {
             command: u32,
@@ -329,7 +331,14 @@ mod legacy {
                 }
                 CommandIn::RepairSubscription { topic } => Self::RepairSubscription(topic),
                 CommandIn::PlaceOrders { command, orders } => Self::PlaceOrders { command, orders },
-                CommandIn::CancelOrders { command, ids } => Self::CancelOrders { command, ids },
+                CommandIn::CancelOrders {
+                    command,
+                    ids,
+                    without_stop,
+                } => match without_stop {
+                    true => Self::CancelOrdersWithoutStop { command, ids },
+                    false => Self::CancelOrders { command, ids },
+                },
                 CommandIn::CancelVisibleOrder { command, order } => {
                     Self::CancelVisibleOrder { command, order }
                 }

@@ -11,8 +11,12 @@ import { createWasmSpikeEngine } from './wasmEngine';
 
 const flush = () => vi.advanceTimersByTimeAsync(0);
 
-const setup = (load?: () => Promise<never>, venue = 'bybit') => {
-  const calls: { op: string; last?: number | null; symbol?: string }[] = [];
+const setup = (
+  load?: () => Promise<never>,
+  venue = 'bybit',
+  engineCapabilities: { fillHistory: boolean } | undefined = { fillHistory: true },
+) => {
+  const calls: { op: string; last?: number | null; symbol?: string; rules?: unknown[] }[] = [];
   const state = { broken: false };
   const free = vi.fn();
   const engine = (): SpikeEngine =>
@@ -34,12 +38,19 @@ const setup = (load?: () => Promise<never>, venue = 'bybit') => {
     subscribe: (listener: () => void) => ((onFrame = listener), unsubscribe),
     subscribeTickerReceipts: (listener: typeof onReceipts) => ((onReceipts = listener), unsubscribe),
   };
-  const exchange = { name: venue, store, setTickerReceipts: vi.fn() };
+  const exchange = {
+    name: venue,
+    engineCapabilities,
+    capabilities: { fillHistory: true },
+    store,
+    setTickerReceipts: vi.fn(),
+  };
   const reportFailure = vi.fn();
   const unlisten = vi.fn();
   const streamTrades = vi.fn(() => unlisten);
   const election = { read: () => 'holder', leadsBrowser: () => true, noteFrame: vi.fn(), release: vi.fn() };
   const deps = {
+    accountKey: 'asl:key',
     createExecutor: () => ({ send: vi.fn(), cancel: vi.fn(), dispose: vi.fn() }),
     election,
     readSettings: () => ({ rules: [armSpikeRule(spikeRule(), 1_000)], current: true, revision: 1 }),
@@ -102,6 +113,27 @@ it('asks for the prices its engine watches, and streams trades only where the la
   const other = setup();
   await flush();
   expect(other.streamTrades).not.toHaveBeenCalled();
+});
+
+it.each([
+  [true, 1],
+  [false, 0],
+])('hands the engine a rule with several actions only where fills can be proven: %o', async (fillHistory, count) => {
+  const { calls } = setup(undefined, 'bybit', { fillHistory });
+  await flush();
+  expect(calls.find(({ op }) => op === 'configure')?.rules).toHaveLength(count);
+});
+
+it('holds such a rule back until the exchange has reported its record, whatever its methods suggest', async () => {
+  const { calls, exchange, frame } = setup();
+  Object.assign(exchange, { engineCapabilities: undefined });
+  await flush();
+  const handed = () => calls.filter(({ op }) => op === 'configure').at(-1)?.rules;
+  expect(handed()).toEqual([]);
+  Object.assign(exchange, { engineCapabilities: { fillHistory: true } });
+  frame();
+  await flush();
+  expect(handed()).toHaveLength(1);
 });
 
 describe('what the store feeds it', () => {

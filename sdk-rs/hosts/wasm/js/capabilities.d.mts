@@ -85,6 +85,23 @@ export interface EngineCapabilities {
    */
   refusesRestingEntryLegs: boolean;
   /**
+   * An entry's attached stop works only once the entry has filled whole, and goes with a part-filled
+   * entry that is cancelled (TEAL-1267). A cancel therefore first gives the filled part its own stop.
+   */
+  attachedStopStartsWhenWhole: boolean;
+  /**
+   * One `conditional` sell with a `stopLoss` and a `takeProfit`, and no `price` or `triggerPrice`, is
+   * placed as one linked pair: the venue cancels one side when the other triggers (TEAL-1285).
+   * Elsewhere the engine refuses it unsent, never as two orders.
+   */
+  linkedSellExits: boolean;
+  /**
+   * That pair may name a resting stop-loss or take-profit in `replacesOrderId`: the resting order
+   * becomes one side of the pair (TEAL-1285). A venue that must cancel it first puts it back if the
+   * pair is refused, and sends nothing more once an answer is unknown.
+   */
+  linksRestingExits: boolean;
+  /**
    * The `ensureReferrer` op (Hyperliquid perps): sets Tealstreet's referral code on an account
    * with none. Only the engine that reads and signs for the account asks, again while it answers `pending`.
    */

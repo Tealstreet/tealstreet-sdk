@@ -17,7 +17,7 @@ const LINK_PREFIX: &str = "tslk";
 /// `tslk` and 32 lowercase hex digits.
 const STEM_LEN: usize = 36;
 /// Current All Open Orders, conditional orders included.
-const OPEN_ORDERS: &str = "/openApi/swap/v2/trade/openOrders";
+pub(crate) const OPEN_ORDERS: &str = "/openApi/swap/v2/trade/openOrders";
 /// Terminal text is budgeted (about 4 KB); past this the entries are listed instead.
 const NOTE_BUDGET: usize = 3_500;
 
@@ -266,6 +266,24 @@ impl Links {
             .iter()
             .find(|(known, _)| known == id)
             .and_then(|(_, client)| client.as_deref())
+    }
+    /// Whether separate TP/SL orders this client placed may belong to entry `id`. A bracket
+    /// any tab dropped while open can no longer be named, so it may be this one.
+    pub(super) fn may_have_legs(&self, id: &str) -> bool {
+        self.unknown(id) || entry_link(self.get(id)).is_some() || self.dropped_open() > 0
+    }
+    /// The stem `order` was placed with, by its own client ID or its native ID here.
+    pub(super) fn stem(&self, order: &Order) -> Option<String> {
+        [order.client_order_id.as_deref(), self.get(&order.id)]
+            .into_iter()
+            .flatten()
+            .map(|id| id.trim().to_ascii_lowercase())
+            .find_map(|id| split_stem(&id).map(|(stem, _)| stem.to_owned()))
+    }
+    /// Whether nothing tells which entry this leg was placed with, if any.
+    pub(super) fn unlinked(&self, leg: &Order) -> bool {
+        let known = [leg.client_order_id.as_deref(), self.get(&leg.id)];
+        self.stem(leg).is_none() && !known.into_iter().flatten().any(plain_id)
     }
     fn unknown(&self, id: &str) -> bool {
         self.placed
@@ -2044,6 +2062,9 @@ fn row(data: Option<&serde_json::value::RawValue>) -> Option<Row> {
     }
 }
 fn reply(status: u16, body: &str) -> Result<Reply<'_>, String> {
+    if status == 0 {
+        return Err("no answer".into());
+    }
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status}"));
     }
@@ -2065,6 +2086,12 @@ pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
         "FAILED" | "REJECTED" => Some(OrderEnd::Cancelled),
         _ => row.cancelled().then_some(OrderEnd::Cancelled),
     }
+}
+/// The order's own row shows it cancelled with a fill of exactly zero.
+pub(super) fn cancelled_fill(body: &str, id: &str) -> Option<f64> {
+    order_end(body, id).filter(|end| *end == OrderEnd::Cancelled)?;
+    let reply = serde_json::from_str::<Reply<'_>>(body).ok()?;
+    row(reply.data)?.filled()
 }
 fn read_step(link: Link, params: Params) -> Step {
     Step {
@@ -2108,6 +2135,15 @@ fn open_rows(data: Option<&serde_json::value::RawValue>) -> Result<Vec<Row>, Str
                 .ok_or_else(|| "unreadable open order".to_owned())
         })
         .collect()
+}
+/// Whether this open-orders reply, read whole, does not list the order.
+pub(crate) fn not_open(status: u16, body: &str, id: &str) -> bool {
+    reply(status, body)
+        .and_then(|reply| match reply.code {
+            0 => open_rows(reply.data),
+            code => Err(format!("BingX {code}")),
+        })
+        .is_ok_and(|rows| rows.iter().all(|row| row.id() != id))
 }
 
 impl Cascade {
@@ -2176,6 +2212,11 @@ impl Cascade {
     /// Probes a linked entry's cancel queued, to follow every cancel in the command.
     pub(super) fn deferred(&mut self) -> Vec<Step> {
         std::mem::take(&mut self.deferred)
+    }
+
+    /// The entry's own row is asked for, and decides its legs.
+    pub(super) fn reading(&self, index: usize) -> bool {
+        self.entries[index].state == State::Reading
     }
 
     pub(super) fn sent(&mut self, link: Link) {
@@ -2497,6 +2538,7 @@ impl Cascade {
                                 symbol: entry.symbol.clone(),
                                 // Just read open, so "order not exist" proves nothing.
                                 absent_ok: false,
+                                stop: false,
                                 link: Some(link),
                             },
                             role: None,
@@ -2766,6 +2808,22 @@ impl Run {
             .kind(ErrorKind::Rejected)
             .outcome(Outcome::Rejected)
         })
+    }
+    /// `step` could not be issued, so nothing of it was sent: it is told like those behind it.
+    pub(super) fn refuse(&mut self, write: usize, step: Step, error: VenueError) -> VenueError {
+        self.writes.record_failure(write, &step.call, error.clone());
+        if let (
+            Call::Cancel {
+                link: Some(link), ..
+            },
+            Some(cascade),
+        ) = (&step.call, self.job.cascade.as_mut())
+        {
+            cascade.not_sent(*link, "its cancel wasn’t sent");
+        }
+        self.job.steps.push_front(step);
+        self.abandon(&error);
+        self.failure(error)
     }
     /// A cascade's serial Plan ending early: every cancel it never attempted is
     /// reported not cancelled, with the cause, in its row and in the terminal text.

@@ -60,6 +60,7 @@ import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { LadderPace } from '../ladderPace';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -1316,24 +1317,16 @@ export class PhemexExchange extends BaseExchange {
     if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     if (orders.some(phemexDropsStopEntryLegs)) this.rejectPreflight(stopEntryLegsRefusal('Phemex'));
     this.assertCallerClientOrderIds(orders);
-    const orderIds = await mapSeries(orders, async (order) => {
-      if (orders.length > 1) await this.waitForLegTurn();
-      return await this.placeOrder(order);
-    });
+    const orderIds = await mapSeries(orders, (order) => this.placeLots(order, orders.length));
     return orderIds.flat();
   };
 
-  // TEAL-1219: as the Rust engine, 60 legs go at once and later ones 200 ms apart, so a long
-  // ladder stays inside Phemex's 500 contract requests a minute.
-  private legsPacedTo = 0;
-  private waitForLegTurn = async () => {
-    const now = Date.now();
-    this.legsPacedTo = Math.max(now, this.legsPacedTo) + 200;
-    const wait = this.legsPacedTo - 61 * 200 - now;
-    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-  };
+  /** 500 contract requests a minute, as the Rust venue's `order_limit`. */
+  private ladderPace = LadderPace.per(500, 60_000);
 
-  placeOrder = async (opts: PlaceOrderOpts) => {
+  placeOrder = (opts: PlaceOrderOpts) => this.placeLots(opts, 1);
+
+  private placeLots = async (opts: PlaceOrderOpts, orders: number) => {
     // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
     if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     this.resolveCallerClientOrderId(opts);
@@ -1342,7 +1335,8 @@ export class PhemexExchange extends BaseExchange {
     const orderIds = [];
     const openOrders: Order[] = [];
     let errMsg = '';
-    for (const payload of payloads) {
+    for (const [sent, payload] of payloads.entries()) {
+      await this.ladderPace.turn(orders, sent);
       const { data } = await this.unlimitedXHR.put(ENDPOINTS.ORDER, undefined, {
         params: payload,
       });

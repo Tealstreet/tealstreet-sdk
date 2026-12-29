@@ -299,7 +299,7 @@ impl Account {
                     continue;
                 };
                 for (kind, payload) in safe_cex_engine::wire::sections(&bytes) {
-                    if kind == 39 {
+                    if kind == 41 {
                         let rows = safe_cex_store_frames::decode_section(payload).unwrap();
                         *held.lock().unwrap() = Some(serde_json::to_value(rows).unwrap());
                     }

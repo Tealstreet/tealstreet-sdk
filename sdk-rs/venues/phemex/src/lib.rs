@@ -475,6 +475,11 @@ fn apply(book: &mut Book, d: Depth) {
     }
 }
 impl Venue for PhemexPerpetuals {
+    /// 500 contract requests a minute per user, reads and writes together, measured live: Phemex
+    /// has no batch place call, and browsers cannot see what is left of the minute (TEAL-1219).
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::per(500, 60_000))
+    }
     fn places_stop_limits(&self) -> bool {
         true
     }

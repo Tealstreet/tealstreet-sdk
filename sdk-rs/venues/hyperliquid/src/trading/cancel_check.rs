@@ -17,6 +17,11 @@ pub(crate) struct GoneCheck {
     /// Why the cancel fails, once every row is settled. A parked plan ends from its callback.
     error: Option<VenueError>,
 }
+impl GoneCheck {
+    pub(super) fn take_error(&mut self) -> Option<VenueError> {
+        self.error.take()
+    }
+}
 struct Gone {
     order: Order,
     /// The order's row in the cancel's write.
@@ -35,19 +40,26 @@ enum Ended {
 }
 
 impl Job {
-    /// Whether this cancel must prove its own gone orders. An amend, a stop move and a
-    /// protection job read theirs themselves.
+    /// Whether this cancel must prove its own gone orders. An amend, a stop move, a protection
+    /// job and a cancel ending the entry it covers read theirs themselves.
     pub(super) fn plain_cancel(&self) -> bool {
-        self.amend_source.is_none() && self.stop_move.is_none() && self.protection.is_none()
+        self.amend_source.is_none()
+            && self.stop_move.is_none()
+            && self.protection.is_none()
+            && !self.cover.as_ref().is_some_and(|cover| cover.ends_entry())
+    }
+    /// Whether the check may hold the job: the engine takes no later write once it settles.
+    pub(super) fn checks_gone(&self) -> bool {
+        self.plain_cancel() && self.cover.as_ref().is_none_or(|cover| cover.finishing())
     }
     /// The settled check's failure, for the caller that ends the job with it.
     pub(super) fn take_gone_error(&mut self) -> Option<VenueError> {
-        self.gone.as_mut()?.error.take()
+        self.gone.as_mut()?.take_error()
     }
 }
 
 /// HL's words stay in the message: readers matching them still see the order ended.
-const SAID: &str = "Hyperliquid: Order was never placed, already canceled, or filled";
+pub(super) const SAID: &str = "Hyperliquid: Order was never placed, already canceled, or filled";
 
 impl Hyperliquid {
     /// Holds a plain cancel whose orders HL called already gone until their final status is
@@ -59,6 +71,19 @@ impl Hyperliquid {
         missed: Vec<(usize, Order)>,
     ) -> bool {
         if missed.is_empty() {
+            return false;
+        }
+        // Entries still to protect need this plan, so these orders are told as unproven instead.
+        if let Some(job) = self.trading.active.as_mut()
+            && !job.checks_gone()
+            && let Some(cover) = job.cover.as_mut()
+        {
+            for (row, order) in &missed {
+                let error = closed_unconfirmed(&order.symbol, SAID, false);
+                let own = Box::new(error.clone());
+                (job.journal).revise_last(*row, ElementResult::Unknown { error: own });
+                cover.ended_first(error);
+            }
             return false;
         }
         if let Err(error) = self.settle_trade_write(cx, context) {

@@ -4031,6 +4031,7 @@ name = "safe-cex-algos"
 version = "0.1.0"
 dependencies = [
  "safe-cex-engine",
+ "serde_json",
  "tokio",
 ]
 

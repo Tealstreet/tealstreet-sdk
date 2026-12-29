@@ -43,6 +43,12 @@ export type StoreData = {
      */
     readonly activeGrids?: ActiveGrid[];
     readonly loaded: StoreDataLoaded;
+    /**
+     * The only symbols, or market ids, whose positions the list can't show: markets the
+     * SDK doesn't list. Present only while `loaded.positionsComplete` is absent and every other
+     * listed symbol is proven (TEAL-1258).
+     */
+    readonly positionsCompleteExcept?: Array<string>;
     readonly options: StoreOptions;
     readonly updateIds: StoreUpdateIds;
     readonly messageHandlerStats?: Partial<Record<MessageHandlerStatsType, MessageHandlersStats>>;
