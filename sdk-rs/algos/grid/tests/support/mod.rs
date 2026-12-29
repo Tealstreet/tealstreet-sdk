@@ -104,6 +104,8 @@ pub struct Sim {
     pub whole_stops_hidden: Cell<bool>,
     /// The open orders never list a level's stop.
     pub stops_unlisted: Cell<bool>,
+    /// Nothing ever finds a level's stop.
+    pub own_stops_hidden: Cell<bool>,
     pub lookups: Cell<u32>,
     /// The most the grid ever held or could have come to hold.
     pub peak: Cell<f64>,
@@ -365,7 +367,7 @@ impl Sim {
             store.orders = rows
                 .iter()
                 .filter(|(_, row)| row.open)
-                .filter(|(_, row)| row.parent.is_none() || !self.stops_unlisted.get())
+                .filter(|(_, row)| row.parent.is_none() || !self.unlisted())
                 .map(|(id, row)| order(*id, row))
                 .collect();
             store.positions = position(self.position.get()).into_iter().collect();
@@ -405,12 +407,18 @@ impl Sim {
         });
     }
 
+    fn unlisted(&self) -> bool {
+        self.stops_unlisted.get() || self.own_stops_hidden.get()
+    }
+
     fn look_up(&self, client_id: &str) -> Result<String, VenueError> {
         self.lookups.set(self.lookups.get() + 1);
         let rows = self.rows.borrow();
         let found = rows.iter().find(|(_, row)| row.client_id == client_id);
         let Some((id, row)) = found.filter(|(_, row)| {
-            !self.lookups_fail.get() && !(row.whole && self.whole_stops_hidden.get())
+            !self.lookups_fail.get()
+                && !(row.whole && self.whole_stops_hidden.get())
+                && !(row.parent.is_some() && self.own_stops_hidden.get())
         }) else {
             return Ok(r#"{"found":false,"definitive":false}"#.into());
         };
@@ -421,7 +429,7 @@ impl Sim {
         };
         let attached: Vec<Value> = rows
             .iter()
-            .filter(|(_, stop)| stop.parent == Some(*id) && !self.stops_unlisted.get())
+            .filter(|(_, stop)| stop.parent == Some(*id) && !self.unlisted())
             .map(|(id, stop)| {
                 json!({
                     "id": id.to_string(),

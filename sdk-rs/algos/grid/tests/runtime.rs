@@ -717,6 +717,264 @@ async fn a_stop_under_the_minimum_covers_the_whole_position_only_while_that_is_t
     .await;
 }
 
+/// The level at 1,000 filled `filled`, its closing order traded `closed`, and then the trader
+/// added to the position.
+async fn shared_after_a_part_close(filled: f64, closed: f64) -> Grid {
+    let grid = resting().await;
+    grid.sim.execute(grid.sim.level_at(1_000.0), filled);
+    wait(500).await;
+    assert_eq!(grid.sim.live_stops(), [(filled, false)]);
+    grid.sim.execute(grid.sim.open(Kind::Close)[0].0, closed);
+    wait(500).await;
+    // Nothing of anyone else's is there to close, so the stop stays as it is.
+    assert_eq!(grid.sim.live_stops(), [(filled, false)]);
+    grid.sim.trader_adds(5.0);
+    grid.sim.writes.borrow_mut().clear();
+    grid
+}
+
+/// What happened to the stops, in order.
+fn stop_writes(grid: &Grid) -> Vec<String> {
+    let writes = grid.sim.writes.borrow();
+    let writes = writes.iter().map(|(_, what)| what.clone());
+    writes.filter(|what| what.contains("Stop")).collect()
+}
+
+const TOO_LARGE: &str = "it can also close part of what you added";
+
+/// It would close part of what the trader added. A full level is covered by its own stop, a
+/// part fill by a separate one.
+#[tokio::test(start_paused = true)]
+async fn a_stop_larger_than_what_is_left_is_replaced_once_the_trader_shares_the_position() {
+    run(async {
+        for (filled, closed, left) in [(1.0, 0.4, 0.6), (0.4, 0.2, 0.2)] {
+            let grid = shared_after_a_part_close(filled, closed).await;
+            wait(20_000).await;
+            assert_eq!(grid.sim.live_stops(), [(left, false)], "{filled}");
+            assert_eq!(stop_writes(&grid), ["Stop", "cancel Stop"], "{filled}");
+            assert_eq!(grid.state()["unprotectedSize"], 0.0);
+            assert_eq!(grid.sim.sent(Kind::Market), 0);
+            assert!(!grid.sim.told(TOO_LARGE));
+            status(&grid, "paused", "positionMismatch");
+
+            // It closes the grid's part and nothing of the trader's.
+            let stop = grid.sim.open(Kind::Stop);
+            let stop = stop.iter().find(|(_, row)| !row.waiting).unwrap().0;
+            grid.sim.execute(stop, 9.0);
+            wait(60_000).await;
+            assert_eq!(grid.sim.position.get(), 5.0);
+            assert_eq!(grid.state()["inventory"], 0.0);
+        }
+    })
+    .await;
+}
+
+/// The stop for part of the fill goes when the level's own takes over, not both.
+#[tokio::test(start_paused = true)]
+async fn two_stops_for_the_same_fill_leave_one_while_the_trader_shares_the_position() {
+    run(async {
+        let grid = resting().await;
+        grid.sim.trader_adds(5.0);
+        // The levels outlive the pause.
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang; 5]);
+        let level = grid.sim.level_at(1_000.0);
+        wait(6_000).await;
+        grid.sim.execute(level, 0.4);
+        wait(1_000).await;
+        assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
+        grid.sim.execute(level, 0.6);
+        wait(20_000).await;
+        assert_eq!(grid.sim.live_stops(), [(1.0, false)]);
+        assert_eq!(grid.state()["unprotectedSize"], 0.0);
+    })
+    .await;
+}
+
+/// The venue could refuse a stop under its minimum when it fires.
+#[tokio::test(start_paused = true)]
+async fn a_larger_stop_stays_when_what_is_left_is_under_the_minimum() {
+    run(async {
+        for (filled, closed) in [(1.0, 0.995), (0.4, 0.395)] {
+            let grid = shared_after_a_part_close(filled, closed).await;
+            wait(20_000).await;
+            assert_eq!(grid.sim.live_stops(), [(filled, false)]);
+            assert_eq!(stop_writes(&grid), [] as [String; 0]);
+            assert!(grid.sim.told(TOO_LARGE));
+            assert!(grid.sim.told("more than the 0.005 it protects"));
+            assert_eq!(grid.state()["unprotectedSize"], 0.0);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_larger_stop_stays_when_the_smaller_one_is_refused_or_unconfirmed() {
+    run(async {
+        let refused = || Fault::Refuse(Outcome::Rejected, Some(ErrorKind::Rejected), None);
+        for (fault, lost) in [(refused(), false), (Fault::Lose { landed: false }, true)] {
+            for (filled, closed) in [(1.0, 0.4), (0.4, 0.2)] {
+                let grid = shared_after_a_part_close(filled, closed).await;
+                grid.sim.fail(Kind::Stop, [fault.clone()]);
+                wait(60_000).await;
+                assert_eq!(grid.sim.live_stops(), [(filled, false)]);
+                assert_eq!(stop_writes(&grid), ["Stop"]);
+                assert_eq!(grid.sim.sent(Kind::Market), 0);
+                assert_eq!(grid.state()["unprotectedSize"], 0.0);
+                assert_eq!(grid.sim.told(TOO_LARGE), !lost);
+                let why = ["positionMismatch", "stopUnconfirmed"][usize::from(lost)];
+                status(&grid, "paused", why);
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_smaller_stop_that_was_not_sent_or_lost_its_answer_still_replaces_the_larger_one() {
+    run(async {
+        let busy = Fault::Refuse(Outcome::NotSent, Some(ErrorKind::RateLimited), None);
+        for (fault, sent) in [(busy, 2), (Fault::Lose { landed: true }, 1)] {
+            let grid = shared_after_a_part_close(1.0, 0.4).await;
+            grid.sim.fail(Kind::Stop, [fault]);
+            wait(60_000).await;
+            assert_eq!(grid.sim.live_stops(), [(0.6, false)]);
+            assert_eq!(grid.sim.sent(Kind::Stop), sent);
+        }
+    })
+    .await;
+}
+
+/// A grid told to keep its position ends only once its stops are settled.
+#[tokio::test(start_paused = true)]
+async fn a_grid_that_keeps_its_position_finishes_replacing_a_stop_first() {
+    run(async {
+        let busy = Fault::Refuse(Outcome::NotSent, Some(ErrorKind::RateLimited), None);
+        for (faults, cancels) in [
+            (vec![], vec![]),
+            (vec![busy], vec![]),
+            // Still there after an answer was lost, so it is cancelled again.
+            (vec![], vec![CancelFault::Lose]),
+        ] {
+            let grid = shared_after_a_part_close(1.0, 0.4).await;
+            grid.sim.fail(Kind::Stop, faults);
+            grid.sim.fail_cancel(Kind::Stop, cancels);
+            // Until just after the grid knows whose position it is.
+            while grid.status().0 == "running" {
+                wait(1).await;
+            }
+            grid.op("grid:stop", json!({"id": "g", "close": false}))
+                .unwrap();
+            wait(60_000).await;
+            status(&grid, "stopped", "user");
+            assert_eq!(grid.sim.live_stops(), [(0.6, false)]);
+        }
+    })
+    .await;
+}
+
+/// A level that filled completely while nothing could find its own stop. What had filled
+/// first was too small for a stop of its own, so it has one for the whole position.
+/// `closed` of it was then closed.
+async fn full_level_with_an_unconfirmed_stop(closed: f64) -> Grid {
+    let grid = Grid::at(1_010.0);
+    grid.host.min_notional.set(500.0);
+    grid.sim.own_stops_hidden.set(true);
+    grid.start();
+    let level = grid.sim.next_level().await;
+    grid.sim.execute(level, 0.3);
+    wait(100).await;
+    grid.sim.execute(level, 0.7);
+    wait(100).await;
+    if closed > 0.0 {
+        for (id, _) in grid.sim.open(Kind::Close) {
+            grid.sim.execute(id, closed);
+        }
+    }
+    wait(60_000).await;
+    status(&grid, "paused", "stopUnconfirmed");
+    assert_eq!(grid.sim.live_stops(), [(1.0, false), (0.3, true)]);
+    grid.sim.writes.borrow_mut().clear();
+    grid
+}
+
+/// It would also close what the trader added.
+#[tokio::test(start_paused = true)]
+async fn a_stop_for_the_whole_position_is_replaced_when_the_levels_own_is_unconfirmed() {
+    run(async {
+        let grid = full_level_with_an_unconfirmed_stop(0.0).await;
+        let (lookups, warnings) = (grid.sim.lookups.get(), grid.sim.emits.borrow().len());
+        grid.sim.trader_adds(5.0);
+        wait(20_000).await;
+        // The level's own stop may be there or not, so the grid's second one is an extra.
+        assert_eq!(grid.sim.live_stops(), [(1.0, false), (1.0, false)]);
+        assert_eq!(stop_writes(&grid), ["Stop", "cancel Stop"]);
+        assert!(grid.sim.lookups.get() > lookups);
+        let again = {
+            let emits = grid.sim.emits.borrow();
+            let warnings = emits[warnings..].iter().filter(|(op, _)| op == "warning");
+            warnings.count()
+        };
+        assert_eq!(again, 0, "the user knows already");
+
+        // Its own turns up, so the extra one goes.
+        grid.sim.own_stops_hidden.set(false);
+        grid.sim.reconnect();
+        wait(20_000).await;
+        assert_eq!(grid.sim.live_stops(), [(1.0, false)]);
+        assert_eq!(grid.state()["unprotectedSize"], 0.0);
+    })
+    .await;
+}
+
+/// The last read finds the level's own stop, so no other is needed.
+#[tokio::test(start_paused = true)]
+async fn a_level_stop_found_by_the_last_read_needs_no_other() {
+    run(async {
+        let grid = full_level_with_an_unconfirmed_stop(0.0).await;
+        grid.sim.own_stops_hidden.set(false);
+        grid.sim.trader_adds(5.0);
+        wait(20_000).await;
+        assert_eq!(grid.sim.live_stops(), [(1.0, false)]);
+        assert_eq!(stop_writes(&grid), ["cancel Stop"]);
+    })
+    .await;
+}
+
+/// What is left is too small for a stop of its own.
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_level_under_the_minimum_is_said_to_have_no_stop() {
+    run(async {
+        let grid = full_level_with_an_unconfirmed_stop(0.7).await;
+        assert_eq!(grid.state()["inventory"], 0.3);
+        assert_eq!(grid.state()["unprotectedSize"], 0.0);
+        grid.sim.trader_adds(5.0);
+        wait(20_000).await;
+        assert_eq!(grid.sim.live_stops(), [(1.0, false)]);
+        assert_eq!(stop_writes(&grid), ["cancel Stop"]);
+        assert!(grid.sim.told("0.3 of the grid’s position has no stop"));
+        assert_eq!(grid.state()["unprotectedSize"], 0.3);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_for_the_whole_position_stays_when_its_replacement_fails() {
+    run(async {
+        let refused = || Fault::Refuse(Outcome::Rejected, Some(ErrorKind::Rejected), None);
+        for (fault, lost) in [(refused(), false), (Fault::Lose { landed: false }, true)] {
+            let grid = full_level_with_an_unconfirmed_stop(0.0).await;
+            grid.sim.fail(Kind::Stop, [fault]);
+            grid.sim.trader_adds(5.0);
+            wait(60_000).await;
+            assert_eq!(grid.sim.live_stops(), [(1.0, false), (0.3, true)]);
+            assert_eq!(stop_writes(&grid), ["Stop"]);
+            assert_eq!(grid.sim.sent(Kind::Market), 0);
+            assert_eq!(grid.sim.told(TOO_LARGE), !lost);
+        }
+    })
+    .await;
+}
+
 /// The venue checks its minimum when the stop fires. A long's stop sells and may fill 10%
 /// below its trigger; a short's buys, so its trigger is the least it can be worth.
 #[tokio::test(start_paused = true)]
