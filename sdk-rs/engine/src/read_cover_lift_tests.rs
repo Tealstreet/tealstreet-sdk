@@ -535,3 +535,67 @@ fn source_cover_cutover_preserves_symbol_isolation_and_unsynced_grace() {
     assert_eq!(observed.cover("SOLUSDT"), None);
     assert!(engine.io.core.source_orders_covers.is_none());
 }
+
+/// A hold taken over from an earlier engine: only a read sent after it lifts it, however
+/// late the source's old list arrives, and the source is asked once it can be.
+#[test]
+fn a_hold_taken_over_waits_for_a_read_sent_after_it() {
+    let mut engine = page();
+    engine.hold_orders(MARKED, Some(&["BTCUSDT".into()]));
+    assert!(held(&mut engine).is_empty(), "no source to ask yet");
+    assert_eq!(engine.held_orders(), None);
+    assert_eq!(engine.unanswered_orders().as_deref(), Some("BTCUSDT"));
+    let old = source(FRESH + 60_000., Some(true), &[Read::Account(MARKED - 1.)]);
+    engine.apply_frame(MARKED, &old, true).unwrap();
+    assert!(fenced(&engine, "BTCUSDT"));
+    assert!(!fenced(&engine, "ETHUSDT"));
+    assert_eq!(
+        held(&mut engine),
+        [("BTCUSDT".to_owned(), crate::frame_fed::FENCE_GRACE_MS)]
+    );
+    let fresh = source(FRESH, None, &[Read::Symbol("BTCUSDT", FRESH)]);
+    engine.apply_frame(FRESH, &fresh, false).unwrap();
+    assert!(!fenced(&engine, "BTCUSDT"));
+    assert_eq!(engine.unanswered_orders(), None);
+}
+
+#[test]
+fn a_hold_taken_over_is_asked_for_when_the_first_list_names_no_read() {
+    let mut engine = page();
+    engine.hold_orders(MARKED, None);
+    engine
+        .apply_frame(MARKED, &source(MARKED, Some(true), &[]), true)
+        .unwrap();
+    assert_eq!(
+        held(&mut engine),
+        [(String::new(), crate::frame_fed::FENCE_GRACE_MS)]
+    );
+    assert!(fenced(&engine, "BTCUSDT"), "the account holds every symbol");
+    let fresh = source(FRESH, None, &[Read::Account(FRESH)]);
+    engine.apply_frame(FRESH, &fresh, false).unwrap();
+    assert!(!fenced(&engine, "BTCUSDT"));
+}
+
+/// A source without read covers keeps its stamp rule, and what stands is still named.
+#[test]
+fn a_hold_taken_over_from_a_source_without_the_bit_lifts_on_a_later_stamp() {
+    let mut engine = page();
+    engine.hold_orders(MARKED, Some(&["BTCUSDT".into()]));
+    let first = source(FRESH - 1., Some(false), &[]);
+    engine.apply_frame(FRESH - 1., &first, true).unwrap();
+    assert!(fenced(&engine, "BTCUSDT"));
+    assert_eq!(engine.held_orders(), None);
+    assert_eq!(engine.unanswered_orders().as_deref(), Some("BTCUSDT"));
+    engine
+        .apply_frame(FRESH, &source(FRESH, Some(false), &[]), true)
+        .unwrap();
+    assert_eq!(engine.unanswered_orders(), None);
+}
+
+#[test]
+fn an_engine_that_is_not_frame_fed_takes_no_hold() {
+    let mut engine = crate::test_support::seeded_engine(Page { observed: vec![] });
+    engine.hold_orders(MARKED, None);
+    assert!(!fenced(&engine, "BTCUSDT"));
+    assert_eq!(engine.unanswered_orders(), None);
+}

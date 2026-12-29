@@ -635,6 +635,9 @@ export interface WasmEngineLike {
   setSourceClockOffset?(offsetMs: number | undefined): void;
   /** Symbols a `frameFed` engine still holds for an uncertain write, comma-joined; absent on older builds. */
   heldOrders?(): string | undefined;
+  /** Symbols the engine replacing this one must hold, comma-joined; absent on older builds. */
+  unansweredOrders?(): string | undefined;
+  holdOrders?(symbols: string, now: number): string;
   /** Venue state kept across an engine restart for one account scope. */
   exportRestartState?(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope: 0 applied, a negated refusal applies nothing. */
@@ -732,6 +735,10 @@ export class EngineHost {
   setSourceClockOffset(offsetMs: number | undefined): void;
   /** Symbols a `frameFed` engine still holds for an uncertain write, comma-joined (`''`: the account); undefined when none. */
   heldOrders(): string | undefined;
+  /** Symbols the engine replacing a `frameFed` one must hold: orders in flight or without an answer (`''`: the account). */
+  unansweredOrders(): string | undefined;
+  /** Hold those symbols until the data source sends orders read after this call; false on an older build. */
+  holdOrders(symbols: string): boolean;
   /** Venue state to keep for `scope` (the account) across an engine restart. */
   exportRestartState(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */

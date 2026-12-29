@@ -203,6 +203,7 @@ import {
   rustPublicFeedIdentity,
   serveInProcessPublicData,
 } from './publicFeed';
+import { heldOrdersOfOthers, heldOrdersScope, joinHeld, joinPageEngines, storeHeldOrders, WHOLE_ACCOUNT } from './heldOrders';
 import { restartStateScope, restoreRestartState, saveRestartState } from './restartState';
 import { RUST_SOCKET_STALE_MS, RustSocketHandle } from './rustSockets';
 import { failedPrivateReadKind, startupDiagnosticTags } from './startupDiagnostics';
@@ -1071,6 +1072,12 @@ export class RustEngineExchange extends BaseExchange {
   /** Why the last save failed, so one HTTP handoff or full storage is logged once. */
   private restartSaveError?: string;
   private restartRestore?: RestartRestore & { at: number };
+  /** This page engine's entry among the account's held orders; undefined keeps none. */
+  private heldEntry?: { scope: string; engine: string; leave: (left: boolean) => void };
+  /** What that entry names now. */
+  private heldStored?: string;
+  private heldStoreError?: string;
+  private heldSnapshotTimer?: ReturnType<typeof setTimeout>;
   private sourceBaseline = false;
   /** The page write engine's own baseline: it takes frames the UI rejected for display (TEAL-290). */
   private pageBaseline = false;
@@ -1908,7 +1915,10 @@ export class RustEngineExchange extends BaseExchange {
     // (books, candles, fills) must not starve the orders its cancels need (TEAL-290).
     if (page && !this.feedPageEngine(host, frame, snapshot)) rejected = true;
     // A frame can fence or close links (VENUE_STATE, closed orders); a reload runs no dispose.
-    else if (page) this.saveRestartState();
+    else if (page) {
+      this.saveRestartState();
+      if (this.heldStored !== undefined) this.storeHeldOrders();
+    }
     // A delta a live page engine skipped for want of a baseline is not accepted: NX would
     // take it as proven and stop re-asking for the snapshot the page engine still needs.
     if (rejected || pageStarved) {
@@ -2720,6 +2730,12 @@ export class RustEngineExchange extends BaseExchange {
     this.restartScope = this.frameFedEngine
       ? restartStateScope(this.name, this.options.key, this.options.testnet === true)
       : undefined;
+    const heldScope = this.frameFedEngine ? heldOrdersScope(this.name, this.options) : undefined;
+    if (heldScope) {
+      const engine = uuid();
+      this.heldEntry = { scope: heldScope, engine, leave: joinPageEngines(heldScope, this.takeOverHeldOrders) };
+      this.takeOverHeldOrders();
+    }
     if (this.restartScope) {
       // A failed cancel reports this too: the breadcrumb scrolls out of a busy page's report.
       this.restartRestore = { ...restoreRestartState(host, this.restartScope), at: transport.now() };
@@ -3712,7 +3728,10 @@ export class RustEngineExchange extends BaseExchange {
       this.lastReadFailure = event.message;
     if (event.code === 'auth.rejected') this.noteAuthFailure();
     if (event.code === 'settings.held' && this.frameFed) this.refreshSourceSettings(event.fields?.symbol);
-    if (event.code === 'orders.held' && this.frameFed) this.askSourceForOrders(event.fields);
+    if (event.code === 'orders.held' && this.frameFed) {
+      this.askSourceForOrders(event.fields);
+      this.storeHeldOrders();
+    }
     if (
       event.code === 'orders.cancel_check' &&
       this.frameFed &&
@@ -4047,6 +4066,8 @@ export class RustEngineExchange extends BaseExchange {
         ...(timing ? { onStage: timing.mark } : {}),
         ...(waitMs !== undefined ? { timeoutMs: waitMs } : {}),
       };
+      const coins = this.heldEntry ? this.coinsWritten(wire) : [];
+      if (coins.length) this.storeHeldOrders(coins);
       const linked = RESTART_STATE_OPS.has(op);
       // Another tab may have placed the bracket this command is about.
       if (linked) this.saveRestartState();
@@ -4114,7 +4135,10 @@ export class RustEngineExchange extends BaseExchange {
       }
       throw error;
     } finally {
-      if (RESTART_STATE_OPS.has(op)) this.saveRestartState();
+      if (RESTART_STATE_OPS.has(op)) {
+        this.saveRestartState();
+        this.storeHeldOrders();
+      }
     }
   };
 
@@ -4137,6 +4161,61 @@ export class RustEngineExchange extends BaseExchange {
     };
     Object.assign(error, { bracketLinks });
   }
+
+  /** Hold what this account's earlier page engines left without an answer, and store it as this one's. */
+  private takeOverHeldOrders = () => {
+    if (!this.host || !this.heldEntry || this.isDisposed || this.engineFailure) return;
+    const { held, forget } = heldOrdersOfOthers(this.heldEntry.scope, this.heldEntry.engine);
+    if (held === undefined) return;
+    try {
+      // An engine build without it holds nothing, so the entries stay for one that can.
+      if (!this.host.holdOrders?.(held)) return;
+      if (this.storeHeldOrders()) forget();
+      this.askForLaterSnapshot(SOURCE_ORDERS_FIRST_PAUSE_MS);
+    } catch (error) {
+      this.log(`${this.name} could not hold an earlier unanswered order: ${String(error)}`, LogSeverity.Warning);
+    }
+  };
+
+  /** A source without read covers names no hold to ask for: only a snapshot it writes later lifts one. */
+  private askForLaterSnapshot = (pause: number) => {
+    clearTimeout(this.heldSnapshotTimer);
+    this.heldSnapshotTimer = setTimeout(() => {
+      this.storeHeldOrders();
+      if (this.isDisposed || this.heldStored === undefined || this.heldOrders() !== undefined) return;
+      if (this.pageBaseline) this.emitter.emit('frameFed:needsSnapshot');
+      this.askForLaterSnapshot(Math.min(pause * 2, SOURCE_ORDERS_LONGEST_PAUSE_MS));
+    }, pause);
+  };
+
+  /** Store every coin with an order in flight or without an answer, `sending` included; false when it could not. */
+  private storeHeldOrders = (sending: string[] = []): boolean => {
+    if (!this.host || !this.heldEntry) return false;
+    try {
+      const unanswered = this.host.unansweredOrders?.();
+      const held = joinHeld([...(unanswered === undefined ? [] : unanswered.split(',')), ...sending]);
+      if (held !== undefined || this.heldStored !== undefined)
+        storeHeldOrders(this.heldEntry.scope, this.heldEntry.engine, held);
+      this.heldStored = held;
+      this.heldStoreError = undefined;
+      return true;
+    } catch (error) {
+      // The order still goes: only a page that closes before its answer forgets it.
+      const reason = String(error);
+      if (reason !== this.heldStoreError)
+        diagnosticConsole.warn(`${this.name} unanswered orders not saved for a reload`, error);
+      this.heldStoreError = reason;
+      return false;
+    }
+  };
+
+  /** The coins a command may place or change an order on; `''` when its order is unknown here. */
+  private coinsWritten = (wire: { op: string; [field: string]: unknown }): string[] => {
+    if (wire.op === 'placeOrders') return (wire.orders as { symbol: string }[]).map(({ symbol }) => symbol);
+    if (wire.op === 'amendOrderWithSymbol') return [wire.symbol as string];
+    if (wire.op !== 'amendOrder') return [];
+    return [this.store.orders.find(({ id }) => id === wire.id)?.symbol ?? WHOLE_ACCOUNT];
+  };
 
   /** Share this page engine's restart state with the account's other and later engines. */
   private saveRestartState() {
@@ -5757,9 +5836,13 @@ export class RustEngineExchange extends BaseExchange {
     this.privateSocketInitialized = false;
     this.flushTimers.forEach(clearInterval);
     this.flushTimers = [];
+    clearTimeout(this.heldSnapshotTimer);
     this.saveRestartState();
     const host = this.host;
     this.host = undefined;
+    // Its entry stays for the engine that replaces it, which may be running already.
+    this.heldEntry?.leave(this.heldStored !== undefined);
+    this.heldEntry = undefined;
     // Running chases cancel their resting orders first (bounded by the engine).
     if (host?.algosRunning) {
       let stopping: Promise<void>;

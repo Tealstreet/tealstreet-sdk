@@ -6799,8 +6799,10 @@ impl<V: Venue> Engine<V> {
         if applied.orders {
             #[cfg(feature = "order-locks")]
             if read_covers {
-                if let Some(covers) = &applied.orders_read {
-                    self.lift_on_read_covers(covers, host_time, now);
+                match &applied.orders_read {
+                    Some(covers) => self.lift_on_read_covers(covers, host_time, now),
+                    // A hold older than the first snapshot could not be asked for before it.
+                    None => self.announce_orders_held(now),
                 }
             } else if let Some(cover) = cover {
                 let lifted = self
@@ -7096,6 +7098,32 @@ impl<V: Venue> Engine<V> {
             return held_symbols(standing).map(|(_, named)| named);
         }
         None
+    }
+
+    /// What the engine replacing this frame-fed one must hold: every symbol with a
+    /// placement or amend in flight or Unknown, named as [`Engine::held_orders`] does,
+    /// whether or not the source has read covers.
+    pub fn unanswered_orders(&self) -> Option<String> {
+        #[cfg(feature = "order-locks")]
+        if self.io.core.frame_fed {
+            let mut symbols = self.io.core.order_locks.unanswered();
+            symbols.sort();
+            symbols.dedup();
+            return held_symbols(symbols).map(|(_, named)| named);
+        }
+        None
+    }
+
+    /// Hold `symbols` (`None`: the account) for orders an earlier engine left without
+    /// an answer. Marked `now`, so only a read sent after this call lifts it.
+    pub fn hold_orders(&mut self, now: f64, symbols: Option<&[String]>) {
+        #[cfg(feature = "order-locks")]
+        if self.io.core.frame_fed {
+            self.io.core.order_locks.fence(symbols);
+            self.reconcile_uncertain(now);
+        }
+        #[cfg(not(feature = "order-locks"))]
+        let _ = (now, symbols);
     }
 
     /// The venue's restart state sealed for the host's account `scope`

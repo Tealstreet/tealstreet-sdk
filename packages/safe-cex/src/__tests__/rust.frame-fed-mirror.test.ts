@@ -6,7 +6,7 @@ import type { ExchangeName, Order } from '../types';
 import type { AppSettingsWorkerType } from '../webworker/AppSettingsWorkerType';
 import type { ExchangeMetadataWorkerType } from '../webworker/ExchangeMetadataWorkerType';
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { SECTION } from '@tealstreet/safe-cex-wasm/wire';
@@ -22,6 +22,7 @@ import {
 } from '../exchanges/rust/rust.exchange';
 import { FrameApplyError, FrameStore } from '../store/frameStore';
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '../types';
+import { diagnosticConsole } from '../utils/diagnosticRedaction';
 import { CallMethodHandler } from '../webworker/handlers/CallMethodHandler';
 import { consumerFrame } from './cutover/consumerFrame';
 import { nativeFixture, nativeStoreFrame } from './cutover/nativeFixture';
@@ -46,6 +47,11 @@ type Fake = {
   /** What the engine answers when asked what it still holds; undefined once lifted. */
   stillHeld?: string;
   heldFails?: boolean;
+  /** Coins with an order in flight or without an answer, as the engine names them. */
+  unanswered?: string;
+  /** What each new engine was told to hold; undefined on a build that cannot. */
+  taken?: string[];
+  onCommand?: (op: string) => void;
   offsets: Array<number | undefined>;
   /** Whether the page engine's own instrument catalogue has loaded, as its frames report. */
   marketsLoaded: boolean;
@@ -65,6 +71,7 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
     offsets: [],
     marketsLoaded: true,
     ordersLoaded: true,
+    taken: [],
   };
   const idle = () => '[]';
   const frame = () =>
@@ -102,6 +109,7 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
     command: (json: string) => {
       const command = JSON.parse(json) as { op: string; command?: number; symbol?: string };
       fake.commands.push(command);
+      fake.onCommand?.(command.op);
       if (command.op === 'cancelVisibleOrder' && fake.hangVisibleCancel) return '[]';
       if (command.op === 'cancelSymbolOrders' && command.symbol === fake.hangSymbol) return '[]';
       if (command.op === 'cancelVisibleOrder' && fake.failVisibleCancel)
@@ -140,6 +148,15 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
       if (fake.heldFails) throw new Error('engine busy');
       return fake.stillHeld;
     },
+    unansweredOrders: () => fake.unanswered,
+    get holdOrders() {
+      if (!fake.taken) return undefined;
+      return (named: string) => {
+        fake.taken!.push(named);
+        fake.unanswered = named;
+        return '[]';
+      };
+    },
     setSourceClockOffset: (offset: number | undefined) => {
       fake.offsets.push(offset);
     },
@@ -163,7 +180,12 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
   return fake;
 };
 
-const mirrorWith = (fake: Fake, failure?: Record<string, unknown>, results: Record<string, unknown> = {}) => {
+const mirrorWith = (
+  fake: Fake,
+  failure?: Record<string, unknown>,
+  results: Record<string, unknown> = {},
+  changed: Record<string, unknown> = {},
+) => {
   void fake;
   const exchange = new RustEngineExchange(
     fake.venue,
@@ -174,6 +196,7 @@ const mirrorWith = (fake: Fake, failure?: Record<string, unknown>, results: Reco
       ...(fake.venue === 'paradex' ? { paradexAddress: '0x1', subkeyAddress: '0x2' } : {}),
       workerMirror: true,
       publicDataOnly: false,
+      ...changed,
     },
     new FrameStore(),
   );
@@ -2156,5 +2179,181 @@ describe('frame-fed main-thread mirror', () => {
   it('keeps hedge legs for a close placed through the main engine', () => {
     // Pinned so a nuke on main sizes a hedge leg the same way as the worker did.
     expect(PositionSide.Long).toBe('long');
+  });
+});
+
+// TEAL-1371: a new page engine still holds a coin whose order never got an answer.
+describe('unanswered orders kept for the next page engine', () => {
+  const live: RustEngineExchange[] = [];
+  let rows: Map<string, string>;
+  let full = false;
+  const entries = () => [...rows].filter(([key]) => key.startsWith('tealstreet.heldOrders\n'));
+  const stored = () => entries().map(([, value]) => JSON.parse(value));
+  const open = async (fake: Fake, changed: Record<string, unknown> = {}) => {
+    const mirror = mirrorWith(fake, undefined, {}, changed);
+    live.push(mirror.exchange);
+    mirror.exchange.on('error', () => {});
+    await mirror.exchange.frameFedReady;
+    mirror.exchange.ingestSourceFrame(consumerFrame({ markets: [] }), true);
+    return mirror.exchange;
+  };
+  /** An engine whose order on `coin` never got an answer. */
+  const openWithLostOrder = async (coin = 'BTCUSDT', changed: Record<string, unknown> = {}) => {
+    const fake = fakeEngine();
+    const exchange = await open(fake, changed);
+    fake.onCommand = (op) => {
+      if (op === 'placeOrders') fake.unanswered = coin;
+    };
+    await exchange.placeOrder({ ...order, symbol: coin });
+    return { fake, exchange };
+  };
+
+  beforeEach(() => {
+    rows = new Map();
+    full = false;
+    vi.stubGlobal('localStorage', {
+      get length() {
+        return rows.size;
+      },
+      key: (index: number) => [...rows.keys()][index] ?? null,
+      getItem: (key: string) => rows.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (full) throw new Error('storage is full');
+        rows.set(key, value);
+      },
+      removeItem: (key: string) => void rows.delete(key),
+    });
+  });
+  afterEach(() => {
+    live.splice(0).forEach((exchange) => exchange.dispose());
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('stores the coin before the order leaves and removes it with the answer', async () => {
+    const fake = fakeEngine();
+    const exchange = await open(fake);
+    const seen: unknown[] = [];
+    fake.onCommand = (op) => seen.push([op, stored()]);
+    await exchange.placeOrder(order);
+    expect(seen).toEqual([['placeOrders', [['BTCUSDT']]]]);
+    expect(entries()).toEqual([]);
+  });
+
+  it('stores the coin of a changed order, or the account when that order is unknown here', async () => {
+    const fake = fakeEngine();
+    const exchange = await open(fake);
+    const seen: unknown[] = [];
+    fake.onCommand = () => seen.push(stored());
+    const coins = (exchange as any).coinsWritten as (wire: object) => string[];
+    expect(coins({ op: 'amendOrderWithSymbol', id: 'a', symbol: 'ETHUSDT' })).toEqual(['ETHUSDT']);
+    expect(coins({ op: 'amendOrder', id: 'nowhere' })).toEqual(['']);
+    expect(coins({ op: 'cancelOrders', ids: ['a'] })).toEqual([]);
+    await exchange.updateOrder({ order: { ...order, id: 'nowhere' }, update: { price: 3 } } as never);
+    expect(seen).toHaveLength(1);
+    expect((seen[0] as string[][])[0]).toHaveLength(1);
+    expect(entries()).toEqual([]);
+  });
+
+  it('stores coin names only, under no account name or key', async () => {
+    await openWithLostOrder('BTCUSDT', { key: 'visible-key', vault: 'visible-vault' });
+    expect(stored()).toEqual([['BTCUSDT']]);
+    expect(JSON.stringify(entries())).not.toMatch(/visible/);
+  });
+
+  it.each([
+    ['a page load', () => {}],
+    ['the old engine closing first', (old: RustEngineExchange) => old.dispose()],
+    ['a dead engine', (old: RustEngineExchange) => (old as any).receiveEngineFailure(new Error('engine gone'))],
+  ])('after %s the new engine holds the coin, once', async (_how, end) => {
+    const { exchange } = await openWithLostOrder();
+    end(exchange);
+    const next = fakeEngine();
+    await open(next);
+    expect(next.taken).toEqual(['BTCUSDT']);
+    expect(stored()).toEqual([['BTCUSDT']]);
+  });
+
+  it('an engine built before the old one lost its order takes the coin over when the old one closes', async () => {
+    const old = fakeEngine();
+    const oldExchange = await open(old);
+    const next = fakeEngine();
+    await open(next, { builderFeeExempt: true });
+    expect(next.taken).toEqual([]);
+    old.onCommand = () => (old.unanswered = 'BTCUSDT');
+    await oldExchange.placeOrder(order);
+    oldExchange.dispose();
+    expect(next.taken).toEqual(['BTCUSDT']);
+    expect(stored()).toEqual([['BTCUSDT']]);
+  });
+
+  it('several left entries become one, and it goes with the list that frees them', async () => {
+    await openWithLostOrder('BTCUSDT');
+    rows.set(`${entries()[0][0]}-another-tab`, '["ETHUSDT"]');
+    const next = fakeEngine();
+    const exchange = await open(next);
+    expect(next.taken).toEqual(['BTCUSDT,ETHUSDT']);
+    next.unanswered = 'ETHUSDT';
+    exchange.ingestSourceFrame(consumerFrame({ orders: [] }), false);
+    expect(stored()).toEqual([['ETHUSDT']]);
+    next.unanswered = undefined;
+    exchange.ingestSourceFrame(consumerFrame({ orders: [] }), false);
+    expect(entries()).toEqual([]);
+  });
+
+  it.each(['', '{', '[]', '[1]', '"BTCUSDT"'])('an unreadable entry (%s) holds the account until a list', async (text) => {
+    await openWithLostOrder();
+    rows.set(entries()[0][0], text);
+    const next = fakeEngine();
+    const exchange = await open(next);
+    expect(next.taken).toEqual(['']);
+    next.unanswered = undefined;
+    exchange.ingestSourceFrame(consumerFrame({ orders: [] }), false);
+    expect(entries()).toEqual([]);
+  });
+
+  it.each([{ key: 'other' }, { vault: 'other' }, { testnet: true }])('another account (%o) holds nothing', async (other) => {
+    await openWithLostOrder();
+    const next = fakeEngine();
+    await open(next, other);
+    expect(next.taken).toEqual([]);
+    expect(stored()).toEqual([['BTCUSDT']]);
+  });
+
+  it('an older engine build takes nothing and leaves the entry for a newer one', async () => {
+    const { exchange } = await openWithLostOrder();
+    exchange.dispose();
+    const older = fakeEngine();
+    older.taken = undefined;
+    await open(older);
+    expect(stored()).toEqual([['BTCUSDT']]);
+  });
+
+  it('full storage never stops an order and is said once', async () => {
+    const warn = vi.spyOn(diagnosticConsole, 'warn').mockImplementation(() => {});
+    const exchange = await open(fakeEngine());
+    full = true;
+    await expect(exchange.placeOrder(order)).resolves.toEqual(['placed-1']);
+    await expect(exchange.placeOrder(order)).resolves.toEqual(['placed-1']);
+    expect(warn.mock.calls.filter(([text]) => String(text).includes('not saved for a reload'))).not.toHaveLength(0);
+  });
+
+  it('asks for a later snapshot while a source that names no reads leaves the coin held', async () => {
+    const { exchange: old } = await openWithLostOrder();
+    old.dispose();
+    vi.useFakeTimers();
+    const next = fakeEngine();
+    const exchange = await open(next);
+    let asked = 0;
+    exchange.on('frameFed:needsSnapshot', () => (asked += 1));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(asked).toBe(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(asked).toBe(2);
+    next.unanswered = undefined;
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(asked).toBe(2);
+    expect(entries()).toEqual([]);
   });
 });
