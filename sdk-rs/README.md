@@ -720,9 +720,10 @@ sent, because a fill often takes the row before the cancel is answered; `GoneRea
 Without the symbol its read needs, a venue answers `None` at once and sends nothing.
 
 A refusal that only may mean the order is gone is named with `Cx::cancel_doubted` and the error to
-report instead. It is held the same way, `GoneRead::doubted` asks the venue for proof that the order
-is not open, and without it that error stands: nothing says the order was already closed. It returns
-false for an edit or stop move, whose venue then reports its own answer.
+report instead. It is held the same way, and `GoneRead::doubted` tells the venue that the order may
+still be open. Missing from the open orders is no end either, because the order may have filled: only
+its own status is. Without one that error stands. It returns false for an edit or stop move, whose
+venue then reports its own answer. A venue that needs a second request asks `Cx::gone_order_waits` first.
 
 An answer that already proves the end is passed as `end` and costs no read. Otherwise the venue
 answers `Venue::read_gone_order` with `Cx::gone_order_read`: one read at a time per engine, asked
