@@ -8,3 +8,6 @@ live price, nothing is checked (TEAL-244). See `sdk-rs/venues/weex/README.md` "L
 Order amounts, minimums and positions are coin. `exchangeInfo.contractVal` is only the lot, so the
 market publishes `contract_size` 1; publishing `contractVal` made every dollar-sized order wrong by
 that factor (TEAL-1113).
+
+`reduceOnly` is documented on `POST /capi/v3/order`, for MARKET orders too (source in
+`docs/reduce-only-market.md`), and the adapter sends it there. An opening conditional refuses it.
