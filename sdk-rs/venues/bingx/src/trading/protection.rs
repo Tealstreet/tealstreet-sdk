@@ -437,6 +437,10 @@ impl Job {
             "did not move"
         };
         let change = self.restore_change.as_deref().unwrap_or_default();
+        if let Some(reason) = &self.unsent {
+            let reason = &reason.message;
+            return format!("{reason}; your original order was put back{change}");
+        }
         format!(
             "Your {symbol} {what} {state}: its replacement was refused, so the old {what} was put back as a new order{change}"
         )
@@ -449,9 +453,9 @@ impl Job {
             )
         })
     }
-    /// After a confirmed cancel a refused replacement is put back once (EK1); a refused
-    /// put-back, or none, leaves the user to re-place.
-    /// Only a definite refusal is Unprotected; a lost or unclear placement may be resting.
+    /// After a confirmed cancel the original is put back once when its replacement was refused
+    /// (EK1) or never left; a put-back that fails, or none, leaves the user to re-place.
+    /// Only then is it Unprotected; a lost or unclear placement may be resting.
     pub(super) fn protection_error(&self, mut error: VenueError) -> VenueError {
         let Some(guard) = &self.guard else {
             return error;
@@ -462,12 +466,86 @@ impl Job {
             error.message = self.unknown_words().unwrap();
         } else {
             error.protection = Some(Protection::Unprotected);
+            if self.unsent.is_some() {
+                error.message += "; protection is not in place; re-place it now";
+                return error;
+            }
             error.message = format!(
                 "Your {} position is unprotected: the original order was cancelled and its replacement was refused; re-place protection. {}",
                 guard.order.symbol, error.message
             );
         }
         error
+    }
+}
+
+impl Run {
+    /// Whether the next call is a placement.
+    pub(super) fn owes_placement(&self) -> bool {
+        (self.job.steps.front()).is_some_and(|step| matches!(step.call, Call::Place))
+    }
+
+    /// Whether `error` says the first placement after a confirmed cancel never left.
+    pub(super) fn unsent_after_cancel(&self, call: &Call, error: &VenueError) -> bool {
+        matches!(call, Call::Place)
+            && self.job.cancelled
+            && self.native_ids.is_empty()
+            && error.outcome == Some(Outcome::NotSent)
+    }
+
+    /// Makes the old order the next call when its replacement never left. Not while its TP/SL
+    /// is in doubt: the engine admits no read after an unsent write, so nothing could settle it.
+    pub(super) fn put_back_unsent(
+        &mut self,
+        store: &Store,
+        call: &Call,
+        error: &VenueError,
+    ) -> bool {
+        if !self.unsent_after_cancel(call, error) || self.job.restoring.is_some() {
+            return false;
+        }
+        self.job.unsent = Some(error.clone());
+        let unchanged =
+            (self.job.guard.as_ref()).is_some_and(|guard| guard.check_replacement(store).is_ok());
+        if !unchanged || self.job.attachment_evidence || self.job.attachment_unconfirmed {
+            return false;
+        }
+        let Some(step) = self.job.restore.take() else {
+            return false;
+        };
+        self.job.restoring = Some(error.message.clone());
+        self.job.steps.clear();
+        self.job.steps.push_back(step);
+        true
+    }
+
+    /// The result of a placement that never left after a confirmed cancel; any other error is
+    /// unchanged. A put-back keeps the reason it was owed.
+    pub(super) fn never_sent(&mut self, call: &Call, mut error: VenueError) -> VenueError {
+        if !self.unsent_after_cancel(call, &error) {
+            return error;
+        }
+        if let Some(first) = self.job.restoring.take() {
+            error.message = format!(
+                "{first}; restoring the original order couldn’t be prepared: {}",
+                error.message
+            );
+        } else {
+            self.job.unsent.get_or_insert_with(|| error.clone());
+        }
+        self.job.protection_error(error)
+    }
+
+    /// The result when the engine won't go on from an answered call. A placement still owed
+    /// after a confirmed cancel never left; anything else is unknown.
+    pub(super) fn unsettled(&mut self, reason: VenueError, words: &str) -> VenueError {
+        if self.error.is_none()
+            && self.owes_placement()
+            && self.unsent_after_cancel(&Call::Place, &reason)
+        {
+            return self.never_sent(&Call::Place, reason);
+        }
+        unknown(words)
     }
 }
 

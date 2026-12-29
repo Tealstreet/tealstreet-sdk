@@ -110,6 +110,10 @@ impl Venue for TestVenue {
         release: &safe_cex_engine::request_context::HttpRelease,
     ) -> Result<(), safe_cex_engine::VenueError> {
         match pending {
+            Pending::Trade(request) if request.places_order() && take_one(&RELEASE_VETOES) => {
+                Err(safe_cex_engine::VenueError::new("vetoed at release")
+                    .outcome(safe_cex_engine::Outcome::NotSent))
+            }
             Pending::Trade(request) => self.trading.protective_release(store, request, release),
             _ => Ok(()),
         }
@@ -152,6 +156,10 @@ impl Venue for TestVenue {
         if let Some(state) = text.strip_prefix("venue-state:") {
             let state: Vec<u8> = serde_json::from_str(state).unwrap();
             assert!(self.trading.apply_venue_state(&state, cx.store));
+            return;
+        }
+        if text == "linked:" {
+            self.trading.observe_protection_evidence(order().id, true);
             return;
         }
         // As `Bingx::on_frame_ingested`, with a complete order read sent then.
@@ -362,6 +370,49 @@ mod entry_cancel_cascade;
 mod price_band;
 #[path = "trading/shape.rs"]
 mod shape;
+#[path = "trading/unsent_replacement.rs"]
+mod unsent_replacement;
+
+thread_local! {
+    /// How many of the next placements fail to sign, or are vetoed at release.
+    static SIGNING_FAILURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RELEASE_VETOES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn take_one(left: &'static std::thread::LocalKey<std::cell::Cell<usize>>) -> bool {
+    let now = left.get();
+    left.set(now.saturating_sub(1));
+    now > 0
+}
+/// The local signer, failing as often as `SIGNING_FAILURES` says.
+struct TestSigner(safe_cex_crypto::signer::LocalSigner);
+impl safe_cex_engine::signing::Signer for TestSigner {
+    fn sign(
+        &self,
+        request: safe_cex_engine::signing::SignRequest,
+    ) -> safe_cex_engine::signing::SignFuture {
+        self.0.sign(request)
+    }
+    fn immediate(&self) -> bool {
+        self.0.immediate()
+    }
+    fn sign_ready(
+        &self,
+        request: &safe_cex_engine::signing::SignRequest,
+    ) -> Option<Result<safe_cex_engine::signing::SignResult, safe_cex_engine::signing::SignError>>
+    {
+        if take_one(&SIGNING_FAILURES) {
+            return Some(Err(safe_cex_engine::signing::SignError::Refused));
+        }
+        self.0.sign_ready(request)
+    }
+    fn can_sign(
+        &self,
+        key: &safe_cex_engine::signing::KeyRef,
+        algorithm: safe_cex_engine::signing::Algorithm,
+    ) -> safe_cex_engine::signing::Capability {
+        self.0.can_sign(key, algorithm)
+    }
+}
 
 struct Harness {
     engine: Engine<TestVenue>,
@@ -425,7 +476,9 @@ impl Harness {
                 primary: identities.primary.unwrap(),
             },
         });
-        engine.set_signer(Some(std::sync::Arc::new(local))).unwrap();
+        engine
+            .set_signer(Some(std::sync::Arc::new(TestSigner(local))))
+            .unwrap();
         engine.start(1_000.0);
         let mut h = Self {
             engine,

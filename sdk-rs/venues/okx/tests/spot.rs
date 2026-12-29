@@ -571,7 +571,7 @@ fn an_unconfirmed_step_sends_nothing_more() {
                 // The pair was refused: only the put-back is in doubt.
                 assert_eq!(
                     error.message,
-                    "Your BTCUSDT replacement stop was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection."
+                    "Your BTCUSDT stop was cancelled and OKX declined the linked pair. Putting the stop back wasn’t confirmed. Check your open orders before adding protection."
                 );
             }
         }
@@ -629,7 +629,7 @@ fn put_back_after_an_unsent_pair() -> (Engine<Okx>, Action) {
     (engine, back)
 }
 
-const GONE: &str = "; protection is not in place; re-place it now";
+const GONE: &str = "; Your BTCUSDT stop was cancelled, but the linked pair was not sent and the stop could not be put back. These coins have no protection; please re-place it.";
 
 #[test]
 fn a_pair_that_never_left_puts_the_old_order_back() {
@@ -672,7 +672,7 @@ fn a_step_that_never_left_is_not_called_refused() {
         (refused, GONE),
         (
             unsent,
-            "; Your BTCUSDT stop was removed: its replacement was refused and the put-back could not be sent, please re-place it",
+            "; Your BTCUSDT stop was cancelled, OKX declined the linked pair, and the stop could not be put back. These coins have no protection; please re-place it.",
         ),
     ] {
         assert!(writes(&after).is_empty(), "{after:?}");
@@ -693,7 +693,7 @@ fn a_step_that_never_left_is_not_called_refused() {
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert_eq!(
         error.message,
-        "Your open order was cancelled, but its replacement wasn’t confirmed, so both your take profit and stop loss may be gone. Check your open orders before adding another."
+        "Your BTCUSDT stop was cancelled, but the linked pair was not sent. Putting the stop back wasn’t confirmed. Check your open orders before adding protection."
     );
 }
 
@@ -735,6 +735,72 @@ fn an_id_okx_still_holds_is_replaced_once() {
         };
         assert!(error.message.ends_with(words), "{}", error.message);
         assert_eq!(error.protection, Some(protection));
+    }
+}
+
+/// The put-back shares its client ID with the cancelled order, whose row must not hide it.
+#[test]
+fn a_stop_put_back_is_found_by_its_own_id() {
+    let (mut engine, back) = swap_until(2);
+    let mut row = engine.store().order("777_sl").unwrap().clone();
+    failed(answer(
+        &mut engine,
+        &back,
+        200,
+        &ACCEPTED.replace("777", "888"),
+    ));
+    assert!(engine.store().order("777_sl").is_none());
+    row.id = "888_sl".into();
+    row.status = safe_cex_engine::model::OrderStatus::Open;
+    engine.store_mut().upsert_order(row);
+    let found = engine.store().order_by_client_id("spotStop").unwrap();
+    assert_eq!(found.id, "888_sl");
+}
+
+/// A bracket's stop put back under a fresh ID is still its entry's: an entry OKX keeps keeps it.
+#[test]
+fn a_renamed_stop_still_belongs_to_its_entry() {
+    const LINK: &str = "4415b2ef965e42BCcDeFgHiJkLmLK02";
+    let entry = format!(
+        r#"{{"instId":"BTC-USDT","instType":"SPOT","tdMode":"cash","ordId":"1","clOrdId":"{LINK}B","ordType":"limit","state":"live","side":"buy","px":"38000","sz":"0.001","accFillSz":"0"}}"#
+    );
+    let stop = STOP.replace("spotStop", &format!("{LINK}s"));
+    for listed in [false, true] {
+        let mut engine = account_with_pairs(false, &entry, &stop);
+        let sent = send(&mut engine, &[joining("777_sl")]);
+        let cancel = only_write(&sent, "/trade/cancel-algos", &cancel_body());
+        let sent = answer(&mut engine, &cancel, 200, ACCEPTED);
+        let pair = only_write(&sent, "/trade/order-algo", &pair_body());
+        let sent = answer(&mut engine, &pair, 200, &live("pairBesideStopRefused"));
+        let back = only_write(&sent, "/trade/order-algo", &stop_body());
+        let taken = r#"{"code":"1","msg":"","data":[{"sCode":"51068","sMsg":"already exists"}]}"#;
+        let sent = answer(&mut engine, &back, 200, taken);
+        let again = only_write(&sent, "/trade/order-algo", &stop_body());
+        let fresh = body(&again)["algoClOrdId"].as_str().unwrap().to_owned();
+        let mut row = engine.store().order("777_sl").unwrap().clone();
+        answer(&mut engine, &again, 200, &ACCEPTED.replace("777", "888"));
+        if listed {
+            row.id = "888_sl".into();
+            row.client_order_id = Some(fresh);
+            row.status = safe_cex_engine::model::OrderStatus::Open;
+            engine.store_mut().upsert_order(row);
+        }
+        engine.handle(
+            5.0,
+            Event::Command(Command::CancelOrders {
+                command: 2,
+                ids: vec!["1".into(), "888_sl".into()],
+            }),
+        );
+        let sent = prepared(&mut engine, 5.0);
+        let first = only_write(
+            &sent,
+            "/trade/cancel-batch-orders",
+            &json!([{"instId":"BTC-USDT","ordId":"1"}]),
+        );
+        let refused = r#"{"code":"1","msg":"","data":[{"ordId":"1","sCode":"51000","sMsg":"Parameter error"}]}"#;
+        let after = answer(&mut engine, &first, 200, refused);
+        assert!(writes(&after).is_empty(), "listed {listed}: {after:?}");
     }
 }
 

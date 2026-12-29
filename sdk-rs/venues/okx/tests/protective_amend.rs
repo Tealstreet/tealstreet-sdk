@@ -522,7 +522,11 @@ fn a_moved_trailing_stop_that_is_already_gone_leaves_the_list() {
             error.message,
             "Cancellation failed as the order has been filled, canceled or does not exist. (code 51400)"
         );
-        assert_ne!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+        assert_eq!(
+            error.cause_code,
+            Some(safe_cex_engine::ErrorCause::OrderGone)
+        );
         assert_eq!(error.protection, None);
         while let Some(action) = out.pop() {
             match &action {

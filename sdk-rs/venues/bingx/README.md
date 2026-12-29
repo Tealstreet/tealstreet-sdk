@@ -172,8 +172,12 @@ trigger, with its own type, size and enabled native flags, and the edit fails wi
 protection Restored and no single outcome, since every step is known
 (TEALSTREET-NEXT-EK1). Without BingX's own copy of the order the result says the stop did
 not move, never "unchanged", and names a size the market's step changed.
-A put-back that is refused too ends Unprotected; an unclear replacement, or one sent in
-several parts (Unprotected if refused), puts nothing back. A TP/SL link seen during the move
+A replacement that never left (the engine or signer refused it, or it was vetoed at release)
+puts the original back once too: the edit fails with the reason and "your original order was
+put back". It is not put back when the original changed or filled, or while its TP/SL is in
+doubt, because the engine admits no read after an unsent write.
+A put-back that is refused or never leaves ends Unprotected with both reasons; an unclear
+replacement, or one sent in several parts (Unprotected if refused), puts nothing back. A TP/SL link seen during the move
 stops the put-back until it is sent, and after that keeps the "check TP/SL" warning. The
 stream dropping the cancelled row is no such link: one read of that order settles it, before
 the put-back if the row was already gone. Nor is the entry that a take profit or stop belongs
@@ -688,7 +692,8 @@ veto with a genuine <=5 s Mark/Last receipt. Every protective edit, including a
 reduce-only LIMIT price move, cancels the original, requires a target-matching
 terminal cancellation with zero execution, then places; native cancelReplace
 remains only for unguarded LIMIT moves. A refused cancel leaves the original; a
-refused placement after a proven cancel is Unprotected with a re-place warning.
+refused or unsent placement after a proven cancel, with no original back in place, is
+Unprotected with a re-place warning.
 The placement's final Claim refuses if the cancelled original changed or filled
 after its proof, and its ACK must name a fresh id on the edited symbol.
 Ambiguous replies and guarded rate limits are Unknown, with no resend or put-back.
