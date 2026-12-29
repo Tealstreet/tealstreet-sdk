@@ -31,6 +31,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
     refusesRestingEntryLegs: is('paradex', 'binancespot', 'krakenspot'),
     attachedStopStartsWhenWhole: is('hyperliquid'),
     linkedSellExits: is('okxspot', 'okxdemospot'),
+    linksRestingExits: is('okxspot', 'okxdemospot'),
     reduceOnlyMarket: is(
       'bingx',
       'weex',
