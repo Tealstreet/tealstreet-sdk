@@ -1132,3 +1132,15 @@ Its decisions are the crate's; change policy in the crate (TS
 parity), never here. A client starts it by reporting its whole risk policy (`risk.policy`, DESIGN
 "Hosted risk policy delivery"): a report without the exclusion, ownership, frozen and planned
 records never does. The settings route raises no revision for those records, so never drop an equal one.
+
+## Sizes on the phone's Lock Screen card and widget (TEAL-1388)
+
+Both show coins. `Position::contracts` is in the coin on every venue, inverse included (converted
+at the mark), so `event_link/positions.rs` always names the market's base; `contractSize` says
+nothing about it. A chase's or TWAP's `size` and `filled` are in ORDER units: contracts on OKX,
+BloFin, MEXC, KuCoin Futures, Coinbase dated futures and every inverse market, the coin elsewhere.
+`live_algos::rows` converts target, filled and `sizeDecimals` together, and only there. Ask
+`OrderMinimum::contracts` for the unit, never `contractSize != 1` (Bitrue orders are in the coin).
+An inverse size needs a price; without one the answer is `unavailable`, never contracts. The
+`algo:activity` event and the older single-job read (`Activities::read`) stay in order units: the
+older card takes its decimals from the phone.

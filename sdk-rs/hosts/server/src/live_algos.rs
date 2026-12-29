@@ -1,6 +1,7 @@
 //! Complete, bounded observations of an owner's existing DELEGATED algo hosts.
 use crate::{accounts::Registry, algos::AlgoInput, live_algo::Activities};
 use safe_cex_algos::AlgoStore;
+use safe_cex_engine::order_minimum::OrderMinimum;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -8,7 +9,7 @@ use tokio::sync::oneshot;
 
 #[path = "live_algos_precision.rs"]
 mod precision;
-use precision::decimals;
+use precision::{CoinSize, decimals};
 
 #[derive(Serialize)]
 pub struct Rows {
@@ -22,6 +23,27 @@ fn printable(value: &Value, max: usize) -> bool {
     })
 }
 
+/// How `market`'s order sizes read in its coin. An inverse size takes one price for the target
+/// and the fill alike: the mark, as positions do, else the last price, else the job's average.
+fn coin_size(
+    store: &AlgoStore,
+    market: &safe_cex_engine::model::Market,
+    average: Option<f64>,
+) -> Option<CoinSize> {
+    let minimum = store
+        .order_minimums
+        .get(&market.symbol)
+        .map_or_else(|| OrderMinimum::of_market(market), |known| known.limit);
+    let ticker = store.tickers.get(&market.symbol);
+    let price = [ticker.map(|t| t.mark), ticker.map(|t| t.last), average]
+        .into_iter()
+        .flatten()
+        .find(|price| price.is_finite() && *price > 0.0);
+    CoinSize::of(market, minimum, price)
+}
+
+/// Sizes leave here in the market's coin: jobs keep them in order units, which are contracts
+/// on some venues, while the card's other sizes are coins (TEAL-1388).
 pub(crate) fn rows(activities: &Activities, store: &AlgoStore) -> Option<Rows> {
     let mut algos = Vec::new();
     for row in activities.active_rows()? {
@@ -42,8 +64,8 @@ pub(crate) fn rows(activities: &Activities, store: &AlgoStore) -> Option<Rows> {
         {
             return None;
         }
-        let (price_decimals, size_decimals) = if exec {
-            (0, 0)
+        let (price_decimals, size) = if exec {
+            (0, None)
         } else {
             if !store.loaded.is_some_and(|loaded| loaded.markets) {
                 return None;
@@ -51,15 +73,19 @@ pub(crate) fn rows(activities: &Activities, store: &AlgoStore) -> Option<Rows> {
             let market = store.markets.get(row["symbol"].as_str()?)?;
             (
                 decimals(market.precision.price)?,
-                decimals(market.precision.amount)?,
+                Some(coin_size(store, market, row["averagePrice"].as_f64())?),
             )
+        };
+        let coins = |value: &Value| match (&size, value.as_f64()) {
+            (Some(size), Some(units)) => json!(size.coins(units)),
+            _ => value.clone(),
         };
         let mut value = json!({
             "jobId":row["jobId"], "algoType":row["algoType"], "symbol":row["symbol"],
-            "side":row["side"], "status":row["status"], "target":row["target"],
-            "filled": if finite(&row["filled"]) { row["filled"].clone() } else { Value::Null },
+            "side":row["side"], "status":row["status"], "target":coins(&row["target"]),
+            "filled": if finite(&row["filled"]) { coins(&row["filled"]) } else { Value::Null },
             "averagePrice": if finite(&row["averagePrice"]) { row["averagePrice"].clone() } else { Value::Null },
-            "priceDecimals":price_decimals, "sizeDecimals":size_decimals,
+            "priceDecimals":price_decimals, "sizeDecimals":size.map_or(0, |size| size.decimals),
         });
         if exec {
             let completed = row["completedSteps"].as_u64()?;
@@ -252,5 +278,141 @@ mod tests {
         stopped["isStopped"] = json!(true);
         activities.update(json!([stopped]), json!([]), &[]);
         assert_eq!(rows(&activities, &store).unwrap().total, 0);
+    }
+
+    use safe_cex_engine::model::{Market, Ticker};
+    use safe_cex_engine::order_minimum::OrderMinimums;
+
+    fn market(contract: Value, step: f64, inverse: bool) -> Market {
+        serde_json::from_value(json!({"id":"M","symbol":"M","base":"COIN","quote":"USD",
+            "active":true,"contractSize":contract,"isInverse":inverse,
+            "precision":{"amount":step,"price":0.1},
+            "limits":{"amount":{"min":0,"max":1000000},"leverage":{"min":1,"max":100}}}))
+        .unwrap()
+    }
+
+    /// `[target, filled, sizeDecimals]` of a chase and a TWAP of `size` order units.
+    fn shown(
+        market: Market,
+        minimum: fn(&Market) -> OrderMinimum,
+        prices: Option<(f64, f64)>,
+        size: f64,
+        filled: f64,
+    ) -> Option<[f64; 3]> {
+        let mut store = AlgoStore {
+            loaded: Some(safe_cex_engine::model::Loaded {
+                markets: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let minimum = minimum(&market);
+        store.order_minimums.insert(
+            "M".into(),
+            OrderMinimums {
+                symbol: "M".into(),
+                limit: minimum,
+                market: minimum,
+            },
+        );
+        store.markets.insert("M".into(), market);
+        if let Some((mark, last)) = prices {
+            let ticker = Ticker {
+                id: "M".into(),
+                symbol: "M".into(),
+                bid: last,
+                ask: last,
+                last,
+                mark,
+                index: last,
+                mid_price: None,
+                percentage: 0.0,
+                open_interest: 0.0,
+                funding_rate: 0.0,
+                funding_time: 0.0,
+                volume: 0.0,
+                quote_volume: 0.0,
+            };
+            store.tickers.insert("M".into(), ticker);
+        }
+        let mut activities = Activities::default();
+        let job = |id: &str| json!({"id":id,"symbol":"M","side":"buy","size":size,"filled":filled,"status":"running"});
+        activities.update(json!([job("a")]), json!([job("b")]), &[]);
+        let answer = rows(&activities, &store)?;
+        assert_eq!(answer.total, 2);
+        let read = |row: &Value| {
+            ["target", "filled", "sizeDecimals"].map(|key| row[key].as_f64().unwrap())
+        };
+        assert_eq!(answer.algos[0]["algoType"], "chaser");
+        assert_eq!(answer.algos[1]["algoType"], "twap");
+        assert_eq!(read(&answer.algos[0]), read(&answer.algos[1]));
+        Some(read(&answer.algos[0]))
+    }
+
+    #[test]
+    fn contract_sizes_read_in_the_coin_with_the_coins_decimals() {
+        // KuCoin and BloFin style: 0.001 of the coin a contract.
+        let small = market(json!(0.001), 1.0, false);
+        assert_eq!(
+            shown(small, OrderMinimum::of_contract_market, None, 7.0, 3.0),
+            Some([0.007, 0.003, 3.0])
+        );
+        // OKX DOGE style: 1000 coins a contract, sold in hundredths of one.
+        let large = market(json!(1000), 0.01, false);
+        assert_eq!(
+            shown(large, OrderMinimum::in_contracts, None, 2.53, 0.01),
+            Some([2530.0, 10.0, 0.0])
+        );
+        // MEXC style: the published step is already in the coin, the order is not.
+        let scaled = market(json!(0.0001), 0.0001, false);
+        assert_eq!(
+            shown(scaled, OrderMinimum::scaled_to_contracts, None, 60.0, 10.0),
+            Some([0.006, 0.001, 4.0])
+        );
+    }
+
+    #[test]
+    fn coin_sizes_do_not_change_whatever_the_contract_size() {
+        // Bitrue publishes a contract size, but its orders are in the coin.
+        for contract in [Value::Null, json!(1), json!(0.0001)] {
+            assert_eq!(
+                shown(
+                    market(contract, 0.001, false),
+                    OrderMinimum::of_market,
+                    None,
+                    0.04,
+                    0.02
+                ),
+                Some([0.04, 0.02, 3.0])
+            );
+        }
+    }
+
+    #[test]
+    fn inverse_sizes_read_in_the_coin_at_one_price() {
+        let bybit = || market(Value::Null, 1.0, true);
+        let of = OrderMinimum::of_market;
+        // 1000 USD at a mark of 50000; one USD is 0.00002, so five decimals show it.
+        assert_eq!(
+            shown(bybit(), of, Some((50_000.0, 40_000.0)), 1000.0, 250.0),
+            Some([0.02, 0.005, 5.0])
+        );
+        assert_eq!(
+            shown(bybit(), of, Some((0.0, 40_000.0)), 1000.0, 0.0),
+            Some([0.025, 0.0, 5.0])
+        );
+        // OKX style: 100 USD a contract.
+        assert_eq!(
+            shown(
+                market(json!(100), 1.0, true),
+                OrderMinimum::in_contracts,
+                Some((50_000.0, 50_000.0)),
+                10.0,
+                1.0
+            ),
+            Some([0.02, 0.002, 3.0])
+        );
+        // Without a price the coin amount is unknown, and contracts must not pass for it.
+        assert_eq!(shown(bybit(), of, None, 1000.0, 0.0), None);
     }
 }
