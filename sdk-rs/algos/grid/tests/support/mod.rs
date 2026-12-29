@@ -107,6 +107,8 @@ pub struct Sim {
     /// Nothing ever finds a level's stop.
     pub own_stops_hidden: Cell<bool>,
     pub lookups: Cell<u32>,
+    /// How much longer the answer to a stop's look-up takes. It says what was true when asked.
+    pub stop_lookups_take: Cell<u64>,
     /// The most the grid ever held or could have come to hold.
     pub peak: Cell<f64>,
     /// The venue leaves resting stops alone when the position goes flat.
@@ -654,8 +656,21 @@ impl AccountPort for Sim {
             } => Some(Ok("null".into())),
             other => panic!("the grid must not send {other:?}"),
         };
+        let mut ms = 10;
+        if let Command::Query {
+            query: Query::OrderByClientId {
+                client_order_id, ..
+            },
+            ..
+        } = &command
+            && self.rows.borrow().values().any(|row| {
+                row.client_id == *client_order_id && row.kind == Kind::Stop && !row.waiting
+            })
+        {
+            ms += self.stop_lookups_take.get();
+        }
         Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(ms)).await;
             match answer {
                 Some(answer) => answer,
                 None => std::future::pending().await,

@@ -35,7 +35,7 @@ const POSITION_GRACE_MS: f64 = 5_000.0;
 const POSITION_REREAD_MS: f64 = 2_000.0;
 const POST_ONLY_RETRY_MS: f64 = 1_000.0;
 /// The longest a restored grid's cancels wait for the stops of its part fills.
-const RESTORE_STOPS_MS: f64 = 30_000.0;
+pub(crate) const RESTORE_STOPS_MS: f64 = 30_000.0;
 const KEPT_ENDED_ORDERS: usize = 512;
 const KEPT_STRAY_FILLS: usize = 256;
 
@@ -252,6 +252,8 @@ pub(crate) struct GridBook {
     adds_up: bool,
     /// It has run since it was taken up, so it may have orders no other copy knows.
     ran: bool,
+    /// Another device says the trader stopped it.
+    stopped_elsewhere: bool,
     told_leftover: bool,
     /// Tells its answers from those of a grid it replaced.
     pub(crate) epoch: u64,
@@ -440,6 +442,7 @@ impl GridBook {
             revision: 0,
             adds_up: true,
             ran: false,
+            stopped_elsewhere: false,
             told_leftover: false,
             epoch: 0,
             from_copy: false,
@@ -573,6 +576,7 @@ impl GridBook {
     }
 
     pub(crate) fn refuse_stopped(&mut self) {
+        self.stopped_elsewhere = true;
         if self.from_copy && self.copy_refused.is_none() {
             self.refuse_copy(format!(
                 "This grid was stopped on another device, {REFUSED}. Check your open orders"
@@ -581,9 +585,9 @@ impl GridBook {
     }
 
     /// Whether a newer copy may take this grid's place. Not once it has run: it could have
-    /// orders and fills of its own that no other copy knows.
+    /// orders and fills of its own that no other copy knows. Nor once the trader stopped it.
     pub(crate) fn is_replaceable(&self) -> bool {
-        self.from_copy && !self.ran && self.mode == Mode::Paused
+        self.from_copy && !self.ran && !self.stopped_elsewhere && self.mode == Mode::Paused
     }
 
     /// Whether it knows what became of its levels.
@@ -669,7 +673,13 @@ impl GridBook {
             .filter(|(_, order)| order.role == Role::Leftover)
             .map(|(key, _)| *key)
             .collect();
-        let wait = self.uncertain || self.stops_first_until.is_some() || self.unprotected() != 0.0;
+        // A close on its way covers a fill only once it has filled: it can still be refused.
+        let closing =
+            self.any(|order| matches!(order.role, Role::Market(_)) && order.state != State::Ended);
+        let wait = self.uncertain
+            || self.stops_first_until.is_some()
+            || closing
+            || self.unprotected() != 0.0;
         for key in left {
             let order = &self.orders[&key];
             if order.state == State::Ended {

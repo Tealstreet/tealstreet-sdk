@@ -158,9 +158,15 @@ the duration are off for good (`refuse_copy`, reason `restoreRefused`).
 first. It waits until the older grid has read its levels, and reads and takes over the stops that
 one sent, so none is sent twice. A stop for a level the newer copy no longer has (`Role::Leftover`)
 goes once every fill has one of its own, unless the position is larger than the grid's: then it may
-protect the rest, so it stays and the trader is told. An older grid that has run since it was taken up, or whose
-own levels rest without the newer copy knowing them, is refused and stays instead: the two went
-different ways, and neither knows everything.
+protect the rest, so it stays and the trader is told. An older grid that has run since it was
+taken up, or whose own levels rest without the newer copy knowing them, is refused and stays
+instead: the two went different ways, and neither knows everything. So does one that another device
+says was stopped. The wait ends once the account's orders have loaded; after 30 seconds without
+them, or if the grid ends first, the trader is told.
+
+**A device keeps the copy with the higher `saved.revision` of each grid ID, and never lets a frame
+with a lower one overwrite it.** While an older copy waits or is refused, its frames go to every
+device, the one with the newer copy too. No client saves copies yet; the one that will must do this.
 
 A stop or a shutdown in the first 30 seconds of a restore also waits for the stops of part fills
 before it cancels a level, so a shutdown can end with levels still resting.

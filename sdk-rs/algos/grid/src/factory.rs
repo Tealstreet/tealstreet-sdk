@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::answer;
-use crate::book::{Effect, GridBook, Key, OnDuration, Settings, View, revision};
+use crate::book::{Effect, GridBook, Key, OnDuration, RESTORE_STOPS_MS, Settings, View, revision};
 use crate::outcome::{CancelOutcome, StopReason};
 use crate::plan::{GridParams, GridPlan, GridSide, PlanContext, Quote, Spacing, Terms, plan};
 
@@ -77,7 +77,7 @@ struct Inner {
     /// The server is letting the account go: nothing new may start.
     closing: Cell<bool>,
     /// Newer copies of grids that run here, until those know what became of their levels.
-    newer: RefCell<Vec<Restore>>,
+    newer: RefCell<Vec<Newer>>,
     epochs: Cell<u64>,
 }
 
@@ -404,6 +404,12 @@ impl AlgoFactory for GridFactory {
     }
 }
 
+struct Newer {
+    row: Restore,
+    /// When the trader hears that it still waits.
+    tell_at: Option<f64>,
+}
+
 fn is_newer(row: &Restore, grid: &GridBook) -> bool {
     revision(&row.saved).is_some_and(|it| it > grid.revision().into())
 }
@@ -470,9 +476,10 @@ impl Inner {
             }
             if newer {
                 let mut waiting = self.newer.borrow_mut();
-                waiting.retain(|other| other.id != row.id || is_newer_row(other, &row));
-                if waiting.iter().all(|other| other.id != row.id) {
-                    waiting.push(row);
+                waiting.retain(|other| other.row.id != row.id || is_newer_row(&other.row, &row));
+                if waiting.iter().all(|other| other.row.id != row.id) {
+                    let tell_at = Some(self.cx.now_ms() + RESTORE_STOPS_MS);
+                    waiting.push(Newer { row, tell_at });
                 }
                 continue;
             }
@@ -504,9 +511,11 @@ impl Inner {
             return;
         }
         let mut changed = Vec::new();
-        for row in self.newer.take() {
+        let now = self.cx.now_ms();
+        for Newer { row, tell_at } in self.newer.take() {
             let mut grids = self.grids.borrow_mut();
             let Some(old) = grids.iter_mut().find(|grid| grid.id == row.id) else {
+                self.warn(&row.id, "The grid ended before a newer copy of it was read. That copy may have more orders open, so check your open orders and position");
                 continue;
             };
             if !is_newer(&row, old) {
@@ -514,11 +523,15 @@ impl Inner {
             }
             // Its own levels may still turn out to rest, and the list may still be empty.
             if old.is_replaceable() && !(old.has_read_levels() && self.orders_known().is_ok()) {
-                self.newer.borrow_mut().push(row);
+                let late = tell_at.is_some_and(|at| now >= at);
+                if late {
+                    self.warn(&row.id, "A newer copy of this grid is still waiting for your orders to load. Until then, part of your position may have no stop");
+                }
+                let tell_at = tell_at.filter(|_| !late);
+                self.newer.borrow_mut().push(Newer { row, tell_at });
                 continue;
             }
             changed.push(row.id.clone());
-            let now = self.cx.now_ms();
             let new = if old.is_replaceable() {
                 self.book(row).ok()
             } else {
@@ -538,8 +551,13 @@ impl Inner {
         }
     }
 
+    fn warn(&self, id: &str, message: &str) {
+        let data = json!({ "gridId": id, "message": message });
+        self.cx.port.emit("warning", data.to_string());
+    }
+
     fn not_being_replaced(&self, id: &str) -> Result<(), String> {
-        if self.newer.borrow().iter().any(|row| row.id == id) {
+        if self.newer.borrow().iter().any(|newer| newer.row.id == id) {
             return Err("A newer copy of this grid is being read. Try again in a moment.".into());
         }
         Ok(())
@@ -910,7 +928,9 @@ impl Inner {
                 let due = {
                     let grids = inner.grids.borrow();
                     let due = grids.iter().filter_map(|grid| grid.wake_at(now));
-                    due.min_by(f64::total_cmp)
+                    let newer = inner.newer.borrow();
+                    let told = newer.iter().filter_map(|newer| newer.tell_at);
+                    due.chain(told).min_by(f64::total_cmp)
                 };
                 match due {
                     None => inner.woken.notified().await,
@@ -1020,10 +1040,7 @@ impl Inner {
                         grid.positions_read(result.is_ok(), now)
                     });
                 }
-                Effect::Tell { message } => self.cx.port.emit(
-                    "warning",
-                    json!({ "gridId": id, "message": message }).to_string(),
-                ),
+                Effect::Tell { message } => self.warn(id, &message),
             }
         }
     }
