@@ -101,6 +101,11 @@ struct Target {
     acknowledged: bool,
     /// Its ID is a client ID that more than one open order has.
     shared: bool,
+    /// For a stop-loss or take-profit whose own entry is not listed: the unlisted orders the
+    /// cancel names that may be that entry (TEAL-1361).
+    behind: Vec<usize>,
+    /// Found gone and then read as cancelled, which may be after a partial fill.
+    gone: bool,
     ending: Option<Ending>,
 }
 
@@ -190,7 +195,7 @@ impl Splits {
         if asked.len() < 2 {
             return None;
         }
-        let targets: Vec<Target> = asked
+        let mut targets: Vec<Target> = asked
             .into_iter()
             .map(|(id, symbol)| {
                 let row = store.last_known_order(id);
@@ -204,17 +209,26 @@ impl Splits {
                     known: row.is_some() || acknowledged,
                     acknowledged,
                     shared: shared(store, id),
+                    behind: Vec::new(),
+                    gone: false,
                     ending: None,
                 }
             })
             .collect();
+        for at in 0..targets.len() {
+            let behind = may_be_entry_of(&targets, at, store, &family);
+            targets[at].behind = behind;
+        }
         // An order named twice gets one cancel, and both places its result.
         let first = |at: &usize| (0..*at).all(|own| targets[own].id != targets[*at].id);
         let mut parts: Vec<(CancelGroup, Vec<usize>)> = Vec::new();
-        for family in families(
+        let (last, own): (Vec<_>, Vec<_>) = families(
             &targets,
             (0..targets.len()).filter(|at| targets[*at].known && first(at)),
-        ) {
+        )
+        .into_iter()
+        .partition(|family| family.iter().any(|at| !targets[*at].behind.is_empty()));
+        for family in own {
             let row = |at: &usize| store.last_known_order(&targets[*at].id);
             let entry = family
                 .iter()
@@ -246,6 +260,7 @@ impl Splits {
                 .filter(|at| !targets[*at].known && first(at))
                 .map(|at| vec![at]),
         );
+        queue.extend(last);
         self.active.push(Split {
             command: id,
             named,
@@ -334,6 +349,7 @@ impl Splits {
     }
 
     fn go_on(&mut self, at: usize) -> Terminal {
+        self.active[at].keep_stops();
         if self.active[at].stopped.is_none() && !self.active[at].queue.is_empty() {
             return Terminal::Held;
         }
@@ -344,6 +360,48 @@ impl Splits {
 fn shared(store: &Store, id: &str) -> bool {
     let own = |order: &&Order| order.client_order_id.as_deref() == Some(id);
     store.orders().iter().filter(own).nth(1).is_some()
+}
+
+/// The unlisted orders of a cancel that may be the entry `at` belongs to, when it is a
+/// stop-loss or take-profit whose entry is not listed either. A link names no order, so there
+/// any one that is not known to be another symbol's may be it.
+fn may_be_entry_of(
+    targets: &[Target],
+    at: usize,
+    store: &Store,
+    family: &impl Fn(&str, Option<&Order>) -> Option<String>,
+) -> Vec<usize> {
+    let stop = &targets[at];
+    let row = store.last_known_order(&stop.id);
+    let Some(row) = row.filter(|row| protective(row)) else {
+        return Vec::new();
+    };
+    let linked = family(&stop.id, Some(row)).is_some();
+    let may_be = |own: &Target| {
+        !own.known
+            && (own.family == stop.family
+                || linked && (own.symbol.is_empty() || own.symbol == stop.symbol))
+    };
+    let first = |own: &usize| targets[..*own].iter().all(|t| t.id != targets[*own].id);
+    let behind: Vec<usize> = (0..targets.len())
+        .filter(|own| may_be(&targets[*own]) && first(own))
+        .collect();
+    let listed = |id: &str, order: Option<&Order>| {
+        !order.is_some_and(protective)
+            && family(id, order)
+                .as_deref()
+                .unwrap_or(crate::order_locks::native(id))
+                == stop.family
+    };
+    let entry_known = || {
+        (targets.iter().filter(|own| own.known))
+            .any(|own| listed(&own.id, store.last_known_order(&own.id)))
+            || (store.orders().iter()).any(|order| listed(&order.id, Some(order)))
+    };
+    if behind.is_empty() || entry_known() {
+        return Vec::new();
+    }
+    behind
 }
 
 /// A part names its entries before the stops and take-profits.
@@ -479,6 +537,26 @@ impl Split {
                 own_orders,
             },
         })
+    }
+
+    /// Takes each stop out of the queue whose possible entry ended any other way than by a cancel
+    /// the venue accepted: that entry may have filled, and the stop then protects a position.
+    fn keep_stops(&mut self) {
+        let queued: Vec<usize> = self.queue.iter().flatten().copied().collect();
+        for at in queued {
+            let may_have_filled = self.targets[at].behind.iter().any(|own| {
+                let own = &self.targets[*own];
+                own.gone || matches!(own.ending, Some(Ending::Failed(..)))
+            });
+            if may_have_filled {
+                let kept = VenueError::new(HELD_LEG).outcome(Outcome::NotSent);
+                self.targets[at].ending = Some(self.failed(at, kept));
+                for part in &mut self.queue {
+                    part.retain(|own| *own != at);
+                }
+            }
+        }
+        self.queue.retain(|part| !part.is_empty());
     }
 
     /// The venue had the whole request at once and gave every order's own result itself.
@@ -695,6 +773,9 @@ impl Split {
     /// order of the part.
     #[cfg(feature = "gone-orders")]
     fn settle_proven(&mut self, result: Result<String, VenueError>) {
+        for at in &self.running {
+            self.targets[*at].gone = true;
+        }
         let error = match result {
             Ok(data) => return self.settle(Ok(data)),
             Err(error) => error,

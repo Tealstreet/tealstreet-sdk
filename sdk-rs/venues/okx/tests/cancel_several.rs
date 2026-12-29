@@ -525,6 +525,27 @@ fn an_entry_already_gone_keeps_its_stop_when_its_read_gets_no_answer() {
     }
 }
 
+/// TEAL-1361: entry 1 is in no list and OKX's acceptance never came, so nothing tells whether it
+/// filled. Its stop stays, while the other orders get their cancels.
+#[test]
+fn an_unlisted_entry_without_an_acceptance_keeps_the_stop_it_may_own() {
+    let mut e = trading_engine();
+    e.store_mut().set_orders(vec![
+        row("11_sl", OrderType::StopLoss, &format!("{LINK}s")),
+        row("2", OrderType::Limit, &format!("{OTHER_LINK}B")),
+        row("21_sl", OrderType::StopLoss, &format!("{OTHER_LINK}s")),
+        row("22_tp", OrderType::TakeProfit, &format!("{OTHER_LINK}t")),
+    ]);
+    let run = run(&mut e, &["11_sl", "1", "2", "21_sl", "22_tp"], |_| ACCEPTED);
+    assert_eq!(run.sent, [vec!["2"], vec!["21", "22"]]);
+    let error = failure(&run);
+    assert_eq!(
+        statuses(error),
+        ["notSent", "notSent", "applied", "applied", "applied"]
+    );
+    assert!(error.message.contains("it was kept"), "{}", error.message);
+}
+
 /// Entry 1 and its stop 2 as OKX accepted them; the entry's row has not arrived.
 fn just_placed() -> (Engine<Okx>, String) {
     let mut e = trading_engine();
