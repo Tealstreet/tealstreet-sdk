@@ -1035,8 +1035,8 @@ fn many_gone(count: usize, plain: usize, lost: Lost, read: usize) {
     }
 }
 
-/// Each read that comes back in time lets the next take a new bound. Twenty in a row without any
-/// answer end the reading: the entries left keep their stops, and every other cancel goes out.
+/// Each read that comes back in time lets the next take a new bound. Twenty that time out in a
+/// row end the reading: the entries left keep their stops, and every other cancel goes out.
 #[test]
 fn many_lost_reads_stop_no_other_cancel() {
     for lost in [Lost::Status(503), Lost::Unreadable, Lost::Dropped] {
@@ -1051,4 +1051,61 @@ fn many_lost_reads_stop_no_other_cancel() {
 #[test]
 fn gone_entries_are_read_behind_any_number_of_batches() {
     many_gone(3, 2_900, Lost::TimedOut, 3);
+}
+
+/// OKX refuses an order of the last plain batch, so the engine gives no bound for the reads
+/// behind it: no closed entry is read, each keeps its stop, and every other cancel goes out.
+#[test]
+fn a_refused_order_in_the_last_plain_batch_keeps_the_closed_entries_stops() {
+    let plain: Vec<String> = (0..25).map(|at| (10_000 + at).to_string()).collect();
+    let mut e = trading_engine();
+    let mut rows = vec![
+        row("1", OrderType::Limit, &format!("{LINK}B")),
+        row("2", OrderType::Limit, &format!("{OTHER_LINK}B")),
+        row("11_sl", OrderType::StopLoss, &format!("{LINK}s")),
+        row("21_sl", OrderType::StopLoss, &format!("{OTHER_LINK}s")),
+        row("31_sl", OrderType::StopLoss, "standalone"),
+    ];
+    rows.extend(plain_rows(&plain));
+    e.store_mut().set_orders(rows);
+    let mut ids = vec!["1", "2", "11_sl", "21_sl", "31_sl"];
+    ids.extend(plain.iter().map(String::as_str));
+    let cancel = Command::CancelOrders {
+        command: OWNER,
+        ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+    };
+    let reads = std::cell::RefCell::new(Vec::new());
+    let stops_sent = std::cell::Cell::new(false);
+    let run = drive_with(
+        &mut e,
+        cancel,
+        |id| match id {
+            "1" | "2" => GONE,
+            "10024" => REFUSED,
+            "31" => {
+                stops_sent.set(true);
+                ACCEPTED
+            }
+            _ => ACCEPTED,
+        },
+        |_| None,
+        |id| {
+            reads.borrow_mut().push((id.to_owned(), stops_sent.get()));
+            None
+        },
+    );
+    assert_eq!(run.sent.len(), 3, "{:?}", run.sent);
+    assert_eq!(run.sent[2], ["31"]);
+    // Only the engine's own reads, behind the stops, for the trader's text.
+    assert!(reads.borrow().iter().all(|(_, behind)| *behind));
+    let rows = statuses(failure(&run));
+    assert_eq!(rows.len(), ids.len());
+    for (id, row) in ids.iter().zip(&rows) {
+        let expected = match *id {
+            "1" | "2" => "unknown",
+            "11_sl" | "21_sl" | "10024" => "notSent",
+            _ => "applied",
+        };
+        assert_eq!(row, expected, "{id}");
+    }
 }

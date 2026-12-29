@@ -289,7 +289,11 @@ calls, and its preflight carries a read role. After each linked entry's cancel:
    with `executedQty` 0. With any fill, another status or no answer it is kept, and its
    result is "not sent". The entry's own result follows its row. A read that fails in any
    way (an error status, an unreadable answer, a timeout, a dropped connection) keeps only
-   that entry's stops; the other cancels still go out. A named stop whose client ID is
+   that entry's stops; the other cancels still go out. The read goes out behind every
+   cancel that doesn't depend on it, and only that entry's own stops wait behind it
+   (TEAL-1367). It runs under the clean-up's bound of 120 s, taken as it goes out and anew
+   after each read that comes back in time. Reads that time out one after another use one
+   bound up after five; the entries left are then not read, and their stops are kept. A named stop whose client ID is
    not known here counts as the entry's when it is on the same symbol and opposite side.
    The same goes for an entry whose own cancel BingX refuses: it is still open, so its named
    stops, and those that count as its own, are kept.
