@@ -59,7 +59,7 @@ fn ready(variant: Variant) -> Harness {
         .socket(if spot { "ws-api/v3" } else { "/ws/coin-key" })
         .unwrap();
     h.event(Event::WsOpened { socket });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     if spot {
         h.message(
             "ws-api/v3",
@@ -745,12 +745,7 @@ fn lose_rows(h: &mut Harness, variant: Variant) {
     } else {
         "/dapi/v1/openOrders"
     };
-    for _ in 0..120 {
-        if h.has_request(read) {
-            break;
-        }
-        h.advance(1_000.0);
-    }
+    h.order_read_due();
     h.respond(read, 200, "[]");
     if variant != Variant::Spot {
         h.respond("/dapi/v1/openAlgoOrders", 200, "[]");

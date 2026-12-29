@@ -45,6 +45,8 @@ const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
 const FRESH_PAUSED: &str = "Binance background reads are paused near the weight limit";
 /// Order events trigger a full REST order snapshot this long after the last one.
 const ORDERS_REFRESH_DEBOUNCE_MS: f64 = 10_000.0;
+/// Steady order events postpone the read no further than this after the first of them.
+const ORDERS_REFRESH_LIMIT_MS: f64 = 30_000.0;
 const ORDERS_RETRY_MS: f64 = 15_000.0;
 /// -2011 is no proof the order is gone. Snapshots still listing the row this many
 /// times (one refresh debounce apart, past any read lag) mean the order is live.
@@ -313,6 +315,8 @@ pub struct AccountState {
     orders_generation: u32,
     orders: Option<OrdersJoin>,
     orders_refresh_timer: Option<TimerId>,
+    /// When the pending refresh is due however many events follow.
+    orders_refresh_by: Option<f64>,
     orders_stale: bool,
     /// A reconcile asked while a snapshot was in flight: read again once it settles.
     orders_owed: bool,
@@ -770,12 +774,17 @@ impl BinanceFutures {
         );
     }
 
-    /// Coalesce bursts of order events into one REST snapshot.
+    /// Coalesce bursts of order events into one REST snapshot, within `ORDERS_REFRESH_LIMIT_MS`.
     pub(crate) fn schedule_orders_refresh(&mut self, cx: &mut Cx<'_, Pending>) {
         if let Some(timer) = self.account.orders_refresh_timer.take() {
             cx.clear_timer(timer);
         }
-        self.account.orders_refresh_timer = Some(cx.set_timer(ORDERS_REFRESH_DEBOUNCE_MS));
+        let by = *self
+            .account
+            .orders_refresh_by
+            .get_or_insert(cx.now + ORDERS_REFRESH_LIMIT_MS);
+        let wait = ORDERS_REFRESH_DEBOUNCE_MS.min(by - cx.now).max(1.0);
+        self.account.orders_refresh_timer = Some(cx.set_timer(wait));
     }
 
     fn schedule_position_repair(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -815,16 +824,14 @@ impl BinanceFutures {
         // the startup snapshot was read before the stream subscribed.
         self.account.resync_orders_on_open = false;
         self.account.stream_outage = None;
-        if cx.store.loaded().orders_stale && !cx.frame_fed() {
-            // A stop placed during the gap must not wait out the burst debounce. A list already
-            // in flight was asked for before the reopen: another follows it.
+        if !cx.frame_fed() {
+            // An order placed before the open must not wait out the burst debounce. A list
+            // already in flight was asked for before the open: another follows it.
             if self.account.orders.is_some() {
                 self.account.orders_owed = true;
             } else {
                 self.fetch_orders(cx);
             }
-        } else if !cx.frame_fed() {
-            self.schedule_orders_refresh(cx);
         }
         // A snapshot from before the open still in flight proves nothing: repair after it.
         if !self.is_spot() && !cx.frame_fed() {
@@ -854,6 +861,7 @@ impl BinanceFutures {
             self.listen_key_request(cx, Method::Put, Request::Keepalive);
         } else if account.orders_refresh_timer == Some(timer) {
             account.orders_refresh_timer = None;
+            account.orders_refresh_by = None;
             self.fetch_orders(cx);
         } else if account.repair_timer == Some(timer) {
             account.repair_timer = None;

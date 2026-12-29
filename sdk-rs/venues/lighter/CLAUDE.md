@@ -46,4 +46,6 @@ proves nothing (TEAL-1184).
 
 A frame-fed engine has no stream, so a group is proven by the ordinary placement `Proof`
 (`accountOrders` by client index), never by ingested frames: those depend on the data source's
-release and drop a leg that ended first (TEAL-1278). An engine with a stream never makes that read.
+release and drop a leg that ended first (TEAL-1278). A group refused at execution never gets rows:
+only its transaction says so, and only with a code or text in `event_info`; a bare `status` 0 stays
+Unknown, for every placement and modify. An engine with a stream never makes that read.
