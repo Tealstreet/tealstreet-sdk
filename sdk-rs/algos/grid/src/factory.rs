@@ -9,7 +9,7 @@ use std::rc::Rc;
 use safe_cex_algos::{AlgoCx, AlgoFactory, Change, executor};
 use safe_cex_engine::engine::{Command, Query, VenueAction};
 use safe_cex_engine::error::{Outcome, VenueError};
-use safe_cex_engine::model::{CancelOrderRef, PositionSide};
+use safe_cex_engine::model::{CancelOrderRef, OrderSide, PositionSide};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -383,6 +383,7 @@ impl AlgoFactory for GridFactory {
                 }
                 for grid in inner.grids.borrow_mut().iter_mut() {
                     if grid.id == id && grid.is_from_copy() {
+                        inner.orders_known()?;
                         inner.refuse_if_older(grid);
                     }
                 }
@@ -448,7 +449,7 @@ impl Inner {
                     && (stopped
                         || revision(&row.saved).is_some_and(|it| it > grid.revision().into()))
                 {
-                    grid.refuse_older();
+                    grid.refuse_older(self.unknown_orders(&grid.symbol, Some(grid)));
                     newer = true;
                 }
             }
@@ -502,18 +503,44 @@ impl Inner {
 
     /// An opening order of a grid's that the copy knows nothing of was sent after it was saved.
     fn refuse_if_older(&self, grid: &mut GridBook) {
-        let store = self.cx.port.store();
-        let unknown = store.orders.iter().any(|order| {
-            order.symbol == grid.symbol
-                && !order.reduce_only
-                && order
-                    .client_order_id
-                    .as_ref()
-                    .is_some_and(|id| id.starts_with(CLIENT_ID_MARKER) && !grid.knows(id))
-        });
-        if unknown {
-            grid.refuse_older();
+        let unknown = self.unknown_orders(&grid.symbol, Some(grid));
+        if unknown.is_some() {
+            grid.refuse_older(unknown);
         }
+    }
+
+    /// Names every opening order a grid left open on `symbol` that `grid` knows nothing of.
+    fn unknown_orders(&self, symbol: &str, grid: Option<&GridBook>) -> Option<String> {
+        let store = self.cx.port.store();
+        let ours =
+            |id: &str| id.starts_with(CLIENT_ID_MARKER) && !grid.is_some_and(|grid| grid.knows(id));
+        let named: Vec<String> = store
+            .orders
+            .iter()
+            .filter(|order| order.symbol == symbol && !order.reduce_only)
+            .filter(|order| order.client_order_id.as_deref().is_some_and(ours))
+            .map(|order| {
+                let side = match order.side {
+                    OrderSide::Buy => "buy",
+                    OrderSide::Sell => "sell",
+                };
+                let filled = match order.filled {
+                    0.0 => String::new(),
+                    filled => format!(" ({filled} filled)"),
+                };
+                format!("{side} {} at {}{filled}", order.amount, order.price)
+            })
+            .collect();
+        (!named.is_empty()).then(|| named.join(", "))
+    }
+
+    /// An order that isn't listed yet can't be told from one that isn't there.
+    fn orders_known(&self) -> Result<(), String> {
+        let loaded = self.cx.port.store().loaded;
+        if loaded.is_some_and(|loaded| loaded.orders && !loaded.orders_stale) {
+            return Ok(());
+        }
+        Err("Your orders are still loading. Try again in a moment.".into())
     }
 
     fn start(self: &Rc<Self>, start: Start) -> Result<(), String> {
@@ -552,6 +579,12 @@ impl Inner {
             if grid.symbol == symbol {
                 return Err(format!("A grid is already running on {symbol}"));
             }
+        }
+        self.orders_known()?;
+        if let Some(orders) = self.unknown_orders(&symbol, None) {
+            return Err(format!(
+                "An earlier grid still has orders open on {symbol}: {orders}. Cancel them first"
+            ));
         }
         if let Some(reason) = self.host.refuses_start(&symbol) {
             return Err(reason);

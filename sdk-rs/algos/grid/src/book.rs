@@ -538,11 +538,18 @@ impl GridBook {
         Ok(grid)
     }
 
-    /// The copy is older than the trader's last change.
-    pub(crate) fn refuse_older(&mut self) {
+    /// The copy is older than the trader's last change. `unknown` names the open orders it
+    /// doesn't know, if any are listed.
+    pub(crate) fn refuse_older(&mut self, unknown: Option<String>) {
         if self.from_copy && self.copy_refused.is_none() {
+            let orders = match unknown {
+                Some(orders) => format!(
+                    "These newer orders of it are still open: {orders}. Cancel them yourself, but cancelling one that has filled in part also removes its stop"
+                ),
+                None => "It may have newer orders open that this copy doesn’t know, so check your open orders".into(),
+            };
             self.refuse_copy(format!(
-                "This device’s copy of the grid is older than your last change, {REFUSED}. It may have newer orders open that this copy doesn’t know, so check your open orders"
+                "This device’s copy of the grid is older than your last change, {REFUSED}. {orders}"
             ));
         }
     }

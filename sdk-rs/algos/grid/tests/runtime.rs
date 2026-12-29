@@ -2386,6 +2386,11 @@ async fn a_copy_older_than_the_levels_that_rest_only_protects() {
         wait(20_000).await;
         status(&grid, "paused", "restoreRefused");
         assert!(grid.sim.told(OLDER));
+        // Each order it doesn't know is named, and stays.
+        for order in ["buy 0.5 at 900", "buy 0.5 at 1000"] {
+            assert!(grid.sim.told(order), "{order}");
+        }
+        assert_eq!(grid.level_prices(), ALL);
         let refused = grid.op("grid:resume", json!({"id": "g"})).unwrap_err();
         assert!(refused.contains(OLDER), "{refused}");
         assert_eq!(grid.sim.sent(Kind::Level), 10);
@@ -2402,6 +2407,68 @@ async fn a_copy_older_than_the_levels_that_rest_only_protects() {
         // The orders that gave it away are gone, but the refusal stays with the copy.
         let refused = grid.op("grid:resume", json!({"id": "g"})).unwrap_err();
         assert!(refused.contains(OLDER), "{refused}");
+    })
+    .await;
+}
+
+/// What an older copy left open also keeps a new grid off the coin, until it is gone.
+#[tokio::test(start_paused = true)]
+async fn no_grid_starts_beside_orders_an_earlier_one_left_open() {
+    run(async {
+        let grid = resting().await.moved();
+        // The new server has read the open orders.
+        grid.sim.reconnect();
+        let start = grid.start_json(params());
+        let refused = grid.op("grid:start", start.clone()).unwrap_err();
+        assert!(refused.contains("earlier grid"), "{refused}");
+        for price in ALL {
+            assert!(refused.contains(&format!("buy 1 at {price}")), "{refused}");
+        }
+        grid.sim.orders_loaded(false);
+        for (id, _) in grid.sim.open(Kind::Level) {
+            grid.sim.remove(id);
+        }
+        grid.sim.reconnect();
+        let refused = grid.op("grid:start", start.clone()).unwrap_err();
+        assert!(refused.contains("still loading"), "{refused}");
+        grid.sim.orders_loaded(true);
+        grid.op("grid:start", start).unwrap();
+    })
+    .await;
+}
+
+/// The trader has to ask: a copy of a running grid stays paused through reconnects, prices, the
+/// same copy sent again and another server (lead, 2026-12-29). The host doesn't remember a
+/// grid's latest version, so this is what makes an unrecognised older copy acceptable.
+#[tokio::test(start_paused = true)]
+async fn a_restored_grid_never_resumes_by_itself() {
+    run(async {
+        let mut grid = resting().await;
+        for _ in 0..2 {
+            let mut copy = saved(&grid);
+            copy[0]["status"] = json!("running");
+            grid = grid.moved();
+            let sent = grid.sim.sent(Kind::Level);
+            grid.op("grid:state", copy.clone()).unwrap();
+            for mark in [1_010.0, 960.0, 1_005.0, 1_200.0] {
+                wait(60_000).await;
+                grid.sim.quote(mark);
+                grid.sim.reconnect();
+                grid.op("grid:state", copy.clone()).unwrap();
+            }
+            wait(3_600_000).await;
+            status(&grid, "paused", "serverRestart");
+            assert_eq!(grid.sim.sent(Kind::Level), sent);
+            assert!(grid.sim.open(Kind::Level).is_empty());
+        }
+        grid.sim.quote(1_010.0);
+        grid.sim.orders_loaded(false);
+        let refused = grid.op("grid:resume", json!({"id": "g"})).unwrap_err();
+        assert!(refused.contains("still loading"), "{refused}");
+        grid.sim.orders_loaded(true);
+        grid.op("grid:resume", json!({"id": "g"})).unwrap();
+        wait(5_000).await;
+        assert_eq!(grid.level_prices(), ALL);
     })
     .await;
 }

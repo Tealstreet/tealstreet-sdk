@@ -149,7 +149,13 @@ the duration are off for good (`refuse_copy`, reason `restoreRefused`).
   of the grid that the copy doesn't know, or another device brings a higher `revision` or says the
   grid was stopped. Without either, nothing on the server can tell. The orders such a copy doesn't
   know are left alone, as cancelling a part-filled one would take its stop away; the trader is
-  told to check them.
+  told the side, price and size of each. No grid starts on that coin while an earlier one's opening
+  orders are open, and neither a start nor a resume of a copy is taken before the orders are read.
+
+A restored grid never resumes by itself: only `grid:resume` does it. The server does not remember
+a grid's latest version, so an older copy can go unrecognised, and the trader's look at what they
+resume is the check that is left. Resuming without being asked needs that memory first (lead,
+2026-12-29).
 
 A sound copy is also held to the account as it is now (`GridBook::allowed`: leverage, margin,
 smallest order, liquidation), once the host knows the leverage (`check_restored`) and again at

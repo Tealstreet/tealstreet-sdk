@@ -397,6 +397,11 @@ impl Sim {
             .collect()
     }
 
+    /// Whether the open orders were read yet.
+    pub fn orders_loaded(&self, loaded: bool) {
+        self.store.borrow_mut().loaded.as_mut().unwrap().orders = loaded;
+    }
+
     pub fn reconnect(&self) {
         self.silent.set(false);
         self.publish(Change {
@@ -730,6 +735,7 @@ impl Grid {
             store.markets = HashMap::from([(SYMBOL.to_owned(), market())]);
             store.loaded = Some(Loaded {
                 positions: true,
+                orders: true,
                 ..Loaded::default()
             });
         }
