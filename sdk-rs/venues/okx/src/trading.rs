@@ -989,26 +989,30 @@ impl SwapSource {
     /// What is left once the old order's cancel landed and nothing is proven in its place.
     /// `restoring`: the replacement was refused, and `end` is the put-back's.
     fn left_behind(&self, restoring: bool, end: SwapEnd) -> String {
-        let pair = match self {
-            Self::Trailing(_) if end == SwapEnd::Unknown => {
-                return "Your old trailing stop was cancelled, but its replacement wasn’t confirmed, so this position may have no stop. Check your open orders before adding another stop.".into();
-            }
-            Self::Trailing(_) => {
-                return "The old OKX trailing stop was canceled and could not be replaced; the position is unprotected".into();
-            }
-            Self::Pair(pair) => pair,
+        let old = match self {
+            Self::Trailing(trailing) => &trailing.original.order,
+            Self::Pair(pair) => &pair.resting,
         };
-        let symbol = &pair.resting.symbol;
-        let what = if pair.resting.kind == OrderType::TakeProfit {
+        let symbol = &old.symbol;
+        let what = if old.kind == OrderType::TakeProfit {
             "take profit"
         } else {
             "stop"
         };
-        match (restoring, end) {
-            (false, SwapEnd::Unknown) => "Your open order was cancelled, but its replacement wasn’t confirmed, so both your take profit and stop loss may be gone. Check your open orders before adding another.".into(),
-            (true, SwapEnd::Unknown) => format!(
+        if restoring && end == SwapEnd::Unknown {
+            return format!(
                 "Your {symbol} replacement {what} was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection."
-            ),
+            );
+        }
+        if matches!(self, Self::Trailing(_)) {
+            return if end == SwapEnd::Unknown {
+                "Your old trailing stop was cancelled, but its replacement wasn’t confirmed, so this position may have no stop. Check your open orders before adding another stop.".into()
+            } else {
+                "The old OKX trailing stop was canceled and could not be replaced; the position is unprotected".into()
+            };
+        }
+        match (restoring, end) {
+            (_, SwapEnd::Unknown) => "Your open order was cancelled, but its replacement wasn’t confirmed, so both your take profit and stop loss may be gone. Check your open orders before adding another.".into(),
             (true, SwapEnd::Refused) => "Your open order was cancelled, but its replacement and the put-back were both refused, so these coins have no take profit or stop loss".into(),
             (true, SwapEnd::NotSent) => format!(
                 "Your {symbol} {what} was removed: its replacement was refused and the put-back could not be sent, please re-place it"

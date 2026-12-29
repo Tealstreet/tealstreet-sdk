@@ -432,9 +432,15 @@ fn an_unconfirmed_trailing_replacement_or_put_back_says_the_stop_may_be_gone() {
                 })
                 .expect("the edit reports a failure");
             assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+            // During a put-back the replacement was already refused: only the put-back is in
+            // doubt, so that case no longer says the replacement wasn't confirmed (TEAL-1285).
             assert_eq!(
                 error.message,
-                "Your old trailing stop was cancelled, but its replacement wasn’t confirmed, so this position may have no stop. Check your open orders before adding another stop.",
+                if put_back {
+                    "Your BTCUSDT replacement stop was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection."
+                } else {
+                    "Your old trailing stop was cancelled, but its replacement wasn’t confirmed, so this position may have no stop. Check your open orders before adding another stop."
+                },
                 "put back {put_back}, lost {lost}"
             );
         }
