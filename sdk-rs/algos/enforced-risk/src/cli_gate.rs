@@ -1413,7 +1413,7 @@ pub fn leg_of(trade: &TradeRead, order: &CliOrder) -> Leg {
         market_filled,
         trigger,
     };
-    if order.order_type == OrderType::Market {
+    if order.order_type == OrderType::Market && order.trigger_price.is_none() {
         return leg(market_fill_price(trade, order.side), true, None);
     }
     if order.order_type == OrderType::Limit && order.trigger_price.is_none() {

@@ -645,14 +645,15 @@ automatically split by `formatCreateOrder`:
 
 - **SL/TP with zero amount**: Uses `closeFraction: '1'` instead of `sz` (close entire position)
 - **SL/TP execution**: Always uses market price (`slOrdPx: '-1'` or `tpOrdPx: '-1'`)
-- **SL/TP are always `reduceOnly: true`**
+- **SL/TP and trailing stops are always `reduceOnly: true`**
+- **Reduce-only triggers**: hedge mode only, on the `posSide` they close; one-way mode refuses them before sending because OKX answers `51205` (TEAL-1232, `sdk-rs/venues/okx/README.md`)
 - **Trailing stop loss**: Uses `callbackSpread` for distance, `closeFraction: '1'`, empty `activePx` and `callbackRatio`
 
 ### Position Side Logic (`getPositionSide`)
 
 - In **one-way mode** (`PositionMode.OneWay`): Returns `undefined` (omitted from payload)
 - In **hedged mode**: Buy = `'long'`, Sell = `'short'`
-- **Inverted for close orders**: SL, TP, trailing, and reduce-only orders flip the side (Buy becomes `'short'`, Sell becomes `'long'`)
+- **Inverted for close orders**: SL, TP, trailing, and reduce-only orders (triggers included) flip the side (Buy becomes `'short'`, Sell becomes `'long'`)
 
 ## Symbol Format
 

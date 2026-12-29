@@ -56,6 +56,10 @@ use std::{
 };
 use write_plan::Journals;
 
+/// The bound of a clean-up: with it, the calls behind a lost one still go out.
+const BOUND_CALLS: usize = 120;
+const BOUND_MS: u32 = 120_000;
+
 pub(crate) const ORDER: &str = "/openApi/swap/v2/trade/order";
 /// What one REST order row says about the TP/SL on the order with the given id.
 pub type ReadsRow = fn(&str, &str, &Cx<'_, Pending>) -> RowProtection;
@@ -250,6 +254,8 @@ struct Job {
     named_legs: Vec<(String, String)>,
     /// Entries BingX called gone whose read is still to come, with their symbols.
     gone_entries: HashMap<String, String>,
+    /// When the bound of the clean-up now running was taken.
+    bounded_at: Option<f64>,
 }
 struct Run {
     #[cfg(test)]
@@ -348,6 +354,16 @@ pub fn engine_unknown_telemetry(
     )
 }
 
+/// The read of a linked entry's own row.
+fn entry_read(step: &Step) -> bool {
+    matches!(
+        step.call,
+        Call::Read {
+            link: cascade::Link::Entry(_)
+        }
+    )
+}
+
 impl Run {
     /// A venue-decoded Unknown seals its command at once, so it reports here; an
     /// engine-sealed Unknown reports through the engine hook instead.
@@ -407,6 +423,73 @@ impl Run {
             missed.push(kept_leg(leg, why));
             false
         });
+    }
+
+    /// Queues a closed entry's read, and its named legs behind it: every cancel that doesn't
+    /// depend on that read goes first, so no slow answer holds one up (TEAL-1367).
+    fn queue_entry_read(&mut self, index: usize, read: Vec<Step>) {
+        let entry = (self.job.cascade.as_ref())
+            .and_then(|cascade| cascade.entry_id(cascade::Link::Entry(index)))
+            .unwrap_or_default();
+        let own = |step: &Step| {
+            matches!(&step.call, Call::Cancel { ids, link: None, .. }
+                if self.job.named_legs.iter().any(|(id, leg)| id == entry && ids.contains(leg)))
+        };
+        let (legs, mut steps): (VecDeque<Step>, VecDeque<Step>) =
+            std::mem::take(&mut self.job.steps)
+                .into_iter()
+                .partition(own);
+        let at = (steps.iter().rposition(entry_read))
+            .or_else(|| steps.iter().rposition(|step| cascade::user_cancel(&step)))
+            .map_or(0, |last| last + 1);
+        for (offset, step) in read.into_iter().chain(legs).enumerate() {
+            steps.insert(at + offset, step);
+        }
+        self.job.steps = steps;
+    }
+
+    /// Takes the bound that lets the other calls go on past a lost one, anew after a read that
+    /// came back in time. One an uncertain write still needs is kept as it is.
+    fn take_bound(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+    ) -> Result<(), safe_cex_engine::request_context::Error> {
+        let context = &request.context;
+        let answered = matches!(request.call, Call::Read { .. }) && cx.now < context.deadline();
+        if answered {
+            cx.end_independent_writes(context);
+        }
+        if cx.independent_write_plan_active(context) {
+            return Ok(());
+        }
+        cx.plan_independent_writes(context, BOUND_CALLS, BOUND_MS)?;
+        self.job.bounded_at = Some(cx.now);
+        Ok(())
+    }
+
+    /// Before a closed entry's read goes out: with the bound, a lost read stops nothing else.
+    /// Where none is given the read still goes, as only closed entries' legs wait behind it.
+    /// Past the time of a bound nothing answered under, the entry keeps its legs unread.
+    fn bound_entry_read(&mut self, cx: &mut Cx<'_, Pending>, request: &Request) {
+        while let Some(Call::Read {
+            link: link @ cascade::Link::Entry(index),
+        }) = self.job.steps.front().map(|step| &step.call)
+        {
+            let (link, index) = (*link, *index);
+            let ends = cx.now + f64::from(SERIAL.timeout_ms);
+            let fits = |at: f64| ends < at + f64::from(BOUND_MS);
+            if self.take_bound(cx, request).is_err() || self.job.bounded_at.is_none_or(fits) {
+                return;
+            }
+            self.job.steps.pop_front();
+            let Some(cascade) = self.job.cascade.as_mut() else {
+                return;
+            };
+            cascade.unread(index);
+            let entry = cascade.entry_id(link).unwrap_or_default().to_owned();
+            self.gone_entry_read(&entry, "");
+        }
     }
 
     /// The read of an entry BingX called gone, before any of its named legs is cancelled
@@ -2270,14 +2353,14 @@ impl Trading {
             match *link {
                 cascade::Link::Entry(index) => {
                     let follow = cascade.after_entry_cancel(index, response.body, &result, &facts);
-                    for (offset, step) in follow.into_iter().enumerate() {
-                        run.job.steps.insert(offset, step);
-                    }
                     run.job.steps.extend(cascade.deferred());
                     reading = cascade.reading(index);
-                    if absent && reading {
-                        // Lets the other cancels go out if that read gets no answer.
-                        let _ = cx.plan_independent_writes(&request.context, 120, 120_000);
+                    if reading {
+                        run.queue_entry_read(index, follow);
+                    } else {
+                        for (offset, step) in follow.into_iter().enumerate() {
+                            run.job.steps.insert(offset, step);
+                        }
                     }
                 }
                 cascade::Link::Leg(index, kind) => {
@@ -2465,6 +2548,7 @@ impl Trading {
         {
             return Err(reason);
         }
+        run.bound_entry_read(cx, request);
         if !run.job.continue_on_error
             && (run.error.is_none()
                 || run.job.continue_after_refusal
@@ -2643,8 +2727,9 @@ impl Trading {
         }
         if let Some(cascade) = run.job.cascade.as_mut() {
             let follow = cascade.after_read(link, response.status, response.body, &facts);
+            let deferred = cascade.deferred();
             if !follow.is_empty()
-                && let Err(error) = cx.plan_independent_writes(&request.context, 120, 120_000)
+                && let Err(error) = run.take_bound(cx, &request)
             {
                 let error = run.failure(error.venue_error());
                 let _ = cx.fail_plan(&request.plan, error);
@@ -2653,7 +2738,7 @@ impl Trading {
             for (offset, step) in follow.into_iter().enumerate() {
                 run.job.steps.insert(offset, step);
             }
-            run.job.steps.extend(cascade.deferred());
+            run.job.steps.extend(deferred);
         }
         if Self::settle_call(cx, run, &request).is_err() {
             let cause = VenueError::new("BingX follow-up settlement refused");

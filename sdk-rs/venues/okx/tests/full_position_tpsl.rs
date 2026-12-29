@@ -582,6 +582,27 @@ fn reduce_only_and_trailing_orders_take_the_held_margin_mode_and_opening_ones_do
     }
 }
 
+/// TEAL-1232: a hedge reduce-only trigger closes the held position, so it names that one's mode,
+/// and unlike a TP/SL never the other after refusals. An opening trigger stays cross.
+#[test]
+fn a_reduce_only_trigger_takes_the_held_margin_mode_and_an_opening_one_does_not() {
+    const CLOSING: &str = r#"{"symbol":"BTCUSDT","type":"conditional","side":"sell","amount":1,"triggerPrice":38000,"reduceOnly":true}"#;
+    const OPENING: &str =
+        r#"{"symbol":"BTCUSDT","type":"conditional","side":"buy","amount":1,"triggerPrice":41000}"#;
+    for (order, mode, reduce_only) in [(CLOSING, "isolated", true), (OPENING, "cross", false)] {
+        let mut e = trading_engine();
+        hold(&mut e, PositionSide::Long, MarginType::Isolated, true);
+        refused_stop_mode(&mut e);
+        refused_stop_mode(&mut e);
+        let out = place(&mut e, &[order]);
+        let sent = body(writes(&out)[0]);
+        assert_eq!(sent["ordType"], "trigger");
+        assert_eq!(sent["tdMode"], mode, "{order}");
+        assert_eq!(sent["posSide"], "long", "{order}");
+        assert_eq!(sent["reduceOnly"] == true, reduce_only, "{order}");
+    }
+}
+
 /// Places the full stop, has OKX answer 51023, and returns the margin mode it was sent with.
 fn refused_stop_mode(e: &mut Engine<Okx>) -> String {
     refused_mode(e, FULL_SL)

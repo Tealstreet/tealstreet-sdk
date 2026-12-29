@@ -2242,6 +2242,14 @@ export class OKXExchange extends BaseExchange {
     });
 
     if (opts.type === OrderType.Conditional) {
+      const closing = opts.reduceOnly || opts.close;
+      if (closing && this._accountPositionMode !== PositionMode.Hedged) {
+        const message =
+          "OKX can't hold a reduce-only order with a trigger price. Use a stop-loss or take-profit instead.";
+        this.emitAndLogError(message);
+        throw new Error(message);
+      }
+      if (closing) req.reduceOnly = true;
       const triggerPrice = opts.triggerPrice ? adjust(opts.triggerPrice, pPrice) : 0;
       if (!Number.isFinite(triggerPrice) || triggerPrice <= 0) {
         const message = 'Trigger price is required for OKX opening conditional orders';
@@ -2287,6 +2295,7 @@ export class OKXExchange extends BaseExchange {
     }
 
     if (opts.type === OrderType.TrailingStopLoss) {
+      req.reduceOnly = true;
       req.activePx = '';
       req.callbackRatio = '';
       req.callbackSpread = `${price}`;
@@ -2486,7 +2495,7 @@ export class OKXExchange extends BaseExchange {
     return 3;
   };
 
-  private getPositionSide = (opts: Pick<PlaceOrderOpts, 'reduceOnly' | 'side' | 'type'>) => {
+  private getPositionSide = (opts: Pick<PlaceOrderOpts, 'close' | 'reduceOnly' | 'side' | 'type'>) => {
     if (!this._accountPositionMode) {
       throw new Error('Account position mode not loaded');
     }
@@ -2498,7 +2507,8 @@ export class OKXExchange extends BaseExchange {
       opts.type === OrderType.StopLoss ||
       opts.type === OrderType.TakeProfit ||
       opts.type === OrderType.TrailingStopLoss ||
-      (opts.type !== OrderType.Conditional && opts.reduceOnly)
+      opts.reduceOnly ||
+      (opts.type === OrderType.Conditional && opts.close)
     ) {
       side = side === 'long' ? 'short' : 'long';
     }

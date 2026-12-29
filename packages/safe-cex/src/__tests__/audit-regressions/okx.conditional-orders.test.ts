@@ -101,7 +101,6 @@ describe('audit regression: OKX opening conditional orders', () => {
         side: OrderSide.Buy,
         amount: 0.1254,
         triggerPrice: 60_123.16,
-        reduceOnly: true,
       }),
     ).resolves.toEqual(['algo-1']);
 
@@ -166,26 +165,42 @@ describe('audit regression: OKX opening conditional orders', () => {
     ]);
   });
 
-  it('keeps opening conditional posSide even when a reduceOnly flag is present in hedge mode', async () => {
+  it('holds a reduce-only trigger on the leg it closes in hedge mode, and refuses it in one-way mode', async () => {
     const { exchange, post } = createExchange();
-    exchange._accountPositionMode = PositionMode.Hedged;
-
-    await exchange.placeOrder({
+    vi.spyOn(exchange, 'emitAndLogError').mockImplementation(() => undefined as any);
+    const order = {
       symbol: 'BTCUSDT',
       type: OrderType.Conditional,
       side: OrderSide.Buy,
       amount: 0.25,
       triggerPrice: 60_000,
-      reduceOnly: true,
-    });
+    };
 
-    expect(post).toHaveBeenCalledWith(
-      ENDPOINTS.PLACE_ALGO_ORDER,
-      expect.objectContaining({
-        ordType: 'trigger',
-        posSide: 'long',
-      }),
-    );
+    for (const closing of [{ reduceOnly: true }, { close: true }])
+      await expect(exchange.placeOrder({ ...order, ...closing })).rejects.toThrow(/reduce-only/);
+    expect(post).not.toHaveBeenCalled();
+
+    exchange._accountPositionMode = PositionMode.Hedged;
+    await exchange.placeOrder(order);
+    await exchange.placeOrder({ ...order, reduceOnly: true });
+    await exchange.placeOrder({ ...order, close: true });
+    expect(post.mock.calls.map(([, body]) => [body.ordType, body.posSide, body.reduceOnly])).toEqual([
+      ['trigger', 'long', undefined],
+      ['trigger', 'short', true],
+      ['trigger', 'short', true],
+    ]);
+  });
+
+  it('sends a trailing stop as reduce-only', async () => {
+    const { exchange, post } = createExchange();
+    await exchange.placeOrder({
+      symbol: 'BTCUSDT',
+      type: OrderType.TrailingStopLoss,
+      side: OrderSide.Sell,
+      amount: 0.25,
+      price: 100,
+    });
+    expect(post.mock.calls[0][1]).toMatchObject({ ordType: 'move_order_stop', reduceOnly: true });
   });
 
   it.each([undefined, 0, -1, Number.NaN])(

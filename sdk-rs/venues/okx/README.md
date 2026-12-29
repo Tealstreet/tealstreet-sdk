@@ -179,6 +179,26 @@ last price. Prices are compared as they are sent, rounded to the market's step.
 A leg that fails for any other reason is `notSent` or `unknown` under its `role`, with the
 entry's ID kept.
 
+## Reduce-only trigger and trailing orders (TEAL-1232)
+
+Every closing algo carries `reduceOnly: true`; without it, one that outlives its position opens a
+new one. Read live on 2026-12-26 (XRP-USDT-SWAP):
+
+| Native type | One-way (net) mode | Hedge (long/short) mode |
+| --- | --- | --- |
+| `trigger` | OKX refuses the flag, `51205` "Reduce Only is not available", so `order_payload` refuses the order before sending | sent with the `posSide` it closes; OKX stores `reduceOnly: true` with or without the flag |
+| `move_order_stop` | stored only when sent; unsent reads back `false` and the stop outlives the position | OKX stores `true` by itself |
+| `conditional`, `oco` | always sent | always sent |
+
+A hedge `trigger` fired after its position closed ended `order_failed` with `51169` and opened
+nothing. `amend-algos` has no `reduceOnly` field and keeps the stored one. A trailing edit cancels
+and re-places, so both the replacement and the put-back set it, even when the held stop lacks it.
+OKX's docs list `reduceOnly` for TP/SL, chase and trailing algos and not for `trigger`.
+
+A hedge `trigger` must also name the held margin mode. Beside an isolated long (live, 2026-12-29), one sent
+as `cross` was accepted and rested, then ended `order_failed` with `51169` when it fired and left the position
+open; sent as `isolated` it fired and closed it.
+
 ## Entire-position TP/SL (AGT-68, AGT-98)
 
 OKX keeps one entire-position (`closeFraction=1`) TP/SL algo per position and
@@ -220,8 +240,8 @@ This crate opens every position as cross, but a position opened in OKX's own app
 A stop sent as cross for it is refused with `51023` ("Position doesn't exist"), so the position had
 no stop (TEALSTREET-NEXT-FHT). Stop loss, take profit, trailing stop and reduce-only orders therefore
 take `tdMode` from the open position on the side they close (`closing_mode`). With no such position,
-and for every opening order, it stays `cross`. A new entry's own TP/SL legs stay cross with it, and so
-does a trigger order, even one asked for as reduce-only (TEAL-1232).
+and for every opening order, triggers included, it stays `cross`. A new entry's own TP/SL legs stay cross
+with it. A reduce-only trigger (hedge mode only, TEAL-1232) closes a position, so it takes the held mode too.
 
 A standalone TP/SL refused with `51023` is counted. The second one repeats the request, since OKX may
 not have had the position yet; after that every other one names the other margin mode, so a caller that
@@ -229,7 +249,7 @@ keeps retrying never sends the same refused request for good. The count starts o
 TP/SL for the position, and when its side, margin mode, entry price or size changes. Size is OKX's own
 contract count, because an inverse row's `contracts` follow the mark price. Each refusal still reaches the caller.
 
-Only TP/SL orders look for the other mode. A trailing stop and an ordinary close always name the mode the
+Only TP/SL orders look for the other mode. A trailing stop, a reduce-only trigger and an ordinary close always name the mode the
 position shows, and every trailing stop is sent `reduceOnly`: without it, one-way mode could open a
 position when it triggers.
 
@@ -275,7 +295,7 @@ status, an unreadable answer, a timeout, a dropped connection) keeps only that e
 other cancels still go out. The reads go out behind every
 plain cancel, which never waits for them, and before the stops. The bound of 120 s that lets the other
 cancels go on is taken as a read goes out, and anew after each read that comes back in time. After 20
-reads in a row without any answer the entries left are not read, and their legs are kept. The same goes
+reads that time out in a row the entries left are not read, and their legs are kept. The same goes
 where the engine gives no bound, as when the last plain batch had a refused order.
 
 `51400` stays quiet behind any genuine sibling failure, its row Unknown. On the protective cancel/replace path, which still

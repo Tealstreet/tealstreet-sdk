@@ -1021,6 +1021,14 @@ impl Venue for Okx {
         true
     }
 
+    // Hedge mode holds a reduce-only trigger; `order_payload` refuses it in one-way mode (TEAL-1232).
+    // Spot holds no position: it refuses such a buy itself and sends the sell without the flag.
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        safe_cex_engine::model::TriggerEntries::Conditional {
+            reduce_only: true,
+            time_in_force: false,
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some("OKX")
     }
