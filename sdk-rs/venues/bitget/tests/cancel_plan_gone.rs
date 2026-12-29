@@ -39,6 +39,23 @@ fn confirming_read(h: &mut Harness) -> safe_cex_engine::RequestId {
     read.id
 }
 
+/// Answers the one history read that says how the gone plan ended.
+fn answer_history(h: &mut Harness, status: &str) {
+    assert!(h.done.is_empty(), "held until the plan's history");
+    let read = h.take("/orders-plan-history?");
+    assert_eq!(
+        read.url,
+        "https://api.bitget.com/api/v2/mix/order/orders-plan-history?symbol=BTCUSDT&productType=usdt-futures&planType=profit_loss&orderId=target"
+    );
+    h.reply(
+        read.id,
+        200,
+        &format!(
+            r#"{{"code":"00000","data":{{"entrustedList":[{{"orderId":"target","symbol":"BTCUSDT","planType":"pos_loss","planStatus":"{status}"}}],"endId":"target"}}}}"#
+        ),
+    );
+}
+
 /// Fires the earliest pending timer.
 fn next_timer(h: &mut Harness) {
     let (timer, at) = h
@@ -86,6 +103,7 @@ fn a_clean_page_without_the_plan_proves_it_gone() {
         assert!(h.done.is_empty(), "the cancel waits for its read");
         let read = confirming_read(&mut h);
         h.reply(read, 200, page);
+        answer_history(&mut h, "cancelled");
         assert!(result(&h).is_ok(), "{page}: {:?}", h.done);
         assert!(h.failures.is_empty(), "{page}: {:?}", h.failures);
         assert!(
@@ -104,6 +122,27 @@ fn a_clean_page_without_the_plan_proves_it_gone() {
             "never resent"
         );
     }
+}
+
+/// Gone from the pending list covers a fired stop too, so its history decides (TEAL-1262).
+#[test]
+fn a_plan_that_fired_is_not_reported_cancelled() {
+    let mut h = ready();
+    cancel(&mut h, EMPTY_ACK);
+    let read = confirming_read(&mut h);
+    h.reply(
+        read,
+        200,
+        r#"{"code":"00000","data":{"entrustedList":[],"endId":null}}"#,
+    );
+    answer_history(&mut h, "executed");
+    let error = h.failures.last().unwrap();
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert!(
+        error.message.contains("already triggered"),
+        "{}",
+        error.message
+    );
 }
 
 #[test]
@@ -527,6 +566,7 @@ fn a_plan_cancel_proven_gone_reports_nothing() {
         200,
         r#"{"code":"00000","data":{"entrustedList":[],"endId":null}}"#,
     );
+    answer_history(&mut h, "cancelled");
     assert!(result(&h).is_ok());
     assert!(unknown_events(&h).is_empty(), "{:?}", h.events);
 }

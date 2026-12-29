@@ -41,6 +41,7 @@ import {
   setTokenRefreshFunction,
   setContextualProxyTokenProvider,
 } from '@tealstreet/safe-cex/src/accessToken';
+import { forgetCliExchange } from '@tealstreet/cli-core/src/order/enforcedRisk/ledger';
 import { getExchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
@@ -95,6 +96,12 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
   });
   let getReadlineRef: (() => import('readline').Interface | null) | null = null;
   let isInMonitorRef: (() => boolean) | null = null;
+  const disposed = new WeakSet<ExchangeLike>();
+  const disposeOnce = (exchange: ExchangeLike) => {
+    if (disposed.has(exchange)) return;
+    disposed.add(exchange);
+    exchange.dispose?.();
+  };
 
   // Wire the proxy-token refresh function once, regardless of account flags.
   // Many exchanges (Bitget, KuCoin, etc.) force the HOW tunnel via metadata
@@ -300,12 +307,8 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
         // cleared once the race settles — left armed it keeps the event loop
         // alive for its full duration after the work is done, which is the
         // class of leak that made one-shot commands hang.
-        let disposed = false;
         const disposeIfStale = () => {
-          if (!disposed && !session.isCurrent()) {
-            disposed = true;
-            exchange.dispose?.();
-          }
+          if (!session.isCurrent()) disposeOnce(exchange);
         };
         const startPromise = (async () => {
           try {
@@ -334,6 +337,7 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
     },
 
     async stopExchange(exchange: ExchangeLike): Promise<void> {
+      forgetCliExchange(exchange);
       const phemex = exchange.name === 'phemex';
       // Admission closes synchronously, before any TWAP timer can fire again.
       const admissionClosed = phemex ? exchange.stopAcceptingNewOrders?.() : undefined;
@@ -350,8 +354,13 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
           for (const result of settled) if (result.status === 'rejected') throw result.reason;
         }
       } finally {
-        exchange.dispose?.();
+        disposeOnce(exchange);
       }
+    },
+
+    async connectAccount(account: ExchangeAccountConfig): Promise<ExchangeLike> {
+      if (!exchangeManager) throw new Error('Exchange manager is not ready');
+      return exchangeManager.enable(account);
     },
 
     // Get exchange by account name

@@ -97,7 +97,8 @@ cloid and answering `orderStatus` with a third, `badAloPxRejected`, send under
 it. So Binance `REJECTED`/unfilled `EXPIRED*`, Phemex unfilled
 rejected/expired/cancelled, Paradex refused or non-user-cancelled unfilled,
 Hyperliquid `*Rejected` and GRVT `REJECTED` rows all answer
-`{found: false, definitive: false}`. Bybit is not definitive either: its order
+`{found: false, definitive: false}`. Phemex adds such a row as `ended`, which proves how an
+order ended only to a caller that already holds that order's venue ID. Bybit is not definitive either: its order
 history lags, so a just-filled order can be missing from both endpoints.
 **Hyperliquid** asks `orderStatus` by cloid, which sees filled and cancelled
 orders and never writes the store (its `fetchOrders` would); the venue accepts a

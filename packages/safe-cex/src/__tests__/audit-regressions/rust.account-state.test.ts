@@ -27,7 +27,14 @@ vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
 
 const accounts: BaseExchange[] = [];
 // The mocked engine publishes a whole account: its positions table proves absence.
-const loaded = { markets: true, tickers: true, orders: true, positions: true, balance: true, positionsComplete: true };
+const loaded: StoreData['loaded'] = {
+  markets: true,
+  tickers: true,
+  orders: true,
+  positions: true,
+  balance: true,
+  positionsComplete: true,
+};
 const markets: Market[] = ['BTCUSDT', 'ETHUSDT'].map((symbol) => ({
   reduceOnlyMarket: false,
   id: symbol,
@@ -562,6 +569,87 @@ describe('Rust native current-account reads', () => {
     expect(read.commands.filter((c) => c.op === 'placeOrders')).toHaveLength(1);
   });
 
+  // The engine keeps `positionsComplete` when the private stream drops: only `positionsStale` says the rows are old.
+  it.each([
+    { listed: [position()], closes: 1 },
+    { listed: [], closes: 0 },
+  ])('closes the $closes listed but confirms no nuke from an out-of-date table', async ({ listed, closes }) => {
+    const r = fixture('mexc', { ...loaded, positionsStale: true });
+    await r.start();
+    r.update({ positions: listed });
+    const logs: string[] = [];
+    r.exchange.on('log', (message: string) => logs.push(message));
+    const nuking = r.exchange.nukePositions().catch((error: Error) => error.message);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await nuking).toBe('Nuke couldn’t confirm all positions were closed');
+    expect(r.commands.filter((c) => c.op === 'placeOrders')).toHaveLength(closes);
+    expect(logs.join()).toContain('Open positions: unknown');
+  });
+
+  // Coinbase takes no reduce-only order here: past the position's size the close opens the other side.
+  describe('a nuke from an out-of-date table where a close is a plain order', () => {
+    const stale = async (name: ExchangeName = 'coinbase') => {
+      const r = fixture(name, { ...loaded, positionsStale: true });
+      await r.start();
+      r.update({ positions: [position()] });
+      const nuke = async () => {
+        const nuking = r.exchange.nukePositions().catch((error: Error) => error.message);
+        await vi.advanceTimersByTimeAsync(20_000);
+        return nuking;
+      };
+      return { ...r, nuke, closes: () => r.commands.filter((c) => c.op === 'placeOrders') };
+    };
+
+    it('closes the size a read gives', async () => {
+      const r = await stale();
+      const read = r.exchange.readPositions;
+      vi.spyOn(r.exchange, 'readPositions').mockImplementationOnce(async () => {
+        expect(r.closes()).toEqual([]);
+        r.update({ positions: [{ ...position(), contracts: 1 }] });
+        return read();
+      });
+      expect(await r.nuke()).toBeTypeOf('object');
+      expect(r.closes()).toHaveLength(1);
+      const full = await stale('mexc');
+      await full.nuke();
+      const amount = (sent: ReturnType<typeof r.closes>) => sent[0].orders![0].amount;
+      expect(amount(r.closes())).toBe(amount(full.closes()) / 2);
+    });
+
+    it.each([
+      ['fails', () => Promise.reject(new Error('down')), 'down'],
+      ['hangs', () => new Promise<never>(() => undefined), 'the exchange didn’t answer in time'],
+    ])('sends no close when the read %s', async (_, read, cause) => {
+      const r = await stale();
+      r.exchange.readPositions = read;
+      expect(await r.nuke()).toBe(
+        `Nuke couldn’t confirm all positions were closed: BTCUSDT close: not sent, ${cause}`,
+      );
+      expect(r.closes()).toEqual([]);
+    });
+  });
+
+  it('confirms the nuke once the table is listed again', async () => {
+    const r = fixture('mexc', { ...loaded, positionsStale: true });
+    await r.start();
+    r.update({ positions: [position()] });
+    r.update({ loaded: { ...loaded, positionsStale: false } });
+    const nuking = r.exchange.nukePositions();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(nuking).resolves.toBeDefined();
+  });
+
+  it('never names out-of-date orders as none when a nuke fails', async () => {
+    const r = fixture('mexc', { ...loaded, ordersStale: true, positionsStale: true });
+    await r.start();
+    const logs: string[] = [];
+    r.exchange.on('log', (message: string) => logs.push(message));
+    const nuking = r.exchange.nuke().catch((error: Error) => error.message);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await nuking).toContain('Nuke couldn’t confirm all positions were closed');
+    expect(logs.join()).toContain('Open orders: unknown');
+  });
+
   it.each(['woo', 'grvt', 'kucoin', 'kucoinspot', 'polymarket'] as ExchangeName[])(
     '%s preserves its native venue-global cancel-all command',
     async (name) => {
@@ -885,11 +973,14 @@ describe('Rust native current-account reads', () => {
   it('warns once and rejects a placement refused by the Phemex trading cap', async () => {
     const r = fixture('phemex', loaded, false);
     await r.start();
-    const message = 'Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.';
+    const message =
+      'Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.';
     const detail = { message, kind: 'rateLimited', outcome: 'notSent', causeCode: 'PHEMEX_TRADING_CAPACITY' };
-    const command = vi.spyOn(r.native, 'command').mockImplementation((json) =>
-      JSON.stringify([{ op: 'done', command: JSON.parse(json).command, error: message, detail }]),
-    );
+    const command = vi
+      .spyOn(r.native, 'command')
+      .mockImplementation((json) =>
+        JSON.stringify([{ op: 'done', command: JSON.parse(json).command, error: message, detail }]),
+      );
     const error = vi.fn();
     const warning = vi.fn();
     r.exchange.on('error', error);

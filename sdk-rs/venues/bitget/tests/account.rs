@@ -1419,5 +1419,6 @@ fn unreadable_total_or_locked_exposure_cannot_fall_through_to_available_zero() {
         row["locked"] = serde_json::json!("0.552");
         position_census(&mut h, false, serde_json::json!([row]));
         assert!(!h.engine.store().positions_complete());
+        assert_eq!(h.engine.store().positions_complete_except().join(","), "");
     }
 }

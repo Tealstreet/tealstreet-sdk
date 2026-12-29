@@ -66,7 +66,7 @@ ownership, retry or resend authority; it is not forwarded to Sentry.
 ## Order audit stage timings
 
 Session command audit lines carry `stages_us` (µs offsets for received, admitted,
-queued, sent, responded, replied); `/health` `typedOutcomes` counts settled and
+queued, sent, responded, decided, replied); `/health` `typedOutcomes` counts settled and
 unknown typed receipts, and algo dispatches apart from unknown (TEAL-1265). Contract and the `scripts/audit-latency.sh` report are in
 `DESIGN.md` under "Order audit stage timings". The audit line is written after the
 reply is handed to the socket, so `replied` is real; keep that order. Add only
@@ -108,6 +108,10 @@ The optional `activeTickerSymbols` init field and `set-active-ticker-symbols` op
 (AGT-107) select this connection's ticker rows the same way; see DESIGN.md under
 Connection-local ticker selection. A selected table renumbers rows, so every
 selection change must re-send a full `TICKERS`, never deltas against old rows.
+
+`builderFeeBps` and `set-builder-fee` (TEAL-758) are account-wide, not connection-local: keep
+them out of `engine_options`, or two devices that read the rate at different times would
+rebuild each other's account. See DESIGN.md under The trader's own builder rate.
 
 Selections also retain every non-flat position and nonterminal order on the
 server, independently of the client's list. A changed live financial reference set
@@ -694,13 +698,19 @@ Access is not enough: verify the Ed25519 envelope first. The envelope and the ac
 carry `venue`; an account on another exchange is `accountNotFound` before anything runs. Markets
 come from `named_account_market` with the store's instrument labels (they tell a stock from the coin with
 its ticker), which refuses a tie, another contract multiple or a near miss with the `choices` it names; never `resolve_account_market`, which picks one by volume. Market,
-allowlist, size, cap, then the enforced-risk interim, in that order; placements use the socket's translator and its receipt
+allowlist, size, cap, then the enforced-risk interim, in that order. Only what the venue holds to reducing, a close
+from a current position list and a spot sell of held coins may exceed the cap (`Sizing::capped`, `check_close`);
+never let a plain opposite order, a stale list or a stale coin balance through. A spot venue calls
+`Store::currency_balances_read` where a whole REST balance lands, never where it revalues old rows, or its
+account stays `balancesStale` after a gap. Every exemption is in the audit (`capExempt`, `capped`). Placements use the socket's translator and its receipt
 builder (`intent_receipt`). Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
 One dispatch runs at a time per account, in arrival order (`src/automation_lanes.rs`). Keep the
 `Turn` with the work in `automation::Run`, not only with the route: the work outlives the route.
 Match repeats before checking expiry, by intent and never by `triggerId`: "expired" is proof of
 not sent to the router. No other order path may take a turn.
-Check and hand off each leg under one `User::admit`, which a drain waits for. `AutomationSent` counts a sent leg as pending until it is answered.
+Check and hand off each leg under one `User::admit`, which a drain waits for. `OrderSent` counts a sent leg, and every hand-placed
+write on a server-run account, as pending until it is answered. A leg holds the resident key
+(`AccountSigner::hold_resident`) from its hand-off until its answer.
 The route skips the shared `/proof/*` limiter: each signed owner has its own rate there, and a refusal
 is a remembered `busy` receipt, never a 429. `Action` and its nested types are closed; write a kind
 without fields as `{}`, since serde lets a unit variant carry unknown fields.
@@ -947,6 +957,20 @@ off, and no host notify means no link.
   whose algo host is gone sends an empty end itself; `return_delegated` sends its own
   `Returned`, empty. A failed algo feed sends `algo.stopped {error}` per listed job
   (`Tap::feed_failed`) and then the emptied list; the epoch runs on.
+- **Fill replay (§10.4).** The hub's `replay {owner, account, fromMs, toMs}` is queued
+  on the outbox (`replay::Requests`, deduped, at most 256) and routed to the algo host of
+  the DELEGATED resident it names under the owner's current lease (`AlgoInput::ReplayFills`),
+  else dropped. The host reads the window once through the typed fills read
+  `fetchHistoricalFills` uses (`Query::Fills`, no symbol, ms bounds, the account's venue
+  budget), only on `replay::REPLAY_VENUES`, whose no-symbol read covers the whole account.
+  The Tap sends each execution as a `fill` with `replayed: true`, no `clientPresent` and
+  no push section, `occurredAt` the venue time, keyed `replayed_fill_key` (order and
+  execution), with the live fill's AGT-196 `fillKey` and `placedHere`; `partiallyFilled`,
+  since one execution never proves the order done. A window sends at most 100 fills, the
+  oldest of each read. A read that covers only part of the window (`history.incomplete`,
+  which `Port::settle` keeps for the replay's own command) sends what it read and warns with
+  the reason and row count; a failed page or a budget refusal is read once more after 60 s,
+  sending only the fills still missing.
 
 ## DELEGATED reconnect resume
 

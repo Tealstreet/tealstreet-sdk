@@ -1,6 +1,6 @@
 import { setConnectionVisibility } from '@tealstreet/http-over-websocket/src/connectionDiagnostics';
 import { ExchangeName } from '../types';
-import { diagnosticConsole, redactDiagnosticData } from '../utils/diagnosticRedaction';
+import { diagnosticConsole } from '../utils/diagnosticRedaction';
 import { setTickIntervalMultipliers } from '../utils/tickIntervalOverride';
 import { syncTimePushTimeMs } from '../utils/syncTimePush';
 import { virtualClock } from '../utils/virtualClock';
@@ -16,7 +16,7 @@ import {
 } from './perfFixture';
 import { StoreWorkerPayload, WorkerConfig } from './StoreWorkerPayload';
 import { TelegramWorker } from './TelgramWorker';
-import { serializeWorkerErrorForSentry } from './workerErrorSerialization';
+import { redactWorkerError, serializeWorkerErrorForSentry } from './workerErrorSerialization';
 import { isWorkerMessage, isWorkerRecord } from './workerMessage';
 
 export const anonymousExchangeWorkers: { [key: string]: ExchangeWorker } = {};
@@ -654,8 +654,8 @@ if (typeof self !== 'undefined' && !self.document) {
         if (error.originalError) extra.originalErrorMessage = error.originalError?.message;
       }
 
-      const postMessage = (input: unknown) => {
-        const msg = redactDiagnosticData(input);
+      const postMessage = (input: Parameters<typeof redactWorkerError>[0]) => {
+        const msg = redactWorkerError(input);
         if (!shared) {
           (self as any).postMessage(msg);
         } else {
@@ -725,8 +725,8 @@ if (typeof self !== 'undefined' && !self.document) {
         if (reason.messagePreview) extra.messagePreview = reason.messagePreview;
       }
 
-      const postMessage = (input: unknown) => {
-        const msg = redactDiagnosticData(input);
+      const postMessage = (input: Parameters<typeof redactWorkerError>[0]) => {
+        const msg = redactWorkerError(input);
         if (!shared) {
           (self as any).postMessage(msg);
         } else {

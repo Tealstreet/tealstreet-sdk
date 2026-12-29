@@ -2682,6 +2682,7 @@ fn earlier_grvt_order_validation_does_not_become_an_approval_error() {
     let (mut e, _, _) = boot_with_builders(CATALOG, Some(r#"{"r":[]}"#));
     let mut order = opts();
     order.kind = OrderType::StopLoss;
+    order.price = Some(90.);
     order.trigger_price = Some(90.);
     let actions = command(
         &mut e,
@@ -3676,6 +3677,7 @@ fn hosted_ordinary_and_protective_packets_are_byte_identical_to_legacy_local_cus
             if protective {
                 order.kind = OrderType::StopLoss;
                 order.client_order_id = None;
+                order.price = Some(90.);
                 order.trigger_price = Some(90.);
                 order.reduce_only = Some(true);
             }

@@ -1,0 +1,21 @@
+[package]
+name = "safe-cex-algo-grid"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "The dynamic grid strategy: pure planning, and the runtime that trades a plan through an account port"
+
+[dependencies]
+safe-cex-algos = { path = "../runtime", default-features = false }
+safe-cex-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1.53.3", features = ["sync"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# Native tests run on the tokio executor.
+safe-cex-algos = { path = "../runtime" }
+tokio = { version = "1.53.3", features = ["rt", "macros", "sync", "time", "test-util"] }
