@@ -65,7 +65,6 @@ pub(crate) fn project<'a>(
         .iter()
         .map(|(position, market)| {
             let inverse = market.is_some_and(|m| m.is_inverse == Some(true));
-            let contracts_only = market.is_none_or(|m| m.contract_size.is_some_and(|c| c != 1.0));
             (
                 PositionRowT0 {
                     symbol: position.symbol.clone(),
@@ -75,11 +74,8 @@ pub(crate) fn project<'a>(
                     },
                     upnl_currency: market
                         .and_then(|m| currency(if inverse { &m.base } else { &m.quote })),
-                    size_currency: (!contracts_only)
-                        .then(|| {
-                            market.and_then(|m| currency(if inverse { &m.quote } else { &m.base }))
-                        })
-                        .flatten(),
+                    // `Position::contracts` is in the coin on every venue, inverse included.
+                    size_currency: market.and_then(|m| currency(&m.base)),
                 },
                 PositionRowT1 {
                     size: known_size(position).then(|| position.contracts.abs()),
@@ -181,7 +177,8 @@ mod tests {
         vec![
             market("BTCUSDT", "BTC", "USDT", json!({})),
             market("BTCUSD", "BTC", "USD", json!({"isInverse": true})),
-            market("ETHUSDT", "ETH", "USDT", json!({"contractSize": 0.01})),
+            market("ETHUSDT", "ETH", "USDT", json!({"contractSize": 0.001})),
+            market("DOGEUSDT", "DOGE", "USDT", json!({"contractSize": 1000})),
         ]
     }
 
@@ -200,23 +197,31 @@ mod tests {
         let rows = [
             leg("ETHUSDT", PositionSide::Long, 5.0, 10.0),
             leg("BTCUSDT", PositionSide::Short, -0.25, -25_000.0),
-            leg("BTCUSD", PositionSide::Long, 100.0, 100.0),
+            leg("BTCUSD", PositionSide::Long, 0.001, 100.0),
+            leg("DOGEUSDT", PositionSide::Long, 40.0, 4.0),
             leg("SOLUSDT", PositionSide::Long, 0.0, 0.0),
         ];
         let projection = run(&rows, true, &markets);
         let t0 = serde_json::to_value(&projection.t0).unwrap();
         assert_eq!(
             t0,
-            json!({"loaded":true,"rowCount":3,"rows":[
+            json!({"loaded":true,"rowCount":4,"rows":[
                 {"symbol":"BTCUSDT","side":"short","upnlCurrency":"USDT","sizeCurrency":"BTC"},
-                {"symbol":"BTCUSD","side":"long","upnlCurrency":"BTC","sizeCurrency":"USD"},
-                {"symbol":"ETHUSDT","side":"long","upnlCurrency":"USDT","sizeCurrency":null}]})
+                {"symbol":"BTCUSD","side":"long","upnlCurrency":"BTC","sizeCurrency":"BTC"},
+                {"symbol":"ETHUSDT","side":"long","upnlCurrency":"USDT","sizeCurrency":"ETH"},
+                {"symbol":"DOGEUSDT","side":"long","upnlCurrency":"USDT","sizeCurrency":"DOGE"}]})
         );
         let t1 = serde_json::to_value(&projection.t1).unwrap();
         assert_eq!(t1["rows"][0]["size"], 0.25, "absolute size");
         assert_eq!(t1["rows"][0]["markPrice"], 101.0);
         assert_eq!(t1["rows"][0]["liquidationPrice"], json!(null), "0 is none");
         assert_eq!(t1["rows"][1]["markPrice"], json!(null));
+        let sizes = [0, 1, 2, 3].map(|row| t1["rows"][row]["size"].as_f64().unwrap());
+        assert_eq!(
+            sizes,
+            [0.25, 0.001, 5.0, 40.0],
+            "the size itself is as held"
+        );
         assert_eq!(
             t1["totals"],
             json!({"upnl": null, "currency": null}),
@@ -289,7 +294,7 @@ mod tests {
         assert_eq!(projection.t0.rows[0].symbol, "C69USDT");
         assert_eq!(
             projection.t0.rows[0].size_currency, None,
-            "no market: contracts"
+            "no market: no coin to name"
         );
     }
 
