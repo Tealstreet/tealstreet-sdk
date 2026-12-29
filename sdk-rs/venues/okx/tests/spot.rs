@@ -519,12 +519,15 @@ fn fire_timers(engine: &mut Engine<Okx>, mut seen: Vec<Action>) -> Vec<Action> {
 
 /// The swap up to the step under test: 0 the cancel, 1 the pair, 2 the put-back.
 fn swap_until(step: usize) -> (Engine<Okx>, Action) {
-    let mut engine = account_with_pairs(false, "", STOP);
-    let sent = send(&mut engine, &[joining("777_sl")]);
+    swap_of(STOP, "777_sl", stop_body(), step)
+}
+fn swap_of(resting: &str, id: &str, original: Value, step: usize) -> (Engine<Okx>, Action) {
+    let mut engine = account_with_pairs(false, "", resting);
+    let sent = send(&mut engine, &[joining(id)]);
     let mut current = only_write(&sent, "/trade/cancel-algos", &cancel_body());
     let steps = [
         (ACCEPTED.to_owned(), pair_body()),
-        (live("pairBesideStopRefused"), stop_body()),
+        (live("pairBesideStopRefused"), original),
     ];
     for (reply, next) in steps.iter().take(step) {
         let sent = answer(&mut engine, &current, 200, reply);
@@ -667,18 +670,17 @@ fn a_step_that_never_left_is_not_called_refused() {
     next_write_unsent(&mut engine);
     let unsent = prepared(&mut engine, 4.0);
     let unsent = fire_timers(&mut engine, unsent);
-    for (after, words) in [
-        (neither, GONE),
-        (refused, GONE),
-        (
-            unsent,
-            "; Your BTCUSDT stop was cancelled, OKX declined the linked pair, and the stop could not be put back. These coins have no protection; please re-place it.",
-        ),
+    const DECLINED: &str = "Order failed. Your available BTC balance is insufficient, and your available margin (in USD) is too low for borrowing.  (code 51008)";
+    const LOST: &str = "; Your BTCUSDT stop was cancelled, OKX declined the linked pair, and the stop could not be put back. These coins have no protection; please re-place it.";
+    // The pair's own reason comes first, then the put-back's when it is another one.
+    for (after, message) in [
+        (neither, format!("route expired{GONE}")),
+        (refused, format!("route expired; {DECLINED}{GONE}")),
+        (unsent, format!("{DECLINED}; route expired{LOST}")),
     ] {
         assert!(writes(&after).is_empty(), "{after:?}");
         let error = failed(after);
-        assert!(error.message.ends_with(words), "{}", error.message);
-        assert!(!error.message.contains("both refused"), "{}", error.message);
+        assert_eq!(error.message, message);
         assert_eq!(
             error.protection,
             Some(safe_cex_engine::error::Protection::Unprotected)
@@ -694,6 +696,54 @@ fn a_step_that_never_left_is_not_called_refused() {
     assert_eq!(
         error.message,
         "Your BTCUSDT stop was cancelled, but the linked pair was not sent. Putting the stop back wasn’t confirmed. Check your open orders before adding protection."
+    );
+}
+
+/// Each text has its own words for a take profit.
+#[test]
+fn a_take_profit_that_is_not_back_is_named() {
+    let declined = || swap_of(TARGET, "777_tp", target_body(), 1);
+    let refuse = |engine: &mut Engine<Okx>, sent: &Action| {
+        deliver(engine, sent, 200, &live("pairBesideStopRefused"));
+    };
+    let never_sent = || {
+        let (mut engine, cancel) = swap_of(TARGET, "777_tp", target_body(), 0);
+        deliver(&mut engine, &cancel, 200, ACCEPTED);
+        next_write_unsent(&mut engine);
+        engine
+    };
+    let unknown = |mut engine: Engine<Okx>| {
+        let sent = prepared(&mut engine, 4.0);
+        let back = only_write(&sent, "/trade/order-algo", &target_body());
+        let after = answer(&mut engine, &back, 502, "bad gateway");
+        failed(fire_timers(&mut engine, after)).message
+    };
+    let lost = |mut engine: Engine<Okx>| {
+        next_write_unsent(&mut engine);
+        failed(prepared(&mut engine, 4.0)).message
+    };
+    let refused = || {
+        let (mut engine, pair) = declined();
+        refuse(&mut engine, &pair);
+        engine
+    };
+    assert_eq!(
+        unknown(refused()),
+        "Your BTCUSDT take profit was cancelled and OKX declined the linked pair. Putting the take profit back wasn’t confirmed. Check your open orders before adding protection."
+    );
+    assert_eq!(
+        unknown(never_sent()),
+        "Your BTCUSDT take profit was cancelled, but the linked pair was not sent. Putting the take profit back wasn’t confirmed. Check your open orders before adding protection."
+    );
+    let text = lost(refused());
+    assert!(
+        text.ends_with("; Your BTCUSDT take profit was cancelled, OKX declined the linked pair, and the take profit could not be put back. These coins have no protection; please re-place it."),
+        "{text}"
+    );
+    let text = lost(never_sent());
+    assert!(
+        text.ends_with("; Your BTCUSDT take profit was cancelled, but the linked pair was not sent and the take profit could not be put back. These coins have no protection; please re-place it."),
+        "{text}"
     );
 }
 
@@ -802,6 +852,79 @@ fn a_renamed_stop_still_belongs_to_its_entry() {
         let after = answer(&mut engine, &first, 200, refused);
         assert!(writes(&after).is_empty(), "listed {listed}: {after:?}");
     }
+}
+
+/// The tie outlives a second failed pair too, though OKX's row for the cancelled stop comes first.
+#[test]
+fn a_stop_put_back_twice_still_belongs_to_its_entry() {
+    const LINK: &str = "4415b2ef965e42BCcDeFgHiJkLmLK02";
+    let taken = r#"{"code":"1","msg":"","data":[{"sCode":"51068","sMsg":"already exists"}]}"#;
+    let (mut engine, [private, business]) = streaming_account();
+    let entry = format!(
+        r#"{{"instId":"BTC-USDT","instType":"SPOT","tdMode":"cash","ordId":"1","clOrdId":"{LINK}B","ordType":"limit","state":"live","side":"buy","px":"38000","sz":"0.001","accFillSz":"0"}}"#
+    );
+    let push = |engine: &mut Engine<Okx>, socket, channel: &str, row: &str| {
+        let frame =
+            format!(r#"{{"arg":{{"channel":"{channel}","instType":"SPOT"}},"data":[{row}]}}"#);
+        ws(engine, socket, &frame);
+        prepared(engine, 4.0);
+    };
+    push(&mut engine, private, "orders", &entry);
+    let stop = |id: &str, client: &str| STOP.replace("777", id).replace("spotStop", client);
+    let tagged = |mut order: Value| {
+        order["tag"] = json!(&LINK[..16]);
+        order
+    };
+    let mut client = format!("{LINK}s");
+    push(&mut engine, business, "orders-algo", &stop("777", &client));
+    for (command, old, new, renamed) in [(1, "777", "888", true), (2, "888", "999", false)] {
+        engine.handle(
+            4.0,
+            Event::Command(Command::PlaceOrders {
+                command,
+                orders: vec![serde_json::from_value(joining(&format!("{old}_sl"))).unwrap()],
+            }),
+        );
+        let sent = prepared(&mut engine, 4.0);
+        let cancel = json!([{"instId":"BTC-USDT","algoId":old}]);
+        let cancel = only_write(&sent, "/trade/cancel-algos", &cancel);
+        let sent = answer(&mut engine, &cancel, 200, &ACCEPTED.replace("777", old));
+        let pair = only_write(&sent, "/trade/order-algo", &tagged(pair_body()));
+        let ended = stop(old, &client).replace(r#""live""#, r#""canceled""#);
+        push(&mut engine, business, "orders-algo", &ended);
+        let sent = answer(&mut engine, &pair, 200, &live("pairBesideStopRefused"));
+        let mut back = only_write(&sent, "/trade/order-algo", &tagged(stop_body()));
+        assert_eq!(body(&back)["algoClOrdId"], client);
+        if renamed {
+            let sent = answer(&mut engine, &back, 200, taken);
+            back = only_write(&sent, "/trade/order-algo", &tagged(stop_body()));
+            client = body(&back)["algoClOrdId"].as_str().unwrap().to_owned();
+        }
+        failed(answer(
+            &mut engine,
+            &back,
+            200,
+            &ACCEPTED.replace("777", new),
+        ));
+        push(&mut engine, business, "orders-algo", &stop(new, &client));
+    }
+    engine.handle(
+        5.0,
+        Event::Command(Command::CancelOrders {
+            command: 3,
+            ids: vec!["1".into(), "999_sl".into()],
+        }),
+    );
+    let sent = prepared(&mut engine, 5.0);
+    let first = only_write(
+        &sent,
+        "/trade/cancel-batch-orders",
+        &json!([{"instId":"BTC-USDT","ordId":"1"}]),
+    );
+    let refused =
+        r#"{"code":"1","msg":"","data":[{"ordId":"1","sCode":"51000","sMsg":"Parameter error"}]}"#;
+    let after = answer(&mut engine, &first, 200, refused);
+    assert!(writes(&after).is_empty(), "{after:?}");
 }
 
 /// 51400 may mean the order just fired and sold the coins.

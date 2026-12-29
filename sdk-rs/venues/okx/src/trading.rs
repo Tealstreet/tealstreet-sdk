@@ -1064,6 +1064,8 @@ struct StopSwap {
     restore: VecDeque<Step>,
     /// OKX still held the old order's ID, so its put-back went out under a fresh one.
     renamed: bool,
+    /// The bracket the old order belongs to, taken before its cancel ends it.
+    link: Option<String>,
     /// Why the replacement isn't there: OKX refused it, or it never left.
     refusal: Option<VenueError>,
 }
@@ -2003,6 +2005,10 @@ impl Okx {
             phase: SwapPhase::Cancel,
             restore,
             renamed: false,
+            link: (self.trading.link(native_id(&resting.id)))
+                .or(resting.client_order_id.as_deref())
+                .filter(|id| id.is_ascii() && reserved_link_id(id))
+                .map(str::to_owned),
             refusal: None,
         });
         result.continue_cancel_errors = false;
@@ -2964,6 +2970,7 @@ impl Okx {
                 phase: SwapPhase::Cancel,
                 restore: VecDeque::from([restore]),
                 renamed: false,
+                link: None,
                 refusal: None,
             });
             result.replacing_stop = Some((o.symbol.clone(), o.side, o.kind));
@@ -4136,9 +4143,10 @@ impl Okx {
                     );
                 }
             };
-            // A leg put back under a fresh ID still belongs to its entry.
-            let carried = (job.swap.as_ref().filter(|swap| swap.renamed))
-                .and_then(|swap| swap.source.old().client_order_id.clone());
+            // A leg put back still belongs to its entry, whatever ID it now has.
+            let carried = (job.swap.as_ref())
+                .filter(|swap| swap.phase == SwapPhase::Restore)
+                .and_then(|swap| swap.link.clone());
             self.account.revision += 1;
             for (ack, identity) in acks.iter().zip(identities) {
                 if !ack.s_code.is_empty() && ack.s_code != "0" {
@@ -4979,6 +4987,14 @@ impl Okx {
             (false, false) => SwapEnd::NotSent,
         };
         let left_behind = job.swap.as_ref().and_then(|a| a.left_behind(swap_end));
+        // Why the pair isn't there comes first, whatever then stopped the put-back.
+        if let Some(swap) = &job.swap
+            && matches!(swap.source, SwapSource::Pair(_))
+            && let Some(first) = &swap.refusal
+            && !error.message.starts_with(&first.message)
+        {
+            error.message = format!("{}; {}", first.message, error.message);
+        }
         if let Some(words) = &left_behind
             && error.protection != Some(safe_cex_engine::error::Protection::Restored)
         {
