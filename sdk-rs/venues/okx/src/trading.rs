@@ -974,19 +974,58 @@ struct TrailingSource {
 }
 impl StopSwap {
     /// `None` until the old order's cancel landed: it may still stand.
+    /// Then it names what is left with nothing proven in the old order's place.
     fn left_behind(&self, end: SwapEnd) -> Option<String> {
         let restoring = match self.phase {
             SwapPhase::Cancel => return None,
             SwapPhase::Replace => false,
-            SwapPhase::Restore => self.refused(),
+            SwapPhase::Restore => true,
         };
-        // With a replacement that never left, a refusal here is the put-back's alone.
-        let end = if self.phase == SwapPhase::Restore && !restoring && end == SwapEnd::Refused {
-            SwapEnd::NotSent
+        let old = self.source.old();
+        let symbol = &old.symbol;
+        let what = if old.kind == OrderType::TakeProfit {
+            "take profit"
         } else {
-            end
+            "stop"
         };
-        Some(self.source.left_behind(restoring, end))
+        let trailing = matches!(self.source, SwapSource::Trailing(_));
+        Some(match (trailing, end) {
+            (true, SwapEnd::Unknown) if restoring && self.refused() => format!(
+                "Your {symbol} replacement {what} was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection."
+            ),
+            (true, SwapEnd::Unknown) => "Your old trailing stop was cancelled, but its replacement wasn’t confirmed, so this position may have no stop. Check your open orders before adding another stop.".into(),
+            (true, _) => "The old OKX trailing stop was canceled and could not be replaced; the position is unprotected".into(),
+            (false, SwapEnd::Unknown) if !restoring => "Your open order was cancelled, but its replacement wasn’t confirmed, so both your take profit and stop loss may be gone. Check your open orders before adding another.".into(),
+            // The web's `linked-pair-*` texts, word for word.
+            (false, SwapEnd::Unknown) if self.refused() => format!(
+                "Your {symbol} {what} was cancelled and OKX declined the linked pair. Putting the {what} back wasn’t confirmed. Check your open orders before adding protection."
+            ),
+            (false, SwapEnd::Unknown) => format!(
+                "Your {symbol} {what} was cancelled, but the linked pair was not sent. Putting the {what} back wasn’t confirmed. Check your open orders before adding protection."
+            ),
+            (false, SwapEnd::Refused) if !restoring => format!(
+                "Your {symbol} {what} was removed: its replacement was refused, please re-place it"
+            ),
+            (false, SwapEnd::Refused) if self.refused() => "Your open order was cancelled, but its replacement and the put-back were both refused, so these coins have no take profit or stop loss".into(),
+            (false, SwapEnd::NotSent) if self.refused() => format!(
+                "Your {symbol} {what} was cancelled, OKX declined the linked pair, and the {what} could not be put back. These coins have no protection; please re-place it."
+            ),
+            (false, _) => format!(
+                "Your {symbol} {what} was cancelled, but the linked pair was not sent and the {what} could not be put back. These coins have no protection; please re-place it."
+            ),
+        })
+    }
+    /// `message` when the put-back couldn't be prepared either. A pair's last sentence says so
+    /// itself, so only the second reason is added, if it is another one.
+    fn unprepared(&self, message: &str, reason: safe_cex_engine::request_context::Error) -> String {
+        let reason = reason.to_string();
+        match self.source {
+            SwapSource::Trailing(_) => {
+                format!("{message}; restoring the original order couldn’t be prepared: {reason}")
+            }
+            SwapSource::Pair(_) if message == reason => reason,
+            SwapSource::Pair(_) => format!("{message}; {reason}"),
+        }
     }
     /// Whether OKX itself refused the replacement.
     fn refused(&self) -> bool {
@@ -1007,41 +1046,11 @@ impl SwapSource {
         }
     }
 
-    /// What is left once the old order's cancel landed and nothing is proven in its place.
-    /// `restoring`: the replacement was refused, and `end` is the put-back's.
-    fn left_behind(&self, restoring: bool, end: SwapEnd) -> String {
-        let old = match self {
+    /// The order being replaced.
+    fn old(&self) -> &Order {
+        match self {
             Self::Trailing(trailing) => &trailing.original.order,
             Self::Pair(pair) => &pair.resting,
-        };
-        let symbol = &old.symbol;
-        let what = if old.kind == OrderType::TakeProfit {
-            "take profit"
-        } else {
-            "stop"
-        };
-        if restoring && end == SwapEnd::Unknown {
-            return format!(
-                "Your {symbol} replacement {what} was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection."
-            );
-        }
-        if matches!(self, Self::Trailing(_)) {
-            return if end == SwapEnd::Unknown {
-                "Your old trailing stop was cancelled, but its replacement wasn’t confirmed, so this position may have no stop. Check your open orders before adding another stop.".into()
-            } else {
-                "The old OKX trailing stop was canceled and could not be replaced; the position is unprotected".into()
-            };
-        }
-        match (restoring, end) {
-            (_, SwapEnd::Unknown) => "Your open order was cancelled, but its replacement wasn’t confirmed, so both your take profit and stop loss may be gone. Check your open orders before adding another.".into(),
-            (true, SwapEnd::Refused) => "Your open order was cancelled, but its replacement and the put-back were both refused, so these coins have no take profit or stop loss".into(),
-            (true, SwapEnd::NotSent) => format!(
-                "Your {symbol} {what} was removed: its replacement was refused and the put-back could not be sent, please re-place it"
-            ),
-            (false, SwapEnd::Refused) => format!(
-                "Your {symbol} {what} was removed: its replacement was refused, please re-place it"
-            ),
-            (false, SwapEnd::NotSent) => "protection is not in place; re-place it now".into(),
         }
     }
 
@@ -2315,6 +2324,7 @@ impl Okx {
     /// What a linked entry, its sibling lots and their legs share in their client IDs.
     pub(crate) fn bracket_stem(&self, order: &Order) -> Option<String> {
         (self.trading.link(&order.id))
+            .or_else(|| self.trading.link(native_id(&order.id)))
             .or(order.client_order_id.as_deref())
             .filter(|id| id.is_ascii() && reserved_link_id(id))
             .map(leg_stem)
@@ -2987,10 +2997,10 @@ impl Okx {
                     return self.issue(cx, command, slot);
                 }
                 // A put-back is owed because of an earlier failure: both reasons are kept.
-                let first = (self.trading.jobs.get(&command))
-                    .and_then(|job| job.swap.as_ref()?.refusal.as_ref());
+                let swap = (self.trading.jobs.get(&command)).and_then(|job| job.swap.as_ref());
+                let first = swap.and_then(|swap| Some((swap, swap.refusal.as_ref()?)));
                 let error = VenueError::new(match first {
-                    Some(first) => unprepared(&first.message, reason),
+                    Some((swap, first)) => swap.unprepared(&first.message, reason),
                     None => error.message,
                 });
                 return self.end(cx, command, None, error, false);
@@ -3985,6 +3995,9 @@ impl Okx {
                     );
                 }
             };
+            // A leg put back under a fresh ID still belongs to its entry.
+            let carried = (job.swap.as_ref().filter(|swap| swap.renamed))
+                .and_then(|swap| swap.source.old().client_order_id.clone());
             self.account.revision += 1;
             for (ack, identity) in acks.iter().zip(identities) {
                 if !ack.s_code.is_empty() && ack.s_code != "0" {
@@ -4005,11 +4018,13 @@ impl Okx {
                         .cl_ord_id
                         .clone()
                         .filter(|id| entry_link(Some(id)).is_some() || unlinked_lot(id));
-                    let family = (identity.cl_ord_id.as_deref())
+                    let family = (carried.as_deref())
+                        .or(identity.cl_ord_id.as_deref())
                         .or(identity.algo_cl_ord_id.as_deref())
                         .filter(|id| id.is_ascii() && reserved_link_id(id))
                         .map(leg_stem);
-                    TradingState::remember_link(&mut self.trading.links, id, link.as_deref());
+                    let known = link.as_deref().or(carried.as_deref());
+                    TradingState::remember_link(&mut self.trading.links, id, known);
                     self.trading.acknowledged.insert(
                         id.into(),
                         Acknowledged {
@@ -4573,7 +4588,7 @@ impl Okx {
         if !uncertain && error.outcome == Some(Outcome::NotSent) {
             match self.put_back(cx, &request, &error) {
                 Some(Ok(())) => return,
-                Some(Err(reason)) => error.message = unprepared(&error.message, reason),
+                Some(Err(message)) => error.message = message,
                 None => {}
             }
         }
@@ -4653,18 +4668,25 @@ impl Okx {
         cx.continue_serial_plan(plan, &request.slot, &request.context, call)
     }
 
-    /// Sends the put-back after `request`. `None` when there is none to send.
+    /// Sends the put-back after `request`, or returns the message when it can't be prepared.
+    /// `None` when there is none to send.
     fn put_back(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: &Request,
         error: &VenueError,
-    ) -> Option<Result<(), safe_cex_engine::request_context::Error>> {
+    ) -> Option<Result<(), String>> {
         let plan = self.start_put_back(request.command, error)?;
-        Some(
-            self.next_slot(cx, &plan, request, SERIAL)
-                .map(|slot| self.issue(cx, request.command, slot)),
-        )
+        Some(match self.next_slot(cx, &plan, request, SERIAL) {
+            Ok(slot) => {
+                self.issue(cx, request.command, slot);
+                Ok(())
+            }
+            Err(reason) => {
+                let swap = (self.trading.jobs.get(&request.command)?.swap.as_ref())?;
+                Err(swap.unprepared(&error.message, reason))
+            }
+        })
     }
 
     /// Fails the job under its owner. After a step took effect a later
@@ -4698,9 +4720,9 @@ impl Okx {
         {
             match self.put_back(cx, request, &error) {
                 Some(Ok(())) => return,
-                Some(Err(reason)) => {
+                Some(Err(message)) => {
                     sent = false;
-                    error.message = unprepared(&error.message, reason);
+                    error.message = message;
                 }
                 None => {}
             }
@@ -5291,9 +5313,6 @@ fn reporting_identity(step: &Step, index: Option<usize>) -> Option<String> {
         .or(row.algo_cl_ord_id)
         .or(row.ord_id)
         .or(row.algo_id)
-}
-fn unprepared(message: &str, reason: safe_cex_engine::request_context::Error) -> String {
-    format!("{message}; restoring the original order couldn’t be prepared: {reason}")
 }
 fn next_call(job: &Job) -> SerialCall {
     if job.lookup.is_some()
