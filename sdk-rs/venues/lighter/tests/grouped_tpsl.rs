@@ -108,7 +108,8 @@ fn stream(e: &mut Engine<Lighter>, s: SocketId, now: f64, rows: &[(&str, Option<
     let rows: Vec<Value> = rows
         .iter()
         .map(|(id, client, status)| {
-            let mut row = json!({"order_index":id,"market_id":1,"status":status,"initial_base_amount":"0.2","price":"90"});
+            let filled = if *status == "filled" { "0.2" } else { "0" };
+            let mut row = json!({"order_index":id,"market_id":1,"status":status,"initial_base_amount":"0.2","filled_base_amount":filled,"price":"90"});
             if let Some(client) = client {
                 row["client_order_index"] = json!(client);
             }
@@ -224,6 +225,23 @@ fn every_leg_proven_by_the_stream_completes_with_all_ids_parent_first() {
         "{done:?}"
     );
     assert_eq!(count(&out, "sendTx"), 0);
+}
+
+/// The owner of the private stream (the worker, or the server signing for the user) proves a
+/// group from it alone; only a frame-fed engine reads the legs by client index (TEAL-1278).
+#[test]
+fn an_engine_with_a_stream_never_reads_a_groups_legs() {
+    let (mut e, _, mut t) = ready_grouped();
+    let send = submit(&mut e, &mut t, vec![grouped()]);
+    let mut out = ack(&mut e, &mut t, &send);
+    out.extend(advance(&mut e, &mut t, NOW + BOUND));
+    assert_eq!(count(&out, "client_order_indexes="), 0, "{out:?}");
+    assert_eq!(count(&out, "/api/v1/tx?"), 0, "{out:?}");
+    assert!(
+        matches!(&terminals(&out, 7)[..], [Notice::CommandFailed { error, .. }]
+            if error.outcome == Some(Outcome::Unknown)),
+        "{out:?}"
+    );
 }
 
 #[test]
@@ -767,6 +785,23 @@ fn a_complete_snapshot_with_client_indexes_proves_the_group() {
     );
 }
 
+#[test]
+fn a_snapshot_row_still_in_progress_proves_no_leg() {
+    let (mut e, _, mut t) = ready_grouped();
+    let send = submit(&mut e, &mut t, vec![grouped()]);
+    let legs = ids(&send);
+    let out = ack(&mut e, &mut t, &send);
+    let read = find(&out, "accountActiveOrders").expect("the ACK refreshes active orders");
+    let rows: Vec<(String, &str)> = (0..3).map(|i| (native(i), legs[i].as_str())).collect();
+    let body = snapshot(&rows).replacen(r#""status":"open""#, r#""status":"in-progress""#, 1);
+    assert!(body.contains("in-progress"));
+    reply_at(&mut e, NOW + 1.0, &read, 200, &body);
+    let actions = advance(&mut e, &mut t, NOW + 2.0);
+    assert!(terminals(&actions, 7).is_empty(), "{actions:?}");
+    let accepted = legs[1..].iter().map(|leg| ("order.accepted", leg.clone()));
+    assert_eq!(order_decisions(&actions), accepted.collect::<Vec<_>>());
+}
+
 /// TEALSTREET-NEXT-FC5 review: a separate placement that exhausts its 21104 retry
 /// after an acknowledged, unproven group must not tell the user to try again, nor
 /// carry the expected-refusal cause: the group's legs may have landed.
@@ -799,4 +834,105 @@ fn a_final_nonce_refusal_after_an_acknowledged_group_never_says_try_again() {
     assert_eq!(sends, 2, "one fresh-nonce retry of the separate placement");
     assert_eq!(error.cause_code, None, "{error:?}");
     assert!(!error.message.contains("Try again"), "{error:?}");
+}
+
+fn order_decisions(actions: &[Action]) -> Vec<(&'static str, String)> {
+    use safe_cex_engine::log::{Value as Field, code};
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(Notice::Event(event))
+                if matches!(event.code, code::ORDER_ACCEPTED | code::ORDER_REJECTED) =>
+            {
+                event.fields.iter().find_map(|(name, value)| match value {
+                    Field::Str(id) if *name == "orderId" => Some((event.code, id.to_string())),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A refused group once finished as placed: a cancelled leg's row counted as proof it was live.
+#[test]
+fn each_grouped_leg_is_decided_under_the_id_its_placement_returned() {
+    let ioc = || PlaceOrderOpts {
+        time_in_force: Some(safe_cex_engine::model::TimeInForce::ImmediateOrCancel),
+        ..grouped()
+    };
+    for (entry, statuses, expected) in [
+        (grouped(), ["open", "open", "open"], ["order.accepted"; 3]),
+        // An IOC entry that ends unfilled never rested, unlike a resting one that expires.
+        (
+            ioc(),
+            ["canceled-expired", "canceled-child", "canceled-child"],
+            ["order.rejected"; 3],
+        ),
+        (
+            ioc(),
+            ["canceled", "canceled-child", "canceled-child"],
+            ["order.rejected"; 3],
+        ),
+        (
+            ioc(),
+            ["filled", "pending", "pending"],
+            ["order.accepted"; 3],
+        ),
+        (
+            grouped(),
+            ["canceled-expired", "canceled-child", "canceled-child"],
+            ["order.accepted", "order.rejected", "order.rejected"],
+        ),
+        (
+            grouped(),
+            ["canceled-post-only", "canceled-child", "canceled-child"],
+            ["order.rejected"; 3],
+        ),
+        (
+            grouped(),
+            ["open", "open", "canceled-reduce-only"],
+            ["order.accepted", "order.accepted", "order.rejected"],
+        ),
+    ] {
+        let (mut e, s, mut t) = ready_grouped();
+        let send = submit(&mut e, &mut t, vec![entry]);
+        let legs = ids(&send);
+        ack(&mut e, &mut t, &send);
+        // Not decided yet: neither an event nor proof.
+        stream(
+            &mut e,
+            s,
+            NOW + 50.0,
+            &[(&native(0), Some(&legs[0]), "in-progress")],
+        );
+        let undecided = drain(&mut e, &mut t);
+        assert_eq!(order_decisions(&undecided), []);
+        assert!(terminals(&undecided, 7).is_empty());
+        for (i, leg) in legs.iter().enumerate() {
+            stream(
+                &mut e,
+                s,
+                NOW + 100.0 + i as f64,
+                &[(&native(i), Some(leg), statuses[i])],
+            );
+        }
+        let actions = drain(&mut e, &mut t);
+        let named: Vec<_> = expected.into_iter().zip(legs.iter().cloned()).collect();
+        assert_eq!(order_decisions(&actions), named, "{statuses:?}");
+        // The user hears of an entry once, never of legs that only ended with it.
+        let told = actions.iter().filter(|action| {
+            matches!(action, Action::Notice(Notice::Event(event))
+                if event.code == "order.rejected" && event.level == safe_cex_engine::Level::Error)
+        });
+        let refused = expected
+            .iter()
+            .zip(statuses)
+            .filter(|(code, status)| **code == "order.rejected" && *status != "canceled-child");
+        assert_eq!(told.count(), refused.count(), "{statuses:?}");
+        assert!(matches!(
+            terminals(&actions, 7)[..],
+            [Notice::CommandDone { .. }]
+        ));
+    }
 }

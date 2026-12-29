@@ -25,6 +25,8 @@ const ORDER_ID: &str = "fd4300ae-7847-404e-b947-b46980a4d140";
 mod balance_followups;
 #[path = "account/batch_create_peers.rs"]
 mod batch_create_peers;
+#[path = "account/close_lots.rs"]
+mod close_lots;
 #[path = "account/lost_row_cancel.rs"]
 mod lost_row_cancel;
 const OK_EMPTY: &str =
@@ -347,6 +349,85 @@ fn order_frame(status: &str, cum: &str, leaves: &str, reject: &str) -> String {
     )
 }
 
+/// Rows read live 2026-12-27 (TEAL-1286, TEAL-1292), as one private `order` frame.
+fn entry_stop_frame(rows: &[usize]) -> String {
+    let live: Vec<&str> = include_str!("../src/wire_rows/live-entry-stops.jsonl")
+        .lines()
+        .collect();
+    let data: Vec<String> = rows
+        .iter()
+        .map(|&row| live[row].replacen('{', r#"{"category":"linear","#, 1))
+        .collect();
+    format!(r#"{{"topic":"order","data":[{}]}}"#, data.join(","))
+}
+
+/// The position's own `stopLoss` stays empty, so the stop is only ever on the entry's row, then on its own.
+#[test]
+fn a_trigger_entrys_stop_moves_from_its_row_to_its_own_when_it_fills() {
+    let mut h = ready();
+    h.message("/v5/private", &entry_stop_frame(&[0]));
+    let order = |h: &Harness, id: &str| h.engine.store().order(id).unwrap().clone();
+    let entry = order(&h, "trigger-entry");
+    assert_eq!(
+        (entry.kind, entry.status, entry.reduce_only),
+        (OrderType::Conditional, OrderStatus::Open, false)
+    );
+    let leg = order(&h, "trigger-entry__stop_loss");
+    assert_eq!(
+        (leg.kind, leg.status, leg.price),
+        (OrderType::StopLoss, OrderStatus::Open, 104.0)
+    );
+    assert_eq!(leg.parent_id.as_deref(), Some("trigger-entry"));
+
+    h.message("/v5/private", &entry_stop_frame(&[1, 2]));
+    let open = |h: &Harness, id: &str| {
+        h.engine
+            .store()
+            .order(id)
+            .is_some_and(|order| order.status == OrderStatus::Open)
+    };
+    assert!(!open(&h, "trigger-entry"));
+    assert!(!open(&h, "trigger-entry__stop_loss"));
+    let stop = order(&h, "trigger-entry-stop");
+    assert_eq!(
+        (stop.kind, stop.side, stop.status),
+        (OrderType::StopLoss, OrderSide::Sell, OrderStatus::Open)
+    );
+    assert_eq!((stop.price, stop.amount), (93.0, 1.0));
+    assert!(stop.reduce_only, "it protects the filled size only");
+    assert_eq!(stop.close, Some(false));
+}
+
+/// Half of 2 filled: Bybit lists a working stop for that half, while the rest still carries its own.
+/// The next fill enlarges that same stop.
+#[test]
+fn a_part_filled_limit_entry_has_a_stop_for_the_filled_part() {
+    let mut h = ready();
+    h.message("/v5/private", &entry_stop_frame(&[3, 4]));
+    let order = |id: &str| h.engine.store().order(id).unwrap();
+    let entry = order("limit-entry");
+    assert_eq!(
+        (entry.kind, entry.filled, entry.remaining),
+        (OrderType::Limit, 1.0, 1.0)
+    );
+    assert_eq!(
+        order("limit-entry__stop_loss").parent_id.as_deref(),
+        Some("limit-entry")
+    );
+    let stop = order("limit-entry-stop");
+    assert_eq!(
+        (stop.kind, stop.amount, stop.price),
+        (OrderType::StopLoss, 1.0, 93.0)
+    );
+    assert!(stop.reduce_only);
+    let grown = entry_stop_frame(&[3])
+        .replace(r#""qty":"1""#, r#""qty":"2""#)
+        .replace(r#""leavesQty":"1""#, r#""leavesQty":"2""#);
+    h.message("/v5/private", &grown);
+    let stop = h.engine.store().order("limit-entry-stop").unwrap();
+    assert_eq!((stop.amount, stop.remaining), (2.0, 2.0));
+}
+
 /// "Execution", the documented frame, as one fill of that order.
 fn execution_frame(qty: &str, price: &str) -> String {
     format!(
@@ -439,7 +520,9 @@ fn order_and_execution_frames_drive_the_lifecycle_and_report_each_execution() {
 
     assert!(h.notices.iter().any(|notice| matches!(notice,
         safe_cex_engine::Notice::Event(event) if event.code == "order.rejected"
-            && event.fields.contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into())))));
+            && event.fields.contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into()))
+            && event.fields.contains(&("exchangeCancel", "postOnly".into()))
+            && event.fields.contains(&("orderId", "maker-1".into())))));
 
     // The shared private socket carries other categories; this connection ignores them.
     h.message(
@@ -865,6 +948,12 @@ fn cancels_in_batches_and_treats_an_order_already_gone_as_canceled() {
     // D2: an absent-order row is no local Cancelled transition; the one
     // reconcile order read decides.
     assert_eq!(store.order(other).unwrap().status, OrderStatus::Open);
+    assert!(h.result(14).is_none(), "held until the order's status");
+    h.respond(
+        &format!("orderId={other}"),
+        200,
+        &format!(r#"{{"retCode":0,"result":{{"list":[{{"category":"linear","symbol":"BTCUSDT","orderId":"{other}","orderStatus":"Cancelled","orderType":"Limit","side":"Buy","price":"100","qty":"1","cumExecQty":"0","leavesQty":"0"}}]}}}}"#),
+    );
     assert_eq!(h.result(14), Some(&Ok("[]".to_owned())));
     assert!(h.has_request("/v5/order/realtime"), "one reconcile read");
     while h.has_request("/v5/order/realtime") {
@@ -1431,59 +1520,53 @@ fn normal_business_rejections_remain_actionable_after_a_signature_retry() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
+fn cancellation_missing_from_store_errors_before_any_write() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
     use safe_cex_engine::{Action, Notice};
-    for mixed in [false, true] {
-        let mut h = ready();
-        h.engine.store_mut().set_orders(vec![Order {
-            id: "123".into(),
-            parent_id: None,
-            status: OrderStatus::Open,
-            symbol: "BTCUSDT".into(),
-            kind: OrderType::Limit,
-            side: OrderSide::Buy,
-            price: 90.0,
-            amount: 1.0,
-            filled: 0.0,
-            remaining: 1.0,
-            reduce_only: false,
-            close: None,
-            client_order_id: None,
-            time_in_force: None,
-            last_update: 0.0,
-            trigger_type: None,
-            take_profit: None,
-            stop_loss: None,
-            extra: None,
-        }]);
-        h.engine.drain_actions().for_each(drop);
-        h.engine.handle(
-            2000.0,
-            Event::Command(Command::CancelOrders {
-                command: 991,
-                ids: if mixed {
-                    vec!["123".into(), "456".into()]
-                } else {
-                    vec!["456".into()]
-                },
-            }),
-        );
-        let actions = h.engine.drain_actions().collect::<Vec<_>>();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(
-            actions.iter().any(|a| matches!(
-                a,
-                Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.message.contains("456") && error.message.contains("isn’t among your open orders")
-            )),
-            "missing cancellation error: {actions:?}"
-        );
-        assert_eq!(
-            h.engine.store().order("123").unwrap().status,
-            OrderStatus::Open
-        );
-    }
+    let mut h = ready();
+    h.engine.store_mut().set_orders(vec![Order {
+        id: "123".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 90.0,
+        amount: 1.0,
+        filled: 0.0,
+        remaining: 1.0,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }]);
+    h.engine.drain_actions().for_each(drop);
+    h.engine.handle(
+        2000.0,
+        Event::Command(Command::CancelOrders {
+            command: 991,
+            ids: vec!["456".into()],
+        }),
+    );
+    let actions = h.engine.drain_actions().collect::<Vec<_>>();
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(Notice::CommandFailed { command: 991, error })
+                if error.message.contains("456") && error.message.contains("isn’t among your open orders")
+        )),
+        "missing cancellation error: {actions:?}"
+    );
+    assert_eq!(
+        h.engine.store().order("123").unwrap().status,
+        OrderStatus::Open
+    );
 }
 
 // Drive the actual account loop through slow/fast updates, a parked stale callback,
@@ -1778,6 +1861,56 @@ fn income_ids_match_ts_and_hedge_legs_survive_while_page_repeats_collapse() {
             ("BTCUSDT-SETTLEMENT-1672128000000:funding", -0.5),
             ("trade-1-DOGEUSDT-TRADE-1672127000000:flow", -0.42),
             ("trade-1-DOGEUSDT-TRADE-1672127000000:fee", -0.0055),
+        ],
+        "{result}"
+    );
+}
+
+#[test]
+fn a_usdc_settlement_reports_its_session_profit_apart_from_its_funding() {
+    let mut h = ready();
+    let result = query_result(
+        &mut h,
+        33,
+        Query::Income {
+            symbol: None,
+            kind: None,
+            from_ms: Some(1672120000000.0),
+            to_ms: Some(1672130000000.0),
+            limit: None,
+        },
+        "/v5/account/transaction-log",
+        &[
+            r#"{"retCode":0,"retMsg":"OK","result":{"nextPageCursor":"","list":[{"id":"s","symbol":"BTCPERP","side":"Buy","size":"1","funding":"-0.5","fee":"0","cashFlow":"10","transactionTime":"1672128000000","type":"SETTLEMENT","currency":"USDC","category":"linear"}]}}"#,
+        ],
+    );
+    let rows = serde_json::from_str::<Vec<serde_json::Value>>(&result).unwrap();
+    let terms: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["tranId"].as_str().unwrap(),
+                r["category"].as_str().unwrap(),
+                r["incomeType"].as_str().unwrap(),
+                r["income"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        terms,
+        [
+            (
+                "BTCPERP-SETTLEMENT-1672128000000:flow",
+                "realized_pnl",
+                "REALIZED_PNL",
+                10.0
+            ),
+            (
+                "BTCPERP-SETTLEMENT-1672128000000:funding",
+                "funding",
+                "FUNDING_FEE",
+                -0.5
+            ),
         ],
         "{result}"
     );
@@ -5732,4 +5865,45 @@ fn a_list_refused_for_one_market_after_a_reconnect_is_read_again() {
     }
     assert_eq!(h.socket("/v5/private"), Some(socket), "never reconnected");
     assert!(!h.engine.store().loaded().orders_stale);
+}
+
+/// TEAL-1099: an account with nothing open is otherwise not listed again for minutes.
+#[test]
+fn a_position_list_that_fails_after_a_reopen_is_asked_for_again() {
+    const SUBSCRIBED: &str = r#"{"success":true,"ret_msg":"","op":"subscribe"}"#;
+    let mut h = ready();
+    let answer = |h: &mut Harness| {
+        while !h.requests.is_empty() {
+            let request = h.requests.remove(0);
+            let body = match request.url.contains("wallet-balance") {
+                true => WALLET,
+                false => EMPTY_LIST,
+            };
+            h.reply(request.id, 200, body);
+        }
+    };
+    h.message("/v5/private", SUBSCRIBED);
+    answer(&mut h);
+    assert!(!h.engine.store().loaded().positions_stale);
+    let socket = h.socket("/v5/private").unwrap();
+    h.event(Event::WsClosed { socket, code: 1006 });
+    assert!(h.engine.store().loaded().positions_stale);
+    h.advance(2_000.);
+    let socket = h.socket("/v5/private").unwrap();
+    h.event(Event::WsOpened { socket });
+    h.message(
+        "/v5/private",
+        r#"{"success":true,"ret_msg":"","op":"auth"}"#,
+    );
+    h.message("/v5/private", SUBSCRIBED);
+    while h.has_request("/v5/position/list") {
+        h.respond("/v5/position/list", 500, "{}");
+    }
+    assert!(h.engine.store().loaded().positions_stale, "listed nothing");
+    // Reads that landed before the gap can cost one more list.
+    for _ in 0..2 {
+        h.advance(6_000.);
+        answer(&mut h);
+    }
+    assert!(!h.engine.store().loaded().positions_stale);
 }

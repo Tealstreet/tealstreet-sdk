@@ -1,7 +1,5 @@
-import { deserializeCommandError, serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
-import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
 import { prepareCliOrders } from '../../order/prepareCliOrder';
 import { BUY_SELL_MODIFIERS, buySellSymbolSlots } from '../../order/orderTokens';
 import { OrderSide, OrderTimeInForce, OrderType, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
@@ -51,7 +49,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     const unknownSymbol = this.findUnknownSymbolToken(ctx);
     if (unknownSymbol) {
       return this.error(
-        `${this.unknownOrderArgument(unknownSymbol)} Unknown symbol "${unknownSymbol}". Use a valid market symbol, or omit it to trade the focused symbol (${ctx.symbol}).`,
+        this.unknownSymbolArgument(ctx, unknownSymbol),
       );
     }
 
@@ -118,7 +116,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     if (!ticker?.last) {
       throw new Error(`Current price not available for ${symbol}`);
     }
-    return parseFloat(this.processPrice(arg, ticker.last));
+    return Number(this.processPrice(arg, ticker.last));
   }
 
   /** Reject unknown explicit symbols before constructing fan-out orders.
@@ -319,7 +317,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
           sym,
           args[sizeArgIndex],
           reduceOnly,
-          parseFloat(this.processPrice(price, currentPrice)),
+          Number(this.processPrice(price, currentPrice)),
           stopLoss,
           postOnly,
         ),
@@ -358,59 +356,9 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
   }
 
   private async submitOrders(ctx: CommandContext, orders: PlaceOrderOpts[]): Promise<string[]> {
-    const exchange = ctx.exchange;
-    if (!exchange) throw new Error('Not connected to exchange');
-    if (typeof exchange.placeOrder !== 'function') throw new Error('Exchange does not support placing orders');
-    const prepared = prepareCliOrders(exchange, orders, this.cutNotice(ctx));
-    // read after preparing: enforced risk mode wraps the method to settle what its gate admitted
-    const placeOrder = exchange.placeOrder;
-    const notionals = new Map<PlaceOrderOpts, number>();
-    let pendingNotional = 0;
-    try {
-      for (const order of prepared) {
-        if (order.reduceOnly) continue;
-        const blocked = this.healthGate(ctx);
-        if (blocked) throw new Error(blocked);
-        this.enforceFatfinger(ctx, order.symbol, order.amount);
-        const notional = this.checkBudget(ctx, exchange, order.symbol, order.amount, order.price, pendingNotional);
-        notionals.set(order, notional);
-        pendingNotional += notional;
-      }
-    } catch (error) {
-      // nothing was sent: the enforced-risk reservations these orders took hold nothing
-      releaseUnsentCliOrders(prepared);
-      throw error;
-    }
-
-    const ids: string[] = [];
-    let accepted = 0;
-    for (const order of prepared) {
-      try {
-        if (!order.reduceOnly) {
-          const blocked = this.healthGate(ctx);
-          if (blocked) throw new Error(blocked);
-        }
-        ids.push(...((await placeOrder.call(exchange, order)) ?? []));
-      } catch (error) {
-        // the orders after this one are never sent; a dispatched order is settled by its own answer
-        releaseUnsentCliOrders(prepared);
-        if (accepted === 0) throw error;
-        const details = serializeCommandError(error);
-        // Keep native Unknown/client-ID attribution and any inner partial batch.
-        // Earlier accepted legs also forbid retrying this whole command.
-        throw deserializeCommandError({
-          ...details,
-          partialOrderIds: [...ids, ...(details.partialOrderIds ?? [])],
-          partialOrderCount:
-            Math.max(accepted, ids.length) +
-            Math.max(details.partialOrderCount ?? 0, details.partialOrderIds?.length ?? 0),
-        });
-      }
-      accepted++;
-      const notional = notionals.get(order) ?? 0;
-      if (notional > 0) ctx.preprocessStore?.addBudgetSpent(notional);
-    }
-    return ids;
+    if (!ctx.exchange) throw new Error('Not connected to exchange');
+    if (typeof ctx.exchange.placeOrder !== 'function') throw new Error('Exchange does not support placing orders');
+    return this.submitPreparedOrders(ctx, prepareCliOrders(ctx.exchange, orders, this.cutNotice(ctx)));
   }
 
   /** Buy/sell are entry commands per Phase 0 decision 1, so a bare `%`

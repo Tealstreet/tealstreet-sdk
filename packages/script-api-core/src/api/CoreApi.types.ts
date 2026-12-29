@@ -418,7 +418,13 @@ export interface CoreStorage {
 export interface CoreExchange {
   placeOrder(opts: PlaceOrderOptions): Promise<PlaceOrderResult>;
   placeOrders(opts: readonly PlaceOrderOptions[]): Promise<PlaceOrdersResult>;
+  /** On AsterDEX, Binance, BingX, Bitget, Bitunix, BloFin, Bybit, Hyperliquid, Kraken futures, OKX, Paradex and
+   *  Phemex, an order the exchange says is already gone resolves only once it is proven cancelled: one that filled
+   *  just before the cancel rejects (`causeCode: 'ORDER_GONE'`), and one whose end the venue cannot confirm
+   *  rejects with an unknown outcome (TEAL-1262). Other venues may still resolve for an order that had filled.
+   *  Part of a cancelled order may have filled first, so read its fills before placing it again. */
   cancelOrder(orderId: string, opts?: { account?: string; symbol?: string }): Promise<void>;
+  /** As `cancelOrder`: any order that filled first, or whose end is unconfirmed, rejects the whole call. */
   cancelOrders(filter: CancelFilter, opts?: { account?: string }): Promise<{ canceled: number }>;
   updateOrder(orderId: string, patch: UpdateOrderPatch, opts?: { account?: string }): Promise<void>;
   /** Move the stop loss attached to a resting entry (TEAL-541). It is an `updateOrder` of the attached stop's own
@@ -463,7 +469,7 @@ export interface OrderQueryOpts extends AccountOpts {
 }
 
 export interface CombinedBalanceOpts {
-  /** When omitted, all streaming accounts are aggregated. */
+  /** When omitted, all streaming accounts are aggregated. The demo account is left out beside a real one. */
   readonly accounts?: readonly string[];
 }
 

@@ -284,8 +284,13 @@ test('synchronous completions, validation errors and no-reply events allocate no
     setTimeout() { timerCalls++; throw new Error('unnecessary timer'); }, clearTimeout() {} });
   assert.equal(await host.command({ op: 'getAccount' }), 42);
   await assert.rejects(host.command({ op: 'bad' }), /native validation/);
-  for (const op of ['publicFeedUpdate', 'setTickerSymbols', 'setPollScale', 'subscribeOrderBook', 'unsubscribeOrderBook', 'subscribeCandles', 'unsubscribeCandles', 'repairSubscription']) {
+  for (const op of ['publicFeedUpdate', 'setTickerSymbols', 'setTickerInterest', 'setTickerReceipts', 'setPollScale', 'networkRestored', 'subscribeOrderBook', 'unsubscribeOrderBook', 'subscribeCandles', 'unsubscribeCandles', 'repairSubscription']) {
+    const sent = [];
+    const { command } = engine;
+    engine.command = (json) => { sent.push(JSON.parse(json)); return command(json); };
     await host.command({ op });
+    engine.command = command;
+    assert.deepEqual(sent, [{ op }], `${op} asks for no reply`);
   }
   assert.equal(timerCalls, 0);
   assert.equal(host.commands.size, 0);

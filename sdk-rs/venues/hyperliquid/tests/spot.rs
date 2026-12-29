@@ -392,10 +392,11 @@ fn spot_limit_brackets_preserve_caller_cloid_and_never_reduce_only() {
     assert_eq!(wires[0]["c"], "0x00000000000000000000000000000001");
     assert_ne!(wires[1]["c"], wires[2]["c"]);
     assert_eq!(wires[0]["t"]["limit"]["tif"], "Alo");
-    // A reduce-only spot entry (no legs) is sent, never as reduce-only.
+    // A reduce-only spot sell (no legs) is sent, never as reduce-only.
     let (mut e, _) = ready(true);
     e.drain_plain().for_each(drop);
     let mut o = order("HFUN/USDC");
+    o.side = OrderSide::Sell;
     o.reduce_only = Some(true);
     e.handle(
         3000.0,
@@ -408,6 +409,27 @@ fn spot_limit_brackets_preserve_caller_cloid_and_never_reduce_only() {
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
     assert_eq!(p["action"]["grouping"], "na");
     assert_eq!(p["action"]["orders"][0]["r"], false);
+}
+#[test]
+fn a_reduce_only_or_close_spot_buy_is_refused_unsent() {
+    for close in [false, true] {
+        let (mut e, _) = ready(true);
+        e.drain_plain().for_each(drop);
+        let mut o = order("HFUN/USDC");
+        o.reduce_only = Some(!close);
+        o.close = Some(close);
+        e.handle(
+            3000.0,
+            Event::Command(Command::PlaceOrders {
+                command: 3,
+                orders: vec![o],
+            }),
+        );
+        let actions = e.drain_plain().collect::<Vec<_>>();
+        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 3, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::NotSent) && error.message.contains("on a Spot buy"))));
+    }
 }
 // AGT-117: a spot market entry's legs were dropped and the entry placed. They now group with it
 // like a limit entry's, and the venue refuses the whole group: probed live 2026-11-21 on HYPE/USDC
@@ -2507,4 +2529,44 @@ fn a_spot_amend_obtains_full_precision_depth_without_a_ui_book() {
             .count(),
         1
     );
+}
+
+/// TEAL-566: a sale over a size cap counts only coins read, or streamed whole, since the gap.
+#[test]
+fn currency_balances_are_current_again_once_listed_after_a_reconnect() {
+    const STATE: &str = r#"{"balances":[{"coin":"PURR","token":1,"hold":"10","total":"2000"}]}"#;
+    let (mut e, private) = ready(true);
+    safe_cex_engine::test_support::balances_are_read_again_after_a_reconnect(
+        &mut e,
+        1000.,
+        private,
+        |r| support::kind(r) == "spotClearinghouseState",
+        |_| None,
+        |r| (support::kind(r) == "spotClearinghouseState").then(|| STATE.into()),
+    );
+
+    let (mut e, socket) = ready(true);
+    e.drain_plain().for_each(drop);
+    e.handle(2000., Event::WsClosed { socket, code: 1006 });
+    let (mut timers, mut next) = (vec![], None);
+    while next.is_none() {
+        for action in e.drain_plain().collect::<Vec<_>>() {
+            match action {
+                Action::SetTimer { timer, at_ms } => timers.push((at_ms, timer)),
+                Action::WsConnect { socket, .. } => next = Some(socket),
+                _ => {}
+            }
+        }
+        if next.is_none() {
+            timers.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let (at, timer) = timers.pop().unwrap();
+            e.handle(at, Event::TimerFired { timer });
+        }
+    }
+    let socket = next.unwrap();
+    e.handle(9000., Event::WsOpened { socket });
+    assert!(!e.store().currency_balances_current());
+    let frame = format!(r#"{{"channel":"spotState","data":{{"spotState":{STATE}}}}}"#);
+    support::message(&mut e, socket, 9001., &frame);
+    assert!(e.store().currency_balances_current(), "streamed whole");
 }

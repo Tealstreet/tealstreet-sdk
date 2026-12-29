@@ -555,9 +555,11 @@ impl KucoinSpot {
             .collect::<Vec<_>>();
         cx.store.set_settings(settings);
         cx.store.set_hedged(false);
-        cx.store.set_positions(vec![]);
-        // A private spot account holds no positions: its empty table is complete.
-        cx.store.reconcile_positions(self.credentials.is_some());
+        if self.credentials.is_some() {
+            cx.store.set_no_positions();
+        } else {
+            cx.store.set_positions(vec![]);
+        }
     }
     fn balance(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.balance_loading || self.credentials.is_none() {
@@ -703,6 +705,9 @@ impl KucoinSpot {
             sum.total += r.balance.total * p;
         }
         cx.store.set_currency_balances(currencies);
+        if !partial {
+            cx.store.currency_balances_read();
+        }
         let newly_unpriced = unpriced && !self.wallet_valuation_pending;
         self.wallet_valuation_pending = unpriced;
         if unpriced {

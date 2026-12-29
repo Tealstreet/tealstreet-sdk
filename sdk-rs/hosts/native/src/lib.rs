@@ -7,7 +7,9 @@
 #[cfg(test)]
 use safe_cex_engine::ControlFrame;
 
+mod app_record;
 mod how_pool;
+mod how_sign_in;
 mod managed_http;
 pub mod own_placements;
 pub mod report;
@@ -22,6 +24,7 @@ pub use trusted_identities::TrustedSignerIdentities;
 #[cfg(test)]
 mod websocket_write_tests;
 
+pub use app_record::app_snapshot_frame;
 pub use routing::resolve;
 pub use routing::{
     HttpRoute, HttpRouteMode, ProxyTokenFuture, ProxyTokenProvider, RoutingPlan, SocketChannel,
@@ -31,7 +34,7 @@ pub use routing::{
 pub use server::spawn_venue_account;
 pub use server::{
     AccountHandle, BookLevels, ClientLink, CommandFence, DisposalCause, FrameServer, InputRefused,
-    Outgoing, ServerConfig, spawn_account,
+    OrderView, Outgoing, RESIDENT_ORDER_VIEW_CHANGED, ServerConfig, spawn_account,
 };
 pub use socket_health::{
     SOCKET_STALE_MS, SocketDiagnostics, SocketHealth, SocketStats, SocketSummary,

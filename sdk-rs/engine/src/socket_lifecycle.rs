@@ -184,6 +184,8 @@ pub struct DataSilence {
     pub streams: &'static [&'static str],
 }
 impl DataSilence {
+    /// The limit for feeds whose watched streams send at least every few seconds.
+    pub const AFTER_MS: f64 = 60_000.;
     /// Whether this interest key is a continuous stream.
     pub(crate) fn streams(&self, key: &str) -> bool {
         self.streams.iter().any(|prefix| key.starts_with(prefix))

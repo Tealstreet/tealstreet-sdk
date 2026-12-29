@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use safe_cex_num::{js_number_string, math_min, round_down_to_multiple};
 
-use super::maintainer::same_price;
+use super::maintainer::{CorePricing, Pricing, same_price};
 use super::messages::{self, Param, RuntimeMessage};
 use super::state::{
     AutoStopState, HostPosition, holds_one_whole_stop, is_full_stop, is_loss_stop_for,
@@ -22,7 +22,7 @@ use crate::types::{
     OrderSide, OrderStatus, OrderType, Outcome, OwnsEntryBracket, OwnsStop, PositionSide, Refusal,
 };
 use crate::venues::{AttachedStopHeld, attached_stop_held_by};
-use crate::{auto_stop_book, auto_stop_opening, auto_stop_price, enforce_opening_risk};
+use crate::{auto_stop_book, auto_stop_opening, enforce_opening_risk};
 
 /// TS: AutoStopRefusalReason. The core's `none` reasons, and the host's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,12 +62,23 @@ impl From<AttachedStopHeld> for AutoStopRefusalReason {
     }
 }
 
+/// TS: holdsPositionOn. Whether the book holds a position on that side; one of unknown size is not held.
+fn holds_position_on(book: &Book, side: PositionSide) -> bool {
+    book.positions.iter().any(|position| {
+        position.side == side
+            && native_position_size(position, &book.ctx.market)
+                .is_some_and(|size| size.is_finite() && size > 0.0)
+    })
+}
+
 /// TS: AUTO_STOP_REFUSALS. `blocked_by` names what keeps the stop from sitting nearer (TEAL-736).
+/// Reduce or close is offered only where `holds_position` (TEAL-626).
 pub fn auto_stop_refusal(
     reason: AutoStopRefusalReason,
     symbol: &str,
     side: PositionSide,
     blocked_by: Option<&AutoStopBlock>,
+    holds_position: bool,
 ) -> RuntimeMessage {
     let blocked = |kind: AutoStopBlockKind| {
         blocked_by
@@ -79,10 +90,14 @@ pub fn auto_stop_refusal(
         AutoStopRefusalReason::Flat => messages::auto_flat(),
         AutoStopRefusalReason::Unknown => messages::auto_data(),
         // past the market the general sentence is the reason: the trade itself already uses all of its max loss
-        AutoStopRefusalReason::PastMaxLoss => match blocked(AutoStopBlockKind::Entry) {
-            Some(price) => messages::auto_past_max_loss_past_entry(price),
-            None => messages::auto_past_max_loss(),
-        },
+        AutoStopRefusalReason::PastMaxLoss => {
+            match (blocked(AutoStopBlockKind::Entry), holds_position) {
+                (Some(price), true) => messages::auto_past_max_loss_past_entry(price),
+                (Some(price), false) => messages::auto_past_max_loss_past_entry_no_position(price),
+                (None, true) => messages::auto_past_max_loss(),
+                (None, false) => messages::auto_past_max_loss_no_position(),
+            }
+        }
         AutoStopRefusalReason::NoFit => match (
             blocked(AutoStopBlockKind::Entry),
             blocked(AutoStopBlockKind::Market),
@@ -569,7 +584,7 @@ pub fn decide_enforced_risk_opening(
     let reason = AutoStopRefusalReason::from(held_by);
     OpeningDecision::Refuse {
         reason,
-        message: auto_stop_refusal(reason, &market.symbol, side, None),
+        message: auto_stop_refusal(reason, &market.symbol, side, None, true),
     }
 }
 
@@ -651,7 +666,13 @@ fn decide_opening(
                     {
                         messages::auto_no_fit_distance(percent)
                     }
-                    _ => auto_stop_refusal(reason, symbol, side, none.blocked_by.as_ref()),
+                    _ => auto_stop_refusal(
+                        reason,
+                        symbol,
+                        side,
+                        none.blocked_by.as_ref(),
+                        holds_position_on(as_read, side),
+                    ),
                 };
                 return (OpeningDecision::Refuse { reason, message }, None);
             }
@@ -783,14 +804,31 @@ pub(crate) fn refused_wording(
 /// TS: pastMaxLossAlone. The position alone, without its entries and stops, is past its max loss
 /// (TEAL-600); `noFit` reads the same for a core from before TEAL-608.
 pub fn past_max_loss_alone(book: &Book, side: PositionSide) -> bool {
+    judge_max_loss_alone(&CorePricing, book, side) == Some(true)
+}
+
+/// [`past_max_loss_alone`], or `None` where the book cannot say: its positions, price or costs are
+/// not known. TS answers false there too, so a caller that acts on "within" asks this instead.
+pub fn judge_max_loss_alone(
+    pricing: &dyn Pricing,
+    book: &Book,
+    side: PositionSide,
+) -> Option<bool> {
     let mut alone = book.clone();
     alone.orders = Vec::new();
     alone.extra_entries = Some(Vec::new());
-    matches!(
-        auto_stop_price(&alone, side, &AutoStopOptions::default()),
-        AutoStopOrRefused::None(none)
-            if matches!(none.reason, AutoStopNoneReason::PastMaxLoss | AutoStopNoneReason::NoFit)
-    )
+    match pricing.auto_stop_price(&alone, side, &AutoStopOptions::default()) {
+        AutoStopOrRefused::None(none) => match none.reason {
+            AutoStopNoneReason::PastMaxLoss | AutoStopNoneReason::NoFit => Some(true),
+            AutoStopNoneReason::Liquidation => Some(false),
+            AutoStopNoneReason::Unknown
+            | AutoStopNoneReason::Flat
+            | AutoStopNoneReason::StopLimit
+            | AutoStopNoneReason::NotEnforced => None,
+        },
+        AutoStopOrRefused::Price(_) => Some(false),
+        AutoStopOrRefused::Refused(_) => None,
+    }
 }
 
 #[cfg(test)]

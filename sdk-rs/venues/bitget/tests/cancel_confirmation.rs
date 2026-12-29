@@ -409,13 +409,9 @@ fn a_partial_native_failure_keeps_its_error_and_confirms_unaccounted_tpsl_legs()
     let r = h.take("/cancel-strategy-order");
     h.reply(r.id,200,r#"{"code":"00000","data":{"successList":[],"failureList":[{"errorCode":"45110","errorMsg":"one leg refused"}]}}"#);
     assert_eq!(h.failures.last().unwrap().outcome, Some(Outcome::Unknown));
-    assert!(
-        h.failures
-            .last()
-            .unwrap()
-            .message
-            .contains("one leg refused")
-    );
+    // Bitget's own words stay with the error; the trader reads that the legs may be open.
+    let words = h.failures.last().unwrap().venue_message.as_ref();
+    assert!(words.is_some_and(|words| words.to_string().contains("one leg refused")));
     h.respond("/unfilled-orders", 200, EMPTY);
     h.respond("type=tpsl", 200, EMPTY);
     h.respond("type=trailing_stop", 200, EMPTY);

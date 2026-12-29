@@ -1,6 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 //! Behavioral contracts use the documented native transaction fields.
 mod support;
+use safe_cex_engine::builder_fee::BuilderFee;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{Action, Command, Engine, Event, HttpRequest, Notice, Outcome, TimerId};
 use safe_cex_venue_lighter::Lighter;
@@ -506,7 +507,12 @@ fn a_limit_amend_is_one_native_modify_that_keeps_the_order() {
     // AGT-77: the ACK no longer completes the amend; its executed tx does
     // (refusal and Unknown cases live in tests/amend_proof.rs).
     let tx = http(&mut e, "/api/v1/tx?by=hash&value=transaction-hash");
-    reply(&mut e, &tx, 200, r#"{"code":200,"status":2}"#);
+    reply(
+        &mut e,
+        &tx,
+        200,
+        r#"{"code":200,"status":2,"event_info":"{\"ae\":\"\"}"}"#,
+    );
     let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
     assert!(
         !out.iter()
@@ -2344,6 +2350,114 @@ fn a_builder_fee_exempt_account_skips_the_tier_and_approval_reads_and_signs_with
     }
 }
 
+fn fee_options(robinhood: bool, builder_fee: BuilderFee) -> Options {
+    let mut opts = options();
+    opts.robinhood = robinhood;
+    opts.builder_fee = builder_fee;
+    opts
+}
+
+/// Answers the fee gate of the order just placed with an approval of `cap` for takers.
+fn approve_up_to(e: &mut Engine<Lighter>, robinhood: bool, cap: u32) {
+    let tier = http(e, "accountLimits");
+    reply(e, &tier, 200, r#"{"code":200,"user_tier_name":"plus"}"#);
+    let approval = http(e, "/account?");
+    let account = if robinhood { 47296 } else { 158385 };
+    let row = json!({"account_index":account,"approval_expiry":NOW as u64 + 100_000,
+        "max_perps_taker_fee":cap,"max_perps_maker_fee":0});
+    reply(
+        e,
+        &approval,
+        200,
+        &json!({"code":200,"accounts":[{"approved_integrators":[row]}]}).to_string(),
+    );
+}
+
+fn signed_fees(e: &mut Engine<Lighter>) -> Value {
+    let nonce = http(e, "nextNonce");
+    reply(e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    wire(&http(e, "sendTx"))["L2TxAttributes"].clone()
+}
+
+/// The approval read compares with the trader's own rate, not the standard one.
+#[test]
+fn a_traders_own_rate_is_signed_for_takers_and_needs_only_its_own_approval() {
+    for robinhood in [false, true] {
+        for rate in [25, 100, 500] {
+            let (mut e, _) = ready_with(fee_options(robinhood, BuilderFee::Rate(rate)));
+            place(&mut e, vec![limit()]);
+            approve_up_to(&mut e, robinhood, rate);
+            let account = if robinhood { 47296 } else { 158385 };
+            assert_eq!(signed_fees(&mut e), json!({"1":account,"2":rate,"3":0}));
+
+            let (mut e, _) = ready_with(fee_options(robinhood, BuilderFee::Rate(rate)));
+            place(&mut e, vec![limit()]);
+            approve_up_to(&mut e, robinhood, rate - 1);
+            assert!(failure(&mut e).contains("Approve Builder Fee"));
+        }
+    }
+}
+
+/// A charged spot fill would fail that day's fee ingest.
+#[test]
+fn no_rate_reaches_a_spot_order_because_spot_symbols_are_refused_before_any_request() {
+    let meta = META.replace(
+        r#""order_book_details":["#,
+        r#""order_book_details":[{"market_id":2048,"symbol":"ETH/USDC","status":"active","market_type":"spot","supported_size_decimals":3,"supported_price_decimals":2,"min_base_amount":"0.001","min_quote_amount":"1"},"#,
+    );
+    let (mut e, _) = ready_with_meta(fee_options(false, BuilderFee::Rate(100)), &meta);
+    let spot = json!({"symbol":"ETH/USDC","type":"limit","side":"buy","amount":0.2,"price":90});
+    place(&mut e, vec![order(spot)]);
+    let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::Http(_))),
+        "{actions:?}"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 7, .. })))
+    );
+}
+
+#[test]
+fn a_zero_or_unknown_rate_signs_without_attributes_tier_or_approval() {
+    for robinhood in [false, true] {
+        for fee in [BuilderFee::Unknown, BuilderFee::Rate(0)] {
+            let (mut e, _) = ready_with(fee_options(robinhood, fee));
+            // `begin` finds the nonce read first: no fee gate ran.
+            let sent = begin(&mut e, vec![limit()]);
+            assert!(wire(&sent).get("L2TxAttributes").is_none(), "{fee:?}");
+        }
+    }
+}
+
+#[test]
+fn a_rate_read_late_applies_to_the_next_order_and_not_the_one_being_signed() {
+    let set = |e: &mut Engine<Lighter>, fee| {
+        e.handle(NOW, Event::Command(Command::SetBuilderFee { fee }));
+    };
+    let (mut e, _) = ready_with(fee_options(false, BuilderFee::Unknown));
+    place(&mut e, vec![limit()]);
+    let nonce = http(&mut e, "nextNonce");
+    set(&mut e, BuilderFee::Rate(100));
+    reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let first = http(&mut e, "sendTx");
+    assert!(wire(&first).get("L2TxAttributes").is_none());
+    ack(&mut e, &first);
+
+    // A later failed read keeps the known rate.
+    set(&mut e, BuilderFee::Unknown);
+    place(&mut e, vec![limit()]);
+    approve_up_to(&mut e, false, 100);
+    set(&mut e, BuilderFee::Rate(500));
+    let sent = http(&mut e, "sendTx");
+    assert_eq!(
+        wire(&sent)["L2TxAttributes"],
+        json!({"1":158385,"2":100,"3":0})
+    );
+}
+
 #[test]
 fn a_nonce_retry_of_a_builder_fee_exempt_order_stays_unattributed() {
     // The 21104 retry re-signs from the job's latched decision.
@@ -2690,38 +2804,10 @@ fn a_post_write_census_keeps_the_returned_id_cancelling_its_native_order() {
     );
 }
 
-/// Cancels `id` at `now` expecting a refusal: nothing is signed, and the refusal
-/// is NotSent.
-fn cancel_refused(e: &mut Engine<Lighter>, now: f64, id: &str) -> String {
-    e.handle(
-        now,
-        Event::Command(Command::CancelOrders {
-            command: 8,
-            ids: vec![id.into()],
-        }),
-    );
-    let actions = safe_cex_engine::test_support::prepared_actions(e, now);
-    assert!(
-        !actions
-            .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.contains("sendTx") || r.url.contains("nextNonce"))),
-        "nothing is signed: {actions:?}"
-    );
-    let failed = actions
-        .iter()
-        .find_map(|a| match a {
-            Action::Notice(Notice::CommandFailed { command: 8, error }) => Some(error.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("refused: {actions:?}"));
-    assert_eq!(failed.outcome, Some(Outcome::NotSent), "{failed:?}");
-    failed.message
-}
-
 /// A different native order later arrives under our placement's client index, then a
-/// snapshot drops both. The returned id still maps to the named native order, whose
-/// row is gone, so the cancel is refused unsent exactly as before TEAL-303; neither
-/// lost copy is signed.
+/// snapshot drops both. The returned id still maps to the named native order, which a
+/// list without it does not prove gone, so its cancel is sent (TEAL-1303); the other
+/// order's copy is never signed.
 #[test]
 fn a_stale_placement_id_never_routes_a_different_native_orders_cancel() {
     let (mut e, socket) = ready_unattributed();
@@ -2743,10 +2829,11 @@ fn a_stale_placement_id_never_routes_a_different_native_orders_cancel() {
     e.store_mut().set_orders(vec![]);
     assert!(e.store().lost_order(&client).is_some());
     assert!(e.store().lost_order(NAMED_NATIVE).is_some());
-    let message = cancel_refused(&mut e, NOW, &client);
-    assert!(message.contains("has no row yet"), "{message}");
-    assert!(e.store().lost_order(&client).is_some());
-    assert!(e.store().lost_order(NAMED_NATIVE).is_some());
+    assert_eq!(
+        cancel_signs(&mut e, NOW, &client),
+        NAMED_NATIVE.parse::<u64>().unwrap(),
+        "its own native order, never the other one under the client number"
+    );
 }
 
 /// The bounded client mapping table cycles while our placement's row is a lost copy;
@@ -2901,6 +2988,14 @@ fn every_cancel_of_a_multi_order_cancel_resyncs_its_own_stale_nonce() {
         200,
         r#"{"code":200,"tx_hash":"cancel-43"}"#,
     );
+    let acked = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 400.0);
+    assert!(
+        !acked
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { .. }))),
+        "an acknowledgement alone proves no cancel: {acked:?}"
+    );
+    answer_cancels(&mut e, NOW + 400.0, acked, &[42, 43]);
     assert!(
         safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 400.0)
             .into_iter()
@@ -2936,6 +3031,8 @@ fn a_final_nonce_refusal_after_an_acknowledged_cancel_never_says_try_again() {
     let send = cancel_send(&mut e, NOW + 250.0, 12);
     assert_eq!(wire(&send)["Index"], 43);
     reply_at(&mut e, NOW + 250.0, &send, 200, refused);
+    let refused = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 250.0);
+    answer_cancels(&mut e, NOW + 250.0, refused, &[42]);
     let error = failed_error(&mut e, NOW + 250.0).expect("command rejection");
     assert_eq!(error.cause_code, None, "{error:?}");
     assert!(!error.message.contains("Try again"), "{error:?}");

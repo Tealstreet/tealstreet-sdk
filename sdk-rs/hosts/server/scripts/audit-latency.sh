@@ -27,7 +27,8 @@ jq -Rrn '
     ["release", "queued", "sent"],
     ["venue", "sent", "responded"],
     ["dispatch", "queued", "responded"],
-    ["reply", "responded", "replied"],
+    ["decide", "responded", "decided"],
+    ["reply", "answered", "replied"],
     ["total", "received", "replied"]
   ] as $spans
   | [inputs | fromjson? | select(type == "object" and .msg == "order audit")]
@@ -35,7 +36,7 @@ jq -Rrn '
   | (["venue", "stage", "n", "p50_ms", "p95_ms", "p99_ms"] | @tsv),
     ($venues[] as $lines
       | $spans[] as [$name, $from, $to]
-      | [$lines[] | select((.stages_us | type) == "object") | .stages_us | span($from; $to)]
+      | [$lines[] | select((.stages_us | type) == "object") | .stages_us | .answered = (.decided // .responded) | span($from; $to)]
       | sort
       | select(length > 0)
       | [$lines[0].venue, $name, length, (pct(0.50) | ms), (pct(0.95) | ms), (pct(0.99) | ms)]

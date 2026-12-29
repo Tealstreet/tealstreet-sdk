@@ -1,8 +1,9 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
-import { prepareCliAmendPrice, prepareCliOrder } from '../../order/prepareCliOrder';
+import { nativeCloseSize, prepareCliAmendPrice, prepareCliOrder } from '../../order/prepareCliOrder';
 import { hasOnlySizedMarketStops, sizedStopNote, wholeStopAmount } from '../../order/wholeStop';
 import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { isSpotBuy } from '@tealstreet/script-api-core/src/order/spotBuy';
 
 /**
  * Stop command - creates stop orders
@@ -20,14 +21,14 @@ export class StopCommand extends TradingBaseCommand {
     'stop at 0.1% ETHUSDT',
     'stop at 18500',
     'stop buy at +100',
-    'stop sell at 1%',
-    'stop $500 at 1%',
-    'stop $500 at 1% ETHUSDT',
+    'stop sell at 18500',
+    'stop $500 at 18500',
+    'stop $500 at 3000 ETHUSDT',
     'stop buy $500 at 1%',
     // Limit stops: trigger keyword separates trigger from limit price.
     'stop at 0.1% trigger 18500',
     'stop buy at +100 trigger 19500',
-    'stop 500$ at 1% trigger 19000',
+    'stop 500$ at 18900 trigger 19000',
     'stop buy 500$ at 1% trigger 1500',
   ];
   readonly requiresConnection = true;
@@ -96,14 +97,14 @@ export class StopCommand extends TradingBaseCommand {
       return invalid;
     }
     if (stray !== undefined) {
-      const refusal = `stop: refusing "${stray}": it would be ignored and the stop would cover the whole position. A stop size needs a $, e.g. \`stop sell $500 at 1%\`; nothing was placed`;
+      const refusal = `stop: refusing "${stray}": it would be ignored and the stop would cover the whole position. A stop size needs a $, e.g. \`stop sell $500 at 18500\`; nothing was placed`;
       this.printError(ctx, refusal);
       return this.error(refusal);
     }
 
     if (symbolIndex > 0 && symbolIndex <= pricePosition) this.refuseAmbiguousOrderToken(args[symbolIndex]);
     const targetSymbol = symbolIndex > 0 ? this.validateSymbols(exchange, [args[symbolIndex]])[0] : ctx.symbol;
-    if (targetSymbol === undefined) return this.error(this.unknownOrderArgument(args[symbolIndex]));
+    if (targetSymbol === undefined) return this.error(this.unknownOrderArgument(ctx, args[symbolIndex]));
     if (pricePosition > 0 && args[pricePosition] !== undefined) {
       const ticker = exchange.store?.tickers?.find((ticker) => ticker.symbol === targetSymbol);
       const currentPrice = ticker?.last;
@@ -141,6 +142,9 @@ export class StopCommand extends TradingBaseCommand {
       const mark = ticker?.mark ?? currentPrice;
 
       const hasExplicitSize = sizePosition !== -1 && sizePosition < args.length;
+      const targetMarket = exchange.store?.markets?.find((market) => market.symbol === targetSymbol);
+      const unsizedSpotBuy = `stop: ${targetSymbol} is a spot market, so there is no position for a stop buy to close. Give it a size, e.g. \`stop buy $500 at 1%\`; nothing was placed`;
+      if (side && isSpotBuy(targetMarket, side) && !hasExplicitSize) return this.error(unsizedSpotBuy);
       const positionSides: { side: PositionSide; contracts?: number }[] = [];
       if (side) {
         const closes = side === OrderSide.Buy ? PositionSide.Short : PositionSide.Long;
@@ -166,12 +170,36 @@ export class StopCommand extends TradingBaseCommand {
         return this.error(`No position found for ${targetSymbol}`);
       }
 
-      const explicitAmount = hasExplicitSize
-        ? this.notionalToSize(exchange, targetSymbol, this.parseUsdAmount(args[sizePosition]), limitPrice)
-        : 0;
+      // Spot has no position for a whole stop to cover, and the balance row includes what other orders hold.
+      const isSpot = exchange.store?.markets?.find((m) => m.symbol === targetSymbol)?.isSpot === true;
+      if (isSpot && !hasExplicitSize && positionSides.some(({ side: held }) => held === PositionSide.Long)) {
+        // The trader's own prices and market: a made-up `1%` is above the market, so it would be a take profit.
+        const trigger = triggerIdx !== -1 ? ` trigger ${args[triggerIdx + 1]}` : '';
+        const elsewhere = targetSymbol === ctx.symbol ? '' : ` ${targetSymbol}`;
+        const example = `stop sell $500 at ${args[pricePosition]}${trigger}${elsewhere}`;
+        return this.error(
+          `stop: ${targetSymbol} is a spot market, so a stop sell needs a size, e.g. \`${example}\`; nothing was placed`,
+        );
+      }
+
+      let sizedAmount = hasExplicitSize
+        ? this.notionalToSize(exchange, targetSymbol, this.parseUsdAmount(args[sizePosition]), limitPrice, false, true)
+        : undefined;
+      // Exchanges run a whole-position stop at market only, so a limit stop is sized to the position (TEAL-1178).
+      if (!hasExplicitSize && triggerPrice !== prepareCliAmendPrice(exchange, targetSymbol, limitPrice)) {
+        const [{ side: held }] = positionSides;
+        const position = (exchange.store?.positions ?? []).find(
+          (candidate) => candidate.symbol === targetSymbol && candidate.side === held && candidate.contracts !== 0,
+        );
+        if (!position) {
+          return this.error(`No open ${held} on ${targetSymbol} to size the limit stop from. Nothing was placed.`);
+        }
+        sizedAmount = nativeCloseSize(exchange, position);
+      }
       // Zero is the Full/Infinity sentinel; an explicit sub-lot size must not
       // silently become a stop for the entire position.
-      if (hasExplicitSize && (!Number.isFinite(explicitAmount) || explicitAmount <= 0)) {
+      if (sizedAmount !== undefined && (!Number.isFinite(sizedAmount) || sizedAmount <= 0)) {
+        if (!hasExplicitSize) return this.error(`Position size is unknown for ${targetSymbol} — stop not placed.`);
         return this.error(
           `Size "${args[sizePosition]}" is below the lot step or invalid for ${targetSymbol} — stop not placed.`,
         );
@@ -180,7 +208,9 @@ export class StopCommand extends TradingBaseCommand {
       const placed: string[] = [];
       for (const { side, contracts = 0 } of positionSides) {
         const isLong = side === PositionSide.Long;
-        const amount = hasExplicitSize ? explicitAmount : wholeStopAmount(exchange, { contracts });
+        const reduceOnly = !isSpotBuy(targetMarket, isLong ? OrderSide.Sell : OrderSide.Buy);
+        if (!reduceOnly && !hasExplicitSize) return this.error(unsizedSpotBuy);
+        const amount = sizedAmount ?? wholeStopAmount(exchange, { contracts });
         // TP vs SL is decided by trigger vs mark — that's when the
         // order fires, regardless of what limit price it routes to.
         const stopOrder = {
@@ -194,13 +224,13 @@ export class StopCommand extends TradingBaseCommand {
               ? OrderType.TakeProfit
               : OrderType.StopLoss,
           // No timeInForce: every venue then uses its own for a stop, and Derive refuses good-till-cancelled.
-          reduceOnly: true,
+          reduceOnly,
           price: limitPrice,
           triggerPrice,
           amount,
         };
         const prepared = prepareCliOrder(exchange, stopOrder, this.cutNotice(ctx));
-        await exchange.placeOrder(prepared);
+        await this.submitPreparedOrders(ctx, [prepared]);
         const kind = triggerIdx !== -1 ? 'limit ' : '';
         const note = hasExplicitSize ? '' : sizedStopNote(prepared.amount);
         const message =
@@ -217,7 +247,7 @@ export class StopCommand extends TradingBaseCommand {
     // Naming the expected form matters more than it looks: the previous message
     // here was the bare string "Not implemented", which a user reasonably read
     // as "this command does not exist yet" and gave up on.
-    const usage = `stop: could not find a trigger price in "${ctx.raw}". Expected e.g. \`stop 18500\`, \`stop at 1%\`, \`stop sell $500 at 1%\`.`;
+    const usage = `stop: could not find a trigger price in "${ctx.raw}". Expected e.g. \`stop 18500\`, \`stop sell $500 at 18500\`.`;
     this.printError(ctx, usage);
     return this.error(usage);
   }

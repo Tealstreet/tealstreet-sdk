@@ -1265,12 +1265,22 @@ fn cancel_ladder_with_absent_legs(e: &mut Engine<Okx>, entries: &[String]) -> Ve
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let out = cancel(e, &ids);
     let mut out = ok_cancel(e, &out, 6.);
-    while let Some(r) = out.iter().find_map(|a| match a {
-        Action::Http(r) if r.method == Method::Get && !r.url.contains("orders-pending") => {
-            Some(r.clone())
+    loop {
+        // An entry whose row hasn't arrived yet is cancelled on its own (TEAL-1306).
+        if out
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.contains("cancel-batch-orders")))
+        {
+            out = ok_cancel(e, &out, 6.);
         }
-        _ => None,
-    }) {
+        let Some(r) = out.iter().find_map(|a| match a {
+            Action::Http(r) if r.method == Method::Get && !r.url.contains("orders-pending") => {
+                Some(r.clone())
+            }
+            _ => None,
+        }) else {
+            break;
+        };
         let body = if r.url.contains("/api/v5/trade/order?") {
             let id = r.url.split("ordId=").nth(1).unwrap();
             let client = &entries[id.parse::<usize>().unwrap() - 1];

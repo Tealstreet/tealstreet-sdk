@@ -1,5 +1,6 @@
 // How the harness drives each venue: the TS exchange class it replays
 // against, and the name the Rust engine is built with.
+import { readFileSync } from 'node:fs';
 import { createHash, createHmac, createPrivateKey, createPublicKey, verify } from 'node:crypto';
 import {
   COINBASE_REPLAY,
@@ -532,16 +533,16 @@ const verifyBackpack = ({ method, url, headers, body, now = Date.now() }) => {
   return verify(null, Buffer.from(payload), backpackPublic, Buffer.from(h['x-signature'] ?? '', 'base64'));
 };
 
-const okx = (name) => ({
+const okx = (name, spot = name.endsWith('spot'), demo = name === 'okxdemospot' || name.endsWith('demo')) => ({
   rust: name,
   virtualPrivateClock: true,
   requestKey: typedRequest,
-  ts: {
+  ts: spot ? undefined : {
     module: `${root}/okx/${name.startsWith('okxeu') ? 'okxeu' : 'okx'}.exchange.ts`,
     className: name.startsWith('okxeu') ? 'OKXEUExchange' : 'OKXExchange',
     name,
   },
-  options: { testnet: name.endsWith('demo') },
+  options: { testnet: demo },
   async initializeReplay(impl, _options, { isPrivate }) {
     if (!isPrivate || impl !== 'ts') return;
     // Private tapes pin Date.now; the frozen signer otherwise constructs a
@@ -555,14 +556,29 @@ const okx = (name) => ({
     // Independent V5 HTTP proof before matching can erase clocks/aliases.
     const parsed = new URL(url), h = Object.fromEntries((Array.isArray(headers) ? headers : Object.entries(headers ?? {}))
       .map(([key, value]) => [key.toLowerCase(), String(value)]));
-    const host = name.startsWith('okxeu') ? 'eea.okx.com' : name.endsWith('demo') ? 'openapi.okx.com' : 'www.okx.com';
+    const host = name.startsWith('okxeu') ? 'eea.okx.com' : demo ? 'openapi.okx.com' : 'www.okx.com';
     if (parsed.protocol !== 'https:' || parsed.hostname !== host) throw new Error('Invalid OKX native HTTP host');
+    if (spot) {
+      const product = parsed.searchParams.get('instType');
+      const scoped = /\/(instruments|tickers|orders-pending|orders-algo-pending|orders-history(?:-archive)?|fills(?:-history)?)$/.test(parsed.pathname);
+      if ((scoped || product) && product !== 'SPOT') throw new Error('Invalid OKX Spot instrument type');
+      if (/^\/api\/v5\/account\/(positions|account-position-risk|leverage-info)$/.test(parsed.pathname))
+        throw new Error('Position read on OKX Spot');
+    }
     const aliases = new Set(['c', 'clientOrderId', 'clientAlgoId', 'newClientOrderId', 'requestId', 'category', 'symbol']);
     for (const key of parsed.searchParams.keys()) if (aliases.has(key)) throw new Error(`Foreign OKX query alias ${key}`);
     if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) body = new TextDecoder().decode(body);
     const raw = body == null ? '' : typeof body === 'string' ? body : JSON.stringify(body);
     if (raw) {
       const rows = parseRequestJson(raw);
+      if (spot && /\/trade\/(?:batch-orders|order-algo)$/.test(parsed.pathname)) {
+        for (const row of Array.isArray(rows) ? rows : [rows]) {
+          if (row.tdMode !== 'cash' || row.posSide !== undefined || row.reduceOnly !== undefined)
+            throw new Error('Invalid OKX Spot cash placement');
+          if (row.ordType === 'market' && row.tgtCcy !== 'base_ccy')
+            throw new Error('Invalid OKX Spot market size unit');
+        }
+      }
       const visit = (value) => {
         if (Array.isArray(value)) return value.forEach(visit);
         if (!value || typeof value !== 'object') return;
@@ -573,7 +589,7 @@ const okx = (name) => ({
       };
       visit(rows);
     }
-    if (name.endsWith('demo') ? h['x-simulated-trading'] !== '1' : h['x-simulated-trading'] !== undefined)
+    if (demo ? h['x-simulated-trading'] !== '1' : h['x-simulated-trading'] !== undefined)
       throw new Error('Invalid OKX simulated-trading header');
     const privatePath = /^\/api\/v5\/(account|trade)\//.test(parsed.pathname);
     if (!privatePath && !h['ok-access-sign']) return;
@@ -2113,7 +2129,7 @@ export const VENUES = {
   bybitspot: bybit('bybitspot', 'BybitSpotExchange'),
   bybitdemo: bybit('bybitdemo', 'BybitDemoExchange'),
   hyrotrader: bybit('hyrotrader', 'HyrotraderExchange'),
-  ...Object.fromEntries(['okx', 'okxeu', 'okxdemo', 'okxeudemo'].map((name) => [name, okx(name)])),
+  ...Object.fromEntries(['okx', 'okxeu', 'okxdemo', 'okxeudemo', 'okxspot', 'okxdemospot'].map((name) => [name, okx(name)])),
 };
 
 const lookupVenue = (name, replay) => {
@@ -2138,19 +2154,11 @@ export const axiosClients = (exchange) =>
     ...Object.values(value && typeof value === 'object' ? value : {}),
   ]))].filter((value) => value?.defaults && value?.interceptors);
 
-/** Native Hyro callers supply endpoints; the harness uses the same public config as TS. */
+/** Native Hyro callers supply endpoints; the harness records from the same production host as TS. */
 export const configuredOptions = (name) => {
   if (name !== 'hyrotrader') return { ...venueOf(name).options };
-  const env = process.env;
-  const mode = env.NEXT_PUBLIC_HYROTRADER_PROD_REST_URL ? 'PROD' : 'SIMULATOR';
-  const rest = env[`NEXT_PUBLIC_HYROTRADER_${mode}_REST_URL`]?.trim().replace(/\/+$/, '');
-  if (!rest) throw new Error('HyroTrader endpoints are not configured');
-  const ws = rest.replace(/^http/i, 'ws');
-  return {
-    endpoints: {
-      rest,
-      publicWs: env[`NEXT_PUBLIC_HYROTRADER_${mode}_PUBLIC_WS_URL`] || `${ws}/v5/public/linear`,
-      privateWs: env[`NEXT_PUBLIC_HYROTRADER_${mode}_PRIVATE_WS_URL`] || `${ws}/v5/private`,
-    },
-  };
+  const hosts = new URL('../../packages/safe-cex/src/exchanges/bybit/hyrotrader-hosts.json', import.meta.url);
+  const rest = JSON.parse(readFileSync(hosts, 'utf8')).production;
+  const ws = rest.replace('https:', 'wss:');
+  return { endpoints: { rest, publicWs: `${ws}/v5/public/linear`, privateWs: `${ws}/v5/private` } };
 };

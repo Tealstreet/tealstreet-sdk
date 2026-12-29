@@ -268,11 +268,17 @@ Three consequences worth knowing before debugging one:
 
 - **A command now refuses rather than sending an unrounded number.** "Market
   not loaded" is precisely the state that used to produce bad numbers, so it is
-  the state that has to fail. On a global `close` the refusal is caught per
+  the state that has to fail, already at USD sizing (`requireCliMarket`): `chase` has
+  no `prepareCliOrder`, and once started ungated and sized as if a contract were a
+  coin (TEAL-1250). The enforced-risk gate also refuses an opening with no market. On a global `close` the refusal is caught per
   position — one symbol that is not ready must not abort the sweep.
 - **Test fixtures need a REAL venue id.** `name: 'test'` answers "unknown
   venue" to every metadata question, so round-down, infinity stops and the
   clamp all go untested. The trading fixtures use `binance`.
+- **The trader's own limits are functions, not command methods** (`openingGuards.ts`: health, fatfinger, budget), and
+  so is starting a chase (`startCliChase.ts`), because the CLI's spike rules (TEAL-1316) send without a command. With
+  Auto SL on, an opening is sized and stopped only as it is sent: `cliOrderAsSent(prepared)` is what went out,
+  and `checkCliOrderAtSend(prepared, check)` asks a last check of it after that wait; a throw sends nothing.
 - **`swarm` maps with an `async` callback on purpose.** `prepareCliOrder`
   throws synchronously, and a synchronous throw inside `.map` would reject the
   whole batch — the opposite of the "a single bad slice doesn't stop the rest"
@@ -285,41 +291,119 @@ equity, ETF, commodity and FX refuse; empty/innovation crypto pass; absent and
 new venue labels retain their unknown classification. No additional venue read
 or agreement signing occurs during preflight.
 
-## Enforced risk mode gates openings in `prepareCliOrder` (TEAL-471)
+## Enforced risk mode gates openings in `prepareCliOrder` (TEAL-471, TEAL-751)
 
-`src/order/enforcedRisk/` is the CLI host over the shared core (`script-api-core` `enforceOpeningRisk`, cap mode,
-Sam 2026-12-11). It is inert until a host is registered (`setCliEnforcedRiskHost`); only the standalone CLI
-registers one, so the web worker and `exchange-mcp` never gate here (web refuses a governed account's CLI line).
+`src/order/enforcedRisk/` is the CLI HOST of the enforced-risk crate (`sdk-rs/algos/enforced-risk`, cap mode,
+Sam 2026-12-11). There is no TypeScript policy here: every decision, sizing line, refusal text, reservation step
+and settings default comes from the crate through `policy.ts`, the one binding to the combined wasm engine's
+`enforcedRiskCall(op, input)` (ops `cliAdmitOrder`, `cliAlgoStart`, `cliGovernedAccount`, `reservationOp`,
+`legPositions`, `isWorkingOpeningRow`, `withEnforcedRiskDefaults`; `$f` encodes non-finite numbers, as the parity
+oracle does). Op shapes live only in `policy.ts` and follow `sdk-rs/hosts/wasm/js/engine.d.mts`. Never import
+`@tealstreet/script-api-core/src/order/enforcedRisk*` or `riskCurrency` under `src/order/`, and never import the
+wasm package from cli-core source (the web worker shares it): the standalone CLI registers the call with
+`setEnforcedRiskPolicy`.
 
-- `prepareCliOrder` gates last, on the rounded and clamped order. Reduce-only and `close` orders pass (R3); a
-  one-way flip the core would split is refused, as on web. The sent order carries the stop it was checked
-  against (`bracketStop`); a different own stop refuses. A sized-down order is reported through the host.
-- `attachedStopOnResting` is false, so resting openings refuse `restingNeedsStop`. `farthestBrackets` is the
-  planned stop plus brackets this process sent: web's server record is not read.
-- Every admitted send is reserved (core ledger, `ledger.ts`) and settled by `installCliEnforcedRiskSettlement`,
-  which wraps the exchange's `placeOrder`/`placeOrders` the first time a send is reserved. **Callers must read
-  `exchange.placeOrder` after preparing** (`exchange.placeOrder(prepareCliOrder(...))` reads the callee first,
-  so the first send would bypass the wrapper). A prepared order that will not be sent must be released with
-  `releaseUnsentCliOrders` (`prepareCliOrders` does it for a refused rung). Release is evidence only (answer,
-  fills, venue reads scheduled from every gate), never a timer (a TWAP start stand-in, below, also expires after 15 s). The proof is `readPositions` (fresh, in the store
-  when it resolves, only where `capabilities.freshPositions`); `refreshAccountOrders` is only a reconcile ask, so
-  rows may be the engine's copy. That is safe for the market sends gated today, NOT for resting openings: before
-  admitting those, wait for an orders read issued after the read starts. `fetchPositions` is never evidence. A
-  timed-out send needs a read issued 10 s past its timeout. Without fresh positions the loop does not run, and a
-  venue that also lacks `fillEventUnits` refuses openings (`cannotConfirmFills`): nothing could release them.
-  The CLI has no Clear: a restart drops the ledger.
-- Known gaps: a TWAP slice between leaving `ordersSizes` and its fill, and a chase's last fill before
-  the position frame (where fill events are not verified), are counted nowhere for that moment. Each TWAP start
-  claims exactly one new TWAP (`claimedTwaps`).
-- The CLI script adapter binds `admitOpeningOrders` to `admitCliOpeningOrders`: the core adapter re-prepares
-  orders before dispatch, so script sends settle through the admission's `reserve`, not the wrapper. Its
-  `sizing` reaches the script's result and the `[script]` audit row.
-- `chase` and `twap` call `gateCliAlgoStart` (Sam, 2026-12-13): the whole algo is one capped opening at the
-  reference price (a chase at its side's best price); its children are not gated. A chase instance is created
-  right after its gate. A TWAP starts after the command returns, so its admission is reserved until the TWAP
-  manager shows it (or 15 s pass without it, web's bound); the book then counts the running instance.
+- Two registrations: `setCliEnforcedRiskHost` (settings, account, report, optional `autoStop`) and
+  `setEnforcedRiskPolicy`. Only the standalone CLI makes them, so the web worker and `exchange-mcp` never gate here
+  (web refuses a governed account's CLI line). With a host, the mode on and no policy, or a crate call that fails,
+  an opening refuses NotSent (`EnforcedRiskRefusalError`) and a reduce-only order or close still passes (R3).
+- The host's part: read the store into a `CliTradeSpec` (`book.ts`: balance slice, lot step, native remaining,
+  ticker) plus the running chases/TWAPs; hold the per-account ledgers, the brackets this process sent, pending
+  TWAP starts and flights (`ledger.ts`); apply the answer (sent amount and stop, `reserved` under the host's
+  `sendId`, the `ledger` and `sentBrackets` records stored as returned, the `sizing.reason` line through
+  `host.report`). A fill is journaled under the account `cliGovernedAccount` names.
+- **Under a percentage max loss, a balance not read yet refuses as not loaded** (TEAL-1136, web's TEAL-1132 rule).
+  `book.ts` reads a coin the venue lists no row for as NaN (`lacksMarginRow`), never as the account total; the crate
+  refuses all but an order that purely closes. With no currency listed, or a dollar one missing, the total still
+  stands. A fixed max loss, or Auto SL's frozen one, never waits.
+- An opening whose stop the venue's engine would refuse (TEAL-1038) is refused by the crate, unreserved: a market one
+  past `venues::market_entry_stop_limit`, any resting one where `entry_stop_refused_on` says so. The host only passes
+  `maximumAmount`, which ApeX's limit needs.
+- **Callers must read `exchange.placeOrder` after preparing**: the first reservation (or deferred admission) installs
+  `installCliEnforcedRiskSettlement` (`exchange.placeOrder(prepareCliOrder(...))` reads the callee first, so the
+  first send would bypass the wrapper). A prepared order that will not be sent must be released with
+  `releaseUnsentCliOrders` (`prepareCliOrders` does it for a refused rung).
+- Release is evidence only (answer, fills, venue reads scheduled from every gate), never a timer (a TWAP start
+  stand-in also expires after 15 s). The proof is `readPositions` (fresh, only where `capabilities.freshPositions`);
+  `refreshAccountOrders` is only a reconcile ask. `fetchPositions` is never evidence. A timed-out send needs a read
+  issued 10 s past its timeout. The CLI has no Clear: a restart drops the ledger.
+- **A counted order that leaves the list asks for that read itself** (`countedOrderLeft`, web's TEAL-1096): the reads after
+  its answer stopped while it rested, so a cancelled entry counted until the next opening, which it made refuse. The read
+  goes out 1.5 s later, since one update without a row is no proof; an opening typed within those 2 s still counts it.
+  When to read is `script-api-core/src/order/evidenceReads.ts`, meant for every host. A failed read's wait outlives its
+  loop, so an order that keeps leaving and coming back brings no read forward while reads fail.
+- **The minimum a sized-down order is held to is the engine's** (`cliSmallestOrder` over `exchange.sliceMinimum`; the Rust
+  hosts read the same `Venue::order_minimum`). Never `market.limits.amount.min`: OKX, BloFin and MEXC publish it in coins
+  and take orders in contracts, so an order far above the minimum was refused. Read it in the gate only, never in
+  `cliTradeSpec`, which store listeners call.
+- **An order and its fill must be on the same leg (TEAL-1266, web TEAL-1252).** The crate's `isHedgedTrade` is the one
+  rule for both: a listed hedge row, else the leg the ledger holds on the symbol, else a listed one-way row, else the
+  account's reported mode (`store.options.isHedged`, the trade spec's `accountHedged`). A flat hedge account may list no
+  row: its first entry was held on `net`, its fill booked on `long`, and it counted up to three times.
+- A send's fill journal starts at the position the store proves (`positionsComplete`; the crate opens it with the
+  reservation). Every fill is also held in `ledger.ts` as unproven until the position moves by it, a read asked for after
+  it lands, or the leg is flat; Auto SL moves no stop on that symbol farther meanwhile (TEAL-1150).
+- An out-of-date position list (`loaded.positionsStale`) proves no size, zero or not, in `provenLegs` and in the crate's
+  `proven_legs` (the trade spec's `positionsStale`, TEAL-1180): an order first counted from one stays counted until a
+  fresh read, or a restart where the venue has none.
+- **A stream gap settles nothing (TEAL-1099, the box's `LandedFills` rules).** `noteCliStore` watches each tracked
+  account's store, and runs before anything reads the ledger; a drop between two looks shows in
+  `socketHealth.privateCloseCountTotal`. From the last current list to the next, no move proves a fill (`positionsGap`),
+  an opening row that leaves stays counted for its unfilled part (`holdUnlisted`), and a read's answer proves nothing if it
+  was asked for before both lists were current again. The first current positions list settles each leg it shows by itself
+  (`currentList`), for the fills heard before the gap. **An order is let go only once the orders list and the positions
+  list have both been read since the gap and are current** (`bothSince`; loaded and not `ordersStale`/`positionsStale`):
+  until then a missing row may still rest, so it counts, and an empty orders list that is loading proves nothing. A new
+  exchange object for the account is a gap too, and so is every routine private-socket close; a read proves nothing until `loaded.positions` was seen. A send already counted when its row leaves (its own, or an
+  earlier gate's) is held the same way.
+- **A hold is told.** `noteHolds` prints one line per symbol and side once it lasted 3 s with the orders list current, and one
+  when it ends. The gate passes `heldCliSends` as `held`; the crate decides again without them and names the hold only
+  where the order would have been larger. `heldCliOrders` is the readable state.
+- **`noteCliStore` throws when the crate refuses a step; use it only where a failure must stop the decision** (the gate's
+  read, a maintainer view). Listeners and code after a send use `followCliStore`, which prints each failure once.
+- Auto SL (tighten, then admit; the web now sends the add first and moves after, the CLI stays with the safer order): where `host.autoStop.active` holds for an opening's side, the gate
+  does not decide synchronously. The order is marked pending; at send time the wrapper (or a script admission's
+  `beforeSend`) builds the exact `cliAdmitOrder` input, awaits `autoStop.tightenThenAdmit`, and applies the answer
+  as the synchronous path does. A refusal or failure is NotSent. A script's `beforeSend` admits each opening LEG the
+  adapter hands it (its close already sent, so `opening: true`, priced with no closing credit) and answers the terms
+  admitted, which the adapter sends: a size cut, and the bracket the crate attaches, never refuse for differing from
+  the unsplit order. The CLI's one-shot commands have a host too, which admits without a tighten; without `autoStop` every opening is
+  admitted synchronously. `updating` settings refuse an opening (`refuseUpdating`) except one deferred to that host,
+  which waits for the read itself.
+- **Only Auto SL's own stop picks its trigger source (TEAL-1163, web #11740).** `autoStopTriggers` applies where the
+  admission names an `autoStopLeg`: mark where the venue offers it, KuCoin last (or its take profit's source, since it
+  sends one for both). The trader's own stop, and a planned stop the crate attaches, keep the source the order names.
+  Choosing it is the host's; the crate's `cli_gate` answers no source.
+- Auto SL ownership (TEAL-645, as web's settle): an admission whose order carries Auto SL's own stop returns
+  `autoStopLeg`; its answer (ids, a journal's placed entry legs, or none; a batch's only where it answered exactly
+  one id per order, in order; a failed batch's only by the entry element carrying the order's own client id, since a
+  venue may plan a batch out of input order, or every order released where the whole batch's entries surely never went) goes to `autoStop.noteOwnEntry`, which
+  records the entries and the leg in the maintainer and sends the record. The crate sends an add bare where the
+  side's Full stop covers it and refuses one over the trader's Full stop farther out, or any resting or triggered
+  add over the trader's HyroTrader slot (its entry stop takes that slot on fill).
+- The trader's size-less stop loss (`stop` with no `$` size, `breakeven`, a script's): the settlement wrapper reads it
+  from the order itself and calls `autoStop.takeFullSlot` right before each send, a retry, a batch member or a
+  script's fresh object included (the slot is the trader's from then on, so Auto SL never moves it), and
+  `restoreFullSlot` only on a definitive refusal, and only if no later stop on the side took the slot since. It is
+  refused while an own HyroTrader entry's bracket rests on the side; `gateCliOrder` asks that already while preparing
+  (`fullSlotRefusal`), so `breakeven` changes nothing for an order it would refuse. Where `breakeven` edits the stop that
+  covers the position (`moveStop`), `editTraderStop` hands that stop over the same way, on every venue: it may be Auto
+  SL's own, which would move it back. `move` and `bump` of Auto SL's stop hand nothing over. The CLI script host
+  installs the wrapper in `getExchange`. Auto SL's own stops go through the same placement marked `asAutoStopSend`,
+  which skips the hand-off. Without the hooks the stop simply goes (R3).
+- An opening algo on a side Auto SL runs goes to `autoStop.algoStart` (the side's frozen max loss, refused during a
+  takeover or on settings that are not current); a host without it refuses such a start.
+- The CLI script adapter binds `admitOpeningOrders` to `admitCliOpeningOrders`: script sends settle through the
+  admission's `reserve`, not the wrapper. Its `sizing` reaches the script's result and the `[script]` audit row.
+- `chase` and `twap` call `gateCliAlgoStart` (Sam, 2026-12-13): the crate gates the whole algo as one capped
+  opening. A TWAP's start reservation is held until its manager shows it (or 15 s pass); then the book counts it.
+  Each TWAP start claims exactly one new TWAP (`claimedTwaps`). Known gaps: a TWAP slice between leaving
+  `ordersSizes` and its fill, and a chase's last fill before the position frame, are counted nowhere for that moment.
 - Overrides and planned stops are keyed by the CLI's saved account name.
-- Amends (`move`, `bump`) and stop edits are not gated in the CLI yet. Cross-trade copies are exempt (design Q7).
+- Tests: `gate.test.ts` pins the plumbing against a fake call; `gate.wasm.test.ts` runs the real engine
+  (`SAFE_CEX_WASM_TESTS=1`, `yarn workspace @tealstreet/cli-core test-wasm`, needs `pkg/node` built).
+- Amends (`move`, `bump`) and stop edits are not gated in the CLI yet. Cross-trade copies are exempt (design Q7);
+  `cross-trade run` prints that at start when the mode is on.
 
 ## Unknown position size refuses a close
 
@@ -332,8 +416,10 @@ account can hold both legs of a symbol, and without a side the first one listed 
 
 Position percentages for close-like commands use shared `roundPercentageCloseSize`:
 under 100% floors to the native step and refuses a zero result with size/step;
-100% preserves the full native size. Explicit notional/native amounts keep their
-separate preserve-or-refuse policy. CLI's existing over-100% close cap remains.
+100% preserves the full native size. A dollar size on a closing order (`reduce`, `close`,
+`stop`) floors to whole contracts on MEXC too, and is refused at 0 (TEAL-1207); a native
+amount handed to shared order preparation is still kept exactly or refused. CLI's
+existing over-100% close cap remains.
 Both single-position and global closes validate the requested native amount
 before capping it at the position size, so the cap cannot hide an invalid step.
 
@@ -364,13 +450,43 @@ is why the web **order form** was never affected. Don't "unify" by adding the
 conversion inside an exchange's `placeOrder` — the web order path would then
 double-convert. `BuyCommand.test.ts` now covers both linear ctVal directions.
 
+## Symbol resolution is safe-cex `resolveMarket`, and nothing else
+
+Every typed symbol (order commands' `validateSymbols`, `transformSymbol`,
+`symbol` and the bare-symbol prompt shorthand, `position`, `cancel`,
+`whitelist`/`fatfinger`, and the `wait`/`if`/`when` conditions) goes
+through `utils/resolveMarketSymbol.ts`, over safe-cex `resolveMarket` (TEAL-582)
+with a USDT default for a bare base. Do not add a local matcher beside it: the
+old base-prefix one took `SFPUSDT` and `stop` for `SUSDT`, and the old exact-only
+check in `scale` was a second policy.
+
+**`resolveMarket` guesses; `readTypedMarket` (`utils/typedMarket.ts`) does not.** The
+resolver treats a prefix and a product as hints, swaps an unlisted quote and breaks
+ties by volume. An order may not: a venue, builder DEX, product or quote the user
+typed must be the market's, and several equal fits are a refusal. Such text resolves
+to `undefined`, so every "unknown symbol" path already sends nothing, and
+`marketRefusal` words the error with the choices. Conditions throw it, because `if not
+long X` would act on a market nobody could read. **Every part of an `either`/`both`
+resolves its markets (`ParsedCondition.resolveMarkets`) before the parts combine**:
+`some`/`every` stop early, so a refused part that never ran used to let
+`if (either (price > 1) or (long BINANCE:BTCUSDT.P)) (buy …)` send. `when` resolves at
+arm time and refuses rather than arming. The bare-symbol shorthand sends a refused
+token to `symbol`, so it prints the refusal rather than "Unknown command". The rule and the refused fixture
+rows are the command bar's (NX `command-core` `args/typedMarket.ts`, TEAL-581):
+change both together.
+
+`resolveMarketSymbol.parity.test.ts` holds it to the shared resolver fixture and
+to real listings from every venue. Test fixtures need real market `id`s and a
+real venue `name`: since TEAL-676 an unknown name is refused (`unknownExchange`),
+so a fixture with an invented venue resolves nothing.
+
 ## The trigger order-command allowlist (`src/order/orderCommandAllowlist.ts`)
 
 `classifyOrderCommand(text)` turns a webhook trigger's command into typed actions
 (`buy`/`sell`/`close`, sizes and prices left unconverted) or one typed refusal. The
 router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), so:
 
-- **Its runtime imports are import-free modules only** (`order/orderTokens.ts`,
+- **Its runtime imports are import-free modules only** (`order/orderNumber.ts`, `order/orderTokens.ts`,
   `commands/parseArgs.ts`, `preprocess/tokenize.ts`), held by
   `orderCommandPurity.test.ts`. Do not import safe-cex, script-api-core or the
   registry there. `orderCommandAllowlist.workerBudget.test.ts` bundles it as the Worker does
@@ -407,27 +523,57 @@ router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), s
   market, since a trigger has no focus), and only `;` chains. `webhook/webhookGuard.ts`
   is a different thing, the CLI REPL's denylist for relayed commands, and stays.
 
+## Typed numbers have one reader (`src/order/orderNumber.ts`, TEAL-1156)
+
+`parseOrderNumber` (also `BaseCommand.parseOrderNumber`) reads the whole text or answers NaN; build a new token
+shape from `ORDER_NUMBER`. **Never `parseFloat`, `parseInt` or `Number` on text a trader typed**: `set @x 87,500`
+then `@x*2` once placed a limit at 174. Only clear grouping is taken (`1,000,000`, `1,234.56`).
+
+- A variable's text goes through `parseSubstitutedNumber`, which also reads the exponent `String(1e-7)` writes.
+- `commaNumberHint` words a refusal as the command bar does. `refusedOrderToken` applies it to every order command
+  before parsing, except to the first argument of `cancel` and `move`, which may be a comma list of numeric ids.
+- `typedNumbers.test.ts` runs every slot of every command with plain, grouped and unreadable numbers. Add a row for
+  a new number slot.
+
 ## Token detection gotcha — `validateSymbols` rejects size-shaped strings
 
-`TradingBaseCommand.transformSymbol` does fuzzy base-prefix matching:
-if `'$1000$'.startsWith(market.base)` is true for any market, that
-market is returned as the resolved symbol. This was load-bearing
-when users typed half-baked tickers like `BTC` and expected the
-resolver to find `BTCUSDT`.
+Tokens like `'1000$'` (suffix-USD size) and `'5%'` (percent) must never reach
+symbol resolution. Some chains list a coin with base `'1000'`, and the old
+prefix matcher absorbed `1000$` as that market, so `buy 1000$` reached the
+exchange with no `qty` ("orderQty is required" from Bybit).
 
-The trap: tokens like `'1000$'` (suffix-USD size) and `'5%'` (percent)
-can also accidentally prefix-match real markets. On exchanges that
-list a coin with base `'1000'` (some chains do — literal "1000"
-tokens exist) or base `'1'` / `'10'` / `'100'`, `'1000$'` gets
-absorbed by the symbol resolver. The downstream effect was `buy
-1000$` reaching the exchange with no `qty` → "orderQty is required"
-errors from Bybit.
+`validateSymbols` runs a `tokenLooksLikeNonSymbol` filter first. Anything that
+already parses as a size (`$N` / `N$` / `N%` / `N%bal` / `N%pos`), a
+signed/unsigned numeric, or a relative percent (`+1%` / `-1.1%`) is rejected
+upfront. It stays load-bearing with `resolveMarket`, which matches a venue's
+numeric market id exactly (Lighter's `69`): `assertUnambiguousOrderModifiers`,
+the prompt shorthand and `wait fill` apply the same refusal. Conditions memoise
+their resolution per exchange and market list, because `wait` checks every 100 ms and an
+unknown symbol costs about 2 ms to refuse.
 
-Fix is in `validateSymbols`: a `tokenLooksLikeNonSymbol` filter runs
-before `transformSymbol`. Anything that already parses as a size
-(`$N` / `N$` / `N%` / `N%bal` / `N%pos`), a signed/unsigned numeric,
-or a relative percent (`+1%` / `-1.1%`) is rejected upfront so it
-never reaches the fuzzy matcher.
+**A held market decides only `pos`, and only for a bare base.**
+`resolveMarketSymbol`'s `preferred` (held markets) is passed by `pos` alone,
+which only displays. Conditions read a symbol exactly as orders do, or
+`buy eth; wait long eth` released on a held ETHPERP while the buy traded
+ETHUSDT. `preferred` is consulted only when the resolver answered by
+base + quote for a plain alphanumeric base with no perp tag (`isBareBase`, not
+`baseQuote(input).quote === null`: that misses `EXCHANGE:` and `.P`, so a
+TradingView ticker or `BTC-PERP` read a held quarterly; a market's whole base,
+`TUSD`, is bare too), and only for a held
+listing of the same asset. Filtering the list to held markets first let the
+stablecoin stand-in turn `BTCUSDT` into a held `BTCPERP`. `unwhitelist` and
+`unfatfinger` remove an entry named exactly before the resolved one, because
+those lists are shared by every account.
+
+**`whitelist` / `fatfinger` take a market only when the focused account names
+it on its own** (`resolveSharedListSymbol`: step `exact`, a bare base, or step
+`tradingView` with a prefix naming this venue; the resolver reads a prefix only
+as a hint). Text that reads as a market here only by translation is refused
+(stored as typed it caps nothing here, as the market it may mean another
+account's); text nothing here matches is kept as typed. Translating it put the guard on the wrong market:
+`fatfinger 0.01 BTCUSDT` on a Hyperliquid focus capped `BTC-PERP` and left
+Bybit's `BTCUSDT` uncapped, and `fatfinger 10 HYPERLIQUID:BTCUSDC.P` on Bybit
+loosened the `BTCPERP` cap.
 
 If you add a new size-shaped or price-shaped token to the user-
 facing surface, also extend `tokenLooksLikeNonSymbol` so the symbol
@@ -651,11 +797,11 @@ stops go only after `requestOrdersRead` + `hasOrdersReadCover`: a read sent afte
 order replaces the rows. Engines without `refreshes_orders` can't prove that, so the old
 stops stay. The new order is found only by its returned id (or `<id>_…`, as OKX lists it).
 Bybit's whole-position stop returns none; then it must be the one row that is new since the send,
-has the new price and size, and is no open entry's leg (`attachedLegEntry`). Reads are cut off at
+has the new price and size, and is no open entry's leg (`isOpenEntrysLeg`). Reads are cut off at
 the 10 s limit, as the engine's own runs to 120 s. "Position closed" needs a fresh `readPositions`
 where the venue has one, else `loaded.positionsComplete` (`order/positionProof.ts`, shared with
-`close`); `loaded.positions` only means a table arrived. Derive never
-sets that flag, so there a position that closes meanwhile ends `unknown`. OKX lists
+`close`); `loaded.positions` only means a table arrived. Every venue sets the
+flag from a clean read (`sdk-rs/POSITION_COMPLETENESS.md`, Derive since TEAL-1200). OKX lists
 a market stop with `conditionalOrderPrice: -1`; only a positive one is a limit.
 
 **Beyond the mark it adds a take profit and keeps every stop.** A take profit protects
@@ -767,8 +913,8 @@ unconsumed number here means anything, so the magnitude test is gone.
 **The limit path skips `stop` in its trailing-symbol scan.** The market and
 `best` paths already did; this one skipped only `reduce` and `po`. So
 `buy 100$ at 0.051124 stop 0.049570` walked back from the end, hit the literal
-token `stop`, and `resolveMarketSymbol` prefix-matched `STOP` against any base
-a venue lists — reproduced in a test as an entire bracket placed on `SUSDT`
+token `stop`, and the old `resolveMarketSymbol` prefix-matched `STOP` against
+any base a venue lists — reproduced in a test as an entire bracket placed on `SUSDT`
 instead of `BTCUSDT`. Note the reproduction needs a TICKER, not just a market:
 `validateSymbol` checks `store.tickers`, which is why the default fixture hid
 this.
@@ -782,6 +928,10 @@ The worker router forwards it alongside the existing error string and
 `outcome: 'unknown'`; known partial venue rejections retain accepted order IDs
 without becoming unknown outcomes. Neither serialization nor timeout authorizes
 a retry or reconstructs missing native-generated IDs.
+A thrown failure that placed orders names them, and an entry left without its stop or target
+says so (`order/placementFailureText.ts`, TEAL-1173), from the legs' `role`.
+"Your position is open" needs a fill of that entry's own ID, never a position on the symbol. `errorDetails.message`
+keeps the original words.
 The outer executor always prints a thrown failure as the command's result, even
 when safe-cex already emitted it as an exchange `'error'`: that listener filters
 suppressed categories, shows auth failures once per account and dedupes repeats,
@@ -797,19 +947,29 @@ resync also empties. One rule says what the current list is, `currentPositions` 
 `order/positionProof.ts`, for `close`, its confirmation and `be`. `confirmClosed` waits 5 s, up to
 10 s for a read still out (Bitget holds one for up to 5 s after a fill), then fails naming what is
 still open or could not be confirmed, always `unknown`: an accepted close never reads as having had
-no effect. Derive never sets `positionsComplete`, so its full closes end unconfirmed.
+no effect. Derive never sets `positionsComplete`, so its full closes end unconfirmed. The engine keeps
+`positionsComplete` when the private stream drops, so read it only through `positionProof.ts`, which also
+refuses `positionsStale`. On such a list every named symbol is uncertain and a partial close reads first.
 Listed positions are sent before the read that looks for missing ones (a partial close of one symbol
 reads first), and what it shows is closed too. When nothing is open, `close` says "No open position
 on X" and exits 0, never "Positions closed", but only on that proof. Without it, it ends `unknown`.
 A close of several positions also fails when any leg was refused, `notSent` only when nothing
-was accepted or in doubt. This is the CLI on the user's own
-machine only: the typed `close` that runs in Rust (web terminal, hosted) does none of it yet (TEAL-1180).
+was accepted or in doubt. The typed `close` that runs in Rust (web terminal, hosted) is its twin
+(`sdk-rs/algos/exec/src/native/close.rs`, TEAL-1180): change the proof or the words in both.
 Every `prepareCliOrder` caller passes `cutNotice`, so a reduced order is always printed.
-Swarm returns `errorDetails` for all its orders (`order/swarmOutcome.ts`, TEAL-1082),
-the twin of `swarm::settle` in `sdk-rs/algos/exec/src/swarm.rs`: `notSent` only when
-every order is proven not sent, `unknown` when any may be live. An unknown swarm fails even when
-other orders were accepted; it keeps and names their IDs. Change both together. `commandRouter`
-also emits an `unknown` swarm as an `error` event, because a macro button reads no reply.
+Swarm, multi-symbol `buy`/`sell` and `bump` return `errorDetails` for all their
+requests (`order/orderOutcome.ts`, TEAL-1082 and TEAL-1108), the twin of
+`sdk-rs/algos/exec/src/outcome.rs`, which the hosted `close` also uses: `notSent` only when every
+request is proven not sent, `unknown` when any may be live. Change both together. All of them fail
+when any request is `unknown`, and all but swarm when any was refused; the error names what was
+accepted, what was not and what is unconfirmed, and `data.orderIds` keeps a swarm's accepted IDs.
+`commandRouter` also emits an `unknown` failure as an `error` event, because a macro button reads
+no reply.
+
+`BaseCommand.error()` is for a refusal BEFORE anything was sent: it carries `notSent`, which
+lets `retry` repeat the command. After sending began, return `failure()`, which keeps the
+error's own outcome. The worker's reply to a `;` chain is the last step's, but it never reads
+`notSent` once an earlier step went out, nor less than `unknown` after an `@` step.
 
 ## Side words and market aliases
 

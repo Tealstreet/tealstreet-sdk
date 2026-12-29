@@ -302,6 +302,8 @@ struct Job {
     /// The amended order's side and kind: what its lost replacement costs.
     amended: Option<(OrderSide, OrderType)>,
     protect: Option<StopProtect>,
+    /// An amend's new total, until its cancel's reply sizes the replacement.
+    resize: Option<Resize>,
     refused: Option<Box<NativeOrder>>,
     restoring: bool,
     /// Linked unfilled entries whose legs follow their cancellation (TEAL-180).
@@ -417,8 +419,81 @@ impl Job {
 
 struct StopProtect {
     original: Order,
+    /// The original as a new order, for what the cancel's reply proves unfilled.
     restore: Box<NativeOrder>,
+    /// True once that reply proves the cancel and something is left to protect.
     restorable: bool,
+}
+
+/// Backpack has no order modify: an amend cancels, then places what the fills
+/// leave of the new total, counting those that landed during the cancel (TEAL-1160).
+struct Resize {
+    id: String,
+    symbol: String,
+    kind: OrderType,
+    total: f64,
+    /// Fills known when the edit was planned.
+    filled: f64,
+    step: f64,
+    min: f64,
+}
+
+impl Resize {
+    fn stop(&self) -> bool {
+        matches!(self.kind, OrderType::StopLoss | OrderType::TakeProfit)
+    }
+
+    /// What the cancel's reply proves filled. Backpack documents all three fields
+    /// as required on it.
+    fn executed(&self, body: &str) -> Option<f64> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Proof {
+            id: String,
+            status: String,
+            executed_quantity: crate::wire::Number,
+        }
+        serde_json::from_str::<Proof>(body)
+            .ok()
+            .filter(|proof| {
+                proof.id == self.id
+                    && matches!(proof.status.as_str(), "Cancelled" | "Expired" | "Filled")
+            })
+            .map(|proof| proof.executed_quantity.0)
+            .filter(|n| n.is_finite() && *n >= 0.0)
+    }
+
+    /// The replacement's quantity, or why nothing is placed.
+    fn left(&self, executed: f64) -> Result<String, VenueError> {
+        let symbol = &self.symbol;
+        let what = if self.stop() {
+            what(self.kind)
+        } else {
+            "order"
+        };
+        let filled = executed.max(self.filled);
+        let rejected = |message: String| VenueError::new(message).kind(ErrorKind::Rejected);
+        let left = num::left_of_total(self.total, filled).map_err(|_| {
+            rejected(format!(
+                "Your {symbol} {what} had already filled {} before the change, so nothing more was placed",
+                num::format(filled)
+            ))
+        })?;
+        if let Ok(quantity) = formatted(left, self.step)
+            && (filled == 0.0 || left >= self.min)
+        {
+            return Ok(quantity);
+        }
+        let mut error = rejected(format!(
+            "Your {symbol} {what} was cancelled and the rest was not placed: the {} left to fill is below Backpack’s minimum of {}",
+            num::format(num::adjust(left, self.step)),
+            num::format(self.min)
+        ));
+        error.protection = self
+            .stop()
+            .then_some(safe_cex_engine::error::Protection::Unprotected);
+        Err(error)
+    }
 }
 
 fn append_step(job: &mut Job, step: Step) {
@@ -960,6 +1035,7 @@ impl Backpack {
         };
         let mut protect = None;
         let mut linked = None;
+        let mut resize = None;
         let watch_links = matches!(&command, Command::CancelOrders { .. });
         let cancel_ids = match &command {
             Command::CancelOrders { ids, .. } => ids.clone(),
@@ -1023,11 +1099,13 @@ impl Backpack {
                     if amount.unwrap_or(old.amount) <= 0. {
                         return Err("Backpack amended total must be positive".into());
                     }
-                    let edited = |price: Option<f64>, amount: Option<f64>| PlaceOrderOpts {
+                    let total = amount.unwrap_or(old.amount);
+                    let left = num::left_of_total(total, old.filled)?;
+                    let edited = |price: Option<f64>, amount: f64| PlaceOrderOpts {
                         symbol: old.symbol.clone(),
                         kind: old.kind,
                         side: old.side,
-                        amount: amount.unwrap_or(old.amount),
+                        amount,
                         price: Some(price.unwrap_or(old.price)),
                         trigger_price: None,
                         stop_loss: None,
@@ -1047,15 +1125,20 @@ impl Backpack {
                         attached_stop_scope: None,
                         replaces_order_id: None,
                     };
-                    let o = edited(price, amount);
+                    let mut o = edited(price, left);
                     let execution_price = old
                         .extra
                         .as_ref()
                         .and_then(|extra| extra.conditional_order_price);
+                    // A trigger-limit's edited price is its trigger; its own limit stays (TEAL-1160).
+                    if let Some(limit) = execution_price {
+                        o.trigger_price = o.price.replace(limit);
+                    }
                     if matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit)
                         || execution_price.is_some()
                     {
-                        let mut original = edited(None, None);
+                        let unfilled = num::left_of_total(old.amount, old.filled)?;
+                        let mut original = edited(None, unfilled);
                         original.trigger_type = old.trigger_type;
                         if let Some(price) = execution_price {
                             original.price = Some(price);
@@ -1064,7 +1147,7 @@ impl Backpack {
                         protect = Some(StopProtect {
                             original: old.clone(),
                             restore: Box::new(self.native(cx, &original)?),
-                            restorable: old.filled == 0.0,
+                            restorable: false,
                         });
                     }
                     if old.kind == OrderType::Limit
@@ -1073,6 +1156,27 @@ impl Backpack {
                     {
                         return Err(refusal);
                     }
+                    let market = cx
+                        .store
+                        .market(&old.symbol)
+                        .ok_or_else(|| format!("Market not found: {}", old.symbol))?;
+                    if old.filled > 0.0 && left < market.limits.amount.min {
+                        return Err(format!(
+                            "Your {} order was not changed: the {} left to fill is below Backpack’s minimum of {}",
+                            old.symbol,
+                            num::format(num::adjust(left, market.precision.amount)),
+                            num::format(market.limits.amount.min)
+                        ));
+                    }
+                    resize = Some(Resize {
+                        id: id.clone(),
+                        symbol: old.symbol.clone(),
+                        kind: old.kind,
+                        total,
+                        filled: old.filled,
+                        step: market.precision.amount,
+                        min: market.limits.amount.min,
+                    });
                     let mut steps = self.placement_steps(cx, &o)?;
                     steps.insert(
                         0,
@@ -1163,6 +1267,7 @@ impl Backpack {
                         amendment,
                         amended,
                         protect,
+                        resize,
                         refused: None,
                         restoring: false,
                         cascade: linked,
@@ -1640,6 +1745,7 @@ impl Backpack {
         response: Response<'_>,
     ) {
         let mut recorded = false;
+        let mut ended = None;
         if let Some(managed) = &request.managed {
             if cx
                 .validate_plan_delivery(&managed.plan, &managed.context)
@@ -1708,12 +1814,16 @@ impl Backpack {
             if !(200..300).contains(&response.status) {
                 return Err(format!(
                     "Backpack HTTP {}: {}",
-                    response.status, response.body
+                    response.status,
+                    refusal_text(response.body)
                 ));
             }
             // Some API errors are returned with HTTP 200.
             if refused_in_body(response.body) {
-                return Err(format!("Backpack write rejected: {}", response.body));
+                return Err(format!(
+                    "Backpack write rejected: {}",
+                    refusal_text(response.body)
+                ));
             }
             match &request.step {
                 Step::Place { order, .. } => {
@@ -1790,7 +1900,8 @@ impl Backpack {
                         }
                     }
                 }
-                Step::Cancel { id, .. } => {
+                Step::Cancel { id, symbol, .. } => {
+                    let step = cx.store.market(symbol).map(|m| m.precision.amount);
                     if let Some(protect) = self
                         .trading
                         .jobs
@@ -1803,13 +1914,33 @@ impl Backpack {
                             status: String,
                             executed_quantity: crate::wire::Number,
                         }
-                        protect.restorable &= serde_json::from_str::<Proof>(response.body)
-                            .is_ok_and(|proof| {
-                                proof.status == "Cancelled"
-                                    && proof.executed_quantity.0 <= protect.original.filled
-                            });
+                        // Fills that landed during the cancel are left out of the put-back too.
+                        let unfilled = serde_json::from_str::<Proof>(response.body)
+                            .ok()
+                            .filter(|proof| proof.status == "Cancelled")
+                            .and_then(|proof| {
+                                let filled = proof.executed_quantity.0.max(protect.original.filled);
+                                num::left_of_total(protect.original.amount, filled).ok()
+                            })
+                            .zip(step)
+                            .and_then(|(left, step)| formatted(left, step).ok());
+                        protect.restorable = unfilled.is_some();
+                        if unfilled.is_some() {
+                            protect.restore.trigger_quantity = unfilled;
+                        }
                     }
                     validate_ack(response.body)?;
+                    let resize = self
+                        .trading
+                        .jobs
+                        .get(&request.command)
+                        .and_then(|job| job.resize.as_ref());
+                    let executed = resize.and_then(|resize| resize.executed(response.body));
+                    // A stop still gets its planned replacement: it is reduce-only, and
+                    // withholding it would leave the position with no stop.
+                    if executed.is_none() && resize.is_some_and(|resize| !resize.stop()) {
+                        return Err("Backpack did not report the cancelled order's fills".into());
+                    }
                     accept_trade(cx, &request, vec![])?;
                     recorded = request.managed.is_some();
                     self.record_write(
@@ -1833,6 +1964,26 @@ impl Backpack {
                             o.status = OrderStatus::Canceled;
                         }
                     });
+                    if let Some(job) = self.trading.jobs.get_mut(&request.command)
+                        && let Some(resize) = job.resize.take()
+                        && let Some(executed) = executed
+                    {
+                        let streamed = cx.store.order(id).map_or(0.0, |order| order.filled);
+                        match (
+                            resize.left(executed.max(streamed)),
+                            job.steps.get_mut(job.next),
+                        ) {
+                            (Ok(left), Some(Step::Place { order, .. })) => {
+                                if order.trigger_quantity.is_some() {
+                                    order.trigger_quantity = Some(left);
+                                } else {
+                                    order.quantity = Some(left);
+                                }
+                            }
+                            (Err(error), _) => ended = Some(error),
+                            _ => {}
+                        }
+                    }
                     let link = match &request.step {
                         Step::Cancel { link, .. } => *link,
                         _ => None,
@@ -1921,6 +2072,9 @@ impl Backpack {
             }
             Ok(())
         })();
+        if let Some(error) = ended {
+            return self.end_amend(cx, &request, error);
+        }
         match result {
             Ok(()) => {
                 if self
@@ -2052,6 +2206,23 @@ impl Backpack {
                 self.trade_failed(cx, request, error)
             }
         }
+    }
+    /// An amend whose cancel landed and whose replacement is withheld.
+    fn end_amend(&mut self, cx: &mut Cx<'_, Pending>, request: &Request, mut error: VenueError) {
+        let Some(managed) = &request.managed else {
+            return;
+        };
+        error.presents = true;
+        if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+            let withheld = not_sent(error.message.clone());
+            for indices in &job.elements[job.next..] {
+                record_failure(&mut job.write_plan, indices, &withheld);
+            }
+            error = job.write_plan.attach(error);
+        }
+        let _ = cx.finish_plan_call(&managed.plan, &managed.slot, &managed.context);
+        let _ = cx.override_plan_failure_message(&managed.plan, &error.message);
+        let _ = cx.fail_plan(&managed.plan, error);
     }
     pub(crate) fn trade_failed(
         &mut self,
@@ -2767,6 +2938,49 @@ fn refused_in_body(body: &str) -> bool {
             .is_ok_and(|error| error.error.is_some() || error.code.is_some())
 }
 
+/// The venue's own reason and code for a failed request, never its whole reply.
+pub(crate) fn refusal_text(body: &str) -> String {
+    use serde_json::value::RawValue;
+    #[derive(Deserialize)]
+    struct Reply<'a> {
+        #[serde(borrow)]
+        code: Option<&'a RawValue>,
+        #[serde(borrow)]
+        message: Option<&'a RawValue>,
+        #[serde(borrow)]
+        error: Option<&'a RawValue>,
+    }
+    fn text(raw: Option<&RawValue>) -> Option<String> {
+        serde_json::from_str::<String>(raw?.get()).ok()
+    }
+    const NO_REASON: &str = "no reason given";
+    let (message, code) = match serde_json::from_str::<Reply<'_>>(body) {
+        Err(_) => (body.to_owned(), None),
+        Ok(reply) => {
+            let nested = reply
+                .error
+                .and_then(|error| serde_json::from_str::<Reply<'_>>(error.get()).ok());
+            let (raw_code, raw_message) = nested.map_or((reply.code, reply.message), |nested| {
+                (nested.code, nested.message)
+            });
+            let code = text(raw_code).or_else(|| {
+                safe_cex_engine::classify::decode_int(raw_code?.get()).map(|code| code.to_string())
+            });
+            let message = text(raw_message).or_else(|| text(reply.error));
+            (message.unwrap_or_default(), code)
+        }
+    };
+    // Cleaned apart, so a long message is cut and its code stays.
+    let message = safe_cex_engine::diagnostic::venue_reason(&message);
+    let code = safe_cex_engine::diagnostic::venue_reason(code.as_deref().unwrap_or_default());
+    match (message.is_empty(), code.is_empty()) {
+        (false, false) => format!("{message}, code {code}"),
+        (false, true) => message,
+        (true, false) => format!("code {code}"),
+        (true, true) => NO_REASON.into(),
+    }
+}
+
 /// A rejected HTTP write: 408 and 5xx do not prove the venue refused it.
 pub(crate) fn http_failure(status: u16, message: String) -> VenueError {
     let error = VenueError::new(message);
@@ -3115,5 +3329,40 @@ mod managed_repair_gate_tests {
         );
         assert!(!actions.iter().any(|action| matches!(action,
             safe_cex_engine::Action::Http(http) if http.method != Method::Get)));
+    }
+
+    #[test]
+    fn a_refusal_says_the_reason_and_code_only() {
+        for (body, said) in [
+            (
+                r#"{"code":"INVALID_ORDER","message":"Bad \"price\"","detail":"made-up"}"#,
+                r#"Bad "price", code INVALID_ORDER"#,
+            ),
+            (r#"{"message":"rejected"}"#, "rejected"),
+            (r#"{"code":4001}"#, "code 4001"),
+            (
+                r#"{"error":{"code":4001,"message":"expired"}}"#,
+                "expired, code 4001",
+            ),
+            (r#"{"error":"refused"}"#, "refused"),
+            (r#"{"detail":"made-up"}"#, "no reason given"),
+            ("", "no reason given"),
+            (" \n", "no reason given"),
+            ("unavailable\n", "unavailable"),
+            ("try\r\nagain", "try again"),
+            (r#"{"message":"try\nagain"}"#, "try again"),
+            (
+                "<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n</html>",
+                "an HTML page",
+            ),
+        ] {
+            assert_eq!(super::refusal_text(body), said, "{body}");
+        }
+        let long = "a page ".repeat(100);
+        assert_eq!(super::refusal_text(&long).len(), 200);
+        assert_eq!(
+            super::refusal_text(&format!(r#"{{"code":4001,"message":"{long}"}}"#)),
+            format!("{}, code 4001", &long[..200])
+        );
     }
 }

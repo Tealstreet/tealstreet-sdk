@@ -445,10 +445,11 @@ impl BingxSpot {
                     .map(|r| (wire::symbol(&r.symbol), r))
                     .collect();
                 cx.store.set_markets(rows);
-                cx.store.set_positions(vec![]);
-                // A private spot account holds no positions: its empty table is complete.
-                cx.store
-                    .reconcile_positions(self.credentials().is_some() && !cx.frame_fed());
+                if self.credentials().is_some() && !cx.frame_fed() {
+                    cx.store.set_no_positions();
+                } else {
+                    cx.store.set_positions(vec![]);
+                }
                 cx.store.set_hedged(false);
                 if !cx.frame_fed() {
                     self.public_read(
@@ -506,7 +507,10 @@ impl BingxSpot {
                     .map(Wallet::map)
                     .collect::<Result<Vec<_>, _>>()?;
                 if revision == self.balance_revision {
-                    self.valuation(cx, rows)?;
+                    // It keeps the coins it read even when it cannot price them.
+                    let valued = self.valuation(cx, rows);
+                    cx.store.currency_balances_read();
+                    valued?;
                 }
             }
             ReadKind::Orders { epoch } => {
@@ -716,6 +720,10 @@ impl Venue for BingxSpot {
         true
     }
 
+    fn splits_cancels() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("BingX")
     }
@@ -895,6 +903,15 @@ impl Venue for BingxSpot {
         topic: &safe_cex_engine::SubscriptionTopic,
     ) -> Option<(FeedId, String)> {
         self.interest(store, topic)
+    }
+    fn socket_control(
+        &self,
+        _: &safe_cex_engine::Store,
+        _: FeedId,
+        _: bool,
+        text: &str,
+    ) -> safe_cex_engine::socket_lifecycle::Control {
+        Self::control(text)
     }
     fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
     fn on_close(&mut self, _: &mut Cx<'_, Pending>, _: SocketId, _: u16) {}

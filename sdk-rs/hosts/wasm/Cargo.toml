@@ -12,6 +12,10 @@ crate-type = ["cdylib", "rlib"]
 # the combined build link them (LOCAL worker algos run on Rust).
 algos = ["dep:safe-cex-algos", "dep:safe-cex-chaser", "dep:safe-cex-algo-twap"]
 algos-exec = ["algos", "dep:safe-cex-exec"]
+# Enforced risk and Auto SL over JSON for TS hosts (the CLI, TEAL-751): the combined build only.
+enforced-risk = ["dep:safe-cex-enforced-risk"]
+# The spike rule engine over JSON (TEAL-750): every family and the combined build.
+spike-triggers = ["dep:safe-cex-enforced-risk"]
 # Algos read a price nothing streams before they trade on it (venues with a ticker interest).
 ticker-interest = ["safe-cex-algos?/ticker-interest", "safe-cex-algo-twap?/ticker-interest", "safe-cex-exec?/ticker-interest", "safe-cex-engine/command-ticker-interest"]
 hosted-operation-proof = ["kraken", "safe-cex-engine/test-support"]
@@ -38,15 +42,15 @@ polymarket = ["safe-cex-venues/polymarket", "text-ingress", "safe-cex-engine/com
 coinbase = ["safe-cex-venues/coinbase", "text-ingress", "dispatch-signing", "hosted-signing"]
 # The combined build isolates the startup subscription decoder.
 cold-subscriptions = []
-paradex = ["safe-cex-venues/paradex", "sign-meta", "dispatch-signing", "address-nonce", "hosted-wallet", "hosted-join-proof"]
+paradex = ["safe-cex-venues/paradex", "safe-cex-algos?/late-decisions", "safe-cex-chaser?/late-decisions", "safe-cex-algo-twap?/late-decisions", "sign-meta", "dispatch-signing", "address-nonce", "hosted-wallet", "hosted-join-proof"]
 apexomni = ["safe-cex-venues/apexomni", "text-ingress", "safe-cex-engine/command-apexomni", "dispatch-signing", "hosted-signing"]
 txflow = ["safe-cex-venues/txflow", "text-ingress", "dispatch-signing", "address-nonce", "hosted-wallet"]
 kraken = ["safe-cex-venues/kraken", "text-ingress", "sign-meta", "dispatch-signing", "hosted-signing"]
-asterdex = ["safe-cex-venues/asterdex", "text-ingress", "safe-cex-engine/command-asterdex", "dispatch-signing", "hosted-signing", "hosted-wallet", "address-nonce"]
-lighter = ["safe-cex-venues/lighter", "text-ingress", "dispatch-signing", "hosted-wallet", "hosted-join-proof"]
+asterdex = ["safe-cex-venues/asterdex", "text-ingress", "safe-cex-engine/command-asterdex", "safe-cex-engine/command-builder-fee", "dispatch-signing", "hosted-signing", "hosted-wallet", "address-nonce"]
+lighter = ["safe-cex-venues/lighter", "text-ingress", "safe-cex-engine/command-builder-fee", "dispatch-signing", "hosted-wallet", "hosted-join-proof"]
 woo = ["safe-cex-venues/woo", "text-ingress", "dispatch-signing", "hosted-signing"]
 bitrue = ["safe-cex-venues/bitrue", "text-ingress", "dispatch-signing", "hosted-signing"]
-bitget = ["safe-cex-venues/bitget", "text-ingress", "dispatch-signing", "hosted-signing"]
+bitget = ["safe-cex-venues/bitget", "ticker-interest", "text-ingress", "dispatch-signing", "hosted-signing"]
 backpack = ["safe-cex-venues/backpack", "text-ingress", "dispatch-signing", "hosted-signing", "hosted-join-proof"]
 blofin = ["safe-cex-venues/blofin", "text-ingress", "dispatch-signing", "hosted-signing"]
 mexc = ["safe-cex-venues/mexc", "text-ingress", "dispatch-signing", "hosted-signing"]
@@ -57,6 +61,8 @@ weex = ["safe-cex-venues/weex", "text-ingress", "dispatch-signing"]
 phemex = ["safe-cex-venues/phemex", "safe-cex-chaser?/phemex-trading-capacity", "text-ingress", "dispatch-signing", "hosted-signing"]
 default = [
     "algos-exec",
+    "enforced-risk",
+    "spike-triggers",
     "cold-subscriptions",
     "bitunix",
     "derive",
@@ -111,6 +117,7 @@ safe-cex-algos = { path = "../../algos/runtime", default-features = false, featu
 safe-cex-chaser = { path = "../../algos/chaser", optional = true }
 safe-cex-algo-twap = { path = "../../algos/twap", optional = true }
 safe-cex-exec = { path = "../../algos/exec", optional = true }
+safe-cex-enforced-risk = { path = "../../algos/enforced-risk", optional = true }
 
 [lints]
 workspace = true

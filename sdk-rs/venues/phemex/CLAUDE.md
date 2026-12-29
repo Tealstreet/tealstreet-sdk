@@ -28,6 +28,14 @@ unproven 30 s after its ack is reported unconfirmed and stops holding edits, and
 entry opened only for its census stops reading. An amended order
 the census does not list stays in view (TEAL-226 model).
 
+A standalone stop's or take profit's trigger moves the same way, with `stopPxRp` (TEAL-1158, live
+2026-12-24, DOGEUSDT hedged): the id, size (0, whole position, included) and an omitted trigger source are
+kept, and no cancel leaves the position bare. Its accepted answer is a blank template (`orderID` "",
+`UNSPECIFIED`, `Created`/`Init`), so only the census or the `Untriggered`/`Registered` frame proves the
+trigger. A crossed trigger answers `11044` and changes nothing. A refused replace, limit or stop, also sends
+a frame with the same id `Rejected`/`ReplaceRejected` and no `ordType`: it never ends the order. A resize, an
+attached leg and a stop that has begun filling keep the older path.
+
 An entry's attached `stopLossRp`/`takeProfitRp` is position-scoped, and Phemex documents no
 per-order mode (TEAL-478). On mainnet (2026-12-09, DOGEUSDT hedged Long) a 150 entry with SL
 0.044 made one `<account>_DOGEUSDT_1_SL` stop of qty 0 (whole position); a 150 add with SL
@@ -67,6 +75,12 @@ the pause ends. An unanswered leg waits for its signed expiry plus 5 s, unless i
 in view, which makes that read due at once (`Reconcile::landed`). `activeList` returned 312 rows in
 one answer, so its 20-row cut (`RESTING_LIST_MAX_ROWS`) is more careful than Phemex needs.
 
+An error code outside the documented refusals (`listed` in `trade_response_inner`, and `REFUSALS`) stays
+Unknown, but its number is kept as `venueCode`: the shown text replaces Phemex's, and without the code
+nobody could tell which answer ended a ladder (TEALSTREET-NEXT-FGQ). 11031 and 11032, the account's
+conditional and active order limits, are refusals. Their sentences are the app's
+`exchange-conditional-order-limit` and `exchange-open-order-limit`, so change both together.
+
 The 32-job trading cap refuses new writes before any position-mode read or mutation is admitted.
 It returns `rateLimited` / `notSent` with `PHEMEX_TRADING_CAPACITY`. A chaser stops on this
 placement refusal. Once a slot frees, a new explicit request can proceed.
@@ -81,6 +95,13 @@ the orders whose cancellation is still unconfirmed.
 DELEGATED receipts preserve the classification on a proven whole-command refusal.
 The Rust chaser's capacity handling links into the Phemex WASM family.
 
+**A moved stop answers its command only once the move shows (TEAL-1158).** Phemex accepts the replace
+with a blank template, then sends one order row under the same id: `Untriggered`/`Registered`,
+`tradeType: Replace`, the new `stopPxRp`, and no ending row for the old version (live 2026-12-24, sized,
+whole-position and take-profit stops). Repeating the same move is accepted again, not refused. So the
+command waits (`Job::stop_move`) for that row, the order's end, or an open-order read asked for after the
+answer; answering earlier would let a caller see the old trigger and send the move twice.
+
 A refused private `user.auth` (id 999) keeps Phemex's numeric error code as `venueCode` and claims no
 auth kind, so it stays an unclassified `error` (TEAL-806, TEALSTREET-NEXT-ETN). Phemex documents no auth
 failure, and live (2026-12-16) `6012 invalid login token` answered a wrong key, a wrong secret AND an
@@ -92,9 +113,51 @@ An IP-whitelisted key authenticated from an unlisted IP: WS auth does not enforc
 **The first private order list is judged from the login, not the dial (TEAL-933).** It answers the
 subscription sent right after the login, so only an order change after that makes it unsafe. It is
 never trusted while a write is unfinished (`trading.settled()`): it may show either side of that write,
-and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out, so
-`loaded.ordersStale` stays set until the next reconnect. Do not reopen the stream to get a clean list:
-a stop being moved waits on that stream for its cancel.
+and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out and
+`loaded.ordersStale` stays set. Skipped working orders and replacements without a successor row
+also leave the list incomplete. A list taken as current holds only rows the snapshot itself maps:
+a cached copy never survives it. A row with a finished status ends its order and legs even when its
+order type is unreadable, in a snapshot or an incremental frame. A working row it cannot read leaves
+the list incomplete on the live stream too, as in a snapshot.
+A frame refused before its orders land still holds coverage while replacement evidence is pending.
+Reconnect with backoff for a new account snapshot once trading is settled, except while the list
+is stale only because unreadable working orders still rest: a new snapshot would list them again, so
+the stream is kept until they end or read, then refreshed once; a 15-minute backstop also
+refreshes it once in case their end is never delivered. Each such order is told once through
+the engine's `orders.unreadable` notice and cleared by `orders.readable` (TEAL-935; per-symbol
+coverage is TEAL-992).
+Keep the stream open while a stop replacement still needs it for the cancel, or a moved stop for its row.
+A refused replace (`ReplaceRejected`) is no replacement: it never waits for a successor row or marks the
+live list stale. A snapshot showing only that row for a live order cannot cover it.
+
+A stop with a limit price goes out as `StopLimit` (stop-loss) or `LimitIfTouched` (take-profit): fires
+at `stopPxRp`, rests at `priceRp`. Phemex documents both on `/g-orders/create` (TEAL-1178).
 
 An untriggered trigger order's `leavesQtyRq` is `0`, not its size; `OrderRow::orders` ignores it
 until the order fires, so `remaining` comes from the order size.
+
+`10002` (`OM_ORDER_NOT_FOUND`) on a cancel covers a fill and a cancel alike, whole reply or batch row. A plain
+cancel then ends as the order's own row says (TEAL-1262, `src/gone_order.rs`): `orders/by-order-id`, one read at
+a time, none while a 429 pause runs. An accepted cancel whose row says `Filled` is "already filled" with no read.
+A leg attached to an entry follows one cancelled with a zero `cumQtyRq`; any fill arms it, so the leg stays Unknown. See
+"A cancel that finds its order already gone" in `sdk-rs/README.md`.
+
+**The balance is loaded only once USDT and USDC are both settled (TEAL-1133).** Each is its own
+`accountPositions` read. A currency is listed in `currency_balances` from its first read or `accounts_p`
+row; until both are settled, the account total and `loaded.balance` wait, because a USDC position judged on
+an unread balance of 0 gets a stop far too tight. A position push alone reads no balance. Once read, a
+currency keeps its last value through failed refreshes and reconnects. A currency never read is settled by:
+- **Code 11097 (`TE_CANNOT_FIND_WALLET_OF_THIS_CURRENCY`):** no wallet, so it is read and left out. While a
+  position in that currency is stored the answer is not believed. Phemex documents the code but not that this
+  endpoint sends it for an account with no USDC wallet, and no capture shows what it does send. For
+  `positionsStale` the answer lists its own currency only, like any other read.
+- **Three misses in a row** (any other error, rate limit or 20 s deadline), once the other currency is read:
+  it is listed as NaN, "no reading", never 0, and the total is the other currency's. NX's `balanceUnread`
+  and the Rust Auto SL resident (`BalanceReads`, TEAL-1091) then hold back that currency's markets alone.
+  Leaving the row out would not do: both read a missing dollar row as the account's total.
+Each miss is still the `Phemex <currency> account read: …` warning and is retried with backoff. With neither
+currency read, nothing loads and the startup watch names the missing balance after 60 s.
+Deliberate difference from the TypeScript reference (`fetchPositionsAndBalance`): it waits for both reads,
+but fills a failed currency it never read with zeros and still marks the balance loaded. Rust does not.
+No replay tape reproduces it, so `harness/accepted-differences.json`, which pins observed tape values,
+has no entry.

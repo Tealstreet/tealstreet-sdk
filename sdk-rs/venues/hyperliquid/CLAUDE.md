@@ -69,6 +69,29 @@ modify or cancel and cuts the new order for any fill in between. README "Native 
 In tests `support::reply` answers both reads; opt out with `answer_listing_by_hand` and
 `answer_final_by_hand`.
 
+**A partly filled entry's attached stop does not work, and dies with the entry (TEAL-1267).** A cancel
+first places a separate reduce-only stop for the filled part and is sent only once a list shows it
+(`trading/cover.rs`); anything else holds the cancel with `CANCEL_HELD`. Never cancel an entry on a
+stop's accepted answer alone, and never resend an unconfirmed one. README "Cancelling a partly filled entry".
+
+A plain cancel answered "never placed, already canceled, or filled" reads the order's final
+`orderStatus` before it ends (TEAL-1262): cancelled resolves, `filled` rejects `ORDER_GONE`
+with a `notSent` row, `triggered` or unread is Unknown. Never turn that answer back into success.
+README "A plain cancel never reports". In tests answer it with `support::answer_final`.
+
+**Reads an order waits on are critical (TEAL-797).** The client-ID lookup that settles a
+lost placement, and an opening amend's approval read, are critical and slot-free. Under many
+accounts' reconciliation debt a normal or bulk read is never admitted. Do not move them back to
+normal or bulk. See the README beside background issuance.
+A whole-stop move's cancel carries no amend sizing deadline and its listing read is a fence read;
+an unsent cancel says the old stop was not cancelled (keeping "may still be open" for NX). README "A whole-position stop moves by placing
+the new one first".
+
+**A chase's fills read is `Settlement` (TEAL-1311):** ahead of routine re-reads, never ahead of the
+critical ones above, and it fails rather than answer from a cut-off list. A fill re-reads only its
+own exchange's orders and owes a full re-read within 60 s; do not drop that one, nothing else
+re-reads the other builder exchanges' orders on a healthy socket. See the README, same place.
+
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.md`.
 
@@ -131,7 +154,9 @@ A market order is an `Ioc` limit at the 5% price cap, never `Gtc` (TEAL-1057): i
 allows, the venue cancels the rest and nothing rests. A no-match row fails the command with
 `MARKET_UNFILLED`. The venue answers a partial fill as plainly `filled`, so `notice_partial_fill`
 compares `totalSz` with the size sent and raises `order.partially_filled`, which every host shows as a
-warning. An attached bracket keeps its legs at the full size after a partial entry (live 2026-12-22).
+warning. Its fields (`orderId`, `symbol`, `side`, `amount`, `filled`) reach apps as the second argument of
+`warning`; other notices with that code have no fields and stay text alone.
+An attached bracket keeps its legs at the full size after a partial entry (live 2026-12-22).
 The cap is measured from mid (spot) or mark (perps), so a book whose best price is further away
 refuses a market order. `isMarket` triggers carry no `tif` to set.
 

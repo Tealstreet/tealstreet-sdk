@@ -16,6 +16,7 @@ The exact proof-ready venue names are:
 | `bybitinverse` | Native inverse private startup, HMAC valid/wrong-key/replay controls and Brazil-site session suite |
 | `bybitdemo`, `bybitspot` | Native demo/spot private startup and shared HMAC/session negatives; exact origin and category checks |
 | `hyrotrader` | Native challenge-site private startup and shared HMAC/session negatives; server-owned canonical REST/WS map, no Bybit fallback or testnet |
+| `paper` | Native private startup on Tealstreet's own demo service and shared HMAC/session negatives; REST and private socket origins compiled in, no testnet, no saved proxy route |
 | `binance` | Native private startup and shared HMAC suite |
 | `binancepm`, `binanceinverse`, `binancespot` | Native PAPI/DAPI/spot private startup and shared HMAC/session negatives; exact product routes |
 | `binanceoptions` | Native EAPI margin-account/position/open-order startup, HMAC key/replay and Session retirement controls; mainnet only |
@@ -114,6 +115,12 @@ An unsupported proof returns the existing account error envelope with
 `outcome: "notSent"`. The server attaches no holder, starts no signing request or
 probe, and leaves an existing resident account intact. An unknown or retired
 venue still uses its existing unsupported-venue refusal.
+
+When the page itself could not answer because the computer's clock is wrong, or because it
+could not read the account's key, the server still sends its general `unverified` text. The
+page knows more: `respondToJoinProof` passes a ready-to-show sentence to its optional last
+argument, `onRefused`. Show that sentence in place of the `unverified` text until the account
+is asked for again. `createCosignedClient` already does this.
 
 Hosts must surface this refusal and keep the account unadmitted. They must not
 interpret silence, an existing resident account or a matching settings

@@ -72,7 +72,12 @@ pub use safe_cex_venue_lighter::registration as lighter_registration;
 mod paradex_setup;
 #[cfg(feature = "txflow")]
 mod txflow_setup;
-#[cfg(any(feature = "phemex", feature = "okx", feature = "bybit"))]
+#[cfg(any(
+    feature = "phemex",
+    feature = "okx",
+    feature = "bybit",
+    feature = "bitget"
+))]
 pub use construction::HelperCapabilities;
 pub use construction::{
     BridgeConstruction, PublicMode, SetupMapping, remote_signing_policy, signer_setup_mapping,
@@ -750,7 +755,7 @@ pub fn supported(venue: &str) -> bool {
         "hyperliquid" | "hyperliquidspot" => true,
 
         #[cfg(feature = "okx")]
-        "okx" | "okxeu" | "okxdemo" | "okxeudemo" => true,
+        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot" => true,
         _ => false,
     }
 }
@@ -1911,6 +1916,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                 credentials: identities.primary.clone(),
                 session_key: options.key.take().filter(|key| !key.is_empty()),
                 subaccount_id,
+                enable_option_markets: options.enable_option_markets,
             };
             config.validate().map_err(|error| invalid(&error))?;
             let mut engine = Engine::boxed(safe_cex_venue_derive::Derive::new(config), entropy)?;
@@ -2224,6 +2230,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                     builder_fee_rate_maker: options.asterdex.builder_fee_rate_maker.take(),
                     builder_fee_rate_taker: options.asterdex.builder_fee_rate_taker.take(),
                     skip_builder_fee,
+                    builder_fee: options.builder_fee_bps,
                 }),
                 entropy,
             )?;
@@ -2302,6 +2309,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                     api_key_index: options.api_key_index.take(),
                     integrator_account_index: options.lighter_integrator_account_index.take(),
                     skip_builder_fee,
+                    builder_fee: options.builder_fee_bps,
                     stop_slippage_pct: options.lighter_stop_slippage_pct.take().unwrap_or(1.0),
                     ws_routed: options.lighter_ws_route,
                 }),
@@ -2848,7 +2856,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             finish(visitor, policy, startup, engine)
         }
         #[cfg(feature = "okx")]
-        "okx" | "okxeu" | "okxdemo" | "okxeudemo" => {
+        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot" => {
             if options.key.as_ref().is_some_and(|s| !s.is_empty())
                 || options.secret.as_ref().is_some_and(|s| !s.is_empty())
                 || options.passphrase.is_some()
@@ -2866,17 +2874,25 @@ pub fn build_with_signer_in_context<T: Visit>(
             {
                 return Err(invalid("Engine signing provider is required"));
             }
-            let mut engine = Engine::boxed(
-                Okx::new(OkxOptions {
-                    read_credentials: identities.secondary,
-                    testnet: options.testnet || venue.ends_with("demo"),
-                    eea: venue.starts_with("okxeu"),
-                    public_data_only: options.public_data_only,
-                    credentials: identities.primary,
-                    broker_id: options.extra.take().and_then(|extra| extra.okx_broker_id),
-                }),
-                entropy,
-            )?;
+            let spot = matches!(venue, "okxspot" | "okxdemospot");
+            if venue == "okxspot" && options.testnet {
+                return Err(invalid("Use okxdemospot for OKX Spot demo trading"));
+            }
+            let config = OkxOptions {
+                read_credentials: identities.secondary,
+                testnet: venue == "okxdemospot"
+                    || (!spot && (options.testnet || venue.ends_with("demo"))),
+                eea: venue.starts_with("okxeu"),
+                public_data_only: options.public_data_only,
+                credentials: identities.primary,
+                broker_id: options.extra.take().and_then(|extra| extra.okx_broker_id),
+            };
+            let venue = if spot {
+                Okx::new_spot(config)
+            } else {
+                Okx::new(config)
+            };
+            let mut engine = Engine::boxed(venue, entropy)?;
             engine.set_signer(signer)?;
             finish(visitor, policy, startup, engine)
         }
@@ -2968,6 +2984,10 @@ pub struct EngineOptions {
     /// sets each fee venue's own internal option from it.
     #[serde(default)]
     pub builder_fee_exempt: bool,
+    /// `builderFeeBps`: the trader's own rate on Lighter and AsterDEX, `null` while
+    /// unknown (no fee). Absent keeps the venue's standard fee.
+    #[serde(default)]
+    pub builder_fee_bps: safe_cex_engine::builder_fee::BuilderFee,
     /// The browser's main-thread engine, fed by a data source's frames
     /// (`safe_cex_engine::frame_fed`), for the venues in [`FRAME_FED_VENUES`].
     #[serde(default)]
@@ -3001,7 +3021,7 @@ pub struct EngineOptions {
     #[cfg(feature = "bybit")]
     #[serde(default)]
     pub enable_inverse_markets: bool,
-    #[cfg(feature = "bybit")]
+    #[cfg(any(feature = "bybit", feature = "derive"))]
     #[serde(default)]
     pub enable_option_markets: bool,
     #[cfg(feature = "coinbase")]
@@ -3312,6 +3332,20 @@ pub struct EndpointOptions {
 pub struct HyperliquidBuilder {
     pub address: String,
     pub fee_tenths_bps: u32,
+}
+
+/// Whether naming this `hyperliquidBuilder` builds the engine that naming none does.
+pub fn is_default_hyperliquid_builder(testnet: bool, address: &str, fee_tenths_bps: u64) -> bool {
+    #[cfg(feature = "hyperliquid")]
+    {
+        let default = Builder::default_for(testnet);
+        address.eq_ignore_ascii_case(&default.b) && fee_tenths_bps == u64::from(default.f)
+    }
+    #[cfg(not(feature = "hyperliquid"))]
+    {
+        let _ = (testnet, address, fee_tenths_bps);
+        false
+    }
 }
 
 #[cfg(feature = "lighter")]
