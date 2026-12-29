@@ -4654,6 +4654,38 @@ fn a_full_market_is_refused_in_plain_words() {
     assert_eq!(error.venue_code.as_deref(), Some("11150"));
 }
 
+/// Phemex names these only as `TE_SO_NUM_EXCEEDS` and `TE_AO_NUM_EXCEEDS`.
+#[test]
+fn an_account_at_its_order_limit_is_refused_in_plain_words() {
+    for (code, msg, text) in [
+        (
+            11031,
+            "TE_SO_NUM_EXCEEDS",
+            "Your account is at Phemex’s conditional order limit. Cancel some orders, then try again.",
+        ),
+        (
+            11032,
+            "TE_AO_NUM_EXCEEDS",
+            "Your account is at Phemex’s open order limit. Cancel some orders, then try again.",
+        ),
+    ] {
+        let mut e = engine();
+        let a = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts("first")],
+            },
+        );
+        let reply = json!({"code":code,"msg":msg,"data":null});
+        let a = respond(&mut e, &writes(&a)[0], reply);
+        let error = failure(&a);
+        assert_eq!(error.message, text);
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+        assert_eq!(error.venue_code, Some(code.to_string()));
+    }
+}
+
 /// An answer that proves nothing still names itself: the shown text replaces Phemex's.
 #[test]
 fn an_answer_mid_ladder_keeps_its_code() {
@@ -4696,6 +4728,11 @@ fn an_answer_mid_ladder_keeps_its_code() {
     let (limit, answered) = ladder(r#"{"code":11032,"msg":"TE_AO_NUM_EXCEEDS","data":null}"#);
     assert_ne!(limit.outcome, Some(Outcome::Unknown));
     assert_eq!(limit.venue_code.as_deref(), Some("11032"));
+    assert!(
+        limit.message.contains("at Phemex’s open order limit"),
+        "{}",
+        limit.message
+    );
     assert_eq!(answered, 3);
 }
 

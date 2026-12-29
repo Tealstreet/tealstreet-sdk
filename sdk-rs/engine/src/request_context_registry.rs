@@ -3039,10 +3039,12 @@ impl crate::engine::CoreCx<'_> {
         let resendable = fact.resendable();
         let absent = matches!(&fact, crate::classify::WriteFact::Failed { fact, .. }
             if fact.verdict() == crate::classify::Verdict::Satisfied(crate::classify::SatisfiedIntent::Cancel));
+        let nothing_left = matches!(&fact, crate::classify::WriteFact::NothingLeft);
         let result = match fact.into_result() {
             // A placement acknowledgement must name what it placed.
             WriteResult::Accepted { order_ids }
                 if order_ids.is_empty()
+                    && !nothing_left
                     && self.write_intent(context)? == crate::classify::Intent::Place =>
             {
                 WriteResult::Failed(
@@ -4587,6 +4589,26 @@ mod write_tests {
             panic!("an empty placement ACK cannot seal success");
         };
         assert_eq!(error.outcome, Some(Outcome::Unknown));
+
+        // A close that found nothing left places nothing and still succeeds.
+        let (mut io, context) = released(Some(Intent::Place));
+        let mut store = Store::default();
+        let mut cx = Cx {
+            now: 1.,
+            store: &mut store,
+            io: &mut io,
+        };
+        cx.http_write_fact(&context, WriteFact::NothingLeft, None)
+            .unwrap();
+        assert!(!matches!(
+            cx.io.core.request_contexts.seal(
+                7,
+                Some(&delivery(&context, 11)),
+                Some(&context),
+                None
+            ),
+            Seal::Failure(..)
+        ));
 
         // Owners issued outside command dispatch have no trusted intent.
         let (mut io, context) = released(None);

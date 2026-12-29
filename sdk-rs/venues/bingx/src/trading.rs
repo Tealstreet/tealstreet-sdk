@@ -199,6 +199,8 @@ struct Job {
     amend_source: Option<String>,
     amend_source_terminal: bool,
     attachment_unconfirmed: bool,
+    /// The order showed TP/SL, or was still open without ruling them out, during the move.
+    attachment_seen: bool,
     /// Anything beyond the source's bare omission: a row, linkage or fence.
     attachment_evidence: bool,
     /// The replaced order's own row proved it carried no protection (TEAL-510).
@@ -405,16 +407,21 @@ impl Run {
     /// Every terminal names the legs a cascade left unresolved or unchecked.
     fn failure(&self, error: VenueError) -> VenueError {
         let mut error = self.writes.failure(error);
+        // A cancelReplace goes out only for an order proven free of TP/SL. When it placed
+        // nothing, a row lost to its own cancel is no reason to warn about them.
+        let names_attachment = self.job.replaces_order.is_none()
+            || !self.native_ids.is_empty()
+            || self.job.attachment_seen;
         if self.job.attachment_unconfirmed
+            && names_attachment
             && (self.job.cancelled
                 || !self.native_ids.is_empty()
+                || self.job.replace_reported.is_some()
                 || error.outcome == Some(Outcome::Unknown))
         {
             error.message = if !self.native_ids.is_empty() {
                 self.job.replaced_unconfirmed(None)
-            } else if let (Some(reported), Some(Outcome::Unknown)) =
-                (&self.job.replace_reported, error.outcome)
-            {
+            } else if let Some(reported) = &self.job.replace_reported {
                 let (reported, _) = safe_cex_engine::error::split_action(reported);
                 format!(
                     "{reported}. Attached protection could not be confirmed. Check open orders and TP/SL before placing another order."
@@ -427,6 +434,12 @@ impl Run {
             error.outcome = Some(Outcome::Unknown);
             error.protection = None;
             error.presents = true;
+        } else if self.job.attachment_unconfirmed
+            && self.job.replace_reported.is_none()
+            && error.outcome == Some(Outcome::Unknown)
+        {
+            // Nothing is known of either order: the wording hosts keep on screen.
+            error.message = safe_cex_engine::error::UNCONFIRMED_ORDER.into();
         }
         if let Some(detail) = self.cascade_detail() {
             let stop = if error.message.ends_with('.') {
@@ -790,6 +803,27 @@ fn replace_reason(data: &Data<'_>) -> Option<String> {
         .filter_map(|raw| serde_json::from_str::<String>(raw.get()).ok())
         .find(|reason| !reason.trim().is_empty())
 }
+fn result_succeeded(result: &str) -> bool {
+    matches!(result, "SUCCESS" | "true" | "TRUE")
+}
+/// Whether a cancelReplace reply names its new order failed, with nothing beside it that says
+/// otherwise: another result, a new order, or a cancel of some other order.
+fn replacement_declined(data: &Data<'_>, old_id: &str) -> bool {
+    let failed = |result: &str| matches!(result, "FAILED" | "false" | "FALSE");
+    let results = [&data.new_order_result, &data.replace_result];
+    let named = |id: &Id<'_>| !matches!(id.text().trim(), "" | "0");
+    results.iter().any(|result| failed(result))
+        && results
+            .iter()
+            .all(|result| result.is_empty() || failed(result))
+        && !data.new_order_id.as_ref().is_some_and(named)
+        && data.new_order_response.is_none()
+        && data.id().is_ok_and(|id| id.is_none())
+        && data
+            .cancel_order_id
+            .as_ref()
+            .is_none_or(|id| !named(id) || id.text() == old_id)
+}
 fn present_unknown(mut error: VenueError, note: Option<&str>) -> VenueError {
     if error.venue_message.is_none() {
         error.venue_message = Some(error.message.clone().into_boxed_str().into());
@@ -871,6 +905,7 @@ impl Trading {
             return false;
         }
         let newly_fenced = if attached.is_none() {
+            self.note_attachment_seen(&order.id);
             self.observe_protection_evidence(order.id.clone(), false)
         } else {
             self.unconfirmed_protection.remove(&order.id);
@@ -896,12 +931,20 @@ impl Trading {
         newly_fenced
     }
 
+    /// `id` showed TP/SL, or was still open without ruling them out.
+    pub(crate) fn note_attachment_seen(&mut self, id: &str) {
+        for run in self.jobs.values_mut() {
+            run.job.attachment_seen |= run.job.amend_source.as_deref() == Some(id);
+        }
+    }
+
     /// Returns whether absent evidence newly fenced `id` on unknown attachments.
     pub(crate) fn observe_protection_evidence(&mut self, id: String, attached: bool) -> bool {
         for run in self.jobs.values_mut() {
             if run.job.amend_source.as_deref() == Some(id.as_str()) {
                 run.job.attachment_unconfirmed = true;
                 run.job.attachment_evidence = true;
+                run.job.attachment_seen |= attached;
                 run.job.attachment_cause.get_or_insert_with(|| {
                     if attached {
                         LINKED_DURING
@@ -1730,9 +1773,40 @@ impl Trading {
         // Only an unguarded limit move still uses cancelReplace.
         let canceled = !guarded
             && matches!(call, Call::Replace { .. })
-            && data.is_some_and(|data| {
-                matches!(data.cancel_result.as_ref(), "SUCCESS" | "true" | "TRUE")
-            });
+            && data.is_some_and(|data| result_succeeded(&data.cancel_result));
+        let venue_refused = envelope.as_ref().is_ok_and(|e| {
+            e.code != 0
+                && matches!(
+                    TABLE.verdict(
+                        &Native {
+                            code: NativeCode::Int(e.code),
+                            message: &e.msg,
+                        },
+                        Intent::Place,
+                    ),
+                    Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_)
+                )
+        });
+        let replace_reason = data
+            .filter(|_| matches!(call, Call::Replace { .. }))
+            .and_then(replace_reason);
+        // BingX answered both halves: the original is cancelled and nothing replaced it. A
+        // duplicate client ID may name an order that is live, so it proves no such thing.
+        let declined = canceled
+            && (200..300).contains(&response.status)
+            && envelope.as_ref().is_ok_and(|e| {
+                (e.code == 0 || venue_refused)
+                    && !context::names_duplicate_client_id(&e.msg)
+                    && !replace_reason
+                        .as_deref()
+                        .is_some_and(context::names_duplicate_client_id)
+            })
+            && match call {
+                Call::Replace { old_id } => {
+                    data.is_some_and(|data| replacement_declined(data, old_id))
+                }
+                _ => false,
+            };
         let decoded = envelope
             .as_ref()
             .map_err(|e| unknown(format!("Invalid BingX trading response: {e}")))
@@ -1805,25 +1879,21 @@ impl Trading {
                 .err()
                 .map(|error| error.message.clone())
                 .unwrap_or_else(|| "BingX order is already absent".into());
-            let venue_refused = envelope.as_ref().is_ok_and(|e| {
-                e.code != 0
-                    && matches!(
-                        TABLE.verdict(
-                            &Native {
-                                code: NativeCode::Int(e.code),
-                                message: &e.msg,
-                            },
-                            Intent::Place,
-                        ),
-                        Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_)
-                    )
-            });
             let partial_note = self
                 .jobs
                 .get(&request.command)
                 .and_then(|run| partial_failure_note(run, &request, !venue_refused));
             if let Some(note) = &partial_note {
                 message = format!("{note}: {message}");
+            }
+            if declined {
+                message = envelope
+                    .as_ref()
+                    .ok()
+                    .filter(|e| e.code != 0 && !e.msg.is_empty())
+                    .map(|e| e.msg.to_string())
+                    .or_else(|| replace_reason.clone())
+                    .unwrap_or_default();
             }
             // Gateway codes (100xxx) and stale timestamps precede the backend's cancel;
             // any other refusal may follow it under STOP_ON_FAILURE (TEAL-32).
@@ -1840,14 +1910,7 @@ impl Trading {
                 .filter(|_| matches!(call, Call::Replace { .. }))
                 .and_then(|symbol| {
                     if canceled {
-                        let declined = |s: &str| !s.is_empty() && !matches!(s, "SUCCESS" | "true" | "TRUE");
-                        let refused = envelope.as_ref().is_ok_and(|e| e.code != 0)
-                            || data.is_some_and(|data| {
-                                declined(&data.new_order_result)
-                                    || (data.new_order_result.is_empty()
-                                        && declined(&data.replace_result))
-                            });
-                        return Some(safe_cex_engine::error::order_gone_text(symbol, !refused));
+                        return Some(safe_cex_engine::error::order_gone_text(symbol, !declined));
                     }
                     replace_may_have_cancelled.then(|| {
                         format!(
@@ -1858,10 +1921,6 @@ impl Trading {
             if let Some(note) = &replace_note {
                 message = safe_cex_engine::error::with_detail(note, &message);
             }
-            // Diagnostic only: the table reads the code, and a code-0 reply stays Unknown.
-            let replace_reason = data
-                .filter(|_| matches!(call, Call::Replace { .. }))
-                .and_then(replace_reason);
             let native = envelope.as_ref().ok().map(|e| Native {
                 code: NativeCode::Int(e.code),
                 message: replace_reason
@@ -1870,7 +1929,9 @@ impl Trading {
                     .unwrap_or(&e.msg),
             });
             let timestamp = crate::sign::timestamp::refused(response.body);
-            let table = if request.write > 0
+            let table = if declined {
+                &context::DECLINED_TABLE
+            } else if request.write > 0
                 && !matches!(call, Call::Cancel { .. })
                 && (timestamp || envelope.as_ref().is_ok_and(|e| e.code == 100001))
             {
@@ -1896,7 +1957,9 @@ impl Trading {
                 }
             };
             // A refusal that may follow the cancel is Unknown, so the orders are re-read.
-            let fact = if rate_limited
+            let fact = if declined {
+                fact
+            } else if rate_limited
                 || missing_cancel_proof
                 || data.is_some_and(Data::has_order_claim)
                 || canceled
@@ -1978,6 +2041,9 @@ impl Trading {
                 Ok(Vec::new())
             } else {
                 let mut error = error;
+                if declined && let Some(run) = self.jobs.get_mut(&request.command) {
+                    run.job.replace_reported = replace_note.clone();
+                }
                 if error.outcome == Some(Outcome::Unknown) && !guarded {
                     let note = self
                         .jobs
@@ -3406,11 +3472,11 @@ fn decode(call: &Call, data: &Data<'_>, absent: bool) -> Result<Vec<String>, Ven
             Ok(vec![id.clone()])
         }
         Call::Replace { old_id } => {
-            let success = |s: &str| matches!(s, "SUCCESS" | "true" | "TRUE");
-            if !success(&data.cancel_result) {
+            if !result_succeeded(&data.cancel_result) {
                 return Err(unknown("BingX replacement did not confirm cancellation"));
             }
-            if !success(&data.new_order_result) && !success(&data.replace_result) {
+            if !result_succeeded(&data.new_order_result) && !result_succeeded(&data.replace_result)
+            {
                 return Err(unknown("BingX replacement did not confirm placement"));
             }
             let nested = if let Some(order) = &data.new_order_response {

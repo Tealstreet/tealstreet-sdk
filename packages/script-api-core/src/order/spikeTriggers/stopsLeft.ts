@@ -4,8 +4,11 @@ import { joinSpikeMessages } from './messages';
 
 /** Why a rule's full close left the side's stops open. */
 export type SpikeStopsLeft = {
-  /** `refused` and `unconfirmed` are about the cancel, on a side proven flat; the others kept the stops on purpose. */
-  readonly cause: 'refused' | 'unconfirmed' | 'unproven' | 'open';
+  /**
+   * `refused` and `unconfirmed` are about the cancel, on a side proven flat; the others kept the stops on purpose.
+   * `sideUnknown`: that side's own went, and what is left may be the other hedge position's.
+   */
+  readonly cause: 'refused' | 'unconfirmed' | 'unproven' | 'open' | 'sideUnknown';
   /** The venue's own words for a refused cancel. */
   readonly reason?: string;
   /** One of them is not reduce-only, so on a flat side it opens a position when it triggers. */
@@ -17,6 +20,7 @@ const KEY = {
   unconfirmed: 'trade.spike-trigger-stops-cancel-unconfirmed',
   unproven: 'trade.spike-trigger-stops-kept-unproven',
   open: 'trade.spike-trigger-stops-kept-open',
+  sideUnknown: 'trade.spike-trigger-stops-side-unknown',
 } as const;
 
 const SAYS = {
@@ -27,6 +31,8 @@ const SAYS = {
   unproven: () =>
     'we couldn’t confirm that the position closed, so its stops were kept. Check your position and open orders.',
   open: () => 'the position is still open, so its stops were kept. Check your position and open orders.',
+  sideUnknown: () =>
+    'the position is closed. Some stop orders were kept, because we couldn’t tell which position they belong to. Check your open orders.',
 } as const;
 
 const MAY_OPEN: SpikeMessage = {

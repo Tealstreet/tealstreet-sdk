@@ -2648,13 +2648,7 @@ impl CommandWrites {
         {
             error.cause_code = fallback_cause;
         }
-        if error
-            .cause_code
-            .is_some_and(crate::ErrorCause::expected_refusal)
-            && error.outcome != Some(Outcome::Rejected)
-        {
-            error.cause_code = None;
-        }
+        error.clear_unsafe_expected_refusal();
         // Earlier refusal text/evidence must not erase a later cooldown. Any
         // unresolved rate limit still constrains reconciliation; keep the
         // longest terminal pause, including the default for a missing header.

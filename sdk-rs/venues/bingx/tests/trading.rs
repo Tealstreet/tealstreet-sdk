@@ -3203,7 +3203,161 @@ fn a_limit_replace_that_cancels_and_refuses_says_the_order_is_gone() {
         error.message,
         "Your BTCUSDT order was cancelled and its replacement was declined"
     );
-    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_replacement_refused(&h);
+}
+
+/// BingX named both results: the cancel applied and nothing was placed. The command as a whole
+/// is not `Rejected`, since the original is gone; its replacement leg is, and nothing is Unknown.
+fn assert_replacement_refused(h: &Harness) {
+    use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+    let [error] = h.failures.as_slice() else {
+        panic!("{:?}", h.failures);
+    };
+    assert_eq!(
+        (error.kind, error.outcome),
+        (Some(safe_cex_engine::ErrorKind::Rejected), None),
+        "{error:?}"
+    );
+    // Hosts read any accepted ID as an effect that may still be live.
+    assert!(
+        error
+            .partial
+            .as_ref()
+            .is_none_or(|p| p.order_ids.is_empty()),
+        "{error:?}"
+    );
+    let rows = error.elements.as_ref().expect("both halves are reported");
+    assert!(
+        matches!(&rows[0].result, ElementResult::Applied { effect: AppliedEffect::Cancel, target_order_id: Some(id), .. } if *id == order().id),
+        "{rows:?}"
+    );
+    assert!(
+        matches!(&rows[1].result, ElementResult::NotSent { error: Some(error) } if error.outcome == Some(safe_cex_engine::Outcome::Rejected)),
+        "{rows:?}"
+    );
+    assert_eq!(
+        h.engine.store().order(&order().id).unwrap().status,
+        OrderStatus::Canceled
+    );
+    assert!(h.requests.is_empty(), "no resend and no put-back");
+}
+
+fn replaced_with(reply: serde_json::Value) -> Harness {
+    let mut h = Harness::new(Some((order(), "LIMIT")));
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: order().id,
+        price: Some(96.0),
+        amount: None,
+    });
+    h.reply(&reply.to_string());
+    h
+}
+
+#[test]
+fn a_limit_replace_bingx_declined_is_refused_with_its_own_reason() {
+    const LIMIT: &str = "The number of your pending orders has reached the upper limit";
+    let id: u64 = order().id.parse().unwrap();
+    for reply in [
+        serde_json::json!({"code":0,"data":{"cancelResult":"SUCCESS","cancelOrderId":id,"newOrderResult":"FAILED","newOrderId":0,"replaceMsg":LIMIT}}),
+        serde_json::json!({"code":0,"data":{"cancelResult":"true","replaceResult":"false","replaceMsg":LIMIT}}),
+        serde_json::json!({"code":101419,"msg":LIMIT,"data":{"cancelResult":"SUCCESS","newOrderResult":"FAILED"}}),
+        // The new order's reason outranks the cancel's, and a refusing code's own text both.
+        serde_json::json!({"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"FAILED","cancelMsg":LIMIT}}),
+        serde_json::json!({"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"FAILED","cancelMsg":"other","replaceMsg":LIMIT}}),
+        serde_json::json!({"code":101419,"msg":LIMIT,"data":{"cancelResult":"SUCCESS","newOrderResult":"FAILED","replaceMsg":"other"}}),
+    ] {
+        let h = replaced_with(reply.clone());
+        assert_replacement_refused(&h);
+        assert_eq!(
+            h.failures[0].message,
+            format!("Your BTCUSDT order was cancelled and its replacement was declined: {LIMIT}"),
+            "{reply}"
+        );
+        assert_eq!(h.failures[0].venue_message.as_deref(), Some(LIMIT));
+    }
+}
+
+/// Anything short of both results named without contradiction stays Unknown and never says declined.
+#[test]
+fn a_limit_replace_with_a_contradictory_or_unread_result_stays_unknown() {
+    for data in [
+        serde_json::json!({"cancelResult":"SUCCESS","newOrderResult":"PENDING"}),
+        serde_json::json!({"cancelResult":"SUCCESS","newOrderResult":"FAILED","newOrderId":777}),
+        serde_json::json!({"cancelResult":"SUCCESS","newOrderResult":"FAILED","newOrderResponse":{"orderId":777}}),
+        serde_json::json!({"cancelResult":"SUCCESS","newOrderResult":"FAILED","replaceResult":"PENDING"}),
+        serde_json::json!({"cancelResult":"SUCCESS","newOrderResult":"FAILED","cancelOrderId":777}),
+        serde_json::json!({"cancelResult":"SUCCESS","newOrderResult":"FAILED","replaceMsg":"duplicate clientOrderId"}),
+    ] {
+        let h = replaced_with(serde_json::json!({"code":0,"data":data}));
+        let [error] = h.failures.as_slice() else {
+            panic!("{data}: {:?}", h.failures);
+        };
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{data}"
+        );
+        assert_eq!(
+            error.message,
+            safe_cex_engine::error::order_gone_text("BTCUSDT", true),
+            "{data}"
+        );
+    }
+}
+
+/// A busy, internal or unlisted code is no refusal, even beside a named failure.
+#[test]
+fn a_limit_replace_failed_under_an_unlisted_code_stays_unknown_and_rereads() {
+    for code in [109500, 100500, 987654] {
+        let h = replaced_with(
+            serde_json::json!({"code":code,"msg":"system busy","data":{"cancelResult":"SUCCESS","newOrderResult":"FAILED"}}),
+        );
+        let [error] = h.failures.as_slice() else {
+            panic!("{code}: {:?}", h.failures);
+        };
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{code}"
+        );
+        assert_eq!(
+            error.message,
+            safe_cex_engine::error::order_gone_text("BTCUSDT", true),
+            "{code}"
+        );
+        assert!(h.engine.venue().reconciles > 0, "{code}: no orders re-read");
+        assert!(h.requests.is_empty(), "{code}: no resend and no put-back");
+    }
+}
+
+/// Without a confirmed cancel the original may still rest, whatever became of the new order.
+#[test]
+fn a_limit_replace_without_a_confirmed_cancel_stays_unknown_and_keeps_the_original() {
+    for data in [
+        serde_json::json!({"cancelResult":"FAILED","newOrderResult":"FAILED"}),
+        serde_json::json!({"cancelResult":"false","replaceResult":"false"}),
+        serde_json::json!({"cancelResult":"","newOrderResult":"FAILED"}),
+        serde_json::json!({"newOrderResult":"FAILED"}),
+    ] {
+        let h = replaced_with(serde_json::json!({"code":0,"data":data}));
+        let [error] = h.failures.as_slice() else {
+            panic!("{data}: {:?}", h.failures);
+        };
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{data}"
+        );
+        assert!(!error.message.contains("declined"), "{data}: {error:?}");
+        assert_eq!(
+            h.engine.store().order(&order().id).unwrap().status,
+            OrderStatus::Open,
+            "{data}"
+        );
+        assert!(h.engine.venue().reconciles > 0, "{data}: no orders re-read");
+        assert!(h.requests.is_empty(), "{data}: no resend and no put-back");
+    }
 }
 
 #[test]
@@ -3313,13 +3467,9 @@ fn a_string_boolean_declined_replacement_says_it_was_declined() {
     };
     assert_eq!(
         error.message,
-        "Your BTCUSDT order was cancelled and its replacement was declined"
+        "Your BTCUSDT order was cancelled and its replacement was declined: price out of range"
     );
-    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-    assert_eq!(
-        h.engine.store().order(&order().id).unwrap().status,
-        OrderStatus::Canceled
-    );
+    assert_replacement_refused(&h);
 }
 
 /// A stale timestamp is refused before processing, so it claims no cancellation.
