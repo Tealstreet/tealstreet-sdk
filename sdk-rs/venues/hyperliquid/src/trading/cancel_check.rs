@@ -18,6 +18,9 @@ pub(crate) struct GoneCheck {
     error: Option<VenueError>,
 }
 impl GoneCheck {
+    pub(super) fn waits_on(&self, timer: TimerId) -> bool {
+        self.timer == timer || self.rows.iter().any(|row| row.retry == Some(timer))
+    }
     pub(super) fn take_error(&mut self) -> Option<VenueError> {
         self.error.take()
     }
@@ -127,6 +130,7 @@ impl Hyperliquid {
         check: AmendRead,
         read: Result<(&str, f64, f64), &str>,
     ) {
+        (self.trading).bring_job(|job| job.gone.as_ref().is_some_and(|gone| gone.check == check));
         let Some(gone) = self
             .trading
             .active

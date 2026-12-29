@@ -55,6 +55,27 @@ asks its source. Until that read lands, an engine that reads its own account ref
 change. A page refuses only the other kind, however long it takes, because it may have no address to
 read with; setting the unknown one again ends that. A proven refusal leaves a page as it was before.
 
+**A write without an answer does not hold up protection** (`trading/beside.rs`, TEAL-1370). Trades
+still leave one at a time in the order asked, except that these go out while an earlier one is
+unanswered or still reading: reduce-only or `close` orders, stops and targets that only close, moves
+of such a stop, and cancels. Before, every coin waited up to 20 s for one lost answer.
+- In another coin they pass unless they name the same order or client ID.
+- In the same coin only a new stop, target or close passes, and only for a position the store shows;
+  a close no larger than that position. More could only come from the unanswered write.
+- It waits behind an order of the same kind on the same side, whose unknown outcome could make it a
+  second copy, and behind a cancel that is placing a separate stop. A cancel, an amend or a stop move
+  never passes in its own coin, so a new stop still goes before the old one's cancel.
+- An order that could open waits until nothing is unanswered. So does a stop that is not reduce-only.
+- Four trades are under way at most: one ordinary and three that passed. With a sent leverage change
+  that is five writes, one short of the six connections a browser opens to one host. Each has its own
+  Plan, context and nonce, and nothing is ever resent.
+- Hyperliquid's 334 ms gap between writes still holds. One that would only wait for that gap stays
+  queued until it is over, so closes asked for together still share one action.
+
+One job is active; the others wait in `Trading::beside` with their own timers and reads. Every
+callback (answer, failure, read, timer, ready, retirement) first brings its own job back to the active
+place (`bring_job`, `bring_amend`, `bring_timer`). A new callback that uses the active job must too.
+
 **A plain cancel never reports "cancelled" for an order that filled** (`trading/cancel_check.rs`,
 TEAL-1262). For the same answer it reads each such order's final `orderStatus` (a fence read,
 bounded by `AMEND_READ_MS`, asked again while it still says open) before the command ends:

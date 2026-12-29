@@ -145,13 +145,8 @@ impl Hyperliquid {
         cx: &mut Cx<'_, Pending>,
         settle: impl FnOnce(&mut Self, &mut Cx<'_, Pending>),
     ) {
-        let active = self.trading.active.take();
-        let inflight = std::mem::replace(&mut self.trading.inflight, true);
-        let waits = (
-            self.trading.builder_wait.take(),
-            self.trading.amend_wait.take(),
-            self.trading.amend_retry.take(),
-        );
+        let active = self.trading.set_aside();
+        self.trading.inflight = true;
         self.trading.active = self.trading.setting.take().map(|setting| setting.job);
         self.trading.settling = true;
         settle(self, cx);
@@ -160,13 +155,10 @@ impl Hyperliquid {
             self.trading.active.is_none(),
             "a settled change must have ended"
         );
-        self.trading.active = active;
-        self.trading.inflight = inflight;
-        (
-            self.trading.builder_wait,
-            self.trading.amend_wait,
-            self.trading.amend_retry,
-        ) = waits;
+        self.trading.inflight = false;
+        if let Some(active) = active {
+            self.trading.put_back(active);
+        }
         self.refuse_held_opens(cx);
         self.pump_trades(cx);
     }

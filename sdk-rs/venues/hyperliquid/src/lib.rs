@@ -1796,7 +1796,7 @@ impl Venue for Hyperliquid {
         }
         self.account.builder_approved = source;
         // A source confirming the approval answers an amend waiting on its own read.
-        if source == Some(true) && self.trading.builder_wait.is_some() {
+        if source == Some(true) && self.trading.builder_waits() {
             self.builder_result(cx);
         }
     }
@@ -2347,6 +2347,7 @@ impl Venue for Hyperliquid {
     }
     fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
         self.settle_retired_setting(cx);
+        self.resume_after_retirement(cx);
         self.referrer_sealed(cx);
         self.resume_candle_reads(cx);
     }

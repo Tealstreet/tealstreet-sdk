@@ -68,6 +68,9 @@ impl Custody {
     pub(super) fn take_intent_timer(&mut self) -> Option<TimerId> {
         self.intent_timer.take()
     }
+    pub(super) fn times(&self, timer: TimerId) -> bool {
+        self.intent_timer == Some(timer)
+    }
     pub(super) fn settled(&self) -> bool {
         self.settled
     }
@@ -154,6 +157,7 @@ impl Hyperliquid {
             Err(_) => return,
         };
         let ready = self.trading.active.is_none()
+            && self.trading.beside.is_empty()
             && self.trading.queue.is_empty()
             && !self.setting_holds(&job, std::iter::empty());
         let intent_timer = cx.set_timer(f64::from(remaining));
@@ -178,7 +182,10 @@ impl Hyperliquid {
         self.pump_trades(cx);
     }
     pub(crate) fn trade_preflight_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Preflight) {
-        if self.trading.active.is_none() {
+        self.trading.bring_job(|job| {
+            (job.custody.as_ref()).is_some_and(|c| c.preflight.owner() == owner.owner())
+        });
+        if self.trading.active.is_none() && self.trading.beside.is_empty() {
             self.trading.active = self.take_next_trade();
         }
         let Some(custody) = self
@@ -196,6 +203,11 @@ impl Hyperliquid {
         self.pump_trades(cx);
     }
     pub(crate) fn trade_plan_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Plan) {
+        self.trading.bring_job(|job| {
+            (job.custody.as_ref())
+                .and_then(|c| c.plan.as_ref())
+                .is_some_and(|plan| plan.owner() == owner.owner())
+        });
         let Some(custody) = self
             .trading
             .active
@@ -358,7 +370,12 @@ impl Hyperliquid {
         let deadline = custody.intent_deadline;
         let mut total = founder_rows;
         let mut candidates = 0;
-        for queued in &self.trading.queue {
+        let held = self.held_jobs();
+        for (index, queued) in self.trading.queue.iter().enumerate() {
+            // Beside a write without an answer, only what may pass it joins.
+            if !self.trading.beside.is_empty() && !self.may_go_beside(cx.store, &held, index) {
+                break;
+            }
             // Taken in queue order, so everything before this one is already in the batch.
             if self.setting_holds(queued, std::iter::empty()) {
                 break;
@@ -624,7 +641,9 @@ impl Hyperliquid {
         ) {
             Ok(_) => {
                 self.trading.inflight = true;
+                self.trading.sent_at = cx.now;
                 self.remember_trade_effect(cx, command, &committed_effect);
+                self.trading.active.as_mut().unwrap().write = Some(committed_effect);
                 Ok(())
             }
             Err((Pending::Trade(request), error)) => {
@@ -643,10 +662,7 @@ impl Hyperliquid {
             .is_ok()
     }
     pub(crate) fn present_linked_amend(&self, cx: &mut Cx<'_, Pending>) {
-        if let Some(job) = self
-            .trading
-            .active
-            .as_ref()
+        let linked = (self.trading.under_way())
             .filter(|job| job.effective || (job.steps.is_empty() && job.journal.pending()))
             .filter(|job| {
                 (!job.linked_entry || job.journal.pending())
@@ -654,13 +670,11 @@ impl Hyperliquid {
                         .amend_source
                         .as_ref()
                         .is_some_and(|id| self.account.native_linked_orders.contains(id))
-            })
-            && let Some(plan) = job
-                .custody
-                .as_ref()
-                .and_then(|custody| custody.plan.as_ref())
-        {
-            let _ = cx.present_plan_failure(plan, LINKED_UNKNOWN_TEXT);
+            });
+        for job in linked {
+            if let Some(plan) = job.custody.as_ref().and_then(|c| c.plan.as_ref()) {
+                let _ = cx.present_plan_failure(plan, LINKED_UNKNOWN_TEXT);
+            }
         }
     }
     pub(super) fn finish_trade_owner(
@@ -721,11 +735,10 @@ impl Hyperliquid {
             };
         }
     }
-    /// The job whose write `request` is, in the active place or the setting slot.
-    fn sent_job(&self, request: &Request) -> Option<&Job> {
+    /// The job whose write `request` is, wherever it waits.
+    pub(super) fn sent_job(&self, request: &Request) -> Option<&Job> {
         self.trading
-            .active
-            .iter()
+            .under_way()
             .chain(self.trading.setting.iter().map(|setting| &setting.job))
             .find(|job| job.sent(request))
     }
@@ -815,6 +828,16 @@ impl Hyperliquid {
             !retired
         });
         self.retire_setting(retired);
+        // A job beside the active one takes its place to be ended there, and then gives it back.
+        let returns = self.trading.active.as_ref().map(|job| job.command);
+        self.trading.bring_job(|job| {
+            job.custody.as_ref().is_some_and(|c| {
+                retired.matches_preflight(&c.preflight)
+                    || c.plan
+                        .as_ref()
+                        .is_some_and(|plan| retired.matches_plan(plan))
+            })
+        });
         if self
             .trading
             .active
@@ -850,8 +873,12 @@ impl Hyperliquid {
             self.trading.inflight = false;
             self.trading.builder_wait = None;
             self.trading.amend_wait = None;
+            if let Some(command) = returns {
+                self.trading.bring_job(|job| job.command == command);
+            }
         }
-        if self.trading.active.is_none() {
+        // With others still under way, `resume_after_retirement` looks on in the next turn.
+        if self.trading.active.is_none() && self.trading.beside.is_empty() {
             self.trading.active = self.take_next_trade();
         }
         // An amend waiting on its own read is woken by that read, not by another command's end.
@@ -1072,6 +1099,7 @@ impl Hyperliquid {
             self.settle_setting(cx, |venue, cx| venue.trade_failed(cx, request, error));
             return;
         }
+        self.trading.bring_job(|job| job.sent(&request));
         if self
             .trading
             .active

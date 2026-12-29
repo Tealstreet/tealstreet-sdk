@@ -35,6 +35,7 @@ impl Venue for RetirementProbe {
             command,
             steps: VecDeque::new(),
             ids: Vec::new(),
+            write: None,
             journal: Default::default(),
             replacement: None,
             amend_source: None,
