@@ -897,7 +897,8 @@ pub struct PlaceOrderOpts {
         skip_serializing_if = "Option::is_none"
     )]
     pub attached_stop_scope: Option<AttachedStopScope>,
-    /// The resting stop this one replaces. Only Coinbase reads it (TEAL-1122).
+    /// The resting stop this one replaces. Read by Coinbase (TEAL-1122) and on a linked pair, where
+    /// it names the resting stop or take profit that becomes one side of the pair (TEAL-1285).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces_order_id: Option<String>,
 }
@@ -1007,9 +1008,21 @@ impl PlaceOrderOpts {
     }
 
     /// Why a linked pair can't go out, if it can't. Never answered by placing two orders.
-    pub fn linked_exit_refusal(&self, links_sells: bool, venue: Option<&str>) -> Option<String> {
+    /// `links_resting`: the venue can turn the order named by `replaces_order_id` into the pair.
+    pub fn linked_exit_refusal(
+        &self,
+        links_sells: bool,
+        links_resting: bool,
+        venue: Option<&str>,
+    ) -> Option<String> {
         if !self.linked_exit_pair() {
             return None;
+        }
+        if self.replaces_order_id.is_some() && !links_resting {
+            let venue = venue.unwrap_or("This exchange");
+            return Some(format!(
+                "{venue} can't link a take profit or stop loss to an order that is already open."
+            ));
         }
         if self.side != OrderSide::Sell || !links_sells {
             let venue = venue.unwrap_or("This exchange");
@@ -1211,18 +1224,31 @@ mod tests {
         ] {
             let order = order("sell", &format!("{both}{extra}"));
             assert_eq!(order.linked_exit_pair(), pair, "{extra}");
-            assert_eq!(order.linked_exit_refusal(true, None), None, "{extra}");
+            assert_eq!(
+                order.linked_exit_refusal(true, false, None),
+                None,
+                "{extra}"
+            );
         }
         for one in [r#","stopLoss":1"#, r#","stopLoss":1,"takeProfit":0"#] {
             assert!(!order("sell", one).linked_exit_pair(), "{one}");
         }
         assert_eq!(
-            order("sell", both).linked_exit_refusal(false, Some("WEEX")),
+            order("sell", both).linked_exit_refusal(false, false, Some("WEEX")),
             Some("WEEX can't place a linked take profit and stop loss for a sell. Place just one of them.".into())
         );
         assert_eq!(
-            order("buy", both).linked_exit_refusal(true, Some("OKX")),
+            order("buy", both).linked_exit_refusal(true, true, Some("OKX")),
             Some("OKX can't place a linked take profit and stop loss for a buy. Place just one of them.".into())
+        );
+        let joining = order("sell", &format!(r#"{both},"replacesOrderId":"7""#));
+        assert_eq!(joining.linked_exit_refusal(true, true, None), None);
+        assert_eq!(
+            joining.linked_exit_refusal(true, false, Some("Binance")),
+            Some(
+                "Binance can't link a take profit or stop loss to an order that is already open."
+                    .into()
+            )
         );
         for crossed in [
             r#","stopLoss":2,"takeProfit":1"#,
@@ -1230,7 +1256,7 @@ mod tests {
             r#","stopLoss":-1,"takeProfit":2"#,
         ] {
             assert_eq!(
-                order("sell", crossed).linked_exit_refusal(true, None),
+                order("sell", crossed).linked_exit_refusal(true, true, None),
                 Some("On a sell, the take profit must be above the stop loss.".into()),
                 "{crossed}"
             );

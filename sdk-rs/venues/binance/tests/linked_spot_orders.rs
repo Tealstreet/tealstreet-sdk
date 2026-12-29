@@ -50,7 +50,7 @@ fn spot(orders: &str) -> Harness {
     h.respond("/api/v3/openOrders", 200, orders);
     let socket = h.socket("ws-api/v3").unwrap();
     h.event(Event::WsOpened { socket });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.message(
         "ws-api/v3",
         r#"{"id":"tealstreet-user-data-10","status":200,"result":{"subscriptionId":0}}"#,

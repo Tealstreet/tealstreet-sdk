@@ -11528,12 +11528,12 @@ describe("Luke's review (TEAL-485)", () => {
           // a checked cancel is the refusal's one instruction: the trade's warning names e3, which would not send it
           for (const [candidate, cancel] of [
             [add(60_000, 0.001), [entry('e1', 59_028, 0.017)]],
-            [limit, [entry('e3', 59_028, 0.016), entry('e2', 59_181.5, 0.028), entry('e1', 59_028, 0.017)]],
+            [limit, [entry('e3', 59_028, 0.016), entry('e1', 59_028, 0.017)]],
           ] as const) {
             const cancelText = `Cancel the resting ${cancel.length === 1 ? 'entry' : 'entries'} ${
               cancel.length === 1
                 ? `${entrySide} 0.017 at ${at(59_028)}`
-                : `${entrySide} 0.016 at ${at(59_028)}, ${entrySide} 0.028 at ${at(59_181.5)} and ${entrySide} 0.017 at ${at(59_028)}`
+                : `${entrySide} 0.016 at ${at(59_028)} and ${entrySide} 0.017 at ${at(59_028)}`
             }, then retry this order.`;
             expect(enforceOpeningRisk(bookOf(book), candidate, 'cap')).toEqual({
               send: false,
@@ -15661,6 +15661,132 @@ describe("Luke's review (TEAL-485)", () => {
     expect(stats.admittedReadOverUnlisted).toBeLessThanOrEqual(RUNS / 500);
     expect(stats.admittedReadUnbounded).toBeLessThanOrEqual(RUNS / 500);
   });
+
+  it(
+    'property: a resting opening beside whole and sized stops never leaves the venue past the max loss',
+    {
+      timeout: process.env.RESTING_OPEN_RUNS ? 1_800_000 : 180_000,
+      meta: { testBudget: { runsEnv: 'RESTING_OPEN_RUNS', reason: 'Full resting-opening venue-world enumeration.' } },
+    },
+    () => {
+      // A held position with a whole stop, sized stops left beside it and up to two resting entries, each with a stop of its
+      // own or none. A limit with an attached stop is gated in cap mode, as auto stop loss's and as the trader's own. Every
+      // set of entries kept, the opening among them, filling wholly or in part, stays within the max loss.
+      const RUNS = Number(process.env.RESTING_OPEN_RUNS ?? 400);
+      const SEED = Number(process.env.RESTING_OPEN_SEED ?? 6_100_001);
+      const BUFFER = 0.0005;
+      const FEE = 0.0005;
+      const LOT = market.precision.amount;
+      const stats = { admitted: 0, capped: 0, cleared: 0, refused: 0 };
+      for (let run = 0; run < RUNS; run++) {
+        const random = seededRandom(run + SEED);
+        const pick = (n: number) => Math.floor(random() * n);
+        const isLong = random() < 0.5;
+        const side = isLong ? LONG : SHORT;
+        const at = (x: number) => (isLong ? x : 200 - x);
+        const exitAt = (price: number) => price * (isLong ? 1 - BUFFER : 1 + BUFFER);
+        const MAX = [20, 50, 100][pick(3)];
+        const held = [0.5, 1, 2][pick(3)];
+        const stops: { id: string; price: number; size: number | 'whole'; position?: boolean }[] = [];
+        if (random() < 0.85)
+          stops.push({ id: 'whole', price: at(70 + pick(25)), size: 'whole', position: random() < 0.5 });
+        for (let i = 1 + pick(2); i > 0; i--)
+          stops.push({
+            id: `sized${i}`,
+            price: at(60 + pick(38)),
+            size: random() < 0.5 ? held : [0.5, 1, 1.5][pick(3)],
+          });
+        const entries = Array.from({ length: pick(3) }, (_, i) => {
+          const price = 75 + pick(24) + 0.5;
+          return {
+            id: `e${i}`,
+            price: at(price),
+            size: [0.5, 1][pick(2)],
+            bracket: random() < 0.6 ? at(60 + pick(price - 60)) : undefined,
+          };
+        });
+        const limit = 75 + pick(24) + 0.25;
+        const attachedStop = at(60 + pick(limit - 60));
+        const size = [0.1, 0.5, 1][pick(3)];
+        const book = {
+          ...enforcedRiskBook({
+            market,
+            referencePrice: 100,
+            maxLoss: { kind: 'amount', value: MAX },
+            positions: [openPosition(side, held, 100, market)],
+            orders: [
+              ...stops.map((s) =>
+                stopOrder(side, s.price, s.size === 'whole' ? 0 : s.size, {
+                  id: s.id,
+                  ...(s.position ? { extra: { stopScope: 'position' } } : {}),
+                }),
+              ),
+              ...entries.map((e) => limitEntry(side, e.price, e.size, { id: e.id, stopLoss: e.bracket })),
+            ],
+            farthestBrackets: record(side, at(60)),
+          }),
+          bracketStopOf: (order: Order) =>
+            entries.some((e) => e.id === order.id && e.bracket === undefined) ? null : undefined,
+        };
+        const candidate = {
+          side: isLong ? OrderSide.Buy : OrderSide.Sell,
+          legs: [{ price: at(limit), nativeSize: size, marketFilled: false }],
+          attachedStop,
+          ...(random() < 0.5 ? { ownStop: true as const } : {}),
+        };
+        const decision = decide(book, candidate);
+        if (decision.kind === 'refuse') {
+          stats.refused++;
+          continue;
+        }
+        const admitted = decision.kind === 'cap' ? decision.availableSize : size;
+        stats.admitted++;
+        if (decision.kind === 'cap') stats.capped++;
+        const resting = [...entries, { id: 'opening', price: at(limit), size: admitted, bracket: attachedStop }];
+        const allowed = MAX + 1e-6 * (1 + resting.length);
+        let truth = 0;
+        for (let mask = 0; mask < 1 << resting.length; mask++) {
+          for (const dropOnFlat of ['all', 'brackets', false] as const) {
+            const world = walkVenue({
+              isLong,
+              fee: FEE,
+              buffer: BUFFER,
+              held: [{ size: held, price: 100, id: 'held' }],
+              stops: stops.map((s) => ({
+                price: s.price,
+                size: s.size,
+                exit: exitAt(s.price),
+                ...(s.position ? { position: true } : {}),
+              })),
+              entries: resting.filter((_, i) => mask & (1 << i)),
+              mode: 'wholeStops',
+              dropOnFlat,
+              partial: LOT,
+              mixed: true,
+              lossOnly: true,
+              lossLimit: allowed,
+            });
+            truth = Math.max(truth, world.loss);
+          }
+        }
+        if (truth > allowed)
+          throw new Error(
+            `run ${run}: admitted ${admitted} (${decision.kind}) risks ${truth} past ${MAX}: ${JSON.stringify({ isLong, held, stops, entries, candidate })}`,
+          );
+        // the same order at the farthest stop in play, as the strict walk alone would price it
+        const farthest = [
+          ...stops.map((s) => s.price),
+          ...entries.flatMap((e) => e.bracket ?? []),
+          attachedStop,
+        ].reduce((far, price) => (isLong ? Math.min(far, price) : Math.max(far, price)));
+        if ((held + admitted) * Math.abs(100 - farthest) > MAX * 1.1) stats.cleared++;
+      }
+      if (process.env.RESTING_OPEN_RUNS) console.log({ seed: SEED, runs: RUNS, ...stats });
+      expect(stats.admitted).toBeGreaterThan(RUNS / 10);
+      expect(stats.refused).toBeGreaterThan(RUNS / 10);
+      expect(stats.cleared).toBeGreaterThan(RUNS / 100);
+    },
+  );
 
   it('property: the venue floor never exceeds the venue and an admitted stop edit never raises it, unheard fills, older terms and flat sides included (round 6)', { timeout: process.env.R6_FLOOR_RUNS ? 1_800_000 : 180_000, meta: { testBudget: { runsEnv: 'R6_FLOOR_RUNS', reason: 'Full venue-floor world enumeration beyond the routine 36-book sample.' } } }, () => {
     // Small books, long or short about a market of 100: no position on some runs (review A B1); whole stops, the first a

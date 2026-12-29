@@ -10,9 +10,12 @@ use safe_cex_engine::request_context::{
     plan::{CallAuth, SerialCall, SerialPolicy, Slot},
 };
 use safe_cex_engine::signing::{Algorithm, KeyUse, Need};
-use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePlan};
+use safe_cex_engine::write_plan::{
+    AppliedEffect, Element, ElementOutcomes, ElementResult, WritePlan,
+};
 use std::borrow::Cow;
 
+const REQUESTS_USED_UP: &str = "Too many cumulative requests sent";
 const CANCEL_UNKNOWN: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
 
@@ -668,7 +671,11 @@ impl Hyperliquid {
         reporter: UnknownReporter,
     ) {
         let result = result.map_err(|error| {
-            let error = job.journal.failure(job.amend_error(error));
+            let mut error = job.journal.failure(job.amend_error(error));
+            // The journal's rows are in write order, so they never stand for the named orders.
+            if let Some(cover) = job.cover.as_deref() {
+                error.elements = Some(Box::new(ElementOutcomes(cover.outcomes(&job.journal))));
+            }
             // The background referral write (`result`) reports no Unknown outcome.
             if matches!(reporter, UnknownReporter::Venue) && job.result.is_none() {
                 match &job.batch {
@@ -1104,7 +1111,7 @@ impl Hyperliquid {
         evidence: &mut safe_cex_engine::request_context::UnprovenEvidence,
     ) {
         if let Some(job) = self.sent_job(request) {
-            job.journal.evidence(evidence);
+            job.journal.evidence(job.cover.as_deref(), evidence);
         }
         if let Ok(reply) = serde_json::from_str::<Reply<'_>>(response.body)
             && reply.status == "err"
@@ -1488,6 +1495,10 @@ impl Hyperliquid {
                                 native.message,
                             )?;
                             let mut error = fact.error().clone();
+                            // The account's own limit: the next cancel would get the same answer.
+                            if native.message.starts_with(REQUESTS_USED_UP) {
+                                error.kind = Some(ErrorKind::RateLimited);
+                            }
                             if error.outcome == Some(Outcome::Unknown) {
                                 error.message = CANCEL_UNKNOWN.into();
                                 ElementResult::Unknown {

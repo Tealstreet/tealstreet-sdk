@@ -524,6 +524,12 @@ and refuse it only when it fires (TEAL-1298). What fills during the cancel is va
 the first part was too small, both parts are valued together: one stop for all of it if that is enough,
 else the notice names all that has no stop.
 
+**Each order of the cancel has its own result, found by its order ID** (TEAL-1306, `Cover::outcomes`):
+the journal has one row per write, and a separate stop's comes before its entry's cancel. A stop that
+may still be open is a further row after the named orders. When another order's cancel fails, an entry
+not reached yet still gets its turn from the engine, with its stop first; "Too many cumulative requests
+sent" is the account's own limit and stops the rest. "Cancel anyway" of several orders works the same.
+
 A stop named in the same cancel is one the trader gave up, so it is not replaced; a symbol or account
 cancel names them all and is unchanged. An entry cut elsewhere (another client, Hyperliquid itself)
 raises a warning that its filled part has no stop, except `marginCanceled`, where Hyperliquid places
