@@ -65,6 +65,8 @@ export type SpikeEventKind =
   | 'expired'
   | 'kept'
   | 'unprotected'
+  /** Made by the host, never by the engine: a full close whose stops may still be open (`stopsLeft.ts`). */
+  | 'stopsLeft'
   | 'chasing'
   | 'chaseEnded'
   | 'refused'
@@ -120,6 +122,8 @@ export type SpikeUnfinished = {
   /** Its steps as sent, not confirmed and not sent; null when all went or the trader was already told. */
   readonly message: SpikeMessage | null;
   readonly resting: readonly { readonly orderIds: readonly string[]; readonly order: SpikeMessage }[];
+  /** Added by the host: a filled close's stops while it waits to cancel them, told only if one is still open. */
+  readonly stops?: { readonly orderIds: readonly string[]; readonly message: SpikeMessage };
 };
 
 /** `now` is a monotonic clock in ms. Every call also meets the deadlines already due. */
