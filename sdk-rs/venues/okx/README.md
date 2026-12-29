@@ -618,7 +618,15 @@ disable OKX's automatic size reduction for insufficient funds. Use a sized
 stop-loss or take-profit for a native `conditional` order. To send a
 standalone OCO, submit a sell `conditional` with a base amount, both
 `stopLoss` and `takeProfit`, and no separate `price` or `triggerPrice`.
-Both legs trigger on the last trade and execute at market. A generic buy
+Both legs trigger on the last trade and execute at market. `linkedSellExits` says
+so to hosts (TEAL-1285); `reduceOnly` and `close` are accepted on it and not sent. A
+buy pair, or a sell whose take profit is not above its stop loss, is refused before
+sending, never split into two orders. Moving one leg goes
+through amend-algos and keeps the other. OKX can't remove one: on Spot it answers
+`51543`, "you can only adjust the price and quantity", so cancelling one leg alone is
+refused before sending and both are cancelled together. Checked live 2026-12-27, with a
+minimum-size pair: it reserves the coins once, each side moves in place under the same
+algoId, and when one side fires the algo reads `effective` and the other is gone. A generic buy
 trigger requires an execution limit because OKX documents base-currency
 market buy sizing for `conditional` and regular market orders only.
 A sell with `reduceOnly` or `close` is sent as a plain cash sell: it can only

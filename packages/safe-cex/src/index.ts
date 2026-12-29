@@ -471,6 +471,7 @@ export type { OHLCVFrameRejection, OrderBookFrameRejection } from './exchanges/b
 export {
   attachedStopStartsWhenWhole,
   enforcesReduceOnly,
+  linkedSellExits,
   reduceOnlyMarket,
   refusesRestingEntryLegs,
 } from './exchanges/base';
