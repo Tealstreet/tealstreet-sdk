@@ -889,14 +889,12 @@ fn a_gone_entry_does_not_cut_a_large_cancel_short() {
         let (many, sent, ends) = cancel_many(1_300, lost);
         assert!(many.iter().all(|id| sent.contains(id)), "{lost}");
         assert_eq!(ends.len(), 1, "one terminal");
-        if !lost {
-            assert!(ends[0].is_ok(), "{:?}", ends[0]);
-            continue;
-        }
-        let error = ends[0].as_ref().expect_err("the stop is unconfirmed");
+        // The entry never had a take-profit here, so one it can't find is still warned about.
+        let error = ends[0].as_ref().expect_err("a leg is unconfirmed");
         let rows = statuses(error);
-        assert!(rows[1..].iter().all(|row| row == "applied"));
+        assert_eq!(rows[0], if lost { "unknown" } else { "applied" });
+        assert!(rows[1..].iter().all(|row| row == "applied"), "{lost}");
         let warned = error.message.contains("the stop-loss of cancelled entry 1");
-        assert!(warned, "{}", error.message);
+        assert_eq!(warned, lost, "{}", error.message);
     }
 }
