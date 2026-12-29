@@ -866,8 +866,11 @@ const READS_PER_BOUND: usize = 20;
 /// entry whose read gets none keeps its legs.
 fn admit_gone_read(cx: &mut Cx<'_, Pending>, job: &mut Job, context: &Context) {
     while let Some(CascadeStep::Gone(index)) = job.steps.front().and_then(|step| step.cascade) {
-        if job.bounded_reads > 0 && cx.now < context.deadline() {
-            cx.end_independent_writes(context);
+        // Kept while a write is uncertain: then its reads still count.
+        if job.bounded_reads > 0
+            && cx.now < context.deadline()
+            && cx.end_independent_writes(context)
+        {
             job.bounded_reads = 0;
         }
         let bounded = match job.bounded_reads {

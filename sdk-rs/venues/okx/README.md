@@ -275,7 +275,7 @@ status, an unreadable answer, a timeout, a dropped connection) keeps only that e
 other cancels still go out. The reads go out behind every
 plain cancel, which never waits for them, and before the stops. The bound of 120 s that lets the other
 cancels go on is taken as a read goes out, and anew after each read that comes back in time. After 20
-reads in a row without any answer the entries left are not read, and their legs are kept. The same goes
+reads that time out in a row the entries left are not read, and their legs are kept. The same goes
 where the engine gives no bound, as when the last plain batch had a refused order.
 
 `51400` stays quiet behind any genuine sibling failure, its row Unknown. On the protective cancel/replace path, which still
