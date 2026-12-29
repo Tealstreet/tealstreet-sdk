@@ -32,6 +32,7 @@ pub fn config(resume_grace: Duration) -> Config {
             safe_cex_exchange_server::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
         ),
         resident_transfer: false,
+        router_transfer_key: None,
     }
 }
 

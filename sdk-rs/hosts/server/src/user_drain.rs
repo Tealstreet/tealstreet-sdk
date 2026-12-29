@@ -724,6 +724,7 @@ mod tests {
                 router_lease: Default::default(),
                 idle_release_ttl: TTL,
                 resident_transfer: false,
+                router_transfer_key: None,
             },
             transfer: Arc::new(crate::resident_transfer::TransferState::new(false)),
             started: std::time::Instant::now(),
