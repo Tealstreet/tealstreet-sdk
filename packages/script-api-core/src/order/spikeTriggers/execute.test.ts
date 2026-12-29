@@ -497,9 +497,58 @@ describe('a close', () => {
       expect(told).toHaveBeenCalledExactlyOnceWith(undefined);
     });
 
-    it('still drops every stop of the closed position in one-way mode', async () => {
-      const { told, cancelled } = await run('long', [longStop, shortEntry], {});
-      expect(cancelled).toEqual(['long-stop', 'short-entry']);
+    it.each([
+      ['refused', refused, { cause: 'refused', reason: 'Insufficient margin' }],
+      ['unconfirmed', unknown, { cause: 'unconfirmed' }],
+    ])('names the kept order too when its own cancel was %s', async (_, error, said) => {
+      const h = setup(
+        { cancel: vi.fn(async () => Promise.reject(error())) },
+        { orders: [longStop, shortEntry], positions: [long, short], loaded: complete, ...hedged },
+      );
+      const told = vi.fn();
+      void h.send(close()).then(told);
+      await pass(1_000);
+      h.exchange.store.positions = [short];
+      await pass(60_000);
+      expect(told).toHaveBeenCalledExactlyOnceWith({ ...said, mayOpen: true, keptUnknown: true });
+    });
+  });
+
+  describe('with one position on the market', () => {
+    const plainStop = { ...stop, id: 'plain-stop', reduceOnly: false };
+    const run = async (position: object, orders: object[], store: object = {}) => {
+      const h = setup(
+        {},
+        { orders, positions: [position], loaded: { positions: true, positionsComplete: true, orders: true }, ...store },
+      );
+      const told = vi.fn();
+      void h.send(close()).then(told);
+      await pass(1_000);
+      h.exchange.store.positions = [];
+      await pass(60_000);
+      return { told, cancelled: h.deps.cancel.mock.calls.flatMap(([rows]: any) => rows.map((o: any) => o.id)) };
+    };
+
+    it('drops every stop of a position known to be one-way', async () => {
+      const { told, cancelled } = await run({ ...long, positionMode: 'oneway' }, [stop, plainStop], {
+        options: { isHedged: false },
+      });
+      expect(cancelled).toEqual(['sl-1', 'plain-stop']);
+      expect(told).toHaveBeenCalledExactlyOnceWith(undefined);
+    });
+
+    it('takes an unknown mode for no proof: a plain stop stays, and that is told', async () => {
+      // the account's flag reads false before the mode is known
+      const { told, cancelled } = await run(long, [stop, plainStop], { options: { isHedged: false } });
+      expect(cancelled).toEqual(['sl-1']);
+      expect(told).toHaveBeenCalledExactlyOnceWith({ cause: 'sideUnknown', mayOpen: true });
+    });
+
+    it('believes the position an order names while the mode is unknown', async () => {
+      const named = { ...plainStop, positionSide: 'long' };
+      const other = { ...plainStop, id: 'other', positionSide: 'short' };
+      const { told, cancelled } = await run(long, [named, other]);
+      expect(cancelled).toEqual(['plain-stop']);
       expect(told).toHaveBeenCalledExactlyOnceWith(undefined);
     });
   });
@@ -513,6 +562,7 @@ describe('a close', () => {
         firingId: 'f1',
         orderIds: ['sl-1'],
         message: expect.objectContaining({ key: 'trade.spike-trigger-stops-kept-unproven' }),
+        close: { symbol: 'BTCUSDT', positionSide: 'long', unknownIds: [], openingIds: [] },
       },
     ]);
   });

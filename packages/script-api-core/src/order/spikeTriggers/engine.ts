@@ -114,6 +114,20 @@ export type SpikeAccountView = {
   readonly autoStopLabels: readonly string[];
 };
 
+/** A filled close's stops, and what to say of them where nothing newer is known. */
+export type SpikeStopsHeld = {
+  readonly orderIds: readonly string[];
+  readonly message: SpikeMessage;
+  /** What a later host needs to say it from what it sees itself, once it can prove the position closed. */
+  readonly close?: {
+    readonly symbol: string;
+    readonly positionSide: 'long' | 'short';
+    /** Of `orderIds`: those that may be the other hedge position's, and those that open a position when they trigger. */
+    readonly unknownIds: readonly string[];
+    readonly openingIds: readonly string[];
+  };
+};
+
 /** A running firing as a page closing now would leave it. */
 export type SpikeUnfinished = {
   readonly firingId: string;
@@ -123,7 +137,7 @@ export type SpikeUnfinished = {
   readonly message: SpikeMessage | null;
   readonly resting: readonly { readonly orderIds: readonly string[]; readonly order: SpikeMessage }[];
   /** Added by the host: a filled close's stops while it waits to cancel them, told only if one is still open. */
-  readonly stops?: { readonly orderIds: readonly string[]; readonly message: SpikeMessage };
+  readonly stops?: SpikeStopsHeld;
 };
 
 /** `now` is a monotonic clock in ms. Every call also meets the deadlines already due. */
