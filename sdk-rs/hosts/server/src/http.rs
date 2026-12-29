@@ -97,6 +97,8 @@ fn router_with_access(app: Arc<App>, access: Arc<crate::access::Verifier>) -> Ro
         idle_release_ttl: app.config.idle_release_ttl,
         heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
         transfer: app.transfer.clone(),
+        router_transfer_key: app.config.router_transfer_key,
+        attempts: crate::resident_transfer::AttemptStore::new(),
     });
     let weak = Arc::downgrade(&app.registry);
     tokio::spawn(async move {
@@ -126,7 +128,7 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
         .route(
             "/lease/router-heartbeat",
             post(router_heartbeat)
-                .with_state(proof)
+                .with_state(proof.clone())
                 .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
         )
         .route(
@@ -152,6 +154,26 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
         )
         .route("/admin/resident-transfer/arm", post(transfer_arm))
         .route("/admin/resident-transfer/disarm", post(transfer_disarm))
+        .route(
+            "/proof/resident-transfer/offer",
+            post(transfer_offer)
+                .with_state(proof.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::resident_transfer::TRANSFER_BODY_LIMIT,
+                )),
+        )
+        .route(
+            "/proof/resident-transfer/status",
+            post(transfer_status)
+                .with_state(proof.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/proof/resident-transfer/discard",
+            post(transfer_discard)
+                .with_state(proof)
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
         .route("/capabilities", get(capabilities).options(preflight))
         .route(
             "/account/capabilities",
@@ -309,6 +331,8 @@ struct Proof {
     heartbeat_limiter: crate::access::Limiter,
     idle_release_ttl: Duration,
     transfer: Arc<crate::resident_transfer::TransferState>,
+    router_transfer_key: Option<ed25519_dalek::VerifyingKey>,
+    attempts: crate::resident_transfer::AttemptStore,
 }
 
 impl Proof {
@@ -738,6 +762,130 @@ async fn transfer_disarm(
     }
     app.transfer.disarm();
     axum::Json(json!({"disarmed": true, "bootId": crate::state::boot_id()})).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Resident transfer proof routes (TEAL-782 §6.3–6.5)
+// ---------------------------------------------------------------------------
+
+/// Shared envelope + body-digest check for transfer proof routes.
+fn verify_transfer_envelope<'a>(
+    headers: &'a HeaderMap,
+    body: &[u8],
+    expected_op: &str,
+    router_key: &ed25519_dalek::VerifyingKey,
+) -> Result<crate::resident_transfer::Envelope, Response> {
+    let header_value = headers
+        .get("X-Tealstreet-Transfer-Envelope")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
+    let now_ms = crate::accounts::now_ms();
+    let envelope =
+        crate::resident_transfer::Envelope::parse_and_verify(header_value, router_key, now_ms)
+            .map_err(|reason| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"error": reason, "bootId": crate::state::boot_id()})),
+                )
+                    .into_response()
+            })?;
+    envelope.verify_body(body).map_err(|reason| {
+        (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": reason, "bootId": crate::state::boot_id()})),
+        )
+            .into_response()
+    })?;
+    if envelope.op != expected_op {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": "envelope-op-mismatch", "bootId": crate::state::boot_id()})),
+        )
+            .into_response());
+    }
+    Ok(envelope)
+}
+
+fn no_store_json_response(status: StatusCode, body: serde_json::Value) -> Response {
+    let mut response = (status, axum::Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn transfer_offer(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let Some(router_key) = &proof.router_transfer_key else {
+        return no_store_json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "transfer-not-configured", "bootId": crate::state::boot_id()}),
+        );
+    };
+    let envelope = match verify_transfer_envelope(&headers, &body, "offer", router_key) {
+        Ok(e) => e,
+        Err(response) => return response,
+    };
+    let Ok(request) =
+        serde_json::from_slice::<crate::resident_transfer::OfferRequest>(&body)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let now_ms = crate::accounts::now_ms();
+    let max_residents = 64; // TODO: derive from config/registry
+    match proof.transfer.handle_offer(&request, &envelope, now_ms, max_residents, &proof.attempts) {
+        Ok(body) => no_store_json_response(StatusCode::OK, body),
+        Err((status, body)) => {
+            no_store_json_response(StatusCode::from_u16(status).unwrap_or(StatusCode::CONFLICT), body)
+        }
+    }
+}
+
+async fn transfer_status(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let Ok(request) =
+        serde_json::from_slice::<crate::resident_transfer::StatusRequest>(&body)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    no_store_json_response(
+        StatusCode::OK,
+        crate::resident_transfer::handle_status(&request, &proof.attempts),
+    )
+}
+
+async fn transfer_discard(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let Ok(request) =
+        serde_json::from_slice::<crate::resident_transfer::DiscardRequest>(&body)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    no_store_json_response(
+        StatusCode::OK,
+        crate::resident_transfer::handle_discard(&request, &proof.attempts),
+    )
 }
 
 pub fn capabilities_json() -> serde_json::Value {
@@ -1603,6 +1751,8 @@ mod tests {
             heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
             idle_release_ttl: Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS),
             transfer: Arc::new(crate::resident_transfer::TransferState::new(false)),
+            router_transfer_key: None,
+            attempts: crate::resident_transfer::AttemptStore::new(),
         });
         let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
         let now = now_ms();
@@ -1714,6 +1864,8 @@ mod tests {
             idle_release_ttl: ttl,
             heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
             transfer: Arc::new(crate::resident_transfer::TransferState::new(false)),
+            router_transfer_key: None,
+            attempts: crate::resident_transfer::AttemptStore::new(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1901,6 +2053,8 @@ mod tests {
             heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
             idle_release_ttl: Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS),
             transfer: Arc::new(crate::resident_transfer::TransferState::new(false)),
+            router_transfer_key: None,
+            attempts: crate::resident_transfer::AttemptStore::new(),
         });
         let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
         let mut headers = HeaderMap::new();
