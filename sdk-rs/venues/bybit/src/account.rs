@@ -4304,11 +4304,14 @@ impl BybitLinear {
             return;
         }
         // Issued too soon after a symbol's frame: this read cannot speak for it.
-        let frames = &mut self.account.position_frames_at;
-        frames.retain(|_, at| join.issued_at - *at < POSITION_FRAME_GUARD_MS);
-        let frame_held = !frames.is_empty();
-        let frame_guarded = frames.clone();
-        let frame_guarded = |symbol: &str| frame_guarded.contains_key(symbol);
+        // The times stay: a close's own read may have gone out before the frame.
+        let frames = self.account.position_frames_at.iter();
+        let frame_guarded: HashSet<String> = frames
+            .filter(|(_, at)| join.issued_at - **at < POSITION_FRAME_GUARD_MS)
+            .map(|(symbol, _)| symbol.clone())
+            .collect();
+        let frame_held = !frame_guarded.is_empty();
+        let frame_guarded = |symbol: &str| frame_guarded.contains(symbol);
         let mut best = best_positions(
             join.rows
                 .into_iter()
