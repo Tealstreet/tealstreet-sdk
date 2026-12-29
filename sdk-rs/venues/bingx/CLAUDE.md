@@ -9,8 +9,9 @@ alongside `invalidInput` / `notSent` so callers can warn based on the typed refu
 
 BingX swap LIMIT price moves use `cancelReplace`, which has no mode that keeps the original
 when the new order is refused. Quantity bounds and `tradeMinUSDT` are refused `notSent` first;
-a reply that cancelled without a replacement says so, and other backend refusals say the order
-may have been cancelled and end Unknown, so the orders are re-read (TEAL-32). See `sdk-rs/venues/bingx/README.md`.
+a reply that cancelled and names the new order failed is a refusal, not Unknown, and other
+backend refusals say the order may have been cancelled and end Unknown, so the orders are
+re-read (TEAL-32). See `sdk-rs/venues/bingx/README.md`.
 
 Cancelling an unfilled single-lot BingX bracket entry also cancels its linked TP/SL legs
 (TEAL-179), as on OKX; a partly filled entry keeps them. BingX keeps `clientOrderId` on
@@ -49,6 +50,13 @@ Resolved proof chains compact at capacity, and proofs age with their retained
 or pending leg client. Routine confirmed moves must not exhaust global pending
 capacity; aged identity replay remains a per-client ambiguity.
 Proof membership uses per-query sets to avoid nested proof scans during import.
+
+A moved stop or take profit whose replacement BingX definitely refuses puts the original
+back once at its old trigger (protection Restored, TEALSTREET-NEXT-EK1); #3828's "no
+put-back" still holds for unclear outcomes and TP/SL links seen during the move; a row the
+stream only dropped is read once first. Replays send an enabled
+`stopGuaranteed`/`priceProtect` as a string and leave a disabled one out: BingX types them as
+strings, and the replayed JSON boolean drew 109400. TypeScript has no flag replay or put-back.
 
 The Spot public socket always subscribes `BTC-USDT@ticker`, followed or not, because the
 data-silence limit watches only that stream (TEAL-1312; same reason as Binance Spot's ticker

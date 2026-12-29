@@ -4294,6 +4294,23 @@ fn tighten_before_an_entry(world: &mut World) -> SidePass {
     pass
 }
 
+// the opening goes on: the exchange took the move, though its row still reads updating
+#[test]
+fn a_pre_entry_tighten_ends_with_its_accepted_move() {
+    let mut world = World::new();
+    world.exchange = "okx".into();
+    world.set_orders(vec![stop("loose", 57_000.0)]);
+    world.venue = Box::new(|action, orders| {
+        if let (Action::Amend { .. }, Some(row)) = (action, orders.first_mut()) {
+            Rc::make_mut(row).status = OrderStatus::Updating;
+        }
+        ok_venue(action, orders)
+    });
+    let pass = tighten_before_an_entry(&mut world);
+    assert_eq!(pass.tighten_result(), Some(&TightenResult::Done));
+    assert!(world.placed().is_empty(), "{:?}", world.sent);
+}
+
 #[test]
 fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
     let mut world = World::new();

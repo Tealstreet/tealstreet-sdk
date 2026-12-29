@@ -50,7 +50,10 @@ When that bare omission is the only evidence and `cancelReplace` succeeded, the
 command signs one Query Order read of the ORIGINAL order (5 s bound) before it
 settles (TEAL-510). A closing limit or stop moved by cancel then place earns
 the same read after its placement succeeds (TEALSTREET-NEXT-F8G). Only a row that meets the open-orders absence rule (same id,
-complete metadata, no parent, group or non-zero TP/SL) clears the warning. That
+complete metadata, no parent, group or non-zero TP/SL) clears the warning. A take profit
+or stop may name a parent: BingX's `li` is the entry it belongs to, not TP/SL on it, and
+the row that closes it is often the first to carry it, so that link neither warns nor
+fences the closed order. That
 rule does not ask whether the order could be replayed: a stop's re-read row is
 CANCELLED and carries BingX's `positionID`/`stopGuaranteed`, so judging it by the
 replay rule kept the warning on every stop move (TEALSTREET-NEXT-F94). A
@@ -136,16 +139,38 @@ the move `notSent`. The final Claim of the first destructive write (the
 on any re-sign. It uses the release time and current receipts, with no I/O, so a
 reference that moved or aged after admission still refuses `notSent`.
 
-A reply with a successful `cancelResult` and no accepted replacement says the
-order was cancelled, and is Unknown. That statement stays when the order's TP/SL also
-became unconfirmed, as when the stream drops its row before the reply; the TP/SL warning
-is added to it (FG0/FFZ). `cancelMsg`/`replaceMsg` are kept as the venue's reason. BingX's
+A reply with a successful `cancelResult` whose `newOrderResult`/`replaceResult` says
+the new order failed, with nothing beside it that contradicts that, is a refusal: the
+cancel is reported as applied, the replacement as `Rejected` with BingX's reason, and the
+command is not Unknown (unlike legacy TS, which gave no reason and kept the original in its
+store until a re-read). A successful cancel with a missing, unread or contradictory result,
+or a duplicate client ID, says the order was cancelled and is Unknown.
+`cancelReplace` is sent only for an order proven free of TP/SL, so a failure that placed
+nothing names TP/SL only when they, or an open row that could not rule them out, were seen
+during the move. The stream dropping the cancelled row before the reply is neither
+(FG0/FFZ). `cancelMsg`/`replaceMsg` are kept as the venue's reason. BingX's
 limit on open orders is not checked first, so it can still cost the original. Every other non-gateway refusal of the whole
 request says the order may have been cancelled. It is also Unknown, so the orders
 are re-read, even when the code table lists the code as a definite refusal.
 Gateway codes (100xxx), stale timestamps and missing-order replies precede the
 cancel: they claim neither and keep their outcome. None is ever resent.
-Protective edits are cancel, confirm, place, with no automatic put-back (#3828).
+Protective edits are cancel, confirm, place (#3828). When BingX definitely refuses
+the replacement of a moved stop or take profit, the original goes back once at its old
+trigger, with its own type, size and enabled native flags, and the edit fails with
+protection Restored and no single outcome, since every step is known
+(TEALSTREET-NEXT-EK1). Without BingX's own copy of the order the result says the stop did
+not move, never "unchanged", and names a size the market's step changed.
+A put-back that is refused too ends Unprotected; an unclear replacement, or one sent in
+several parts (Unprotected if refused), puts nothing back. A TP/SL link seen during the move
+stops the put-back until it is sent, and after that keeps the "check TP/SL" warning. The
+stream dropping the cancelled row is no such link: one read of that order settles it, before
+the put-back if the row was already gone. Nor is the entry that a take profit or stop belongs
+to (`li`). BingX types `stopGuaranteed` and `priceProtect` as
+strings; the replay sent `stopGuaranteed` as the JSON boolean its row carried, the only
+difference from placement's set, and drew 109400 after the cancel had landed. An enabled flag
+now goes out as a string, a disabled one (BingX's default) is left out as placement does, and a
+numeric one refuses the edit before the cancel. The TypeScript reference does neither half: it
+re-places with placement's own parameters, replays no native flag and puts nothing back.
 The cancel reply alone must prove the id, terminal status and zero fill. A local
 row that changed or filled contradicts it; a row an orders snapshot dropped after
 the cancel was sent does not (TEALSTREET-NEXT-EM6).
@@ -250,6 +275,8 @@ calls, and its preflight carries a read role. After each linked entry's cancel:
    way (an error status, an unreadable answer, a timeout, a dropped connection) keeps only
    that entry's stops; the other cancels still go out. A named stop whose client ID is
    not known here counts as the entry's when it is on the same symbol and opposite side.
+   The same goes for an entry whose own cancel BingX refuses: it is still open, so its named
+   stops, and those that count as its own, are kept.
 3. Each leg the entry names that this client placed is read by the order ID
    BingX gave it (`GET /openApi/swap/v2/trade/order?orderId`). It is cancelled
    only if BingX reports it NEW, PENDING, WORKING or PARTIALLY_FILLED, with that

@@ -1,7 +1,9 @@
 //! Each command is one Preflight and one streamed serial Plan: ordered,
 //! non-retried writes, each call bounded on its own.
 use crate::{Okx, Pending, sign, wire};
-use safe_cex_engine::cancel_split::{CancelGroup, HELD_LEG, rows_by_order};
+use safe_cex_engine::cancel_split::{
+    CancelGroup, HELD_LEG, PART_FILLED_LEG, kept_leg, rows_by_order,
+};
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Released, Row, SatisfiedIntent, Verdict,
     WriteFact,
@@ -430,6 +432,8 @@ struct Job {
     brackets: Vec<Bracket>,
     /// Native ids of every regular order this command cancels, cascade read or not.
     cancelling_regular: Vec<String>,
+    /// Gone entries' reads sent under the bound now held.
+    bounded_reads: usize,
     /// Ids cancelled from a kept copy, whose row a snapshot dropped (TEAL-289).
     lost: Vec<String>,
     /// The order ids this plain cancel was asked for, leg suffixes kept.
@@ -620,7 +624,14 @@ impl Cascade {
 const NOTE_BUDGET: usize = 3_500;
 /// Without a cascade or an unlinked lot the detail is the plain cancel report.
 fn bounded_notes(cascade: &[Cascade], unlinked: &[String], notes: Vec<String>) -> String {
-    let detailed = notes.join_with(". ");
+    let mut detailed = String::new();
+    for note in &notes {
+        // A whole sentence brings its own full stop.
+        if !detailed.is_empty() {
+            detailed.push_str(if detailed.ends_with('.') { " " } else { ". " });
+        }
+        detailed.push_str(note);
+    }
     let cascade: Vec<&str> = cascade
         .iter()
         .filter(|c| c.bracket())
@@ -778,9 +789,9 @@ impl CancelReport {
         };
     }
 
-    /// A live entry keeps its stop: takes the legs of the refused `entries` out of the cancels
-    /// still to be sent, and reports each as not sent.
-    fn hold_legs(&mut self, entries: &[&str], steps: &mut VecDeque<Step>) {
+    /// A live or filled entry keeps its stop: takes the legs of `entries` out of the cancels
+    /// still to be sent, and reports each as not sent with `why`.
+    fn hold_legs(&mut self, entries: &[&str], why: &str, steps: &mut VecDeque<Step>) {
         let held: Vec<String> = (self.linked.iter())
             .filter(|(entry, _)| entries.contains(&entry.as_str()))
             .map(|(_, algo)| algo.clone())
@@ -798,8 +809,12 @@ impl CancelReport {
                 return true;
             }
             for row in out {
-                self.left.push(format!("{}: {HELD_LEG}", row.id()));
-                let error = VenueError::new(HELD_LEG).outcome(Outcome::NotSent);
+                if why == PART_FILLED_LEG {
+                    self.unconfirmed.push(kept_leg(row.id(), why));
+                } else {
+                    self.left.push(format!("{}: {why}", row.id()));
+                }
+                let error = VenueError::new(why).outcome(Outcome::NotSent);
                 let result = ElementResult::NotSent {
                     error: Some(Box::new(error)),
                 };
@@ -817,13 +832,8 @@ impl CancelReport {
 }
 /// 51400 covers a filled entry, whose stop now protects a position. So an entry with a named leg
 /// still to cancel is read first, and only a cancel with nothing filled lets that leg go.
-/// `independent`: the cancels behind a read still go out when it gets no answer.
-fn read_gone_entries(
-    job: &mut Job,
-    acks: &[Ack<'_>],
-    requested: &[Requested],
-    mut independent: impl FnMut() -> bool,
-) {
+/// The read waits behind the plain cancels, which no slow answer may hold up.
+fn read_gone_entries(job: &mut Job, acks: &[Ack<'_>], requested: &[Requested]) {
     let regular = |step: &Step| step.path == "/api/v5/trade/cancel-batch-orders";
     let at = (job.steps.iter().position(|step| !regular(step))).unwrap_or(job.steps.len());
     for (ack, target) in acks.iter().zip(requested) {
@@ -834,7 +844,7 @@ fn read_gone_entries(
         }
         let index = job.cancelling_regular.iter().position(|own| own == entry);
         match (index, step("/api/v5/trade/order", &(), 0, false)) {
-            (Some(index), Ok(mut read)) if independent() => {
+            (Some(index), Ok(mut read)) => {
                 read.query = Some(format!(
                     "instId={}&ordId={}",
                     safe_cex_engine::url::encode_component(&target.inst_id),
@@ -843,8 +853,45 @@ fn read_gone_entries(
                 read.cascade = Some(CascadeStep::Gone(index));
                 job.steps.insert(at, read);
             }
-            _ => job.cancel_report.hold_legs(&[entry], &mut job.steps),
+            _ => job
+                .cancel_report
+                .hold_legs(&[entry], HELD_LEG, &mut job.steps),
         }
+    }
+}
+/// Unanswered reads of 5 s each that one bound of 120 s has room for.
+const READS_PER_BOUND: usize = 20;
+/// Takes the bound for a gone entry's read only as that read goes out: with it, a lost read
+/// stops nothing else. A read that came back in time lets the next one take a new bound. An
+/// entry whose read gets none keeps its legs.
+fn admit_gone_read(cx: &mut Cx<'_, Pending>, job: &mut Job, context: &Context) {
+    while let Some(CascadeStep::Gone(index)) = job.steps.front().and_then(|step| step.cascade) {
+        if job.bounded_reads > 0 && cx.now < context.deadline() {
+            cx.end_independent_writes(context);
+            job.bounded_reads = 0;
+        }
+        let bounded = match job.bounded_reads {
+            0 => (cx.plan_independent_writes(context, 120, 120_000)).is_ok(),
+            reads => reads < READS_PER_BOUND,
+        };
+        if bounded {
+            job.bounded_reads += 1;
+            return;
+        }
+        job.steps.pop_front();
+        let entry = job.cancelling_regular[index].clone();
+        (job.cancel_report).hold_legs(&[&entry], HELD_LEG, &mut job.steps);
+    }
+}
+/// The bound is not for the orders the trader named, nor one read's for another entry's legs.
+fn end_cleanup(cx: &mut Cx<'_, Pending>, job: &mut Job, context: &Context) {
+    let next = job.steps.front().and_then(|step| step.cascade);
+    if matches!(next, Some(CascadeStep::Gone(_))) {
+        return;
+    }
+    let read = std::mem::take(&mut job.bounded_reads) > 0;
+    if read || next.is_none() {
+        cx.end_independent_writes(context);
     }
 }
 fn own_rows(
@@ -3515,9 +3562,16 @@ impl Okx {
                     .then(|| crate::gone_order::order_end(response.body, &entry))
                     .flatten();
                 let row = rows.ok().and_then(|rows| rows.into_iter().next());
-                let unfilled = (row.as_ref()).is_some_and(|row| row.acc_fill_sz.parse() == Ok(0.0));
-                if end != Some(OrderEnd::Cancelled) || !unfilled {
-                    job.cancel_report.hold_legs(&[&entry], &mut job.steps);
+                let filled = (row.as_ref()).and_then(|row| row.acc_fill_sz.parse::<f64>().ok());
+                let kept = match (end, filled) {
+                    (Some(OrderEnd::Cancelled), Some(0.0)) => None,
+                    (Some(OrderEnd::Cancelled), Some(filled)) if filled > 0.0 => {
+                        Some(PART_FILLED_LEG)
+                    }
+                    _ => Some(HELD_LEG),
+                };
+                if let Some(why) = kept {
+                    (job.cancel_report).hold_legs(&[&entry], why, &mut job.steps);
                 }
                 if let Some(end) = end {
                     let market = row.and_then(|row| cx.store.market_by_id(row.inst_id));
@@ -3533,6 +3587,7 @@ impl Okx {
         for (offset, next) in follow.into_iter().enumerate() {
             job.steps.insert(offset, next);
         }
+        admit_gone_read(cx, job, &request.context);
         let plan = job.plan.clone().expect("admitted Plan");
         if job.steps.is_empty() {
             if let Some(refusal) = (job.cancel_report).refusal(response.status, &job.cascade) {
@@ -3543,7 +3598,10 @@ impl Okx {
         }
         let call = next_call(job);
         match cx.continue_serial_plan(&plan, &request.slot, &request.context, call) {
-            Ok(slot) => self.issue(cx, request.command, slot),
+            Ok(slot) => {
+                end_cleanup(cx, job, &request.context);
+                self.issue(cx, request.command, slot)
+            }
             Err(reason) => {
                 let error = VenueError::new(reason.venue_error().message);
                 self.end(cx, request.command, Some(&request), error, false);
@@ -4452,11 +4510,9 @@ impl Okx {
                 .filter(|(ack, _)| !matches!(ack.s_code, "" | "0" | "51400"))
                 .map(|(_, target)| target.id())
                 .collect();
-            job.cancel_report.hold_legs(&refused, &mut job.steps);
-            read_gone_entries(job, &acks, &requested, || {
-                let admitted = cx.plan_independent_writes(&request.context, 120, 120_000);
-                admitted.is_ok()
-            });
+            job.cancel_report
+                .hold_legs(&refused, HELD_LEG, &mut job.steps);
+            read_gone_entries(job, &acks, &requested);
             // 51400 covers a fill too: each such order's own status decides (TEAL-1262).
             for (ack, target) in acks.iter().zip(&requested) {
                 if ack.s_code == "51400" {
@@ -4500,6 +4556,7 @@ impl Okx {
         } else {
             job.effective = true;
         }
+        admit_gone_read(cx, job, &request.context);
         let cancel_refusal = if job.steps.is_empty() {
             job.cancel_report.refusal(response.status, &job.cascade)
         } else {
@@ -4524,7 +4581,12 @@ impl Okx {
         } else {
             let (call, swaps) = (next_call(job), job.swap.is_some());
             match self.next_slot(cx, &plan, &request, call) {
-                Ok(slot) => self.issue(cx, request.command, slot),
+                Ok(slot) => {
+                    if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+                        end_cleanup(cx, job, &request.context);
+                    }
+                    self.issue(cx, request.command, slot)
+                }
                 Err(reason) => {
                     let mut error = VenueError::new(reason.venue_error().message);
                     if swaps {
@@ -5738,6 +5800,7 @@ fn job(steps: Vec<Step>, finish: Finish) -> Job {
         cascade: Vec::new(),
         brackets: Vec::new(),
         cancelling_regular: Vec::new(),
+        bounded_reads: 0,
         lost: Vec::new(),
         named: Vec::new(),
     }

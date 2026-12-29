@@ -1316,6 +1316,11 @@ impl crate::engine::CoreCx<'_> {
         if body.serial.as_ref().is_some_and(|serial| serial.settled) {
             return Err(Error::Invalid);
         }
+        // Refused here, the adapter still holds the Plan and can answer for every order.
+        self.io
+            .core
+            .request_contexts
+            .independent_credit_left(plan.owner())?;
         let index = body.schedule.ordinal(slot)?;
         let entry = &body.entries[index];
         if entry.credit != Credit::Unissued

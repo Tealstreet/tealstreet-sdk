@@ -225,9 +225,13 @@ fails construction.
   dispatch. The private socket sends `public/login` with the same fields and id
   `"login"`. That reply is the only auth evidence; interests wait for it.
 - **Subaccount.** `private/get_subaccounts {wallet}` when none is configured:
-  one id is used; none refuses startup ("deposit on Derive first"); several refuse
-  startup ("choose one in the account settings"). Error codes 14xxx are
-  authentication refusals and fail startup before the first snapshot.
+  one id is used; none refuses startup ("deposit on Derive first"). Derive gives every wallet
+  a [fallback subaccount](https://docs.derive.xyz/trading/managers-and-risk-universes#the-fallback-universe)
+  in risk universe 0 that cannot trade, so several ids are the normal case:
+  `private/get_all_portfolios {wallet}` tells which one that is and it is left out. If several
+  remain, or that read is refused, startup is refused and names the ids. Error codes 14xxx
+  (authentication) and 16xxx (restricted region, disabled account) fail startup before the first
+  snapshot; any other refusal is reported in Derive's words and read again.
 - **Snapshot.** `private/get_trigger_orders {subaccount_id}` and then
   `private/get_subaccount {subaccount_id}` at startup, on a `balances` or `trades`
   frame, and every 10 s. The second carries positions, open orders and margin:

@@ -8,7 +8,9 @@ use crate::wire::{BatchItem, PlacedOrder};
 use crate::{BinanceFutures, Pending};
 use safe_cex_engine::Level;
 use safe_cex_engine::bracket_link::{self, Layout, Note};
-use safe_cex_engine::cancel_split::{CancelGroup, HELD_LEG, rows_by_order};
+use safe_cex_engine::cancel_split::{
+    CancelGroup, HELD_LEG, PART_FILLED_LEG, kept_leg, rows_by_order,
+};
 use safe_cex_engine::classify::{
     CodeTable, Intent, Key, Native, NativeCode, Row, Verdict, WriteFact,
 };
@@ -801,14 +803,18 @@ impl Cascade {
     }
 }
 
-/// An order's own row reports a fill of exactly zero.
-fn nothing_filled(body: &str) -> bool {
+/// How much of the order its own row reports filled.
+fn row_fill(body: &str) -> Option<f64> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Row {
         executed_qty: String,
     }
-    serde_json::from_str::<Row>(body).is_ok_and(|row| row.executed_qty.parse() == Ok(0.0))
+    serde_json::from_str::<Row>(body)
+        .ok()?
+        .executed_qty
+        .parse()
+        .ok()
 }
 
 /// A leg whose cancel Binance never confirmed, named as possibly still open.
@@ -1082,7 +1088,7 @@ impl Job {
 
     /// An entry that may have filled keeps its stop: its named legs still to be cancelled
     /// are not, and each says so. False when it has none left.
-    fn hold_legs(&mut self, entry: &str) -> bool {
+    fn hold_legs(&mut self, entry: &str, why: &str) -> bool {
         let mut held = Vec::new();
         for step in &self.steps {
             if let [planned] = step.as_slice()
@@ -1107,16 +1113,14 @@ impl Job {
             return !held.is_empty();
         };
         for id in &held {
-            let error = VenueError::new(HELD_LEG).outcome(Outcome::NotSent);
+            let error = VenueError::new(why).outcome(Outcome::NotSent);
             let row = ElementResult::NotSent {
                 error: Some(Box::new(error)),
             };
             if let Some(at) = report.cancel_row(id) {
                 report.record(at..at + 1, vec![row], None);
             }
-            report
-                .held
-                .push(format!("Order {id} was not cancelled: {HELD_LEG}."));
+            report.held.push(kept_leg(id, why));
         }
         !held.is_empty()
     }
@@ -1160,7 +1164,7 @@ impl Job {
             }
             // Filled, or already partly filled before the cancel: no read could free them.
             _ => {
-                self.hold_legs(&target.id);
+                self.hold_legs(&target.id, HELD_LEG);
             }
         }
     }
@@ -2192,7 +2196,10 @@ impl BinanceFutures {
         {
             if let Some(job) = self.trading.jobs.get_mut(&command) {
                 job.steps.push_front(step);
-                job.hold_legs(&entry);
+                let cancelled = (job.gone_entries.iter())
+                    .any(|(gone, end)| gone.id == entry && *end == Some(OrderEnd::Cancelled));
+                let part = cancelled && job.cascade[index].fenced == Some(FillEvidence::Fill);
+                job.hold_legs(&entry, if part { PART_FILLED_LEG } else { HELD_LEG });
             }
             self.advance(cx, command);
             return;
@@ -2218,6 +2225,14 @@ impl BinanceFutures {
         let job = self.trading.jobs.get_mut(&command).expect("present");
         job.outstanding = step.len();
         let root = job.context.clone().expect("managed job has an authority");
+        // The cascade's bound is not for the orders the trader named.
+        let named = |planned: &Planned| match &planned.call {
+            Call::Cancel { ids, .. } => !ids.iter().any(|id| job.leg_cancels.contains_key(id)),
+            _ => false,
+        };
+        if job.independent && step.iter().all(named) {
+            job.independent = !cx.end_independent_writes(&root);
+        }
         // A placement's conflicting-order cancel is a cancel leg; an
         // amendment's cancel stays part of the amend.
         let amending = job.amendment.is_some();
@@ -3875,10 +3890,15 @@ impl BinanceFutures {
                 if let Some((_, known)) = gone.find(|(gone, _)| gone.id == read.id) {
                     *known = known.or(end);
                     // Only an entry cancelled with nothing filled lets its named legs go.
-                    if end != Some(OrderEnd::Cancelled)
-                        || !body.as_ref().is_ok_and(|body| nothing_filled(body))
-                    {
-                        job.hold_legs(&read.id);
+                    let filled = body.as_ref().ok().and_then(|body| row_fill(body));
+                    match (end, filled) {
+                        (Some(OrderEnd::Cancelled), Some(0.0)) => {}
+                        (Some(OrderEnd::Cancelled), Some(filled)) if filled > 0.0 => {
+                            job.hold_legs(&read.id, PART_FILLED_LEG);
+                        }
+                        _ => {
+                            job.hold_legs(&read.id, HELD_LEG);
+                        }
                     }
                 }
                 let cascade = &job.cascade[index];

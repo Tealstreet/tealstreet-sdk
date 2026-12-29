@@ -1,4 +1,5 @@
 import type { SpikeUnfinished } from '@tealstreet/script-api-core/src/order/spikeTriggers/engine';
+import type { IsFlat } from '@tealstreet/script-api-core/src/order/spikeTriggers/leftBehind';
 import type { SpikeFirings } from '@tealstreet/script-api-core/src/order/spikeTriggers/types';
 
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -46,7 +47,7 @@ export const createSpikeLeftBehind = (accountKey: string, hostId: string, isRunn
         logger.warn(`spike rules: could not keep what is unfinished: ${String(error)}`);
       }
     },
-    take: (firings: SpikeFirings, isOpen: (orderId: string) => boolean) => {
+    take: (firings: SpikeFirings, isOpen: (orderId: string) => boolean, isFlat?: IsFlat) => {
       let names: string[] = [];
       try {
         names = readdirSync(dir);
@@ -59,7 +60,7 @@ export const createSpikeLeftBehind = (accountKey: string, hostId: string, isRunn
       });
       const rows = files.flatMap((name) => readRows(join(dir, name)));
       for (const name of files) rmSync(join(dir, name), { force: true });
-      return spikeLeftovers(rows, firings, isOpen);
+      return spikeLeftovers(rows, firings, isOpen, isFlat);
     },
   };
 };
