@@ -554,6 +554,31 @@ fn a_leg_this_command_already_cancels_is_not_cancelled_twice() {
     assert!(p.h.done[1].is_ok(), "{:?}", p.h.done);
 }
 
+/// TEAL-1361: BingX drops a stop's client ID, so only this client's own placement ties it to its
+/// entry. An entry that filled before its cancel still keeps that stop.
+#[test]
+fn a_named_leg_known_only_from_its_placement_stays_with_a_filled_entry() {
+    let leg = Order {
+        id: "701".into(),
+        kind: OrderType::StopLoss,
+        side: OrderSide::Sell,
+        client_order_id: None,
+        ..order()
+    };
+    let mut p = Placed::new('s');
+    let entry = p.h.engine.store_mut().order(ENTRY).unwrap().clone();
+    p.h.engine.store_mut().set_orders(vec![entry, leg]);
+    p.cancel(&["701", ENTRY]);
+    p.reply(r#"{"code":80016,"msg":"order not exist"}"#);
+    p.reply(&order_reply(
+        &entry_row("FILLED", "1", SETTLED).replace("eb\"", "es\""),
+    ));
+    assert!(p.h.requests.is_empty(), "{}", url(&p.h));
+    let message = failure(&p.h);
+    assert!(message.contains("already filled"), "{message}");
+    assert!(message.contains("it was kept"), "{message}");
+}
+
 #[test]
 fn an_unlinked_entry_is_cancelled_alone() {
     let mut h = harness(vec![order()]);

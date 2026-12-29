@@ -46,7 +46,7 @@ fn usdm() -> Harness {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 
@@ -79,7 +79,7 @@ fn pm() -> Harness {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 
@@ -113,7 +113,7 @@ fn coinm() -> Harness {
     h.respond("/dapi/v1/openAlgoOrders", 200, "[]");
     let private = h.socket("/ws/coin-key").unwrap();
     h.event(Event::WsOpened { socket: private });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 

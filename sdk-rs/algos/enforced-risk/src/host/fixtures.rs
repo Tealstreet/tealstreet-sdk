@@ -417,6 +417,7 @@ impl World {
             positions_undated: self.positions_undated,
             private_live: true,
             orders_loaded: true,
+            orders_list_read: true,
             orders_stale: self.orders_stale,
             positions_stale: self.positions_stale,
             account_orders_read_at: self.orders_read_at,

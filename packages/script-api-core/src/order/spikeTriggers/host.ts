@@ -6,15 +6,18 @@ import type {
   SpikeMessage,
   SpikeMessageParam,
   SpikeRecordStep,
+  SpikeSendStep,
   SpikeStep,
   SpikeUnfinished,
 } from './engine';
-import type { SpikeAnswer, SpikeExecutor } from './execute';
+import type { SpikeAnswer, SpikeExecutor, SpikeStopsWait } from './execute';
 import type { SpikeFirings } from './types';
 import type { SpikeElection } from './election';
 
+import { joinSpikeMessages } from './messages';
 import { isReadableSpikeRule, spikeRuleId, spikeRuleState } from './rules';
 import { spikeProblemText } from './ruleText';
+import { spikeStopsLeftMessage } from './stopsLeft';
 
 /** One ticker row as `store.subscribeTickerReceipts` reports it (SDK `ticker-interest.md`). */
 export type SpikePriceReceipt = {
@@ -40,7 +43,7 @@ export type SpikeOutcome = {
   readonly ruleId: string;
   /** False until its first order is handed over, so a firing whose claim was never answered reads as unsent. */
   readonly sent: boolean;
-  /** Its steps as sent, not confirmed and not sent, once it stopped partway. */
+  /** Its steps as sent, not confirmed and not sent, once it stopped partway; and the stops its close left open. */
   readonly stopped?: SpikeMessage;
 };
 
@@ -185,13 +188,32 @@ export const createSpikeHost = (deps: SpikeHostDeps) => {
     return (viewed ??= deps.readView(textField(rules, 'symbol'), textField(rules, 'account')));
   };
 
+  /** Filled closes whose stops are still being dealt with, which the engine is done with. */
+  const stopsWaits = new Map<number, SpikeStopsWait>();
+
   const keepUnfinished = () => {
-    const rows = engine.unfinished();
+    unfinished = engine.unfinished();
+    const waits = [...stopsWaits.values()].map(({ firingId, ...stops }) => ({
+      firingId,
+      claimed: true,
+      message: null,
+      resting: [],
+      stops,
+    }));
+    const rows = [...unfinished, ...waits];
     const text = JSON.stringify(rows);
     if (text === saved) return;
     saved = text;
-    unfinished = rows;
     deps.saveUnfinished(rows);
+  };
+
+  type Notes = { readonly steps?: SpikeMessage; readonly stops?: SpikeMessage };
+  /** Each firing's line in the panel: its steps and the stops it left are both kept, whichever came last. */
+  const notes = new Map<string, Notes>();
+  const note = (id: string, ruleId: string, added: Notes) => {
+    const { steps, stops } = { ...notes.get(id), ...added };
+    notes.set(id, { steps, stops });
+    deps.noteOutcome({ id, ruleId }, { stopped: joinSpikeMessages([steps, stops].filter((m) => m !== undefined)) });
   };
 
   const report = (step: SpikeEventStep, before: readonly SpikeUnfinished[]) => {
@@ -202,8 +224,20 @@ export const createSpikeHost = (deps: SpikeHostDeps) => {
         : named;
     // the panel keeps saying it after the notice is gone
     if (step.firingId && step.ruleId && (event !== named || step.kind === 'partlySent'))
-      deps.noteOutcome({ id: step.firingId, ruleId: step.ruleId }, { stopped: event.message });
+      note(step.firingId, step.ruleId, { steps: event.message });
     deps.onEvent(event);
+  };
+
+  const send = async (step: SpikeSendStep) => {
+    const end = await executor.send(step);
+    // cut short, it stays in what is saved, and the next host says that the stops were kept
+    if (disposed || end === 'interrupted') return;
+    if (stopsWaits.delete(step.id)) keepUnfinished();
+    const { action, ruleId, firingId } = step;
+    if (!end || action.kind !== 'close') return;
+    const message = spikeStopsLeftMessage(action, end);
+    note(firingId, ruleId, { stops: message });
+    deps.onEvent({ step: 'event', kind: 'stopsLeft', feed: true, ruleId, firingId, message });
   };
 
   const run = (steps: readonly SpikeStep[]) => {
@@ -221,16 +255,17 @@ export const createSpikeHost = (deps: SpikeHostDeps) => {
       }
       if (step.step === 'send') deps.noteOutcome({ id: step.firingId, ruleId: step.ruleId }, { sent: true });
       if (step.step === 'event') report(step, before);
-      else if (step.step === 'send') void executor.send(step);
+      else if (step.step === 'send') void send(step);
       else if (step.step === 'cancel') void executor.cancel(step);
       else void recordFiring(step);
     }
   };
 
   // answered in a turn of its own: a refusal can come back while the steps around it are still being run
-  const executor = deps.createExecutor((id, result) =>
-    queueMicrotask(() => call((now) => engine.resolve(id, result, view(), now))),
-  );
+  const executor = deps.createExecutor((id, result, stops) => {
+    if (stops) stopsWaits.set(id, stops);
+    queueMicrotask(() => call((now) => engine.resolve(id, result, view(), now)));
+  });
 
   const recordFiring = async (step: SpikeRecordStep) => {
     const answer = await deps.claim(step);

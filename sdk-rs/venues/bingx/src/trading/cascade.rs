@@ -17,7 +17,7 @@ const LINK_PREFIX: &str = "tslk";
 /// `tslk` and 32 lowercase hex digits.
 const STEM_LEN: usize = 36;
 /// Current All Open Orders, conditional orders included.
-const OPEN_ORDERS: &str = "/openApi/swap/v2/trade/openOrders";
+pub(crate) const OPEN_ORDERS: &str = "/openApi/swap/v2/trade/openOrders";
 /// Terminal text is budgeted (about 4 KB); past this the entries are listed instead.
 const NOTE_BUDGET: usize = 3_500;
 
@@ -266,6 +266,19 @@ impl Links {
             .iter()
             .find(|(known, _)| known == id)
             .and_then(|(_, client)| client.as_deref())
+    }
+    /// The stem `order` was placed with, by its own client ID or its native ID here.
+    pub(super) fn stem(&self, order: &Order) -> Option<String> {
+        [order.client_order_id.as_deref(), self.get(&order.id)]
+            .into_iter()
+            .flatten()
+            .map(|id| id.trim().to_ascii_lowercase())
+            .find_map(|id| split_stem(&id).map(|(stem, _)| stem.to_owned()))
+    }
+    /// Whether nothing tells which entry this leg was placed with, if any.
+    pub(super) fn unlinked(&self, leg: &Order) -> bool {
+        let known = [leg.client_order_id.as_deref(), self.get(&leg.id)];
+        self.stem(leg).is_none() && !known.into_iter().flatten().any(plain_id)
     }
     fn unknown(&self, id: &str) -> bool {
         self.placed
@@ -2044,6 +2057,9 @@ fn row(data: Option<&serde_json::value::RawValue>) -> Option<Row> {
     }
 }
 fn reply(status: u16, body: &str) -> Result<Reply<'_>, String> {
+    if status == 0 {
+        return Err("no answer".into());
+    }
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status}"));
     }
@@ -2065,6 +2081,14 @@ pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
         "FAILED" | "REJECTED" => Some(OrderEnd::Cancelled),
         _ => row.cancelled().then_some(OrderEnd::Cancelled),
     }
+}
+/// The order's own row shows it cancelled with a fill of exactly zero.
+pub(super) fn cancelled_unfilled(body: &str, id: &str) -> bool {
+    order_end(body, id) == Some(OrderEnd::Cancelled)
+        && serde_json::from_str::<Reply<'_>>(body)
+            .ok()
+            .and_then(|reply| row(reply.data)?.filled())
+            == Some(0.0)
 }
 fn read_step(link: Link, params: Params) -> Step {
     Step {
@@ -2108,6 +2132,15 @@ fn open_rows(data: Option<&serde_json::value::RawValue>) -> Result<Vec<Row>, Str
                 .ok_or_else(|| "unreadable open order".to_owned())
         })
         .collect()
+}
+/// Whether this open-orders reply, read whole, does not list the order.
+pub(crate) fn not_open(status: u16, body: &str, id: &str) -> bool {
+    reply(status, body)
+        .and_then(|reply| match reply.code {
+            0 => open_rows(reply.data),
+            code => Err(format!("BingX {code}")),
+        })
+        .is_ok_and(|rows| rows.iter().all(|row| row.id() != id))
 }
 
 impl Cascade {
@@ -2176,6 +2209,11 @@ impl Cascade {
     /// Probes a linked entry's cancel queued, to follow every cancel in the command.
     pub(super) fn deferred(&mut self) -> Vec<Step> {
         std::mem::take(&mut self.deferred)
+    }
+
+    /// The entry's own row is asked for, and decides its legs.
+    pub(super) fn reading(&self, index: usize) -> bool {
+        self.entries[index].state == State::Reading
     }
 
     pub(super) fn sent(&mut self, link: Link) {
@@ -2497,6 +2535,7 @@ impl Cascade {
                                 symbol: entry.symbol.clone(),
                                 // Just read open, so "order not exist" proves nothing.
                                 absent_ok: false,
+                                stop: false,
                                 link: Some(link),
                             },
                             role: None,

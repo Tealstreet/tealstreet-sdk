@@ -997,6 +997,22 @@ impl Venue for Okx {
         true
     }
 
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        _order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        trading::SHARED_CANCEL
+    }
+    fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
+        self.bracket_stem(order)
+    }
+    fn acknowledged_cancel_family(&self, id: &str) -> Option<String> {
+        self.acknowledged_stem(id)
+    }
+
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_telemetry::project)
     }
@@ -1022,7 +1038,7 @@ impl Venue for Okx {
         pending: &Pending,
         release: &safe_cex_engine::request_context::HttpRelease,
     ) -> Result<(), safe_cex_engine::VenueError> {
-        self.trailing_release_veto(store, pending, release)
+        self.swap_release_veto(store, pending, release)
     }
     fn managed_sockets() -> bool {
         true
@@ -1191,6 +1207,8 @@ impl Venue for Okx {
                 client_order_lookup: true,
                 symbol_cancel_misses_unseen: true,
                 order_read_covers: true,
+                linked_sell_exits: true,
+                links_resting_exits: true,
                 ..safe_cex_engine::Capabilities::BASE
             };
         }
@@ -1832,6 +1850,9 @@ impl Venue for Okx {
                     };
                     self.account_failed(cx, request, error);
                 }
+                Pending::History(request) => {
+                    self.history_refused(cx, *request, &response, error);
+                }
                 pending => self.request_failed(cx, pending, &error),
             }
             return;
@@ -2180,6 +2201,8 @@ impl Venue for Okx {
                 matches!(pending, Pending::Markets { .. }),
                 safe_cex_engine::startup::public_response_error(status, None, None),
             );
+        } else if let Pending::History(read) = pending {
+            self.history_unanswered(cx, *read, history::unusable(status));
         } else {
             self.on_request_failed(cx, pending, error);
         }
@@ -2273,6 +2296,13 @@ impl Venue for Okx {
         error: safe_cex_engine::VenueError,
     ) {
         match pending {
+            // A lost connection is tried once more; a read that used its 20 s, or never left, is not.
+            Pending::History(read)
+                if error.kind == Some(safe_cex_engine::ErrorKind::Network)
+                    && error.outcome != Some(safe_cex_engine::Outcome::NotSent) =>
+            {
+                self.history_unanswered(cx, *read, error);
+            }
             Pending::History(read) => self.history_failed(cx, *read, error),
             Pending::Closed(read) => Self::closed_http_failed(cx, *read, error),
             Pending::Account(account::Request::Leverage { context, .. }) => {
@@ -2748,6 +2778,8 @@ extern crate self as safe_cex_venue_okx;
 mod freshness_test_support;
 #[cfg(test)]
 mod order_freshness_tests;
+#[cfg(test)]
+mod swap_refusal_tests;
 
 #[cfg(test)]
 mod price_index_tests {

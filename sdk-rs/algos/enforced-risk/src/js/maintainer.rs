@@ -56,6 +56,8 @@ struct ViewData {
     orders_loaded: bool,
     /// `store.loaded.orders === true`, where `orders_loaded` is `!== false`.
     orders_read: bool,
+    /// The same, false where the host does not say.
+    orders_list_read: bool,
     orders_stale: bool,
     positions_stale: bool,
     account_orders_read_at: Option<f64>,
@@ -185,6 +187,7 @@ fn view_of(view: &Wire, state: &AutoStopState, account: &str, now: f64) -> Res<V
         orders_read: view
             .opt("ordersRead")
             .map_or(orders_loaded, |read| read.is_true()),
+        orders_list_read: view.get("ordersRead").is_true(),
         orders_stale: view.get("ordersStale").is_true(),
         positions_stale: view.get("positionsStale").is_true(),
         account_orders_read_at: view.maybe("accountOrdersReadAt")?,
@@ -222,6 +225,7 @@ impl ViewData {
             positions_undated: self.positions_undated,
             private_live: self.private_live,
             orders_loaded: self.orders_loaded,
+            orders_list_read: self.orders_list_read,
             orders_stale: self.orders_stale,
             positions_stale: self.positions_stale,
             account_orders_read_at: self.account_orders_read_at,
@@ -1795,5 +1799,48 @@ impl TraderFullStop {
             edited: input.maybe("edited")?.unwrap_or_default(),
             now: input.get("now").num()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `orders_loaded` stays `!== false`: only the exact "read" makes the list evidence for the planned-stop rules.
+    #[test]
+    fn an_order_list_not_known_to_be_read_is_not_shown_as_read() {
+        for (loaded, read, expected) in [
+            ("", "", (true, false)),
+            (r#","ordersLoaded":true"#, "", (true, false)),
+            (
+                r#","ordersLoaded":true"#,
+                r#","ordersRead":null"#,
+                (true, false),
+            ),
+            (
+                r#","ordersLoaded":true"#,
+                r#","ordersRead":false"#,
+                (true, false),
+            ),
+            (
+                r#","ordersLoaded":true"#,
+                r#","ordersRead":true"#,
+                (true, true),
+            ),
+            (r#","ordersLoaded":false"#, "", (false, false)),
+        ] {
+            let raw = format!(
+                r#"{{"exchangeName":"bybit","orders":[],"positions":[],"trades":{{}}{loaded}{read}}}"#
+            );
+            let wire = Wire::from_json(serde_json::from_str(&raw).unwrap()).unwrap();
+            let settings = crate::settings::with_enforced_risk_defaults(&serde_json::json!({}));
+            let none = serde_json::json!({});
+            let state = AutoStopState::new(settings, &none, &none, &none);
+            let data = view_of(&wire, &state, "main", 0.0).ok().unwrap();
+            let remaining = |_: &Order| None;
+            let view = data.store("BTCUSDT", &remaining);
+            let seen = (view.orders_loaded, view.orders_list_read);
+            assert_eq!(seen, expected, "{raw}");
+        }
     }
 }

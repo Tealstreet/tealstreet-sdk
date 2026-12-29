@@ -1,10 +1,11 @@
-import type { SpikeAccountView, SpikeEngine, SpikeStep } from './engine';
-import type { SpikeAnswer } from './execute';
+import type { SpikeAccountView, SpikeEngine, SpikeSendStep, SpikeStep } from './engine';
+import type { SpikeAnswer, SpikeSendEnd } from './execute';
 import type { SpikeHostDeps, SpikeSettings } from './host';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createSpikeHost, SPIKE_LEFT_BEHIND_WAIT_MS, SPIKE_TICK_MAX_MS } from './host';
+import { SPIKE_EVENT_WEIGHT, spikeMessageText } from './messages';
 import { armSpikeRule, disarmSpikeRule } from './rules';
 import { spikeRule } from './testRule';
 
@@ -57,7 +58,11 @@ const setup = async (over: Partial<SpikeHostDeps> = {}) => {
   } as { [K in keyof SpikeEngine]: ReturnType<typeof vi.fn> };
   const settings: SpikeSettings = { rules: [armed], current: true, revision: 7 };
   const election = { standing: 'holder' as const, takeover: false };
-  const executor = { send: vi.fn(async () => undefined), cancel: vi.fn(async () => undefined), dispose: vi.fn() };
+  const executor = {
+    send: vi.fn(async (): Promise<SpikeSendEnd> => undefined),
+    cancel: vi.fn(async () => undefined),
+    dispose: vi.fn(),
+  };
   let answer!: SpikeAnswer;
   const state = { settings, election, wallOffset: 1_000_000, leads: true };
   const deps: SpikeHostDeps = {
@@ -251,6 +256,98 @@ describe('a firing', () => {
     host.onPrices([price(100)]);
     expect(deps.onEvent).toHaveBeenLastCalledWith(stopped);
     expect(deps.noteOutcome).not.toHaveBeenCalled();
+  });
+
+  describe('whose close left stops', () => {
+    const closing = {
+      ...send,
+      action: { ...send.action, kind: 'close', positionSide: 'long', side: 'sell' },
+    } as SpikeSendStep;
+    const wait = { firingId: 'f1', orderIds: ['sl-1'], message: { key: 'trade.kept', params: {}, text: 'kept' } };
+    const held = { firingId: 'f1', claimed: true, message: null, resting: [], stops: wait };
+    const start = async () => {
+      const h = await setup();
+      let end!: (value: SpikeSendEnd) => void;
+      h.executor.send.mockReturnValueOnce(new Promise((done) => (end = done)));
+      h.engine.observe.mockReturnValueOnce([closing]);
+      h.host.onPrices([price(100)]);
+      h.answer(1, { kind: 'placed', orderIds: ['o1'], sent: 1, filled: 1 }, wait);
+      await flush();
+      return { ...h, end: async (value: SpikeSendEnd) => (end(value), flush()) };
+    };
+    const { firingId: _, ...stops } = wait;
+
+    it.each([
+      [
+        { cause: 'refused', reason: 'Order is locked', mayOpen: false },
+        'Spike rule: BTCUSDT long: the position is closed, but its stops couldn’t be cancelled (Order is locked). Cancel them yourself.',
+      ],
+      [
+        { cause: 'unconfirmed', mayOpen: true },
+        'Spike rule: BTCUSDT long: the position is closed, but we couldn’t confirm that its stops were cancelled. Check your open orders. At least one of them is not reduce-only, so it can open a new position if it triggers.',
+      ],
+      [
+        { cause: 'unproven', mayOpen: false },
+        'Spike rule: BTCUSDT long: we couldn’t confirm that the position closed, so its stops were kept. Check your position and open orders.',
+      ],
+      [
+        { cause: 'open', mayOpen: false },
+        'Spike rule: BTCUSDT long: the position is still open, so its stops were kept. Check your position and open orders.',
+      ],
+      [
+        { cause: 'sideUnknown', mayOpen: true },
+        'Spike rule: BTCUSDT long: the position is closed. Some stop orders were kept, because we couldn’t tell which position they belong to. Check your open orders. At least one of them is not reduce-only, so it can open a new position if it triggers.',
+      ],
+    ] as const)('names the market, the side and why: %o', async (left, text) => {
+      const { deps, end } = await start();
+      expect(deps.onEvent).not.toHaveBeenCalled();
+      await end(left);
+      expect(deps.onEvent).toHaveBeenCalledExactlyOnceWith({
+        step: 'event',
+        kind: 'stopsLeft',
+        feed: true,
+        ruleId: 'r1',
+        firingId: 'f1',
+        message: expect.objectContaining({ text }),
+      });
+      const { message } = vi.mocked(deps.onEvent).mock.calls[0][0];
+      expect(deps.noteOutcome).toHaveBeenLastCalledWith({ id: 'f1', ruleId: 'r1' }, { stopped: message });
+      expect(SPIKE_EVENT_WEIGHT.stopsLeft).toEqual({ severity: 'warning', persistent: true });
+    });
+
+    it.each([true, false])('keeps the steps the firing stopped at on its line: stops told first %o', async (first) => {
+      const { host, engine, deps, end } = await start();
+      const steps = { key: 'trade.steps', params: {}, text: 'Sent: a. Not sent: b' };
+      const partly = { step: 'event', kind: 'partlySent', feed: true, ruleId: 'r1', firingId: 'f1', message: steps };
+      const stop = () => {
+        engine.observe.mockReturnValueOnce([partly]);
+        host.onPrices([price(100)]);
+      };
+      if (!first) stop();
+      await end({ cause: 'open', mayOpen: false });
+      if (first) stop();
+      const { stopped } = vi.mocked(deps.noteOutcome).mock.lastCall![1];
+      const kept = 'the position is still open, so its stops were kept. Check your position and open orders.';
+      expect(stopped!.text).toBe(`Sent: a. Not sent: b Spike rule: BTCUSDT long: ${kept}`);
+      const translated = (key: string) => `<${key}>`;
+      expect(spikeMessageText(stopped!, translated)).toBe('<trade.steps> <trade.spike-trigger-stops-kept-open>');
+    });
+
+    it('saves them with the answer, and lets go once they are dealt with', async () => {
+      const { deps, end } = await start();
+      expect(deps.saveUnfinished).toHaveBeenLastCalledWith([{ ...held, stops }]);
+      await end(undefined);
+      expect(deps.saveUnfinished).toHaveBeenLastCalledWith([]);
+      expect(deps.onEvent).not.toHaveBeenCalled();
+    });
+
+    it.each(['the account was reloaded', 'the host stopped'])('leaves them to the next host when %s', async (how) => {
+      const { host, deps, end } = await start();
+      if (how === 'the host stopped') host.dispose();
+      await end('interrupted');
+      expect(deps.saveUnfinished).toHaveBeenLastCalledWith([{ ...held, stops }]);
+      expect(deps.onEvent).not.toHaveBeenCalled();
+    });
   });
 
   it('reports what the engine says and returns each order outcome to it', async () => {

@@ -10609,6 +10609,34 @@ async fn a_pause_never_dates_a_hold_after_the_trader_took_its_stop() {
     }
 }
 
+// `orders_loaded` asks for the venue's coverage; `orders_list_read` says only that the list was read.
+#[test]
+fn an_order_list_not_known_to_be_read_is_not_shown_as_read() {
+    let policy = Policy::of(&delivery(1, true), "acct");
+    let read = |orders, orders_stale| {
+        Some(Loaded {
+            orders,
+            orders_stale,
+            ..Loaded::default()
+        })
+    };
+    for coverage in [OrderCoverage::Current, OrderCoverage::Loaded] {
+        for (loaded, expected) in [
+            (None, false),
+            (read(false, false), false),
+            (read(true, false), true),
+            (read(true, true), true),
+        ] {
+            let mut store = long_store();
+            store.loaded = loaded;
+            let landed = LandedFills::default();
+            let seen = Snapshot::read(&store, "acct", &policy, None, &landed, 0.0, coverage);
+            assert_eq!(seen.orders_list_read, expected, "{coverage:?} {loaded:?}");
+            assert_eq!(seen.orders_stale, loaded.is_some_and(|l| l.orders_stale));
+        }
+    }
+}
+
 /// A leg of an Orderly position's pair, under its pair's root.
 fn orderly_pair_leg(mut leg: engine::Order, root: &str) -> engine::Order {
     leg.parent_id = Some(root.into());

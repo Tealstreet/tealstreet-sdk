@@ -483,8 +483,8 @@ fn full_leg_kind(exchange_name: &str) -> &'static str {
     }
 }
 
-/// TS: WORKING_LEG.
-fn is_working_leg(order: &Order) -> bool {
+/// TS: WORKING_LEG, and the web gate's `LIVE_ROW_STATUSES`.
+pub(crate) fn is_working_leg(order: &Order) -> bool {
     matches!(
         order.status,
         OrderStatus::Open | OrderStatus::Creating | OrderStatus::Updating

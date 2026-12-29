@@ -4285,6 +4285,7 @@ impl Venue for BybitLinear {
 
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
         if self.on_unlisted_timer(cx, timer)
+            || self.on_close_timer(cx, timer)
             || self.on_option_timer(cx, timer)
             || self.on_ticker_interest_timer(cx, timer)
         {

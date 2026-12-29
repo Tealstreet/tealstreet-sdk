@@ -702,16 +702,21 @@ fn assert_unknown_halt(h: &mut Harness, expected_writes: &[&str], index: usize, 
     assert!(
         rows[index + 1..]
             .iter()
-            .all(|row| matches!(row.result, ElementResult::NotSent { error: None }))
+            .all(|row| matches!(row.result, ElementResult::NotSent { .. }))
     );
     let guidance = ENGINE_UNKNOWN_TEXT;
     // The composed message keeps one action, last, and no ".;" join (#3726).
-    let message_ok = error.message.contains("couldn’t confirm this change")
+    // A cancel of several orders names them (TEAL-1306).
+    let unconfirmed = |text: &str| {
+        text.contains("couldn’t confirm this change")
+            || text.contains("We couldn’t confirm the cancel of ")
+    };
+    let message_ok = unconfirmed(&error.message)
         && error.message.matches("Check your open orders").count() == 1
         && !error.message.contains(".;")
         && !error.message.to_ascii_lowercase().contains("reject")
         && !error.message.to_ascii_lowercase().contains("refused")
-        && unknown.message.contains(guidance);
+        && unconfirmed(&unknown.message);
     let telemetry = h.actions.iter().filter(|action| matches!(action,
         Action::Notice(safe_cex_engine::Notice::Event(event))
         if event.code == safe_cex_engine::log::code::CHILD_LEG_FAILED

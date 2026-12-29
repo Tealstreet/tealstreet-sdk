@@ -65,7 +65,11 @@ on `fills-history` (10 per 2 s). Each endpoint gets the orders axis's 50-page
 budget; a spent budget ends the window `pageBudget`, a repeated cursor
 `cursorStalled`, and a failed or unsigned later page `laterPageFailed`. A page
 that could not reach its 20 s leg timeout inside the command wait is not sent;
-the window ends `requestBudget`. Each stop keeps the accepted rows. A limited read still takes one page per endpoint, without a
+the window ends `requestBudget`. Each stop keeps the accepted rows.
+Any history page that got no usable answer (a lost connection, HTTP 5xx, or a 2xx that is not OKX's JSON)
+is asked for once more after a second, once per read and only if that answer still fits the wait. After
+that the read fails as `VenueUnavailable` (a lost connection as `Network`). Its message never quotes a
+web page. A refusal, a page that used its own 20 s and a lookup by client order ID are not repeated. A limited read still takes one page per endpoint, without a
 cursor. OKX no longer reports `pageFull`.
 
 ## Execution parity
@@ -262,6 +266,13 @@ A plain cancel answered `51400` ("filled, already canceled or does not exist") e
 own row says (TEAL-1262, `src/gone_order.rs`): `GET /trade/order`, or `/trade/order-algo` for an
 algo. `canceled` succeeds, `filled` is `ORDER_GONE`, and an `effective` algo stays Unknown, since it
 does not say what its order filled. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
+
+An entry answered `51400` whose own stop-loss or take-profit the same cancel names is read before
+any of those (TEAL-1361): it may have filled, and then they protect a position. They are cancelled
+only when its row reads cancelled with a fill of exactly zero. Anything else keeps them, each reported
+as not sent, and the entry gets the result its row proves. A read that fails in any way (an error
+status, an unreadable answer, a timeout, a dropped connection) keeps only that entry's own legs; the
+other cancels still go out.
 
 `51400` stays quiet behind any genuine sibling failure, its row Unknown. On the protective cancel/replace path, which still
 stops on a nonzero envelope, an already-absent row supplies the native code/reason
@@ -618,7 +629,43 @@ disable OKX's automatic size reduction for insufficient funds. Use a sized
 stop-loss or take-profit for a native `conditional` order. To send a
 standalone OCO, submit a sell `conditional` with a base amount, both
 `stopLoss` and `takeProfit`, and no separate `price` or `triggerPrice`.
-Both legs trigger on the last trade and execute at market. A generic buy
+Both legs trigger on the last trade and execute at market. `linkedSellExits` says
+so to hosts (TEAL-1285); `reduceOnly` and `close` are accepted on it and not sent. A
+buy pair, or a sell whose take profit is not above its stop loss, is refused before
+sending, never split into two orders. Moving one leg goes
+through amend-algos and keeps the other. OKX can't remove one: on Spot it answers
+`51543`, "you can only adjust the price and quantity", so cancelling one leg alone is
+refused before sending and both are cancelled together. Checked live 2026-12-27, with a
+minimum-size pair: it reserves the coins once, each side moves in place under the same
+algoId, and when one side fires the algo reads `effective` and the other is gone.
+
+`linksRestingExits`: that pair may name a resting stop-loss or take-profit in
+`replacesOrderId`, repeating its price and size, and takes that order's place. OKX Spot
+adds no second side to an open algo (`51543`, checked live in both directions; the order
+stays as it was), and that order reserves the coins, so a pair placed beside it is
+refused (`51008`). Futures positions do allow the join above. So the open order is
+cancelled first, then the pair is placed: about 0.4 s without either, measured from the
+cancel's send through a proxy. This shares the trailing stop's cancel, place and restore
+steps:
+
+- Refused before the cancel: the order changed, already has two sides, executes at a
+  limit price, or the last price is stale or not between the two prices.
+- A cancel that is refused, unconfirmed or finds the order gone (`51400`, it may just have
+  fired) places nothing. A gone order is read again at once, so its
+  row does not stay open; a trailing stop's edit does the same.
+- A pair that is refused, or that never left, puts the old order back once, under a new algo
+  ID, and the command still fails. A moved trailing stop does the same.
+- The put-back keeps the old order's `algoClOrdId`. OKX refuses it only while the first order
+  is live (`51068`) and takes it again right after the cancel (checked live on Spot,
+  2026-12-29, for a stop and a take profit). If OKX still answers `51068`, the put-back goes
+  out once more under a fresh ID and the orders are read again.
+- An unconfirmed pair or restore sends nothing more and says which of the two is in doubt.
+- A pair or put-back that never left is not called refused. A plan the engine has ended
+  refuses the put-back as well as the pair; the trader is then told there is no protection.
+
+`tests/fixtures/spot-linked-pair.json` holds the recorded replies.
+
+A generic buy
 trigger requires an execution limit because OKX documents base-currency
 market buy sizing for `conditional` and regular market orders only.
 A sell with `reduceOnly` or `close` is sent as a plain cash sell: it can only

@@ -290,7 +290,7 @@ fn inverse_with(extra_catalogue_rows: &str, position_risk: &str) -> Harness {
     h.respond("/dapi/v1/openAlgoOrders", 200, "[]");
     let private = h.socket("/ws/coin-key").unwrap();
     h.event(Event::WsOpened { socket: private });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 #[test]

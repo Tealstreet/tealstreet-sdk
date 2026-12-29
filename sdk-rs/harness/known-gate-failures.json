@@ -3703,7 +3703,7 @@
     },
     {
       "venue": "bitgetinverse",
-      "tapeSha256": "20bed551d2e369ef2b3e21c9b40f1e4add8c2a0a7c2bf5b36d2c3e04493fa28a",
+      "tapeSha256": "7a97dc30487def6c0f367ddf3560235a72b7b9b787f63c70f4915ded853aa24d",
       "tape": "sdk-rs/harness/tapes/bitgetinverse-private.jsonl",
       "diagnostics": [
         {
@@ -35808,7 +35808,7 @@
     },
     {
       "venue": "lighter",
-      "tapeSha256": "818b5a69e0b24addbcb8f0479fdf40a116a869b90de065e1699c82ea21781204",
+      "tapeSha256": "6c7bd4e32583926daabf4e796ecb9ce907768ae3d0446b2a9b9acc612658dfac",
       "tape": "sdk-rs/harness/tapes/lighter-testnet-private.jsonl",
       "diagnostics": [
         {
@@ -36667,7 +36667,7 @@
     },
     {
       "venue": "lighter",
-      "tapeSha256": "803e5a80f57e26732e4dc12df494e42ac1893aff559b74c88d6784a8ca8bf310",
+      "tapeSha256": "1f77bb07a863abb422075ddfb142e4eb6b53a0faa55c33dbf147bbf974c5741c",
       "tape": "sdk-rs/harness/tapes/lighter-private.jsonl",
       "diagnostics": [
         {
@@ -36700,7 +36700,7 @@
     },
     {
       "venue": "lighter-robinhood",
-      "tapeSha256": "90fd7b7e3b9ef9e0f68f1694ce8039c8b42e19471f87643188ffd8454acd1b89",
+      "tapeSha256": "49cf85fddb75fd2be3b90e91b5cd331cb4e6fd9ec48587482c341694979bc258",
       "tape": "sdk-rs/harness/tapes/lighter-robinhood-private.jsonl",
       "diagnostics": [
         {
@@ -36733,7 +36733,7 @@
     },
     {
       "venue": "lighter-robinhood",
-      "tapeSha256": "c0faa675ebf1077e9211a5a8a143394102101c8313b9222eefa068d60e18b48f",
+      "tapeSha256": "b91896d0ed623ffab96974c1e5814a4c9b4320d2d0c4d1d173b12f9fd88f7c1a",
       "tape": "sdk-rs/harness/tapes/lighter-testnet-private.jsonl",
       "diagnostics": [
         {

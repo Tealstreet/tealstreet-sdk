@@ -108,7 +108,8 @@ fn stream(e: &mut Engine<Lighter>, s: SocketId, now: f64, rows: &[(&str, Option<
     let rows: Vec<Value> = rows
         .iter()
         .map(|(id, client, status)| {
-            let mut row = json!({"order_index":id,"market_id":1,"status":status,"initial_base_amount":"0.2","price":"90"});
+            let filled = if *status == "filled" { "0.2" } else { "0" };
+            let mut row = json!({"order_index":id,"market_id":1,"status":status,"initial_base_amount":"0.2","filled_base_amount":filled,"price":"90"});
             if let Some(client) = client {
                 row["client_order_index"] = json!(client);
             }
@@ -224,6 +225,23 @@ fn every_leg_proven_by_the_stream_completes_with_all_ids_parent_first() {
         "{done:?}"
     );
     assert_eq!(count(&out, "sendTx"), 0);
+}
+
+/// The owner of the private stream (the worker, or the server signing for the user) proves a
+/// group from it alone; only a frame-fed engine reads the legs by client index (TEAL-1278).
+#[test]
+fn an_engine_with_a_stream_never_reads_a_groups_legs() {
+    let (mut e, _, mut t) = ready_grouped();
+    let send = submit(&mut e, &mut t, vec![grouped()]);
+    let mut out = ack(&mut e, &mut t, &send);
+    out.extend(advance(&mut e, &mut t, NOW + BOUND));
+    assert_eq!(count(&out, "client_order_indexes="), 0, "{out:?}");
+    assert_eq!(count(&out, "/api/v1/tx?"), 0, "{out:?}");
+    assert!(
+        matches!(&terminals(&out, 7)[..], [Notice::CommandFailed { error, .. }]
+            if error.outcome == Some(Outcome::Unknown)),
+        "{out:?}"
+    );
 }
 
 #[test]

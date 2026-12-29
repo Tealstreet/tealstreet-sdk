@@ -61,7 +61,7 @@ fn loaded(mut h: Harness, hedged: bool, algos: &[String]) -> Harness {
     );
     let socket = h.socket("/private/ws").unwrap();
     h.event(Event::WsOpened { socket });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     price_is(&mut h, 95_000.0);
     h
 }

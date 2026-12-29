@@ -33,33 +33,33 @@ fn side_message(side: OrderSide) -> RuntimeMessage {
     }
 }
 
-/// "market sell 0.5 BTCUSDT reduce-only": the order an action sends, every word a message.
-pub fn order_summary(action: &SpikeAction) -> RuntimeMessage {
-    let (order_side, size, symbol, execution) = match action {
+/// "market sell 0.5 BTCUSDT reduce-only": the order an action sends, every word a message. `coins` is its size
+/// in base units, as is every size in this file: `action.size()` counts contracts on some venues.
+pub fn order_summary(action: &SpikeAction, coins: f64) -> RuntimeMessage {
+    let (order_side, symbol, execution) = match action {
         SpikeAction::Close {
             side,
-            size,
             symbol,
             execution,
             ..
         }
         | SpikeAction::ReduceOnly {
             side,
-            size,
             symbol,
             execution,
+            ..
         }
         | SpikeAction::Open {
             side,
-            size,
             symbol,
             execution,
-        } => (*side, *size, symbol, *execution),
+            ..
+        } => (*side, symbol, *execution),
     };
     let params = [
         ("style", style(execution).into()),
         ("side", side_message(order_side).into()),
-        ("size", Param::Number(size)),
+        ("size", Param::Number(coins)),
         ("symbol", text(symbol.as_str())),
     ];
     match action {

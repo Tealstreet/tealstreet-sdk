@@ -48,7 +48,7 @@ fn ready_with(open_orders: &str) -> Harness {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 
@@ -458,7 +458,7 @@ fn pm_native_limit_stop_refusal_control() {
 #[test]
 fn pm_rejected_numeric_row_cannot_change_retained_stop_metadata() {
     let mut h = pm_stop_setup();
-    h.advance(10000.);
+    h.order_read_due();
     h.respond(
         "/papi/v1/um/openOrders",
         200,
@@ -543,7 +543,7 @@ fn a_refused_pm_trailing_replacement_puts_back_the_native_rate_and_activation_pr
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h.event(Event::Command(Command::AmendOrder {
         command: 33,

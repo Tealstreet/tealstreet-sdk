@@ -132,7 +132,8 @@ fn both_rest_key(key: &str) -> String {
 
 /// The maintainer's warnings a trader must hear with the app closed, where reduce-only is not enforced: a stop
 /// they speak of can open a position, or part of the position has none.
-const TOLD_WARNINGS: [&str; 6] = [
+const TOLD_WARNINGS: [&str; 7] = [
+    "trade.enforced-risk-runtime-auto-place-refused",
     "trade.enforced-risk-runtime-auto-move-failed",
     "trade.enforced-risk-runtime-auto-part-uncovered",
     "trade.enforced-risk-runtime-auto-stop-too-large",
@@ -524,6 +525,8 @@ struct Snapshot {
     positions_requested_at: Option<f64>,
     positions_undated: u64,
     orders_loaded: bool,
+    /// Read, stale or not, where `orders_loaded` also asks for the venue's coverage.
+    orders_list_read: bool,
     orders_stale: bool,
     positions_stale: bool,
     account_orders_read_at: Option<f64>,
@@ -769,6 +772,7 @@ impl Snapshot {
             positions_requested_at: store.positions_requested_at,
             positions_undated: store.positions_undated,
             orders_loaded: coverage.covers(store),
+            orders_list_read: loaded.orders,
             orders_stale: loaded.orders_stale,
             positions_stale: loaded.positions_stale,
             account_orders_read_at: store.account_orders_read_at,
@@ -1519,6 +1523,7 @@ fn proven_flat(
         positions_undated: store.positions_undated,
         private_live: false,
         orders_loaded: coverage.covers(store),
+        orders_list_read: loaded.orders,
         orders_stale: loaded.orders_stale,
         positions_stale: loaded.positions_stale,
         account_orders_read_at: store.account_orders_read_at,
@@ -2960,6 +2965,7 @@ impl Resident {
             positions_undated: store.positions_undated,
             private_live: false,
             orders_loaded: self.coverage.covers(&store),
+            orders_list_read: loaded.orders,
             orders_stale: loaded.orders_stale,
             positions_stale: loaded.positions_stale,
             account_orders_read_at: store.account_orders_read_at,
@@ -3194,6 +3200,7 @@ impl Resident {
             positions_undated: snapshot.positions_undated,
             private_live,
             orders_loaded: snapshot.orders_loaded,
+            orders_list_read: snapshot.orders_list_read,
             orders_stale: snapshot.orders_stale,
             positions_stale: snapshot.positions_stale,
             account_orders_read_at: snapshot.account_orders_read_at,

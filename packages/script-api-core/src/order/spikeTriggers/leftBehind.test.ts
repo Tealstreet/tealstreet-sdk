@@ -26,3 +26,9 @@ it('believes an unanswered claim only when the server holds the firing', () => {
   expect(texts(spikeLeftovers([claiming], {}, () => true))).toEqual([[], []]);
   expect(texts(spikeLeftovers([claiming], { r1: [firing] }, () => true))).toEqual([['not sent'], []]);
 });
+
+it('names a close’s stops only while one of them is still open', () => {
+  const closed = row({ message: null, resting: [], stops: { orderIds: ['s1', 's2'], message: message('kept') } });
+  expect(texts(spikeLeftovers([closed], {}, (id) => id === 's2'))).toEqual([['kept'], []]);
+  expect(texts(spikeLeftovers([closed], {}, () => false))).toEqual([[], []]);
+});
