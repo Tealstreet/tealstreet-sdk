@@ -1,6 +1,6 @@
 import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import type { Execution, Market, Order, Position } from '@tealstreet/safe-cex/src/types';
-import type { SpikeAction, SpikeActionResult, SpikeCancelStep, SpikeMessage, SpikeSendStep } from './engine';
+import type { SpikeAction, SpikeActionResult, SpikeCancelStep, SpikeSendStep, SpikeStopsHeld } from './engine';
 import type { SpikeStopsLeft } from './stopsLeft';
 import type { SpikeText } from './text';
 
@@ -26,11 +26,7 @@ const FLAT_WAIT_MS = 10_000;
 export type SpikeSendEnd = SpikeStopsLeft | 'interrupted' | void;
 
 /** A filled close's stops, handed over with its answer: what to tell if the host ends before they are dealt with. */
-export type SpikeStopsWait = {
-  readonly firingId: string;
-  readonly orderIds: readonly string[];
-  readonly message: SpikeMessage;
-};
+export type SpikeStopsWait = SpikeStopsHeld & { readonly firingId: string };
 export type SpikeAnswer = (id: number, result: SpikeActionResult, stops?: SpikeStopsWait) => void;
 
 /** What the venue answered; `sent` is the size that went after the host's own gates, in native units. */
@@ -162,10 +158,11 @@ export const createSpikeExecutor = (
     return undefined;
   };
 
+  const opensWhenTriggered = (order: Order) => !order.reduceOnly && order.close !== true;
   const stopsLeft = (rows: readonly Order[], cause: SpikeStopsLeft['cause'], reason?: string): SpikeStopsLeft => ({
     cause,
     ...(reason ? { reason } : {}),
-    mayOpen: rows.some((order) => !order.reduceOnly && order.close !== true),
+    mayOpen: rows.some(opensWhenTriggered),
   });
 
   /** Ended in the list, or missing from a current one: from any other list a missing row proves nothing. */
@@ -226,7 +223,9 @@ export const createSpikeExecutor = (
     const end = await clearOwnStops(action, stops);
     const kept = stops.unknown.filter((order) => !isGone(order));
     if (end === 'interrupted' || kept.length === 0) return end;
-    return end ? { ...end, mayOpen: true } : stopsLeft(kept, 'sideUnknown');
+    if (!end) return stopsLeft(kept, 'sideUnknown');
+    const failed = end.cause === 'refused' || end.cause === 'unconfirmed';
+    return { ...end, mayOpen: true, ...(failed ? { keptUnknown: true } : {}) };
   };
 
   /** Undefined for an order that may go; a close needs its position, unlocked, at the moment it is sent. */
@@ -242,10 +241,16 @@ export const createSpikeExecutor = (
   const legOf = (action: SpikeCloseAction) =>
     exchange.store.positions?.find((row) => row.symbol === action.symbol && row.side === action.positionSide);
 
-  /** Some venues set the mode per market, so the market's own positions say it as well as the account. */
-  const isHedged = (symbol: string): boolean =>
-    exchange.store.options?.isHedged === true ||
-    (exchange.store.positions ?? []).some((row) => row.symbol === symbol && row.positionMode === PositionMode.Hedged);
+  /**
+   * Proven one-way: the closed position's own row says so and nothing says hedged. The account's flag proves nothing
+   * alone: it reads false until the venue's mode is read, and some venues set the mode per market.
+   */
+  const isOneWay = (leg: Position): boolean =>
+    leg.positionMode === PositionMode.OneWay &&
+    exchange.store.options?.isHedged !== true &&
+    !(exchange.store.positions ?? []).some(
+      (row) => row.symbol === leg.symbol && row.positionMode === PositionMode.Hedged,
+    );
 
   const sendMarket = async ({ id, action, ruleId, firingId }: SpikeSendStep): Promise<SpikeSendEnd> => {
     const { symbol, size, side } = action;
@@ -253,8 +258,8 @@ export const createSpikeExecutor = (
     const market = marketOf(symbol);
     const whole = leg && market ? nativePositionSize(leg, market) : null;
     const stops =
-      whole != null && size >= whole
-        ? closeOrdersBySide(exchange.store.orders, symbol, side, isHedged(symbol))
+      leg && whole != null && size >= whole
+        ? closeOrdersBySide(exchange.store.orders, symbol, side, isOneWay(leg))
         : { own: [], unknown: [] };
     const leftover = [...stops.own, ...stops.unknown];
     const refused = closeRefusal(action);
@@ -270,7 +275,14 @@ export const createSpikeExecutor = (
     };
     if (action.kind !== 'close' || leftover.length === 0 || filled !== sent) return say(id, placed);
     const message = spikeStopsLeftMessage(action, stopsLeft(leftover, 'unproven'));
-    say(id, placed, { firingId, orderIds: leftover.map((order) => order.id), message });
+    const idsOf = (rows: readonly Order[]) => rows.map((order) => order.id);
+    const close = {
+      symbol,
+      positionSide: action.positionSide,
+      unknownIds: idsOf(stops.unknown),
+      openingIds: idsOf(leftover.filter(opensWhenTriggered)),
+    };
+    say(id, placed, { firingId, orderIds: idsOf(leftover), message, close });
     return clearStopsOnceFlat(action, stops);
   };
 

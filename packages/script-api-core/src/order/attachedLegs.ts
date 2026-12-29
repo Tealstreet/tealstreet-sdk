@@ -84,13 +84,13 @@ const closesThatSide = (order: Order, closeSide: `${OrderSide}`): boolean | unde
 /**
  * The stops, take profits and other close orders a full close leaves with nothing to protect, by whether they are that
  * position's. In hedge mode a stop on the same order side may instead open the other position (TEAL-1359): most venues'
- * rows don't say, and those are `unknown`. One-way, there is one position, so none is.
+ * rows don't say, and those are `unknown`. Only with `oneWay`, the market's mode proven, is there no other position.
  */
 export const closeOrdersBySide = (
   orders: readonly Order[],
   symbol: string,
   closeSide: `${OrderSide}`,
-  hedged: boolean,
+  oneWay: boolean,
 ): { readonly own: Order[]; readonly unknown: Order[] } => {
   const own: Order[] = [];
   const unknown: Order[] = [];
@@ -104,7 +104,7 @@ export const closeOrdersBySide = (
       isRestingEntryLeg(order, orders)
     )
       continue;
-    const closes = closesThatSide(order, closeSide) ?? (hedged ? undefined : true);
+    const closes = closesThatSide(order, closeSide) ?? (oneWay ? true : undefined);
     if (closes === undefined) unknown.push(order);
     else if (closes) own.push(order);
   }
@@ -113,4 +113,4 @@ export const closeOrdersBySide = (
 
 /** The same where the caller does not know the position mode: only an order that names another position is left out. */
 export const closeOrdersLeftBy = (orders: readonly Order[], symbol: string, closeSide: `${OrderSide}`): Order[] =>
-  closeOrdersBySide(orders, symbol, closeSide, false).own;
+  closeOrdersBySide(orders, symbol, closeSide, true).own;

@@ -77,6 +77,8 @@ cancel is sent once more only after `readOrdersAgain` still lists the stop and t
 read. Whatever stays is told with its cause (`stopsLeft.ts`): a lasting notice, and the firing's line beside its steps.
 **In hedge mode only orders proven that position's go** (`closeOrdersBySide`, TEAL-1359): the row's `positionSide`, else
 reduce-only or close. A plain stop without either may open the other position, so it stays and the trader is told.
+**An unknown mode counts as hedge mode**: only the position row's own `positionMode` proves one-way, since the account's
+flag reads false until the venue's mode is read. A later host words the saved notice from what it sees (`leftBehind.ts`).
 The wait is in `saveUnfinished` from the fill on, so a host that ends meanwhile leaves the next one to tell.
 `refusingUnproven` in `host.ts` is the one gate on what `engine.configure` gets: where the exchange can't
 report fills, a rule with several actions never reaches the engine, however it was stored, and while the exchange is still
