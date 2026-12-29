@@ -4172,18 +4172,18 @@ impl Okx {
             }
             return self.end(cx, request.command, Some(&request), error, true);
         }
-        // Already gone (51400) may mean it just sold the coins: nothing takes its place, and
-        // only a read clears its row.
+        // A stop already gone (51400) may have just fired: nothing takes its place, and only a
+        // read clears its row.
         if first_code == Some("51400")
-            && job.swap.as_ref().is_some_and(|swap| {
-                swap.phase == SwapPhase::Cancel && matches!(swap.source, SwapSource::Pair(_))
-            })
+            && let Some(swap) = (job.swap.as_ref()).filter(|swap| swap.phase == SwapPhase::Cancel)
         {
-            let mut error = rejection(
-                "The order to link is no longer open. Nothing was placed.".into(),
-                first_code,
-                response.status,
-            );
+            let message = match swap.source {
+                SwapSource::Pair(_) => {
+                    "The order to link is no longer open. Nothing was placed.".into()
+                }
+                SwapSource::Trailing(_) => errors.join_with("; "),
+            };
+            let mut error = rejection(message, first_code, response.status);
             error.cause_code = Some(ErrorCause::OrderGone);
             error.presents = true;
             return self.end(cx, request.command, Some(&request), error, false);

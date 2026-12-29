@@ -644,7 +644,8 @@ steps:
 - Refused before the cancel: the order changed, already has two sides, executes at a
   limit price, or the last price is stale or not between the two prices.
 - A cancel that is refused, unconfirmed or finds the order gone (`51400`, it may just have
-  fired) places nothing. A gone order is read again at once, so its row does not stay open.
+  fired) places nothing. A gone order is read again at once, so its
+  row does not stay open; a trailing stop's edit does the same.
 - A refused pair puts the old order back, under a new algo ID, and the command still fails.
   The put-back keeps the old order's `algoClOrdId`: OKX refuses it only while the first
   order is live (`51068`) and takes it again right after the cancel (checked live on Spot,

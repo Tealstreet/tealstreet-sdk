@@ -441,6 +441,49 @@ fn an_unconfirmed_trailing_replacement_or_put_back_says_the_stop_may_be_gone() {
     }
 }
 
+/// The old stop may have just fired: nothing replaces it, and a read clears its row.
+#[test]
+fn a_moved_trailing_stop_that_is_already_gone_leaves_the_list() {
+    for code in ["0", "1"] {
+        let mut e = native_engine(TRAILING, "move_order_stop");
+        amend(&mut e, "91_tsl", Some(39940.), Some(5.));
+        let cancel = post(&prepared(&mut e, 5.), "/cancel-algos");
+        let gone = format!(
+            r#"{{"code":"{code}","msg":"","data":[{{"algoId":"91","sCode":"51400","sMsg":"Cancellation failed as the order has been filled, canceled or does not exist."}}]}}"#
+        );
+        reply(&mut e, &cancel, &gone, 6.);
+        let mut out = prepared(&mut e, 6.);
+        let error = out
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.clone()),
+                _ => None,
+            })
+            .expect("the edit reports a failure");
+        assert_eq!(
+            error.message,
+            "Cancellation failed as the order has been filled, canceled or does not exist. (code 51400)"
+        );
+        assert_ne!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+        assert_eq!(error.protection, None);
+        while let Some(action) = out.pop() {
+            match &action {
+                Action::SetTimer { timer, at_ms } if *at_ms <= 300. => {
+                    e.handle(*at_ms, Event::TimerFired { timer: *timer });
+                    out.extend(prepared(&mut e, *at_ms));
+                }
+                Action::Http(http) => {
+                    assert_eq!(http.method, safe_cex_engine::Method::Get, "{action:?}");
+                    reply(&mut e, &action, &envelope(""), 300.);
+                    out.extend(prepared(&mut e, 300.));
+                }
+                _ => {}
+            }
+        }
+        assert!(e.store().order("91_tsl").is_none(), "envelope {code}");
+    }
+}
+
 fn held_cancel(e: &mut Engine<Okx>) -> safe_cex_engine::request_context::Permit {
     held_cancel_at(e, 5.)
 }
