@@ -4,15 +4,6 @@ use super::freshness_test_support::*;
 use safe_cex_engine::error::Protection;
 use safe_cex_engine::request_context::Error;
 use safe_cex_engine::{Action, Command, Engine, Event, Method, Notice, Outcome, VenueError};
-use std::cell::RefCell;
-use std::collections::VecDeque;
-
-thread_local! { static REFUSALS: RefCell<VecDeque<Error>> = const { RefCell::new(VecDeque::new()) }; }
-
-/// Read by `next_slot` in place of the engine's own refusal.
-pub(crate) fn next_refusal() -> Option<Error> {
-    REFUSALS.with_borrow_mut(VecDeque::pop_front)
-}
 
 const SPOT: &str = r#"{"instId":"BTC-USDT","instType":"SPOT","baseCcy":"BTC","quoteCcy":"USDT","state":"live","lotSz":"0.00001","tickSz":"0.1","minSz":"0.0001","maxLmtSz":"100","maxMktSz":"1000000"}"#;
 const LAST: &str = r#"{"instId":"BTC-USDT","last":"40000","open24h":"38000","bidPx":"39999.9","askPx":"40000.1","vol24h":"1.25","volCcy24h":"50000"}"#;
@@ -20,16 +11,7 @@ const STOP: &str = r#"{"instId":"BTC-USDT","instType":"SPOT","tdMode":"cash","al
 const ACCEPTED: &str = r#"{"algoId":"777","sCode":"0","sMsg":""}"#;
 
 fn spot_with_a_stop() -> Engine<Okx> {
-    let mut engine = engine_with_constructor(
-        FixtureOptions {
-            key: Some("test-key".into()),
-            secret: Some("test-secret".into()),
-            passphrase: Some("test-passphrase".into()),
-            ..FixtureOptions::default()
-        },
-        Okx::new_spot,
-    )
-    .unwrap();
+    let mut engine = engine_with_constructor(trading_options(), Okx::new_spot).unwrap();
     engine.start(0.0);
     let mut pending = prepared(&mut engine, 0.0);
     while let Some(action) = pending.pop() {
@@ -57,21 +39,16 @@ fn spot_with_a_stop() -> Engine<Okx> {
     engine
 }
 
-/// The one write among these actions, by path, with its body.
-fn write(actions: &[Action], path: &str) -> (Action, serde_json::Value) {
-    let writes: Vec<_> = actions
-        .iter()
-        .filter_map(|action| match action {
-            Action::Http(r) if r.method != Method::Get => Some((action, r)),
-            _ => None,
-        })
-        .collect();
-    let [(action, request)] = writes.as_slice() else {
-        panic!("expected one write: {actions:?}")
-    };
-    assert!(request.url.ends_with(path), "{}", request.url);
-    let body = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-    ((*action).clone(), body)
+/// The one write among these actions, by path, with its body as sent.
+fn write(actions: &[Action], path: &str) -> (Action, String) {
+    let mut writes = actions.iter().filter_map(|action| match action {
+        Action::Http(r) if r.method != Method::Get => Some((action, r)),
+        _ => None,
+    });
+    let (action, sent) = writes.next().expect("a write");
+    assert!(writes.next().is_none(), "one write: {actions:?}");
+    assert!(sent.url.ends_with(path), "{}", sent.url);
+    (action.clone(), sent.body.clone().unwrap())
 }
 
 fn failed(actions: &[Action]) -> VenueError {
@@ -85,23 +62,24 @@ fn failed(actions: &[Action]) -> VenueError {
 }
 
 /// Links the stop, then lets the engine refuse the calls after its accepted cancel.
-fn refused_after_the_cancel(reasons: &[Error]) -> (Engine<Okx>, Vec<Action>) {
+fn refused_after_the_cancel(calls: &[Error], legs: &[Error]) -> (Engine<Okx>, Vec<Action>) {
     let mut engine = spot_with_a_stop();
-    let pair = serde_json::json!({
-        "type":"conditional","side":"sell","symbol":"BTCUSDT","amount":0.001,"reduceOnly":true,
-        "stopLoss":35000,"takeProfit":45000,"replacesOrderId":"777_sl"
-    });
+    let pair = r#"{"type":"conditional","side":"sell","symbol":"BTCUSDT","amount":0.001,"reduceOnly":true,"stopLoss":35000,"takeProfit":45000,"replacesOrderId":"777_sl"}"#;
     engine.handle(
         3.0,
         Event::Command(Command::PlaceOrders {
             command: 1,
-            orders: vec![serde_json::from_value(pair).unwrap()],
+            orders: vec![serde_json::from_str(pair).unwrap()],
         }),
     );
     let (cancel, _) = write(&prepared(&mut engine, 3.0), "/trade/cancel-algos");
-    REFUSALS.with_borrow_mut(|queue| queue.extend(reasons));
+    let trading = &engine.venue().trading;
+    trading.refused_calls.borrow_mut().extend(calls);
+    trading.refused_legs.borrow_mut().extend(legs);
     reply(&mut engine, &cancel, &envelope(ACCEPTED), 4.0);
-    assert!(next_refusal().is_none(), "every refusal was used");
+    let trading = &engine.venue().trading;
+    assert!(trading.refused_calls.borrow().is_empty());
+    assert!(trading.refused_legs.borrow().is_empty());
     let after = prepared(&mut engine, 4.0);
     (engine, after)
 }
@@ -111,27 +89,36 @@ const REASONS: [Error; 4] = [Error::Stale, Error::Revoked, Error::TimedOut, Erro
 #[test]
 fn a_refused_pair_call_puts_the_old_stop_back() {
     for reason in REASONS {
-        let (mut engine, after) = refused_after_the_cancel(&[reason]);
-        let (back, body) = write(&after, "/trade/order-algo");
-        assert_eq!(body["algoClOrdId"], "spotStop");
-        assert_eq!(body["ordType"], "conditional");
-        assert_eq!(body["slTriggerPx"], "35000");
-        assert!(body.get("tpTriggerPx").is_none(), "{body}");
-        reply(&mut engine, &back, &envelope(ACCEPTED), 5.0);
-        let error = failed(&prepared(&mut engine, 5.0));
-        assert_eq!(
-            error.message,
-            format!("{reason}; your original order was put back")
-        );
-        assert_eq!(error.protection, Some(Protection::Restored));
+        for (calls, legs) in [(&[reason][..], &[][..]), (&[], &[reason])] {
+            let (mut engine, after) = refused_after_the_cancel(calls, legs);
+            let (back, body) = write(&after, "/trade/order-algo");
+            for part in [
+                r#""algoClOrdId":"spotStop""#,
+                r#""ordType":"conditional""#,
+                r#""slTriggerPx":"35000""#,
+            ] {
+                assert!(body.contains(part), "{part} in {body}");
+            }
+            assert!(!body.contains("tpTriggerPx"), "{body}");
+            reply(&mut engine, &back, &envelope(ACCEPTED), 5.0);
+            let error = failed(&prepared(&mut engine, 5.0));
+            assert_eq!(
+                error.message,
+                format!("{reason}; your original order was put back")
+            );
+            assert_eq!(error.protection, Some(Protection::Restored));
+        }
     }
 }
 
-/// A plan that is really over refuses the put-back too.
+/// A plan that is really over refuses the put-back too, and both reasons are kept.
 #[test]
 fn a_put_back_the_engine_refuses_too_says_the_stop_is_gone() {
-    for reason in REASONS {
-        let (engine, after) = refused_after_the_cancel(&[reason, reason]);
+    let cases = REASONS.iter().zip(REASONS.iter().rev());
+    for (first, second, by_leg) in cases.flat_map(|(a, b)| [(*a, *b, false), (*a, *b, true)]) {
+        let both = [first, second];
+        let (calls, legs): (&[Error], &[Error]) = if by_leg { (&[], &both) } else { (&both, &[]) };
+        let (engine, after) = refused_after_the_cancel(calls, legs);
         assert!(
             !after
                 .iter()
@@ -142,7 +129,7 @@ fn a_put_back_the_engine_refuses_too_says_the_stop_is_gone() {
         assert_eq!(
             error.message,
             format!(
-                "{reason}; restoring the original order couldn’t be prepared: {reason}; protection is not in place; re-place it now"
+                "{first}; restoring the original order couldn’t be prepared: {second}; protection is not in place; re-place it now"
             )
         );
         assert_eq!(error.protection, Some(Protection::Unprotected));

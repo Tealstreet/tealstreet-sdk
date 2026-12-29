@@ -266,6 +266,11 @@ impl Step {
 }
 #[derive(Default)]
 pub struct TradingState {
+    /// Reasons a test makes the engine refuse the next call, or that call's leg, with.
+    #[cfg(test)]
+    pub(crate) refused_calls: std::cell::RefCell<VecDeque<safe_cex_engine::request_context::Error>>,
+    #[cfg(test)]
+    pub(crate) refused_legs: std::cell::RefCell<VecDeque<safe_cex_engine::request_context::Error>>,
     jobs: HashMap<CommandId, Job>,
     pub acknowledged: HashMap<String, Acknowledged>,
     pub(crate) algo_orders: HashMap<String, ObservedAlgo>,
@@ -2965,10 +2970,14 @@ impl Okx {
         let cancels = job.swap.as_ref().is_some_and(|swap| {
             swap.phase == SwapPhase::Cancel && matches!(swap.source, SwapSource::Pair(_))
         });
-        let context = if cancels {
-            cx.plan_leg_context_with_intent(&plan, &slot, Intent::Cancel)
-        } else {
-            cx.plan_leg_context(&plan, &slot)
+        #[cfg(test)]
+        let refused = self.trading.refused_legs.borrow_mut().pop_front();
+        #[cfg(not(test))]
+        let refused = None;
+        let context = match refused {
+            Some(reason) => Err(reason),
+            None if cancels => cx.plan_leg_context_with_intent(&plan, &slot, Intent::Cancel),
+            None => cx.plan_leg_context(&plan, &slot),
         };
         let context = match context {
             Ok(context) => context,
@@ -2977,7 +2986,13 @@ impl Okx {
                 if self.start_put_back(command, &error).is_some() {
                     return self.issue(cx, command, slot);
                 }
-                let error = VenueError::new(error.message);
+                // A put-back is owed because of an earlier failure: both reasons are kept.
+                let first = (self.trading.jobs.get(&command))
+                    .and_then(|job| job.swap.as_ref()?.refusal.as_ref());
+                let error = VenueError::new(match first {
+                    Some(first) => unprepared(&first.message, reason),
+                    None => error.message,
+                });
                 return self.end(cx, command, None, error, false);
             }
         };
@@ -4398,7 +4413,7 @@ impl Okx {
             }
         } else {
             let (call, swaps) = (next_call(job), job.swap.is_some());
-            match next_slot(cx, &plan, &request, call) {
+            match self.next_slot(cx, &plan, &request, call) {
                 Ok(slot) => self.issue(cx, request.command, slot),
                 Err(reason) => {
                     let mut error = VenueError::new(reason.venue_error().message);
@@ -4623,6 +4638,21 @@ impl Okx {
         Some(job.plan.clone().expect("admitted swap Plan"))
     }
 
+    /// Settles `request` and admits the job's next call; a refusal sends and changes nothing.
+    fn next_slot(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        plan: &Plan,
+        request: &Request,
+        call: SerialCall,
+    ) -> Result<Slot, safe_cex_engine::request_context::Error> {
+        #[cfg(test)]
+        if let Some(reason) = self.trading.refused_calls.borrow_mut().pop_front() {
+            return Err(reason);
+        }
+        cx.continue_serial_plan(plan, &request.slot, &request.context, call)
+    }
+
     /// Sends the put-back after `request`. `None` when there is none to send.
     fn put_back(
         &mut self,
@@ -4632,7 +4662,8 @@ impl Okx {
     ) -> Option<Result<(), safe_cex_engine::request_context::Error>> {
         let plan = self.start_put_back(request.command, error)?;
         Some(
-            next_slot(cx, &plan, request, SERIAL).map(|slot| self.issue(cx, request.command, slot)),
+            self.next_slot(cx, &plan, request, SERIAL)
+                .map(|slot| self.issue(cx, request.command, slot)),
         )
     }
 
@@ -5260,19 +5291,6 @@ fn reporting_identity(step: &Step, index: Option<usize>) -> Option<String> {
         .or(row.algo_cl_ord_id)
         .or(row.ord_id)
         .or(row.algo_id)
-}
-/// Settles `request` and admits the job's next call; a refusal sends and changes nothing.
-fn next_slot(
-    cx: &mut Cx<'_, Pending>,
-    plan: &Plan,
-    request: &Request,
-    call: SerialCall,
-) -> Result<Slot, safe_cex_engine::request_context::Error> {
-    #[cfg(test)]
-    if let Some(reason) = crate::swap_refusal_tests::next_refusal() {
-        return Err(reason);
-    }
-    cx.continue_serial_plan(plan, &request.slot, &request.context, call)
 }
 fn unprepared(message: &str, reason: safe_cex_engine::request_context::Error) -> String {
     format!("{message}; restoring the original order couldn’t be prepared: {reason}")

@@ -656,14 +656,17 @@ fn a_step_that_never_left_is_not_called_refused() {
     next_write_unsent(&mut engine);
     next_write_unsent(&mut engine);
     let neither = prepared(&mut engine, 4.0);
+    let neither = fire_timers(&mut engine, neither);
     // The pair never left, and OKX refused the put-back.
     let (mut engine, back) = put_back_after_an_unsent_pair();
     let refused = answer(&mut engine, &back, 200, &live("pairBesideStopRefused"));
+    let refused = fire_timers(&mut engine, refused);
     // OKX refused the pair, and the put-back never left.
     let (mut engine, pair) = swap_until(1);
     deliver(&mut engine, &pair, 200, &live("pairBesideStopRefused"));
     next_write_unsent(&mut engine);
     let unsent = prepared(&mut engine, 4.0);
+    let unsent = fire_timers(&mut engine, unsent);
     for (after, words) in [
         (neither, GONE),
         (refused, GONE),
