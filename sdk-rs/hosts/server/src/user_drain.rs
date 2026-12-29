@@ -1196,6 +1196,7 @@ mod tests {
                             origin: "test".into(),
                             twap_owner: account.twap_owner.snapshot(),
                             action: Some(Box::new(receipt)),
+                            signing: None,
                         })
                         .unwrap();
                     let frame: Value = tokio::time::timeout(Duration::from_secs(2), async {

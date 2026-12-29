@@ -380,6 +380,7 @@ impl Account {
             origin: "socket:1".into(),
             twap_owner: self.owner.snapshot(),
             action: None,
+            signing: None,
         };
         self.inbox.send(input).unwrap();
     }
@@ -565,6 +566,48 @@ async fn a_twap_on_the_market_refuses_a_start() {
         assert!(refused.contains("Stop the TWAP on BTC first"), "{refused}");
         let jobs = account.running.jobs().0;
         assert!(jobs.iter().all(|job| job.kind != "grid"));
+    })
+    .await;
+}
+
+/// Once grids are open, an op still waits only for the account as it signed when it was sent
+/// (lead, 2026-12-29). A stop always counts.
+#[tokio::test]
+async fn a_grid_op_that_waited_through_a_change_of_signer_is_refused() {
+    run(async {
+        let row = as_a_browser_sends(Account::new().await.started().await);
+        let account = Account::new().await;
+        account.running.set_signing_generation(Arc::new(|| Some(4)));
+        let send = |op: &str, data: Value, signing| {
+            let input = AlgoInput::Op {
+                op: op.into(),
+                data: data.to_string(),
+                origin: "socket:1".into(),
+                twap_owner: account.owner.snapshot(),
+                signing: Some(signing),
+                action: None,
+            };
+            account.inbox.send(input).unwrap();
+        };
+        for (op, data) in [
+            ("grid:state", json!([row])),
+            ("grid:start", start(Value::Null)),
+            ("grid:plan", range()),
+            ("grid:resume", json!({"id": "g"})),
+        ] {
+            account.out.lock().unwrap().clear();
+            send(op, data, 2);
+            let refused = account.heard("error").await.to_string();
+            assert!(refused.contains("Send it again"), "{op}: {refused}");
+        }
+        assert!(account.running.jobs().0.is_empty());
+        assert_eq!(account.script.count("leverage"), 0);
+
+        send("grid:state", json!([row]), 4);
+        account.row("paused").await;
+        send("grid:stop", json!({"id": "g"}), 2);
+        account.heard("grid:complete").await;
+        assert_eq!(account.script.count("place"), 0);
     })
     .await;
 }

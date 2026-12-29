@@ -3385,6 +3385,8 @@ impl Registry {
         let algo_held = held.clone();
         let running = Arc::new(crate::algos::Running::new(self.algos_ended.clone()));
         running.set_resident_signer(resident_holder(&signing), resident_authority(&signing));
+        let signer = Arc::downgrade(&signing);
+        running.set_signing_generation(Arc::new(move || Some(signer.upgrade()?.label_version())));
         let identity = if public_only {
             None
         } else {
@@ -5687,6 +5689,7 @@ pub mod testing {
             origin: "test".into(),
             twap_owner: account.twap_owner.snapshot(),
             action: None,
+            signing: None,
         };
         let sent = account.algos.as_ref().map(|algos| algos.send(input));
         assert!(
@@ -6965,6 +6968,7 @@ pub(crate) mod tests {
                 origin: "test".into(),
                 twap_owner: account.twap_owner.snapshot(),
                 action: None,
+                signing: None,
             })
             .unwrap();
         settle().await;

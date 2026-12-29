@@ -2747,6 +2747,7 @@ impl Session {
                             origin: format!("socket:{}", self.socket),
                             twap_owner: self.joined[&name].account.twap_owner.snapshot(),
                             action: None,
+                            signing: Some(self.joined[&name].account.signing_generation()),
                         })
                         .is_ok()
                 });
@@ -4859,6 +4860,7 @@ mod tests {
                 origin: "test".into(),
                 twap_owner: account.twap_owner.snapshot(),
                 action: None,
+                signing: None,
             })
             .unwrap();
     }
@@ -6548,6 +6550,7 @@ mod tests {
                             origin: "test".into(),
                             twap_owner: account.twap_owner.snapshot(),
                             action: None,
+                            signing: None,
                         })
                         .unwrap();
                 };
@@ -6967,6 +6970,7 @@ mod tests {
                             origin: "test".into(),
                             twap_owner: account.twap_owner.snapshot(),
                             action: None,
+                            signing: None,
                         })
                         .unwrap();
                 };
@@ -7054,6 +7058,7 @@ mod tests {
                             origin: "test".into(),
                             twap_owner: account.twap_owner.snapshot(),
                             action: None,
+                            signing: None,
                         })
                         .unwrap();
                 };
@@ -7143,6 +7148,7 @@ mod tests {
                         origin: "test".into(),
                         twap_owner: account.twap_owner.snapshot(),
                         action: None,
+                        signing: None,
                     })
                     .unwrap();
                 settle().await;

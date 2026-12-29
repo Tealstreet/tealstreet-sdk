@@ -404,6 +404,7 @@ async fn nuke_after(
                 origin: "socket:1".into(),
                 twap_owner: owner.snapshot(),
                 action: None,
+                signing: None,
             })
             .unwrap_or_else(|_| panic!("algo host alive"));
     }
