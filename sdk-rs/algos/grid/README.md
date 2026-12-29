@@ -92,6 +92,14 @@ What the code settles where the contract leaves room:
 
 Known limits, for the build steps that follow:
 
+- When more than 512 orders (`KEPT_ENDED_ORDERS`) ended between two copies, the newer one can
+  have forgotten a stop that filled. Taking it over books that close twice, so the level's next
+  stop is too small.
+- Taking over from an older copy doesn't book a stop that already filled for a level the newer
+  copy no longer has, nor a market close for a level the two don't share. The grid then counts
+  more than the account holds, so it protects more than needed, never less.
+- Nothing stops a copy from claiming a higher `revision`. Its plan is still checked and it never
+  resumes by itself, so at worst it rolls back settings, which the trader sees at the resume.
 - `max_loss` can change only while the grid is paused and holds nothing (lead, 2026-12-28).
 - A leftover fill below the venue minimum has no closing order. Its stop stays.
 - One-way positions only, which is all Hyperliquid has.
@@ -161,7 +169,8 @@ goes once every fill has one of its own, unless the position is larger than the 
 protect the rest, so it stays and the trader is told. An older grid that has run since it was
 taken up, or whose own levels rest without the newer copy knowing them, is refused and stays
 instead: the two went different ways, and neither knows everything. So does one that another device
-says was stopped. The wait ends once the account's orders have loaded; after 30 seconds without
+says was stopped. A waiting copy only ever adds stops, and everything is checked again on resume.
+The wait ends once the account's orders have loaded; after 30 seconds without
 them, or if the grid ends first, the trader is told.
 
 **A device keeps the copy with the higher `saved.revision` of each grid ID, and never lets a frame

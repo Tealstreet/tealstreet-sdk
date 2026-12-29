@@ -2761,10 +2761,12 @@ async fn a_late_answer_to_the_older_grid_does_not_end_a_stop_of_the_newer() {
         second.retain(|id| !kept.contains(id));
         assert_eq!(second.len(), 1);
         grid.sim.remove(second[0]);
-        let asked = grid.sim.lookups.get();
         grid.sim.stop_lookups_take.set(5_000);
         wait(1_500).await;
-        assert!(grid.sim.lookups.get() > asked, "no answer is on its way");
+        assert!(
+            grid.sim.slow_stop_lookups.get() > 0,
+            "no answer is on its way"
+        );
         grid.sim.stop_lookups_take.set(0);
         grid.op("grid:state", new).unwrap();
         wait(1_000).await;
@@ -2798,6 +2800,112 @@ async fn a_lost_cancel_of_the_older_grid_is_not_the_newers() {
         status(&grid, "paused", "serverRestart");
         assert_eq!(grid.level_prices(), [] as [f64; 0]);
         assert!(!grid.sim.told("We couldn’t confirm"));
+    })
+    .await;
+}
+
+/// The older grid cancels a stop the newer copy doesn't have, and no answer comes. Both number
+/// their stop the same, so the newer grid must not take that for its own.
+#[tokio::test(start_paused = true)]
+async fn a_lost_cancel_of_a_stop_only_the_older_grid_had_is_not_the_newers() {
+    run(async {
+        let grid = resting().await;
+        let old = saved(&grid);
+        grid.sim.execute(grid.sim.level_at(900.0), 0.4);
+        wait(3_000).await;
+        grid.op("grid:update", json!({"id": "g", "reanchor": true}))
+            .unwrap();
+        let kept = working_stops(&grid);
+        let new = saved(&grid);
+        let grid = grid.moved();
+        grid.sim.reconnect();
+        // Too small for a stop of its own, so the older grid sends one for the whole position,
+        // and cancels it when the trader adds to that.
+        grid.host.min_notional.set(1_000.0);
+        grid.op("grid:state", old).unwrap();
+        wait(3_000).await;
+        assert_eq!(working_stops(&grid).len(), 2);
+        grid.sim.fail_cancel(Kind::Stop, [CancelFault::Hang]);
+        grid.sim.trader_adds(1.0);
+        while !grid.sim.wrote_cancel_of(Kind::Stop) {
+            wait(100).await;
+        }
+        grid.host.min_notional.set(10.0);
+        grid.op("grid:state", new).unwrap();
+        wait(1_000).await;
+        assert_eq!(grid.state()["reanchor"], true, "the newer copy is in place");
+        wait(30_000).await;
+        assert!(!grid.sim.told("We couldn’t confirm that an old stop"));
+        assert_ne!(grid.state()["reason"], "stopUnconfirmed");
+        assert!(working_stops(&grid).contains(&kept[0]));
+    })
+    .await;
+}
+
+/// The newer grid's own stop is refused, so it closes the fill at market. Until that close has
+/// filled, the stop the older grid left is all there is, and it stays if the close is refused.
+#[tokio::test(start_paused = true)]
+async fn a_stop_of_the_older_grid_stays_while_a_close_is_on_its_way() {
+    run(async {
+        for refused in [true, false] {
+            let (grid, old, new) = long_outdated().await;
+            grid.op("grid:state", old).unwrap();
+            wait(20_000).await;
+            let left = working_stops(&grid);
+            assert_eq!(left.len(), 1);
+            grid.sim.fail(Kind::Stop, vec![rejected(); 20]);
+            if refused {
+                grid.sim.fail(Kind::Market, vec![rejected(); 20]);
+            }
+            grid.sim.closes_take.set(5_000);
+            let closes = grid.sim.sent(Kind::Market);
+            grid.op("grid:state", new).unwrap();
+            while grid.sim.sent(Kind::Market) == closes {
+                wait(10).await;
+            }
+            wait(4_000).await;
+            // One that is not refused fills at once, and only its answer is late.
+            let now = if refused { left.clone() } else { vec![] };
+            assert_eq!(working_stops(&grid), now, "refused: {refused}");
+            wait(120_000).await;
+            let stays = if refused { left } else { vec![] };
+            assert_eq!(working_stops(&grid), stays);
+        }
+    })
+    .await;
+}
+
+/// The older copy ran here and is paused, but its levels still rest: no cancel is answered and
+/// no read finds them. It keeps watching them, so the newer copy doesn't replace it.
+#[tokio::test(start_paused = true)]
+async fn a_grid_that_ran_is_not_replaced_while_its_levels_rest() {
+    run(async {
+        let (grid, old) = changed().await;
+        let new = saved(&grid);
+        let grid = grid.moved();
+        grid.op("grid:state", old).unwrap();
+        wait(20_000).await;
+        grid.op("grid:resume", json!({"id": "g"})).unwrap();
+        while grid.level_prices().is_empty() {
+            wait(1).await;
+        }
+        grid.sim.lookups_fail.set(true);
+        grid.sim.fail_cancel(Kind::Level, [CancelFault::Hang; 50]);
+        wait(50).await;
+        grid.op("grid:pause", json!({"id": "g"})).unwrap();
+        wait(120_000).await;
+        let resting = grid.level_prices();
+        assert!(!resting.is_empty());
+        grid.op("grid:state", new).unwrap();
+        wait(60_000).await;
+        let refused = grid.op("grid:resume", json!({"id": "g"})).unwrap_err();
+        assert!(refused.contains(OLDER), "{refused}");
+        assert_eq!(grid.state()["size"], 5.0);
+        assert_eq!(grid.level_prices(), resting);
+        // A fill of one of them is still the grid's.
+        grid.sim.execute(grid.sim.open(Kind::Level)[0].0, 0.4);
+        wait(1_000).await;
+        assert_eq!(grid.state()["inventory"], 0.4);
     })
     .await;
 }
@@ -2870,7 +2978,7 @@ async fn a_newer_copy_that_waits_or_is_dropped_is_told() {
             wait(5_000).await;
             grid.op("grid:state", new).unwrap();
             wait(20_000).await;
-            assert!(!grid.sim.told("still waiting for your orders"));
+            assert!(!grid.sim.told("isn’t in use yet"));
             if stop {
                 grid.op("grid:stop", json!({"id": "g"})).unwrap();
                 wait(20_000).await;
@@ -2881,7 +2989,7 @@ async fn a_newer_copy_that_waits_or_is_dropped_is_told() {
             let told = |grid: &Grid| {
                 let emits = grid.sim.emits.borrow();
                 let waits =
-                    |data: &serde_json::Value| data.to_string().contains("still waiting for");
+                    |data: &serde_json::Value| data.to_string().contains("isn’t in use yet");
                 emits
                     .iter()
                     .filter(|(op, data)| op == "warning" && waits(data))

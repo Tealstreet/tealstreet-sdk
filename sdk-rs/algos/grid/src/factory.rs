@@ -525,7 +525,7 @@ impl Inner {
             if old.is_replaceable() && !(old.has_read_levels() && self.orders_known().is_ok()) {
                 let late = tell_at.is_some_and(|at| now >= at);
                 if late {
-                    self.warn(&row.id, "A newer copy of this grid is still waiting for your orders to load. Until then, part of your position may have no stop");
+                    self.warn(&row.id, "A newer copy of this grid isn’t in use yet, as your orders are still being read. Until then, part of your position may have no stop");
                 }
                 let tell_at = tell_at.filter(|_| !late);
                 self.newer.borrow_mut().push(Newer { row, tell_at });

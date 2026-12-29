@@ -109,6 +109,10 @@ pub struct Sim {
     pub lookups: Cell<u32>,
     /// How much longer the answer to a stop's look-up takes. It says what was true when asked.
     pub stop_lookups_take: Cell<u64>,
+    /// How many such answers were asked for while they were slow.
+    pub slow_stop_lookups: Cell<u32>,
+    /// How much longer the answer to a market close takes.
+    pub closes_take: Cell<u64>,
     /// The most the grid ever held or could have come to hold.
     pub peak: Cell<f64>,
     /// The venue leaves resting stops alone when the position goes flat.
@@ -668,6 +672,14 @@ impl AccountPort for Sim {
             })
         {
             ms += self.stop_lookups_take.get();
+            let slow = u32::from(self.stop_lookups_take.get() > 0);
+            self.slow_stop_lookups
+                .set(self.slow_stop_lookups.get() + slow);
+        }
+        if let Command::PlaceOrders { orders, .. } = &command
+            && kind(&orders[0]) == Kind::Market
+        {
+            ms += self.closes_take.get();
         }
         Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(ms)).await;
