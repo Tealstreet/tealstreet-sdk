@@ -2778,6 +2778,8 @@ extern crate self as safe_cex_venue_okx;
 mod freshness_test_support;
 #[cfg(test)]
 mod order_freshness_tests;
+#[cfg(test)]
+mod swap_refusal_tests;
 
 #[cfg(test)]
 mod price_index_tests {
