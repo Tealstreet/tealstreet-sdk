@@ -18,6 +18,7 @@ type ProofAxis = 'target' | 'live' | 'history';
 type Owner = { ownerId: string; generation: number } | undefined;
 type ReadFault = 'none' | 'target' | 'live' | 'history' | 'afterCancel' | 'network' | 'denied' | 'changed';
 const cleanup: Array<() => void> = [];
+let accountsBuilt = 0;
 afterEach(() => cleanup.splice(0).forEach((dispose) => dispose()));
 
 async function account(
@@ -309,6 +310,8 @@ async function account(
     'bybit',
     {
       key: 'fixture-key',
+      // Its own account: without an id, the next one in this page would still hold an order this one left unanswered.
+      accountId: `fixture-${(accountsBuilt += 1)}`,
       ...(localPage ? { secret: 'fixture-secret' } : { secret: '', remoteSigner: pageSigner }),
       workerMirror: true,
       publicDataOnly: false,
