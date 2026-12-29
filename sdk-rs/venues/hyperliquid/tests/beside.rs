@@ -194,7 +194,7 @@ fn stop(coin: &str) -> Value {
 }
 fn close(coin: &str, amount: f64) -> Value {
     json!({"symbol":format!("{coin}-PERP"),"type":"limit","side":"sell","amount":amount,
-        "price":110,"close":true})
+        "price":110,"reduceOnly":true})
 }
 fn cancel(command: u32, id: &str) -> Command {
     Command::CancelOrders {
@@ -288,6 +288,80 @@ fn what_depends_on_the_unanswered_write_waits_for_it() {
         run.later(6000.);
         assert_eq!(run.outcome(1), Some(Outcome::Unknown));
         assert_eq!(run.sent().len(), 2, "it goes once the first has ended");
+    }
+}
+
+/// A market close of the whole long, as the apps send it.
+fn market_close(amount: f64) -> Value {
+    json!({"symbol":"BTC-PERP","type":"market","side":"sell","amount":amount,"reduceOnly":true})
+}
+
+/// Hyperliquid itself keeps what passes from opening anything: it is told "reduce-only".
+#[test]
+fn whatever_passes_as_a_close_is_sent_as_reduce_only() {
+    let mut whole = stop("BTC");
+    whole["amount"] = json!(0);
+    whole["reduceOnly"] = json!(false);
+    for order in [
+        close("BTC", 2.),
+        close("ETH", 1.),
+        market_close(2.),
+        stop("BTC"),
+        stop("ETH"),
+        whole,
+    ] {
+        let mut run = Run::new();
+        run.place(1, entry("BTC"));
+        run.place(2, order.clone());
+        run.later(GAP);
+        assert_eq!(run.sent().len(), 2, "{order}");
+        assert_eq!(run.action(1)["orders"][0]["r"], true, "{order}");
+    }
+}
+
+/// Hyperliquid is never told about `close`, so an order with nothing else could open.
+#[test]
+fn an_order_with_only_close_waits_in_every_coin() {
+    for coin in ["BTC", "ETH"] {
+        for kind in ["limit", "market"] {
+            let mut order = close(coin, 1.);
+            order["type"] = json!(kind);
+            order["reduceOnly"] = json!(false);
+            order["close"] = json!(true);
+            let mut run = Run::new();
+            run.place(1, entry("BTC"));
+            run.place(2, order);
+            run.later(10_000.);
+            assert_eq!(run.sent(), ["order BTC 95"], "{coin} {kind}");
+            run.answer(0, &resting(31));
+            run.later(1000.);
+            assert_eq!(run.sent().len(), 2, "{coin} {kind}");
+            assert_eq!(run.action(1)["orders"][0]["r"], false);
+        }
+    }
+}
+
+/// The first close filled, but nobody has heard yet: the store still shows the whole long.
+#[test]
+fn a_second_close_cannot_open_the_other_side_after_an_unheard_fill() {
+    let mut only_close = close("BTC", 2.);
+    only_close["reduceOnly"] = json!(false);
+    only_close["close"] = json!(true);
+    for (second, passes) in [
+        (close("BTC", 2.), true),
+        (only_close, false),
+        // The same close again could be a second copy, though a market order leaves as a limit.
+        (market_close(2.), false),
+    ] {
+        let mut run = Run::new();
+        run.place(1, market_close(2.));
+        run.later(1000.);
+        run.place(2, second.clone());
+        run.later(5000.);
+        assert_eq!(run.sent().len(), if passes { 2 } else { 1 }, "{second}");
+        for write in 0..run.sent().len() {
+            assert_eq!(run.action(write)["orders"][0]["r"], true, "{second}");
+        }
     }
 }
 
@@ -506,6 +580,18 @@ fn closes_asked_for_together_leave_in_one_action() {
     );
     assert_eq!((run.ok(2), run.ok(3)), (r#"["31"]"#, r#"["32"]"#));
     assert!(run.result(1).is_none());
+}
+
+/// Two closes of one position share an action too: neither is unanswered for the other.
+#[test]
+fn closes_of_one_position_share_an_action_beside_another_coins_write() {
+    let mut run = Run::new();
+    run.place(1, entry("ETH"));
+    run.place(2, close("BTC", 1.));
+    run.place(3, close("BTC", 1.));
+    run.later(GAP);
+    assert_eq!(run.sent().len(), 2);
+    assert_eq!(run.action(1)["orders"].as_array().unwrap().len(), 2);
 }
 
 /// The host parks the account: it takes back its permission to send. Nothing new leaves, and

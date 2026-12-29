@@ -370,10 +370,9 @@ impl Hyperliquid {
         let deadline = custody.intent_deadline;
         let mut total = founder_rows;
         let mut candidates = 0;
-        let held = self.held_jobs();
-        for (index, queued) in self.trading.queue.iter().enumerate() {
+        for queued in &self.trading.queue {
             // Beside a write without an answer, only what may pass it joins.
-            if !self.trading.beside.is_empty() && !self.may_go_beside(cx.store, &held, index) {
+            if !self.may_join_beside(cx.store, queued) {
                 break;
             }
             // Taken in queue order, so everything before this one is already in the batch.

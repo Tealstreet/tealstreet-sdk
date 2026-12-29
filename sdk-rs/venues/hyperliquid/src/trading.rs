@@ -297,12 +297,12 @@ impl Job {
             .is_some_and(stop_move::StopMove::waiting)
             || self.cover.as_ref().is_some_and(|cover| cover.waiting())
     }
-    fn urgent(&self) -> bool {
+    fn urgent(&self, closes: beside::Closes<'_>) -> bool {
         self.replacing_stop.is_some()
             || self.cover.is_some()
             || self.steps.iter().any(|step| match step {
                 Step::Cancel(_) => self.amend_source.is_none(),
-                Step::Place(_) | Step::Places(_) if self.only_closes() => true,
+                Step::Place(_) | Step::Places(_) if self.only_closes(closes) => true,
                 Step::Place(order) => {
                     matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
                 }
@@ -1150,11 +1150,7 @@ impl Hyperliquid {
     /// protects (reduce-only, or a position TP/SL), or any spot order, since Hyperliquid
     /// takes the builder fee only on spot sells and selling a holding is closing (TEAL-950).
     fn needs_no_approval(&self, opts: &PlaceOrderOpts) -> bool {
-        self.spot
-            || self
-                .assets
-                .get(&opts.symbol)
-                .is_some_and(|asset| SPOT_ASSETS.contains(asset))
+        self.spot_asset(&opts.symbol)
             || opts.reduce_only == Some(true)
             || (matches!(opts.kind, OrderType::TakeProfit | OrderType::StopLoss)
                 && opts.amount == 0.0)
@@ -1166,6 +1162,16 @@ impl Hyperliquid {
                 .store
                 .market(symbol)
                 .is_some_and(|m| m.is_spot == Some(true))
+    }
+    /// Whether this order leaves as reduce-only. A position TP/SL always closes, so it says so
+    /// (TEAL-486); spot has no flag, and `close` is never sent, so it does not count.
+    fn sent_reduce_only(&self, opts: &PlaceOrderOpts) -> bool {
+        let trigger = matches!(opts.kind, OrderType::TakeProfit | OrderType::StopLoss);
+        !self.spot_asset(&opts.symbol)
+            && ((trigger && opts.amount == 0.0) || opts.reduce_only == Some(true))
+    }
+    fn spot_asset(&self, symbol: &str) -> bool {
+        self.spot || (self.assets.get(symbol)).is_some_and(|asset| SPOT_ASSETS.contains(asset))
     }
     fn base_price(&self, cx: &Cx<'_, Pending>, symbol: &str) -> Result<f64, String> {
         let t = cx.store.ticker(symbol).ok_or("Missing ticker price data")?;
@@ -1249,8 +1255,7 @@ impl Hyperliquid {
             b: opts.side == OrderSide::Buy,
             p: price,
             s: float_wire(if positional { 0.0 } else { size })?,
-            // A position TP/SL always closes, so it says so (TEAL-486); spot has no flag.
-            r: !spot && (positional || opts.reduce_only.unwrap_or(false)),
+            r: self.sent_reduce_only(opts),
             t,
             c: cloid,
         };
@@ -1472,13 +1477,14 @@ impl Hyperliquid {
     }
     fn take_next_trade(&mut self) -> Option<Job> {
         let queue = &self.trading.queue;
+        let closes = |order: &PlaceOrderOpts| self.sent_reduce_only(order);
         let waiting = self.held_jobs();
         let index = queue
             .iter()
             .enumerate()
             .filter(|(index, _)| !waiting[*index])
             .find_map(|(index, job)| {
-                (job.urgent()
+                (job.urgent(&closes)
                     && queue
                         .iter()
                         .zip(&waiting)

@@ -57,7 +57,7 @@ read with; setting the unknown one again ends that. A proven refusal leaves a pa
 
 **A write without an answer does not hold up protection** (`trading/beside.rs`, TEAL-1370). Trades
 still leave one at a time in the order asked, except that these go out while an earlier one is
-unanswered or still reading: reduce-only or `close` orders, stops and targets that only close, moves
+unanswered or still reading: reduce-only orders, stops and targets that only close, moves
 of such a stop, and cancels. Before, every coin waited up to 20 s for one lost answer.
 - In another coin they pass unless they name the same order or client ID.
 - In the same coin only a new stop, target or close passes, and only for a position the store shows;
@@ -65,7 +65,10 @@ of such a stop, and cancels. Before, every coin waited up to 20 s for one lost a
 - It waits behind an order of the same kind on the same side, whose unknown outcome could make it a
   second copy, and behind a cancel that is placing a separate stop. A cancel, an amend or a stop move
   never passes in its own coin, so a new stop still goes before the old one's cancel.
-- An order that could open waits until nothing is unanswered. So does a stop that is not reduce-only.
+- An order that could open waits until nothing is unanswered. What counts is the reduce-only flag that
+  is sent (`sent_reduce_only`, the function `wires()` uses), so a stop without it waits, and so does an
+  order with only `close`: Hyperliquid is never told about `close`. Spot has no flag, so it waits too.
+- A cancel that only waits for its next look at a separate stop holds nothing back, as before.
 - Four trades are under way at most: one ordinary and three that passed. With a sent leverage change
   that is five writes, one short of the six connections a browser opens to one host. Each has its own
   Plan, context and nonce, and nothing is ever resent.

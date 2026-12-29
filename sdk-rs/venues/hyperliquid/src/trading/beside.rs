@@ -101,33 +101,30 @@ impl Trading {
     }
 }
 
-/// A trigger without the flag can be a stop entry; one for the whole position always closes.
-fn closes_only(order: &PlaceOrderOpts) -> bool {
-    order.reduce_only == Some(true)
-        || order.close == Some(true)
-        || (is_trigger(order) && order.amount == 0.)
-}
+/// Tells whether an order is sent as reduce-only: `Hyperliquid::sent_reduce_only`.
+pub(super) type Closes<'a> = &'a dyn Fn(&PlaceOrderOpts) -> bool;
+
 fn is_trigger(order: &PlaceOrderOpts) -> bool {
     matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
 }
 
 impl Job {
     /// A new order for this job's position, or the end of one: never a changed order.
-    pub(super) fn only_closes(&self) -> bool {
+    pub(super) fn only_closes(&self, closes: Closes<'_>) -> bool {
         self.amend_source.is_none()
             && self.cover.is_none()
             && !self.steps.is_empty()
             && self.steps.iter().all(|step| match step {
-                Step::Place(order) => closes_only(order),
-                Step::Places(orders) => orders.iter().all(closes_only),
+                Step::Place(order) => closes(order),
+                Step::Places(orders) => orders.iter().all(closes),
                 _ => false,
             })
     }
     /// Whether nothing this still has to send could open or grow a position.
-    fn protects(&self) -> bool {
-        (self.replacing_stop.is_some() && self.orders().all(closes_only))
+    fn protects(&self, closes: Closes<'_>) -> bool {
+        (self.replacing_stop.is_some() && self.orders().all(closes))
             || self.cover.is_some()
-            || self.only_closes()
+            || self.only_closes(closes)
             || (self.amend_source.is_none()
                 && matches!(self.steps.front(), Some(Step::Cancel(_)))
                 && self.steps.len() == 1)
@@ -183,13 +180,13 @@ impl Job {
         self.orders().any(|own| {
             own.symbol == order.symbol && own.side == order.side && own.kind == order.kind
         }) || placed.iter().any(|own| {
-            own.symbol == order.symbol && own.side == order.side && own.kind == order.kind
+            own.symbol == order.symbol && own.side == order.side && asked_kind(own) == order.kind
         })
     }
     /// Whether this may go out while `other`, asked for first, is unanswered or still waits.
     /// In one market only a stop, a target or a close may, and only for a position that is
     /// already shown. A like order without a proven outcome could make this a second copy.
-    fn passes(&self, other: &Self, store: &Store) -> bool {
+    fn passes(&self, other: &Self, store: &Store, closes: Closes<'_>) -> bool {
         let ids = (self.amend_source.as_deref().into_iter())
             .chain(self.orders().filter_map(|o| o.client_order_id.as_deref()))
             .chain(self.cancels().map(|o| o.id.as_str()))
@@ -197,7 +194,7 @@ impl Job {
         if ids.into_iter().any(|id| other.names(id)) {
             return false;
         }
-        if self.only_closes() {
+        if self.only_closes(closes) {
             return self.orders().all(|order| {
                 !other.concerns(&order.symbol)
                     || (other.cover.is_none()
@@ -211,6 +208,15 @@ impl Job {
             .any(|symbol| other.concerns(symbol))
             && (self.cover.as_ref())
                 .is_none_or(|cover| cover.symbols().all(|symbol| !other.concerns(symbol)))
+    }
+}
+
+/// A market order is sent, and so recorded, as an IOC limit; nothing else is sent as IOC.
+fn asked_kind(sent: &Order) -> OrderType {
+    if sent.kind == OrderType::Limit && sent.time_in_force == Some(TimeInForce::ImmediateOrCancel) {
+        OrderType::Market
+    } else {
+        sent.kind
     }
 }
 
@@ -261,11 +267,19 @@ impl Hyperliquid {
     pub(super) fn may_go_beside(&self, store: &Store, held: &[bool], index: usize) -> bool {
         let queue = &self.trading.queue;
         let job = &queue[index];
+        let closes = |order: &PlaceOrderOpts| self.sent_reduce_only(order);
         !held[index]
-            && job.protects()
-            && (self.trading.under_way()).all(|other| job.passes(other, store))
+            && job.protects(&closes)
+            && (self.trading.under_way()).all(|other| job.passes(other, store, &closes))
             && (queue.iter().zip(held).take(index))
-                .all(|(other, held)| *held || job.passes(other, store))
+                .all(|(other, held)| *held || job.passes(other, store, &closes))
+    }
+    /// Whether this may share the unsent action of the active job, past every job beside it.
+    pub(super) fn may_join_beside(&self, store: &Store, job: &Job) -> bool {
+        let closes = |order: &PlaceOrderOpts| self.sent_reduce_only(order);
+        self.trading.beside.is_empty()
+            || (job.protects(&closes)
+                && (self.trading.beside.iter()).all(|other| job.passes(&other.job, store, &closes)))
     }
     /// Takes the first job that may go out beside the others. Hyperliquid's writes leave a set
     /// gap apart, so one that would only wait for that gap stays queued, where closes still join.
