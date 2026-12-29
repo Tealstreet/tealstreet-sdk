@@ -7,6 +7,20 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-29 — #4941 raises combined for protection that passes a write without an answer
+
+On Hyperliquid a stop loss, a target, a close or a cancel no longer waits behind a write without an answer (TEAL-1370). The
+growth is 13561 B, all in the Hyperliquid venue: the jobs under way beside the active one with their own timers and reads,
+the rules for what may pass, and the step that brings a job back for its answer. Master `5f400168` measures
+[24477054 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52500967322/job/162423012725), and CI measured
+`4d976ccc` merged into it at the size below, 3703 B over. The review fix after it adds 472 B to the Hyperliquid module
+(3321760 to 3322232 B, same local toolchain), so the cap is rule 17 on 24491087 B: plus the 131072 B reserve, rounded up to
+a KiB. The family caps stay.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [24490615](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52504175773/job/162433971328) | 24486912 | 24623104 |
+
 ## 2026-12-28 — #4905 raises combined for one result per cancelled order
 
 A cancel of several orders on Binance, BingX, Bitget, BloFin and OKX now gives every order its own cancel and its own
