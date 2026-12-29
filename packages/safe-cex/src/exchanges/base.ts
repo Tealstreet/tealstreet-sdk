@@ -568,11 +568,6 @@ export interface Exchange {
   fetchPositions: (symbols?: string[]) => Promise<Position[]>;
   fetchOrders: (symbols?: string[]) => Promise<Order[]>;
   syncAccountState: () => void;
-  /**
-   * Rust engines only: ask for a fresh read of the account's orders, for these symbols or all of
-   * them. Resolves once the read is accepted; the orders follow in `store`.
-   */
-  refreshAccountOrders?: (symbols?: string[]) => Promise<void>;
   start: () => Promise<void>;
   // Rust accounts resolve with the algos the nuke stopped first.
   nuke: (tries?: number) => Promise<void | NukeResult>;
