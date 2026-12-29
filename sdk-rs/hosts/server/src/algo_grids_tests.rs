@@ -606,7 +606,8 @@ async fn a_grid_op_that_waited_through_a_change_of_signer_is_refused() {
         send("grid:state", json!([row]), 4);
         account.row("paused").await;
         send("grid:stop", json!({"id": "g"}), 2);
-        account.heard("grid:complete").await;
+        // It still looks for its old orders, which this venue never had.
+        account.row("stopping").await;
         assert_eq!(account.script.count("place"), 0);
     })
     .await;
@@ -663,6 +664,117 @@ async fn a_restored_grid_is_held_to_the_account_at_once() {
                 assert!(refused.contains("no longer allows"), "{refused}");
             }
         }
+    })
+    .await;
+}
+
+/// Grids are closed to clients. An op sent just before the account goes from Cosigned to
+/// Delegated must not wait in the queue and act after it (lead, 2026-12-29).
+#[tokio::test]
+async fn a_grid_op_sent_before_a_switch_to_delegated_does_nothing_after_it() {
+    use crate::accounts::testing;
+    run(async {
+        let row = as_a_browser_sends(Account::new().await.started().await);
+        let script = Arc::new(Script::default());
+        let venue = GridVenue {
+            book: Book::default(),
+            script: script.clone(),
+            next: 0,
+            stop: 0.,
+            gone: Vec::new(),
+        };
+        let link = safe_cex_remote_signer::SignerLink::new(0, Arc::new(|_| false));
+        let running = Arc::new(Running::default());
+        let delegated = Arc::new(AtomicBool::new(false));
+        let ours = delegated.clone();
+        running.set_resident_signer(
+            Arc::new(|| None),
+            Arc::new(move || {
+                let guard = || Some(Box::new(()) as safe_cex_engine::AuthorityGuard);
+                let authority: safe_cex_engine::CommandAuthority = Arc::new(guard);
+                ours.load(Ordering::Relaxed).then_some(authority)
+            }),
+        );
+        let names = ("u", "acct", "hyperliquid");
+        let (account, inbox) = testing::account_on(
+            venue,
+            names,
+            Some(link.clone()),
+            "fingerprint".into(),
+            running.clone(),
+        );
+        let registry = crate::accounts::tests::registry();
+        testing::register(&registry, &account);
+        let (out, mut sent, _) = crate::out::Out::channel(256);
+        let identity = crate::session::Identity {
+            user: Some("u".into()),
+            chat_handle: None,
+            token: None,
+            resume_from: None,
+            resumable: false,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
+        };
+        let mut session =
+            crate::session::Session::new(registry, Arc::default(), identity, out.clone());
+        crate::accounts::tests::hold_live(&account, session.socket, out.outbox());
+        let mode = account.actual_signing_mode();
+        session
+            .join(
+                account.clone(),
+                out.with_instance_id(None),
+                mode,
+                Default::default(),
+            )
+            .await;
+
+        for (op, data) in [
+            ("grid:state", json!([row])),
+            ("grid:resume", json!({"id": "g"})),
+            ("grid:start", start(Value::Null)),
+            ("grid:plan", range()),
+            ("grid:update", json!({"id": "g", "reanchor": true})),
+            ("grid:pause", json!({"id": "g"})),
+        ] {
+            while sent.try_recv().is_ok() {}
+            let frame = json!({"t": "msg", "d": {"op": op, "accountName": "acct", "data": data}});
+            session.handle(&frame.to_string()).await.ok();
+            let mut answers = String::new();
+            while let Ok(text) = sent.try_recv() {
+                answers += &text;
+            }
+            assert!(
+                answers.contains("Grids aren’t available yet"),
+                "{op}: {answers}"
+            );
+        }
+
+        // Nothing has read the queue yet, as when the account is busy.
+        delegated.store(true, Ordering::Relaxed);
+        let account = testing::run_algos(account, link, inbox);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(running.jobs().0.is_empty());
+        assert_eq!(script.count("place"), 0);
+
+        // The same copy past the door is taken up, so it was the door that held it.
+        let op = AlgoInput::Op {
+            op: "grid:state".into(),
+            data: json!([row]).to_string(),
+            origin: "socket:1".into(),
+            twap_owner: account.twap_owner.snapshot(),
+            signing: None,
+            action: None,
+        };
+        account.algos.as_ref().unwrap().send(op).unwrap();
+        until("the grid", || {
+            running
+                .jobs()
+                .0
+                .iter()
+                .any(|job| job.kind == "grid")
+                .then_some(())
+        })
+        .await;
     })
     .await;
 }

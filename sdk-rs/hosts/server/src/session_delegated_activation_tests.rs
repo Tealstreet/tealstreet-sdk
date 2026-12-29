@@ -115,7 +115,15 @@ async fn partial_activation_cannot_bypass_the_action_gate_through_exec_or_algo_s
             let tape = Tape::default();
             let account = delegated_account(&registry, "A", "bybit", tape.clone());
             let (mut session, mut sent) = joined(registry.clone(), "A", account.clone()).await;
-            for op in ["exec", "chaser:start", "twap:start", "twap:resume"] {
+            for op in [
+                "exec",
+                "chaser:start",
+                "twap:start",
+                "twap:resume",
+                "grid:start",
+                "grid:state",
+                "grid:resume",
+            ] {
                 session
                     .handle(
                         &json!({"t":"msg","d":{
@@ -318,6 +326,7 @@ async fn partial_activation_cosigned_running_restore_preserves_dispatch() {
                 origin,
                 twap_owner,
                 action: None,
+                ..
             }) = inbox.recv().await
             else {
                 panic!("missing COSIGNED restore dispatch");
@@ -489,6 +498,7 @@ async fn partial_activation_decoded_paused_restore_preserves_dispatch() {
                 origin,
                 twap_owner,
                 action: None,
+                ..
             }) = inbox.recv().await
             else {
                 panic!("missing paused restore dispatch");
@@ -555,6 +565,7 @@ async fn partial_activation_cosigned_decoded_running_restore_preserves_dispatch(
                 origin,
                 twap_owner,
                 action: None,
+                ..
             }) = inbox.recv().await
             else {
                 panic!("missing COSIGNED restore dispatch");

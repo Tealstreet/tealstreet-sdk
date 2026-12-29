@@ -1106,6 +1106,17 @@ pub const OPS: [&str; 19] = [
     "grid:stop",
 ];
 
+/// Whether clients may use grids. Off until the typed actions and the app are out: turning it on
+/// is the step that opens grids to users.
+const GRIDS_OPEN: bool = false;
+
+/// Why a grid op from a client is refused on arrival. It is asked before the op is queued, as an
+/// account can change its signing mode while one waits. A stop only ever ends a grid.
+pub(crate) fn grids_closed(op: &str) -> Option<&'static str> {
+    (!GRIDS_OPEN && op.starts_with("grid:") && op != "grid:stop")
+        .then_some("Grids aren’t available yet")
+}
+
 pub(crate) struct Port {
     handle: AccountHandle,
     /// Changes when the feed rejoins after the account dropped it.

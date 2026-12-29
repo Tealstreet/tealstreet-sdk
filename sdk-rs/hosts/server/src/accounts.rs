@@ -1344,6 +1344,12 @@ fn resident_holder(signing: &Arc<AccountSigner>) -> crate::algos::ResidentSigner
     Arc::new(move || signing.upgrade()?.hold_resident())
 }
 
+/// `Account::signing_generation` for the algo host, held weakly.
+fn signing_generation(signing: &Arc<AccountSigner>) -> crate::algos::SigningGeneration {
+    let signing = Arc::downgrade(signing);
+    Arc::new(move || Some(signing.upgrade()?.label_version()))
+}
+
 /// `AccountSigner::resident_authority` for those writes, held weakly.
 fn resident_authority(signing: &Arc<AccountSigner>) -> crate::algos::ResidentAuthority {
     let signing = Arc::downgrade(signing);
@@ -3385,8 +3391,7 @@ impl Registry {
         let algo_held = held.clone();
         let running = Arc::new(crate::algos::Running::new(self.algos_ended.clone()));
         running.set_resident_signer(resident_holder(&signing), resident_authority(&signing));
-        let signer = Arc::downgrade(&signing);
-        running.set_signing_generation(Arc::new(move || Some(signer.upgrade()?.label_version())));
+        running.set_signing_generation(signing_generation(&signing));
         let identity = if public_only {
             None
         } else {
@@ -5691,12 +5696,11 @@ pub mod testing {
             action: None,
             signing: None,
         };
-        let sent = account.algos.as_ref().map(|algos| algos.send(input));
-        assert!(
-            matches!(sent, Some(Ok(()))),
-            "{} runs no algo host",
-            account.name
-        );
+        let sent = account
+            .algos
+            .as_ref()
+            .map(|algos| algos.send(input).is_ok());
+        assert!(sent == Some(true), "{} runs no algo host", account.name);
     }
 
     /// Who holds one account on this box, and whether it can sign.
