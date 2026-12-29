@@ -1366,7 +1366,12 @@ fn a_large_cancel_cut_short_tells_each_order_its_own_result() {
         assert_eq!(rows.len(), ids.len());
         for (id, row) in ids.iter().zip(rows) {
             let cancelled = *id == ENTRY || sent.iter().any(|sent| sent == id);
-            let expected = if cancelled { "applied" } else { "notSent" };
+            let expected = match *id {
+                // Its read was still waiting behind the plain orders.
+                "21" => "unknown",
+                _ if cancelled => "applied",
+                _ => "notSent",
+            };
             assert_eq!(row["status"], expected, "{id} {row}");
         }
         let (_, skipped) = error.message.split_once("Not cancelled, because").unwrap();

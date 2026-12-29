@@ -502,3 +502,139 @@ fn a_gone_entry_does_not_cut_a_large_cancel_short() {
         assert!(rows[2..].iter().all(|row| row == "applied"), "{rows:?}");
     }
 }
+
+/// `count` entries, each with its own stop: IDs from 500 and from 700.
+fn closed_entries(h: &mut Harness, count: usize) -> (Vec<String>, Vec<String>) {
+    let mut rows = h.engine.store().orders().to_vec();
+    for at in 0..count {
+        let stem = format!("tslk{:032x}", 0xabc0_0000 + at);
+        rows.push(Order {
+            id: (500 + at).to_string(),
+            client_order_id: Some(format!("{stem}es")),
+            ..order()
+        });
+        rows.push(Order {
+            id: (700 + at).to_string(),
+            kind: OrderType::StopLoss,
+            side: OrderSide::Sell,
+            reduce_only: true,
+            client_order_id: Some(format!("{stem}s")),
+            ..order()
+        });
+    }
+    h.engine.store_mut().set_orders(rows);
+    let ids = |from: usize| (from..from + count).map(|id| id.to_string()).collect();
+    (ids(500), ids(700))
+}
+
+/// Answers every call, the cancels of `closed` as gone and of `refused` as refused, and their
+/// reads as `lost` says, else as cancelled unfilled. Every call, in order.
+fn settle_closed(
+    h: &mut Harness,
+    closed: &[String],
+    refused: Option<&str>,
+    lost: Option<Lost>,
+) -> Vec<String> {
+    let mut calls = Vec::new();
+    while !h.requests.is_empty() {
+        let request = &h.requests[0];
+        if request.method == Method::Get {
+            let Some(id) = (request.url.contains("orderId=")).then(|| named(&request.url)) else {
+                h.reply(r#"{"code":0,"data":{"orders":[]}}"#);
+                continue;
+            };
+            calls.push(format!("read {id}"));
+            match lost {
+                Some(Lost::Status(status)) => h.reply_status(status, ""),
+                Some(Lost::Unreadable) => h.reply("<html>"),
+                Some(Lost::Dropped) => h.failed(),
+                Some(Lost::TimedOut) => h.timed_out(),
+                None => h.reply(&accepted(&id)),
+            }
+            continue;
+        }
+        let id = named(&request.url);
+        match &*id {
+            id if closed.iter().any(|closed| closed == id) => h.reply(GONE[0]),
+            id if refused == Some(id) => h.reply(REFUSED),
+            id => h.reply(&accepted(id)),
+        }
+        calls.push(id);
+    }
+    calls
+}
+
+/// TEAL-1367: a closed entry's read may take 20 s, just when orders are filling. Every other
+/// cancel goes out before it, and only that entry's own stop waits for it.
+#[test]
+fn no_other_cancel_waits_for_a_closed_entrys_read() {
+    for lost in [None].into_iter().chain(LOST.map(Some)) {
+        let mut h = resting();
+        let (entries, stops) = closed_entries(&mut h, 2);
+        let mut ids = vec![&*entries[0], &*stops[0], &*entries[1], &*stops[1]];
+        ids.extend(IDS);
+        cancel(&mut h, &ids);
+        let calls = settle_closed(&mut h, &entries, None, lost);
+        let first = calls.iter().position(|call| call.starts_with("read"));
+        let mut before = calls[..first.expect("a read")].to_vec();
+        before.sort();
+        assert_eq!(before, ["11", "12", "13", "500", "501"], "{lost:?}");
+        for (entry, stop) in entries.iter().zip(&stops) {
+            assert!(calls.contains(&format!("read {entry}")), "{lost:?}");
+            assert_eq!(calls.contains(stop), lost.is_none(), "{lost:?} {calls:?}");
+        }
+        if lost.is_some() {
+            let rows = statuses(failure(&h));
+            assert_eq!(rows[..4], ["unknown", "notSent", "unknown", "notSent"]);
+            assert!(rows[4..].iter().all(|row| row == "applied"), "{rows:?}");
+        }
+    }
+}
+
+/// Each read that comes back in time lets the next take a new bound. Where none does, five fit
+/// one bound: the entries left keep their stops unread, and every order has its own result.
+#[test]
+fn many_lost_reads_of_closed_entries_stop_no_other_cancel() {
+    for lost in LOST {
+        let expected = if matches!(lost, Lost::TimedOut) {
+            5
+        } else {
+            45
+        };
+        let mut h = resting();
+        let (entries, stops) = closed_entries(&mut h, 45);
+        let mut ids: Vec<&str> = entries.iter().chain(&stops).map(String::as_str).collect();
+        ids.extend(IDS);
+        cancel(&mut h, &ids);
+        let calls = settle_closed(&mut h, &entries, None, Some(lost));
+        let reads = calls.iter().filter(|call| call.starts_with("read"));
+        assert_eq!(reads.count(), expected, "{lost:?}");
+        let rows = statuses(failure(&h));
+        assert_eq!(rows.len(), ids.len());
+        assert!(rows[..45].iter().all(|row| row == "unknown"), "{rows:?}");
+        assert!(rows[45..90].iter().all(|row| row == "notSent"), "{rows:?}");
+        assert!(rows[90..].iter().all(|row| row == "applied"), "{rows:?}");
+    }
+}
+
+/// BingX refuses the last cancel before the reads, so the engine gives no bound for the first.
+/// It still goes out: its answer decides its own stop, and no answer keeps the stops.
+#[test]
+fn a_refused_last_cancel_still_lets_a_closed_entry_be_read() {
+    for lost in [None].into_iter().chain(LOST.map(Some)) {
+        let mut h = resting();
+        let (entries, stops) = closed_entries(&mut h, 2);
+        let mut ids: Vec<&str> = entries.iter().chain(&stops).map(String::as_str).collect();
+        ids.extend(IDS);
+        cancel(&mut h, &ids);
+        let calls = settle_closed(&mut h, &entries, Some("13"), lost);
+        assert!(calls.contains(&"read 500".to_owned()), "{lost:?} {calls:?}");
+        let rows = statuses(failure(&h));
+        let stop = if lost.is_none() { "applied" } else { "notSent" };
+        assert_eq!(
+            rows[2..],
+            [stop, stop, "applied", "applied", "notSent"],
+            "{lost:?}"
+        );
+    }
+}
