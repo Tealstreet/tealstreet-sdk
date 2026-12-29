@@ -58,7 +58,7 @@ it.each(['barrier', 'block', 'retry', 'capture'])('fences the next chain step af
       {
         ...storage,
         getAdapterContext: () => undefined,
-        pickTypedSymbol: () => {},
+        typedSymbolRefused: () => false,
         session: {},
         preprocessStore: {},
         preprocessCommand: () => ({
@@ -98,7 +98,7 @@ const chainFixture = async (steps: { command: string; awaitPrior?: boolean; bloc
     {
       ...storage,
       getAdapterContext: () => undefined,
-      pickTypedSymbol: () => {},
+      typedSymbolRefused: () => false,
       session: {},
       preprocessStore: {},
       adapter: { printError: (message: string) => void errors.push(message) },

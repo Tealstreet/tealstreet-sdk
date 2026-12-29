@@ -683,7 +683,9 @@ market when the account lists it, so `sym btcusdc` focuses the USDC one. A
 symbol that names no market is rejected here rather than accepted and failing
 on your next order. If you type it while the account is still connecting, the
 CLI looks it up once the account's markets have loaded. If none fits, it says so
-and goes back to the symbol you had.
+and goes back to the symbol you had. A command or script you typed before that
+message is not run on the old symbol: it fails, nothing is sent for it, and the
+rest of its line stops. Commands you type afterwards run on the symbol shown.
 
 Source: `SymbolCommand.ts`.
 
