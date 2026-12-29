@@ -1008,7 +1008,10 @@ pub(crate) fn exact_opening(
                 },
             )?;
             let loss = math_max_of(exact.worlds.iter().map(|world| world.loss));
-            worst = (math_max_of([worst.0, loss]), worst.1.min(exact.max_loss));
+            worst = (
+                math_max_of([worst.0, loss]),
+                math_min(worst.1, exact.max_loss),
+            );
         }
         Some(worst)
     };
