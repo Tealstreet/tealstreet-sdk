@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import type { ExchangeLike, ExchangeAccountConfig } from '@tealstreet/cli-core';
 import type { ScriptRecord } from '@tealstreet/script-api-core';
+import * as refusedSymbol from './refused-symbol';
 import { isReplExitCommand } from './repl-session-end';
 
 vi.mock('./logger', () => ({
@@ -98,6 +99,7 @@ describe('actual readline callbacks', () => {
         commandQueue: blocked,
         input: command,
         processCommandInSession: execute,
+        ...refusedSymbol,
         appendToHistory: vi.fn(),
         adapter: {
           printInfo: (message: string) => {
@@ -141,6 +143,7 @@ describe('actual readline callbacks', () => {
       commandQueue: Promise.resolve(),
       input: 'probe',
       processCommandInSession: execute,
+      ...refusedSymbol,
       appendToHistory: vi.fn(),
       adapter: { printError: vi.fn() },
       console: { error: vi.fn() },
@@ -152,7 +155,7 @@ describe('actual readline callbacks', () => {
     };
     evaluate(`${functionText('processCommand')}\n(${lineCallback(receiver)})(input);`, scope);
     await scope.commandQueue;
-    expect(execute).toHaveBeenCalledWith('probe', {});
+    expect(execute).toHaveBeenCalledWith('probe', { typedAt: 0 });
   });
 });
 
@@ -287,6 +290,7 @@ describe('a script step under retry', () => {
       recordScriptWrite: vi.fn(),
       runScriptFromHost,
       exchangeManager: {},
+      sessionForScript: () => ({}),
       session: {},
       adapter: {},
       preprocessStore: {},

@@ -35,6 +35,7 @@ import {
   setCliEnforcedRiskHost,
 } from '../../../packages/cli-core/src/index';
 import { FilePreprocessStore } from './preprocess-store';
+import { noteSymbolRefused, refusalsWhenTyped, runAsTyped, symbolRefusals, symbolRefusedSince } from './refused-symbol';
 import { commandResultError, runCommandWithRetries } from './command-outcome';
 import {
   isAuditEnabled,
@@ -109,6 +110,7 @@ import { TwapInstance } from '../../../packages/safe-cex/src/webworker/twap/Twap
 import { createStandalonePlatformAdapter } from './platform-adapter';
 import { logger, originalConsoleLog, setConsoleTap, setPromptController } from './logger';
 import type { ExchangeLike, TwapTaskParams } from '../../../packages/cli-core/src/types';
+import { resolveSymbolIfListed, symbolRefusal } from '../../../packages/cli-core/src/utils/resolveMarketSymbol';
 import { formatBaseSize } from '../../../packages/cli-core/src/utils/formatBaseSize';
 import { parseOrderNumber } from '../../../packages/cli-core/src/order/orderNumber';
 import { login, logout, showAuthStatus, isLoggedIn, tokenNeedsRefresh, getTokenExpiryDays } from './auth';
@@ -204,6 +206,55 @@ let session: CLISession = {
   currentAccountName: undefined,
   currentSymbol: 'BTCUSDT',
 };
+
+/** A symbol typed before the account's markets were listed, and the one to go back to if none fits. */
+let symbolToPick: { typed: string; previous: string } | null = null;
+
+/** Picks the market for a symbol typed too early, so the next order does not go to a name the exchange never had. */
+function pickTypedSymbol(): void {
+  const exchange = session.currentExchange;
+  if (!symbolToPick || !exchange?.store?.markets?.length) return;
+  const { typed, previous } = symbolToPick;
+  symbolToPick = null;
+  const symbol = resolveSymbolIfListed(exchange, typed);
+  if (symbol === typed) return;
+  session.currentSymbol = symbol ?? previous;
+  adapter.setDefaultSymbol(session.currentSymbol);
+  if (symbol) return adapter.printInfo(`Symbol set to ${symbol}`);
+  noteSymbolRefused();
+  adapter.printError(`${symbolRefusal(exchange, typed)} The symbol is still ${previous}.`);
+}
+
+/** Whether this command line was typed for a symbol that turned out to fit no market: it must not run on another. */
+function typedSymbolRefused(): boolean {
+  const ctx = getAdapterContext();
+  if (ctx?.symbolOverride !== undefined) return false;
+  // some exchanges list their markets only after connecting
+  if (ctx?.accountOverride === undefined) pickTypedSymbol();
+  return symbolRefusedSince();
+}
+
+const notRunForSymbol = (notRun: string): string =>
+  `Not run, nothing sent: ${notRun}. The symbol typed before it was not found. ${session.currentSymbol} is selected now.`;
+
+/** The session a script reads. Its symbol is refused once the one the script was started for was not found. */
+function sessionForScript(name: string): CLISession {
+  const typedAt = refusalsWhenTyped();
+  return {
+    get currentExchange() {
+      return session.currentExchange;
+    },
+    get currentAccountName() {
+      return session.currentAccountName;
+    },
+    get currentSymbol() {
+      if (!symbolRefusedSince(typedAt)) return session.currentSymbol;
+      throw new Error(
+        `Script ${name} stopped: the symbol typed before it was not found. ${session.currentSymbol} is selected now.`,
+      );
+    },
+  };
+}
 
 // Enforced risk mode (TEAL-471): cli-core's gate reads the synced setting through this host.
 setCliEnforcedRiskHost({
@@ -421,9 +472,10 @@ export function recreateReadline(): void {
     const trimmedLine = line.trim();
     if (trimmedLine) {
       appendToHistory(trimmedLine);
+      const typedAt = symbolRefusals();
       commandQueue = enqueueSessionWork(
         commandQueue,
-        () => (isReplExitCommand(trimmedLine) ? sayGoodbyeAndEnd() : processCommand(trimmedLine)),
+        () => (isReplExitCommand(trimmedLine) ? sayGoodbyeAndEnd() : processCommand(trimmedLine, { typedAt })),
         (message) => adapter.printInfo(message),
       ).catch((error) => {
         if (!(error instanceof StorageSessionCancelledError)) console.error(error);
@@ -1172,6 +1224,7 @@ function stepFailure(message: string): Error {
 }
 
 async function processSingleCommand(command: string, captureTo?: string): Promise<void> {
+  if (typedSymbolRefused()) throw Object.assign(new Error(notRunForSymbol(command)), { outcome: 'notSent' });
   const ownerSession = captureStorageSession();
   // Handle login command
   if (command === 'login') {
@@ -1765,6 +1818,9 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (result.sessionChanged && result.newSession && !isOverrideRun) {
     // Update session state
     if (result.newSession.currentSymbol !== undefined) {
+      symbolToPick = effectiveExchange?.store?.markets?.length
+        ? null
+        : { typed: result.newSession.currentSymbol, previous: symbolToPick?.previous ?? session.currentSymbol };
       session.currentSymbol = result.newSession.currentSymbol;
     }
     if (result.newSession.currentExchange !== undefined) {
@@ -1773,6 +1829,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (result.newSession.currentAccountName !== undefined) {
       session.currentAccountName = result.newSession.currentAccountName;
     }
+    pickTypedSymbol();
     // Update prompt config
     if (result.newSession.promptConfig !== undefined) {
       promptConfig = result.newSession.promptConfig;
@@ -1960,9 +2017,10 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
  */
 export async function processCommand(
   commandString: string,
-  options: { drainFinalInFlight?: boolean } = {},
+  options: { drainFinalInFlight?: boolean; typedAt?: number } = {},
 ): Promise<void> {
-  await runInStorageSession(() => processCommandInSession(commandString, options));
+  const typedAt = options.typedAt ?? symbolRefusals();
+  await runInStorageSession(() => runAsTyped(typedAt, () => processCommandInSession(commandString, options)));
 }
 
 /** `processCommand` for one-shot runs, whose exit code needs the chain's outcome. */
@@ -1970,7 +2028,7 @@ function processCommandSucceeded(
   commandString: string,
   options: { drainFinalInFlight?: boolean } = {},
 ): Promise<boolean> {
-  return runInStorageSession(() => processCommandInSession(commandString, options));
+  return runInStorageSession(() => runAsTyped(symbolRefusals(), () => processCommandInSession(commandString, options)));
 }
 
 /**
@@ -1993,6 +2051,10 @@ async function processCommandInSession(
   // if the local REPL is currently switched to hl-main. Overrides do
   // NOT mutate `session.*`; the REPL stays on whatever it was.
   const ctx = getAdapterContext();
+  if (typedSymbolRefused()) {
+    adapter.printError(notRunForSymbol(commandString));
+    return false;
+  }
   const effectiveAccount = ctx?.accountOverride ?? session.currentAccountName;
   const effectiveSymbol = ctx?.symbolOverride ?? session.currentSymbol;
   const effectiveExchange =
@@ -2039,9 +2101,15 @@ async function processCommandInSession(
       if (step.awaitPrior && inFlight.length > 0) {
         await Promise.allSettled(inFlight.splice(0));
       }
-      if (anyFailed()) {
-        const skipped = result.steps.slice(index).map((later) => later.command);
-        adapter.printError(`Chain stopped after a failed step. Not run: ${skipped.join('; ')}`);
+      const symbolRefused = typedSymbolRefused();
+      if (symbolRefused || anyFailed()) {
+        const skipped = result.steps
+          .slice(index)
+          .map((later) => later.command)
+          .join('; ');
+        adapter.printError(
+          symbolRefused ? notRunForSymbol(skipped) : `Chain stopped after a failed step. Not run: ${skipped}`,
+        );
         break;
       }
       ownerSession.assertCurrent();
@@ -2057,7 +2125,7 @@ async function processCommandInSession(
       await Promise.allSettled(inFlight.splice(0));
     }
   });
-  return !anyFailed();
+  return !anyFailed() && !typedSymbolRefused();
 }
 
 async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): Promise<void> {
@@ -2235,11 +2303,12 @@ async function runScriptStep(command: string, step: import('@tealstreet/cli-core
     alsCtx?.source === 'webhook' ? 'webhook' : alsCtx?.source === 'cmd-exec' ? 'inline' : 'cli';
   const capture = step.captureTo !== undefined ? { captureTo: step.captureTo, preprocessStore } : undefined;
 
+  const scriptSession = sessionForScript(parsed.name);
   const runOnce = async (attempt: number) => {
     return runScriptFromHost(
       {
         exchangeManager,
-        session,
+        session: scriptSession,
         platformAdapter: adapter,
         transpile,
       },
@@ -2320,6 +2389,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   // command returns, so a trigger armed there could never fire. `when` reads
   // the absence of this hook and refuses to arm instead of pretending.
   adapter.runChain = async (input: string, scope?: { symbol?: string; account?: string }): Promise<void> => {
+    const typedAt = symbolRefusals();
     const run = () =>
       scope?.symbol || scope?.account
         ? // Same per-call override the listener's `cmd:exec` uses, and for the
@@ -2327,9 +2397,9 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
           // the long-lived REPL session the user is still typing into. No
           // `printSink`, so output lands on the terminal as normal.
           runWithAdapterContext({ accountOverride: scope.account, symbolOverride: scope.symbol }, () =>
-            processCommand(input),
+            processCommand(input, { typedAt }),
           )
-        : processCommand(input);
+        : processCommand(input, { typedAt });
 
     // Onto the SAME queue typed input uses. A trigger fires from a timer, so
     // without this it would interleave with a chain the user is midway
@@ -2442,6 +2512,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
             if (activeAccount.name === session.currentAccountName) {
               session.currentExchange = exchange;
               adapter.printSuccess(`Connected to ${activeAccount.exchange}`);
+              pickTypedSymbol();
               adapter.printInfo(`Symbol: ${session.currentSymbol} | Account: ${session.currentAccountName}`);
             } else {
               adapter.printSuccess(`Account "${activeAccount.name}" enabled`);
@@ -2636,6 +2707,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     // Save command to history file (append immediately for persistence)
     appendToHistory(command);
 
+    const typedAt = symbolRefusals();
     // Chain commands to ensure sequential processing
     commandQueue = enqueueSessionWork(
       commandQueue,
@@ -2643,7 +2715,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
         if (isReplExitCommand(command)) return sayGoodbyeAndEnd();
 
         // Process command
-        await processCommand(command);
+        await processCommand(command, { typedAt });
 
         // Update prompt with latest status (symbol, price, position, connection)
         // But NOT if we're in monitor/serve mode - those handle their own display
@@ -2688,7 +2760,7 @@ export async function executeCommandWithCapture(command: string): Promise<string
   };
 
   try {
-    await processSingleCommand(command);
+    await runAsTyped(symbolRefusals(), () => processSingleCommand(command));
   } catch (error) {
     if (!(error as Error & { alreadyReported?: boolean }).alreadyReported) {
       adapter.printError(`Error: ${error instanceof Error ? error.message : String(error)}`);
@@ -2961,6 +3033,7 @@ onStorageOwnerChange(() => {
   session.currentExchange = null;
   session.currentAccountName = '';
   session.currentSymbol = '';
+  symbolToPick = null;
   connectionStates.clear();
   stopMonitorFn?.();
   connectionMonitor?.stop();

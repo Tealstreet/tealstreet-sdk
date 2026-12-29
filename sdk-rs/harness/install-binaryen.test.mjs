@@ -91,8 +91,8 @@ test('an unverified download never becomes an installed or cached tool', async t
 
 test('the fixed release and bounded transport retries are shared by every Binaryen consumer', () => {
   assert.match(source, new RegExp(`sha256=${pinned}`));
-  assert.match(source, /--retry 3 --retry-all-errors --retry-delay 2 --retry-max-time 180/);
-  assert.match(source, /--connect-timeout 15 --max-time 60/);
+  assert.match(source, /--retry 3 --retry-all-errors --retry-delay 2 --retry-max-time 600/);
+  assert.match(source, /--connect-timeout 15 --max-time 300/);
   const action = readFileSync(new URL('../../.github/actions/install-binaryen/action.yml', import.meta.url), 'utf8');
   assert.match(action, /actions\/cache@v6/);
   assert.match(action, /runner\.tool_cache.*binaryen-archives/);
