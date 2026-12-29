@@ -67,6 +67,9 @@ impl Venue for TestVenue {
     ) -> Result<(), safe_cex_engine::restart_state::Refusal> {
         self.trading.restore_restart_links(state)
     }
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        safe_cex_venue_bingx::Bingx::new(Default::default()).order_limit()
+    }
     fn restart_link_count(&self) -> Option<u32> {
         Some(self.trading.restart_link_count())
     }
@@ -4942,6 +4945,91 @@ fn a_stop_changed_locally_before_the_cancel_reply_is_never_replaced() {
         h.failures[0].outcome,
         Some(safe_cex_engine::Outcome::Unknown)
     );
+}
+
+/// TEAL-1219: a long scaled order goes out one order at a time, inside the documented limit.
+#[test]
+fn a_long_scaled_order_stays_inside_the_order_limit() {
+    for legs in [100, 340] {
+        let mut h = Harness::new(None);
+        let orders = (0..legs).map(|_| opts()).collect();
+        let ladder =
+            safe_cex_engine::test_support::ladder(&mut h.engine, 1_000., orders, |r, n| {
+                r.url
+                    .contains("/trade/order")
+                    .then(|| format!(r#"{{"code":0,"data":{{"orderId":{}}}}}"#, n + 1))
+            });
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(ladder.most_in(1_000.) <= 10, "{}", ladder.most_in(1_000.));
+    }
+}
+
+use safe_cex_engine::test_support::{LADDER, interrupted};
+fn interrupted_ladder(
+    command: safe_cex_engine::Command,
+    between: bool,
+) -> safe_cex_engine::test_support::Interrupted {
+    let mut h = Harness::new(None);
+    let orders = vec![opts(); 200];
+    interrupted(
+        &mut h.engine,
+        1_000.,
+        orders,
+        vec![(50, command)],
+        between,
+        |r, n| {
+            if r.method == safe_cex_engine::Method::Delete {
+                return Some(r#"{"code":0,"data":{"success":[],"failed":[]}}"#.into());
+            }
+            (r.url.contains("/trade/order"))
+                .then(|| format!(r#"{{"code":0,"data":{{"orderId":{}}}}}"#, n + 1))
+        },
+    )
+}
+
+/// TEAL-1219: a symbol's cancel ends a long scaled order at once; only its leg in flight goes first.
+#[test]
+fn a_symbol_cancel_ends_a_long_scaled_order_at_once() {
+    for between in [false, true] {
+        let cancel = safe_cex_engine::Command::CancelSymbolOrders {
+            command: 2,
+            symbol: "BTCUSDT".into(),
+        };
+        let run = interrupted_ladder(cancel, between);
+        let (placed, words) = run.stopped(LADDER);
+        assert_eq!(placed, 50, "{words}");
+        assert!(
+            words.contains("weren’t sent because you cancelled the orders"),
+            "{words}"
+        );
+        let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
+        assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
+        assert_eq!(run.count("Post"), 50);
+        run.follows_at_once(50, "Delete");
+        run.succeeded(2);
+    }
+}
+
+/// TEAL-1219: closing positions never waits behind a long scaled order, which goes on after it.
+#[test]
+fn a_close_goes_ahead_of_a_long_scaled_order() {
+    for between in [false, true] {
+        let close = safe_cex_engine::Command::PlaceOrders {
+            command: 2,
+            orders: vec![
+                PlaceOrderOpts {
+                    kind: OrderType::Market,
+                    ..opts()
+                };
+                2
+            ],
+        };
+        let run = interrupted_ladder(close, between);
+        run.close_goes_first(50, "MARKET");
+        run.succeeded(2);
+        run.succeeded(LADDER);
+    }
 }
 
 #[test]

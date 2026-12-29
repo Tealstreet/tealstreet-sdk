@@ -2501,3 +2501,70 @@ fn a_cancel_reads_back_only_an_entry_never_seen_with_its_client_id() {
         );
     }
 }
+
+/// TEAL-1219: reading the account after every leg spent WOO's request limit mid-ladder.
+#[test]
+fn a_scaled_order_reads_the_account_once_after_its_last_leg() {
+    let order: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_str(
+        r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.01,"price":59000}"#,
+    )
+    .unwrap();
+    // The leg WOO refuses, if any; one order alone is still read at once.
+    for (legs, refused) in [(1, None), (5, None), (5, Some(3)), (100, None)] {
+        let (mut e, _, mut reads, _) = established_stream();
+        load(&mut e, &mut reads);
+        requests(&mut e);
+        e.handle(
+            1_000.,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![order.clone(); legs],
+            }),
+        );
+        let (mut now, mut sent, mut read_after) = (1_000., 0, vec![]);
+        let mut finished = false;
+        while !finished {
+            let mut leg = None;
+            let mut turn = None;
+            for action in e.drain_actions().collect::<Vec<_>>() {
+                match action {
+                    Action::Http(r) | Action::BoundedHttp { request: r, .. } => {
+                        if r.url.ends_with("/v1/order") {
+                            leg = Some(r);
+                        } else if r.url.contains("/v3/accountinfo") {
+                            read_after.push(sent);
+                        }
+                    }
+                    Action::SetTimer { timer, at_ms } if at_ms <= now + 100. => {
+                        turn = Some((timer, at_ms));
+                    }
+                    Action::Notice(Notice::CommandDone { command: 1, .. }) => {
+                        assert_eq!(refused, None);
+                        finished = true;
+                    }
+                    Action::Notice(Notice::CommandFailed { command: 1, .. }) => {
+                        assert!(refused.is_some());
+                        finished = true;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(leg) = leg {
+                sent += 1;
+                let body = if refused == Some(sent) {
+                    r#"{"success":false,"code":-1005,"message":"Order price is out of range."}"#
+                        .into()
+                } else {
+                    format!(r#"{{"success":true,"order_id":{sent}}}"#)
+                };
+                response(&mut e, &leg, now, &body);
+            } else if let Some((timer, at)) = turn {
+                now = at;
+                e.handle(now, Event::TimerFired { timer });
+            } else {
+                assert!(finished, "stalled after {sent}");
+            }
+        }
+        assert_eq!(read_after, [refused.unwrap_or(legs)], "{legs} {refused:?}");
+    }
+}

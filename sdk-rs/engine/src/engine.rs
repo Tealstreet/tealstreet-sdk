@@ -2384,6 +2384,7 @@ struct IoCore {
     #[cfg(feature = "session-bearer")]
     bearer_woken: Vec<u64>,
     http_pacing: crate::request_context::SendPacing,
+    pub(crate) order_pace: crate::order_pace::OrderPace,
     http_responses: crate::request_context::ReconciliationResponses,
     http_write_revision: u64,
     entropy: Option<crate::entropy::Entropy>,
@@ -2718,6 +2719,7 @@ impl Default for IoCore {
             #[cfg(feature = "session-bearer")]
             bearer_woken: Vec::new(),
             http_pacing: Default::default(),
+            order_pace: Default::default(),
             entropy: None,
             #[cfg(feature = "order-locks")]
             order_locks: crate::order_locks::OrderLocks::default(),
@@ -3323,6 +3325,44 @@ impl<P> Cx<'_, P> {
     /// close can then enter retirement without recursively invoking itself.
     fn close_socket_transport(&mut self, socket: SocketId) {
         self.core().close_socket_transport(socket)
+    }
+
+    /// For a venue that sends `command`'s orders through `request`, which the engine cannot
+    /// hold: whether the next one may go, waits, or is never sent.
+    pub fn order_turn(&mut self, command: CommandId) -> crate::OrderTurn {
+        match self.io.core.order_pace.take_turn(command, self.now) {
+            crate::OrderTurn::Go => crate::OrderTurn::Go,
+            crate::OrderTurn::Stop(reason) => crate::OrderTurn::Stop(reason),
+            crate::OrderTurn::Wait(ms) => {
+                let timer = self.set_timer(ms);
+                self.io.core.order_pace.turn = Some(timer);
+                crate::OrderTurn::Wait(timer)
+            }
+        }
+    }
+
+    /// Whether `command` is a spaced placement of several orders. A venue that runs one job at a
+    /// time must let every other command run between two of its orders.
+    pub fn is_ladder(&self, command: CommandId) -> bool {
+        self.io.core_ref().core.order_pace.is_ladder(command)
+    }
+
+    /// Why `command`, a placement still queued, may send nothing (`stopped_early`).
+    pub fn placement_over(&self, command: CommandId) -> Option<&'static str> {
+        let pace = &self.io.core_ref().core.order_pace;
+        pace.over(command, self.now)
+    }
+
+    /// The trader cancelled one of `command`'s orders: its unsent ones are never sent.
+    pub fn stop_ladder(&mut self, command: CommandId) {
+        self.io.core.order_pace.stop(command);
+        self.io.core.wake_order_turns(self.now);
+    }
+
+    /// When `command`'s caller stops waiting for it.
+    pub fn command_deadline(&self, command: CommandId) -> Option<f64> {
+        let waits = &self.io.core_ref().core.command_waits;
+        waits.stamp(command).map(|(_, at)| at)
     }
 
     /// Issue a request; `pending` comes back with its response.
@@ -5415,6 +5455,11 @@ pub trait Venue {
     fn http_pacing(&self) -> &[crate::request_context::Pacing] {
         &[]
     }
+    /// The exchange's documented order limit, when one order goes per request. The engine
+    /// spaces every placement of several orders inside it (`order_pace`).
+    fn order_limit(&self) -> Option<crate::OrderLimit> {
+        None
+    }
     /// Flat immutable sets share the registered primitive clocks.
     fn http_pacing_sets(&self) -> &[crate::request_context::PacingSet] {
         &[]
@@ -6386,6 +6431,7 @@ impl<V: Venue> Engine<V> {
             },
         )?;
         core.sockets.business_orders = V::business_carries_orders();
+        core.order_pace.limit = venue.order_limit();
         core.independent_write_plans = V::independent_write_plans();
         core.native_independent_write_plans = V::native_independent_write_plans();
         core.fences_command_writes = V::fences_command_writes();
@@ -7192,6 +7238,7 @@ impl<V: Venue> Engine<V> {
         {
             let deadline = command_entry::wait_deadline(now, command_entry::default_wait(command));
             self.io.receive_command_wait(id, deadline, now);
+            self.io.note_placement(id, command);
         }
         match &event {
             Event::WsOpened { socket } => {
@@ -7261,6 +7308,7 @@ impl<V: Venue> Engine<V> {
         self.expire_read_roots(now);
         if let Some(id) = command.completion_id() {
             self.io.receive_command_wait(id, Some(deadline), now);
+            self.io.note_placement(id, &command);
         }
         self.handle_received(now, Event::Command(command));
         self.settle_store();
@@ -7695,6 +7743,27 @@ impl<V: Venue> Engine<V> {
         );
     }
 
+    /// Ends the long placements a cancel-all covers and names those it must wait for.
+    #[inline(never)]
+    fn stop_covered_ladders(&mut self, now: f64, command: &Command) -> Option<Vec<CommandId>> {
+        let symbol = match command {
+            Command::CancelSymbolOrders { symbol, .. } => symbol.as_str(),
+            Command::Venue {
+                action: VenueAction::CancelAccountOrders,
+                ..
+            } => "",
+            _ => return None,
+        };
+        let core = &mut self.io.core;
+        core.order_pace.limit?;
+        core.wake_order_turns(now);
+        let waits = &core.command_waits;
+        let behind = core
+            .order_pace
+            .stop_covered(symbol, |id| waits.stamp(id).is_some());
+        (!behind.is_empty()).then_some(behind)
+    }
+
     #[cfg(not(feature = "cancel-split"))]
     fn cancel_split_waits(&self, _: CommandId) -> bool {
         false
@@ -7811,6 +7880,16 @@ impl<V: Venue> Engine<V> {
             && !self.io.core.active_commands.insert(id)
         {
             self.duplicate_command();
+            return;
+        }
+        if let Event::Command(command) = &event
+            && let Some(behind) = self.stop_covered_ladders(now, command)
+        {
+            let Event::Command(command) = event else {
+                unreachable!()
+            };
+            let receipt = self.io.core.command_waits.receipt_of(&command);
+            self.io.core.order_pace.hold(command, receipt, behind);
             return;
         }
         self.begin_event_scope();
@@ -8851,6 +8930,22 @@ impl<V: Venue> Engine<V> {
             }
             self.io.core.command_waits.carry(outer);
         }
+        let core = &mut self.io.core;
+        let waits = &core.command_waits;
+        let ready = core.order_pace.ready(|id| waits.stamp(id).is_some());
+        for (_, receipt) in &ready {
+            self.io.core.command_waits.batch(*receipt);
+        }
+        for (command, receipt) in ready {
+            let carried = command.completion_id().map(|id| (id, receipt));
+            let outer = self.io.core.command_waits.carry(carried);
+            #[cfg(feature = "order-locks")]
+            if let Some(id) = command.completion_id() {
+                self.io.core.active_commands.remove(&id);
+            }
+            self.handle_received(now, Event::Command(command));
+            self.io.core.command_waits.carry(outer);
+        }
         #[cfg(feature = "gone-orders")]
         self.read_gone_orders(now);
         self.process_socket_work(now);
@@ -9610,6 +9705,12 @@ impl<V: Venue> Engine<V> {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn dispatch_now(&self) -> f64 {
         self.io.core.dispatch_now
+    }
+
+    /// Whether placements wait inside the venue's `order_limit`; an immediate fixture cannot.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn space_orders(&mut self, spaced: bool) {
+        self.io.core.order_pace.limit = self.venue.order_limit().filter(|_| spaced);
     }
 
     pub fn prepare_dispatch(&mut self, now: f64) {

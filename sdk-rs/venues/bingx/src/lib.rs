@@ -977,6 +977,11 @@ pub(crate) fn success(response: Response<'_>) -> Result<(), String> {
 }
 
 impl Venue for Bingx {
+    /// 10 orders a second per UID:
+    /// https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-trade/api-reference.md
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::per(10, 1_000))
+    }
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true

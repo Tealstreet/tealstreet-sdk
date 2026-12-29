@@ -51,6 +51,10 @@ or pending leg client. Routine confirmed moves must not exhaust global pending
 capacity; aged identity replay remains a per-client ambiguity.
 Proof membership uses per-query sets to avoid nested proof scans during import.
 
+Orders are limited to 10 a second per UID, so scaled orders are spaced by `order_limit` on both products.
+Spot reads its balance and open orders once, after a command's last write (`Run::unread`), never
+after each leg (TEAL-1219). BingX also caps open orders at 200 a contract.
+
 A moved stop or take profit whose replacement BingX definitely refuses puts the original
 back once at its old trigger (protection Restored, TEALSTREET-NEXT-EK1), and so does one that
 never left (`Run::put_back_unsent`, OKX's rule); #3828's "no put-back" still holds for unclear

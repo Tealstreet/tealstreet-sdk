@@ -1475,6 +1475,11 @@ fn buffered(event: &DepthEvent<'_>) -> BufferedDepth {
 }
 
 impl Venue for BinanceFutures {
+    /// Spot `exchangeInfo` `rateLimits`: 100 ORDERS in 10 s. Futures place in batches.
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        self.is_spot()
+            .then(|| safe_cex_engine::OrderLimit::per(100, 10_000))
+    }
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true

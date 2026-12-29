@@ -728,6 +728,11 @@ fn interval_valid(i: Interval) -> bool {
 }
 
 impl Venue for Orderly {
+    /// 10 a second per key (`POST /v1/order`):
+    /// https://orderly.network/docs/build-on-omnichain/restful-api/private/create-order
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::per(10, 1_000))
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Orderly")
     }
