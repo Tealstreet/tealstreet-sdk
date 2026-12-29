@@ -340,6 +340,309 @@ fn one_side_of_a_pair_is_never_cancelled_alone_and_both_go_together() {
     assert_eq!(body(&both), json!([{"instId":"BTC-USDT","algoId":"777"}]));
 }
 
+const STOP: &str = r#"{"instId":"BTC-USDT","instType":"SPOT","tdMode":"cash","algoId":"777","algoClOrdId":"spotStop","ordType":"conditional","state":"live","side":"sell","sz":"0.001","slTriggerPx":"35000","slOrdPx":"-1","slTriggerPxType":"last"}"#;
+const TARGET: &str = r#"{"instId":"BTC-USDT","instType":"SPOT","tdMode":"cash","algoId":"777","algoClOrdId":"spotTarget","ordType":"conditional","state":"live","side":"sell","sz":"0.001","tpTriggerPx":"45000","tpOrdPx":"-1","tpTriggerPxType":"last"}"#;
+
+/// The pair as the trader sees it, naming the resting side it is built on.
+fn joining(id: &str) -> Value {
+    json!({
+        "type":"conditional","side":"sell","symbol":"BTCUSDT","amount":0.001,"reduceOnly":true,
+        "stopLoss":35000,"takeProfit":45000,"replacesOrderId":id
+    })
+}
+
+fn writes(actions: &[Action]) -> Vec<&Action> {
+    actions
+        .iter()
+        .filter(
+            |action| matches!(action, Action::Http(r) if r.method != safe_cex_engine::Method::Get),
+        )
+        .collect()
+}
+
+/// Replies recorded from OKX Spot, with IDs, prices and sizes replaced.
+fn live(name: &str) -> String {
+    let all: Value = serde_json::from_str(include_str!("fixtures/spot-linked-pair.json")).unwrap();
+    assert!(all[name].is_object(), "{name}");
+    all[name].to_string()
+}
+
+const ACCEPTED: &str = r#"{"code":"0","msg":"","data":[{"algoId":"777","sCode":"0","sMsg":""}]}"#;
+
+fn answer(engine: &mut Engine<Okx>, sent: &Action, status: u16, reply: &str) -> Vec<Action> {
+    engine.handle(
+        4.0,
+        Event::HttpResponse {
+            request: request(sent).id,
+            response: safe_cex_engine::Response {
+                status,
+                headers: "",
+                body: reply,
+            },
+        },
+    );
+    prepared(engine, 4.0)
+}
+
+/// The one write among these actions, checked by path and by its body without the generated ID.
+fn only_write(actions: &[Action], path: &str, wanted: &Value) -> Action {
+    let writes: Vec<_> = writes(actions);
+    assert_eq!(writes.len(), 1, "{actions:?}");
+    assert!(request(writes[0]).url.ends_with(path), "{path}");
+    let mut sent = body(writes[0]);
+    if let Some(sent) = sent.as_object_mut() {
+        sent.remove("algoClOrdId");
+    }
+    assert_eq!(&sent, wanted);
+    writes[0].clone()
+}
+
+fn cancel_body() -> Value {
+    json!([{"instId":"BTC-USDT","algoId":"777"}])
+}
+
+fn pair_body() -> Value {
+    json!({
+        "instId":"BTC-USDT","tdMode":"cash","tag":"testbroker","side":"sell","ordType":"oco","sz":"0.001",
+        "slTriggerPx":"35000","slOrdPx":"-1","slTriggerPxType":"last",
+        "tpTriggerPx":"45000","tpOrdPx":"-1","tpTriggerPxType":"last"
+    })
+}
+
+fn stop_body() -> Value {
+    json!({
+        "instId":"BTC-USDT","tdMode":"cash","tag":"testbroker","side":"sell","ordType":"conditional","sz":"0.001",
+        "slTriggerPx":"35000","slOrdPx":"-1","slTriggerPxType":"last"
+    })
+}
+
+fn target_body() -> Value {
+    json!({
+        "instId":"BTC-USDT","tdMode":"cash","tag":"testbroker","side":"sell","ordType":"conditional","sz":"0.001",
+        "tpTriggerPx":"45000","tpOrdPx":"-1","tpTriggerPxType":"last"
+    })
+}
+
+/// OKX adds no side to a Spot algo (51543), so the pair takes the resting order's place (TEAL-1285).
+#[test]
+fn a_pair_takes_the_place_of_the_resting_side() {
+    assert!(account(false).capabilities().links_resting_exits);
+    for (resting, id) in [(STOP, "777_sl"), (TARGET, "777_tp")] {
+        let mut engine = account_with_pairs(false, "", resting);
+        let mut order = joining(id);
+        order["clientOrderId"] = "mine".into();
+        let sent = send(&mut engine, &[order]);
+        let cancel = only_write(&sent, "/trade/cancel-algos", &cancel_body());
+        let sent = answer(&mut engine, &cancel, 200, ACCEPTED);
+        let pair = only_write(&sent, "/trade/order-algo", &pair_body());
+        assert_eq!(body(&pair)["algoClOrdId"], "mine");
+        let done = answer(&mut engine, &pair, 200, &live("pairAccepted"));
+        assert!(writes(&done).is_empty(), "{done:?}");
+        assert!(
+            done.iter().any(|action| matches!(
+                action,
+                Action::Notice(safe_cex_engine::Notice::CommandDone { command: 1, .. })
+            )),
+            "{done:?}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_pair_puts_the_old_order_back_once() {
+    for (resting, id, original) in [
+        (STOP, "777_sl", stop_body()),
+        (TARGET, "777_tp", target_body()),
+    ] {
+        let mut engine = account_with_pairs(false, "", resting);
+        let sent = send(&mut engine, &[joining(id)]);
+        let cancel = only_write(&sent, "/trade/cancel-algos", &cancel_body());
+        let sent = answer(&mut engine, &cancel, 200, ACCEPTED);
+        let pair = only_write(&sent, "/trade/order-algo", &pair_body());
+        let sent = answer(&mut engine, &pair, 200, &live("pairBesideStopRefused"));
+        let back = only_write(&sent, "/trade/order-algo", &original);
+        assert_ne!(body(&back)["algoClOrdId"], body(&pair)["algoClOrdId"]);
+        let done = answer(&mut engine, &back, 200, ACCEPTED);
+        assert!(writes(&done).is_empty(), "{done:?}");
+        let error = failed(done);
+        assert_eq!(
+            error.message,
+            "Order failed. Your available BTC balance is insufficient, and your available margin (in USD) is too low for borrowing.  (code 51008); your original order was put back"
+        );
+        assert_eq!(
+            error.protection,
+            Some(safe_cex_engine::error::Protection::Restored)
+        );
+    }
+}
+
+#[test]
+fn an_order_that_cannot_be_put_back_is_said_plainly() {
+    let mut engine = account_with_pairs(false, "", STOP);
+    let sent = send(&mut engine, &[joining("777_sl")]);
+    let cancel = only_write(&sent, "/trade/cancel-algos", &cancel_body());
+    let sent = answer(&mut engine, &cancel, 200, ACCEPTED);
+    let pair = only_write(&sent, "/trade/order-algo", &pair_body());
+    let sent = answer(&mut engine, &pair, 200, &live("pairBesideStopRefused"));
+    let back = only_write(&sent, "/trade/order-algo", &stop_body());
+    let done = answer(&mut engine, &back, 200, &live("pairBesideStopRefused"));
+    assert!(writes(&done).is_empty(), "{done:?}");
+    let error = failed(done);
+    assert_eq!(
+        error.message,
+        "Order failed. Your available BTC balance is insufficient, and your available margin (in USD) is too low for borrowing.  (code 51008); Your open order was cancelled, but its replacement and the put-back were both refused, so these coins have no take profit or stop loss"
+    );
+    assert_eq!(
+        error.protection,
+        Some(safe_cex_engine::error::Protection::Unprotected)
+    );
+}
+
+/// Every timer an answer armed, read-backs included, fired twice over.
+fn fire_timers(engine: &mut Engine<Okx>, mut seen: Vec<Action>) -> Vec<Action> {
+    for _ in 0..2 {
+        let due: Vec<_> = seen
+            .iter()
+            .filter_map(|action| match action {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .collect();
+        for (timer, at) in due {
+            engine.handle(at, Event::TimerFired { timer });
+            seen.extend(prepared(engine, at));
+        }
+    }
+    seen
+}
+
+/// The swap up to the step under test: 0 the cancel, 1 the pair, 2 the put-back.
+fn swap_until(step: usize) -> (Engine<Okx>, Action) {
+    let mut engine = account_with_pairs(false, "", STOP);
+    let sent = send(&mut engine, &[joining("777_sl")]);
+    let mut current = only_write(&sent, "/trade/cancel-algos", &cancel_body());
+    let steps = [
+        (ACCEPTED.to_owned(), pair_body()),
+        (live("pairBesideStopRefused"), stop_body()),
+    ];
+    for (reply, next) in steps.iter().take(step) {
+        let sent = answer(&mut engine, &current, 200, reply);
+        current = only_write(&sent, "/trade/order-algo", next);
+    }
+    (engine, current)
+}
+
+#[test]
+fn an_unconfirmed_step_sends_nothing_more() {
+    for step in 0..3 {
+        for lost in [false, true] {
+            let (mut engine, current) = swap_until(step);
+            let after = if lost {
+                engine.handle(
+                    4.0,
+                    Event::HttpFailed {
+                        request: request(&current).id,
+                        error: "connection closed",
+                    },
+                );
+                prepared(&mut engine, 4.0)
+            } else {
+                answer(&mut engine, &current, 502, "bad gateway")
+            };
+            let after = fire_timers(&mut engine, after);
+            assert!(writes(&after).is_empty(), "{step} {lost}: {after:?}");
+            let error = failed(after);
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+            if step == 0 {
+                // Until the cancel lands, nothing says the stop is gone.
+                assert!(
+                    error
+                        .message
+                        .contains("Check your open orders before trying again.")
+                );
+                assert!(!error.message.contains("gone"), "{}", error.message);
+            } else {
+                assert_eq!(
+                    error.message,
+                    "Your open order was cancelled, but its replacement wasn’t confirmed, so both your take profit and stop loss may be gone. Check your open orders before adding another."
+                );
+            }
+        }
+    }
+}
+
+/// 51400 may mean the order just fired and sold the coins.
+#[test]
+fn an_order_already_gone_gets_no_pair() {
+    for code in ["0", "1"] {
+        let mut engine = account_with_pairs(false, "", STOP);
+        let sent = send(&mut engine, &[joining("777_sl")]);
+        let cancel = only_write(&sent, "/trade/cancel-algos", &cancel_body());
+        let reply = format!(
+            r#"{{"code":"{code}","msg":"","data":[{{"algoId":"777","sCode":"51400","sMsg":"Cancellation failed as the order has been filled, canceled or does not exist."}}]}}"#
+        );
+        let after = answer(&mut engine, &cancel, 200, &reply);
+        let after = fire_timers(&mut engine, after);
+        assert!(writes(&after).is_empty(), "{after:?}");
+        let error = failed(after);
+        assert_ne!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "OKX answered: {error:?}"
+        );
+        assert!(error.message.contains("51400"), "{}", error.message);
+    }
+}
+
+/// The pair sells at market, so a stop with its own limit price is never cancelled for it.
+#[test]
+fn a_resting_order_with_a_limit_price_is_left_alone() {
+    let limit = STOP.replace(r#""slOrdPx":"-1""#, r#""slOrdPx":"34900""#);
+    assert_ne!(limit, STOP);
+    let mut engine = account_with_pairs(false, "", &limit);
+    assert!(engine.store().order("777_sl").is_some());
+    let sent = send(&mut engine, &[joining("777_sl")]);
+    assert!(writes(&sent).is_empty(), "{sent:?}");
+    assert_eq!(
+        failed(sent).outcome,
+        Some(safe_cex_engine::Outcome::NotSent)
+    );
+}
+
+#[test]
+fn a_link_that_no_longer_matches_the_resting_order_sends_nothing() {
+    let changed =
+        "The open order's price or size has changed. Nothing was changed. Check it and try again.";
+    let single =
+        "OKX can only link to a single stop loss or take profit sell. Nothing was changed.";
+    let alone = "Linking to an open order must be sent on its own.";
+    let crossed =
+        "The last price must be between the stop loss and the take profit. Nothing was changed.";
+    let with = |key: &str, value: Value| {
+        let mut order = joining("777_sl");
+        order[key] = value;
+        vec![order]
+    };
+    for (resting, orders, reason) in [
+        (STOP, with("stopLoss", 34000.into()), changed),
+        (STOP, with("amount", 0.002.into()), changed),
+        (
+            STOP,
+            vec![joining("778_sl")],
+            "The order to link is no longer open. Nothing was changed.",
+        ),
+        (PAIR, vec![joining("777_sl")], single),
+        (STOP, with("takeProfit", 39000.into()), crossed),
+        (STOP, vec![joining("777_sl"), joining("777_sl")], alone),
+    ] {
+        let sent = send(&mut account_with_pairs(false, "", resting), &orders);
+        assert!(writes(&sent).is_empty(), "{orders:?}");
+        let error = failed(sent);
+        assert_eq!(error.message, reason, "{orders:?}");
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    }
+}
+
 #[test]
 fn reduce_only_sells_are_plain_cash_orders() {
     // The web TP/SL ticket always sends reduceOnly with triggerPrice equal to price.

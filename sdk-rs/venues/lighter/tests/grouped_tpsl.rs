@@ -227,6 +227,23 @@ fn every_leg_proven_by_the_stream_completes_with_all_ids_parent_first() {
     assert_eq!(count(&out, "sendTx"), 0);
 }
 
+/// The owner of the private stream (the worker, or the server signing for the user) proves a
+/// group from it alone; only a frame-fed engine reads the legs by client index (TEAL-1278).
+#[test]
+fn an_engine_with_a_stream_never_reads_a_groups_legs() {
+    let (mut e, _, mut t) = ready_grouped();
+    let send = submit(&mut e, &mut t, vec![grouped()]);
+    let mut out = ack(&mut e, &mut t, &send);
+    out.extend(advance(&mut e, &mut t, NOW + BOUND));
+    assert_eq!(count(&out, "client_order_indexes="), 0, "{out:?}");
+    assert_eq!(count(&out, "/api/v1/tx?"), 0, "{out:?}");
+    assert!(
+        matches!(&terminals(&out, 7)[..], [Notice::CommandFailed { error, .. }]
+            if error.outcome == Some(Outcome::Unknown)),
+        "{out:?}"
+    );
+}
+
 #[test]
 fn two_of_three_legs_never_release_and_the_bound_reports_unknown_with_every_id() {
     let (mut e, s, mut t) = ready_grouped();

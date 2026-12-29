@@ -344,6 +344,18 @@ impl MexcFutures {
 
     pub fn account_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
         self.account.supervisor.received(cx.now);
+        #[derive(serde::Deserialize)]
+        struct Topic<'a> {
+            channel: &'a str,
+        }
+        // Before the full decode: an update that fails it still makes the list out of date.
+        if serde_json::from_str::<Topic<'_>>(text)
+            .is_ok_and(|event| event.channel == "push.personal.position")
+        {
+            cx.store.invalidate_positions();
+            self.account.revision += 1;
+            self.account.position_revision = self.account.revision;
+        }
         let Ok(m) = serde_json::from_str::<Message<'_>>(text) else {
             return;
         };
@@ -385,11 +397,6 @@ impl MexcFutures {
             }
             self.account.asset_refresh = Some(cx.set_timer(1000.0));
             return;
-        }
-        if m.channel == "push.personal.position" {
-            cx.store.invalidate_positions();
-            self.account.revision += 1;
-            self.account.position_revision = self.account.revision;
         }
         let Some(data) = m.data else {
             return;
