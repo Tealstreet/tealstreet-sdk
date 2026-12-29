@@ -473,6 +473,10 @@ fn partial_failure_note(run: &Run, request: &Request, may_be_live: bool) -> Opti
         return None;
     }
     if let Some((symbol, side, kind)) = &run.job.replaces_cancelled {
+        // Nothing was declined when the replacement never left; its own words say what is gone.
+        if run.job.unsent.is_some() && !may_be_live {
+            return None;
+        }
         return Some(safe_cex_engine::error::stop_gone_text(
             symbol,
             *side,
@@ -1539,7 +1543,8 @@ impl Trading {
         }
         // A transport loss arrives here too; only a call never sent is certainly not live.
         let note = partial_failure_note(run, &request, error.outcome != Some(Outcome::NotSent));
-        let error = if run.unsent_after_cancel(&request.call, &error) {
+        let unsent = run.unsent_after_cancel(&request.call, &error);
+        let error = if unsent {
             run.never_sent(&request.call, error)
         } else if unclear && run.job.guard.is_none() {
             present_unknown(error, None)
@@ -1578,8 +1583,8 @@ impl Trading {
             return;
         }
         run.abandon(&error);
-        // Nothing was declined when the replacement never left; its own words say what is gone.
-        if let Some(note) = note.filter(|_| run.job.unsent.is_none()) {
+        // `never_sent` already says what is gone.
+        if let Some(note) = note.filter(|_| !unsent) {
             let error = run.failure(error);
             let _ = cx.fail_plan_noted(&request.plan, error, &note);
         } else {

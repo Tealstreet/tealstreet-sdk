@@ -56,6 +56,7 @@ fn unprotected(h: &Harness, at: Stopped) {
     assert!(error.message.ends_with(GONE), "{at:?}: {error:?}");
     assert_eq!(error.protection, Some(Protection::Unprotected), "{at:?}");
     assert_ne!(error.outcome, Some(Outcome::Unknown), "{at:?}");
+    assert!(!error.message.contains("declined"), "{}", error.message);
     assert!(
         !error.message.contains("replacement was refused"),
         "{at:?}: {}",
@@ -148,7 +149,8 @@ fn a_put_back_that_never_left_after_a_refusal_keeps_the_refusal() {
             "would immediately trigger",
             UNPREPARED,
         ] {
-            assert!(error.message.contains(part), "{at:?}: {part} in {error:?}");
+            let said = error.message.matches(part).count();
+            assert_eq!(said, 1, "{at:?}: {part} in {}", error.message);
         }
         assert_eq!(error.protection, Some(Protection::Unprotected), "{at:?}");
         assert_ne!(error.outcome, Some(Outcome::Unknown), "{at:?}");
