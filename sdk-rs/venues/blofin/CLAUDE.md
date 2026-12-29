@@ -22,7 +22,8 @@ the protective-edit guard refused the edit for want of a fresh price (the #4220 
 Only `books` writes the order book; `books5` only moves the open candle (TEAL-1384, live 2026-12-29). BloFin can stop
 sending `books5` for minutes while `books` goes on, and a level it left would stay until `books` touched that price.
 Never trim the book by the last trade: in 21 of 33 REST reads the real best bid was above it or the best ask below it,
-and `books` does not send a trimmed level again until it changes. The TS reference still merges and trims.
+and `books` does not send a trimmed level again until it changes. After a gap, or
+once the book is crossed, it is published empty until the new snapshot, asked for at most every 5 s.
 
 An accepted amend-tpsl is read back from `orders-tpsl-pending`; a tpsl order missing there after
 the re-reads is read once from `orders-tpsl-history` (Sentry F97). Triggered (`effective`) with the

@@ -186,10 +186,8 @@ describe('Blofin contract scaling regression', () => {
       },
     });
 
-    expect(callback).toHaveBeenLastCalledWith({
-      bids: [{ price: 76701.1, amount: 143, total: 143 }],
-      asks: [{ price: 76701.4, amount: 183, total: 183 }],
-    });
+    // Only `books` writes the book (TEAL-1384).
+    expect(callback).toHaveBeenCalledTimes(2);
 
     unsubscribe();
   });

@@ -75,7 +75,11 @@ struct DepthState {
     sequence: Option<u64>,
     subscribers: u32,
     resync: bool,
+    /// When a new snapshot was last asked for.
+    asked: Option<f64>,
 }
+/// A book that stays broken asks for a new snapshot at most this often.
+const BOOK_RESYNC_MS: f64 = 5_000.;
 #[derive(Default)]
 struct CandleState {
     subscribers: u32,
@@ -420,13 +424,7 @@ impl Blofin {
                 || d.prev_seq_id.map(|n| n.0) != state.sequence
                 || d.seq_id.is_none())
         {
-            state.book.clear();
-            state.sequence = None;
-            let request = !state.resync;
-            state.resync = true;
-            if request {
-                self.repair_book_interest(cx, symbol);
-            }
+            self.resync_book(cx, symbol);
             return;
         }
         if message.action == "snapshot" {
@@ -441,7 +439,29 @@ impl Blofin {
                 }
             }
         }
+        if let (Some(bid), Some(ask)) = (state.book.best_bid(), state.book.best_ask())
+            && bid >= ask
+        {
+            self.resync_book(cx, symbol);
+            return;
+        }
         cx.book_changed(symbol);
+    }
+    /// Publishes the book empty and asks for a new snapshot. Asked too recently, it leaves the
+    /// asking to the next update, which finds no sequence.
+    fn resync_book(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
+        let Some(state) = self.books.get_mut(symbol) else {
+            return;
+        };
+        state.book.clear();
+        state.sequence = None;
+        cx.book_changed(symbol);
+        if state.resync || state.asked.is_some_and(|at| cx.now - at < BOOK_RESYNC_MS) {
+            return;
+        }
+        state.resync = true;
+        state.asked = Some(cx.now);
+        self.repair_book_interest(cx, symbol);
     }
 }
 impl Blofin {

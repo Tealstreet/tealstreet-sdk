@@ -166,6 +166,129 @@ fn only_the_books_channel_writes_the_book() {
     assert_eq!(e.book("BTCUSDT").unwrap().asks(), [(102.0, 2.0)]);
 }
 
+/// Best bid and ask of the one BOOK section `frame` publishes; `None` when a side is empty.
+fn published_book(frame: &[u8]) -> Option<(f64, f64)> {
+    use safe_cex_engine::wire::{book_top, section, sections};
+    let mut books = sections(frame).filter(|(kind, _)| *kind == section::BOOK);
+    let (_, payload) = books.next().expect("the frame publishes the book");
+    assert!(books.next().is_none());
+    book_top(payload).map(|(_, bid, ask)| (bid, ask))
+}
+
+/// An account engine on the shared public feed, with its market loaded.
+fn shared_account() -> Engine<Blofin> {
+    let mut account = trusted::trusted_engine(Options {
+        public_data_only: true,
+        ..Options::default()
+    });
+    account
+        .set_public_feed_policy(safe_cex_engine::PublicFeedPolicy::Shared)
+        .unwrap();
+    account.start(0.0);
+    let id = request(&mut account);
+    reply(&mut account, id, INSTRUMENT);
+    account
+}
+
+/// Hands the source engine's book to the shared feed, as its provider does for each published book.
+fn share_book(source: &Engine<Blofin>, account: &mut Engine<Blofin>, now: f64) {
+    let book = source.book("BTCUSDT").unwrap();
+    let update = serde_json::from_value(serde_json::json!({
+        "books": [{"symbol": "BTCUSDT", "bids": book.bids(), "asks": book.asks()}]
+    }))
+    .unwrap();
+    account.apply_public_feed(now, update).unwrap();
+}
+
+#[test]
+fn after_a_gap_the_published_book_is_empty_until_the_new_snapshot() {
+    let (mut e, s) = seeded();
+    let mut account = shared_account();
+    e.handle(100.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":{"seqId":"1","bids":[["99","1"]],"asks":[["101","1"]]}}"#});
+    assert_eq!(
+        published_book(e.take_frame(100.0).unwrap()),
+        Some((99.0, 101.0))
+    );
+    share_book(&e, &mut account, 100.0);
+    assert_eq!(
+        published_book(account.take_frame(100.0).unwrap()),
+        Some((99.0, 101.0))
+    );
+
+    e.handle(200.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"5","seqId":"6","bids":[["98","1"]],"asks":[]}}"#});
+    assert_eq!(published_book(e.take_frame(200.0).unwrap()), None);
+    share_book(&e, &mut account, 200.0);
+    assert!(account.book("BTCUSDT").unwrap().is_empty());
+    assert_eq!(published_book(account.take_frame(200.0).unwrap()), None);
+
+    // An update before the snapshot cannot bring anything back.
+    e.handle(300.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"6","seqId":"7","bids":[["97","1"]],"asks":[["103","1"]]}}"#});
+    assert!(e.book("BTCUSDT").unwrap().is_empty());
+
+    e.handle(400.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":{"seqId":"20","bids":[["98","1"]],"asks":[["102","1"]]}}"#});
+    assert_eq!(
+        published_book(e.take_frame(400.0).unwrap()),
+        Some((98.0, 102.0))
+    );
+    share_book(&e, &mut account, 400.0);
+    assert_eq!(
+        published_book(account.take_frame(400.0).unwrap()),
+        Some((98.0, 102.0))
+    );
+}
+
+/// How many new `books` snapshots the engine asked for since the last call.
+fn book_asks(e: &mut Engine<Blofin>) -> usize {
+    e.drain_actions()
+        .filter(|a| {
+            matches!(a, Action::WsSend { text, .. }
+                if text.contains(r#""op":"subscribe""#) && text.contains(r#""channel":"books""#))
+        })
+        .count()
+}
+
+#[test]
+fn a_crossed_book_is_emptied_and_asks_for_a_snapshot_at_most_every_five_seconds() {
+    let snapshot = |bid: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"books","instId":"BTC-USDT"}},"action":"snapshot","data":{{"seqId":"1","bids":[["{bid}","1"]],"asks":[["101","1"]]}}}}"#
+        )
+    };
+    let update = |bid: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"books","instId":"BTC-USDT"}},"action":"update","data":{{"prevSeqId":"1","seqId":"2","bids":[["{bid}","1"]],"asks":[]}}}}"#
+        )
+    };
+    for crossed in ["101", "102"] {
+        let (mut e, s) = seeded();
+        let send = |e: &mut Engine<Blofin>, now, text: &str| {
+            e.handle(now, Event::WsMessage { socket: s, text });
+        };
+        send(&mut e, 100.0, &snapshot("99"));
+        assert!(e.take_frame(100.0).is_some());
+        assert_eq!(book_asks(&mut e), 0);
+        send(&mut e, 200.0, &update(crossed));
+        assert_eq!(published_book(e.take_frame(200.0).unwrap()), None);
+        assert_eq!(book_asks(&mut e), 1);
+
+        // A snapshot that is crossed itself waits; later updates ask once it is due.
+        send(&mut e, 300.0, &snapshot(crossed));
+        assert!(e.book("BTCUSDT").unwrap().is_empty());
+        send(&mut e, 5_199.0, &update("99"));
+        assert_eq!(book_asks(&mut e), 0);
+        send(&mut e, 5_200.0, &update("99"));
+        send(&mut e, 5_201.0, &update("99"));
+        assert_eq!(book_asks(&mut e), 1);
+        assert!(e.book("BTCUSDT").unwrap().is_empty());
+
+        send(&mut e, 5_300.0, &snapshot("99"));
+        assert_eq!(
+            published_book(e.take_frame(5_300.0).unwrap()),
+            Some((99.0, 101.0))
+        );
+    }
+}
+
 /// The last trade is no bound on the book: bids above it and asks below it are real, and `books`
 /// sends a level again only when it changes (TEAL-1384).
 #[test]
@@ -174,8 +297,7 @@ fn the_book_keeps_levels_past_the_last_trade() {
     assert_eq!(e.store().ticker("BTCUSDT").unwrap().last, 100.0);
     e.handle(100.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":{"seqId":"1","bids":[["102","1"],["101","2"],["99","3"]],"asks":[["103","1"]]}}"#});
     assert_eq!(e.book("BTCUSDT").unwrap().best_bid(), Some(102.0));
-    e.handle(101.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"1","seqId":"2","bids":[["102","0"],["101","0"]],"asks":[["98.5","1"],["99.5","2"]]}}"#});
-    e.handle(102.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"2","seqId":"3","bids":[["99","0"],["98","3"]],"asks":[]}}"#});
+    e.handle(101.0, Event::WsMessage {socket:s,text:r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":{"prevSeqId":"1","seqId":"2","bids":[["102","0"],["101","0"],["99","0"],["98","3"]],"asks":[["98.5","1"],["99.5","2"]]}}"#});
     assert_eq!(
         e.book("BTCUSDT").unwrap().asks(),
         [(98.5, 1.0), (99.5, 2.0), (103.0, 1.0)]
