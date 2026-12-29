@@ -39,6 +39,8 @@ struct Script {
     sent: Mutex<Vec<String>>,
     /// Leverage reads fail.
     no_leverage: AtomicBool,
+    /// The account trades at its highest leverage.
+    most_leverage: AtomicBool,
     /// Cancels are never answered.
     deaf: AtomicBool,
 }
@@ -216,8 +218,9 @@ impl Venue for GridVenue {
                     cx.fail(id, VenueError::new("busy"));
                     return;
                 }
+                let most = self.script.most_leverage.load(Ordering::Relaxed);
                 cx.store.update_setting(&symbol, |setting| {
-                    setting.leverage = 2.;
+                    setting.leverage = if most { 50. } else { 2. };
                     setting.margin_type = Some(MarginType::Isolated);
                 });
                 "null".into()
@@ -377,6 +380,7 @@ impl Account {
             origin: "socket:1".into(),
             twap_owner: self.owner.snapshot(),
             action: None,
+            signing: None,
         };
         self.inbox.send(input).unwrap();
     }
@@ -540,6 +544,75 @@ async fn an_opening_chase_on_the_market_refuses_a_start() {
     .await;
 }
 
+#[tokio::test]
+async fn a_twap_on_the_market_refuses_a_start() {
+    run(async {
+        let account = Account::new().await;
+        let plan = account.plan().await["plan"].clone();
+        account.op(
+            "twap:start",
+            json!({"accountName": "acct", "activeMarket": {"symbol": SYMBOL}, "size": 1,
+                   "duration": 60, "ordersCount": 2, "side": "buy", "chaserDelay": 500,
+                   "reduceOnly": false, "randomnessPercentage": 0, "useLimitOrders": true,
+                   "useChaserOrders": false}),
+        );
+        until("the TWAP", || {
+            let jobs = account.running.jobs().0;
+            jobs.iter().any(|job| job.kind == "twap").then_some(())
+        })
+        .await;
+        account.op("grid:start", start(plan));
+        let refused = account.heard("error").await.to_string();
+        assert!(refused.contains("Stop the TWAP on BTC first"), "{refused}");
+        let jobs = account.running.jobs().0;
+        assert!(jobs.iter().all(|job| job.kind != "grid"));
+    })
+    .await;
+}
+
+/// Once grids are open, an op still waits only for the account as it signed when it was sent
+/// (lead, 2026-12-29). A stop always counts.
+#[tokio::test]
+async fn a_grid_op_that_waited_through_a_change_of_signer_is_refused() {
+    run(async {
+        let row = as_a_browser_sends(Account::new().await.started().await);
+        let account = Account::new().await;
+        account.running.set_signing_generation(Arc::new(|| Some(4)));
+        let send = |op: &str, data: Value, signing| {
+            let input = AlgoInput::Op {
+                op: op.into(),
+                data: data.to_string(),
+                origin: "socket:1".into(),
+                twap_owner: account.owner.snapshot(),
+                signing: Some(signing),
+                action: None,
+            };
+            account.inbox.send(input).unwrap();
+        };
+        for (op, data) in [
+            ("grid:state", json!([row])),
+            ("grid:start", start(Value::Null)),
+            ("grid:plan", range()),
+            ("grid:resume", json!({"id": "g"})),
+        ] {
+            account.out.lock().unwrap().clear();
+            send(op, data, 2);
+            let refused = account.heard("error").await.to_string();
+            assert!(refused.contains("Send it again"), "{op}: {refused}");
+        }
+        assert!(account.running.jobs().0.is_empty());
+        assert_eq!(account.script.count("leverage"), 0);
+
+        send("grid:state", json!([row]), 4);
+        account.row("paused").await;
+        send("grid:stop", json!({"id": "g"}), 2);
+        // It still looks for its old orders, which this venue never had.
+        account.row("stopping").await;
+        assert_eq!(account.script.count("place"), 0);
+    })
+    .await;
+}
+
 /// JavaScript has one number type, and writes a whole one without a point.
 fn as_a_browser_sends(value: Value) -> Value {
     match value {
@@ -558,6 +631,41 @@ fn as_a_browser_sends(value: Value) -> Value {
         }
         value => value,
     }
+}
+
+/// This server never planned the grid, so it has to read the leverage by itself.
+#[tokio::test]
+async fn a_restored_grid_is_held_to_the_account_at_once() {
+    run(async {
+        let row = as_a_browser_sends(Account::new().await.started().await);
+        for most in [false, true] {
+            let account = Account::new().await;
+            account.script.most_leverage.store(most, Ordering::Relaxed);
+            account.op("grid:state", json!([row]));
+            until("the leverage", || {
+                (account.script.count("leverage") == 1).then_some(())
+            })
+            .await;
+            let reason = if most {
+                "restoreRefused"
+            } else {
+                "serverRestart"
+            };
+            until(reason, || {
+                let row = account.grids.lock().unwrap().as_ref()?[0].clone();
+                (row["reason"] == reason).then_some(())
+            })
+            .await;
+            assert_eq!(account.text().contains("no longer allows"), most);
+            assert_eq!(account.script.count("place"), 0);
+            if most {
+                account.op("grid:resume", json!({"id": "g"}));
+                let refused = account.heard("error").await.to_string();
+                assert!(refused.contains("no longer allows"), "{refused}");
+            }
+        }
+    })
+    .await;
 }
 
 /// Grids are closed to clients. An op sent just before the account goes from Cosigned to
@@ -654,6 +762,7 @@ async fn a_grid_op_sent_before_a_switch_to_delegated_does_nothing_after_it() {
             data: json!([row]).to_string(),
             origin: "socket:1".into(),
             twap_owner: account.twap_owner.snapshot(),
+            signing: None,
             action: None,
         };
         account.algos.as_ref().unwrap().send(op).unwrap();

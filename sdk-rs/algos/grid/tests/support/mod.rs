@@ -107,6 +107,12 @@ pub struct Sim {
     /// Nothing ever finds a level's stop.
     pub own_stops_hidden: Cell<bool>,
     pub lookups: Cell<u32>,
+    /// How much longer the answer to a stop's look-up takes. It says what was true when asked.
+    pub stop_lookups_take: Cell<u64>,
+    /// How many such answers were asked for while they were slow.
+    pub slow_stop_lookups: Cell<u32>,
+    /// How much longer the answer to a market close takes.
+    pub closes_take: Cell<u64>,
     /// The most the grid ever held or could have come to hold.
     pub peak: Cell<f64>,
     /// The venue leaves resting stops alone when the position goes flat.
@@ -397,6 +403,11 @@ impl Sim {
             .collect()
     }
 
+    /// Whether the open orders were read yet.
+    pub fn orders_loaded(&self, loaded: bool) {
+        self.store.borrow_mut().loaded.as_mut().unwrap().orders = loaded;
+    }
+
     pub fn reconnect(&self) {
         self.silent.set(false);
         self.publish(Change {
@@ -649,8 +660,29 @@ impl AccountPort for Sim {
             } => Some(Ok("null".into())),
             other => panic!("the grid must not send {other:?}"),
         };
+        let mut ms = 10;
+        if let Command::Query {
+            query: Query::OrderByClientId {
+                client_order_id, ..
+            },
+            ..
+        } = &command
+            && self.rows.borrow().values().any(|row| {
+                row.client_id == *client_order_id && row.kind == Kind::Stop && !row.waiting
+            })
+        {
+            ms += self.stop_lookups_take.get();
+            let slow = u32::from(self.stop_lookups_take.get() > 0);
+            self.slow_stop_lookups
+                .set(self.slow_stop_lookups.get() + slow);
+        }
+        if let Command::PlaceOrders { orders, .. } = &command
+            && kind(&orders[0]) == Kind::Market
+        {
+            ms += self.closes_take.get();
+        }
         Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(ms)).await;
             match answer {
                 Some(answer) => answer,
                 None => std::future::pending().await,
@@ -670,6 +702,8 @@ impl AccountPort for Sim {
 pub struct Host {
     pub refusal: RefCell<Option<String>>,
     pub min_notional: Cell<f64>,
+    pub equity: Cell<f64>,
+    pub taker_fee: Cell<f64>,
 }
 
 impl GridHost for Host {
@@ -685,9 +719,11 @@ impl GridHost for Host {
             },
             fees: Fees {
                 maker: 0.0002,
-                taker: 0.0005,
+                taker: self.taker_fee.get(),
             },
-            margin: Margin::Cross { equity: 100_000.0 },
+            margin: Margin::Cross {
+                equity: self.equity.get(),
+            },
             maintenance_rate: 0.01,
             open_orders_left: None,
         })
@@ -726,6 +762,7 @@ impl Grid {
             store.markets = HashMap::from([(SYMBOL.to_owned(), market())]);
             store.loaded = Some(Loaded {
                 positions: true,
+                orders: true,
                 ..Loaded::default()
             });
         }
@@ -734,6 +771,8 @@ impl Grid {
         let host = Rc::new(Host {
             refusal: RefCell::default(),
             min_notional: Cell::new(10.0),
+            equity: Cell::new(100_000.0),
+            taker_fee: Cell::new(0.0005),
         });
         let factory = GridFactory::new(cx.clone(), host.clone());
         Self {
@@ -841,6 +880,10 @@ fn market() -> Market {
         taker_fee: None,
         maker_fee: None,
     }
+}
+
+pub fn now_ms() -> f64 {
+    executor::now_ms()
 }
 
 pub async fn wait(ms: u64) {

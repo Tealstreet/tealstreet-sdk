@@ -1578,6 +1578,7 @@ mod tests {
                                             origin: "test".into(),
                                             twap_owner: account.twap_owner.snapshot(),
                                             action: None,
+                                            signing: None,
                                         })
                                         .unwrap();
                                     raised = true;
@@ -1717,6 +1718,7 @@ mod tests {
                         origin: "test".into(),
                         twap_owner: account.twap_owner.snapshot(),
                         action: None,
+                        signing: None,
                     })
                     .unwrap();
                 let mut heard = Vec::new();
@@ -2807,6 +2809,7 @@ mod tests {
                         origin: "test".into(),
                         twap_owner: account.twap_owner.snapshot(),
                         action: None,
+                        signing: None,
                     };
                     account.algos.as_ref().unwrap().send(input).unwrap();
                 };

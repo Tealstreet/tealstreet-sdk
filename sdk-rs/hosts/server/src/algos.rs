@@ -31,6 +31,8 @@ pub enum AlgoInput {
         /// The socket that sent it, for the order audit line.
         origin: String,
         twap_owner: safe_cex_algo_twap::TwapOwner,
+        /// The account's signing generation as a client's op arrived (`Account::signing_generation`).
+        signing: Option<u64>,
         action: Option<Box<crate::order_actions::NukeReceipt>>,
     },
     /// A hosted `nuke`/`nukePositions`/`nukeOrders` call: exec's nuke, answered
@@ -219,6 +221,8 @@ pub struct Running {
     resident_signer: OnceLock<ResidentSigner>,
     /// The resident's send authority (TEAL-872) for that write, ended by a change of signer.
     resident_authority: OnceLock<ResidentAuthority>,
+    /// `Account::signing_generation`, for the ops that must not outlive a change of signer.
+    signing_generation: OnceLock<SigningGeneration>,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
 }
@@ -230,6 +234,9 @@ pub(crate) type ResidentSigner =
 /// `AccountSigner::resident_authority` for one account, without keeping its signer alive.
 pub(crate) type ResidentAuthority =
     Arc<dyn Fn() -> Option<safe_cex_engine::CommandAuthority> + Send + Sync>;
+
+/// `Account::signing_generation` for one account, without keeping its signer alive.
+pub(crate) type SigningGeneration = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 impl Running {
     pub fn new(ended: Arc<tokio::sync::watch::Sender<u64>>) -> Self {
@@ -255,6 +262,7 @@ impl Running {
             risk_transit: Arc::new(()),
             resident_signer: OnceLock::new(),
             resident_authority: OnceLock::new(),
+            signing_generation: OnceLock::new(),
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
         }
@@ -282,6 +290,18 @@ impl Running {
     /// Whether a delivery waits for the resident, which writes nothing until it has applied it.
     pub(crate) fn risk_policy_in_transit(&self) -> bool {
         Arc::strong_count(&self.risk_transit) > 1
+    }
+
+    pub(crate) fn set_signing_generation(&self, generation: SigningGeneration) {
+        let _ = self.signing_generation.set(generation);
+    }
+
+    /// Why a grid op that waited is refused: it was meant for the account as it signed when it
+    /// arrived. A stop only ever ends a grid, so it still counts.
+    fn outlived(&self, op: &str, signing: Option<u64>) -> Option<&'static str> {
+        let now = self.signing_generation.get().and_then(|now| now());
+        (op.starts_with("grid:") && op != "grid:stop" && signing.is_some() && now != signing)
+            .then_some("Your account changed how it signs while this waited, so nothing was done. Send it again.")
     }
 
     pub(crate) fn set_resident_signer(&self, hold: ResidentSigner, authority: ResidentAuthority) {
@@ -3120,7 +3140,7 @@ pub(crate) async fn run_with_identity(
                     if let Some(signer) = &link_signer { signer.mark_unavailable(); }
                     return;
                 }
-                Some(AlgoInput::Op { op, mut data, origin, twap_owner: captured_owner, action }) => {
+                Some(AlgoInput::Op { op, mut data, origin, twap_owner: captured_owner, signing, action }) => {
                     let audit_refusal = |reason: &str| crate::audit::pre_dispatch_refused(Some(&who.venue), "algo", reason);
                     if owner_bound(&op) && captured_owner != twap_owner.snapshot() {
                         let message = "The automated-order request stopped because its account connection changed";
@@ -3200,11 +3220,14 @@ pub(crate) async fn run_with_identity(
                             let command_port = Rc::new(GuardedActionPort { port: port.clone(), guard: guard.clone(), keep_partial_effects: true });
                             Some(exec.handle_guarded(&data, &cx, command_port,
                                 Rc::new(move || guard.exec_fence())))
-                        } else if let Some(refused) = op.starts_with("grid:").then(|| grids.refusal(&op)).flatten() {
+                        } else if let Some(refused) = running.outlived(&op, signing).or_else(|| op.starts_with("grid:").then(|| grids.refusal(&op)).flatten()) {
                             Some(Err(refused.to_owned()))
                         } else if op == "grid:plan" {
                             Some(grids.plan(&data))
                         } else { registry.dispatch(&op, &data, &cx) };
+                        if matches!(op.as_str(), "grid:state" | "grid:resume") {
+                            grids.check_restored();
+                        }
                         refresh_running();
                         result
                     };
