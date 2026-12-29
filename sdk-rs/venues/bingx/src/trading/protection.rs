@@ -383,6 +383,14 @@ impl Trading {
 }
 
 impl Job {
+    /// A limit order's move; a stop's own parent link is no TP/SL on it.
+    pub(super) fn moves_limit(&self) -> bool {
+        self.replaces_order.is_some()
+            || self
+                .guard
+                .as_ref()
+                .is_some_and(|guard| guard.kind == OrderType::Limit)
+    }
     /// Whether the amended order has a TP/SL link, or may have one no read has ruled out.
     pub(super) fn source_in_doubt(
         &self,
@@ -405,6 +413,9 @@ impl Job {
                 "{}. Attached protection could not be confirmed{because}. Check open orders and TP/SL.",
                 self.put_back_words(true)
             );
+        }
+        if self.moved_protection == Some(MovedProtection::Gone) {
+            return REPLACED_WITHOUT.into();
         }
         match cause {
             Some(cause) => {
