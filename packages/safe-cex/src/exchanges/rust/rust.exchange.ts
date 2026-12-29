@@ -2002,6 +2002,7 @@ export class RustEngineExchange extends BaseExchange {
         : UNSYNCED_FENCE_GRACE_MS;
     const named = typeof fields?.symbols === 'string' ? fields.symbols.split(',') : [''];
     const symbols = named.includes('') ? undefined : named;
+    this.lastHeldOrders = symbols?.join(',') ?? '';
     const waiting = this.sourceOrdersAsk;
     const firstDue = waiting && waiting.pause === undefined ? waiting.due : Infinity;
     this.armSourceOrdersAsk({ symbols, due: Math.min(firstDue, Date.now() + lift + SOURCE_ORDERS_SLACK_MS) });
@@ -2019,9 +2020,25 @@ export class RustEngineExchange extends BaseExchange {
     this.sourceOrdersAsk = undefined;
   };
 
+  /** The last known held names, for when the engine cannot be asked. */
+  private lastHeldOrders: string | undefined;
+  private heldOrdersReadFailed = false;
+
   /** What the page engine still holds for an uncertain write, as `orders.held` names it. */
-  private heldOrders = (): string | undefined =>
-    this.isDisposed || this.engineFailure ? undefined : this.host?.heldOrders?.();
+  private heldOrders = (): string | undefined => {
+    if (this.isDisposed || this.engineFailure) return undefined;
+    try {
+      this.lastHeldOrders = this.host?.heldOrders?.();
+    } catch (error) {
+      // An engine that cannot answer frees nothing: what it last held stands.
+      if (!this.heldOrdersReadFailed) {
+        this.heldOrdersReadFailed = true;
+        const reason = error instanceof Error ? error.message : String(error);
+        this.log(`${this.name} could not read which orders are held: ${reason}`, LogSeverity.Warning);
+      }
+    }
+    return this.isDisposed || this.engineFailure ? undefined : this.lastHeldOrders;
+  };
 
   private sendSourceOrdersAsk = () => {
     const ask = this.sourceOrdersAsk;
@@ -2035,7 +2052,7 @@ export class RustEngineExchange extends BaseExchange {
       const pause = Math.min((ask.pause ?? SOURCE_ORDERS_FIRST_PAUSE_MS / 2) * 2, SOURCE_ORDERS_LONGEST_PAUSE_MS);
       this.armSourceOrdersAsk({ symbols, due: Date.now() + pause, pause });
     }
-    this.refreshSourceOrders(symbols);
+    this.refreshSourceOrders(symbols, ask.pause !== undefined);
   };
 
   /** Source order reads asked for and not yet answered: the held writes they settle are still open. */
@@ -2043,15 +2060,17 @@ export class RustEngineExchange extends BaseExchange {
   /** An answered ask whose orders frame has not landed yet; the deadline stops a lost frame holding forever. */
   private sourceOrdersAwaited: ReturnType<typeof setTimeout> | undefined;
 
-  private refreshSourceOrders = (symbols?: string[]) => {
+  /** A repeated ask leaves `hasUnsettledWrites` alone, or a long hold would put off the reload that frees it. */
+  private refreshSourceOrders = (symbols?: string[], repeated = false) => {
     if (this.isDisposed || this.engineFailure) return;
     const checks = this.sourceCancelChecks;
     this.sourceCancelChecks = [];
-    this.sourceOrderReads += 1;
+    const counts = !repeated || checks.length > 0;
+    if (counts) this.sourceOrderReads += 1;
     void this.refreshAccountOrders(symbols, checks.length ? checks : undefined)
       .then(
         () => {
-          if (this.isDisposed) return;
+          if (this.isDisposed || !counts) return;
           clearTimeout(this.sourceOrdersAwaited);
           this.sourceOrdersAwaited = setTimeout(this.settleSourceOrders, SOURCE_ORDERS_FRAME_DEADLINE_MS);
         },
@@ -2062,7 +2081,7 @@ export class RustEngineExchange extends BaseExchange {
         },
       )
       .finally(() => {
-        this.sourceOrderReads -= 1;
+        if (counts) this.sourceOrderReads -= 1;
       });
   };
 
@@ -3179,11 +3198,19 @@ export class RustEngineExchange extends BaseExchange {
     });
   };
 
-  /** A user write here has not answered, or an uncertain one still waits for its source's orders. */
+  /** The engine holds a symbol until a newer orders read shows what became of an uncertain write; no time limit. */
+  get holdsUncertainWrites(): boolean {
+    return this.heldOrders() !== undefined;
+  }
+
+  /**
+   * A user write here has not answered, or an uncertain one waits for the first orders asked of its
+   * source. Time-limited: a coin held for longer shows in `holdsUncertainWrites` only.
+   */
   get hasUnsettledWrites(): boolean {
     return (
       this.writesInFlight > 0 ||
-      this.sourceOrdersAsk !== undefined ||
+      (this.sourceOrdersAsk !== undefined && this.sourceOrdersAsk.pause === undefined) ||
       this.sourceCancelChecks.length > 0 ||
       this.sourceOrderReads > 0 ||
       this.sourceOrdersAwaited !== undefined

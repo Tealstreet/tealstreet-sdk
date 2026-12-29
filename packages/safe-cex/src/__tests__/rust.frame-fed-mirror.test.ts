@@ -45,6 +45,7 @@ type Fake = {
   holdOrders?: { symbols: string; liftAfterMs: number };
   /** What the engine answers when asked what it still holds; undefined once lifted. */
   stillHeld?: string;
+  heldFails?: boolean;
   offsets: Array<number | undefined>;
   /** Whether the page engine's own instrument catalogue has loaded, as its frames report. */
   marketsLoaded: boolean;
@@ -135,7 +136,10 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
       fake.applied.push({ snapshot, bytes: bytes.byteLength });
       return '[]';
     },
-    heldOrders: () => fake.stillHeld,
+    heldOrders: () => {
+      if (fake.heldFails) throw new Error('engine busy');
+      return fake.stillHeld;
+    },
     setSourceClockOffset: (offset: number | undefined) => {
       fake.offsets.push(offset);
     },
@@ -887,7 +891,38 @@ describe('frame-fed main-thread mirror', () => {
           expect(mirror.orderAsks).toHaveLength(index + 2);
         }
         expect(mirror.orderAsks.at(-1)).toEqual([['BTCUSDT']]);
+      });
+
+      // A reload waits for unsettled writes, and may be what brings the list that frees the coin.
+      it('a coin held for minutes counts as unsettled no longer than before, but still as held', async () => {
+        const { fake, mirror } = await stillHeld();
         expect(mirror.exchange.hasUnsettledWrites).toBe(true);
+        await vi.advanceTimersByTimeAsync(29_999);
+        expect(mirror.exchange.hasUnsettledWrites).toBe(true);
+        await vi.advanceTimersByTimeAsync(1);
+        for (let second = 0; second < 300; second++) {
+          expect(mirror.exchange.hasUnsettledWrites).toBe(false);
+          expect(mirror.exchange.holdsUncertainWrites).toBe(true);
+          await vi.advanceTimersByTimeAsync(1_000);
+        }
+        fake.stillHeld = undefined;
+        expect(mirror.exchange.holdsUncertainWrites).toBe(false);
+      });
+
+      it('an engine that cannot say what it holds is still asked for, and warned about once', async () => {
+        const { fake, mirror } = await held({ symbols: 'BTCUSDT', liftAfterMs: 0 });
+        const warnings: string[] = [];
+        mirror.exchange.on('log', (message: string) => warnings.push(message));
+        fake.heldFails = true;
+        await mirror.exchange.placeOrder(order);
+        for (const pause of [FIRST_ASK, 5_000, 10_000]) await vi.advanceTimersByTimeAsync(pause);
+        expect(mirror.orderAsks).toEqual([[['BTCUSDT']], [['BTCUSDT']], [['BTCUSDT']]]);
+        expect(mirror.exchange.holdsUncertainWrites).toBe(true);
+        expect(warnings.filter((text) => text.includes('engine busy'))).toHaveLength(1);
+        fake.heldFails = false;
+        expect(mirror.exchange.holdsUncertainWrites).toBe(false);
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect(mirror.orderAsks).toHaveLength(3);
       });
 
       it('asks again after a refused question', async () => {
