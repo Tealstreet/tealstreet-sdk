@@ -40,6 +40,8 @@ hpke = { version = "=0.13.0", default-features = false, features = ["std", "x255
 # hpke disables dalek defaults: explicitly retain secret erasure on drop.
 x25519-dalek = { version = "=2.0.1", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize.workspace = true
+ed25519-dalek.workspace = true
+sha2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"

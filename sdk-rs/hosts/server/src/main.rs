@@ -36,6 +36,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             registry,
             metrics: Arc::new(Metrics::default()),
             verifier: Arc::new(Verifier::new(PROXY_PUBLIC_KEY)?),
+            transfer: Arc::new(
+                safe_cex_exchange_server::resident_transfer::TransferState::new(
+                    config.resident_transfer,
+                ),
+            ),
             config: config.clone(),
             started: std::time::Instant::now(),
             public_per_ip: Default::default(),

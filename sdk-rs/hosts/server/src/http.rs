@@ -38,6 +38,7 @@ pub struct App {
     pub public_per_ip: Mutex<HashMap<IpAddr, usize>>,
     /// True once sockets must close: the process is stopping.
     pub closing: tokio::sync::watch::Sender<bool>,
+    pub transfer: Arc<crate::resident_transfer::TransferState>,
 }
 
 /// Inside the 30 s a roll allows, with room for the close frames.
@@ -95,6 +96,7 @@ fn router_with_access(app: Arc<App>, access: Arc<crate::access::Verifier>) -> Ro
         limiter: crate::access::Limiter::default(),
         idle_release_ttl: app.config.idle_release_ttl,
         heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
+        transfer: app.transfer.clone(),
     });
     let weak = Arc::downgrade(&app.registry);
     tokio::spawn(async move {
@@ -144,6 +146,12 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
         .route("/admin/user-drain/status", post(user_drain_status))
         .route("/admin/user-drain/cancel", post(user_drain_cancel))
         .route("/admin/user-drain/force", post(user_drain_force))
+        .route(
+            "/admin/resident-transfer/identity",
+            post(transfer_identity),
+        )
+        .route("/admin/resident-transfer/arm", post(transfer_arm))
+        .route("/admin/resident-transfer/disarm", post(transfer_disarm))
         .route("/capabilities", get(capabilities).options(preflight))
         .route(
             "/account/capabilities",
@@ -300,6 +308,7 @@ struct Proof {
     limiter: crate::access::Limiter,
     heartbeat_limiter: crate::access::Limiter,
     idle_release_ttl: Duration,
+    transfer: Arc<crate::resident_transfer::TransferState>,
 }
 
 impl Proof {
@@ -402,13 +411,18 @@ async fn user_drain_proof(
     if request.user_id.len() > 512 || request.drain_id.len() > 128 {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let mut response = axum::Json(
-        proof
-            .registry
-            .user_drains
-            .proof(&request.user_id, &request.drain_id),
-    )
-    .into_response();
+    let mut body = proof
+        .registry
+        .user_drains
+        .proof(&request.user_id, &request.drain_id);
+    // Additive fields for resident transfer (§6.1).
+    body["operator"] = true.into();
+    body["armedRollId"] = proof
+        .transfer
+        .armed_roll_id()
+        .map(serde_json::Value::String)
+        .unwrap_or(serde_json::Value::Null);
+    let mut response = axum::Json(body).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -545,7 +559,13 @@ async fn admin_users(
         return StatusCode::FORBIDDEN.into_response();
     }
     match app.registry.user_drains.list() {
-        Ok(users) => axum::Json(users).into_response(),
+        Ok(mut users) => {
+            users["residentTransfer"] = json!({
+                "code": app.transfer.enabled(),
+                "enabled": app.transfer.enabled(),
+            });
+            axum::Json(users).into_response()
+        }
         Err(message) => (
             StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(json!({"error":message})),
@@ -669,6 +689,55 @@ async fn user_admin_action(app: Arc<App>, request: UserDrainRequest, action: &st
         }
         _ => axum::Json(app.registry.user_drains.status(user)).into_response(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Resident transfer admin routes (TEAL-782 §6.1)
+// ---------------------------------------------------------------------------
+
+async fn transfer_identity(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !admin_peer(&headers, peer) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    axum::Json(crate::resident_transfer::identity_response(&app.transfer)).into_response()
+}
+
+async fn transfer_arm(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !admin_peer(&headers, peer) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(request) = serde_json::from_slice::<crate::resident_transfer::ArmRequest>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match app.transfer.arm(request) {
+        Ok(armed) => axum::Json(crate::resident_transfer::arm_response(&armed)).into_response(),
+        Err(reason) => (
+            StatusCode::CONFLICT,
+            axum::Json(json!({"error": reason, "bootId": crate::state::boot_id()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn transfer_disarm(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !admin_peer(&headers, peer) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    app.transfer.disarm();
+    axum::Json(json!({"disarmed": true, "bootId": crate::state::boot_id()})).into_response()
 }
 
 pub fn capabilities_json() -> serde_json::Value {
@@ -1088,10 +1157,12 @@ mod tests {
                 idle_release_ttl: Duration::from_millis(
                     crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
                 ),
+                resident_transfer: false,
             },
             started: Instant::now(),
             public_per_ip: Default::default(),
             closing: tokio::sync::watch::channel(false).0,
+            transfer: Arc::new(crate::resident_transfer::TransferState::new(false)),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1370,10 +1441,12 @@ mod tests {
                         idle_release_ttl: Duration::from_millis(
                             crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
                         ),
+                        resident_transfer: false,
                     },
                     started: Instant::now(),
                     public_per_ip: Default::default(),
                     closing: tokio::sync::watch::channel(false).0,
+                    transfer: Arc::new(crate::resident_transfer::TransferState::new(false)),
                 });
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = listener.local_addr().unwrap();
@@ -1527,6 +1600,7 @@ mod tests {
             limiter: crate::access::Limiter::default(),
             heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
             idle_release_ttl: Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS),
+            transfer: Arc::new(crate::resident_transfer::TransferState::new(false)),
         });
         let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
         let now = now_ms();
@@ -1623,10 +1697,12 @@ mod tests {
                 access: None,
                 idle_release_ttl: ttl,
                 router_lease: Default::default(),
+                resident_transfer: false,
             },
             started: Instant::now(),
             public_per_ip: Mutex::default(),
             closing: tokio::sync::watch::channel(false).0,
+            transfer: Arc::new(crate::resident_transfer::TransferState::new(false)),
         });
         let proof = Arc::new(Proof {
             registry: registry.clone(),
@@ -1634,6 +1710,7 @@ mod tests {
             limiter: crate::access::Limiter::default(),
             idle_release_ttl: ttl,
             heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
+            transfer: Arc::new(crate::resident_transfer::TransferState::new(false)),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1820,6 +1897,7 @@ mod tests {
             limiter: crate::access::Limiter::default(),
             heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
             idle_release_ttl: Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS),
+            transfer: Arc::new(crate::resident_transfer::TransferState::new(false)),
         });
         let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
         let mut headers = HeaderMap::new();
@@ -1950,11 +2028,13 @@ mod tests {
                     access: None,
         router_lease: Default::default(),
                     idle_release_ttl: Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS),
+                    resident_transfer: false,
                 };
                 let app = Arc::new(App {
                     registry: registry.clone(),
                     metrics: Arc::default(),
                     verifier: Arc::new(Verifier::new(crate::auth::PROXY_PUBLIC_KEY).unwrap()),
+                    transfer: Arc::new(crate::resident_transfer::TransferState::new(false)),
                     config,
                     started: Instant::now(),
                     public_per_ip: Mutex::default(),

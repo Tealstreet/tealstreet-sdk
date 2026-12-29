@@ -31,6 +31,7 @@ pub fn config(resume_grace: Duration) -> Config {
         idle_release_ttl: Duration::from_millis(
             safe_cex_exchange_server::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
         ),
+        resident_transfer: false,
     }
 }
 
@@ -46,6 +47,7 @@ pub fn app(config: Config, verifier: Verifier) -> Arc<App> {
         registry: Arc::new(registry),
         metrics: Arc::new(Metrics::default()),
         verifier: Arc::new(verifier),
+        transfer: Arc::new(safe_cex_exchange_server::resident_transfer::TransferState::new(false)),
         config,
         started: std::time::Instant::now(),
         public_per_ip: Default::default(),

@@ -4112,6 +4112,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "ed25519-dalek",
  "futures-util",
  "getrandom 0.2.17",
  "hpke",
@@ -4138,6 +4139,7 @@ dependencies = [
  "sentry",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "x25519-dalek",

@@ -16,6 +16,7 @@ pub struct Config {
     pub access: Option<crate::access::Config>,
     pub router_lease: crate::router_lease::Config,
     pub idle_release_ttl: Duration,
+    pub resident_transfer: bool,
 }
 
 impl Config {
@@ -69,6 +70,8 @@ impl Config {
                 var("TEALSTREET_ROUTER_LEASE_ENABLE_GRACE_UNTIL").as_deref(),
             )?,
             idle_release_ttl,
+            resident_transfer: parse_boolean_flag(var("TEALSTREET_RESIDENT_TRANSFER").as_deref())
+                .map_err(|_| "TEALSTREET_RESIDENT_TRANSFER must be 0 or 1")?,
             access: crate::access::Config::parse(
                 var("TEALSTREET_ACCESS_TEAM_DOMAIN").as_deref(),
                 var("TEALSTREET_ACCESS_AUD").as_deref(),
@@ -95,6 +98,14 @@ fn parse_delegated_order_frames(value: Option<&str>) -> Result<bool, String> {
     }
 }
 
+fn parse_boolean_flag(value: Option<&str>) -> Result<bool, ()> {
+    match value {
+        None | Some("" | "0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(_) => Err(()),
+    }
+}
+
 fn release_label(value: Option<String>) -> Option<String> {
     let trimmed = value.as_deref()?.trim();
     (!trimmed.is_empty()
@@ -106,7 +117,7 @@ fn release_label(value: Option<String>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_delegated_order_frames, release_label};
+    use super::{parse_boolean_flag, parse_delegated_order_frames, release_label};
 
     #[test]
     fn order_frame_runtime_control_is_default_off_and_strict() {
@@ -125,6 +136,16 @@ mod tests {
         for value in ["true", "false", "on", "off", " 1", "1 ", "2"] {
             assert!(parse_delegated_order_frames(Some(value)).is_err());
         }
+    }
+
+    #[test]
+    fn resident_transfer_flag_is_default_off_and_strict() {
+        assert_eq!(parse_boolean_flag(None), Ok(false));
+        assert_eq!(parse_boolean_flag(Some("")), Ok(false));
+        assert_eq!(parse_boolean_flag(Some("0")), Ok(false));
+        assert_eq!(parse_boolean_flag(Some("1")), Ok(true));
+        assert!(parse_boolean_flag(Some("true")).is_err());
+        assert!(parse_boolean_flag(Some("yes")).is_err());
     }
 
     #[test]
