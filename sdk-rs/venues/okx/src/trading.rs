@@ -41,6 +41,8 @@ const UNKNOWN_LEVERAGE_TEXT: &str =
 const UNKNOWN_MODE_TEXT: &str =
     "We couldn’t confirm this position mode change. Check your position mode before trying again.";
 
+/// An `algoClOrdId` another live order still holds.
+const ID_TAKEN: &str = "51068";
 /// Every write is one call with its own 20 s bound; only a 50113 signature
 /// refusal, which executed nothing, is re-signed and sent once more.
 const SERIAL: SerialCall = SerialCall {
@@ -942,7 +944,11 @@ enum SwapPhase {
 struct StopSwap {
     source: SwapSource,
     phase: SwapPhase,
-    restore: Option<Step>,
+    /// The old order's put-back, then the same one under a fresh ID.
+    restore: VecDeque<Step>,
+    /// OKX still held the old order's ID, so its put-back went out under a fresh one.
+    renamed: bool,
+    /// Why the replacement isn't there: OKX refused it, or it never left.
     refusal: Option<VenueError>,
 }
 /// How the swap's last write ended.
@@ -967,9 +973,19 @@ impl StopSwap {
         let restoring = match self.phase {
             SwapPhase::Cancel => return None,
             SwapPhase::Replace => false,
-            SwapPhase::Restore => true,
+            SwapPhase::Restore => self.refused(),
+        };
+        // With a replacement that never left, a refusal here is the put-back's alone.
+        let end = if self.phase == SwapPhase::Restore && !restoring && end == SwapEnd::Refused {
+            SwapEnd::NotSent
+        } else {
+            end
         };
         Some(self.source.left_behind(restoring, end))
+    }
+    /// Whether OKX itself refused the replacement.
+    fn refused(&self) -> bool {
+        (self.refusal.as_ref()).is_some_and(|error| error.outcome == Some(Outcome::Rejected))
     }
 }
 /// A Spot stop or take profit a linked pair takes the place of (TEAL-1285).
@@ -1841,7 +1857,15 @@ impl Okx {
         original.take_profit = None;
         // OKX frees the ID with the cancel, so whoever tracks the order by it still finds it.
         original.client_order_id = resting.client_order_id.clone();
-        let original = self.order_payload(cx, &original, resting.amount)?;
+        let mut restore = VecDeque::new();
+        loop {
+            let payload = self.order_payload(cx, &original, resting.amount)?;
+            let path = "/api/v5/trade/order-algo";
+            restore.push_back(placement_step(path, &payload, 1, true)?);
+            if original.client_order_id.take().is_none() {
+                break;
+            }
+        }
         let mut result = self.plan_cancel(cx, vec![id.into()])?;
         result.steps.push_back(placement_step(
             "/api/v5/trade/order-algo",
@@ -1852,12 +1876,8 @@ impl Okx {
         result.swap = Some(StopSwap {
             source,
             phase: SwapPhase::Cancel,
-            restore: Some(placement_step(
-                "/api/v5/trade/order-algo",
-                &original,
-                1,
-                true,
-            )?),
+            restore,
+            renamed: false,
             refusal: None,
         });
         result.continue_cancel_errors = false;
@@ -2816,7 +2836,8 @@ impl Okx {
                     quote: None,
                 })),
                 phase: SwapPhase::Cancel,
-                restore: Some(restore),
+                restore: VecDeque::from([restore]),
+                renamed: false,
                 refusal: None,
             });
             result.replacing_stop = Some((o.symbol.clone(), o.side, o.kind));
@@ -2952,7 +2973,11 @@ impl Okx {
         let context = match context {
             Ok(context) => context,
             Err(reason) => {
-                let error = VenueError::new(reason.venue_error().message);
+                let error = reason.venue_error();
+                if self.start_put_back(command, &error).is_some() {
+                    return self.issue(cx, command, slot);
+                }
+                let error = VenueError::new(error.message);
                 return self.end(cx, command, None, error, false);
             }
         };
@@ -4372,11 +4397,15 @@ impl Okx {
                 self.finish(cx, request);
             }
         } else {
-            let call = next_call(job);
-            match cx.continue_serial_plan(&plan, &request.slot, &request.context, call) {
+            let (call, swaps) = (next_call(job), job.swap.is_some());
+            match next_slot(cx, &plan, &request, call) {
                 Ok(slot) => self.issue(cx, request.command, slot),
                 Err(reason) => {
-                    let error = VenueError::new(reason.venue_error().message);
+                    let mut error = VenueError::new(reason.venue_error().message);
+                    if swaps {
+                        // The replacement never left, so the old order goes back.
+                        error.outcome = Some(Outcome::NotSent);
+                    }
                     self.end(cx, request.command, Some(&request), error, false);
                 }
             }
@@ -4526,6 +4555,13 @@ impl Okx {
                 return;
             }
         }
+        if !uncertain && error.outcome == Some(Outcome::NotSent) {
+            match self.put_back(cx, &request, &error) {
+                Some(Ok(())) => return,
+                Some(Err(reason)) => error.message = unprepared(&error.message, reason),
+                None => {}
+            }
+        }
         if let Some(plan) = self
             .trading
             .jobs
@@ -4562,6 +4598,44 @@ impl Okx {
         self.end(cx, request.command, None, error, uncertain);
     }
 
+    /// Makes the old order's put-back the job's next step: once when its replacement was refused
+    /// or never left, and once more under a fresh ID while OKX still holds the old one (51068).
+    fn start_put_back(&mut self, command: CommandId, error: &VenueError) -> Option<Plan> {
+        let job = self.trading.jobs.get_mut(&command)?;
+        let swap = job.swap.as_mut()?;
+        match swap.phase {
+            SwapPhase::Cancel => return None,
+            SwapPhase::Replace => {}
+            SwapPhase::Restore
+                if error.venue_code.as_deref() == Some(ID_TAKEN)
+                    && error.protection != Some(safe_cex_engine::error::Protection::Restored) => {}
+            SwapPhase::Restore => return None,
+        }
+        let step = swap.restore.pop_front()?;
+        if swap.phase == SwapPhase::Restore {
+            swap.renamed = true;
+        } else {
+            swap.phase = SwapPhase::Restore;
+            swap.refusal = Some(error.clone());
+        }
+        job.steps.clear();
+        job.steps.push_back(step);
+        Some(job.plan.clone().expect("admitted swap Plan"))
+    }
+
+    /// Sends the put-back after `request`. `None` when there is none to send.
+    fn put_back(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        error: &VenueError,
+    ) -> Option<Result<(), safe_cex_engine::request_context::Error>> {
+        let plan = self.start_put_back(request.command, error)?;
+        Some(
+            next_slot(cx, &plan, request, SERIAL).map(|slot| self.issue(cx, request.command, slot)),
+        )
+    }
+
     /// Fails the job under its owner. After a step took effect a later
     /// rejection never means nothing happened, and an uncertain write keeps its
     /// optimistic status for the reconcile snapshot.
@@ -4591,37 +4665,22 @@ impl Okx {
             && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
             && let Some(request) = current
         {
-            let restore = self.trading.jobs.get_mut(&command).and_then(|job| {
-                let swap = job.swap.as_mut()?;
-                if swap.phase != SwapPhase::Replace {
-                    return None;
+            match self.put_back(cx, request, &error) {
+                Some(Ok(())) => return,
+                Some(Err(reason)) => {
+                    sent = false;
+                    error.message = unprepared(&error.message, reason);
                 }
-                let restore = swap.restore.take()?;
-                swap.phase = SwapPhase::Restore;
-                swap.refusal = Some(error.clone());
-                job.steps.clear();
-                job.steps.push_back(restore);
-                Some(job.plan.clone().expect("admitted swap Plan"))
-            });
-            if let Some(plan) = restore {
-                match cx.continue_serial_plan(&plan, &request.slot, &request.context, SERIAL) {
-                    Ok(slot) => {
-                        self.issue(cx, command, slot);
-                        return;
-                    }
-                    Err(reason) => {
-                        sent = false;
-                        error.message = format!(
-                            "{}; restoring the original order couldn’t be prepared: {reason}",
-                            error.message
-                        )
-                    }
-                }
+                None => {}
             }
         }
         let Some(mut job) = self.trading.jobs.remove(&command) else {
             return;
         };
+        // Whatever held the old ID may still be ending: the read shows what is really open.
+        if job.swap.as_ref().is_some_and(|swap| swap.renamed) {
+            self.schedule_amend_census(cx);
+        }
         if !uncertain
             && error.outcome == Some(Outcome::Rejected)
             && error.venue_code.as_deref() == Some(NO_POSITION)
@@ -5201,6 +5260,22 @@ fn reporting_identity(step: &Step, index: Option<usize>) -> Option<String> {
         .or(row.algo_cl_ord_id)
         .or(row.ord_id)
         .or(row.algo_id)
+}
+/// Settles `request` and admits the job's next call; a refusal sends and changes nothing.
+fn next_slot(
+    cx: &mut Cx<'_, Pending>,
+    plan: &Plan,
+    request: &Request,
+    call: SerialCall,
+) -> Result<Slot, safe_cex_engine::request_context::Error> {
+    #[cfg(test)]
+    if let Some(reason) = crate::swap_refusal_tests::next_refusal() {
+        return Err(reason);
+    }
+    cx.continue_serial_plan(plan, &request.slot, &request.context, call)
+}
+fn unprepared(message: &str, reason: safe_cex_engine::request_context::Error) -> String {
+    format!("{message}; restoring the original order couldn’t be prepared: {reason}")
 }
 fn next_call(job: &Job) -> SerialCall {
     if job.lookup.is_some()

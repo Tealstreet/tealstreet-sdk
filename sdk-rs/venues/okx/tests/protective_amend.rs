@@ -447,6 +447,58 @@ fn an_unconfirmed_trailing_replacement_or_put_back_says_the_stop_may_be_gone() {
     }
 }
 
+/// The old stop's cancel landed and its replacement never left, so the old stop goes back.
+#[test]
+fn a_moved_trailing_stop_whose_replacement_never_left_is_put_back() {
+    use safe_cex_engine::request_context::{Error, HttpAction};
+    let mut e = native_engine(TRAILING, "move_order_stop");
+    amend(&mut e, "91_tsl", Some(39940.), Some(5.));
+    let cancel = post(&prepared(&mut e, 5.), "/cancel-algos");
+    let accepted = envelope(r#"{"algoId":"91","sCode":"0"}"#);
+    reply(&mut e, &cancel, &accepted, 6.);
+    e.prepare_dispatch(6.);
+    let replacement = e
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::ManagedHttp(action) => match *action {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.ends_with("/order-algo") => Some(preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the replacement");
+    e.http_preparation_failed(
+        6.,
+        replacement,
+        Error::Revoked,
+        safe_cex_engine::VenueError::new("route expired"),
+    );
+    let back = post(&prepared(&mut e, 6.), "/order-algo");
+    assert_eq!(body(&back)["sz"], "4");
+    assert_eq!(body(&back)["callbackSpread"], "50");
+    reply(&mut e, &back, &accepted, 7.);
+    let out = prepared(&mut e, 7.);
+    let error = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+            _ => None,
+        })
+        .expect("the edit reports a failure");
+    assert_eq!(
+        error.message,
+        "route expired; the original OKX trailing stop was restored"
+    );
+    assert_eq!(
+        error.protection,
+        Some(safe_cex_engine::error::Protection::Restored)
+    );
+}
+
 /// The old stop may have just fired: nothing replaces it, and a read clears its row.
 #[test]
 fn a_moved_trailing_stop_that_is_already_gone_leaves_the_list() {

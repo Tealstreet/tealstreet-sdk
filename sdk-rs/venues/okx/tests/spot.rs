@@ -579,19 +579,8 @@ fn an_unconfirmed_step_sends_nothing_more() {
 }
 
 /// The next order write fails before it leaves; everything else is dropped.
-fn next_write_unsent(engine: &mut Engine<Okx>, sent: &Action, reply: &str) -> Vec<Action> {
+fn next_write_unsent(engine: &mut Engine<Okx>) {
     use safe_cex_engine::request_context::{Error, HttpAction};
-    engine.handle(
-        4.0,
-        Event::HttpResponse {
-            request: request(sent).id,
-            response: safe_cex_engine::Response {
-                status: 200,
-                headers: "",
-                body: reply,
-            },
-        },
-    );
     engine.prepare_dispatch(4.0);
     let write = engine
         .drain_actions()
@@ -610,31 +599,80 @@ fn next_write_unsent(engine: &mut Engine<Okx>, sent: &Action, reply: &str) -> Ve
     engine.http_preparation_failed(
         4.0,
         write,
-        Error::Stale,
+        Error::Revoked,
         safe_cex_engine::VenueError::new("route expired"),
     );
-    prepared(engine, 4.0)
+}
+
+fn deliver(engine: &mut Engine<Okx>, sent: &Action, status: u16, reply: &str) {
+    engine.handle(
+        4.0,
+        Event::HttpResponse {
+            request: request(sent).id,
+            response: safe_cex_engine::Response {
+                status,
+                headers: "",
+                body: reply,
+            },
+        },
+    );
+}
+
+/// The put-back sent after the pair itself never left.
+fn put_back_after_an_unsent_pair() -> (Engine<Okx>, Action) {
+    let (mut engine, cancel) = swap_until(0);
+    deliver(&mut engine, &cancel, 200, ACCEPTED);
+    next_write_unsent(&mut engine);
+    let sent = prepared(&mut engine, 4.0);
+    let back = only_write(&sent, "/trade/order-algo", &stop_body());
+    assert_eq!(body(&back)["algoClOrdId"], "spotStop");
+    (engine, back)
+}
+
+const GONE: &str = "; protection is not in place; re-place it now";
+
+#[test]
+fn a_pair_that_never_left_puts_the_old_order_back() {
+    let (mut engine, back) = put_back_after_an_unsent_pair();
+    let done = answer(&mut engine, &back, 200, ACCEPTED);
+    assert!(writes(&done).is_empty(), "{done:?}");
+    let error = failed(done);
+    assert_eq!(
+        error.message,
+        "route expired; your original order was put back"
+    );
+    assert_eq!(
+        error.protection,
+        Some(safe_cex_engine::error::Protection::Restored)
+    );
 }
 
 /// Only a write OKX answered is called refused.
 #[test]
 fn a_step_that_never_left_is_not_called_refused() {
-    for (step, reply, words) in [
+    // Neither the pair nor the put-back left.
+    let (mut engine, cancel) = swap_until(0);
+    deliver(&mut engine, &cancel, 200, ACCEPTED);
+    next_write_unsent(&mut engine);
+    next_write_unsent(&mut engine);
+    let neither = prepared(&mut engine, 4.0);
+    // The pair never left, and OKX refused the put-back.
+    let (mut engine, back) = put_back_after_an_unsent_pair();
+    let refused = answer(&mut engine, &back, 200, &live("pairBesideStopRefused"));
+    // OKX refused the pair, and the put-back never left.
+    let (mut engine, pair) = swap_until(1);
+    deliver(&mut engine, &pair, 200, &live("pairBesideStopRefused"));
+    next_write_unsent(&mut engine);
+    let unsent = prepared(&mut engine, 4.0);
+    for (after, words) in [
+        (neither, GONE),
+        (refused, GONE),
         (
-            0,
-            ACCEPTED.to_owned(),
-            "; protection is not in place; re-place it now",
-        ),
-        (
-            1,
-            live("pairBesideStopRefused"),
+            unsent,
             "; Your BTCUSDT stop was removed: its replacement was refused and the put-back could not be sent, please re-place it",
         ),
     ] {
-        let (mut engine, current) = swap_until(step);
-        let after = next_write_unsent(&mut engine, &current, &reply);
-        let after = fire_timers(&mut engine, after);
-        assert!(writes(&after).is_empty(), "{step}: {after:?}");
+        assert!(writes(&after).is_empty(), "{after:?}");
         let error = failed(after);
         assert!(error.message.ends_with(words), "{}", error.message);
         assert!(!error.message.contains("both refused"), "{}", error.message);
@@ -642,6 +680,58 @@ fn a_step_that_never_left_is_not_called_refused() {
             error.protection,
             Some(safe_cex_engine::error::Protection::Unprotected)
         );
+    }
+    // The pair never left, and the put-back's answer is unknown.
+    let (mut engine, back) = put_back_after_an_unsent_pair();
+    let after = answer(&mut engine, &back, 502, "bad gateway");
+    let after = fire_timers(&mut engine, after);
+    assert!(writes(&after).is_empty(), "{after:?}");
+    let error = failed(after);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(
+        error.message,
+        "Your open order was cancelled, but its replacement wasn’t confirmed, so both your take profit and stop loss may be gone. Check your open orders before adding another."
+    );
+}
+
+/// Better a stop under a new ID than no stop: one retry, then the orders are read.
+#[test]
+fn an_id_okx_still_holds_is_replaced_once() {
+    let taken = r#"{"code":"1","msg":"","data":[{"algoId":"","sCode":"51068","sMsg":"spotStop already exists within algoClOrdId and attachAlgoClOrdId"}]}"#;
+    for accepted in [true, false] {
+        let (mut engine, back) = swap_until(2);
+        assert_eq!(body(&back)["algoClOrdId"], "spotStop");
+        let sent = answer(&mut engine, &back, 200, taken);
+        let again = only_write(&sent, "/trade/order-algo", &stop_body());
+        let fresh = body(&again)["algoClOrdId"].as_str().unwrap().to_owned();
+        assert!(!fresh.is_empty() && fresh != "spotStop");
+        let after = answer(
+            &mut engine,
+            &again,
+            200,
+            if accepted { ACCEPTED } else { taken },
+        );
+        assert!(writes(&after).is_empty(), "{after:?}");
+        assert!(
+            after
+                .iter()
+                .any(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms <= 300.0)),
+            "the orders are read next: {after:?}"
+        );
+        let error = failed(after);
+        let (words, protection) = if accepted {
+            (
+                "; your original order was put back",
+                safe_cex_engine::error::Protection::Restored,
+            )
+        } else {
+            (
+                "its replacement and the put-back were both refused, so these coins have no take profit or stop loss",
+                safe_cex_engine::error::Protection::Unprotected,
+            )
+        };
+        assert!(error.message.ends_with(words), "{}", error.message);
+        assert_eq!(error.protection, Some(protection));
     }
 }
 
