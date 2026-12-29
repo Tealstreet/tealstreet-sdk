@@ -232,10 +232,19 @@ position has grown since the refused one was asked. An opening's tighten never w
 kept" (`auto_move_failed`) is said only where one is listed, or the side is not known open. An open position with no loss
 stop listed, or whose only stop the refused write took away (`FailureFields::unprotected`, or the SDK's wordings in
 `says_stop_gone`), is told it has none (`auto_part_uncovered`); a send of unknown outcome says only that no new stop is
-confirmed (`auto_place_unconfirmed`). An entry's own stop that would not move says nothing of the side's
+confirmed (`auto_place_unconfirmed`). A refused new stop beside a listed one was never a move, so it says the new one could not
+be placed (`WriteFailure::of_placement`, `auto_place_refused`). An entry's own stop that would not move says nothing of the side's
 (`WriteFailure::of_entry`). Extras not cancelled say so (`auto_extra_stops_kept`). A wait repeats the words of the
 refusal it holds. A venue's reason loses its final full stop (`Param::reason`); the web's other cleaning of it for a
 toast is not ported, and each host scrubs its own.
+
+**An own stop that reads `updating` still protects its side** (`moving_stop_step`). OKX accepts a move before its row shows it, so for a
+moment the list has no open stop. No other stop is placed while the updating one covers the whole position at the auto price or nearer,
+judged where its accepted move put it, else where it is listed; one that covers less holds nothing. After 5 s (`MOVING_STOP_WAIT_MS`), or if its
+row vanishes, the orders are read once (`Action::ReadOrders`) and that list decides. A stop it still shows updating, near enough and
+whole, stands with no second wait or read until its row changes or it is moved again. If the read fails, the pass carries on: the resident,
+whose executor proves no read, then still waits for its own read before a first stop. While it holds, nothing is backed off from or
+recorded as unprotected.
 
 **A side has one recheck, and its earliest wait wins** (`Event::RecheckAfter`, TEAL-1086). A host never lets a later one put off a
 nearer one, and nothing cancels it, since another wait may rest on it. In turn every pass, as it ends, asks again for the waits it may
