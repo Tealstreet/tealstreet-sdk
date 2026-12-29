@@ -1141,6 +1141,8 @@ nothing about it. A chase's or TWAP's `size` and `filled` are in ORDER units: co
 BloFin, MEXC, KuCoin Futures, Coinbase dated futures and every inverse market, the coin elsewhere.
 `live_algos::rows` converts target, filled and `sizeDecimals` together, and only there. Ask
 `OrderMinimum::contracts` for the unit, never `contractSize != 1` (Bitrue orders are in the coin).
-An inverse size needs a price; without one the answer is `unavailable`, never contracts. The
-`algo:activity` event and the older single-job read (`Activities::read`) stay in order units: the
-older card takes its decimals from the phone.
+An inverse size needs a real price (`coin_size`: mark, last, the job's average, index, bid/ask, its
+own live order); without any the answer is `unavailable`, never contracts. Convert only after the
+cut to the shown rows, so a job past them cannot blank the card. The `algo:activity` event and
+the older single-job read (`Activities::read`) stay in order units: the older card takes its
+decimals from the phone.

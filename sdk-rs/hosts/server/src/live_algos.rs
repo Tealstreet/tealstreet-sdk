@@ -24,26 +24,52 @@ fn printable(value: &Value, max: usize) -> bool {
 }
 
 /// How `market`'s order sizes read in its coin. An inverse size takes one price for the target
-/// and the fill alike: the mark, as positions do, else the last price, else the job's average.
+/// and the fill alike: the mark, as positions do, else the closest real price to it known here.
 fn coin_size(
     store: &AlgoStore,
     market: &safe_cex_engine::model::Market,
     average: Option<f64>,
+    resting: Option<f64>,
 ) -> Option<CoinSize> {
     let minimum = store
         .order_minimums
         .get(&market.symbol)
         .map_or_else(|| OrderMinimum::of_market(market), |known| known.limit);
     let ticker = store.tickers.get(&market.symbol);
-    let price = [ticker.map(|t| t.mark), ticker.map(|t| t.last), average]
-        .into_iter()
-        .flatten()
-        .find(|price| price.is_finite() && *price > 0.0);
+    let known = |price: Option<f64>| price.filter(|price| price.is_finite() && *price > 0.0);
+    let bid = known(ticker.map(|t| t.bid));
+    let ask = known(ticker.map(|t| t.ask));
+    let middle = bid.zip(ask).map(|(bid, ask)| (bid + ask) / 2.0);
+    let price = known(ticker.map(|t| t.mark))
+        .or(known(ticker.map(|t| t.last)))
+        .or(known(average))
+        .or(known(ticker.map(|t| t.index)))
+        .or(middle.or(bid).or(ask))
+        .or(known(resting));
     CoinSize::of(market, minimum, price)
 }
 
+/// Puts a shown chase or TWAP row's sizes in the market's coin, with their decimals.
+fn in_coins(row: &mut Value, activities: &Activities, store: &AlgoStore) -> Option<()> {
+    if !store.loaded.is_some_and(|loaded| loaded.markets) {
+        return None;
+    }
+    let market = store.markets.get(row["symbol"].as_str()?)?;
+    let resting = activities.resting_price(row["jobId"].as_str()?, &market.symbol, &store.orders);
+    let size = coin_size(store, market, row["averagePrice"].as_f64(), resting)?;
+    row["priceDecimals"] = json!(decimals(market.precision.price)?);
+    row["sizeDecimals"] = json!(size.decimals);
+    for field in ["target", "filled"] {
+        if let Some(units) = row[field].as_f64() {
+            row[field] = json!(size.coins(units));
+        }
+    }
+    Some(())
+}
+
 /// Sizes leave here in the market's coin: jobs keep them in order units, which are contracts
-/// on some venues, while the card's other sizes are coins (TEAL-1388).
+/// on some venues, while the card's other sizes are coins (TEAL-1388). Only the shown rows are
+/// converted, so a job past them cannot make the answer unavailable for want of a price.
 pub(crate) fn rows(activities: &Activities, store: &AlgoStore) -> Option<Rows> {
     let mut algos = Vec::new();
     for row in activities.active_rows()? {
@@ -64,28 +90,12 @@ pub(crate) fn rows(activities: &Activities, store: &AlgoStore) -> Option<Rows> {
         {
             return None;
         }
-        let (price_decimals, size) = if exec {
-            (0, None)
-        } else {
-            if !store.loaded.is_some_and(|loaded| loaded.markets) {
-                return None;
-            }
-            let market = store.markets.get(row["symbol"].as_str()?)?;
-            (
-                decimals(market.precision.price)?,
-                Some(coin_size(store, market, row["averagePrice"].as_f64())?),
-            )
-        };
-        let coins = |value: &Value| match (&size, value.as_f64()) {
-            (Some(size), Some(units)) => json!(size.coins(units)),
-            _ => value.clone(),
-        };
         let mut value = json!({
             "jobId":row["jobId"], "algoType":row["algoType"], "symbol":row["symbol"],
-            "side":row["side"], "status":row["status"], "target":coins(&row["target"]),
-            "filled": if finite(&row["filled"]) { coins(&row["filled"]) } else { Value::Null },
+            "side":row["side"], "status":row["status"], "target":row["target"],
+            "filled": if finite(&row["filled"]) { row["filled"].clone() } else { Value::Null },
             "averagePrice": if finite(&row["averagePrice"]) { row["averagePrice"].clone() } else { Value::Null },
-            "priceDecimals":price_decimals, "sizeDecimals":size.map_or(0, |size| size.decimals),
+            "priceDecimals":0, "sizeDecimals":0,
         });
         if exec {
             let completed = row["completedSteps"].as_u64()?;
@@ -121,6 +131,9 @@ pub(crate) fn rows(activities: &Activities, store: &AlgoStore) -> Option<Rows> {
     });
     let total = algos.len();
     algos.truncate(2);
+    for row in algos.iter_mut().filter(|row| row["algoType"] != "exec") {
+        in_coins(row, activities, store)?;
+    }
     Some(Rows { algos, total })
 }
 
@@ -318,20 +331,9 @@ mod tests {
         store.markets.insert("M".into(), market);
         if let Some((mark, last)) = prices {
             let ticker = Ticker {
-                id: "M".into(),
-                symbol: "M".into(),
-                bid: last,
-                ask: last,
-                last,
                 mark,
-                index: last,
-                mid_price: None,
-                percentage: 0.0,
-                open_interest: 0.0,
-                funding_rate: 0.0,
-                funding_time: 0.0,
-                volume: 0.0,
-                quote_volume: 0.0,
+                last,
+                ..quote("M")
             };
             store.tickers.insert("M".into(), ticker);
         }
@@ -414,5 +416,137 @@ mod tests {
         );
         // Without a price the coin amount is unknown, and contracts must not pass for it.
         assert_eq!(shown(bybit(), of, None, 1000.0, 0.0), None);
+    }
+
+    fn quote(symbol: &str) -> Ticker {
+        Ticker {
+            id: symbol.into(),
+            symbol: symbol.into(),
+            bid: 0.0,
+            ask: 0.0,
+            last: 0.0,
+            mark: 0.0,
+            index: 0.0,
+            mid_price: None,
+            percentage: 0.0,
+            open_interest: 0.0,
+            funding_rate: 0.0,
+            funding_time: 0.0,
+            volume: 0.0,
+            quote_volume: 0.0,
+        }
+    }
+
+    /// An inverse market `M` of 1 USD a contract, and a coin market `COIN`.
+    fn inverse_store() -> AlgoStore {
+        let mut store = AlgoStore {
+            loaded: Some(safe_cex_engine::model::Loaded {
+                markets: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        store
+            .markets
+            .insert("M".into(), market(Value::Null, 1.0, true));
+        let mut coin = market(Value::Null, 0.001, false);
+        coin.symbol = "COIN".into();
+        store.markets.insert("COIN".into(), coin);
+        store
+    }
+
+    fn chase(id: &str, symbol: &str, size: f64) -> Value {
+        json!({"id":id,"symbol":symbol,"side":"buy","size":size,"filled":0,
+            "currentOrderIds":[format!("{id}-order")]})
+    }
+
+    fn order(id: &str, symbol: &str, status: &str, price: f64) -> safe_cex_engine::model::Order {
+        serde_json::from_value(
+            json!({"id":id,"status":status,"symbol":symbol,"type":"limit",
+            "side":"buy","price":price,"amount":1000.0,"filled":0.0,"remaining":1000.0,
+            "reduceOnly":false,"lastUpdate":0.0}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_job_that_is_not_shown_cannot_blank_the_shown_rows() {
+        let store = inverse_store();
+        let mut activities = Activities::default();
+        let coins = [chase("a", "COIN", 0.04), chase("b", "COIN", 0.05)];
+        let unpriced = chase("c", "M", 1000.0);
+        activities.update(json!([unpriced, coins[0], coins[1]]), json!([]), &[]);
+        let answer = rows(&activities, &store).unwrap();
+        assert_eq!((answer.total, answer.algos.len()), (3, 2));
+        assert_eq!(answer.algos[0]["target"], 0.04);
+        assert_eq!(answer.algos[1]["target"], 0.05);
+        assert_eq!(answer.algos[1]["sizeDecimals"], 3);
+        // The same job blanks the answer once it is one of the shown rows.
+        activities.update(json!([coins[0], unpriced]), json!([]), &[]);
+        assert!(rows(&activities, &store).is_none());
+    }
+
+    #[test]
+    fn each_price_fallback_gives_the_coin_size() {
+        let mut ticker = Ticker {
+            mark: 10_000.0,
+            last: 20_000.0,
+            index: 50_000.0,
+            bid: 99_000.0,
+            ask: 101_000.0,
+            ..quote("M")
+        };
+        let mut store = inverse_store();
+        let inverse = store.markets["M"].clone();
+        let resting = Some(200_000.0);
+        let mut size = |ticker: &Ticker, average, resting| {
+            store.tickers.insert("M".into(), ticker.clone());
+            coin_size(&store, &inverse, average, resting).map(|size| size.coins(1000.0))
+        };
+        let average = Some(40_000.0);
+        assert_eq!(size(&ticker, average, resting), Some(0.1), "mark");
+        ticker.mark = f64::NAN;
+        assert_eq!(size(&ticker, average, resting), Some(0.05), "last");
+        ticker.last = 0.0;
+        assert_eq!(size(&ticker, average, resting), Some(0.025), "average");
+        assert_eq!(size(&ticker, None, resting), Some(0.02), "index");
+        ticker.index = 0.0;
+        assert_eq!(
+            size(&ticker, None, resting),
+            Some(0.01),
+            "between bid and ask"
+        );
+        ticker.ask = 0.0;
+        ticker.bid = 80_000.0;
+        assert_eq!(size(&ticker, None, resting), Some(0.0125), "bid alone");
+        ticker.ask = 80_000.0;
+        ticker.bid = 0.0;
+        assert_eq!(size(&ticker, None, resting), Some(0.0125), "ask alone");
+        ticker.ask = 0.0;
+        assert_eq!(size(&ticker, None, resting), Some(0.005), "its own order");
+        assert_eq!(size(&ticker, None, None), None);
+    }
+
+    #[test]
+    fn a_job_without_a_ticker_is_priced_by_its_own_live_order_only() {
+        let mut store = inverse_store();
+        let mut activities = Activities::default();
+        activities.update(json!([chase("a", "M", 1000.0)]), json!([]), &[]);
+        for unusable in [
+            order("someone-elses", "M", "open", 50_000.0),
+            order("a-order", "COIN", "open", 50_000.0),
+            order("a-order", "M", "canceled", 50_000.0),
+            order("a-order", "M", "open", 0.0),
+        ] {
+            store.orders = vec![unusable];
+            assert!(rows(&activities, &store).is_none());
+        }
+        store.orders = vec![order("a-order", "M", "open", 50_000.0)];
+        let answer = rows(&activities, &store).unwrap();
+        assert_eq!(answer.algos[0]["target"], 0.02);
+        assert_eq!(answer.algos[0]["sizeDecimals"], 5);
+        // Still so once the order has been measured.
+        activities.update(json!([chase("a", "M", 1000.0)]), json!([]), &store.orders);
+        assert_eq!(rows(&activities, &store).unwrap().algos[0]["target"], 0.02);
     }
 }
