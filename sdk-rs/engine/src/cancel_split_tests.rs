@@ -59,7 +59,7 @@ impl Rig {
                 max,
                 one_symbol,
             },
-            |order| order.id.split_once('-').map(|(stem, _)| stem.to_owned()),
+            |id, _| id.split_once('-').map(|(stem, _)| stem.to_owned()),
         );
         let part = named(&first.expect("a split cancel"));
         Self {

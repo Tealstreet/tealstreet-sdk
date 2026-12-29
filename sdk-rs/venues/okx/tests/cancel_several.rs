@@ -11,6 +11,7 @@ use support::*;
 
 const OWNER: u32 = 13;
 const LINK: &str = "4415b2ef965e42BCcDeFgHiJkLmLK02";
+const OTHER_LINK: &str = "4415b2ef965e42BCcDeFgHiJkLnLK02";
 /// Two plain orders and one trigger order: two requests.
 const IDS: [&str; 3] = ["101", "102", "201"];
 const ACCEPTED: (&str, &str) = ("0", "");
@@ -71,18 +72,25 @@ fn run_with(
     answer: impl Fn(&str) -> (&'static str, &'static str),
     whole: impl Fn(usize) -> Option<&'static str>,
 ) -> Run {
-    e.handle(
-        5.,
-        Event::Command(Command::CancelOrders {
-            command: OWNER,
-            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
-        }),
-    );
+    let cancel = Command::CancelOrders {
+        command: OWNER,
+        ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+    };
+    drive(e, cancel, answer, whole)
+}
+
+fn drive(
+    e: &mut Engine<Okx>,
+    cancel: Command,
+    answer: impl Fn(&str) -> (&'static str, &'static str),
+    whole: impl Fn(usize) -> Option<&'static str>,
+) -> Run {
+    e.handle(8., Event::Command(cancel));
     let mut run = Run {
         sent: Vec::new(),
         end: None,
     };
-    let mut out = prepared(e, 5.);
+    let mut out = prepared(e, 8.);
     for step in 0..40 {
         let mut next = Vec::new();
         for action in out {
@@ -108,15 +116,15 @@ fn run_with(
                 Action::Http(r) if r.method == Method::Get => {
                     if let Some(id) = r.url.split("ordId=").nth(1) {
                         let id = id.split('&').next().unwrap();
-                        let client = if id == "1" {
-                            format!("{LINK}B")
-                        } else {
-                            String::new()
+                        let client = match id {
+                            "1" => format!("{LINK}B"),
+                            "2" => format!("{OTHER_LINK}B"),
+                            _ => String::new(),
                         };
                         let state = envelope(&format!(
                             r#"{{"instId":"BTC-USDT-SWAP","ordId":"{id}","clOrdId":"{client}","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}}"#
                         ));
-                        reply(e, &action, &state, 6. + f64::from(step));
+                        reply(e, &action, &state, 9. + f64::from(step));
                     }
                 }
                 Action::Http(r) => {
@@ -148,12 +156,12 @@ fn run_with(
                         || serde_json::json!({"code":code,"msg":"","data":rows}).to_string(),
                         str::to_owned,
                     );
-                    reply(e, &action, &body, 6. + f64::from(step));
+                    reply(e, &action, &body, 9. + f64::from(step));
                 }
                 _ => {}
             }
         }
-        next.extend(prepared(e, 6. + f64::from(step)));
+        next.extend(prepared(e, 9. + f64::from(step)));
         out = next;
     }
     run
@@ -324,6 +332,116 @@ fn a_linked_entry_and_its_named_legs_keep_their_own_results() {
             );
         }
     }
+}
+
+/// OKX takes 20 plain orders at once, so entry 2 goes in the second request. A refusal in the
+/// first one once made the second forget which stop is whose.
+#[test]
+fn a_refused_entry_in_any_batch_keeps_its_own_stop() {
+    let plain: Vec<String> = (100..121).map(|id| id.to_string()).collect();
+    let mut book = vec![row("1", OrderType::Limit, &format!("{LINK}B"))];
+    book.extend(plain.iter().map(|id| row(id, OrderType::Limit, "plain")));
+    book.push(row("2", OrderType::Limit, &format!("{OTHER_LINK}B")));
+    for (id, kind, link, mark) in [
+        ("11_sl", OrderType::StopLoss, LINK, 's'),
+        ("12_tp", OrderType::TakeProfit, LINK, 't'),
+        ("21_sl", OrderType::StopLoss, OTHER_LINK, 's'),
+        ("22_tp", OrderType::TakeProfit, OTHER_LINK, 't'),
+    ] {
+        book.push(row(id, kind, &format!("{link}{mark}")));
+    }
+    let ids: Vec<&str> = book.iter().map(|order| order.id.as_str()).collect();
+    for (refused, legs) in [
+        (vec!["1"], vec!["21", "22"]),
+        (vec!["2"], vec!["11", "12"]),
+        (vec!["100", "2"], vec!["11", "12"]),
+        (vec!["1", "2"], vec![]),
+    ] {
+        let mut e = trading_engine();
+        e.store_mut().set_orders(book.clone());
+        let run = run(&mut e, &ids, |id| {
+            if refused.contains(&id) {
+                REFUSED
+            } else {
+                ACCEPTED
+            }
+        });
+        assert_eq!([run.sent[0].len(), run.sent[1].len()], [20, 3]);
+        assert_eq!(run.sent[2..].concat(), legs, "{refused:?} refused");
+        let expected: Vec<&str> = (ids.iter())
+            .map(|id| {
+                let kept = refused.iter().any(|entry| {
+                    entry == id || entry.len() == 1 && id.starts_with(entry) && id.contains('_')
+                });
+                if kept { "notSent" } else { "applied" }
+            })
+            .collect();
+        assert_eq!(statuses(failure(&run)), expected, "{refused:?} refused");
+    }
+}
+
+/// Entry 1 and its stop 2 as OKX accepted them; the entry's row has not arrived.
+fn just_placed() -> (Engine<Okx>, String) {
+    let mut e = trading_engine();
+    let order = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":38000,"stopLoss":36000}"#;
+    e.handle(
+        5.,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![serde_json::from_str(order).unwrap()],
+        }),
+    );
+    let mut stop = String::new();
+    for (at, answer) in [
+        (5., r#"{"ordId":"1","sCode":"0","sMsg":""}"#),
+        (6., r#"{"algoId":"2","sCode":"0","sMsg":""}"#),
+    ] {
+        let out = prepared(&mut e, at);
+        let sent = out.iter().find(|a| matches!(a, Action::Http(_))).unwrap();
+        let Action::Http(request) = sent else {
+            unreachable!()
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        stop = body["algoClOrdId"].as_str().unwrap_or_default().to_owned();
+        reply(&mut e, sent, &envelope(answer), at + 0.5);
+    }
+    prepared(&mut e, 7.);
+    assert!(e.store().orders().is_empty());
+    (e, stop)
+}
+
+/// The stop's row can arrive first. Its entry is still cancelled before it, and a refused
+/// entry keeps it.
+#[test]
+fn a_just_placed_entry_is_cancelled_before_its_own_stop() {
+    for ids in [["2_sl", "1"], ["1", "2_sl"]] {
+        for (answer, sent) in [(ACCEPTED, vec!["1", "2"]), (REFUSED, vec!["1"])] {
+            let (mut e, client) = just_placed();
+            let stop = row("2_sl", OrderType::StopLoss, &client);
+            e.store_mut().set_orders(vec![stop]);
+            let run = run(&mut e, &ids, |id| if id == "1" { answer } else { ACCEPTED });
+            assert_eq!(run.sent.concat(), sent, "{ids:?}");
+            if answer == REFUSED {
+                let error = failure(&run);
+                assert_eq!(statuses(error), ["notSent", "notSent"]);
+                assert!(error.message.contains("may still be open"));
+                assert!(!error.message.contains("isn’t in your open orders list"));
+            }
+        }
+    }
+}
+
+#[test]
+fn cancel_all_keeps_the_stop_of_a_just_placed_entry_it_could_not_cancel() {
+    let (mut e, _) = just_placed();
+    let cancel = Command::CancelSymbolOrders {
+        command: OWNER,
+        symbol: "BTCUSDT".into(),
+    };
+    let run = drive(&mut e, cancel, |_| REFUSED, |_| None);
+    assert_eq!(run.sent, [["1"]]);
+    assert!(failure(&run).message.contains("was kept"));
 }
 
 /// One leg of the pair 301 and both of 302: OKX cancels a whole pair before it deletes one leg.

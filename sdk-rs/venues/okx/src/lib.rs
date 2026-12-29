@@ -1009,6 +1009,9 @@ impl Venue for Okx {
     fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
         self.bracket_stem(order)
     }
+    fn acknowledged_cancel_family(&self, id: &str) -> Option<String> {
+        self.acknowledged_stem(id)
+    }
 
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_telemetry::project)
