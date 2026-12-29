@@ -106,8 +106,8 @@ cancellation (`canceled-margin-not-allowed`, `-post-only`, `-reduce-only`,
 `-position-not-allowed`, `-too-much-slippage`, `-not-enough-liquidity`,
 `-self-trade`, `-invalid-balance`), an unfilled market/IOC order that ended
 (`canceled`, `canceled-expired`, ...), or a failed transaction (`status` 0 with a reason
-in `event_info`) refuses it `Rejected` with the venue reason and code, and withdraws the
-optimistic row. A `status` 0 that gives no code or text proves nothing. Only exact
+in `event_info`, or for a group in its `oe`) refuses it `Rejected` with the venue reason and code, and
+withdraws the optimistic row. A `status` 0 that gives no code or text proves nothing. Only exact
 statuses resolve: `in-progress`, an unlisted spelling and a non-trigger `pending`
 keep polling. A mix of refused and live lots, or no proof by the bound, is
 Unknown; nothing is resent.

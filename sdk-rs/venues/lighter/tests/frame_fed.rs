@@ -779,12 +779,23 @@ fn tx_failed(info: serde_json::Value) -> String {
     serde_json::json!({"code":200,"status":0,"event_info":info}).to_string()
 }
 
+/// The event of a group that ran, as recorded live (2026-12-29), with `ae` under `oe`. A failed
+/// group's own event was never recorded: this is its likely shape, not a proven one.
+fn group_event(ae: serde_json::Value) -> serde_json::Value {
+    let nothing = serde_json::json!({"i": 0, "a": 0});
+    serde_json::json!({"ms": 1, "m": 1, "gt": 3, "i": [],
+        "oe": {"ms": 1, "m": 1, "t": null, "mo": nothing, "to": nothing, "ae": ae}, "ae": ""})
+    .to_string()
+    .into()
+}
+
 /// Lighter accepts the transaction, lists no row, then reports the refusal on the transaction
 /// itself with the code and text of an immediate one (measured live, TEAL-1278).
 #[test]
 fn a_group_refused_late_gives_lighters_own_reason_and_is_never_resent() {
     let info = serde_json::json!({"code":21739,"message":NO_MARGIN});
     for info in [
+        group_event(info.to_string().into()),
         info.clone(),
         info.to_string().into(),
         serde_json::json!({"ae":info}).to_string().into(),
@@ -850,32 +861,50 @@ fn a_group_refused_for_a_reduce_only_leg_keeps_lighters_words() {
 /// The entry rests and only its stop is missing: the failed transaction says why.
 #[test]
 fn a_missing_stop_beside_a_resting_entry_is_explained_by_the_transaction() {
+    let info = serde_json::json!({"code":21739,"message":NO_MARGIN}).to_string();
+    for info in [info.clone().into(), group_event(info.into())] {
+        let (mut e, mut timers) = fed();
+        let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+        let ids = legs(&sent);
+        let rows = [(ids[0].clone(), "open"), (ids[2].clone(), "pending")];
+        let (out, _) = settle(&mut e, &mut timers, &sent, &rows, &tx_failed(info));
+        let error = failed(&out);
+        assert!(
+            error.message.starts_with(&format!(
+                "Lighter placed the entry and take profit but not the stop loss: {NO_MARGIN}"
+            )),
+            "{error:?}"
+        );
+        assert_eq!(error.venue_code.as_deref(), Some("21739"));
+        assert_eq!(error.outcome, None, "known, partly placed: {error:?}");
+        assert_eq!(
+            journal(&error),
+            roles(&[
+                ("entry", "placed"),
+                ("stopLoss", "notSent"),
+                ("takeProfit", "placed")
+            ])
+        );
+        assert!(e.store().order(&ids[0]).is_some());
+        assert!(http(&out).is_empty(), "sent once: {out:?}");
+    }
+}
+
+/// Lighter gave a code and no words: the trader reads the code, and no words are put in its mouth.
+#[test]
+fn a_group_refused_with_only_a_code_shows_the_code_and_invents_no_words() {
     let (mut e, mut timers) = fed();
     let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
-    let ids = legs(&sent);
-    let rows = [(ids[0].clone(), "open"), (ids[2].clone(), "pending")];
-    let info = serde_json::json!({"code":21739,"message":NO_MARGIN});
-    let tx = tx_failed(info.to_string().into());
-    let (out, _) = settle(&mut e, &mut timers, &sent, &rows, &tx);
+    let tx = tx_failed(group_event(r#"{"code":21739}"#.into()));
+    let (out, _) = settle(&mut e, &mut timers, &sent, &[], &tx);
     let error = failed(&out);
-    assert!(
-        error.message.starts_with(&format!(
-            "Lighter placed the entry and take profit but not the stop loss: {NO_MARGIN}"
-        )),
-        "{error:?}"
-    );
-    assert_eq!(error.venue_code.as_deref(), Some("21739"));
-    assert_eq!(error.outcome, None, "known, partly placed: {error:?}");
     assert_eq!(
-        journal(&error),
-        roles(&[
-            ("entry", "placed"),
-            ("stopLoss", "notSent"),
-            ("takeProfit", "placed")
-        ])
+        error.message,
+        "Lighter did not place the order: Lighter code 21739"
     );
-    assert!(e.store().order(&ids[0]).is_some());
-    assert!(http(&out).is_empty(), "sent once: {out:?}");
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("21739"));
+    assert_eq!(error.venue_message.as_deref(), None);
 }
 
 /// Only a failed transaction that gives its reason refuses: any other answer, with no rows or
@@ -887,8 +916,11 @@ fn a_transaction_without_a_refusal_reason_leaves_missing_legs_unknown() {
         r#"{"code":200,"status":3}"#.to_owned(),
         r#"{"code":21500,"message":"transaction not found"}"#.to_owned(),
     ];
-    for info in ["", "{}", r#"{"a":1,"ae":""}"#, r#"{"code":200}"#] {
+    for info in ["", "{}", r#"{"a":1,"ae":""}"#, r#"{"code":200}"#, "false"] {
         answers.push(tx_failed(info.into()));
+    }
+    for info in [true.into(), false.into(), 1.into(), group_event("".into())] {
+        answers.push(tx_failed(info));
     }
     for tx in &answers {
         for entry_rests in [false, true] {

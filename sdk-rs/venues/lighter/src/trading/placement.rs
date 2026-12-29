@@ -6,6 +6,7 @@ use super::*;
 use safe_cex_engine::ErrorCause;
 use safe_cex_engine::request_context::{PendingPlacement, Scope};
 use safe_cex_engine::write_plan::{Element, ElementResult, LegRole, WritePlan};
+use std::borrow::Cow;
 
 /// Ten seconds bounds the proof; past it the outcome is reported Unknown.
 pub(super) const PROOF_BOUND_MS: u32 = 10_000;
@@ -87,7 +88,8 @@ enum Verdict {
     Live,
     Refused(Refusal),
 }
-/// Lighter's reason: an order status, or a transaction's words and its code when it gives one.
+/// Lighter's reason: an order status, or a transaction's words (empty when it gave only a code) and
+/// its code when it gives one.
 #[derive(Clone)]
 struct Refusal {
     native: String,
@@ -99,6 +101,17 @@ impl Refusal {
             native: native.into(),
             code: None,
         }
+    }
+    /// Lighter's words, or its code when it gave no words.
+    fn words(&self) -> Cow<'_, str> {
+        match (self.code, self.native.as_str()) {
+            (Some(code), "") => format!("Lighter code {code}").into(),
+            (_, native) => native.into(),
+        }
+    }
+    /// The same for the user: a known status in plain words.
+    fn shown(&self) -> Cow<'_, str> {
+        reason_text(&self.native).map_or_else(|| self.words(), Cow::from)
     }
 }
 pub enum ProofRead {
@@ -425,8 +438,12 @@ pub(crate) fn leg_decision(
         Verdict::Refused(refusal) => Err(refused(&refusal, true)),
     })
 }
-/// With Lighter's code, when it gave one, as an immediate refusal carries it.
-fn coded(error: VenueError, refusal: &Refusal) -> VenueError {
+/// With Lighter's own words and code, each only when it gave them.
+fn coded(mut error: VenueError, refusal: &Refusal) -> VenueError {
+    error.venue_message = None;
+    if !refusal.native.is_empty() {
+        error = error.venue_message(refusal.native.as_str());
+    }
     match refusal.code {
         Some(code) => error.venue_code(code.to_string()),
         None => error,
@@ -439,17 +456,13 @@ fn refused(refusal: &Refusal, group: bool) -> VenueError {
     if native == REDUCE_ONLY_STATUS || (!group && refusal.code == Some(NOTHING_TO_REDUCE)) {
         return coded(VenueError::reduce_only_refused(native), refusal);
     }
-    let message = format!(
-        "Lighter did not place the order: {}",
-        reason_text(native).unwrap_or(native)
-    );
+    let message = format!("Lighter did not place the order: {}", refusal.shown());
     if native == POST_ONLY_STATUS {
         return VenueError::post_only_refused(message, native);
     }
     let error = VenueError::new(message)
         .kind(ErrorKind::Rejected)
-        .outcome(Outcome::Rejected)
-        .venue_message(native.to_owned());
+        .outcome(Outcome::Rejected);
     coded(error, refusal)
 }
 /// `event_info` has no schema: a reason is plain text, or JSON (in text or not) holding one.
@@ -475,6 +488,9 @@ struct EventInfo {
     message: Option<EventText>,
     #[serde(default)]
     reason: Option<EventText>,
+    /// A group's event nests its first order's own event here.
+    #[serde(default)]
+    oe: Option<EventText>,
 }
 impl EventText {
     fn refusal(&self) -> Option<Refusal> {
@@ -484,7 +500,9 @@ impl EventText {
                 if text.starts_with(['{', '[']) {
                     return serde_json::from_str::<EventInfo>(text).ok()?.refusal();
                 }
-                (!matches!(text, "" | "null" | "0")).then(|| Refusal::status(&bounded(text)))
+                // A bare JSON value (`false`, `0`, `null`) is no words.
+                let bare = serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok();
+                (!text.is_empty() && !bare).then(|| Refusal::status(&bounded(text)))
             }
             Self::Info(info) => info.refusal(),
             Self::Other(_) => None,
@@ -504,6 +522,7 @@ impl EventInfo {
             &self.err,
             &self.message,
             &self.reason,
+            &self.oe,
         ]
         .into_iter()
         .flatten()
@@ -514,7 +533,7 @@ impl EventInfo {
                 ..said
             }),
             None => code.map(|code| Refusal {
-                native: format!("Lighter code {code}"),
+                native: String::new(),
                 code: Some(code),
             }),
         }
@@ -1087,19 +1106,18 @@ impl Lighter {
             names.join(" and ")
         };
         let refusal = &refused[0].1;
-        let native = refusal.native.as_str();
+        let reason = refusal.shown();
         let error = VenueError::new(format!(
             "Lighter placed the {} but not the {}: {}",
             names(&mut live.iter()),
             names(&mut refused.iter().map(|(id, _)| id)),
-            if native == CHILD_STATUS {
+            if refusal.native == CHILD_STATUS {
                 "cancelled by Lighter"
             } else {
-                reason_text(native).unwrap_or(native)
+                &reason
             }
         ))
         .kind(ErrorKind::Rejected)
-        .venue_message(native.to_owned())
         .partial_ids(live);
         let error = coded(error, refusal);
         let whole = job
@@ -1196,16 +1214,14 @@ impl Lighter {
         let executed_at = proof.executed_at;
         let outcome = if let (true, Some((_, refusal))) = (modify, refused.first()) {
             let ended = refusal.code == Some(ORDER_ENDED);
-            let native = &refusal.native;
             let reason = if ended {
-                "the order is no longer open"
+                "the order is no longer open".into()
             } else {
-                native.as_str()
+                refusal.words()
             };
             let mut error = VenueError::new(format!("Lighter order not changed: {reason}"))
                 .kind(ErrorKind::Rejected)
-                .outcome(Outcome::Rejected)
-                .venue_message(native.clone());
+                .outcome(Outcome::Rejected);
             if ended {
                 error = error.cause_code(ErrorCause::OrderGone);
             }
@@ -1246,7 +1262,7 @@ impl Lighter {
         } else {
             let listed: Vec<String> = refused
                 .iter()
-                .map(|(id, refusal)| format!("{id} ({})", refusal.native))
+                .map(|(id, refusal)| format!("{id} ({})", refusal.words()))
                 .collect();
             Err(uncertain(format!(
                 "Lighter refused some orders of this placement: {}",
