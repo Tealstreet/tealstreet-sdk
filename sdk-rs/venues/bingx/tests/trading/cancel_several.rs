@@ -338,14 +338,125 @@ fn a_fill_that_arrives_before_the_answer_keeps_the_stop() {
     }
 }
 
-/// No answer to that read proves nothing: the stop's cancel is never sent.
+/// How the read of a gone entry can fail without saying anything of it.
+#[derive(Clone, Copy, Debug)]
+enum Lost {
+    Status(u16),
+    Unreadable,
+    Dropped,
+    TimedOut,
+}
+const LOST: [Lost; 4] = [
+    Lost::Status(503),
+    Lost::Unreadable,
+    Lost::Dropped,
+    Lost::TimedOut,
+];
+
+/// Answers the cancel of 21 as gone and loses the read of it; what was cancelled, in order.
+fn settle_lost(h: &mut Harness, lost: Lost) -> Vec<String> {
+    let mut sent = Vec::new();
+    while !h.requests.is_empty() {
+        let request = &h.requests[0];
+        if request.method == Method::Get {
+            match (request.url.contains("orderId=21"), lost) {
+                (false, _) => h.reply(r#"{"code":0,"data":{"orders":[]}}"#),
+                (true, Lost::Status(status)) => h.reply_status(status, ""),
+                (true, Lost::Unreadable) => h.reply("<html>"),
+                (true, Lost::Dropped) => h.failed(),
+                (true, Lost::TimedOut) => h.timed_out(),
+            }
+            continue;
+        }
+        let id = named(&request.url);
+        match &*id {
+            "21" => h.reply(GONE[0]),
+            id => h.reply(&accepted(id)),
+        }
+        sent.push(id);
+    }
+    sent
+}
+
+/// No answer to that read proves nothing: that entry's stop is kept, and only that one. Every
+/// cancel behind the read still goes out.
 #[test]
-fn an_entry_already_gone_keeps_its_stop_when_its_read_gets_no_answer() {
-    let mut h = linked_as("es", 0.0);
-    cancel(&mut h, &["21", "22"]);
-    h.reply(GONE[0]);
-    assert_eq!(h.requests[0].method, Method::Get);
-    h.failed();
-    assert!(h.requests.is_empty(), "{:?}", h.requests[0].url);
-    assert_eq!(statuses(failure(&h)), ["unknown", "notSent"]);
+fn an_entry_already_gone_keeps_only_its_own_stop_when_its_read_fails() {
+    for lost in LOST {
+        let mut h = linked_as("es", 0.0);
+        cancel(&mut h, &["21", "22"]);
+        assert_eq!(settle_lost(&mut h, lost), ["21"], "{lost:?}");
+        assert_eq!(statuses(failure(&h)), ["unknown", "notSent"], "{lost:?}");
+
+        let mut h = linked_as("es", 0.0);
+        cancel(&mut h, &["21", "22", "23"]);
+        assert_eq!(settle_lost(&mut h, lost), ["21", "23"], "{lost:?}");
+        let rows = statuses(failure(&h));
+        assert_eq!(rows, ["unknown", "notSent", "applied"], "{lost:?}");
+
+        let mut h = linked_as("es", 0.0);
+        let mut rows = h.engine.store().orders().to_vec();
+        for (id, from, mark) in [("31", "21", "es"), ("32", "22", "s"), ("42", "22", "")] {
+            let row = rows.iter().find(|row| row.id == from).unwrap().clone();
+            let client = match mark {
+                "" => "standalone".into(),
+                mark => format!("{}{mark}", STEM.replace("0123", "3210")),
+            };
+            rows.push(Order {
+                id: id.into(),
+                client_order_id: Some(client),
+                ..row
+            });
+        }
+        h.engine.store_mut().set_orders(rows);
+        cancel(&mut h, &["21", "31", "22", "32", "42", "23"]);
+        let mut sent = settle_lost(&mut h, lost);
+        sent.sort();
+        assert_eq!(sent, ["21", "23", "31", "32", "42"], "{lost:?}");
+        let error = failure(&h);
+        let expected = [
+            "unknown", "applied", "notSent", "applied", "applied", "applied",
+        ];
+        assert_eq!(statuses(error), expected, "{lost:?} {}", error.message);
+        assert!(error.message.contains("it was kept"), "{}", error.message);
+        assert!(!error.message.contains("HTTP 0"), "{}", error.message);
+    }
+}
+
+/// A stop no saved link names may be the entry's when it closes that symbol from the other
+/// side. One with a client ID of its own, another symbol or the same side is not.
+#[test]
+fn a_stop_missing_from_the_saved_links_waits_for_the_gone_entry() {
+    let stop = |client: Option<&str>, symbol: &str, side| Order {
+        id: "22".into(),
+        kind: OrderType::StopLoss,
+        reduce_only: true,
+        client_order_id: client.map(str::to_owned),
+        symbol: symbol.into(),
+        side,
+        ..order()
+    };
+    let own = order().symbol;
+    let cases = [
+        (stop(None, &own, OrderSide::Sell), true),
+        (stop(Some(""), &own, OrderSide::Sell), true),
+        (stop(Some("plain-22"), &own, OrderSide::Sell), false),
+        (stop(None, &own, OrderSide::Buy), false),
+    ];
+    for (stop, waits) in cases {
+        for (status, filled, released) in [("FILLED", "1", false), ("CANCELLED", "0", true)] {
+            for ids in [["21", "22"], ["22", "21"]] {
+                let mut h = linked_as("es", 0.0);
+                let mut rows = h.engine.store().orders().to_vec();
+                rows.retain(|row| row.id != "22");
+                rows.push(stop.clone());
+                h.engine.store_mut().set_orders(rows);
+                cancel(&mut h, &ids);
+                let sent = settle_reading(&mut h, GONE[0], (200, &ended(status, filled)));
+                let case = format!("{ids:?} {:?} {status} {sent:?}", stop.client_order_id);
+                let cancelled = sent.contains(&"22".to_owned());
+                assert_eq!(cancelled, released || !waits, "{case}");
+            }
+        }
+    }
 }

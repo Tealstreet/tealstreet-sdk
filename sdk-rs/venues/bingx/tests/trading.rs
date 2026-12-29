@@ -368,6 +368,7 @@ struct Harness {
     done: Vec<Result<String, String>>,
     failures: Vec<safe_cex_engine::VenueError>,
     receipted: std::collections::HashSet<String>,
+    timers: Vec<(safe_cex_engine::TimerId, f64)>,
     sent: Vec<(safe_cex_engine::Method, String, Option<String>)>,
     now: f64,
 }
@@ -431,6 +432,7 @@ impl Harness {
             done: Vec::new(),
             failures: Vec::new(),
             receipted: Default::default(),
+            timers: Vec::new(),
             sent: Vec::new(),
             now: 1_000.,
         };
@@ -483,6 +485,8 @@ impl Harness {
                     self.failures.push(error.clone());
                     self.done.push(Err(error.legacy_text()))
                 }
+                Action::SetTimer { timer, at_ms } => self.timers.push((timer, at_ms)),
+                Action::ClearTimer { timer } => self.timers.retain(|(id, _)| *id != timer),
                 _ => {}
             }
         }
@@ -533,6 +537,19 @@ impl Harness {
             },
         );
         self.collect();
+    }
+    /// Leaves the first request unanswered until the engine's own bound ends it.
+    fn timed_out(&mut self) {
+        self.requests.remove(0);
+        while self.requests.is_empty() && self.done.is_empty() {
+            let due = |(at, _): &(usize, _)| self.timers[*at].1;
+            let next = (self.timers.iter().enumerate()).min_by(|a, b| due(a).total_cmp(&due(b)));
+            let at = next.expect("a bound").0;
+            let (timer, at_ms) = self.timers.remove(at);
+            self.now = self.now.max(at_ms);
+            self.engine.handle(self.now, Event::TimerFired { timer });
+            self.collect();
+        }
     }
     fn place(&mut self, orders: Vec<PlaceOrderOpts>) {
         self.command(Command::PlaceOrders { command: 1, orders });

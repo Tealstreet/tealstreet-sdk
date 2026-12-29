@@ -275,6 +275,11 @@ impl Links {
             .map(|id| id.trim().to_ascii_lowercase())
             .find_map(|id| split_stem(&id).map(|(stem, _)| stem.to_owned()))
     }
+    /// Whether nothing tells which entry this leg was placed with, if any.
+    pub(super) fn unlinked(&self, leg: &Order) -> bool {
+        let known = [leg.client_order_id.as_deref(), self.get(&leg.id)];
+        self.stem(leg).is_none() && !known.into_iter().flatten().any(plain_id)
+    }
     fn unknown(&self, id: &str) -> bool {
         self.placed
             .iter()
@@ -2052,6 +2057,9 @@ fn row(data: Option<&serde_json::value::RawValue>) -> Option<Row> {
     }
 }
 fn reply(status: u16, body: &str) -> Result<Reply<'_>, String> {
+    if status == 0 {
+        return Err("no answer".into());
+    }
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status}"));
     }

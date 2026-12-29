@@ -1392,8 +1392,17 @@ impl Trading {
             let _ = cx.fail_plan(&request.plan, error);
             return;
         }
-        // A lost cascade read writes nothing: the entry cancel already settled.
-        if matches!(request.call, Call::Read { .. }) {
+        // A lost cascade read writes nothing: the entry cancel already settled. Where later calls
+        // may go on, it is an unreadable answer: only that entry keeps its legs (TEAL-1361).
+        if let Call::Read { link } = request.call {
+            if cx.independent_write_plan_active(&request.context) {
+                let lost = Response {
+                    status: 0,
+                    headers: "",
+                    body: "",
+                };
+                return self.cascade_read(cx, credentials, request, link, lost);
+            }
             let error = VenueError::new(format!(
                 "BingX’s follow-up check after the cancel failed: {}",
                 error.message
@@ -2056,6 +2065,10 @@ impl Trading {
                     }
                     run.job.steps.extend(cascade.deferred());
                     reading = cascade.reading(index);
+                    if absent && reading {
+                        // Lets the other cancels go out if that read gets no answer.
+                        let _ = cx.plan_independent_writes(&request.context, 120, 120_000);
+                    }
                 }
                 cascade::Link::Leg(index, kind) => {
                     cascade.after_leg_cancel(index, kind, &result);
@@ -2628,20 +2641,27 @@ impl Trading {
         cascade::attach(cx, &self.links, &mut job, ids, &unidentified);
         job.unidentified = unidentified;
         // A named leg waits for its own entry's answer, so the calls go one after another.
-        let stems: Vec<_> = ids
-            .iter()
-            .filter_map(|id| {
-                let order = cx.store.order(id)?;
-                let leg = matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit);
-                Some((id, leg, self.links.stem(order)?))
-            })
+        let leg = |order: &Order| matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit);
+        let orders: Vec<&Order> = ids.iter().filter_map(|id| cx.store.order(id)).collect();
+        let stems: Vec<_> = (orders.iter())
+            .filter_map(|order| self.links.stem(order))
             .collect();
-        for (entry, _, stem) in stems.iter().filter(|(_, leg, _)| !leg) {
-            let legs = stems.iter().filter(|(_, leg, own)| *leg && own == stem);
-            let legs = legs.map(|(leg, ..)| ((*entry).clone(), (*leg).clone()));
-            job.named_legs.extend(legs);
+        for entry in orders.iter().filter(|order| !leg(order)) {
+            let Some(stem) = self.links.stem(entry) else {
+                continue;
+            };
+            // A stop no saved link names may be the entry's.
+            let unknown = |leg: &Order| {
+                self.links.unlinked(leg) && leg.symbol == entry.symbol && leg.side != entry.side
+            };
+            let legs = orders.iter().filter(|order| {
+                leg(order) && (self.links.stem(order).as_ref() == Some(&stem) || unknown(order))
+            });
+            job.named_legs
+                .extend(legs.map(|leg| (entry.id.clone(), leg.id.clone())));
         }
-        if (1..stems.len()).any(|at| stems[..at].iter().any(|own| own.2 == stems[at].2)) {
+        if !job.named_legs.is_empty() || (1..stems.len()).any(|at| stems[..at].contains(&stems[at]))
+        {
             job.continue_on_error = false;
             job.continue_after_refusal = true;
         }

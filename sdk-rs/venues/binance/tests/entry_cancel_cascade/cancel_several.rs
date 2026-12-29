@@ -448,3 +448,98 @@ fn a_portfolio_margin_entry_already_gone_keeps_its_stop_unless_it_ended_unfilled
         }
     }
 }
+
+/// A read of the gone entry that fails in any way keeps its own stop and no other: the cancels
+/// of another entry, its stop, a separate stop and a plain order all still go out.
+#[test]
+fn a_failed_read_of_a_gone_entry_keeps_only_its_own_stop() {
+    let other = LINK.replace("AbCd", "DcBa");
+    assert_ne!(other, LINK);
+    let row = |id: u64, client: &str| {
+        entry_row(client, "0").replace(r#""orderId":77"#, &format!(r#""orderId":{id}"#))
+    };
+    let stop = |id: u64, client: &str| {
+        algo_row(id, 's', "STOP_MARKET", true, "BOTH").replace(&format!("{LINK}s"), client)
+    };
+    let entries = [
+        row(77, &format!("{LINK}S")),
+        row(87, &format!("{other}S")),
+        row(81, "plain-81"),
+    ]
+    .join(",");
+    let stops = [
+        stop(201, &format!("{LINK}s")),
+        stop(202, &format!("{other}s")),
+        stop(203, "standalone"),
+    ];
+    for lost in ["503", "unreadable", "dropped", "timed out"] {
+        let mut h = ready_with_rows(
+            false,
+            &format!("[{entries}]"),
+            &format!("[{}]", stops.join(",")),
+        );
+        h.now += SETTLED_MS;
+        cancel_all(&mut h, &["77", "201", "87", "202", "203", "81"]);
+        let mut stops_cancelled = Vec::new();
+        let mut reads = 0;
+        for _ in 0..600 {
+            if h.result(9).is_some() {
+                break;
+            }
+            let own = |r: &safe_cex_engine::HttpRequest| {
+                r.method == Method::Delete
+                    || r.url.contains("/order?")
+                    || r.url.contains("algoOrder?")
+            };
+            let Some(at) = h.requests.iter().position(own) else {
+                h.advance(100.0);
+                continue;
+            };
+            let request = h.requests.remove(at);
+            let algo = request.url.contains("algoOrder");
+            if request.method == Method::Delete && algo {
+                let id = param(&request.url, "algoId").unwrap();
+                let body = format!(r#"{{"algoId":{id},"code":"200","msg":"success"}}"#);
+                h.reply(request.id, 200, "", &body);
+                stops_cancelled.push(id);
+            } else if request.method == Method::Delete {
+                let list = param(&request.url, "orderIdList").expect("one batch");
+                let ids: Vec<u64> = serde_json::from_str(&urlencoding_decode(&list)).unwrap();
+                let answers = ids.iter().map(|id| match id {
+                    77 => GONE.to_owned(),
+                    87 => accepted("87").replace("plain-87", &format!("{other}S")),
+                    id => accepted(&id.to_string()),
+                });
+                let answers: Vec<_> = answers.collect();
+                h.reply(request.id, 200, "", &format!("[{}]", answers.join(",")));
+            } else if algo {
+                h.reply(request.id, 200, "", &stops[1]);
+            } else if param(&request.url, "orderId").as_deref() == Some("77") {
+                reads += 1;
+                match lost {
+                    "503" => h.reply(request.id, 503, "", ""),
+                    "unreadable" => h.reply(request.id, 200, "", "<html>"),
+                    "dropped" => h.event(Event::HttpFailed {
+                        request: request.id,
+                        error: "connection lost",
+                    }),
+                    // Nothing comes: the call's own bound ends it.
+                    _ => {}
+                }
+            } else {
+                let read = read_back("CANCELED", "0", "BOTH")
+                    .replace(&format!("{LINK}B"), &format!("{other}S"))
+                    .replace(r#""orderId":77"#, r#""orderId":87"#);
+                h.reply(request.id, 200, "", &read);
+            }
+        }
+        assert_eq!(reads, 1, "{lost}");
+        stops_cancelled.sort();
+        assert_eq!(stops_cancelled, ["202", "203"], "{lost}");
+        let error = failure(&h);
+        let expected = [
+            "unknown", "notSent", "applied", "applied", "applied", "applied",
+        ];
+        assert_eq!(statuses(error), expected, "{lost} {}", error.message);
+    }
+}
