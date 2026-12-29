@@ -747,28 +747,34 @@ fn a_group_refused_whole_gives_the_entrys_reason() {
     }
 }
 
-/// The transaction ran but reports an error. It holds for the whole group, and only once a later
-/// read shows none of its orders; a transaction that traded proves nothing.
+/// The transaction ran but reports an error, which does not say whether the entry exists. The
+/// group is never refused for it: a trader told "refused" would place the entry again.
 #[test]
-fn a_group_whose_transaction_ran_with_an_error_is_refused_whole_only_if_nothing_came_of_it() {
-    for (traded, code) in [(0, 0), (0, 21738), (5, 0)] {
-        let (mut e, mut timers) = fed();
-        let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
-        let ids = legs(&sent);
-        let ae = serde_json::json!({"code": code, "message": "not enough margin"}).to_string();
-        let info = serde_json::json!({"ae": ae, "to": {"i": 0}, "t": {"s": traded}}).to_string();
-        let tx = serde_json::json!({"code": 200, "status": 2, "event_info": info}).to_string();
-        let (out, now) = settle(&mut e, &mut timers, &sent, &[], &tx);
-        let error = failed(&out);
-        assert!(http(&out).is_empty(), "sent once: {out:?}");
-        if traded > 0 {
-            assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
-            continue;
+fn a_group_whose_transaction_ran_with_an_error_is_unconfirmed_never_refused() {
+    let nothing = serde_json::json!({"i": 0, "a": 0});
+    // Recorded live (2026-12-29): a group's event lists its orders in `i` and nests `to` and `t`.
+    let recorded =
+        serde_json::json!({"gt": 3, "i": [], "oe": {"to": nothing, "t": null, "ae": ""}});
+    // A single order's shape, whose two zeros do refuse a single order.
+    let single = serde_json::json!({"to": nothing, "t": {"s": 0}});
+    for (mut info, code) in [(recorded, 21738), (single.clone(), 21738), (single, 21739)] {
+        info["ae"] = serde_json::json!({"code": code, "message": "a rule of the venue"})
+            .to_string()
+            .into();
+        let tx = serde_json::json!({"code": 200, "status": 2, "event_info": info.to_string()});
+        for entry_rests in [false, true] {
+            let (mut e, mut timers) = fed();
+            let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+            let ids = legs(&sent);
+            let rows = [(ids[0].clone(), "open")];
+            let rows = if entry_rests { &rows[..] } else { &[] };
+            let (out, now) = settle(&mut e, &mut timers, &sent, rows, &tx.to_string());
+            let error = failed(&out);
+            assert_eq!(error.outcome, Some(Outcome::Unknown), "{tx}: {error:?}");
+            assert_eq!(now, NOW + 10_000.0, "{tx}");
+            assert!(error.message.contains(&ids[0]), "{tx}: {error:?}");
+            assert!(http(&out).is_empty(), "sent once: {out:?}");
         }
-        assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
-        assert!(now > NOW, "a read after the transaction's answer decides");
-        assert!(now < NOW + 1_000.0, "one transaction read serves every leg");
-        assert!(ids.iter().all(|id| e.store().order(id).is_none()));
     }
 }
 

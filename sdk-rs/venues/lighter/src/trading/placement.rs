@@ -875,30 +875,20 @@ impl Lighter {
                     .is_some_and(|shape| shape.trigger);
                 let status = reply.as_ref().and_then(|r| r.status.as_ref()?.integer());
                 match (status, effect) {
-                    // It took its nonce, so the next write keeps the one after it.
+                    // It took its nonce, so the next write keeps the one after it. A group's error
+                    // does not say which of its orders exist, so there only their rows decide.
                     (
                         Some(status),
                         Some(Effect::Failed {
                             refusal,
                             made_nothing,
                         }),
-                    ) if executed(status) => {
-                        if !proof.group
-                            && changed_nothing(refusal.code, made_nothing, proof.modify, stop)
-                        {
+                    ) if executed(status) && !proof.group => {
+                        if changed_nothing(refusal.code, made_nothing, proof.modify, stop) {
                             proof.verdicts.insert(id, Verdict::Refused(refusal));
                         } else if !proof.modify && made_nothing {
                             let sent = proof.reads;
-                            // A group is one transaction: its error speaks for every leg.
-                            let errored = if proof.group {
-                                proof.unresolved()
-                            } else {
-                                vec![id]
-                            };
-                            for id in errored {
-                                let evidence = (sent, refusal.clone());
-                                proof.errored.entry(id).or_insert(evidence);
-                            }
+                            proof.errored.entry(id).or_insert((sent, refusal));
                         }
                     }
                     (Some(0), _) => {

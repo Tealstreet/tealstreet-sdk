@@ -137,8 +137,10 @@ stream, so it proves a grouped entry with its TP/SL by the same reads, under the
 10 seconds (TEAL-1278). It asks for every leg by the client order index it minted, so
 its data source's release does not matter. All legs live: done, with every ID. All
 refused, or the one transaction failed: `Rejected` with the entry's reason. An `ae` on
-the executed transaction holds for every leg, but here even `21738` needs the later read
-that lists none of them. Some
+the executed transaction, `21738` included, refuses nothing here: it does not say which of the
+group's orders exist, so only their rows decide and a missing one ends Unknown. A group's event also
+has another shape than a single order's (recorded 2026-12-29): it lists its orders in `i` and nests
+`to` and `t` under `oe`. Some
 refused: a known partial result that names the refused leg and its reason, keeps the
 live IDs, and carries each leg's role and result in `elements`. A refused entry refuses
 its stops, whose rows may lag. A stop ended as `canceled-child` was placed only if its
