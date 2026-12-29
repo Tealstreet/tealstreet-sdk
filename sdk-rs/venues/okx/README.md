@@ -195,6 +195,10 @@ nothing. `amend-algos` has no `reduceOnly` field and keeps the stored one. A tra
 and re-places, so both the replacement and the put-back set it, even when the held stop lacks it.
 OKX's docs list `reduceOnly` for TP/SL, chase and trailing algos and not for `trigger`.
 
+A hedge `trigger` must also name the held margin mode. Beside an isolated long (live, 2026-12-29), one sent
+as `cross` was accepted and rested, then ended `order_failed` with `51169` when it fired and left the position
+open; sent as `isolated` it fired and closed it.
+
 ## Entire-position TP/SL (AGT-68, AGT-98)
 
 OKX keeps one entire-position (`closeFraction=1`) TP/SL algo per position and
