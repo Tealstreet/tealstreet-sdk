@@ -2225,6 +2225,14 @@ impl BinanceFutures {
         let job = self.trading.jobs.get_mut(&command).expect("present");
         job.outstanding = step.len();
         let root = job.context.clone().expect("managed job has an authority");
+        // The cascade's bound is not for the orders the trader named.
+        let named = |planned: &Planned| match &planned.call {
+            Call::Cancel { ids, .. } => !ids.iter().any(|id| job.leg_cancels.contains_key(id)),
+            _ => false,
+        };
+        if job.independent && step.iter().all(named) {
+            job.independent = !cx.end_independent_writes(&root);
+        }
         // A placement's conflicting-order cancel is a cancel leg; an
         // amendment's cancel stays part of the amend.
         let amending = job.amendment.is_some();

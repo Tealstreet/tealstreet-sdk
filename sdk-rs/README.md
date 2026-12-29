@@ -794,12 +794,23 @@ a batch with any sendable row goes to the venue.
 
 ## Independent cascade cleanup (TEAL-362)
 
-After a venue proves an entry cancelled without a fill, managed cascade calls can
-opt in through `Venue::independent_write_plans` and use
-`Cx::plan_independent_writes` on the exact delivered context. This retains the
-original command and journal. The first activation fixes a maximum of 120 physical
-attempts and a deadline no later than 120 seconds or the original command bound;
-repeated activation cannot replenish either. New calls inherit the deadline.
+Managed cascade calls can opt in through `Venue::independent_write_plans` and use
+`Cx::plan_independent_writes` on the exact delivered context. A cancel takes it at
+the first of two points: when the venue proves an entry cancelled without a fill, or
+when it answers that an entry is no longer open and the adapter must read whether it
+filled (TEAL-1361). A failed read or an unconfirmed stop cancel then ends only that
+entry's own work. This retains the original command and journal. The first activation
+fixes a maximum of 120 physical attempts and a deadline no later than 120 seconds or
+the original command bound; repeated activation cannot replenish either. New calls
+inherit the deadline.
+
+The bound is for the clean-up, not for the orders the user named. OKX, BingX and
+Binance call `Cx::end_independent_writes` before the next order of the user's own, so
+a cancel of any size reaches all of them and a later entry gets its own bound. The
+engine refuses to end it while a write is unconfirmed, because only independent calls
+may follow one. The bound then stays: a call past it is refused `NotSent` when it is
+issued, while the adapter can still give each order its own result, and every order
+not reached is reported as not cancelled.
 
 A transport failure or unproven HTTP envelope records the original Unknown attempt
 before the failure callback. Only that failed leg is retired. A fresh sibling read

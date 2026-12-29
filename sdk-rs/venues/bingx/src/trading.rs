@@ -1193,8 +1193,7 @@ impl Trading {
                 Ok(slot) => slot,
                 Err(error) => {
                     let error = error.venue_error().outcome(Outcome::NotSent);
-                    run.writes.record_failure(write, &step.call, error.clone());
-                    let error = run.failure(error);
+                    let error = run.refuse(write, step, error);
                     let _ = cx.fail_plan(&plan, error);
                     return;
                 }
@@ -1214,8 +1213,7 @@ impl Trading {
                 Ok(context) => context,
                 Err(error) => {
                     let error = error.venue_error().outcome(Outcome::NotSent);
-                    run.writes.record_failure(write, &step.call, error.clone());
-                    let error = run.failure(error);
+                    let error = run.refuse(write, step, error);
                     let _ = cx.fail_plan(&plan, error);
                     return;
                 }
@@ -2189,6 +2187,15 @@ impl Trading {
                 run.job.next_call(),
             )
             .map(|slot| run.next = Some(slot))
+            .inspect(|()| {
+                // The cascade's bound is not for the orders the trader named.
+                let next = run.job.steps.front().map(|step| &step.call);
+                if let Some(Call::Cancel { link, .. }) = next
+                    && !matches!(link, Some(cascade::Link::Leg(..)))
+                {
+                    cx.end_independent_writes(&request.context);
+                }
+            })
         } else {
             cx.finish_plan_call(&request.plan, &request.slot, &request.context)
         };

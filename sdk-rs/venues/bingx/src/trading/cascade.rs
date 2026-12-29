@@ -2794,6 +2794,22 @@ impl Run {
             .outcome(Outcome::Rejected)
         })
     }
+    /// `step` could not be issued, so nothing of it was sent: it is told like those behind it.
+    pub(super) fn refuse(&mut self, write: usize, step: Step, error: VenueError) -> VenueError {
+        self.writes.record_failure(write, &step.call, error.clone());
+        if let (
+            Call::Cancel {
+                link: Some(link), ..
+            },
+            Some(cascade),
+        ) = (&step.call, self.job.cascade.as_mut())
+        {
+            cascade.not_sent(*link, "its cancel wasn’t sent");
+        }
+        self.job.steps.push_front(step);
+        self.abandon(&error);
+        self.failure(error)
+    }
     /// A cascade's serial Plan ending early: every cancel it never attempted is
     /// reported not cancelled, with the cause, in its row and in the terminal text.
     pub(super) fn abandon(&mut self, cause: &VenueError) {

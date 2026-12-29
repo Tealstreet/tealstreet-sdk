@@ -468,3 +468,35 @@ fn a_stop_missing_from_the_saved_links_waits_for_the_gone_entry() {
         }
     }
 }
+
+/// Adds `count` plain orders and names them behind `ids`.
+fn with_many(h: &mut Harness, ids: &[&str], count: usize) -> Vec<String> {
+    let mut rows = h.engine.store().orders().to_vec();
+    let many = (1_000..1_000 + count).map(|id| id.to_string());
+    rows.extend(many.clone().map(|id| Order {
+        client_order_id: Some(format!("plain-{id}")),
+        id,
+        ..order()
+    }));
+    h.engine.store_mut().set_orders(rows);
+    ids.iter().map(|id| (*id).to_owned()).chain(many).collect()
+}
+
+/// The bound of an entry's clean-up is not for the orders named beside it: a gone entry and the
+/// read of it leave a cancel of any size its other orders.
+#[test]
+fn a_gone_entry_does_not_cut_a_large_cancel_short() {
+    for lost in [None, Some(Lost::Dropped), Some(Lost::TimedOut)] {
+        let mut h = linked_as("es", 0.0);
+        let ids = with_many(&mut h, &["21", "22"], 150);
+        cancel(&mut h, &ids.iter().map(String::as_str).collect::<Vec<_>>());
+        let sent = match lost {
+            Some(lost) => settle_lost(&mut h, lost),
+            None => settle_reading(&mut h, GONE[0], (200, &ended("FILLED", "1"))),
+        };
+        assert_eq!(sent.len(), 151, "{lost:?}");
+        let rows = statuses(failure(&h));
+        assert_eq!(rows[1], "notSent", "{lost:?}");
+        assert!(rows[2..].iter().all(|row| row == "applied"), "{rows:?}");
+    }
+}

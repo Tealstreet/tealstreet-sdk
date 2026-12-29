@@ -849,6 +849,12 @@ fn read_gone_entries(
         }
     }
 }
+/// The cascade's bound is not for the orders the trader named: it ends before the next of them.
+fn end_cleanup(cx: &mut Cx<'_, Pending>, job: &Job, context: &Context) {
+    if (job.steps.front()).is_some_and(|step| step.cascade.is_none()) {
+        cx.end_independent_writes(context);
+    }
+}
 fn own_rows(
     requested: &[Requested],
     rows: Vec<ElementOutcome>,
@@ -3465,7 +3471,10 @@ impl Okx {
         }
         let call = next_call(job);
         match cx.continue_serial_plan(&plan, &request.slot, &request.context, call) {
-            Ok(slot) => self.issue(cx, request.command, slot),
+            Ok(slot) => {
+                end_cleanup(cx, job, &request.context);
+                self.issue(cx, request.command, slot)
+            }
             Err(reason) => {
                 let error = VenueError::new(reason.venue_error().message);
                 self.end(cx, request.command, Some(&request), error, false);
@@ -4435,7 +4444,10 @@ impl Okx {
         } else {
             let call = next_call(job);
             match cx.continue_serial_plan(&plan, &request.slot, &request.context, call) {
-                Ok(slot) => self.issue(cx, request.command, slot),
+                Ok(slot) => {
+                    end_cleanup(cx, job, &request.context);
+                    self.issue(cx, request.command, slot)
+                }
                 Err(reason) => {
                     let error = VenueError::new(reason.venue_error().message);
                     self.end(cx, request.command, Some(&request), error, false);

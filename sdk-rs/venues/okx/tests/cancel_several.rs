@@ -802,3 +802,91 @@ fn an_unclear_cancel_is_never_sent_again() {
         assert_eq!(statuses(error), expected);
     }
 }
+
+/// Cancels entry 1, already cancelled unfilled, and `count` stops that aren't its own. `lost` gives
+/// the cancel of its own, unnamed stop no answer. Returns the stops, those sent and the end.
+fn cancel_many(
+    count: usize,
+    lost: bool,
+) -> (Vec<String>, Vec<String>, Vec<Result<String, VenueError>>) {
+    let many: Vec<String> = (0..count).map(|at| (10_000 + at).to_string()).collect();
+    let mut rows = vec![
+        row("1", OrderType::Limit, &format!("{LINK}B")),
+        row("11_sl", OrderType::StopLoss, &format!("{LINK}s")),
+    ];
+    let stop = |id: &String| row(&format!("{id}_sl"), OrderType::StopLoss, "standalone");
+    rows.extend(many.iter().map(stop));
+    let mut e = trading_engine();
+    e.store_mut().set_orders(rows);
+    let mut ids = vec!["1".to_owned()];
+    ids.extend(many.iter().map(|id| format!("{id}_sl")));
+    let cancel = Command::CancelOrders {
+        command: OWNER,
+        ids,
+    };
+    e.handle(8., Event::Command(cancel));
+    let mut out = prepared(&mut e, 8.);
+    let (mut sent, mut ends) = (Vec::new(), Vec::new());
+    for step in 0..400 {
+        let now = 9. + f64::from(step);
+        for action in std::mem::take(&mut out) {
+            match &action {
+                Action::Http(r) if r.method == Method::Get => {
+                    let row = if r.url.contains("order-algo?") {
+                        format!(
+                            r#"{{"instId":"BTC-USDT-SWAP","algoId":"11","algoClOrdId":"{LINK}s","ordType":"conditional","state":"live","side":"sell","sz":"1","slTriggerPx":"36000","slOrdPx":"-1","slTriggerPxType":"last","reduceOnly":"true"}}"#
+                        )
+                    } else {
+                        format!(
+                            r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{LINK}B","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}}"#
+                        )
+                    };
+                    reply(&mut e, &action, &envelope(&row), now);
+                }
+                Action::Http(r) => {
+                    let mut rows: Vec<serde_json::Value> =
+                        serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+                    if lost && rows.iter().any(|row| row["algoId"] == "11") {
+                        let error = "socket closed";
+                        let request = r.id;
+                        e.handle(now, Event::HttpFailed { request, error });
+                        continue;
+                    }
+                    for row in &mut rows {
+                        let gone = row["ordId"] == "1";
+                        let (code, text) = if gone { GONE } else { ACCEPTED };
+                        sent.extend(row["algoId"].as_str().map(str::to_owned));
+                        row["sCode"] = code.into();
+                        row["sMsg"] = text.into();
+                    }
+                    let body = serde_json::json!({"code":"2","msg":"","data":rows});
+                    reply(&mut e, &action, &body.to_string(), now);
+                }
+                Action::Notice(Notice::CommandFailed { error, .. }) => {
+                    ends.push(Err(error.clone()))
+                }
+                Action::Notice(Notice::CommandDone { result, .. }) => ends.push(Ok(result.clone())),
+                _ => {}
+            }
+        }
+        out = prepared(&mut e, now);
+    }
+    (many, sent, ends)
+}
+
+/// The bound of an entry's clean-up (120 calls) is not for the orders named beside it: 1,300 stops
+/// take 130 calls, and all of them go out.
+#[test]
+fn a_gone_entry_does_not_cut_a_large_cancel_short() {
+    for lost in [false, true] {
+        let (many, sent, ends) = cancel_many(1_300, lost);
+        assert!(many.iter().all(|id| sent.contains(id)), "{lost}");
+        assert_eq!(ends.len(), 1, "one terminal");
+        let error = ends[0].as_ref().expect_err("the entry is unknown");
+        let rows = statuses(error);
+        assert_eq!(rows[0], "unknown");
+        assert!(rows[1..].iter().all(|row| row == "applied"), "{lost}");
+        let warned = error.message.contains("the stop-loss of cancelled entry 1");
+        assert_eq!(warned, lost, "{}", error.message);
+    }
+}
