@@ -458,9 +458,15 @@ impl Harness {
             .count()
     }
 
-    /// A private open re-reads positions; startup answers it with what it answered before.
-    pub fn answer_open_position_read(&mut self) {
-        for fragment in ["ositionRisk", "symbolConfig"] {
+    /// A private open re-reads positions and orders; startup answers each with what it
+    /// answered before.
+    pub fn answer_open_reads(&mut self) {
+        for fragment in [
+            "ositionRisk",
+            "symbolConfig",
+            "/openOrders",
+            "/openAlgoOrders",
+        ] {
             let answer = self
                 .answered
                 .iter()

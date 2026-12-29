@@ -74,7 +74,7 @@ fn ready_from(options: Options, hedged: bool, rows: &str, algos: &str) -> Harnes
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h
 }
@@ -821,7 +821,7 @@ fn pm_ready_for_entry(algos: &str, mark: char) -> Harness {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h
 }
@@ -947,7 +947,7 @@ fn coin_ready() -> Harness {
     h.respond("/dapi/v1/openAlgoOrders", 200, "[]");
     let socket = h.socket("/ws/coin-key").unwrap();
     h.event(Event::WsOpened { socket });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h
 }
@@ -2221,7 +2221,7 @@ fn rest_only_ready() -> Harness {
             h.event(Event::WsOpened { socket });
         }
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h
 }

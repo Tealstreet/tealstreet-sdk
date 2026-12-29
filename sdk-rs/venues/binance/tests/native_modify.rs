@@ -118,7 +118,7 @@ fn ready_inner(variant: Variant, tif: &str, reduce_only: bool, side: &str, algo:
         let socket = h.socket("/private/ws").unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h
 }
@@ -1653,7 +1653,7 @@ fn ready_hedged_close() -> Harness {
     h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
     let socket = h.socket("/private/ws").unwrap();
     h.event(Event::WsOpened { socket });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h
 }

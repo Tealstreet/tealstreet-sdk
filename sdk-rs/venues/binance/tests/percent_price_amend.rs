@@ -46,7 +46,7 @@ fn pm_with(exchange_info: &str, premium: &str) -> Harness {
     h.respond("/papi/v1/um/algo/openAlgoOrders", 200, r#"[{"clientAlgoId":"stop","algoId":42,"algoStatus":"NEW","orderType":"STOP_MARKET","quantity":"7","price":"0","side":"SELL","triggerPrice":"90","symbol":"BTCUSDT","workingType":"MARK_PRICE","closePosition":false}]"#);
     let private = h.socket("/pm/ws").unwrap();
     h.event(Event::WsOpened { socket: private });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 
@@ -74,7 +74,7 @@ fn spot_with(exchange_info: &str) -> Harness {
     h.respond("/api/v3/openOrders", 200, orders);
     let socket = h.socket("ws-api/v3").unwrap();
     h.event(Event::WsOpened { socket });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.message(
         "ws-api/v3",
         r#"{"id":"tealstreet-user-data-10","status":200,"result":{"subscriptionId":0}}"#,
