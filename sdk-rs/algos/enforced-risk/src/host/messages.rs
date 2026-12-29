@@ -139,7 +139,7 @@ pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{sy
 /// Every message the crate can emit, as `(key, English default)`. The English is the web's
 /// `riskText` default; `en/trade.json` holds it only for keys the SDK wrote (the Auto SL distance
 /// copy, TEAL-737 and TEAL-844, and the TEAL-736 bounds). Other locales translate these keys.
-pub const RUNTIME_MESSAGES: [(&str, &str); 55] = [
+pub const RUNTIME_MESSAGES: [(&str, &str); 56] = [
     AUTO_STOP_DISTANCE_CAP,
     (NOT_SENT.0, NOT_SENT.1),
     (AUTO_MARKET.0, AUTO_MARKET.1),
@@ -186,6 +186,7 @@ pub const RUNTIME_MESSAGES: [(&str, &str); 55] = [
     (AUTO_EXTRA_STOPS_KEPT.0, AUTO_EXTRA_STOPS_KEPT.1),
     (AUTO_PLACE_UNCONFIRMED.0, AUTO_PLACE_UNCONFIRMED.1),
     (AUTO_MOVE_FAILED.0, AUTO_MOVE_FAILED.1),
+    (AUTO_PLACE_REFUSED.0, AUTO_PLACE_REFUSED.1),
     (AUTO_MOVE_UNANSWERED.0, AUTO_MOVE_UNANSWERED.1),
     (AUTO_PART_UNCOVERED.0, AUTO_PART_UNCOVERED.1),
     (AUTO_STOP_TOO_LARGE.0, AUTO_STOP_TOO_LARGE.1),
@@ -344,6 +345,10 @@ const AUTO_PLACE_UNCONFIRMED: Entry = (
 const AUTO_MOVE_FAILED: Entry = (
     "trade.enforced-risk-runtime-auto-move-failed",
     "{{symbol}} {{side}}: auto stop loss could not move the stop to {{price}}{{reason}}. The current stop is kept; it retries on the next update.",
+);
+const AUTO_PLACE_REFUSED: Entry = (
+    "trade.enforced-risk-runtime-auto-place-refused",
+    "{{symbol}} {{side}}: auto stop loss could not place a new stop at {{price}}{{reason}}. The existing stop is still listed; it retries on the next update.",
 );
 const AUTO_PART_UNCOVERED: Entry = (
     "trade.enforced-risk-runtime-auto-part-uncovered",
@@ -655,6 +660,25 @@ pub fn auto_place_unconfirmed(price: f64, reason: Param) -> RuntimeMessage {
         AUTO_PLACE_UNCONFIRMED.0,
         AUTO_PLACE_UNCONFIRMED.1,
         [("price", Param::Number(price)), ("reason", reason)],
+    )
+}
+
+/// TS: riskMessages.autoPlaceRefused. `reason` is [`Param::reason`] of the failure.
+pub fn auto_place_refused(
+    symbol: &str,
+    side: PositionSide,
+    price: f64,
+    reason: Param,
+) -> RuntimeMessage {
+    runtime(
+        AUTO_PLACE_REFUSED.0,
+        AUTO_PLACE_REFUSED.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("price", Param::Number(price)),
+            ("reason", reason),
+        ],
     )
 }
 
@@ -987,6 +1011,7 @@ mod tests {
             side_message("S", side, auto_place_unconfirmed(1.0, reason())),
             auto_place_unconfirmed(1.0, reason()),
             auto_move_failed("S", side, 1.0, reason()),
+            auto_place_refused("S", side, 1.0, reason()),
             auto_move_unanswered(),
             auto_part_uncovered("S", side, 0.1, 0.3, reason()),
             auto_stop_too_large("S", side, reason()),
