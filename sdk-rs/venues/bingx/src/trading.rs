@@ -59,6 +59,7 @@ pub(crate) const ORDER: &str = "/openApi/swap/v2/trade/order";
 pub type ReprovesRow = fn(&str, &str, &Cx<'_, Pending>) -> bool;
 const REPLACED_UNCONFIRMED: &str =
     "Order replaced. Attached protection could not be confirmed; check TP/SL.";
+const NOT_REPLACED_UNCONFIRMED: &str = "The original order was cancelled and its replacement was not placed. Attached protection could not be confirmed. Check open orders and TP/SL.";
 const LINKED_DURING: &str = "TP/SL was seen on the order during the change";
 const UNKNOWN_DURING: &str = "an update during the change could not show its TP/SL";
 const CANCEL_ALL: &str = "/openApi/swap/v2/trade/allOpenOrders";
@@ -181,6 +182,15 @@ struct Job {
     leverage: Option<position_mode::LeverageChange>,
     // A trigger move cancels before placing; a failed placement must say so.
     replaces_cancelled: Option<(String, OrderSide, OrderType)>,
+    /// The original stop at its old trigger, sent once if BingX refuses the replacement.
+    restore: Option<Step>,
+    /// How the put-back differs from the original; `None` when BingX's own copy is replayed.
+    restore_change: Option<String>,
+    /// The replacement's refusal while the original is being put back.
+    restoring: Option<String>,
+    restored: bool,
+    /// The outcome to report once a read of the original settles its TP/SL.
+    after_read: Option<VenueError>,
     // A limit's cancelReplace may cancel and then refuse the placement.
     replaces_order: Option<String>,
     /// What BingX's reply said became of that order; outranks "may still be open".
@@ -419,7 +429,7 @@ impl Run {
             } else if error.outcome == Some(Outcome::Unknown) {
                 "BingX could not confirm the replacement; an order may still be open. Attached protection could not be confirmed. Check open orders and TP/SL before placing another order.".into()
             } else {
-                "The original order was cancelled and its replacement was not placed. Attached protection could not be confirmed. Check open orders and TP/SL.".into()
+                NOT_REPLACED_UNCONFIRMED.into()
             };
             error.outcome = Some(Outcome::Unknown);
             error.protection = None;
@@ -773,6 +783,17 @@ fn parse_envelope(body: &str) -> Result<Envelope<'_>, serde_json::Error> {
 /// The write may have executed; reconcile before resending.
 fn unknown(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(Outcome::Unknown)
+}
+/// One signed read of a replaced order, to settle whether it carried TP/SL.
+fn reprove_step(symbol: &str, id: &str) -> Step {
+    Step {
+        receipts: Vec::new(),
+        method: Method::Get,
+        path: ORDER,
+        params: Params::new().str("symbol", symbol).str("orderId", id),
+        call: Call::Reprove { id: id.into() },
+        role: None,
+    }
 }
 /// BingX's own reason, which a code-0 cancelReplace reply carries beside its results.
 fn replace_reason(data: &Data<'_>) -> Option<String> {
@@ -1186,10 +1207,9 @@ impl Trading {
         let Some(run) = self.jobs.get_mut(&command) else {
             return;
         };
-        let attachment_unconfirmed = run.job.amend_source.as_ref().is_some_and(|id| {
-            self.native_protection.contains(id)
-                || (self.unconfirmed_protection.contains(id) && !run.job.attachment_reproved)
-        });
+        let attachment_unconfirmed = run
+            .job
+            .source_in_doubt(&self.native_protection, &self.unconfirmed_protection);
         run.job.attachment_unconfirmed |=
             attachment_unconfirmed && (run.job.cancelled || !run.native_ids.is_empty());
         if run.error.is_some() && !run.job.continue_on_error && !run.job.continue_after_refusal {
@@ -1424,10 +1444,13 @@ impl Trading {
                 }
                 .into()
             });
-            let error = run.failure(unknown(format!(
-                "BingX could not re-read the replaced order: {}",
-                error.message
-            )));
+            let error = run.job.after_read.take().unwrap_or_else(|| {
+                unknown(format!(
+                    "BingX could not re-read the replaced order: {}",
+                    error.message
+                ))
+            });
+            let error = run.failure(error);
             let _ = cx.fail_plan(&request.plan, error);
             return;
         }
@@ -1469,9 +1492,9 @@ impl Trading {
         }
         let unclear = !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected));
         run.job.attachment_unconfirmed |= (run.job.cancelled || unclear)
-            && run.job.amend_source.as_ref().is_some_and(|id| {
-                self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
-            });
+            && run
+                .job
+                .source_in_doubt(&self.native_protection, &self.unconfirmed_protection);
         // A transport loss arrives here too; only a call never sent is certainly not live.
         let note = partial_failure_note(run, &request, error.outcome != Some(Outcome::NotSent));
         let error = if unclear && run.job.guard.is_none() {
@@ -2090,14 +2113,15 @@ impl Trading {
         {
             run.job.cancelled = true;
         }
-        run.job.attachment_unconfirmed |= run.job.amend_source.as_ref().is_some_and(|id| {
-            self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
-        }) && (run.job.cancelled
-            || canceled
-            || result.as_ref().is_ok_and(|ids| !ids.is_empty())
-            || result
-                .as_ref()
-                .is_err_and(|error| error.outcome == Some(Outcome::Unknown)));
+        run.job.attachment_unconfirmed |= run
+            .job
+            .source_in_doubt(&self.native_protection, &self.unconfirmed_protection)
+            && (run.job.cancelled
+                || canceled
+                || result.as_ref().is_ok_and(|ids| !ids.is_empty())
+                || result
+                    .as_ref()
+                    .is_err_and(|error| error.outcome == Some(Outcome::Unknown)));
         if absent {
             // Seen only when the command fails over another order: a success waits for
             // each gone order's own status (TEAL-1262).
@@ -2234,32 +2258,78 @@ impl Trading {
             && run.job.steps.is_empty()
             && let Some(symbol) = request.params.text_value("symbol")
         {
-            run.job.steps.push_back(Step {
-                receipts: Vec::new(),
-                method: Method::Get,
-                path: ORDER,
-                params: Params::new().str("symbol", symbol).str("orderId", old_id),
-                call: Call::Reprove { id: old_id.clone() },
-                role: None,
-            });
+            run.job.steps.push_back(reprove_step(symbol, old_id));
         }
-        match result {
-            Ok(ids) => run.native_ids.extend(ids),
-            Err(_) if leg_refused => {}
-            Err(error) => {
-                let error = if run.job.cancelled {
-                    run.job.protection_error(error)
-                } else {
-                    error
-                };
-                if halts {
-                    run.abandon(&error);
+        // Only a definite refusal of the replacement puts the original back, once; an
+        // unclear one may be resting, and a second protective order is never added.
+        let refusal = result.as_ref().err().filter(|error| {
+            matches!(request.call, Call::Place)
+                && run.job.cancelled
+                && run.job.restoring.is_none()
+                // A bare put-back cannot restore a link that was seen.
+                && !run.job.attachment_evidence
+                && error.outcome == Some(Outcome::Rejected)
+                && error.kind != Some(ErrorKind::RateLimited)
+        });
+        if let Some(error) = refusal
+            && let Some(symbol) = request.params.text_value("symbol")
+            && let Some(id) = &run.job.amend_source
+            && let Some(step) = run.job.restore.take()
+        {
+            run.job.restoring = Some(error.message.clone());
+            // The stream drops the cancelled row before this refusal, which proves nothing:
+            // read that order first, and put it back only if it carried no TP/SL.
+            if run.job.attachment_unconfirmed {
+                let read = reprove_step(symbol, id);
+                run.job.after_read = Some(run.job.protection_error(error.clone()));
+                run.job.restore = Some(step);
+                run.job.steps.push_front(read);
+            } else {
+                run.job.steps.push_front(step);
+            }
+        } else {
+            match result {
+                Ok(ids) => {
+                    if let Some(refusal) = run.job.restoring.take() {
+                        run.job.restored = true;
+                        let error = VenueError {
+                            kind: Some(ErrorKind::Rejected),
+                            outcome: Some(Outcome::Rejected),
+                            protection: Some(safe_cex_engine::error::Protection::Restored),
+                            presents: true,
+                            ..VenueError::new(format!(
+                                "{}: {refusal}",
+                                run.job.put_back_words(false)
+                            ))
+                        };
+                        if run.job.steps.is_empty() {
+                            run.error = Some(error);
+                        } else {
+                            run.job.after_read = Some(error);
+                        }
+                    }
+                    run.native_ids.extend(ids)
                 }
-                if guarded || halts || run.error.is_none() {
-                    run.error = Some(error);
-                }
-                if guarded || halts {
-                    run.job.steps.clear();
+                Err(_) if leg_refused => {}
+                Err(mut error) => {
+                    if let Some(refusal) = run.job.restoring.take() {
+                        error.message =
+                            format!("{refusal}; putting it back failed too: {}", error.message);
+                    }
+                    let error = if run.job.cancelled {
+                        run.job.protection_error(error)
+                    } else {
+                        error
+                    };
+                    if halts {
+                        run.abandon(&error);
+                    }
+                    if guarded || halts || run.error.is_none() {
+                        run.error = Some(error);
+                    }
+                    if guarded || halts {
+                        run.job.steps.clear();
+                    }
                 }
             }
         }
@@ -2353,8 +2423,17 @@ impl Trading {
         if proven && !run.job.attachment_evidence && !self.native_protection.contains(id) {
             run.job.attachment_reproved = true;
             run.job.attachment_unconfirmed = false;
+            if run.job.restoring.is_some()
+                && let Some(step) = run.job.restore.take()
+            {
+                run.job.after_read = None;
+                run.job.steps.push_front(step);
+            }
         } else if !proven {
             run.job.attachment_cause.get_or_insert(cause);
+        }
+        if let Some(error) = run.job.after_read.take() {
+            run.error = Some(error);
         }
         if Self::settle_call(cx, run, &request).is_err() {
             let error = run.failure(unknown("BingX follow-up settlement refused"));
@@ -2934,12 +3013,14 @@ impl Trading {
             }
             initial.check(cx.store, &self.references, cx.now)?;
             // Cancel, confirm it by its terminal status, then place; on any doubt the
-            // edit ends Unknown and nothing is resent or put back (#3828).
-            if let Some(original) = meta
+            // edit ends Unknown and nothing is resent or put back (#3828). Only a definite
+            // refusal of the placement puts the original back, once (TEALSTREET-NEXT-EK1).
+            let original = meta
                 .original
                 .as_ref()
-                .filter(|v| v.matches(o, &meta.native_kind, &meta.position_side))
-            {
+                .filter(|v| v.matches(o, &meta.native_kind, &meta.position_side));
+            let replayed = original.is_some();
+            if let Some(original) = original {
                 let opposite = if o.side == OrderSide::Sell {
                     PositionSide::Long
                 } else {
@@ -2961,11 +3042,41 @@ impl Trading {
                 }
                 replacement[0].params = params.num("stopPrice", next);
             }
+            // Only a one-order replacement can be put back whole; one part of a split
+            // would protect less than the original.
+            let mut restore_change = None;
+            let restore = match replacement.as_slice() {
+                [step] => Some(Step {
+                    receipts: step.receipts.clone(),
+                    method: step.method,
+                    path: step.path,
+                    params: {
+                        if !replayed {
+                            let sent = step.params.number_value("quantity").filter(|sent| {
+                                o.close != Some(true)
+                                    && o.amount > 0.0
+                                    && (sent - o.amount).abs() > o.amount * 1e-9
+                            });
+                            restore_change = Some(sent.map_or_else(String::new, |sent| {
+                                format!(" with size {sent} instead of {}", o.amount)
+                            }));
+                        }
+                        // A move takes today's placement type; a put-back keeps its own.
+                        let params = step.params.clone().str("type", &meta.native_kind);
+                        params.num("stopPrice", o.price)
+                    },
+                    call: Call::Place,
+                    role: step.role,
+                }),
+                _ => None,
+            };
             let mut job = self.cancel(cx, &[id.into()])?;
             job.amend_source = Some(id.into());
             job.guard = Some(guard);
             job.continue_on_error = false;
             job.replaces_cancelled = Some((opts.symbol.clone(), opts.side, opts.kind));
+            job.restore = restore;
+            job.restore_change = restore_change;
             if let Some(Step {
                 call: Call::Cancel { absent_ok, .. },
                 ..
