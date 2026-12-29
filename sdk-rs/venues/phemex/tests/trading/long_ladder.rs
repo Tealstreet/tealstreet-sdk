@@ -382,6 +382,7 @@ fn an_unanswered_leg_seen_on_the_private_stream_stops_blocking_at_once() {
 }
 
 use safe_cex_engine::test_support::{LADDER, interrupted};
+/// `command` comes with the 70th order: the first 61 go without a wait.
 fn interrupted_ladder(
     command: safe_cex_engine::Command,
     between: bool,
@@ -392,7 +393,7 @@ fn interrupted_ladder(
         &mut e.inner,
         1000.,
         orders,
-        vec![(50, command)],
+        vec![(70, command)],
         between,
         |r, n| {
             if r.method == safe_cex_engine::Method::Delete {
@@ -417,15 +418,15 @@ fn a_symbol_cancel_ends_a_long_scaled_order_at_once() {
         };
         let run = interrupted_ladder(cancel, between);
         let (placed, words) = run.stopped(LADDER);
-        assert_eq!(placed, 50, "{words}");
+        assert_eq!(placed, 70, "{words}");
         assert!(
             words.contains("weren’t sent because you cancelled the orders"),
             "{words}"
         );
         let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
         assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
-        assert_eq!(run.count("/g-orders/create"), 50);
-        run.follows_at_once(50, "Delete");
+        assert_eq!(run.count("/g-orders/create"), 70);
+        run.follows_at_once(70, "Delete");
         run.succeeded(2);
     }
 }
@@ -436,17 +437,16 @@ fn a_close_goes_ahead_of_a_long_scaled_order() {
     for between in [false, true] {
         let close = safe_cex_engine::Command::PlaceOrders {
             command: 2,
-            orders: vec![
-                PlaceOrderOpts {
+            orders: ["close-1", "close-2"]
+                .map(|id| PlaceOrderOpts {
                     kind: OrderType::Market,
                     price: None,
-                    ..opts("close")
-                };
-                2
-            ],
+                    ..opts(id)
+                })
+                .to_vec(),
         };
         let run = interrupted_ladder(close, between);
-        run.close_goes_first(50, "Market");
+        run.close_goes_first(70, "Market");
         run.succeeded(2);
         run.succeeded(LADDER);
     }

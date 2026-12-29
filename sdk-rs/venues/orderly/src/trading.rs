@@ -1114,8 +1114,12 @@ impl Orderly {
         }
         if let Command::CancelSymbolOrders { symbol, .. } = &command {
             let mut keep = VecDeque::new();
-            for queued in self.trading.queue.drain(..) {
-                let affected = match &queued.command {
+            for waiting in self.trading.queue.drain(..) {
+                let Queued {
+                    command: queued,
+                    deadline,
+                } = waiting;
+                let affected = match &queued {
                     Command::PlaceOrders { orders, .. } => orders
                         .iter()
                         .any(|o| symbol.is_empty() || o.symbol == *symbol),
@@ -1141,13 +1145,14 @@ impl Orderly {
                 };
                 if affected {
                     cx.fail(
-                        trade_id(&queued.command).unwrap(),
+                        trade_id(&queued).unwrap(),
                         not_sent(
                             "Orderly queued order mutation was superseded by bulk cancellation",
                         ),
                     );
                 } else {
-                    keep.push_back(queued);
+                    let command = queued;
+                    keep.push_back(Queued { command, deadline });
                 }
             }
             self.trading.queue = keep;
@@ -1202,7 +1207,7 @@ impl Orderly {
             }
             Err(e) => {
                 cx.command_error(id, &e);
-                cx.fail(id, not_sent(e));
+                Self::refuse(cx, id, e.into());
                 self.trade_queued(cx);
             }
         }
@@ -1244,9 +1249,12 @@ impl Orderly {
             } else {
                 return true;
             };
-            cx.fail(id, error);
+            Self::refuse(cx, id, error);
             false
         });
+    }
+    fn refuse(cx: &mut Cx<'_, Pending>, id: CommandId, e: VenueError) {
+        cx.fail(id, not_sent(e));
     }
     /// A cancel of one of a long placement's orders ends it.
     fn stop_cancelled_ladder(&mut self, cancelled: &[String]) {
@@ -1282,7 +1290,7 @@ impl Orderly {
             }
         }
         let job = self.trading.active.as_mut().expect("the active job");
-        if job.ladder && self.trading.turn.is_some() {
+        if job.ladder && self.trading.turn.is_some() && !job.steps.is_empty() {
             return;
         }
         if !job.steps.is_empty() {
@@ -2090,8 +2098,8 @@ struct Waiting {
 }
 
 /// Refused before any request was sent.
-fn not_sent(message: impl Into<String>) -> VenueError {
-    VenueError::new(message).outcome(Outcome::NotSent)
+fn not_sent(message: impl Into<VenueError>) -> VenueError {
+    message.into().outcome(Outcome::NotSent)
 }
 
 fn ts_lot_count(lots: f64) -> Result<usize, &'static str> {

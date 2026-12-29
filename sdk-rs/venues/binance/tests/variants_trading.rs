@@ -1270,7 +1270,7 @@ fn a_close_goes_ahead_of_a_long_spot_scaled_order() {
             command: 2,
             orders: vec![
                 PlaceOrderOpts {
-                    kind: OrderType::Market,
+                    kind: safe_cex_engine::model::OrderType::Market,
                     ..order(Variant::Spot, r#""postOnly":false"#)
                 };
                 2

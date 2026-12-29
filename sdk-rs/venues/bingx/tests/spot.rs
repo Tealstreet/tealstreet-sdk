@@ -1035,8 +1035,13 @@ fn interrupted_ladder(
         if r.url.contains("cancelOpenOrders") {
             return Some(r#"{"code":0,"data":{"orders":[]}}"#.into());
         }
+        let kind = if (r.url.clone() + r.body.as_deref().unwrap_or("")).contains("MARKET") {
+            "MARKET"
+        } else {
+            "LIMIT"
+        };
         r.url.contains("/spot/v1/trade/order").then(|| format!(
-            r#"{{"code":0,"data":{{"orderId":{},"symbol":"BTC-USDT","side":"SELL","type":"LIMIT","status":"PENDING"}}}}"#,
+            r#"{{"code":0,"data":{{"orderId":{},"symbol":"BTC-USDT","side":"SELL","type":"{kind}","status":"PENDING"}}}}"#,
             n + 1
         ))
     })
@@ -1074,8 +1079,8 @@ fn a_close_goes_ahead_of_a_long_spot_scaled_order() {
             orders: vec![spot_order("market"); 2],
         };
         let run = interrupted_ladder(close, between);
-        run.close_goes_first(50, "MARKET");
         run.succeeded(2);
+        run.close_goes_first(50, "MARKET");
         run.succeeded(LADDER);
     }
 }
