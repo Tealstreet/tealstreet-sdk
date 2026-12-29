@@ -1,5 +1,13 @@
+import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import type { SpikeMessage, SpikeUnfinished } from './engine';
 import type { SpikeFirings } from './types';
+
+/**
+ * Whether an order missing from the list is gone. A list that is not loaded, or out of date since the private connection
+ * dropped, may miss one that is still open: what was left behind is handed out only once, so it waits for a current list.
+ */
+export const ordersCurrent = ({ loaded }: Pick<Exchange['store'], 'loaded'>): boolean =>
+  loaded.orders === true && loaded.ordersStale !== true;
 
 /** What an earlier page or session left behind that is worth telling: its unsent steps and its limits still open. */
 export const spikeLeftovers = (

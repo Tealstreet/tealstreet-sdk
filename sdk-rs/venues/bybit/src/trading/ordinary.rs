@@ -861,8 +861,8 @@ impl BybitLinear {
             }
             _ => None,
         });
-        let close =
-            Close::of(&entry.command).filter(|_| entry.hyro.is_none() && !self.variant.is_spot());
+        let close = Close::of(&entry.command, |symbol| self.symbol_mode(symbol))
+            .filter(|_| entry.hyro.is_none() && !self.variant.is_spot());
         // A close that Bybit says is done sends no further lots.
         let terminals: Vec<MutationTerminalBound> = close
             .iter()
@@ -2689,6 +2689,16 @@ impl BybitLinear {
             .is_ok()
     }
 
+    /// The answer to lots of a close: the orders it placed, if any.
+    fn closed(cx: &mut Cx<'_, Pending>, context: &Context, order_ids: Vec<String>) -> bool {
+        if order_ids.is_empty() {
+            return cx
+                .http_write_fact(context, WriteFact::NothingLeft, None)
+                .is_ok();
+        }
+        Self::accepted(cx, context, order_ids)
+    }
+
     fn leg_decision(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -2945,7 +2955,7 @@ impl BybitLinear {
                     return Decision::Lost;
                 };
                 let error = fact.error().clone();
-                if !Self::accepted(cx, context, close.answered_by(Vec::new())) {
+                if !Self::closed(cx, context, Vec::new()) {
                     return Decision::Lost;
                 }
                 return Decision::NothingLeft {
@@ -3249,7 +3259,7 @@ impl BybitLinear {
                     let ids: Vec<Option<String>> = rows.iter().map(accepted_id).collect();
                     let placed: Vec<String> = ids.iter().flatten().cloned().collect();
                     let error = close_lots::partial(fact.error().clone(), &placed, &rows);
-                    if !Self::accepted(cx, context, close.answered_by(placed.clone())) {
+                    if !Self::closed(cx, context, placed.clone()) {
                         return Decision::Lost;
                     }
                     close.held.extend(row_errors(&rows));

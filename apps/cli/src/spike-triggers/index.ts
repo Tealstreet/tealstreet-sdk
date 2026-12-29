@@ -16,6 +16,7 @@ import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/c
 import { hasSpikeRulesFor, runSpikeAccount } from '@tealstreet/script-api-core/src/order/spikeTriggers/accountRunner';
 import { spikeAccountView } from '@tealstreet/script-api-core/src/order/spikeTriggers/accountView';
 import { createSpikeExecutor } from '@tealstreet/script-api-core/src/order/spikeTriggers/execute';
+import { ordersCurrent } from '@tealstreet/script-api-core/src/order/spikeTriggers/leftBehind';
 import {
   SPIKE_EVENT_WEIGHT,
   spikeLeftOpenText,
@@ -201,7 +202,7 @@ const runAccount = (
           },
           saveUnfinished: leftBehind.save,
           reportLeftBehind: (firings) => {
-            if (!store.loaded.orders) return false;
+            if (!ordersCurrent(store)) return false;
             const { messages, open } = leftBehind.take(firings, (id) =>
               store.orders.some((order) => order.id === id && order.status === OrderStatus.Open),
             );
