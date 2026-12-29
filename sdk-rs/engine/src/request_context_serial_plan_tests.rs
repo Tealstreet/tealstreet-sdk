@@ -119,6 +119,11 @@ mod serial_plans {
         /// Calls the venue leases before its first write, so the rest go on after an unknown one.
         independent: Option<usize>,
         leased: Vec<Result<(), Error>>,
+        /// A cancel whose first answer takes a clean-up of this many calls, which the venue gives
+        /// back before each next call once this many are answered.
+        cleanup: Option<(usize, usize)>,
+        given_back: Vec<bool>,
+        unissued: Option<Error>,
         on_refused: OnRefusedContinue,
         delay_ms: Option<u32>,
         retry_failed_reads: bool,
@@ -285,8 +290,16 @@ mod serial_plans {
                 cx.plan_leg_context_with_intent(&plan, &slot, crate::classify::Intent::Place)
             } else {
                 cx.plan_leg_context(&plan, &slot)
-            }
-            .unwrap();
+            };
+            let context = match context {
+                Ok(context) => context,
+                Err(error) if self.cleanup.is_some() => {
+                    self.unissued = Some(error);
+                    self.terminal = Some(cx.fail_plan(&plan, "not issued"));
+                    return;
+                }
+                Err(error) => panic!("{error:?}"),
+            };
             self.context = Some(context.clone());
             self.leg_pacings.push(context.pacing());
             self.current = Some(call);
@@ -363,6 +376,10 @@ mod serial_plans {
                 self.finish(cx, context, self.independent.is_none());
                 return;
             }
+            if let Some((calls, _)) = self.cleanup.filter(|_| self.data == 1) {
+                self.leased
+                    .push(cx.plan_independent_writes(context, calls, 120_000));
+            }
             let next = self.next.pop_front().unwrap_or_else(mutation);
             if let Some(delay) = self.delay_ms {
                 let result = cx.continue_serial_plan_after(&plan, &slot, context, delay, next);
@@ -381,6 +398,9 @@ mod serial_plans {
                         self.probe(cx, "stale previous delivery", context);
                     }
                     self.slot = Some(slot);
+                    if self.cleanup.is_some_and(|(_, from)| self.data >= from) {
+                        self.given_back.push(cx.end_independent_writes(context));
+                    }
                     self.issue(cx, next);
                 }
                 Err(error) => {
@@ -561,7 +581,7 @@ mod serial_plans {
                     return;
                 }
             };
-            if stop && self.independent.is_none() {
+            if stop && self.independent.is_none() && self.cleanup.is_none() {
                 let slot = self.slot.clone().unwrap();
                 let before = Self::snapshot(cx);
                 let result = cx
@@ -676,6 +696,11 @@ mod serial_plans {
             Command::Venue {
                 command: 7,
                 action: VenueAction::FetchBalanceInfo,
+            }
+        } else if engine.venue.cleanup.is_some() {
+            Command::CancelOrders {
+                command: 7,
+                ids: vec!["existing".into()],
             }
         } else if engine.venue.narrowed_identity {
             Command::AmendOrder {
@@ -1066,6 +1091,49 @@ mod serial_plans {
             ..Default::default()
         };
         assert_eq!(leased(amend, "ok:a"), [Err(Error::Invalid)]);
+    }
+
+    /// The bound of a cancel's clean-up covers that clean-up. Given back, it does not count the
+    /// calls behind it; kept, the call past it is refused while the venue can still answer.
+    #[test]
+    fn serial_23_a_cleanup_given_back_does_not_bound_the_calls_behind_it() {
+        let bodies = ["ok:a", "ok:b", "ok:c", "ok:d", "ok:e", "ok:f"];
+        for (from, answered) in [(1, 6), (usize::MAX, 3)] {
+            let mut e = engine(Serial {
+                total: 6,
+                cleanup: Some((2, from)),
+                ..Default::default()
+            });
+            command(&mut e, 0., None);
+            admitted(&e);
+            let (actions, _) = drive(&mut e, 0., bodies.into_iter().take(answered));
+            assert_eq!(e.venue.leased, [Ok(())]);
+            assert_eq!(e.venue.terminal, Some(Ok(())));
+            let kept = from == usize::MAX;
+            assert_eq!(e.venue.unissued, kept.then_some(Error::Capacity));
+            assert_eq!(done(&actions).is_some(), !kept);
+            assert_eq!(failed(&actions).is_some(), kept);
+            if !kept {
+                assert_eq!(e.venue.given_back, [true, false, false, false, false]);
+            }
+        }
+    }
+
+    /// Only independent calls may follow a write that got no proof, so its bound stays.
+    #[test]
+    fn serial_23_an_uncertain_write_keeps_the_cleanup() {
+        let mut e = engine(Serial {
+            total: 6,
+            cleanup: Some((3, 2)),
+            ..Default::default()
+        });
+        command(&mut e, 0., None);
+        admitted(&e);
+        let (actions, _) = drive(&mut e, 0., ["ok:a", "unknown", "ok:c", "ok:d"]);
+        assert_eq!(e.venue.given_back, [false, false, false]);
+        assert_eq!(e.venue.unissued, Some(Error::Capacity), "the call past the bound");
+        let error = failed(&actions).expect("one terminal");
+        assert_eq!(error.outcome, Some(crate::Outcome::Unknown));
     }
 
     #[test]

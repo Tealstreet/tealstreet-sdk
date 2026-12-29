@@ -639,3 +639,23 @@ fn a_client_id_two_orders_share_is_not_told_as_missing() {
     assert!(message.contains(shared), "{message}");
     assert!(!message.contains("open orders list"), "{message}");
 }
+
+/// The app translates this sentence by its exact words, so every way to it gives the same ones.
+#[test]
+fn a_stop_kept_for_a_part_filled_entry_is_told_in_the_apps_words() {
+    let text = "Order 9 was not cancelled: part of its entry had already filled, so it was kept.";
+    assert_eq!(kept_leg("9", PART_FILLED_LEG), text);
+
+    let mut own = unlisted(limits(&["1"]), &[("1", "BTCUSDT"), ("9", "BTCUSDT")]);
+    let mut result = Ok("[]".into());
+    let end = loop {
+        if own.part[0] == "9" {
+            result = Err(VenueError::new(PART_FILLED_LEG).outcome(Outcome::NotSent));
+        }
+        if let Some(end) = own.end(std::mem::replace(&mut result, Ok("[]".into()))) {
+            break end;
+        }
+    };
+    let message = end.unwrap_err().message;
+    assert_eq!(message, text);
+}
