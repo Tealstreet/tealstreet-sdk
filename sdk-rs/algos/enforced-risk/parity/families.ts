@@ -802,7 +802,8 @@ const restingBesideStopsInput = (rng: Rng) => {
     market,
     bufferBps: rng.pick([0, 5]),
     referencePrice: 100,
-    maxLoss: { kind: 'amount', value: rng.int(20, 100) },
+    // an unread max loss admits nothing
+    maxLoss: { kind: 'amount', value: rng.chance(0.04) ? NaN : rng.int(20, 100) },
     positions: [openPosition(side, held, 100, market)],
     orders,
     farthestBrackets: side === PositionSide.Long ? { long: at(60) } : { short: at(60) },
