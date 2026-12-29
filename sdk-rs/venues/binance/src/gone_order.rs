@@ -40,6 +40,9 @@ impl BinanceFutures {
             kept.push_back((target.clone(), algo));
         }
         cx.cancel_found_gone(command, &target.id, end);
+        if !algo {
+            self.entry_gone(command, target, end);
+        }
     }
 
     pub(crate) fn gone_order_get(&mut self, cx: &mut Cx<'_, Pending>, read: GoneRead) {

@@ -11,7 +11,10 @@ export const spikeLeftovers = (
   // a claim the server never got fired nothing
   const fired = rows.filter((row) => row.claimed || recorded.has(row.firingId));
   return {
-    messages: fired.flatMap((row) => (row.message ? [row.message] : [])),
+    messages: fired.flatMap((row) => [
+      ...(row.message ? [row.message] : []),
+      ...(row.stops?.orderIds.some(isOpen) ? [row.stops.message] : []),
+    ]),
     open: fired.flatMap((row) =>
       row.resting.filter((limit) => limit.orderIds.some(isOpen)).map((limit) => limit.order),
     ),

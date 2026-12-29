@@ -77,6 +77,7 @@ const setup = (over: Overrides = {}, store: object = {}) => {
       orders: [] as object[],
       positions: [long],
       marketsBySymbol: { BTCUSDT: market },
+      loaded: { positions: true, positionsComplete: true },
       ...store,
     },
     emitter: {
@@ -102,16 +103,21 @@ const setup = (over: Overrides = {}, store: object = {}) => {
     ...over,
   };
   const answers: SpikeActionResult[] = [];
+  const waits: unknown[] = [];
   const executor = createSpikeExecutor(
     exchange as unknown as Exchange,
     deps as unknown as SpikeOrders,
-    (_, result) => answers.push(result),
+    (_, result, wait) => {
+      answers.push(result);
+      if (wait) waits.push(wait);
+    },
     deps as unknown as Partial<SpikeExecutorDeps>,
   );
   return {
     exchange,
     deps,
     answers,
+    waits,
     executor,
     complete: (event: object) => [...listeners].forEach((listener) => listener(event)),
     listeners,
@@ -264,6 +270,201 @@ describe('a close', () => {
     // the leg was read before the send, so an empty list afterwards is what a flat account shows
     await pass(60_000);
     expect(deps.cancel).not.toHaveBeenCalled();
+  });
+
+  const gone = { positions: [] };
+  const flatRow = { positions: [{ ...long, contracts: 0, notional: 0 }] };
+  const partial = { positions: true, positionsComplete: false };
+  it.each([
+    ['a partial list has no row for it', { ...gone, loaded: partial }],
+    ['the list names it as missing', { ...gone, loaded: partial, positionsCompleteExcept: ['BTCUSDT'] }],
+    [
+      'an out-of-date list has no row for it',
+      { ...gone, loaded: { ...partial, positionsComplete: true, positionsStale: true } },
+    ],
+    [
+      'an out-of-date list shows it flat',
+      { ...flatRow, loaded: { ...partial, positionsComplete: true, positionsStale: true } },
+    ],
+    ['the list is not loaded', { ...gone, loaded: { positions: false } }],
+  ])('keeps the stop while %s, and drops it once a current list proves it flat', async (_, after) => {
+    const { send, deps, exchange } = setup({}, { orders: [stop] });
+    void send(close());
+    await pass(1_000);
+    Object.assign(exchange.store, after);
+    await pass(5_000);
+    expect(deps.cancel).not.toHaveBeenCalled();
+    Object.assign(exchange.store, gone, { loaded: { positions: true, positionsComplete: true } });
+    await pass(1_000);
+    expect(deps.cancel).toHaveBeenCalledWith([stop]);
+  });
+
+  it('keeps the stop and says so when no list proves the side flat in time', async () => {
+    const { send, deps, exchange } = setup({}, { orders: [stop] });
+    const told = vi.fn();
+    void send(close()).then(told);
+    Object.assign(exchange.store, gone, { loaded: partial });
+    await pass(9_000);
+    expect(told).not.toHaveBeenCalled();
+    await pass(51_000);
+    expect(told).toHaveBeenCalledExactlyOnceWith({ cause: 'unproven', mayOpen: false });
+    expect(deps.cancel).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a current list proved the side flat', { positions: [] }],
+    ['the venue ended the stop itself', { ...gone, loaded: partial, orders: [{ ...stop, status: 'canceled' }] }],
+    ['a current list no longer has the stop', { ...gone, loaded: { ...partial, orders: true }, orders: [] }],
+  ])('says nothing of stops when %s', async (_, after) => {
+    const { send, exchange } = setup({}, { orders: [stop] });
+    const told = vi.fn();
+    void send(close()).then(told);
+    await pass(0);
+    Object.assign(exchange.store, after);
+    await pass(60_000);
+    expect(told).toHaveBeenCalledExactlyOnceWith(undefined);
+  });
+
+  it.each([
+    ['not loaded', { orders: false }],
+    ['out of date', { orders: true, ordersStale: true }],
+  ])('counts a stop as still there when it is missing from a list that is %s', async (_, orders) => {
+    const { send, deps, exchange } = setup({}, { orders: [stop] });
+    const told = vi.fn();
+    void send(close()).then(told);
+    await pass(0);
+    Object.assign(exchange.store, gone, { loaded: { ...partial, ...orders }, orders: [] });
+    await pass(60_000);
+    expect(told).toHaveBeenCalledExactlyOnceWith({ cause: 'unproven', mayOpen: false });
+    expect(deps.cancel).not.toHaveBeenCalled();
+  });
+
+  it('says the position is still open when the list shows it after the close filled', async () => {
+    const { send, deps } = setup({}, { orders: [{ ...stop, reduceOnly: false }] });
+    const told = vi.fn();
+    void send(close()).then(told);
+    await pass(60_000);
+    expect(told).toHaveBeenCalledExactlyOnceWith({ cause: 'open', mayOpen: true });
+    expect(deps.cancel).not.toHaveBeenCalled();
+  });
+
+  describe('when cancelling the stops of a flat side fails', () => {
+    const flat = { positions: [], loaded: { positions: true, positionsComplete: true, orders: true } };
+    /** `reads`: what each fresh read of the orders shows; none, where the exchange cannot be asked. */
+    const failing = (error: () => Error | undefined, reads?: object[][]) => {
+      const log: string[] = [];
+      const cancel = vi.fn(async () => {
+        log.push('cancel');
+        const thrown = error();
+        if (thrown) throw thrown;
+      });
+      const awaitCancelSettled = vi.fn(async () => ({ kind: 'stillOpen' }));
+      const h = setup({ cancel, awaitCancelSettled }, { orders: [stop] });
+      const covered = new Set<string>();
+      if (reads)
+        Object.assign(h.exchange, {
+          requestOrdersRead: vi.fn(async () => {
+            log.push('read');
+            const token = `t${covered.size}`;
+            h.exchange.store.orders = reads[Math.min(covered.size, reads.length - 1)];
+            covered.add(token);
+            return token;
+          }),
+        });
+      if (reads)
+        Object.assign(h.exchange.store, { hasOrdersReadCover: (_: string, token: string) => covered.has(token) });
+      const told = vi.fn();
+      void h.send(close()).then(told);
+      const run = async () => {
+        await pass(0);
+        Object.assign(h.exchange.store, flat);
+        await pass(90_000);
+      };
+      return { ...h, log, told, run };
+    };
+
+    it('reads the orders again before its one more try, then says why they stay', async () => {
+      const { log, told, run } = failing(refused, [[stop]]);
+      await run();
+      expect(log).toEqual(['cancel', 'read', 'cancel', 'read']);
+      expect(told).toHaveBeenCalledExactlyOnceWith({
+        cause: 'refused',
+        reason: 'Insufficient margin',
+        mayOpen: false,
+      });
+    });
+
+    it.each([
+      ['never answered', unknown],
+      ['accepted, with the stop still listed', () => undefined],
+    ])('says it is not confirmed when the cancel was %s', async (_, error) => {
+      const { log, told, run } = failing(error, [[stop]]);
+      await run();
+      expect(log).toEqual(['cancel', 'read', 'cancel', 'read']);
+      expect(told).toHaveBeenCalledExactlyOnceWith({ cause: 'unconfirmed', mayOpen: false });
+    });
+
+    it('is done, and silent, once the read shows the stop gone', async () => {
+      const { log, told, run } = failing(unknown, [[]]);
+      await run();
+      expect(log).toEqual(['cancel', 'read']);
+      expect(told).toHaveBeenCalledExactlyOnceWith(undefined);
+    });
+
+    it('never tries again where the orders cannot be read again', async () => {
+      const { log, told, run } = failing(refused);
+      await run();
+      expect(log).toEqual(['cancel']);
+      expect(told).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cause: 'refused' }));
+    });
+
+    it('leaves the stop when the side is open again by then', async () => {
+      const h = failing(refused, [[stop]]);
+      h.deps.cancel.mockImplementation(async () => {
+        h.log.push('cancel');
+        h.exchange.store.positions = [long];
+        throw refused();
+      });
+      await h.run();
+      expect(h.log).toEqual(['cancel', 'read']);
+      expect(h.told).toHaveBeenCalledExactlyOnceWith({ cause: 'open', mayOpen: false });
+    });
+  });
+
+  it('hands over what it would leave behind with the answer, before the wait', async () => {
+    const { send, waits } = setup({}, { orders: [stop] });
+    void send(close());
+    await pass(1_000);
+    expect(waits).toEqual([
+      {
+        firingId: 'f1',
+        orderIds: ['sl-1'],
+        message: expect.objectContaining({ key: 'trade.spike-trigger-stops-kept-unproven' }),
+      },
+    ]);
+  });
+
+  it('says nothing of stops once its host is gone', async () => {
+    const { send, exchange, executor } = setup({}, { orders: [stop] });
+    const told = vi.fn();
+    void send(close()).then(told);
+    Object.assign(exchange.store, gone, { loaded: partial });
+    await pass(5_000);
+    executor.dispose();
+    await pass(60_000);
+    expect(told).toHaveBeenCalledExactlyOnceWith('interrupted');
+  });
+
+  it.each([
+    ['names only another market as missing', { ...gone, loaded: partial, positionsCompleteExcept: ['NEW-PERP'] }],
+    ['shows it at zero', flatRow],
+  ])('drops the stop when a current list %s', async (_, after) => {
+    const { send, deps, exchange } = setup({}, { orders: [stop] });
+    void send(close());
+    await pass(1_000);
+    Object.assign(exchange.store, after);
+    await pass(2_000);
+    expect(deps.cancel).toHaveBeenCalledWith([stop]);
   });
 
   it('is refused on a side locked since the firing was planned', async () => {

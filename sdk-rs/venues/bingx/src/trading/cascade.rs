@@ -275,6 +275,11 @@ impl Links {
             .map(|id| id.trim().to_ascii_lowercase())
             .find_map(|id| split_stem(&id).map(|(stem, _)| stem.to_owned()))
     }
+    /// Whether nothing tells which entry this leg was placed with, if any.
+    pub(super) fn unlinked(&self, leg: &Order) -> bool {
+        let known = [leg.client_order_id.as_deref(), self.get(&leg.id)];
+        self.stem(leg).is_none() && !known.into_iter().flatten().any(plain_id)
+    }
     fn unknown(&self, id: &str) -> bool {
         self.placed
             .iter()
@@ -2052,6 +2057,9 @@ fn row(data: Option<&serde_json::value::RawValue>) -> Option<Row> {
     }
 }
 fn reply(status: u16, body: &str) -> Result<Reply<'_>, String> {
+    if status == 0 {
+        return Err("no answer".into());
+    }
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status}"));
     }
@@ -2073,6 +2081,14 @@ pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
         "FAILED" | "REJECTED" => Some(OrderEnd::Cancelled),
         _ => row.cancelled().then_some(OrderEnd::Cancelled),
     }
+}
+/// The order's own row shows it cancelled with a fill of exactly zero.
+pub(super) fn cancelled_unfilled(body: &str, id: &str) -> bool {
+    order_end(body, id) == Some(OrderEnd::Cancelled)
+        && serde_json::from_str::<Reply<'_>>(body)
+            .ok()
+            .and_then(|reply| row(reply.data)?.filled())
+            == Some(0.0)
 }
 fn read_step(link: Link, params: Params) -> Step {
     Step {
@@ -2184,6 +2200,11 @@ impl Cascade {
     /// Probes a linked entry's cancel queued, to follow every cancel in the command.
     pub(super) fn deferred(&mut self) -> Vec<Step> {
         std::mem::take(&mut self.deferred)
+    }
+
+    /// The entry's own row is asked for, and decides its legs.
+    pub(super) fn reading(&self, index: usize) -> bool {
+        self.entries[index].state == State::Reading
     }
 
     pub(super) fn sent(&mut self, link: Link) {

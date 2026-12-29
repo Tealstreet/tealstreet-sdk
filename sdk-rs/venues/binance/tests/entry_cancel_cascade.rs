@@ -74,7 +74,7 @@ fn ready_from(options: Options, hedged: bool, rows: &str, algos: &str) -> Harnes
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h
 }
@@ -466,6 +466,16 @@ fn a_terminal_leg_read_ends_its_held_row_as_the_private_stream_would() {
     }
 }
 
+/// Nothing else may happen on a quiet account, so that answer itself asks for the list.
+#[test]
+fn a_leg_binance_no_longer_finds_is_followed_by_a_list_read() {
+    let mut h =
+        cancel_sl_only_entry_with_held_leg(r#"{"code":-2013,"msg":"Order does not exist."}"#);
+    assert!(!h.has_request("/fapi/v1/openAlgoOrders"));
+    h.advance(10_000.0);
+    assert!(h.has_request("/fapi/v1/openAlgoOrders"), "{:?}", h.paths());
+}
+
 #[test]
 fn a_settled_missing_leg_leaves_its_held_row_to_the_orders_snapshot() {
     let mut h =
@@ -475,8 +485,12 @@ fn a_settled_missing_leg_leaves_its_held_row_to_the_orders_snapshot() {
         h.engine.store().order("201").map(|order| order.status),
         Some(OrderStatus::Open)
     );
-    // The next periodic snapshot, not one fenced by the cascade, settles it.
-    h.advance(30_000.0);
+    // The next snapshot, not one fenced by the cascade, settles it. The clock's jump past the
+    // entry's age idled the stream out, so that is the one its reopening asks for.
+    h.advance(10_000.0);
+    h.respond("/fapi/v1/listenKey", 200, r#"{"listenKey":"reopened"}"#);
+    let socket = h.socket("/private/ws").unwrap();
+    h.event(Event::WsOpened { socket });
     while h.has_request("/fapi/v1/openAlgoOrders") {
         h.respond("/fapi/v1/openOrders", 200, "[]");
         h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
@@ -821,7 +835,7 @@ fn pm_ready_for_entry(algos: &str, mark: char) -> Harness {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h
 }
@@ -947,7 +961,7 @@ fn coin_ready() -> Harness {
     h.respond("/dapi/v1/openAlgoOrders", 200, "[]");
     let socket = h.socket("/ws/coin-key").unwrap();
     h.event(Event::WsOpened { socket });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h
 }
@@ -2221,7 +2235,7 @@ fn rest_only_ready() -> Harness {
             h.event(Event::WsOpened { socket });
         }
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h
 }

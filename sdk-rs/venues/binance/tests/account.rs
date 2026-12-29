@@ -29,7 +29,8 @@ fn credentials() -> Options {
 }
 
 /// A private engine with the account loaded and the user stream open.
-fn ready() -> Harness {
+/// Everything listed and the public sockets open; the account stream still connecting.
+fn started_before_the_stream_opens() -> Harness {
     let mut h = Harness::started(credentials());
     h.respond("/fapi/v1/exchangeInfo", 200, support::EXCHANGE_INFO);
     h.respond("/fapi/v1/leverageBracket", 200, r#"[{"symbol":"BTCUSDT","brackets":[{"bracket":1,"initialLeverage":125,"notionalCap":50000}]}]"#);
@@ -51,12 +52,25 @@ fn ready() -> Harness {
     h.respond("/fapi/v3/account", 200, ACCOUNT);
     h.respond("/fapi/v1/openOrders", 200, OPEN_ORDERS);
     h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
-    for path in ["/public/ws", "/market/ws", "/private/ws"] {
+    for path in ["/public/ws", "/market/ws"] {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
     h
+}
+
+fn ready() -> Harness {
+    let mut h = started_before_the_stream_opens();
+    let socket = h.socket("/private/ws").unwrap();
+    h.event(Event::WsOpened { socket });
+    h.answer_open_reads();
+    h
+}
+
+fn pushed(id: u64) -> String {
+    format!(
+        r#"{{"e":"ORDER_TRADE_UPDATE","E":1568879465651,"T":1568879465650,"o":{{"s":"BTCUSDT","c":"{id}","S":"SELL","o":"LIMIT","f":"GTC","q":"0.002","p":"97000","ap":"0","sp":"0","x":"NEW","X":"NEW","i":{id},"l":"0","z":"0","L":"0","T":1568879465650,"t":0,"b":"0","a":"0","m":false,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false,"rp":"0"}}}}"#
+    )
 }
 
 fn place(h: &mut Harness, command: u32, orders: Vec<PlaceOrderOpts>) {
@@ -207,7 +221,7 @@ fn ready_from(mut h: Harness) -> Harness {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 
@@ -1157,6 +1171,54 @@ fn a_reopened_user_stream_lists_orders_at_once() {
     assert!(!h.engine.store().loaded().orders_stale);
 }
 
+/// An order placed between the startup list and the first stream open is pushed to no one, so
+/// the open lists at once. That is the whole cost: nothing lists again ten seconds later.
+#[test]
+fn the_first_stream_open_lists_an_order_placed_before_it() {
+    let mut h = started_before_the_stream_opens();
+    assert!(h.engine.store().loaded().orders && !h.has_request("/fapi/v1/openOrders"));
+    let socket = h.socket("/private/ws").unwrap();
+    h.event(Event::WsOpened { socket });
+    let placed = OPEN_ORDERS.replacen("8389765519993909000", "9990001", 1);
+    assert_ne!(placed, OPEN_ORDERS);
+    h.respond("/fapi/v1/openOrders", 200, &placed);
+    h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
+    assert!(h.engine.store().order("9990001").is_some());
+    advance_with_account_replies(&mut h, 15_000.0);
+    for path in ["/openOrders", "/openAlgoOrders"] {
+        assert_eq!(h.answered_count(path), 2, "{path}");
+        assert!(!h.has_request(&format!("/fapi/v1{path}")));
+    }
+}
+
+/// A burst is one read, yet a new event every few seconds cannot put that read off for good.
+#[test]
+fn steady_order_events_cannot_postpone_the_list_past_thirty_seconds() {
+    let mut h = ready();
+    for event in 0..10 {
+        assert!(!h.has_request("/fapi/v1/openOrders"), "event {event}");
+        h.message("/private/ws", &pushed(9_990_000 + event));
+        h.advance(3_000.0);
+    }
+    assert!(h.has_request("/fapi/v1/openOrders"));
+}
+
+/// A list read that was out when an order event's own read fell due may predate the event.
+#[test]
+fn a_read_due_while_another_is_out_follows_it() {
+    let mut h = ready();
+    h.message("/private/ws", &pushed(9_990_001));
+    h.advance(10_000.0);
+    assert!(h.has_request("/fapi/v1/openOrders"));
+    h.message("/private/ws", &pushed(9_990_002));
+    h.advance(10_000.0);
+    let listed = h.answered_count("/openOrders");
+    h.respond("/fapi/v1/openOrders", 200, OPEN_ORDERS);
+    h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
+    assert_eq!(h.answered_count("/openOrders"), listed + 1);
+    assert!(h.has_request("/fapi/v1/openOrders"), "{:?}", h.paths());
+}
+
 /// A list asked for during the gap proves nothing about it, so another follows.
 #[test]
 fn a_list_in_flight_at_the_reopen_is_followed_by_another() {
@@ -1641,7 +1703,7 @@ fn risk_row(side: &str, amount: &str) -> String {
 #[test]
 fn a_skipped_position_row_with_no_stored_leg_is_an_error_logged_once_until_it_maps() {
     let mut h = ready();
-    h.advance(10_000.0);
+    h.order_read_due();
     h.respond("/fapi/v1/openOrders", 200, OPEN_ORDERS);
     h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
     let malformed = risk_row("SHORT", "-0.050").replace(r#""entryPrice":"95000.0","#, "");
@@ -2150,10 +2212,10 @@ fn a_fills_start_with_no_end_walks_every_seven_day_window_to_now() {
 // Live, 1 attempt in 5: a fill between the REST snapshot and the subscribe stayed lost for 75 s.
 #[test]
 fn the_first_private_open_reads_orders_and_positions() {
-    let mut h = ready();
-    assert_eq!(h.answered_count("ositionRisk"), 2, "startup, then the open");
-    h.advance(10_000.0);
-    assert!(h.has_request("/fapi/v1/openOrders"));
+    let h = ready();
+    for read in ["ositionRisk", "/openOrders", "/openAlgoOrders"] {
+        assert_eq!(h.answered_count(read), 2, "{read}: startup, then the open");
+    }
 }
 
 #[test]
@@ -2515,12 +2577,7 @@ fn a_put_back_of_unknown_outcome_claims_no_protection() {
 
 /// A stale snapshot that misses both resting rows drops them.
 fn lose_usd_m_rows(h: &mut Harness) {
-    for _ in 0..120 {
-        if h.has_request("/fapi/v1/openOrders") {
-            break;
-        }
-        h.advance(1_000.0);
-    }
+    h.order_read_due();
     h.respond("/fapi/v1/openOrders", 200, "[]");
     h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
     assert!(h.engine.store().lost_order("8389765519993909000").is_some());
@@ -2585,12 +2642,7 @@ fn usd_m_lost_limit_and_stop_rows_still_cancel_by_their_own_ids() {
 #[test]
 fn review_b_a_lost_row_the_stream_reports_filled_is_not_cancelled_as_success() {
     let mut h = ready();
-    for _ in 0..120 {
-        if h.has_request("/fapi/v1/openOrders") {
-            break;
-        }
-        h.advance(1_000.0);
-    }
+    h.order_read_due();
     h.respond("/fapi/v1/openOrders", 200, "[]");
     h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
     assert!(h.engine.store().order("8389765519993909000").is_none());
@@ -2618,12 +2670,7 @@ fn review_b_a_lost_row_the_stream_reports_filled_is_not_cancelled_as_success() {
 #[test]
 fn review_b_a_lost_algo_the_stream_reports_triggered_is_not_cancelled() {
     let mut h = ready();
-    for _ in 0..120 {
-        if h.has_request("/fapi/v1/openOrders") {
-            break;
-        }
-        h.advance(1_000.0);
-    }
+    h.order_read_due();
     h.respond("/fapi/v1/openOrders", 200, "[]");
     h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
     assert!(h.engine.store().order("2146760").is_none());
