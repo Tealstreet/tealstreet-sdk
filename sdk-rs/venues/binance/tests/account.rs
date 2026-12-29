@@ -1203,6 +1203,22 @@ fn steady_order_events_cannot_postpone_the_list_past_thirty_seconds() {
     assert!(h.has_request("/fapi/v1/openOrders"));
 }
 
+/// A list read that was out when an order event's own read fell due may predate the event.
+#[test]
+fn a_read_due_while_another_is_out_follows_it() {
+    let mut h = ready();
+    h.message("/private/ws", &pushed(9_990_001));
+    h.advance(10_000.0);
+    assert!(h.has_request("/fapi/v1/openOrders"));
+    h.message("/private/ws", &pushed(9_990_002));
+    h.advance(10_000.0);
+    let listed = h.answered_count("/openOrders");
+    h.respond("/fapi/v1/openOrders", 200, OPEN_ORDERS);
+    h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
+    assert_eq!(h.answered_count("/openOrders"), listed + 1);
+    assert!(h.has_request("/fapi/v1/openOrders"), "{:?}", h.paths());
+}
+
 /// A list asked for during the gap proves nothing about it, so another follows.
 #[test]
 fn a_list_in_flight_at_the_reopen_is_followed_by_another() {
