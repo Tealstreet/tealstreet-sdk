@@ -456,6 +456,7 @@ mod tests {
         assert!(links.get("e0").is_some() && links.get("s0").is_some());
         assert!(!links.incomplete);
         assert_eq!(links.dropped_open(), 0);
+        assert!(!links.may_have_legs("e5"));
 
         links.remember("newer-entry", Some(&entry(count + 1)));
         assert_eq!(links.get("e0"), None);
@@ -490,6 +491,8 @@ mod tests {
         let bytes = serde_json::to_vec(&merged).unwrap();
         new.merge_shared(merged).unwrap();
         assert_eq!(new.dropped_open(), 2);
+        // Its own record never held them, yet an order may still have their TP/SL.
+        assert!(!new.incomplete && new.may_have_legs("e0"));
         let again = new.export_shared(&jobs, &store).unwrap();
         assert_eq!(serde_json::to_vec(&again).unwrap(), bytes);
     }

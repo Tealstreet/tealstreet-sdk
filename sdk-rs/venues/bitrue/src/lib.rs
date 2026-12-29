@@ -875,6 +875,10 @@ impl Bitrue {
     }
 }
 impl Venue for Bitrue {
+    /// Spot `exchangeInfo` `orders_user_seconds`: 200 in 10 s per user. Futures publish no number.
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::per(200, 10_000))
+    }
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true

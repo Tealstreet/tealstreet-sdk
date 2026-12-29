@@ -460,6 +460,13 @@ fn an_entry_already_gone_keeps_its_stop_unless_it_ended_unfilled() {
             assert_eq!(rows[0], own, "{read:?}");
             assert!(error.message.contains(words), "{}", error.message);
             assert!(error.message.contains("it was kept"), "{}", error.message);
+            for leg in ["11", "12"] {
+                let part = format!(
+                    "Order {leg} was not cancelled: part of its entry had already filled, so it was kept."
+                );
+                let told = matches!(read, Some(("canceled", fill)) if fill.parse::<f64>().is_ok_and(|fill| fill > 0.0));
+                assert_eq!(error.message.contains(&part), told, "{}", error.message);
+            }
         } else {
             assert!(matches!(run.end, Some(Ok(_))), "{read:?} {:?}", run.end);
         }
@@ -477,8 +484,7 @@ enum Lost {
 
 /// Cancels `ids` with entry 1 gone and its read lost: the algo IDs sent and the command's end.
 fn cancel_with_lost_read(ids: &[&str], lost: Lost) -> (Vec<String>, VenueError) {
-    let mut e = trading_engine();
-    e.store_mut().set_orders(vec![
+    let rows = vec![
         row("1", OrderType::Limit, &format!("{LINK}B")),
         row("2", OrderType::Limit, &format!("{OTHER_LINK}B")),
         row("11_sl", OrderType::StopLoss, &format!("{LINK}s")),
@@ -486,7 +492,22 @@ fn cancel_with_lost_read(ids: &[&str], lost: Lost) -> (Vec<String>, VenueError) 
         row("21_sl", OrderType::StopLoss, &format!("{OTHER_LINK}s")),
         row("22_tp", OrderType::TakeProfit, &format!("{OTHER_LINK}t")),
         row("31_sl", OrderType::StopLoss, "standalone"),
-    ]);
+    ];
+    let (mut sent, error) = cancel_rows_with_lost_read(rows, ids, &["1"], lost);
+    sent.retain(|id| !["1", "2", "read 1"].contains(&id.as_str()));
+    (sent, error)
+}
+
+/// The same for any resting orders, with every entry of `gone` closed and its read lost: every
+/// order ID sent, and each such read, in order.
+fn cancel_rows_with_lost_read(
+    rows: Vec<Order>,
+    ids: &[&str],
+    gone: &[&str],
+    lost: Lost,
+) -> (Vec<String>, VenueError) {
+    let mut e = trading_engine();
+    e.store_mut().set_orders(rows);
     let cancel = Command::CancelOrders {
         command: OWNER,
         ids: ids.iter().map(|id| (*id).to_owned()).collect(),
@@ -495,11 +516,18 @@ fn cancel_with_lost_read(ids: &[&str], lost: Lost) -> (Vec<String>, VenueError) 
     let mut out = prepared(&mut e, 8.);
     let (mut sent, mut ends) = (Vec::new(), Vec::new());
     let mut timers = Vec::new();
-    for step in 0..60 {
-        let now = 9. + 1_000. * f64::from(step);
+    for step in 0..4_000 {
+        if !ends.is_empty() {
+            break;
+        }
+        // Calls answer within 100 ms; a lost one runs into its own bound.
+        let now = 9. + 100. * f64::from(step);
         for action in std::mem::take(&mut out) {
             match &action {
-                Action::Http(r) if r.url.contains("ordId=1") => {
+                Action::Http(r)
+                    if (r.url.split_once("ordId=")).is_some_and(|(_, id)| gone.contains(&id)) =>
+                {
+                    sent.push(format!("read {}", r.url.split_once("ordId=").unwrap().1));
                     let (status, body) = match lost {
                         Lost::Status(status) => (status, ""),
                         Lost::Unreadable => (200, "<html>"),
@@ -540,10 +568,10 @@ fn cancel_with_lost_read(ids: &[&str], lost: Lost) -> (Vec<String>, VenueError) 
                     let mut rows: Vec<serde_json::Value> =
                         serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
                     for row in &mut rows {
-                        let algo = row["algoId"].as_str().map(str::to_owned);
-                        let gone = row["ordId"] == "1";
+                        let id = row["algoId"].as_str().or(row["ordId"].as_str());
+                        let gone = (row["ordId"].as_str()).is_some_and(|id| gone.contains(&id));
                         let (code, text) = if gone { GONE } else { ACCEPTED };
-                        sent.extend(algo);
+                        sent.extend(id.map(str::to_owned));
                         row["sCode"] = code.into();
                         row["sMsg"] = text.into();
                     }
@@ -794,4 +822,233 @@ fn an_unclear_cancel_is_never_sent_again() {
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
         assert_eq!(statuses(error), expected);
     }
+}
+
+/// Cancels entry 1, already cancelled unfilled, and `count` stops that aren't its own. `lost` gives
+/// the cancel of its own stop, then left unnamed, no answer. Returns the stops, those sent, the end.
+fn cancel_many(
+    count: usize,
+    lost: bool,
+) -> (Vec<String>, Vec<String>, Vec<Result<String, VenueError>>) {
+    let many: Vec<String> = (0..count).map(|at| (10_000 + at).to_string()).collect();
+    let mut rows = vec![
+        row("1", OrderType::Limit, &format!("{LINK}B")),
+        row("11_sl", OrderType::StopLoss, &format!("{LINK}s")),
+    ];
+    let stop = |id: &String| row(&format!("{id}_sl"), OrderType::StopLoss, "standalone");
+    rows.extend(many.iter().map(stop));
+    let mut e = trading_engine();
+    e.store_mut().set_orders(rows);
+    let mut ids = vec!["1".to_owned()];
+    // Named too, that stop waits for the entry's read, which then goes before every other stop.
+    ids.extend((!lost).then(|| "11_sl".to_owned()));
+    ids.extend(many.iter().map(|id| format!("{id}_sl")));
+    let cancel = Command::CancelOrders {
+        command: OWNER,
+        ids,
+    };
+    e.handle(8., Event::Command(cancel));
+    let mut out = prepared(&mut e, 8.);
+    let (mut sent, mut ends) = (Vec::new(), Vec::new());
+    for step in 0..400 {
+        let now = 9. + f64::from(step);
+        for action in std::mem::take(&mut out) {
+            match &action {
+                // It was placed without a take-profit.
+                Action::Http(r) if r.url.contains(&format!("{LINK}t")) => {
+                    let none = r#"{"code":"51603","msg":"Order does not exist","data":[]}"#;
+                    reply(&mut e, &action, none, now);
+                }
+                Action::Http(r) if r.method == Method::Get => {
+                    let row = if r.url.contains("order-algo?") {
+                        format!(
+                            r#"{{"instId":"BTC-USDT-SWAP","algoId":"11","algoClOrdId":"{LINK}s","ordType":"conditional","state":"live","side":"sell","sz":"1","slTriggerPx":"36000","slOrdPx":"-1","slTriggerPxType":"last","reduceOnly":"true"}}"#
+                        )
+                    } else {
+                        format!(
+                            r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{LINK}B","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}}"#
+                        )
+                    };
+                    reply(&mut e, &action, &envelope(&row), now);
+                }
+                Action::Http(r) => {
+                    let mut rows: Vec<serde_json::Value> =
+                        serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+                    if lost && rows.iter().any(|row| row["algoId"] == "11") {
+                        let error = "socket closed";
+                        let request = r.id;
+                        e.handle(now, Event::HttpFailed { request, error });
+                        continue;
+                    }
+                    for row in &mut rows {
+                        let gone = row["ordId"] == "1";
+                        let (code, text) = if gone { GONE } else { ACCEPTED };
+                        sent.extend(row["algoId"].as_str().map(str::to_owned));
+                        row["sCode"] = code.into();
+                        row["sMsg"] = text.into();
+                    }
+                    let body = serde_json::json!({"code":"2","msg":"","data":rows});
+                    reply(&mut e, &action, &body.to_string(), now);
+                }
+                Action::Notice(Notice::CommandFailed { error, .. }) => {
+                    ends.push(Err(error.clone()))
+                }
+                Action::Notice(Notice::CommandDone { result, .. }) => ends.push(Ok(result.clone())),
+                _ => {}
+            }
+        }
+        out = prepared(&mut e, now);
+    }
+    (many, sent, ends)
+}
+
+/// The bound of an entry's clean-up (120 calls) is not for the orders named beside it: 1,300 stops
+/// take 130 calls, and all of them go out.
+#[test]
+fn a_gone_entry_does_not_cut_a_large_cancel_short() {
+    for lost in [false, true] {
+        let (many, sent, ends) = cancel_many(1_300, lost);
+        assert!(many.iter().all(|id| sent.contains(id)), "{lost}");
+        assert_eq!(ends.len(), 1, "one terminal");
+        // The entry never had a take-profit here, so one it can't find is still warned about.
+        let error = ends[0].as_ref().expect_err("a leg is unconfirmed");
+        let rows = statuses(error);
+        assert_eq!(rows.len(), many.len() + 1 + usize::from(!lost));
+        assert_eq!(rows[0], if lost { "unknown" } else { "applied" });
+        assert!(rows[1..].iter().all(|row| row == "applied"), "{lost}");
+        let warned = error.message.contains("the stop-loss of cancelled entry 1");
+        assert_eq!(warned, lost, "{}", error.message);
+    }
+}
+
+/// The gone entry's read never answers, behind or before any number of batches: every plain order
+/// and every other stop is still cancelled, and only the entry's own stop is kept, by its ID.
+#[test]
+fn a_lost_read_of_a_gone_entry_stops_no_later_batch() {
+    // 2,500 orders take more batches than an entry's clean-up has calls.
+    for count in [25, 2_500] {
+        for lost in [Lost::Status(503), Lost::Dropped, Lost::TimedOut] {
+            let plain: Vec<String> = (0..count).map(|at| (10_000 + at).to_string()).collect();
+            let mut rows = vec![
+                row("1", OrderType::Limit, &format!("{LINK}B")),
+                row("11_sl", OrderType::StopLoss, &format!("{LINK}s")),
+                row("2", OrderType::Limit, &format!("{OTHER_LINK}B")),
+                row("21_sl", OrderType::StopLoss, &format!("{OTHER_LINK}s")),
+                row("22_tp", OrderType::TakeProfit, &format!("{OTHER_LINK}t")),
+                row("31_sl", OrderType::StopLoss, "standalone"),
+            ];
+            rows.extend(plain.iter().map(|id| row(id, OrderType::Limit, "plain")));
+            let mut ids = vec!["1", "11_sl", "2", "21_sl", "22_tp", "31_sl"];
+            ids.extend(plain.iter().map(String::as_str));
+            let (sent, error) = cancel_rows_with_lost_read(rows, &ids, &["1"], lost);
+            assert_eq!(sent.len(), count + 7, "{count} {lost:?}");
+            assert!(!sent.contains(&"11".to_owned()), "{count} {lost:?}");
+            let rows = statuses(&error);
+            assert_eq!(rows.len(), ids.len());
+            for (id, row) in ids.iter().zip(&rows) {
+                let expected = match *id {
+                    "1" => "unknown",
+                    "11_sl" => "notSent",
+                    _ => "applied",
+                };
+                assert_eq!(row, expected, "{count} {lost:?} {id}");
+            }
+            assert!(
+                error
+                    .message
+                    .ends_with("its entry wasn’t cancelled, so it was kept."),
+                "{count} {lost:?} {}",
+                error.message
+            );
+        }
+    }
+}
+
+fn plain_rows(ids: &[String]) -> impl Iterator<Item = Order> {
+    ids.iter().map(|id| row(id, OrderType::Limit, "plain"))
+}
+
+/// No plain cancel waits for a read: each may take 5 s, just when orders are filling.
+#[test]
+fn every_plain_batch_goes_out_before_a_gone_entry_is_read() {
+    let plain: Vec<String> = (0..44).map(|at| (10_000 + at).to_string()).collect();
+    let mut rows = vec![
+        row("1", OrderType::Limit, &format!("{LINK}B")),
+        row("11_sl", OrderType::StopLoss, &format!("{LINK}s")),
+        row("31_sl", OrderType::StopLoss, "standalone"),
+    ];
+    rows.extend(plain_rows(&plain));
+    let mut ids = vec!["1", "11_sl", "31_sl"];
+    ids.extend(plain.iter().map(String::as_str));
+    let (sent, error) = cancel_rows_with_lost_read(rows, &ids, &["1"], Lost::TimedOut);
+    let mut expected = vec!["1"];
+    expected.extend(plain.iter().map(String::as_str));
+    // The second read is the engine's own, for the trader's text.
+    expected.extend(["read 1", "31", "read 1"]);
+    assert_eq!(sent, expected);
+    assert_eq!(statuses(&error).len(), ids.len());
+}
+
+/// `count` closed entries, each with its own stop, spread over `plain` other orders. `read` of
+/// them are read, and only their own stops are kept.
+fn many_gone(count: usize, plain: usize, lost: Lost, read: usize) {
+    let plain: Vec<String> = (0..plain).map(|at| (10_000 + at).to_string()).collect();
+    let link = |at: usize| format!("{:014x}{}", 0x4415_b2ef_9600_u64 + at as u64, &LINK[14..]);
+    let entries: Vec<String> = (0..count).map(|at| (500 + at).to_string()).collect();
+    let algos: Vec<String> = (0..count).map(|at| format!("{}_sl", 700 + at)).collect();
+    let mut rows = Vec::new();
+    for at in 0..count {
+        rows.push(row(
+            &entries[at],
+            OrderType::Limit,
+            &format!("{}B", link(at)),
+        ));
+        rows.push(row(
+            &algos[at],
+            OrderType::StopLoss,
+            &format!("{}s", link(at)),
+        ));
+    }
+    rows.push(row("31_sl", OrderType::StopLoss, "standalone"));
+    rows.extend(plain_rows(&plain));
+    // The last entry is in the last batch, the others in the first ones.
+    let mut ids: Vec<&str> = entries[..count - 1].iter().map(String::as_str).collect();
+    ids.extend(plain.iter().map(String::as_str));
+    ids.push(&entries[count - 1]);
+    ids.extend(algos.iter().map(String::as_str));
+    ids.push("31_sl");
+    let gone: Vec<&str> = entries.iter().map(String::as_str).collect();
+    let (sent, error) = cancel_rows_with_lost_read(rows, &ids, &gone, lost);
+    // Reads behind the stops are the engine's own, for the trader's text.
+    let stops = sent.iter().position(|id| id == "31").expect("sent");
+    let was_read = |id: &&String| sent[..stops].contains(&format!("read {id}"));
+    assert_eq!(entries.iter().filter(was_read).count(), read, "{lost:?}");
+    let rows = statuses(&error);
+    assert_eq!(rows.len(), ids.len());
+    for (id, row) in ids.iter().zip(&rows) {
+        let expected = match *id {
+            id if gone.contains(&id) => "unknown",
+            id if algos.iter().any(|algo| algo == id) => "notSent",
+            _ => "applied",
+        };
+        assert_eq!(row, expected, "{id}");
+    }
+}
+
+/// Each read that comes back in time lets the next take a new bound. Twenty in a row without any
+/// answer end the reading: the entries left keep their stops, and every other cancel goes out.
+#[test]
+fn many_lost_reads_stop_no_other_cancel() {
+    for lost in [Lost::Status(503), Lost::Unreadable, Lost::Dropped] {
+        many_gone(45, 10, lost, 45);
+        // More reads than one bound has calls.
+        many_gone(150, 10, lost, 150);
+    }
+    many_gone(45, 10, Lost::TimedOut, 20);
+}
+
+/// However many plain batches went before, the closed entries are still read.
+#[test]
+fn gone_entries_are_read_behind_any_number_of_batches() {
+    many_gone(3, 2_900, Lost::TimedOut, 3);
 }

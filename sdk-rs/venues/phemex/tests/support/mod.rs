@@ -89,8 +89,10 @@ pub fn engine(options: Options) -> Engine<PhemexPerpetuals> {
 /// Immediate native fixtures use real routes at their most recent ingress time.
 /// Managed-boundary tests keep the raw Engine and control each host transition.
 pub struct PreparedEngine<V: safe_cex_engine::Venue> {
-    inner: Engine<V>,
+    pub inner: Engine<V>,
     now: f64,
+    /// Set to space a placement's orders as in production.
+    pub spaced: Option<safe_cex_engine::test_support::Routes>,
 }
 impl<V: safe_cex_engine::Venue> std::ops::Deref for PreparedEngine<V> {
     type Target = Engine<V>;
@@ -117,12 +119,19 @@ impl<V: safe_cex_engine::Venue> PreparedEngine<V> {
         self.inner.drain_actions().collect()
     }
     pub fn drain_actions(&mut self) -> std::vec::IntoIter<safe_cex_engine::Action> {
-        safe_cex_engine::test_support::prepared_actions(&mut self.inner, self.now).into_iter()
+        match &mut self.spaced {
+            Some(routes) => {
+                safe_cex_engine::test_support::spaced_actions(&mut self.inner, self.now, routes)
+            }
+            None => safe_cex_engine::test_support::prepared_actions(&mut self.inner, self.now),
+        }
+        .into_iter()
     }
 }
 pub fn prepared_engine(options: Options) -> PreparedEngine<PhemexPerpetuals> {
     PreparedEngine {
         inner: engine(options),
         now: 0.,
+        spaced: None,
     }
 }

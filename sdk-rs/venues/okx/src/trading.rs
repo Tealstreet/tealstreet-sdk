@@ -1,7 +1,9 @@
 //! Each command is one Preflight and one streamed serial Plan: ordered,
 //! non-retried writes, each call bounded on its own.
 use crate::{Okx, Pending, sign, wire};
-use safe_cex_engine::cancel_split::{CancelGroup, HELD_LEG, rows_by_order};
+use safe_cex_engine::cancel_split::{
+    CancelGroup, HELD_LEG, PART_FILLED_LEG, kept_leg, rows_by_order,
+};
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Released, Row, SatisfiedIntent, Verdict,
     WriteFact,
@@ -430,6 +432,8 @@ struct Job {
     brackets: Vec<Bracket>,
     /// Native ids of every regular order this command cancels, cascade read or not.
     cancelling_regular: Vec<String>,
+    /// Gone entries' reads sent under the bound now held.
+    bounded_reads: usize,
     /// Ids cancelled from a kept copy, whose row a snapshot dropped (TEAL-289).
     lost: Vec<String>,
     /// The order ids this plain cancel was asked for, leg suffixes kept.
@@ -620,7 +624,14 @@ impl Cascade {
 const NOTE_BUDGET: usize = 3_500;
 /// Without a cascade or an unlinked lot the detail is the plain cancel report.
 fn bounded_notes(cascade: &[Cascade], unlinked: &[String], notes: Vec<String>) -> String {
-    let detailed = notes.join_with(". ");
+    let mut detailed = String::new();
+    for note in &notes {
+        // A whole sentence brings its own full stop.
+        if !detailed.is_empty() {
+            detailed.push_str(if detailed.ends_with('.') { " " } else { ". " });
+        }
+        detailed.push_str(note);
+    }
     let cascade: Vec<&str> = cascade
         .iter()
         .filter(|c| c.bracket())
@@ -778,9 +789,9 @@ impl CancelReport {
         };
     }
 
-    /// A live entry keeps its stop: takes the legs of the refused `entries` out of the cancels
-    /// still to be sent, and reports each as not sent.
-    fn hold_legs(&mut self, entries: &[&str], steps: &mut VecDeque<Step>) {
+    /// A live or filled entry keeps its stop: takes the legs of `entries` out of the cancels
+    /// still to be sent, and reports each as not sent with `why`.
+    fn hold_legs(&mut self, entries: &[&str], why: &str, steps: &mut VecDeque<Step>) {
         let held: Vec<String> = (self.linked.iter())
             .filter(|(entry, _)| entries.contains(&entry.as_str()))
             .map(|(_, algo)| algo.clone())
@@ -798,8 +809,12 @@ impl CancelReport {
                 return true;
             }
             for row in out {
-                self.left.push(format!("{}: {HELD_LEG}", row.id()));
-                let error = VenueError::new(HELD_LEG).outcome(Outcome::NotSent);
+                if why == PART_FILLED_LEG {
+                    self.unconfirmed.push(kept_leg(row.id(), why));
+                } else {
+                    self.left.push(format!("{}: {why}", row.id()));
+                }
+                let error = VenueError::new(why).outcome(Outcome::NotSent);
                 let result = ElementResult::NotSent {
                     error: Some(Box::new(error)),
                 };
@@ -817,13 +832,8 @@ impl CancelReport {
 }
 /// 51400 covers a filled entry, whose stop now protects a position. So an entry with a named leg
 /// still to cancel is read first, and only a cancel with nothing filled lets that leg go.
-/// `independent`: the cancels behind a read still go out when it gets no answer.
-fn read_gone_entries(
-    job: &mut Job,
-    acks: &[Ack<'_>],
-    requested: &[Requested],
-    mut independent: impl FnMut() -> bool,
-) {
+/// The read waits behind the plain cancels, which no slow answer may hold up.
+fn read_gone_entries(job: &mut Job, acks: &[Ack<'_>], requested: &[Requested]) {
     let regular = |step: &Step| step.path == "/api/v5/trade/cancel-batch-orders";
     let at = (job.steps.iter().position(|step| !regular(step))).unwrap_or(job.steps.len());
     for (ack, target) in acks.iter().zip(requested) {
@@ -834,7 +844,7 @@ fn read_gone_entries(
         }
         let index = job.cancelling_regular.iter().position(|own| own == entry);
         match (index, step("/api/v5/trade/order", &(), 0, false)) {
-            (Some(index), Ok(mut read)) if independent() => {
+            (Some(index), Ok(mut read)) => {
                 read.query = Some(format!(
                     "instId={}&ordId={}",
                     safe_cex_engine::url::encode_component(&target.inst_id),
@@ -843,8 +853,45 @@ fn read_gone_entries(
                 read.cascade = Some(CascadeStep::Gone(index));
                 job.steps.insert(at, read);
             }
-            _ => job.cancel_report.hold_legs(&[entry], &mut job.steps),
+            _ => job
+                .cancel_report
+                .hold_legs(&[entry], HELD_LEG, &mut job.steps),
         }
+    }
+}
+/// Unanswered reads of 5 s each that one bound of 120 s has room for.
+const READS_PER_BOUND: usize = 20;
+/// Takes the bound for a gone entry's read only as that read goes out: with it, a lost read
+/// stops nothing else. A read that came back in time lets the next one take a new bound. An
+/// entry whose read gets none keeps its legs.
+fn admit_gone_read(cx: &mut Cx<'_, Pending>, job: &mut Job, context: &Context) {
+    while let Some(CascadeStep::Gone(index)) = job.steps.front().and_then(|step| step.cascade) {
+        if job.bounded_reads > 0 && cx.now < context.deadline() {
+            cx.end_independent_writes(context);
+            job.bounded_reads = 0;
+        }
+        let bounded = match job.bounded_reads {
+            0 => (cx.plan_independent_writes(context, 120, 120_000)).is_ok(),
+            reads => reads < READS_PER_BOUND,
+        };
+        if bounded {
+            job.bounded_reads += 1;
+            return;
+        }
+        job.steps.pop_front();
+        let entry = job.cancelling_regular[index].clone();
+        (job.cancel_report).hold_legs(&[&entry], HELD_LEG, &mut job.steps);
+    }
+}
+/// The bound is not for the orders the trader named, nor one read's for another entry's legs.
+fn end_cleanup(cx: &mut Cx<'_, Pending>, job: &mut Job, context: &Context) {
+    let next = job.steps.front().and_then(|step| step.cascade);
+    if matches!(next, Some(CascadeStep::Gone(_))) {
+        return;
+    }
+    let read = std::mem::take(&mut job.bounded_reads) > 0;
+    if read || next.is_none() {
+        cx.end_independent_writes(context);
     }
 }
 fn own_rows(
@@ -1017,6 +1064,8 @@ struct StopSwap {
     restore: VecDeque<Step>,
     /// OKX still held the old order's ID, so its put-back went out under a fresh one.
     renamed: bool,
+    /// The bracket the old order belongs to, taken before its cancel ends it.
+    link: Option<String>,
     /// Why the replacement isn't there: OKX refused it, or it never left.
     refusal: Option<VenueError>,
 }
@@ -1038,19 +1087,58 @@ struct TrailingSource {
 }
 impl StopSwap {
     /// `None` until the old order's cancel landed: it may still stand.
+    /// Then it names what is left with nothing proven in the old order's place.
     fn left_behind(&self, end: SwapEnd) -> Option<String> {
         let restoring = match self.phase {
             SwapPhase::Cancel => return None,
             SwapPhase::Replace => false,
-            SwapPhase::Restore => self.refused(),
+            SwapPhase::Restore => true,
         };
-        // With a replacement that never left, a refusal here is the put-back's alone.
-        let end = if self.phase == SwapPhase::Restore && !restoring && end == SwapEnd::Refused {
-            SwapEnd::NotSent
+        let old = self.source.old();
+        let symbol = &old.symbol;
+        let what = if old.kind == OrderType::TakeProfit {
+            "take profit"
         } else {
-            end
+            "stop"
         };
-        Some(self.source.left_behind(restoring, end))
+        let trailing = matches!(self.source, SwapSource::Trailing(_));
+        Some(match (trailing, end) {
+            (true, SwapEnd::Unknown) if restoring && self.refused() => format!(
+                "Your {symbol} replacement {what} was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection."
+            ),
+            (true, SwapEnd::Unknown) => "Your old trailing stop was cancelled, but its replacement wasn’t confirmed, so this position may have no stop. Check your open orders before adding another stop.".into(),
+            (true, _) => "The old OKX trailing stop was canceled and could not be replaced; the position is unprotected".into(),
+            (false, SwapEnd::Unknown) if !restoring => "Your open order was cancelled, but its replacement wasn’t confirmed, so both your take profit and stop loss may be gone. Check your open orders before adding another.".into(),
+            // The web's `linked-pair-*` texts, word for word.
+            (false, SwapEnd::Unknown) if self.refused() => format!(
+                "Your {symbol} {what} was cancelled and OKX declined the linked pair. Putting the {what} back wasn’t confirmed. Check your open orders before adding protection."
+            ),
+            (false, SwapEnd::Unknown) => format!(
+                "Your {symbol} {what} was cancelled, but the linked pair was not sent. Putting the {what} back wasn’t confirmed. Check your open orders before adding protection."
+            ),
+            (false, SwapEnd::Refused) if !restoring => format!(
+                "Your {symbol} {what} was removed: its replacement was refused, please re-place it"
+            ),
+            (false, SwapEnd::Refused) if self.refused() => "Your open order was cancelled, but its replacement and the put-back were both refused, so these coins have no take profit or stop loss".into(),
+            (false, SwapEnd::NotSent) if self.refused() => format!(
+                "Your {symbol} {what} was cancelled, OKX declined the linked pair, and the {what} could not be put back. These coins have no protection; please re-place it."
+            ),
+            (false, _) => format!(
+                "Your {symbol} {what} was cancelled, but the linked pair was not sent and the {what} could not be put back. These coins have no protection; please re-place it."
+            ),
+        })
+    }
+    /// `message` when the put-back couldn't be prepared either. A pair's last sentence says so
+    /// itself, so only the second reason is added, if it is another one.
+    fn unprepared(&self, message: &str, reason: safe_cex_engine::request_context::Error) -> String {
+        let reason = reason.to_string();
+        match self.source {
+            SwapSource::Trailing(_) => {
+                format!("{message}; restoring the original order couldn’t be prepared: {reason}")
+            }
+            SwapSource::Pair(_) if message == reason => reason,
+            SwapSource::Pair(_) => format!("{message}; {reason}"),
+        }
     }
     /// Whether OKX itself refused the replacement.
     fn refused(&self) -> bool {
@@ -1071,41 +1159,11 @@ impl SwapSource {
         }
     }
 
-    /// What is left once the old order's cancel landed and nothing is proven in its place.
-    /// `restoring`: the replacement was refused, and `end` is the put-back's.
-    fn left_behind(&self, restoring: bool, end: SwapEnd) -> String {
-        let old = match self {
+    /// The order being replaced.
+    fn old(&self) -> &Order {
+        match self {
             Self::Trailing(trailing) => &trailing.original.order,
             Self::Pair(pair) => &pair.resting,
-        };
-        let symbol = &old.symbol;
-        let what = if old.kind == OrderType::TakeProfit {
-            "take profit"
-        } else {
-            "stop"
-        };
-        if restoring && end == SwapEnd::Unknown {
-            return format!(
-                "Your {symbol} replacement {what} was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection."
-            );
-        }
-        if matches!(self, Self::Trailing(_)) {
-            return if end == SwapEnd::Unknown {
-                "Your old trailing stop was cancelled, but its replacement wasn’t confirmed, so this position may have no stop. Check your open orders before adding another stop.".into()
-            } else {
-                "The old OKX trailing stop was canceled and could not be replaced; the position is unprotected".into()
-            };
-        }
-        match (restoring, end) {
-            (_, SwapEnd::Unknown) => "Your open order was cancelled, but its replacement wasn’t confirmed, so both your take profit and stop loss may be gone. Check your open orders before adding another.".into(),
-            (true, SwapEnd::Refused) => "Your open order was cancelled, but its replacement and the put-back were both refused, so these coins have no take profit or stop loss".into(),
-            (true, SwapEnd::NotSent) => format!(
-                "Your {symbol} {what} was removed: its replacement was refused and the put-back could not be sent, please re-place it"
-            ),
-            (false, SwapEnd::Refused) => format!(
-                "Your {symbol} {what} was removed: its replacement was refused, please re-place it"
-            ),
-            (false, SwapEnd::NotSent) => "protection is not in place; re-place it now".into(),
         }
     }
 
@@ -1947,6 +2005,10 @@ impl Okx {
             phase: SwapPhase::Cancel,
             restore,
             renamed: false,
+            link: (self.trading.link(native_id(&resting.id)))
+                .or(resting.client_order_id.as_deref())
+                .filter(|id| id.is_ascii() && reserved_link_id(id))
+                .map(str::to_owned),
             refusal: None,
         });
         result.continue_cancel_errors = false;
@@ -2379,6 +2441,7 @@ impl Okx {
     /// What a linked entry, its sibling lots and their legs share in their client IDs.
     pub(crate) fn bracket_stem(&self, order: &Order) -> Option<String> {
         (self.trading.link(&order.id))
+            .or_else(|| self.trading.link(native_id(&order.id)))
             .or(order.client_order_id.as_deref())
             .filter(|id| id.is_ascii() && reserved_link_id(id))
             .map(leg_stem)
@@ -2907,6 +2970,7 @@ impl Okx {
                 phase: SwapPhase::Cancel,
                 restore: VecDeque::from([restore]),
                 renamed: false,
+                link: None,
                 refusal: None,
             });
             result.replacing_stop = Some((o.symbol.clone(), o.side, o.kind));
@@ -3051,10 +3115,10 @@ impl Okx {
                     return self.issue(cx, command, slot);
                 }
                 // A put-back is owed because of an earlier failure: both reasons are kept.
-                let first = (self.trading.jobs.get(&command))
-                    .and_then(|job| job.swap.as_ref()?.refusal.as_ref());
+                let swap = (self.trading.jobs.get(&command)).and_then(|job| job.swap.as_ref());
+                let first = swap.and_then(|swap| Some((swap, swap.refusal.as_ref()?)));
                 let error = VenueError::new(match first {
-                    Some(first) => unprepared(&first.message, reason),
+                    Some((swap, first)) => swap.unprepared(&first.message, reason),
                     None => error.message,
                 });
                 return self.end(cx, command, None, error, false);
@@ -3498,9 +3562,16 @@ impl Okx {
                     .then(|| crate::gone_order::order_end(response.body, &entry))
                     .flatten();
                 let row = rows.ok().and_then(|rows| rows.into_iter().next());
-                let unfilled = (row.as_ref()).is_some_and(|row| row.acc_fill_sz.parse() == Ok(0.0));
-                if end != Some(OrderEnd::Cancelled) || !unfilled {
-                    job.cancel_report.hold_legs(&[&entry], &mut job.steps);
+                let filled = (row.as_ref()).and_then(|row| row.acc_fill_sz.parse::<f64>().ok());
+                let kept = match (end, filled) {
+                    (Some(OrderEnd::Cancelled), Some(0.0)) => None,
+                    (Some(OrderEnd::Cancelled), Some(filled)) if filled > 0.0 => {
+                        Some(PART_FILLED_LEG)
+                    }
+                    _ => Some(HELD_LEG),
+                };
+                if let Some(why) = kept {
+                    (job.cancel_report).hold_legs(&[&entry], why, &mut job.steps);
                 }
                 if let Some(end) = end {
                     let market = row.and_then(|row| cx.store.market_by_id(row.inst_id));
@@ -3516,6 +3587,7 @@ impl Okx {
         for (offset, next) in follow.into_iter().enumerate() {
             job.steps.insert(offset, next);
         }
+        admit_gone_read(cx, job, &request.context);
         let plan = job.plan.clone().expect("admitted Plan");
         if job.steps.is_empty() {
             if let Some(refusal) = (job.cancel_report).refusal(response.status, &job.cascade) {
@@ -3526,7 +3598,10 @@ impl Okx {
         }
         let call = next_call(job);
         match cx.continue_serial_plan(&plan, &request.slot, &request.context, call) {
-            Ok(slot) => self.issue(cx, request.command, slot),
+            Ok(slot) => {
+                end_cleanup(cx, job, &request.context);
+                self.issue(cx, request.command, slot)
+            }
             Err(reason) => {
                 let error = VenueError::new(reason.venue_error().message);
                 self.end(cx, request.command, Some(&request), error, false);
@@ -4068,6 +4143,10 @@ impl Okx {
                     );
                 }
             };
+            // A leg put back still belongs to its entry, whatever ID it now has.
+            let carried = (job.swap.as_ref())
+                .filter(|swap| swap.phase == SwapPhase::Restore)
+                .and_then(|swap| swap.link.clone());
             self.account.revision += 1;
             for (ack, identity) in acks.iter().zip(identities) {
                 if !ack.s_code.is_empty() && ack.s_code != "0" {
@@ -4088,11 +4167,13 @@ impl Okx {
                         .cl_ord_id
                         .clone()
                         .filter(|id| entry_link(Some(id)).is_some() || unlinked_lot(id));
-                    let family = (identity.cl_ord_id.as_deref())
+                    let family = (carried.as_deref())
+                        .or(identity.cl_ord_id.as_deref())
                         .or(identity.algo_cl_ord_id.as_deref())
                         .filter(|id| id.is_ascii() && reserved_link_id(id))
                         .map(leg_stem);
-                    TradingState::remember_link(&mut self.trading.links, id, link.as_deref());
+                    let known = link.as_deref().or(carried.as_deref());
+                    TradingState::remember_link(&mut self.trading.links, id, known);
                     self.trading.acknowledged.insert(
                         id.into(),
                         Acknowledged {
@@ -4429,11 +4510,9 @@ impl Okx {
                 .filter(|(ack, _)| !matches!(ack.s_code, "" | "0" | "51400"))
                 .map(|(_, target)| target.id())
                 .collect();
-            job.cancel_report.hold_legs(&refused, &mut job.steps);
-            read_gone_entries(job, &acks, &requested, || {
-                let admitted = cx.plan_independent_writes(&request.context, 120, 120_000);
-                admitted.is_ok()
-            });
+            job.cancel_report
+                .hold_legs(&refused, HELD_LEG, &mut job.steps);
+            read_gone_entries(job, &acks, &requested);
             // 51400 covers a fill too: each such order's own status decides (TEAL-1262).
             for (ack, target) in acks.iter().zip(&requested) {
                 if ack.s_code == "51400" {
@@ -4477,6 +4556,7 @@ impl Okx {
         } else {
             job.effective = true;
         }
+        admit_gone_read(cx, job, &request.context);
         let cancel_refusal = if job.steps.is_empty() {
             job.cancel_report.refusal(response.status, &job.cascade)
         } else {
@@ -4501,7 +4581,12 @@ impl Okx {
         } else {
             let (call, swaps) = (next_call(job), job.swap.is_some());
             match self.next_slot(cx, &plan, &request, call) {
-                Ok(slot) => self.issue(cx, request.command, slot),
+                Ok(slot) => {
+                    if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+                        end_cleanup(cx, job, &request.context);
+                    }
+                    self.issue(cx, request.command, slot)
+                }
                 Err(reason) => {
                     let mut error = VenueError::new(reason.venue_error().message);
                     if swaps {
@@ -4672,7 +4757,7 @@ impl Okx {
         if !uncertain && error.outcome == Some(Outcome::NotSent) {
             match self.put_back(cx, &request, &error) {
                 Some(Ok(())) => return,
-                Some(Err(reason)) => error.message = unprepared(&error.message, reason),
+                Some(Err(message)) => error.message = message,
                 None => {}
             }
         }
@@ -4757,18 +4842,25 @@ impl Okx {
         cx.continue_serial_plan(plan, &request.slot, &request.context, call)
     }
 
-    /// Sends the put-back after `request`. `None` when there is none to send.
+    /// Sends the put-back after `request`, or returns the message when it can't be prepared.
+    /// `None` when there is none to send.
     fn put_back(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: &Request,
         error: &VenueError,
-    ) -> Option<Result<(), safe_cex_engine::request_context::Error>> {
+    ) -> Option<Result<(), String>> {
         let plan = self.start_put_back(request.command, error)?;
-        Some(
-            self.next_slot(cx, &plan, request, SERIAL)
-                .map(|slot| self.issue(cx, request.command, slot)),
-        )
+        Some(match self.next_slot(cx, &plan, request, SERIAL) {
+            Ok(slot) => {
+                self.issue(cx, request.command, slot);
+                Ok(())
+            }
+            Err(reason) => {
+                let swap = (self.trading.jobs.get(&request.command)?.swap.as_ref())?;
+                Err(swap.unprepared(&error.message, reason))
+            }
+        })
     }
 
     /// Fails the job under its owner. After a step took effect a later
@@ -4802,9 +4894,9 @@ impl Okx {
         {
             match self.put_back(cx, request, &error) {
                 Some(Ok(())) => return,
-                Some(Err(reason)) => {
+                Some(Err(message)) => {
                     sent = false;
-                    error.message = unprepared(&error.message, reason);
+                    error.message = message;
                 }
                 None => {}
             }
@@ -4895,6 +4987,14 @@ impl Okx {
             (false, false) => SwapEnd::NotSent,
         };
         let left_behind = job.swap.as_ref().and_then(|a| a.left_behind(swap_end));
+        // Why the pair isn't there comes first, whatever then stopped the put-back.
+        if let Some(swap) = &job.swap
+            && matches!(swap.source, SwapSource::Pair(_))
+            && let Some(first) = &swap.refusal
+            && !error.message.starts_with(&first.message)
+        {
+            error.message = format!("{}; {}", first.message, error.message);
+        }
         if let Some(words) = &left_behind
             && error.protection != Some(safe_cex_engine::error::Protection::Restored)
         {
@@ -4976,7 +5076,13 @@ impl Okx {
         if !job.ids.is_empty() {
             error = error.partial_ids(&job.ids);
         }
+        let restored = error.protection == Some(safe_cex_engine::error::Protection::Restored);
         for (id, status) in std::mem::take(&mut job.optimistic) {
+            // Its put-back carries the same client ID, which must name one row.
+            if restored && left_behind.is_some() {
+                cx.store.remove_orders(&[&id]);
+                continue;
+            }
             if !uncertain
                 && cx.store.order(&id).is_some_and(|o| {
                     matches!(o.status, OrderStatus::Updating | OrderStatus::Canceling)
@@ -5396,9 +5502,6 @@ fn reporting_identity(step: &Step, index: Option<usize>) -> Option<String> {
         .or(row.ord_id)
         .or(row.algo_id)
 }
-fn unprepared(message: &str, reason: safe_cex_engine::request_context::Error) -> String {
-    format!("{message}; restoring the original order couldn’t be prepared: {reason}")
-}
 fn next_call(job: &Job) -> SerialCall {
     if job.lookup.is_some()
         || job.symbol_read.is_some()
@@ -5697,6 +5800,7 @@ fn job(steps: Vec<Step>, finish: Finish) -> Job {
         cascade: Vec::new(),
         brackets: Vec::new(),
         cancelling_regular: Vec::new(),
+        bounded_reads: 0,
         lost: Vec::new(),
         named: Vec::new(),
     }

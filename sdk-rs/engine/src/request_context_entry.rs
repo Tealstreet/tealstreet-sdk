@@ -246,6 +246,16 @@ impl<P> Io<P> {
         }
         self.core.command_waits.receive(command, deadline);
     }
+    /// Orders of one placement are spaced together while its wait is live.
+    pub(super) fn note_placement(&mut self, id: CommandId, command: &Command) {
+        if let Command::PlaceOrders { orders, .. } = command {
+            let core = &mut self.core;
+            let waits = &core.command_waits;
+            let deadline = waits.stamp(id).map(|(_, at)| at);
+            core.order_pace
+                .note(id, orders, deadline, |held| waits.stamp(held).is_some());
+        }
+    }
     pub(super) fn end_command_entry(&mut self) {
         self.core.command_entry = None;
     }
@@ -322,6 +332,7 @@ impl crate::engine::CoreIoRef<'_> {
             return true;
         }
         self.core.placement_acks.carries(receipt)
+            || self.core.order_pace.carries(receipt)
             || self.core.command_waits.batched.contains(&receipt)
     }
 

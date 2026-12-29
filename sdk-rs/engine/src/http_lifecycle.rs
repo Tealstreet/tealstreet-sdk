@@ -3597,6 +3597,18 @@ impl crate::engine::IoCore {
         Ok(())
     }
 
+    /// Asks at once for every order waiting for its turn, so a stopped placement ends now rather
+    /// than when its next order was due. The others wait again.
+    #[inline(never)]
+    pub(crate) fn wake_order_turns(&mut self, now: f64) {
+        let held = (self.managed_http.values())
+            .filter(|managed| managed.waiting_route.is_some())
+            .map(|managed| managed.timer);
+        for timer in held.chain(self.order_pace.turn.take()) {
+            self.actions.push(Action::SetTimer { timer, at_ms: now });
+        }
+    }
+
     #[inline(never)]
     fn prepare_http_signing(
         &mut self,
@@ -3620,10 +3632,25 @@ impl crate::engine::IoCore {
         if prepared.expires_at.is_some_and(|at| now >= at) {
             return Ok(SigningReadiness::Reprepare);
         }
-        match self
-            .http_pacing
-            .check(managed.lifecycle.context().pacing(), now)
-        {
+        let context = managed.lifecycle.context();
+        let wait = match self.http_pacing.check(context.pacing(), now) {
+            Ok(None) if context.operation() == Operation::Mutation => match context.owner() {
+                Owner::Command { id, .. } => match self.order_pace.take_turn(id, now) {
+                    crate::OrderTurn::Go => Ok(None),
+                    crate::OrderTurn::Wait(ms) => Ok(Some(now + ms)),
+                    crate::OrderTurn::Stop(reason) => {
+                        let mut error = VenueError::new(format!(
+                            "The remaining orders weren’t sent because {reason}."
+                        ));
+                        error.presents = true;
+                        return Err(Box::new((Error::Revoked, error)));
+                    }
+                },
+                _ => Ok(None),
+            },
+            wait => wait,
+        };
+        match wait {
             Err(error) => {
                 return Err(Box::new((
                     error,

@@ -267,6 +267,11 @@ impl Links {
             .find(|(known, _)| known == id)
             .and_then(|(_, client)| client.as_deref())
     }
+    /// Whether separate TP/SL orders this client placed may belong to entry `id`. A bracket
+    /// any tab dropped while open can no longer be named, so it may be this one.
+    pub(super) fn may_have_legs(&self, id: &str) -> bool {
+        self.unknown(id) || entry_link(self.get(id)).is_some() || self.dropped_open() > 0
+    }
     /// The stem `order` was placed with, by its own client ID or its native ID here.
     pub(super) fn stem(&self, order: &Order) -> Option<String> {
         [order.client_order_id.as_deref(), self.get(&order.id)]
@@ -2083,12 +2088,10 @@ pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
     }
 }
 /// The order's own row shows it cancelled with a fill of exactly zero.
-pub(super) fn cancelled_unfilled(body: &str, id: &str) -> bool {
-    order_end(body, id) == Some(OrderEnd::Cancelled)
-        && serde_json::from_str::<Reply<'_>>(body)
-            .ok()
-            .and_then(|reply| row(reply.data)?.filled())
-            == Some(0.0)
+pub(super) fn cancelled_fill(body: &str, id: &str) -> Option<f64> {
+    order_end(body, id).filter(|end| *end == OrderEnd::Cancelled)?;
+    let reply = serde_json::from_str::<Reply<'_>>(body).ok()?;
+    row(reply.data)?.filled()
 }
 fn read_step(link: Link, params: Params) -> Step {
     Step {
@@ -2805,6 +2808,22 @@ impl Run {
             .kind(ErrorKind::Rejected)
             .outcome(Outcome::Rejected)
         })
+    }
+    /// `step` could not be issued, so nothing of it was sent: it is told like those behind it.
+    pub(super) fn refuse(&mut self, write: usize, step: Step, error: VenueError) -> VenueError {
+        self.writes.record_failure(write, &step.call, error.clone());
+        if let (
+            Call::Cancel {
+                link: Some(link), ..
+            },
+            Some(cascade),
+        ) = (&step.call, self.job.cascade.as_mut())
+        {
+            cascade.not_sent(*link, "its cancel wasn’t sent");
+        }
+        self.job.steps.push_front(step);
+        self.abandon(&error);
+        self.failure(error)
     }
     /// A cascade's serial Plan ending early: every cancel it never attempted is
     /// reported not cancelled, with the cause, in its row and in the terminal text.
