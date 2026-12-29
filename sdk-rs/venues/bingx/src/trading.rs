@@ -184,12 +184,15 @@ struct Job {
     leverage: Option<position_mode::LeverageChange>,
     // A trigger move cancels before placing; a failed placement must say so.
     replaces_cancelled: Option<(String, OrderSide, OrderType)>,
-    /// The original stop at its old trigger, sent once if BingX refuses the replacement.
+    /// The original stop at its old trigger, sent once if BingX refuses the replacement or
+    /// the replacement never leaves.
     restore: Option<Step>,
     /// How the put-back differs from the original; `None` when BingX's own copy is replayed.
     restore_change: Option<String>,
-    /// The replacement's refusal while the original is being put back.
+    /// Why the replacement isn't there, while the original is being put back.
     restoring: Option<String>,
+    /// Why the replacement never left; `None` when it did.
+    unsent: Option<VenueError>,
     restored: bool,
     /// The outcome to report once a read of the original settles its TP/SL.
     after_read: Option<VenueError>,
@@ -227,6 +230,8 @@ struct Job {
     gone_entries: HashMap<String, String>,
 }
 struct Run {
+    #[cfg(test)]
+    refusals: std::sync::Arc<std::sync::Mutex<Refusals>>,
     job: Job,
     writes: Journals,
     plan: Plan,
@@ -472,6 +477,10 @@ fn partial_failure_note(run: &Run, request: &Request, may_be_live: bool) -> Opti
         return None;
     }
     if let Some((symbol, side, kind)) = &run.job.replaces_cancelled {
+        // Nothing was declined when the replacement never left; its own words say what is gone.
+        if run.job.unsent.is_some() && !may_be_live {
+            return None;
+        }
         return Some(safe_cex_engine::error::stop_gone_text(
             symbol,
             *side,
@@ -510,8 +519,19 @@ type NativeMetadata = (
     Option<protection::Original>,
 );
 
+/// Test seam: the engine refuses the next calls after a confirmed cancel, then the next
+/// placement legs, with these.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Refusals {
+    pub calls: VecDeque<Error>,
+    pub legs: VecDeque<Error>,
+}
+
 #[derive(Default)]
 pub struct Trading {
+    #[cfg(test)]
+    pub(crate) refusals: std::sync::Arc<std::sync::Mutex<Refusals>>,
     replacement_ids: VecDeque<String>,
     jobs: HashMap<CommandId, Run>,
     references: HashMap<String, protection::References>,
@@ -1188,6 +1208,8 @@ impl Trading {
             self.jobs.insert(
                 id,
                 Run {
+                    #[cfg(test)]
+                    refusals: self.refusals.clone(),
                     job,
                     writes,
                     plan,
@@ -1258,6 +1280,11 @@ impl Trading {
                 Ok(slot) => slot,
                 Err(error) => {
                     let error = error.venue_error().outcome(Outcome::NotSent);
+                    if run.put_back_unsent(cx.store, &step.call, &error) {
+                        run.writes.record_failure(write, &step.call, error);
+                        return self.advance(cx, credentials, command);
+                    }
+                    let error = run.never_sent(&step.call, error);
                     let error = run.refuse(write, step, error);
                     let _ = cx.fail_plan(&plan, error);
                     return;
@@ -1270,7 +1297,14 @@ impl Trading {
                 }
                 _ => None,
             };
+            #[cfg(test)]
+            let refused = (intent == Some(Intent::Place))
+                .then(|| run.refusals.lock().unwrap().legs.pop_front())
+                .flatten();
+            #[cfg(not(test))]
+            let refused = None;
             let issued = match intent {
+                _ if let Some(reason) = refused => Err(reason),
                 Some(intent) => cx.plan_leg_context_with_intent(&plan, &slot, intent),
                 None => cx.plan_leg_context(&plan, &slot),
             };
@@ -1278,6 +1312,12 @@ impl Trading {
                 Ok(context) => context,
                 Err(error) => {
                     let error = error.venue_error().outcome(Outcome::NotSent);
+                    if run.put_back_unsent(cx.store, &step.call, &error) {
+                        run.writes.record_failure(write, &step.call, error);
+                        run.next = Some(slot);
+                        return self.advance(cx, credentials, command);
+                    }
+                    let error = run.never_sent(&step.call, error);
                     let error = run.refuse(write, step, error);
                     let _ = cx.fail_plan(&plan, error);
                     return;
@@ -1382,6 +1422,7 @@ impl Trading {
             let plan = request.plan.clone();
             let error = not_sent("BingX credentials unavailable").kind(ErrorKind::AuthInvalid);
             let error = if let Some(run) = self.jobs.get_mut(&request.command) {
+                let error = run.never_sent(&request.call, error);
                 run.writes
                     .record_failure(request.write, &request.call, error.clone());
                 run.failure(error)
@@ -1421,7 +1462,7 @@ impl Trading {
         cx: &mut Cx<'_, Pending>,
         credentials: Option<&Credentials>,
         request: Request,
-        error: VenueError,
+        mut error: VenueError,
     ) {
         self.settle_retired(cx);
         cx.store.metadata_write_finished(request.command);
@@ -1495,9 +1536,21 @@ impl Trading {
             && run
                 .job
                 .source_in_doubt(&self.native_protection, &self.unconfirmed_protection);
+        // The old order goes back only when its replacement certainly never left.
+        if run.put_back_unsent(cx.store, &request.call, &error) {
+            run.writes
+                .record_failure(request.write, &request.call, error.clone());
+            match Self::settle_call(cx, run, &request) {
+                Ok(()) => return self.advance(cx, credentials, request.command),
+                Err(reason) => error = reason.venue_error(),
+            }
+        }
         // A transport loss arrives here too; only a call never sent is certainly not live.
         let note = partial_failure_note(run, &request, error.outcome != Some(Outcome::NotSent));
-        let error = if unclear && run.job.guard.is_none() {
+        let unsent = run.unsent_after_cancel(&request.call, &error);
+        let error = if unsent {
+            run.never_sent(&request.call, error)
+        } else if unclear && run.job.guard.is_none() {
             present_unknown(error, None)
         } else if run.job.cancelled {
             run.job.protection_error(error)
@@ -1534,7 +1587,8 @@ impl Trading {
             return;
         }
         run.abandon(&error);
-        if let Some(note) = note {
+        // `never_sent` already says what is gone.
+        if let Some(note) = note.filter(|_| !unsent) {
             let error = run.failure(error);
             let _ = cx.fail_plan_noted(&request.plan, error, &note);
         } else {
@@ -2260,8 +2314,8 @@ impl Trading {
         {
             run.job.steps.push_back(reprove_step(symbol, old_id));
         }
-        // Only a definite refusal of the replacement puts the original back, once; an
-        // unclear one may be resting, and a second protective order is never added.
+        // A definite refusal of the replacement puts the original back, once (one that never
+        // left does so in `put_back_unsent`); an unclear one may be resting, so nothing is added.
         let refusal = result.as_ref().err().filter(|error| {
             matches!(request.call, Call::Place)
                 && run.job.cancelled
@@ -2292,15 +2346,19 @@ impl Trading {
                 Ok(ids) => {
                     if let Some(refusal) = run.job.restoring.take() {
                         run.job.restored = true;
+                        let words = run.job.put_back_words(false);
                         let error = VenueError {
-                            kind: Some(ErrorKind::Rejected),
-                            outcome: Some(Outcome::Rejected),
                             protection: Some(safe_cex_engine::error::Protection::Restored),
                             presents: true,
-                            ..VenueError::new(format!(
-                                "{}: {refusal}",
-                                run.job.put_back_words(false)
-                            ))
+                            ..match &run.job.unsent {
+                                Some(reason) => VenueError {
+                                    message: words,
+                                    ..reason.clone()
+                                },
+                                None => VenueError::new(format!("{words}: {refusal}"))
+                                    .kind(ErrorKind::Rejected)
+                                    .outcome(Outcome::Rejected),
+                            }
                         };
                         if run.job.steps.is_empty() {
                             run.error = Some(error);
@@ -2341,8 +2399,25 @@ impl Trading {
             }
             return;
         }
-        if Self::settle_call(cx, run, &request).is_err() {
-            let error = run.failure(unknown("BingX write settlement refused"));
+        if let Err(reason) = Self::settle_call(cx, run, &request) {
+            let mut reason = reason.venue_error();
+            // After the cancel that call was the replacement: the old order takes its place.
+            if run.job.restoring.is_none()
+                && run.owes_placement()
+                && let Some(step) = run.job.steps.front()
+            {
+                // Its own row, so the put-back is never reported as the replacement.
+                let write = run.writes.begin(step);
+                run.writes.record_failure(write, &step.call, reason.clone());
+            }
+            if run.owes_placement() && run.put_back_unsent(cx.store, &Call::Place, &reason) {
+                match Self::settle_call(cx, run, &request) {
+                    Ok(()) => return self.advance(cx, credentials, request.command),
+                    Err(second) => reason = second.venue_error(),
+                }
+            }
+            let error = run.unsettled(reason, "BingX write settlement refused");
+            let error = run.failure(error);
             run.fail_reporting(cx, &request, response.status, error);
             return;
         }
@@ -2350,8 +2425,18 @@ impl Trading {
     }
 
     /// Continue a serial Plan with its next call, or finish this one.
-    fn settle_call(cx: &mut Cx<'_, Pending>, run: &mut Run, request: &Request) -> Result<(), ()> {
-        let settled = if !run.job.continue_on_error
+    fn settle_call(
+        cx: &mut Cx<'_, Pending>,
+        run: &mut Run,
+        request: &Request,
+    ) -> Result<(), Error> {
+        #[cfg(test)]
+        if run.job.cancelled
+            && let Some(reason) = run.refusals.lock().unwrap().calls.pop_front()
+        {
+            return Err(reason);
+        }
+        if !run.job.continue_on_error
             && (run.error.is_none()
                 || run.job.continue_after_refusal
                 || cx.independent_write_plan_active(&request.context))
@@ -2375,8 +2460,7 @@ impl Trading {
             })
         } else {
             cx.finish_plan_call(&request.plan, &request.slot, &request.context)
-        };
-        settled.map_err(|_| ())
+        }
     }
 
     /// Clears the replacement's TP/SL warning only when the replaced order's own
@@ -2444,8 +2528,9 @@ impl Trading {
         if let Some(error) = run.job.after_read.take() {
             run.error = Some(error);
         }
-        if Self::settle_call(cx, run, &request).is_err() {
-            let error = run.failure(unknown("BingX follow-up settlement refused"));
+        if let Err(reason) = Self::settle_call(cx, run, &request) {
+            let error = run.unsettled(reason.venue_error(), "BingX follow-up settlement refused");
+            let error = run.failure(error);
             let _ = cx.fail_plan(&request.plan, error);
             return;
         }
@@ -3022,8 +3107,8 @@ impl Trading {
             }
             initial.check(cx.store, &self.references, cx.now)?;
             // Cancel, confirm it by its terminal status, then place; on any doubt the
-            // edit ends Unknown and nothing is resent or put back (#3828). Only a definite
-            // refusal of the placement puts the original back, once (TEALSTREET-NEXT-EK1).
+            // edit ends Unknown and nothing is resent or put back (#3828). Only a placement
+            // refused (TEALSTREET-NEXT-EK1) or never sent puts the original back, once.
             let original = meta
                 .original
                 .as_ref()

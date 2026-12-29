@@ -52,9 +52,10 @@ capacity; aged identity replay remains a per-client ambiguity.
 Proof membership uses per-query sets to avoid nested proof scans during import.
 
 A moved stop or take profit whose replacement BingX definitely refuses puts the original
-back once at its old trigger (protection Restored, TEALSTREET-NEXT-EK1); #3828's "no
-put-back" still holds for unclear outcomes and TP/SL links seen during the move; a row the
-stream only dropped is read once first. Replays send an enabled
+back once at its old trigger (protection Restored, TEALSTREET-NEXT-EK1), and so does one that
+never left (`Run::put_back_unsent`, OKX's rule); #3828's "no put-back" still holds for unclear
+outcomes and TP/SL links seen during the move; a row the stream only dropped is read once first,
+except after an unsent replacement: the engine admits no read there, so nothing goes back. Replays send an enabled
 `stopGuaranteed`/`priceProtect` as a string and leave a disabled one out: BingX types them as
 strings, and the replayed JSON boolean drew 109400. TypeScript has no flag replay or put-back.
 
