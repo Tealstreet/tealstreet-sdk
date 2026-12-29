@@ -379,6 +379,40 @@ fn an_amend_of_an_opening_order_waits_too() {
     assert_eq!(run.outcome(3), Some(Outcome::NotSent));
 }
 
+/// An amend is judged by the order it leaves, a stop or target like any other.
+#[test]
+fn an_amend_of_a_stop_or_target_waits_unless_it_is_reduce_only() {
+    for kind in ["stop_market", "take_profit_market"] {
+        for reduce_only in [false, true] {
+            let mut run = Run::own();
+            run.send(place(1, trigger(kind, 1., reduce_only)));
+            run.answer(0, RESTING);
+            run.until(3000.);
+            run.leverage(2, 5.);
+            run.reads.clear();
+            run.send(Command::AmendOrder {
+                command: 3,
+                id: "31".into(),
+                price: Some(85.),
+                amount: None,
+            });
+            run.until(4000.);
+            assert_eq!(run.sent().len(), 2, "{kind}: {:?}", run.sent());
+            // An amend that goes on first asks for the order it changes.
+            let started = run
+                .reads
+                .iter()
+                .any(|read| support::kind(read) == "orderStatus");
+            assert_eq!(started, reduce_only, "{kind} {reduce_only}");
+            if !reduce_only {
+                run.until(24_000.);
+                assert_eq!(run.outcome(3), Some(Outcome::NotSent), "{kind}");
+                assert_eq!(run.sent().len(), 2, "{kind}");
+            }
+        }
+    }
+}
+
 /// The caller's own time runs out, for the change and for the order that waits.
 #[test]
 fn a_caller_that_gives_up_first_leaves_nothing_to_go_out_later() {

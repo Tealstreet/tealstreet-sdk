@@ -28,13 +28,12 @@ impl Job {
     /// Only what Hyperliquid is told to reduce with cannot: a sized stop without that can open.
     fn may_open(&self, symbol: &str, closes: beside::Closes<'_>) -> bool {
         let may_open = |order: &PlaceOrderOpts| order.symbol == symbol && !closes(order);
-        self.replacing_stop.is_none()
-            && self.steps.iter().any(|step| match step {
-                Step::Place(order) => may_open(order),
-                Step::Places(orders) => orders.iter().any(may_open),
-                Step::Modify { opts, .. } => may_open(opts),
-                _ => false,
-            })
+        self.steps.iter().any(|step| match step {
+            Step::Place(order) => may_open(order),
+            Step::Places(orders) => orders.iter().any(may_open),
+            Step::Modify { opts, .. } => may_open(opts),
+            _ => false,
+        })
     }
 }
 
