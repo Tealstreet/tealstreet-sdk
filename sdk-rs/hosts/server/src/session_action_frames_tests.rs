@@ -2190,8 +2190,8 @@ async fn exec_review_f2_keeps_factory_identity_across_legacy_and_overlapping_typ
                     origin: "native-legacy-identity-control".into(),
                     twap_owner: account.twap_owner.snapshot(),
                     action: None,
- signing: None,
-}).unwrap();
+                    signing: None,
+                }).unwrap();
                 let seed = exec_review_result(&mut sent, "legacy-before-typed").await;
                 assert_eq!(seed["success"], true, "native legacy factory seed never ran: {seed}");
             } else {

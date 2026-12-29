@@ -2809,8 +2809,8 @@ mod tests {
                         origin: "test".into(),
                         twap_owner: account.twap_owner.snapshot(),
                         action: None,
- signing: None,
-};
+                        signing: None,
+                    };
                     account.algos.as_ref().unwrap().send(input).unwrap();
                 };
                 op(
